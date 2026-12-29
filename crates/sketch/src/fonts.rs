@@ -244,6 +244,16 @@ pub(crate) fn variable_bold(data: &FontData) -> Option<f32> {
     (axis.def_value < 600.0 && axis.max_value >= 600.0).then(|| 700_f32.clamp(axis.min_value, axis.max_value))
 }
 
+/// Regular on a variable face's weight axis: 400, within the axis, for a face whose default
+/// instance is another weight (Windows' Noto Sans JP defaults to Thin). None for a face with no
+/// such axis, and for one whose default is Regular already.
+pub(crate) fn variable_regular(data: &FontData) -> Option<f32> {
+    let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
+    let axis = face.variation_axes().into_iter().find(|axis| axis.tag == ttf_parser::Tag::from_bytes(b"wght"))?;
+    let regular = 400_f32.clamp(axis.min_value, axis.max_value);
+    (regular != axis.def_value).then_some(regular)
+}
+
 /// An installed face whose family, full or PostScript name is `name`, searched in `dirs`.
 pub fn find_family_in(dirs: &[PathBuf], name: &str) -> Result<Option<FontData>> {
     Ok(find_style_in(dirs, name, false, false)?.map(|(data, _, _)| data))

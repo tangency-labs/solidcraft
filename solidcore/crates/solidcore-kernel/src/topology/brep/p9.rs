@@ -25,7 +25,8 @@
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
 //! as a missed ray; so does its `SmBrep::RayFire` fallback. Not upstream: where none of its
 //! rays finds a region, or the one that does meets a curved face at a glancing angle, the rays
-//! that meet the body at a clear angle decide it.
+//! that meet the body at a clear angle decide it, unless in the second case a short ray straight at
+//! a flat face says the same.
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
 //! allocation; native `PostInsert`s later, with no same-kind allocation in between,
 //! so the list order matches, but a record allocated before a dependency error stays
@@ -434,6 +435,13 @@ pub fn find_infinite_region(
                     .ok_or_else(|| failure(TopologyFailure::RayFoundNoRegion));
             };
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
+                // (a body whose walls cross can show a flat face the wrong way round: only a second
+                // reading that says the same as the first settles it without a vote)
+                if hit.region.is_some()
+                    && region_before_a_flat_face(k, query, b, &bounds)? == hit.region
+                {
+                    return Ok(hit.region);
+                }
                 if let Some(region) =
                     region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
                 {
@@ -470,9 +478,8 @@ fn exterior_from_planar_face(
     bounds: &crate::geom::extent3d::Extent3d,
     regions: &[RegionId],
 ) -> Result<Option<RegionId>> {
-    use crate::query::face::p1::probe;
     use crate::surface::surface::SurfaceKind;
-    use crate::topology::face::p2::{calculate_an_internal_point_snapshot, surface};
+    use crate::topology::face::p2::surface;
 
     let [a, c] = regions else { return Ok(None) };
     let [a] = b.region(*a)?.shells.as_slice() else {
@@ -516,10 +523,93 @@ fn exterior_from_planar_face(
             }
         }
     }
-    let Some((face, bound, outward)) = best else {
+    let Some(target) = best else {
         return Ok(None);
     };
-    let Some(point) = probe(calculate_an_internal_point_snapshot(k, b, face))? else {
+    let hit = fire_straight_at(k, b, query, bounds, target, max_travel)?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object().is_some())
+        .and_then(|hit| hit.region)
+        .filter(|region| regions.contains(region)))
+}
+
+/// Not upstream: the region outside `b`, read by one short ray that comes from outside the body's
+/// box `bounds` straight at a point inside a flat face. `None` where `b` has no flat face, or the
+/// ray meets something else first.
+///
+/// The ray starts outside the body, so the region before its first hit is the outside, and it meets
+/// a plane square on and away from its edges, where the side it comes from is read for certain.
+/// Only a body that crosses itself (a loft turned through its own start) can show such a face the
+/// wrong way round. The ray is short: of a rod it meets one end, where the rays of
+/// [`region_by_clear_rays`] at the rod's side run along its whole wall. The face is the one that
+/// lies nearest its side of the box. It is fired at a copy, as those are.
+///
+/// # Errors
+///
+/// A cancellation; those of the copy, and of the ray with no upstream status.
+fn region_before_a_flat_face(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    b: &Brep,
+    bounds: &crate::geom::extent3d::Extent3d,
+) -> Result<Option<RegionId>> {
+    let (lo, hi) = (bounds.min(), bounds.max());
+    let mut best = None;
+    let mut closest = f64::INFINITY;
+    for &face in b.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            continue;
+        };
+        let crate::surface::surface::SurfaceKind::Plane(plane) = surface.kind() else {
+            continue;
+        };
+        let frame = plane.position();
+        let Ok(normal) = frame.z_axis().unitize() else {
+            continue;
+        };
+        for outward in [normal, -normal] {
+            let farther = |lo: f64, hi: f64, along: f64| (lo * along).max(hi * along);
+            let bound = farther(lo.x, hi.x, outward.x)
+                + farther(lo.y, hi.y, outward.y)
+                + farther(lo.z, hi.z, outward.z);
+            let gap = (bound - frame.origin().dot(outward)).abs();
+            if gap < closest {
+                closest = gap;
+                best = Some((face, bound, outward));
+            }
+        }
+    }
+    let Some(target) = best else {
+        return Ok(None);
+    };
+    let query = BrepQuery::new(query.effective_identity());
+    let mut copy = b.clone_standing_for_self()?;
+    let hit = fire_straight_at(k, &mut copy, &query, bounds, target, f64::INFINITY)?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object() == Some(EntityRef::Face(target.0)))
+        .and_then(|hit| hit.region))
+}
+
+/// The first hit of a ray straight at a point inside the flat face `target.0`, from outside the
+/// body's box `bounds`, whose side towards the unit `target.2` lies `target.1` along it. `None`
+/// where the way to the face is longer than `max_travel`, or the ray says nothing.
+///
+/// # Errors
+///
+/// Those of the point and of the ray with no upstream status.
+fn fire_straight_at(
+    k: &Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+    bounds: &crate::geom::extent3d::Extent3d,
+    target: (FaceId, f64, Vec3),
+    max_travel: f64,
+) -> Result<Option<RayFireResult>> {
+    use crate::query::face::p1::probe;
+    let (face, bound, outward) = target;
+    let point = crate::topology::face::p2::calculate_an_internal_point_snapshot(k, b, face);
+    let Some(point) = probe(point)? else {
         return Ok(None);
     };
     let tolerance = b.tolerance();
@@ -532,18 +622,14 @@ fn exterior_from_planar_face(
     if start.dot(outward) <= bound + tolerance {
         return Ok(None);
     }
-    let hit = crate::error::native_failure(query.ray_fire_live(
+    crate::error::native_failure(query.ray_fire_live(
         k,
         b,
         start,
         -outward,
         tolerance,
         Some(travel + margin),
-    ))?;
-    Ok(hit
-        .filter(|hit| hit.intersection.face_object().is_some())
-        .and_then(|hit| hit.region)
-        .filter(|region| regions.contains(region)))
+    ))
 }
 
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -605,7 +691,10 @@ const CLEAR_RAYS: usize = 24;
 /// a clear angle (`SECTOR_CLEAR_ANGLE`, as the sectors of an edge are read). The rays of
 /// [`find_infinite_region`] aim at edges, and the side a ray comes from is read by steps back
 /// along it: beside a curved face it runs almost along, they can read the face's other side. A
-/// plane does not bend back towards the ray and is not asked. `None` where it cannot be told.
+/// plane does not bend back towards the ray and is not asked. An edge two of the faces leave
+/// almost together (the thin end of a wedge, [`closes_at`]) is not met clearly from any side
+/// (solidcraft#41734): a step back along the ray lies as well in the sliver between them. `None`
+/// where it cannot be told.
 ///
 /// # Errors
 ///
@@ -619,6 +708,9 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
                 return Ok(None);
             };
             let point = curve.evaluate_point(k, found.t_param());
+            if closes_at(k, b, e, found.t_param())? {
+                return Ok(Some(false));
+            }
             (
                 edge::faces(b, e, None)?,
                 crate::error::native_failure(point)?,
@@ -667,6 +759,52 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
         }
     }
     Ok(Some(true))
+}
+
+/// Whether two faces leave edge `e` at its parameter `t` within `SECTOR_CLEAR_ANGLE` of each
+/// other, one of them curved: the body, or the space outside it, can close to nothing there. Two
+/// planes part at the same angle all along the edge and never close, so a hit between them reads
+/// right however narrow they are. Reads `b` only. An edge use whose direction into its face cannot
+/// be told is passed over.
+///
+/// # Errors
+///
+/// Those of the topology queries and evaluations with no upstream status.
+fn closes_at(k: &Kernel, b: &Brep, e: EdgeId, t: f64) -> Result<bool> {
+    use crate::query::brep::LazyBrep;
+    use crate::topology::edgeuse::p3::{evaluate_binormal_in, BinormalOptions};
+
+    let mut leaving: Vec<(FaceId, Vec3)> = Vec::new();
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let Some(face) = crate::topology::edgeuse::p1::face(b, eu)? else {
+            continue;
+        };
+        // an edge use and its mate are on one face
+        if leaving.last().is_some_and(|(last, _)| *last == face) {
+            continue;
+        }
+        let mut read = LazyBrep::from(b);
+        let into = evaluate_binormal_in(k, &mut read, eu, t, true, BinormalOptions::default());
+        if let Some(into) = crate::error::native_failure(into)? {
+            leaving.push((face, into.eval.binormal));
+        }
+    }
+    let apart = crate::math::det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    Ok(leaving.iter().enumerate().any(|(i, (face, into))| {
+        let mut others = leaving.iter().skip(i + 1);
+        others.any(|(other, there)| {
+            other != face
+                && into.dot(*there) > apart
+                && !(on_a_plane(b, *face) && on_a_plane(b, *other))
+        })
+    }))
+}
+
+/// Whether `face` lies on a plane.
+fn on_a_plane(b: &Brep, face: FaceId) -> bool {
+    use crate::surface::surface::SurfaceKind;
+    let surface = b.face(face).ok().and_then(|face| face.surface.as_ref());
+    surface.is_some_and(|surface| matches!(surface.kind(), SurfaceKind::Plane(_)))
 }
 
 /// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as nearly
@@ -4243,6 +4381,53 @@ mod tests {
             region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start).unwrap(),
             outside
         );
+    }
+
+    /// One ray straight at a flat end reads the outside of a rod of any length, standing on an axis
+    /// or leaning. A ball has no flat face to ask.
+    #[test]
+    fn a_ray_straight_at_a_flat_end_finds_the_outside_of_a_rod() {
+        let far = Vec3::new(812.7, -340.2, 95.1);
+        for (axis, x) in [
+            (Vec3::Z, Vec3::X),
+            (Vec3::Z, Vec3::new(-0.6, 0.8, 0.0)),
+            (Vec3::X, Vec3::new(0.0, 0.28, 0.96)),
+            (-Vec3::Y, Vec3::X),
+            (Vec3::new(0.0, 0.6, 0.8), Vec3::X),
+            (Vec3::new(0.05, 0.02, 1.0), Vec3::new(1.0, 0.0, -0.05)),
+            (Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, -1.0, 0.0)),
+        ] {
+            for ratio in [0.1, 2.0, 20.0, 60.0, 2000.0] {
+                let mut k = Kernel::default();
+                let (axis, x) = (axis.unitize().unwrap(), x.unitize().unwrap());
+                let frame = Axis2Placement::new(far, x, axis.cross(x));
+                let mut b = crate::primitive::api_primitives::create_cylinder_on(
+                    &mut k,
+                    &frame,
+                    3.0,
+                    3.0 * ratio,
+                )
+                .unwrap();
+                let outside = b.infinite_region();
+                assert!(outside.is_some());
+                let query = BrepQuery::of_brep(&b);
+                let bounds =
+                    qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default())
+                        .unwrap();
+                let read = region_before_a_flat_face(&k, &query, &b, &bounds).unwrap();
+                assert_eq!(read, outside, "axis {axis:?}, {ratio} long");
+                let found = find_infinite_region(&mut k, &mut b, &query, None, None).unwrap();
+                assert_eq!(found, outside, "axis {axis:?}, {ratio} long");
+            }
+        }
+        let mut k = Kernel::default();
+        let mut ball =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let query = BrepQuery::of_brep(&ball);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut ball, BoundingBoxOptions::default()).unwrap();
+        let read = region_before_a_flat_face(&k, &query, &ball, &bounds).unwrap();
+        assert_eq!(read, None);
     }
 
     /// A box thinner than the tolerance is refused wherever it lies and whichever way it is thin, as
