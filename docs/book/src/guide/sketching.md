@@ -229,11 +229,15 @@ The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 A DXF from a 3D scanner or a survey has points at different heights. The Insert DXF window
 flattens it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and
 polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. Arcs, circles
-and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle of the drawing at the origin in X and Y, and **File
-origin** keeps the file's own X and Y; both keep the file's heights. The **Z** box (`at_z` in
-scripts, in millimetres) moves the placed heights up or down, as X and Y move them across, so a
-floor surveyed at -1978 comes in at 0 with Z set to 1978.
-Splines, text and block inserts are left out, and the reply counts them. Insert as group and Simplify do not
+and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle
+of the drawing at the origin in X and Y, and **File origin** keeps the file's own X and Y; both keep
+the file's heights. The **Z** box (`at_z` in scripts, in millimetres) moves the placed heights up or
+down, as X and Y move them across, so a floor surveyed at -1978 comes in at 0 with Z set to 1978.
+Splines and block inserts are left out, and the reply counts them. Text is left out too, unless
+you tick **Text in its own sketch** (`text_sketch: true` in scripts): the text then comes in flat, at
+each label's X and Y, in a sketch named `Text` that lies at the height of the file's points (the
+middle height when it has none) and moves with the Z box. Text inside blocks is left out with them.
+That box also works without Keep Z, where it takes the text out of the drawing's sketch. Insert as group and Simplify do not
 apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
 `layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
 `flatten: 2` snaps each closed loop that lies within 2 mm of a plane (measured after the drawing is
@@ -531,6 +535,12 @@ distance for the whole offset, and other constraints set that distance: a dimens
 another line, or a tangency. The dimension shows the distance they set. This works for
 offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
 offset of a spline, ellipse or conic, keep a driving distance.
+
+The two ends of an open offset stay straight across from the ends of its sources. With
+**Free ends** on they slide along the offset instead. An offset gets Free ends by itself where
+its end and its source's end are held to each other in a way they can't both keep: with a
+leaning wall and its offset both ending on one level line, each would push the other on with
+every edit.
 
 A dimension placed on one of an offset's own curves drives the offset's sources: the side of
 an offset rectangle dimensioned to a new length resizes the source rectangle to keep the
