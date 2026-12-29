@@ -77,6 +77,7 @@ fn documents() -> (Document, Document) {
                     pick: Vec3::new(1.0, 2.0, 3.0),
                     face: Some("F1:start@F10.2".into()),
                     x: Some(XRef::Face { face: "F10:side".into(), pick: None }),
+                    mesh_centre: false,
                 },
             ),
             export_frame: false,
@@ -118,6 +119,7 @@ fn secondary_alignment_hole_axis_clone_remaps_cylinder_face_and_occurrence() {
         pick: Vec3::ZERO,
         face: Some("F1:top".into()),
         x: Some(XRef::Reference { reference: AlignmentRef::Cylinder { name: "F10:bore:side:0".into() }, reverse: true }),
+        mesh_centre: false,
     };
     clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())
         .unwrap();
@@ -142,6 +144,7 @@ fn secondary_alignment_circle_center_clone_remaps_both_rim_identities() {
             .unwrap(),
             reverse: true,
         }),
+        mesh_centre: false,
     };
     clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())
         .unwrap();
@@ -193,8 +196,12 @@ fn internal_relationships_receive_independent_ids_and_remapped_typed_references(
 #[test]
 fn secondary_alignment_copy_remaps_face_names_and_keeps_independent_inversion() {
     let (mut source, mut destination) = documents();
-    source.assembly.joints[0].a.snap =
-        Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F1:top".into()), x: Some(XRef::Planar { planar_face: "F10:side".into(), reverse: true }) };
+    source.assembly.joints[0].a.snap = Snap::FaceCenter {
+        pick: Vec3::ZERO,
+        face: Some("F1:top".into()),
+        x: Some(XRef::Planar { planar_face: "F10:side".into(), reverse: true }),
+        mesh_centre: false,
+    };
     clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())
         .unwrap();
     assert!(matches!(&destination.assembly.joints[4].a.snap,
@@ -208,8 +215,12 @@ fn secondary_alignment_feedback_copy_remaps_construction_and_sketch_author_featu
     use solidcraft_doc::joints::AlignmentRef;
     for reference in [AlignmentRef::Construction { feature: 10 }, AlignmentRef::SketchLine { sketch: 10, curve: "l1".into() }] {
         let (mut source, mut destination) = documents();
-        source.assembly.joints[0].a.snap =
-            Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F1:top".into()), x: Some(XRef::Reference { reference, reverse: true }) };
+        source.assembly.joints[0].a.snap = Snap::FaceCenter {
+            pick: Vec3::ZERO,
+            face: Some("F1:top".into()),
+            x: Some(XRef::Reference { reference, reverse: true }),
+            mesh_centre: false,
+        };
         clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())
             .unwrap();
         let Snap::FaceCenter { x: Some(XRef::Reference { reference, reverse: true }), .. } = &destination.assembly.joints[4].a.snap else { panic!() };

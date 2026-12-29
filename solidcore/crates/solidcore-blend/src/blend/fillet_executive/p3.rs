@@ -978,6 +978,9 @@ pub struct OpenEnd<O> {
     /// fillet is cut off by its section through the vertex, the plane normal to the
     /// filleted edge there, not by `end_face` (then one of the filleted edge's faces).
     pub section: bool,
+    /// Not the fork's (tangency-labs/solidcraft#42145): the face that looks back at the end and
+    /// cuts the fillet off in place of `end_face`, where one does.
+    pub ceiling: Option<crate::topology::FaceId>,
 }
 
 /// Error-only corner metadata, requested only after a corner operation fails.
