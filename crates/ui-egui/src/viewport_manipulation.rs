@@ -7,7 +7,7 @@ mod picking;
 use crate::viewport::Proj;
 use cad_geom::{affine, det, vector};
 use cad_values::Vec3;
-use egui::{Id, Painter, Pos2, Rect, Stroke};
+use egui::{Id, Painter, Pos2, Rect};
 use solidcraft_manipulation::surface::Scene;
 use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap, SpanMap};
 use solidcraft_theme::Tokens;
@@ -88,7 +88,7 @@ pub(crate) fn span_direction_visible(proj: &Proj, pivot: Pos2, end: Pos2, axis: 
     vector::unit(axis).zip(vector::unit(ray.into())).is_some_and(|(axis, ray)| vector::length_squared(vector::cross(axis, ray)) >= 0.01)
 }
 
-fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 3]>, handle_style: HandleStyle) -> Option<Mark> {
+fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 3]>, handle_style: HandleStyle, dragging: bool) -> Option<Mark> {
     let origin = op.datum.origin_mm;
     let screen = |p| proj.on_screen_at(p).filter(|p| p.is_finite());
     let center = Vec3::new(origin[0], origin[1], origin[2]);
@@ -125,7 +125,9 @@ fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 
         (Motion::Turn { axis, domain, .. }, Candidate::Turn(angle)) => {
             let [_, u, v] = vector::unit_ortho_vectors(*axis, zero).ok()?;
             let radius = crate::gizmo::ring_radius(proj, center)?;
+            let rolling = dragging && matches!(domain, TurnDomain::Orientation | TurnDomain::Accumulated);
             let sweep = match domain {
+                _ if rolling => solidcraft_ui_kit::manipulations::ROLLING_TURN_SWEEP,
                 TurnDomain::Sweep if zero.is_none() => angle.clamp(-std::f64::consts::TAU, std::f64::consts::TAU),
                 _ => std::f64::consts::FRAC_PI_2,
             };
@@ -138,7 +140,7 @@ fn project(proj: &Proj, op: &Operation, initial: &Candidate, zero: Option<[f64; 
             cad_geom::displacement::Turn::new(origin, *axis, sample(proj, *arc.last()?))?;
             let step = if sweep < 0.0 { -0.01 } else { 0.01 };
             let tangent = at(*angle - step).zip(arc.last()).map(|(before, end)| *end - before);
-            let guide = if *domain == TurnDomain::Orientation {
+            let guide = if *domain == TurnDomain::Orientation || rolling {
                 (0..=96).map(|i| at(*angle + std::f64::consts::TAU * f64::from(i) / 96.0)).collect::<Option<Vec<_>>>().unwrap_or_default()
             } else {
                 Vec::new()
@@ -231,7 +233,7 @@ impl Index {
             };
             // The authored endpoint can be behind the eye while the
             // displayed endpoint (e.g. half of a total span) is visible.
-            let mark = if matches!(op.motion, Motion::Surface(_)) { None } else { project(&self.proj, op, &initial, None, self.handle_style) };
+            let mark = if matches!(op.motion, Motion::Surface(_)) { None } else { project(&self.proj, op, &initial, None, self.handle_style, false) };
             let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
             self.targets.push(Target {
                 key,
@@ -262,7 +264,7 @@ impl Index {
         }
         target.initial = Candidate::Surface(current);
         target.surface = Some(scene);
-        target.mark = project(&self.proj, op, &target.initial, None, self.handle_style);
+        target.mark = project(&self.proj, op, &target.initial, None, self.handle_style, false);
         Ok(())
     }
 
@@ -287,7 +289,7 @@ impl Index {
         let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
         let Candidate::Span(n) = target.initial else { return Err("expected span".into()) };
         let shown = map.display(n).ok_or("invalid span")?;
-        target.mark = project(&self.proj, op, &Candidate::Span(shown), None, self.handle_style).filter(|mark| {
+        target.mark = project(&self.proj, op, &Candidate::Span(shown), None, self.handle_style, false).filter(|mark| {
             let (Mark::Span { pivot, end, .. }, Motion::Span { direction, .. }) = (mark, &op.motion) else { return false };
             span_direction_visible(&self.proj, *pivot, *end, *direction)
         });
@@ -333,7 +335,7 @@ impl Index {
         if !matches!(op.motion, Motion::Turn { .. }) {
             return Err("expected turn".into());
         }
-        target.mark = project(&self.proj, op, &target.initial, Some(zero), self.handle_style);
+        target.mark = project(&self.proj, op, &target.initial, Some(zero), self.handle_style, false);
         target.mark.as_ref().ok_or("projection unavailable")?;
         target.turn = Some(zero);
         Ok(())
@@ -371,6 +373,7 @@ impl Index {
             if fills.iter().all(|rect| self.proj.rect.contains_rect(*rect) && !collision.intersects(*rect)) {
                 target.mark = Some(displaced);
                 target.turn_offset = offset;
+                target.turn_clearance = Some(collision);
                 break;
             }
         }
@@ -418,8 +421,9 @@ impl Index {
         if let Some(d) = drag
             && let Some(grip) = d.mark.grip()
         {
-            let t = Tokens::get();
-            p.line_segment([d.start, grip], Stroke::new(t.space_2, t.accent));
+            if matches!(d.operation.motion, Motion::Translate { .. }) {
+                d.handle_style.paint_translation_trace(&p, d.start_pivot, d.mark.pivot());
+            }
             d.mark.paint(&p, false, Some(grip));
         }
     }
@@ -525,7 +529,7 @@ impl Index {
             mark: mark.clone(),
             last: target.initial.clone(),
             operation,
-            start,
+            start_pivot: mark.pivot(),
             active: true,
         })
     }
@@ -568,7 +572,7 @@ pub struct Drag {
     last: Candidate,
     mark: Mark,
     operation: Operation,
-    start: Pos2,
+    start_pivot: Pos2,
     active: bool,
 }
 
@@ -637,7 +641,7 @@ impl Drag {
                     _ => None,
                 };
                 let display = mapped.as_ref().unwrap_or(&value);
-                let Some(mut mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style)
+                let Some(mut mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style, true)
                     .map(|mark| offset_span(mark, span_offset))
                     .map(|mark| offset_turn(mark, self.turn_offset))
                     .filter(|m| m.grip().is_some())
@@ -647,6 +651,7 @@ impl Drag {
                 };
                 if let Some(clearance) = self.turn_clearance {
                     mark.clear_turn_shaft(clearance);
+                    mark.clear_turn_guide(clearance);
                 }
                 (value, Some(mark))
             }

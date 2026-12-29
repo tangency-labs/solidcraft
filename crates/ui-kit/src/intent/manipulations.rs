@@ -10,6 +10,9 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::{Act, InstanceEpoch, Intent, Node, NodeId, NodeKind, Phase, PointerPrecision, ValueData, ValueNode, ValueType};
 use std::collections::BTreeMap;
 
+/// Visible arc trailing a rolling orientation handle during capture.
+pub const ROLLING_TURN_SWEEP: f64 = 0.36;
+
 #[derive(Clone, Debug)]
 pub enum Mark {
     Surface { pivot: Pos2, style: HandleStyle },
@@ -130,6 +133,31 @@ impl HandleStyle {
     pub fn span_leader_bounds(self, ends: [Pos2; 2]) -> Rect {
         let t = Tokens::get();
         Rect::from_points(&ends).expand(self.span_leader_ink(&t).width * 0.5 + visible_width(self.casing(&t)))
+    }
+
+    /// Move records the starting pivot while its directional grips follow the part.
+    pub fn paint_translation_trace(self, p: &Painter, start: Pos2, current: Pos2) {
+        if start == current {
+            return;
+        }
+        let t = Tokens::get();
+        let scale = self.scale();
+        let ink = self.color(HandleInk::Neutral, HandleState::Drag, &t);
+        let width = t.space_10 * 0.14 * scale;
+        round_guide(p, &[start, current], Stroke::new(width, ink), Stroke::NONE, t.space_4 * scale, t.space_4 * scale);
+        let casing = self.casing(&t);
+        let cross = |width, color| {
+            let mut coverage = coverage::Coverage::default();
+            for axis in [Vec2::X, Vec2::Y] {
+                let arm = axis * (t.space_10 * 0.9 * scale);
+                coverage.stroke(&[start - arm, start + arm], width, true);
+            }
+            coverage.paint(p, color);
+        };
+        if visible_width(casing) > 0.0 {
+            cross(width + 2.0 * casing.width, casing.color);
+        }
+        cross(width, ink);
     }
 
     fn span_leader_ink(self, t: &Tokens) -> Stroke {
@@ -439,6 +467,15 @@ impl Mark {
         }
     }
 
+    /// Omit a projected ring that folds across a protected grip.
+    pub fn clear_turn_guide(&mut self, obstruction: Rect) {
+        let Self::Turn { guide, .. } = self else { return };
+        let protected = obstruction.expand(Tokens::get().space_2);
+        if guide.windows(2).any(|pair| Rect::from_two_pos(pair[0], pair[1]).intersects(protected)) {
+            guide.clear();
+        }
+    }
+
     pub fn grip_radius(&self, precision: PointerPrecision) -> f32 {
         let radius = hit_radius(precision) * self.style().scale().max(1.0);
         if let Self::Surface { style, .. } = self { radius.max(Self::surface_radius(*style, &Tokens::get())) } else { radius }
@@ -595,7 +632,7 @@ impl Mark {
         };
         arc[first..=join].iter().map(|point| *point + offset).chain(std::iter::once(grip)).collect()
     }
-    /// The captured mark stays in its original frame. Only the grip tracks travel.
+    /// Paint the projected mark using its idle, hover or capture style.
     pub fn paint(&self, p: &Painter, hover: bool, moving: Option<Pos2>) {
         let Some(start) = self.grip() else { return };
         let grip = moving.unwrap_or(start);
@@ -614,10 +651,6 @@ impl Mark {
         };
         let arrows = self.arrows(grip, state, &t);
         let [a, b, _, _] = arrows;
-        let travel = Stroke::new(t.space_2, t.accent);
-        if moving.is_some() && start != grip {
-            p.line_segment([start, grip], travel);
-        }
         match self {
             Self::Surface { .. } => {
                 let color = style.color(HandleInk::Neutral, state, &t);
@@ -676,12 +709,19 @@ impl Mark {
             }
             Self::Turn { arc, guide, ink, .. } => {
                 let color = style.color(*ink, state, &t);
-                if hover && moving.is_none() && guide.len() >= 12 {
-                    let guide_ink = Stroke::new(t.space_10 * 0.13 * scale, color.gamma_multiply(0.74));
+                if (hover || moving.is_some()) && guide.len() >= 12 {
+                    let active = moving.is_some();
+                    let guide_color = if active { t.handle_neutral[0] } else { color };
+                    let guide_ink = Stroke::new(t.space_10 * 0.13 * scale, guide_color.gamma_multiply(0.74));
                     // Orientation guides start at the tip. Their last quarter
-                    // coincides with the painted arc.
-                    let remaining = &guide[3..guide.len() * 3 / 4 - 2];
-                    round_guide(p, remaining, guide_ink, Stroke::NONE, t.space_4 * scale, t.space_4 * scale);
+                    // coincides with the idle arc. A rolling drag has a shorter arc.
+                    let end = if active {
+                        guide.len() - (guide.len() as f64 * ROLLING_TURN_SWEEP / std::f64::consts::TAU).ceil() as usize - 2
+                    } else {
+                        guide.len() * 3 / 4 - 2
+                    };
+                    let gap = if active { t.space_4 * 1.25 } else { t.space_4 };
+                    round_guide(p, &guide[3..end], guide_ink, Stroke::NONE, t.space_4 * scale, gap * scale);
                 }
                 if let Some(arrow) = a {
                     arrow.paint(p, &Self::turn_shaft(arc, grip, arrow, style, &t), None, color);

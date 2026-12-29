@@ -614,12 +614,21 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         alpha: motion::step_back(&ctx, id("ring_dim"), moving, DIM, DIM_S),
         tint: motion::tint(&ctx, id("ring_tint"), axis, look::core(true), DIM_S),
     };
-    let styled_arc = std::ptr::eq(sp, &rest::LEGACY)
-        .then(|| (0..=48).map(|i| at(angle - std::f64::consts::FRAC_PI_2 * f64::from(48 - i) / 48.0)).collect::<Option<Vec<_>>>())
-        .flatten();
+    use solidcraft_ui_kit::manipulations::{HandleInk, Mark, ROLLING_TURN_SWEEP};
+    let sweep = if dragging { ROLLING_TURN_SWEEP } else { std::f64::consts::FRAC_PI_2 };
+    let styled_arc =
+        std::ptr::eq(sp, &rest::LEGACY).then(|| (0..=48).map(|i| at(angle - sweep * f64::from(48 - i) / 48.0)).collect::<Option<Vec<_>>>()).flatten();
+    let styled = styled_arc.is_some();
     if let Some(arc) = styled_arc {
-        use solidcraft_ui_kit::manipulations::{HandleInk, Mark};
-        let mark = Mark::Turn { pivot: bs, arc, guide: Vec::new(), tangent: None, ink: HandleInk::Neutral, style: placement::handle_style() };
+        let guide = if dragging {
+            (0..=96).map(|i| at(angle + std::f64::consts::TAU * f64::from(i) / 96.0)).collect::<Option<Vec<_>>>().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut mark = Mark::Turn { pivot: bs, arc, guide, tangent: None, ink: HandleInk::Neutral, style: placement::handle_style() };
+        if dragging {
+            mark.clear_turn_guide(hit_area(bs));
+        }
         let mut painter = painter.clone();
         painter.multiply_opacity(style.alpha);
         mark.paint(&painter, hovered, dragging.then_some(gs));
@@ -627,7 +636,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         ring(painter, &on, angle, &style);
     }
     // The compass stays put while the feature turns, so you can see how far you have gone.
-    if style.active > 0.01 {
+    if style.active > 0.01 && !styled {
         // The tick of the point the grip sits on is left out: the grip, in that axis's colour, is
         // the tick then, and a tick drawn under it would show its casing through.
         let near = |a: f64| ((a - angle + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI).abs() < 1e-6;

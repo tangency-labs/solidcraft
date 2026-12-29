@@ -1633,7 +1633,15 @@ fn gizmo_orbit_keeps_tracking_after_the_cursor_hits_the_window_edge() {
 
 #[cfg(feature = "solidcore")]
 fn viewport_manipulation_canvas(frame: solidcraft_ui_intent::manipulation::Frame) -> solidcraft_ui_intent::Node {
-    use solidcraft_ui_intent::manipulation::{Binding, Datum, ManipulationSet, Motion, Operation, TurnDomain};
+    viewport_manipulation_canvas_for_turn(frame, solidcraft_ui_intent::manipulation::TurnDomain::Sweep)
+}
+
+#[cfg(feature = "solidcore")]
+fn viewport_manipulation_canvas_for_turn(
+    frame: solidcraft_ui_intent::manipulation::Frame,
+    domain: solidcraft_ui_intent::manipulation::TurnDomain,
+) -> solidcraft_ui_intent::Node {
+    use solidcraft_ui_intent::manipulation::{Binding, Datum, ManipulationSet, Motion, Operation};
     use solidcraft_ui_intent::{Availability, CommitPolicy, GroupPurpose, Node, NodeId, NodeKind, ValueData, ValueNode, ValueType};
 
     let id = |s: &str| NodeId::new(s).unwrap();
@@ -1680,7 +1688,7 @@ fn viewport_manipulation_canvas(frame: solidcraft_ui_intent::manipulation::Frame
         ],
         vec![
             op("fixture/span", Motion::Span { length: id("fixture/depth"), direction: x }),
-            op("fixture/turn", Motion::Turn { angle: id("fixture/angle"), axis: [0.0, 0.0, 1.0], domain: TurnDomain::Sweep }),
+            op("fixture/turn", Motion::Turn { angle: id("fixture/angle"), axis: [0.0, 0.0, 1.0], domain }),
             op("fixture/plane", Motion::Translate { offsets: [id("fixture/x"), id("fixture/y")], directions: [x, [0.0, 1.0, 0.0]] }),
         ],
     );
@@ -1934,6 +1942,67 @@ fn viewport_manipulation_span_retains_visible_length_from_both_near_axial_views(
             assert!(span_direction_visible(&proj, pivot, pivot + vec2(side * 28.5, 0.0), axis));
         }
         assert!(span_direction_visible(&proj, pivot, pivot, [1.0, 0.0, 0.0]), "a side-on zero value keeps its draggable tip");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn viewport_manipulation_rolling_turn_drag_paints_a_projected_guide_without_a_chord() {
+    use crate::viewport::Proj;
+    use crate::viewport_manipulation::{Index, Owner, Press};
+    use solidcraft_manipulation::Snap;
+    use solidcraft_ui_intent::manipulation::{Candidate, Frame, TurnDomain};
+    use solidcraft_ui_intent::{HostInstance, InstanceEpoch, IntentQueue, PointerPrecision};
+    use solidcraft_ui_kit::manipulations::Mark;
+
+    let mut cam = Camera::default();
+    cam.set_view(StandardView::Top);
+    cam.distance = 1000.0;
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
+    let proj = Proj { cam, vp: cam.view_proj(1.0, 1000.0), rect, bounds: None };
+    let view = egui::Id::unique("rolling turn");
+    let instance = InstanceEpoch { module: "fixture".into(), instance: 1 };
+    for domain in [TurnDomain::Orientation, TurnDomain::Accumulated] {
+        let canvas = viewport_manipulation_canvas_for_turn(Frame::World, domain);
+        let mut index = Index::new(view, proj);
+        index.add(&instance, &canvas).unwrap();
+        let (key, mark) = index.marks().find(|(key, _)| key.operation.as_str() == "fixture/turn").unwrap();
+        let Mark::Turn { pivot, arc, .. } = mark else { panic!("expected Turn") };
+        let start = mark.grip().unwrap();
+        let idle_length = start.distance(arc[0]);
+        let arm = start - *pivot;
+        let destination = *pivot - arm * 0.5 + arm.rot90() * 0.866_025_4;
+        let queue = IntentQueue::new();
+        let sink = queue.sink(HostInstance::default());
+        let press = Press { view, point: start, precision: PointerPrecision::Fine, owner: Owner::Primary };
+        let mut drag = index.begin(press, key, 1, &sink, |k| k == key).unwrap();
+        let Candidate::Turn(angle) = drag.update(&index, destination, Snap::Free).unwrap() else { panic!("expected angle") };
+        assert!((angle.abs() - std::f64::consts::TAU / 3.0).abs() < 0.01);
+        let Mark::Turn { arc, guide, .. } = drag.mark() else { panic!("expected live Turn") };
+        let current = drag.mark().grip().unwrap();
+        assert!(current.distance(arc[0]) < idle_length * 0.3);
+        assert!(current.distance(destination) < 0.01);
+        assert!(guide.first().unwrap().distance(current) < 0.01);
+
+        let ctx = crate::fonts::test_context();
+        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            index.paint(ui.painter(), None, Some(&drag));
+        });
+        assert!(!output.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::LineSegment { points, .. } if *points == [start, current])));
+        let guide_color = solidcraft_theme::Tokens::get().handle_neutral[0].gamma_multiply(0.74);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .filter(|entry| match &entry.shape {
+                    egui::Shape::LineSegment { stroke, .. } => stroke.color == guide_color,
+                    egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(guide_color),
+                    _ => false,
+                })
+                .count()
+                > 5
+        );
+        drag.cancel().unwrap();
     }
 }
 
