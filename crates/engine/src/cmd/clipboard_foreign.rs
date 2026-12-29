@@ -416,10 +416,15 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            added.continuous_pipe_seat = feature.continuous_pipe_seat;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
+            // A copied Boundary Surface through a curve network names its face as its original does.
+            added.network_face_history = feature.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
+            // And its reading of units (#33773).
+            added.complex_unit_factors = feature.complex_unit_factors;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
             added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {
@@ -443,6 +448,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     parameters(scratch.doc_mut(), &copy.doc, &independent, &mut mapped)?;
     let source_values = copy.doc.param_values().0;
+    let mut notices = Vec::new();
     for original in &copy.features {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
@@ -463,7 +469,9 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
-            reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift)?;
+            let dropped = reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift, HeldPlanes::new())?;
+            let pasted = names.get(&original.name).unwrap_or(&original.name);
+            notices.extend(dropped_notice(pasted, &original.name, &dropped));
             clone_sketch_word_and_pattern_expressions(sketch, &mapped);
             if !solidcraft_doc::is_identity(transform) {
                 super::clipboard::explicit_planes(plane);
@@ -484,12 +492,22 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     scratch.selection = ids.values().map(|id| Sel::Feature { id: *id }).collect();
     s.accept_computed(scratch)?;
-    serde_json::to_value(PasteResult { pasted: made, errors: Vec::new(), notices: Vec::new(), param_warnings: Vec::new() })
-        .map_err(|e| bad(CMD, e.to_string()))
+    serde_json::to_value(PasteResult { pasted: made, errors: Vec::new(), notices, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// Move pasted 3D wires and their constraints in their own coordinate spaces.
-pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Document, transform: &Mat, world_shift: &Mat) -> Result<()> {
+/// The model planes the constraints of a pasted 3D sketch stay held to, by constraint: the plane, and
+/// how far the paste moves the wires from it along its normal.
+pub(super) type HeldPlanes = BTreeMap<String, (solidcraft_sketch::ModelPlane, f64)>;
+
+/// Move pasted 3D wires and their constraints in their own coordinate spaces. A constraint to a
+/// model plane stays when `held` has its plane. Returns the ids of the constraints it dropped.
+pub(super) fn reframe_wires(
+    sketch: &mut solidcraft_sketch::Sketch,
+    doc: &mut Document,
+    transform: &Mat,
+    world_shift: &Mat,
+    mut held: HeldPlanes,
+) -> Result<Vec<String>> {
     // 3D wires carry their own coordinate space, independently of the sketch plane.
     for wire in &mut sketch.wires {
         let matrix = if wire.space == solidcraft_sketch::WireSpace::Component { transform } else { world_shift };
@@ -506,6 +524,11 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
     // expression, and On Plane constraints turned into such distances, which need one.
     let mut shifted: Vec<(String, String)> = Vec::new();
     let mut to_param: Vec<(String, String)> = Vec::new();
+    let mut onto = |id: &str, matrix: &Mat, plane: &solidcraft_sketch::PlaneOf| match plane {
+        solidcraft_sketch::PlaneOf::Origin(o) => onto_plane(matrix, *o).map(|(to, flip, shift)| (solidcraft_sketch::PlaneOf::from(to), flip, shift)),
+        solidcraft_sketch::PlaneOf::Model(_) => held.remove(id).map(|(to, shift)| (solidcraft_sketch::PlaneOf::Model(Box::new(to)), false, shift)),
+    };
+    let before: Vec<String> = sketch.wire_constraints.iter().map(|c| c.id.clone()).collect();
     sketch.wire_constraints.retain_mut(|c| match &mut c.kind {
         solidcraft_sketch::WireConstraintKind::Fix { p, at, exprs } => {
             let m = matrix(&p.wire);
@@ -538,53 +561,47 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
         }
         // To an origin plane: the plane the paste turns it onto, the side it was on, and
         // the paste's shift along it (a point on the plane is then that far from it).
-        // One the paste turns onto no origin plane goes, and so does one held to a plane
-        // or face of the design it came from (#10616), which this design does not have.
+        // One the paste turns onto no origin plane goes. One held to a construction plane or a
+        // face (#10616) stays when that plane is there for the copy (`held`): not in another design.
         solidcraft_sketch::WireConstraintKind::ParallelToPlane { line, plane }
-        | solidcraft_sketch::WireConstraintKind::PerpendicularToPlane { line, plane } => {
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(line), o)) {
-                Some((to, _, _)) => {
-                    *plane = to.into();
-                    true
-                }
-                None => false,
+        | solidcraft_sketch::WireConstraintKind::PerpendicularToPlane { line, plane } => match onto(&c.id, matrix(line), plane) {
+            Some((to, _, _)) => {
+                *plane = to;
+                true
             }
-        }
+            None => false,
+        },
         solidcraft_sketch::WireConstraintKind::Symmetric { a, b, plane } => {
             // One of them may be a 2D point, which is no wire: the plane goes with the 3D one.
             let wire = if component.contains(&a.wire) { &a.wire } else { &b.wire };
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(wire), o)) {
+            match onto(&c.id, matrix(wire), plane) {
                 Some((to, _, shift)) if shift.abs() <= 1e-9 => {
-                    *plane = to.into();
+                    *plane = to;
                     true
                 }
                 _ => false,
             }
         }
-        solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(curve), o)) {
-                Some((to, _, shift)) if shift.abs() <= 1e-9 => {
-                    *plane = to.into();
-                    true
-                }
-                _ => false,
+        solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => match onto(&c.id, matrix(curve), plane) {
+            Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                *plane = to;
+                true
             }
-        }
-        solidcraft_sketch::WireConstraintKind::PlaneAngle { line, plane, reversed, .. } => {
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(line), o)) {
-                Some((to, flip, _)) => {
-                    *plane = to.into();
-                    *reversed ^= flip;
-                    true
-                }
-                None => false,
+            _ => false,
+        },
+        solidcraft_sketch::WireConstraintKind::PlaneAngle { line, plane, reversed, .. } => match onto(&c.id, matrix(line), plane) {
+            Some((to, flip, _)) => {
+                *plane = to;
+                *reversed ^= flip;
+                true
             }
-        }
+            None => false,
+        },
         solidcraft_sketch::WireConstraintKind::PlaneDistance { p, plane, reversed, value } => {
-            match plane.origin_plane().and_then(|o| onto_plane(matrix(&p.wire), o)) {
+            match onto(&c.id, matrix(&p.wire), plane) {
                 // Turned only: the value (and the parameter that drives it) stays, the side turns.
                 Some((to, flip, shift)) if shift.abs() <= 1e-9 => {
-                    (*plane, *reversed) = (to.into(), *reversed ^ flip);
+                    (*plane, *reversed) = (to, *reversed ^ flip);
                     true
                 }
                 // Shifted: the signed distance along the new normal is the shift and the old
@@ -592,7 +609,7 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
                 Some((to, flip, shift)) => {
                     let side = if *reversed != flip { -1.0 } else { 1.0 };
                     let w = shift + side * *value;
-                    (*plane, *reversed, *value) = (to.into(), false, w);
+                    (*plane, *reversed, *value) = (to, false, w);
                     if let Some(name) = &c.param {
                         shifted.push((name.clone(), format!("{} mm {} ({{old}})", shift, if side < 0.0 { "-" } else { "+" })));
                     }
@@ -601,13 +618,13 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
                 None => false,
             }
         }
-        solidcraft_sketch::WireConstraintKind::OnPlane { p, plane } => match plane.origin_plane().and_then(|o| onto_plane(matrix(&p.wire), o)) {
+        solidcraft_sketch::WireConstraintKind::OnPlane { p, plane } => match onto(&c.id, matrix(&p.wire), plane) {
             Some((to, _, shift)) if shift.abs() <= 1e-9 => {
-                *plane = to.into();
+                *plane = to;
                 true
             }
             Some((to, _, shift)) => {
-                c.kind = solidcraft_sketch::WireConstraintKind::PlaneDistance { p: p.clone(), plane: to.into(), reversed: false, value: shift };
+                c.kind = solidcraft_sketch::WireConstraintKind::PlaneDistance { p: p.clone(), plane: to, reversed: false, value: shift };
                 to_param.push((c.id.clone(), format!("{shift} mm")));
                 true
             }
@@ -615,6 +632,8 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
         },
         _ => true,
     });
+    let kept: BTreeSet<&str> = sketch.wire_constraints.iter().map(|c| c.id.as_str()).collect();
+    let dropped = before.into_iter().filter(|id| !kept.contains(id.as_str())).collect();
     for (name, expr) in shifted {
         if let Some(param) = doc.params.iter_mut().find(|p| p.name == name) {
             param.expr = expr.replace("{old}", &param.expr);
@@ -626,7 +645,15 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
             c.param = Some(name);
         }
     }
-    Ok(())
+    Ok(dropped)
+}
+
+/// What a paste says of the 3D constraints of `sketch` that its copy `copy` does not have.
+pub(super) fn dropped_notice(copy: &str, sketch: &str, dropped: &[String]) -> Option<String> {
+    (!dropped.is_empty()).then(|| {
+        let list = super::clipboard::short_list(dropped);
+        format!("{copy} is without these 3D constraints of {sketch}, which can't hold where it was pasted: {list}")
+    })
 }
 
 /// The origin plane `matrix` turns `plane` onto, whether it turns the normal round (the plane's
