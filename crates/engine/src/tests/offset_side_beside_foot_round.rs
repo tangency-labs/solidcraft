@@ -586,3 +586,83 @@ fn a_side_under_a_rounded_rim_never_leaves_a_corner_cut_by_a_slot_behind() {
     }
     assert!(built.is_empty(), "{built:#?}");
 }
+
+/// A slot cut up into the bottom of a block rounded all round, away from its corners: it parts the
+/// front and the back sides' bottom rounds, and no corner. The side moves with its rounds and
+/// corners, by either command. The section across the block is 30 x 20 with four quarter rounds of
+/// 2, so V = V0 + d (30 · 20 - (4 - π) · 2²).
+#[test]
+fn a_side_of_a_block_rounded_all_round_moves_beside_a_slot_that_spares_its_corners() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 4}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2}));
+    run(&mut s, "solid.box", json!({"corner": [30, -1, -1], "length": 4, "width": 40, "height": 7, "operation": "cut", "targets": ["P"]}));
+    let before = volume(&mut s);
+    for d in [-1.0, 1.0, 8.0] {
+        let offset = ("solid.offset_face", json!({"body": "P", "faces": [[40, 7, 5]], "distance": d}));
+        let transform = ("solid.transform_face", json!({"body": "P", "face": [40, 7, 5], "translate": [d, 0, 0]}));
+        for (command, params) in [offset, transform] {
+            run(&mut s, command, params);
+            let want = before + d * (600.0 - (4.0 - PI) * 4.0);
+            let got = volume(&mut s);
+            assert!(rel(got, want) < 1e-9, "{command} by {d}: {got}, want {want}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// A stub on the back of a block rounded all round, its top at 4: level with the far side of the
+/// bottom rounds of 2. The side moves with its rounds, by either command, and the stub stays. The
+/// section across the block is as above, so V = V0 + d (30 · 20 - (4 - π) · 2²).
+#[test]
+fn a_side_moves_beside_a_stub_whose_top_only_lies_level_with_its_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": 4}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2}));
+    run(&mut s, "solid.box", json!({"corner": [10, 29, 1], "length": 4, "width": 11, "height": 3, "operation": "join", "targets": ["P"]}));
+    moves_by(&mut s, [40.0, 7.0, 5.0], &[-1.0, 1.0, 8.0], 600.0 - (4.0 - PI) * 4.0);
+}
+
+/// Two equal bosses in a row on a plate, rounded at their corners and tops: the rounds of their
+/// tops lie on one cylinder. A side of the one moves with its rounds, by either command, and the
+/// other stays. The section across a boss is 20 x 15 with two quarter rounds of 2, so
+/// V = V0 + d (20 · 15 - 2 (1 - π / 4) · 2²).
+#[test]
+fn a_side_of_a_boss_moves_beside_an_equal_boss_in_line_with_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -10], "length": 80, "width": 100, "height": 10, "body_name": "P"}));
+    for y in [0, 40] {
+        run(&mut s, "solid.box", json!({"corner": [0, y, 0], "length": 20, "width": 20, "height": 15, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, y, 7], [20, y, 7], [20, y + 20, 7], [0, y + 20, 7]], "radius": 4}));
+        run(&mut s, "solid.fillet", json!({"edges": [[10, y, 15]], "radius": 2}));
+    }
+    moves_by(&mut s, [20.0, 10.0, 7.0], &[-1.0, 1.0, 8.0], 300.0 - 2.0 * (4.0 - PI));
+}
+
+/// Moves the side of the one body at `at` along x by each of `ds`, by either command: the volume
+/// grows by `section` for each millimetre.
+fn moves_by(s: &mut Session, at: [f64; 3], ds: &[f64], section: f64) {
+    let before = volume(s);
+    let mut wrong = Vec::new();
+    for &d in ds {
+        let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+        let transform = ("solid.transform_face", json!({"body": "P", "face": at, "translate": [d, 0, 0]}));
+        for (command, params) in [offset, transform] {
+            match s.execute(command, &params) {
+                Ok(_) => {
+                    let (got, want) = (volume(s), before + d * section);
+                    if rel(got, want) >= 1e-9 {
+                        wrong.push(format!("{command} by {d}: {got}, want {want}"));
+                    }
+                    run(s, "edit.undo", json!({}));
+                }
+                Err(e) => wrong.push(format!("{command} by {d}: {e}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
