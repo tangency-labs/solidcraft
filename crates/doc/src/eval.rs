@@ -41782,21 +41782,7 @@ fn eval_feature(
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
-        eval_feature_kind(
-            doc,
-            vals,
-            f,
-            st,
-            warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-        )
+        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (no face was too narrow, or an older fillet rolled past), the blends
@@ -42005,7 +41991,6 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
                 None,
                 None,
                 &ReplayHistory { doc, results: &[], empty: st },
-                None,
                 None,
             )
         });
