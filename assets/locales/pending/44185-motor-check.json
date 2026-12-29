@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.motion_motor_check": "Motor and Supply Check"
+  },
+  "ar": {
+    "cmd.motion_motor_check": "فحص المحرك ومصدر التغذية"
+  },
+  "de": {
+    "cmd.motion_motor_check": "Motor und Versorgung prüfen"
+  },
+  "he": {
+    "cmd.motion_motor_check": "בדיקת מנוע וספק כוח"
+  },
+  "ja": {
+    "cmd.motion_motor_check": "モーターと電源のチェック"
+  },
+  "ko": {
+    "cmd.motion_motor_check": "모터 및 전원 검사"
+  },
+  "vi": {
+    "cmd.motion_motor_check": "Kiểm tra động cơ và nguồn cấp"
+  },
+  "zh": {
+    "cmd.motion_motor_check": "电机与电源检查"
+  }
+}

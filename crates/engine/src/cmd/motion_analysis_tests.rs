@@ -307,6 +307,14 @@ fn structural_loads_share_the_drive_closure_check_before_export() {
         assert!(error.contains("came apart") && error.contains("Rocker"), "{error}");
         assert!(!path.exists());
     }
+    // A motor can't be sized on such a run at all, asked for or not (#44185).
+    for strict in [true, false] {
+        p["simulation"]["require_closure"] = json!(strict);
+        let check = json!({"simulation": p["simulation"], "supply": {"voltage": 24},
+                           "axes": [{"joint": "Rocker", "motor": {"torque_constant": 0.1, "back_emf_constant": 0.1, "resistance": 2}}]});
+        let error = s.execute("motion.motor_check", &check).unwrap_err().to_string();
+        assert!(error.contains("came apart") && error.contains("Rocker") && error.contains("motion.motor_check"), "{error}");
+    }
 }
 
 /// The four-bar's rocker reaches about 50° from where it is assembled (`motion.play` stops there

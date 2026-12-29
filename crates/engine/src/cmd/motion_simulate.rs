@@ -523,6 +523,10 @@ mod limits_tests;
 #[path = "motion_load_case.rs"]
 pub(crate) mod load_case;
 
+// `motion.motor_check`: motors and their supply over a run of this simulation.
+#[path = "motion_motor_check.rs"]
+pub(crate) mod motor_check;
+
 #[cfg(test)]
 #[path = "motion_simulate_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
