@@ -1633,6 +1633,17 @@ impl BSplineCurve {
     /// Those of the degeneracy test; `InvalidInput` for an unclamped knot vector
     /// (upstream reads outside the control points).
     pub fn has_internal_pole(&self, k: &Kernel, tol: f64) -> Result<bool> {
+        self.has_pole_span(k, tol, |_| Ok(true))
+    }
+
+    /// [`BSplineCurve::has_internal_pole`], a span with coincident control points counting
+    /// only where `confirm`, given the index of its first control point, holds too.
+    fn has_pole_span(
+        &self,
+        k: &Kernel,
+        tol: f64,
+        confirm: impl Fn(usize) -> Result<bool>,
+    ) -> Result<bool> {
         let mut rtn = false;
 
         // no work - no BSplineCurve representation
@@ -1664,6 +1675,9 @@ impl BSplineCurve {
         // for every knot span - seek sets of coincident control points
         let mut ii = 0usize;
         while ii + 1 < unique_knots.len() && !rtn {
+            if ii % 1024 == 0 {
+                k.check_cancelled(OP_POLE)?;
+            }
             knot_count += mults
                 .get(ii)
                 .copied()
@@ -1685,10 +1699,36 @@ impl BSplineCurve {
             }
 
             // remember when ivl is degenerate
-            rtn |= test;
+            rtn |= test && confirm(cp_index)?;
             ii += 1;
         }
         Ok(rtn)
+    }
+
+    /// Whether the `degree + 1` control points of this UV trim from index `first` are
+    /// within `tol` of one another's first on `surface`. `true` where the surface cannot
+    /// be evaluated at one (the caller's own measure stands).
+    fn span_is_a_point_on(
+        &self,
+        k: &Kernel,
+        surface: &Surface,
+        first: usize,
+        tol: f64,
+    ) -> Result<bool> {
+        let Some(cur) = self.nurb.as_ref() else {
+            return Ok(true);
+        };
+        let mut start: Option<Point3> = None;
+        for &pw in cur.cpts().iter().skip(first).take(cur.degree() + 1) {
+            let uv = to_euclid(pw);
+            let Some(image) = ignored(surface.evaluate_point(k, Point2::new(uv.x, uv.y)))? else {
+                return Ok(true);
+            };
+            if !start.get_or_insert(image).closer_than(tol, image) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The first-fundamental-form Cholesky factor `[a, b, c]` used to map a 2D UV trim's
@@ -2952,7 +2992,10 @@ impl BSplineCurve {
 
             // The solution value is not necessarily the length of the first
             // derivative, so evaluate it at the solution parameter.
-            for start in &solutions {
+            for (n, start) in solutions.iter().enumerate() {
+                if n % 1024 == 0 {
+                    k.check_cancelled(OP_ASSERT)?;
+                }
                 // solution parameter value
                 let param = start.param(0)?;
 
@@ -3162,7 +3205,10 @@ impl BSplineCurve {
                 }
                 // the whole trim, certified once
                 let mut whole_clears: Option<bool> = None;
-                for (s, &p) in solutions.iter().zip(&params) {
+                for (n, (s, &p)) in solutions.iter().zip(&params).enumerate() {
+                    if n % 1024 == 0 {
+                        k.check_cancelled(OP_ASSERT)?;
+                    }
                     let growth = (p - domain.min()).abs() <= stretch[0]
                         || (p - domain.max()).abs() <= stretch[1];
                     let smooth_on_surface = match on_surface {
@@ -3230,10 +3276,18 @@ impl BSplineCurve {
         if let Some(l) = trim_metric(k, self, ovr.bounded, ovr.trim_surface, &interval)? {
             pole_curve = mapped_trim(self, l);
         }
-        let has_internal_pole = pole_curve
-            .as_ref()
-            .unwrap_or(self)
-            .has_internal_pole(k, pole_tol)?;
+        // Not upstream (#37500): that metric is the surface's at the trim's middle. A short
+        // span elsewhere, on a faster part of the surface (the strip between two knot lines a
+        // hair apart), is a point only if its control points are one on the surface too.
+        let mapped_on = ovr.trim_surface.filter(|_| pole_curve.is_some());
+        let has_internal_pole = pole_curve.as_ref().unwrap_or(self).has_pole_span(
+            k,
+            pole_tol,
+            |first| match mapped_on {
+                Some(surface) => self.span_is_a_point_on(k, surface, first, pole_tol),
+                None => Ok(true),
+            },
+        )?;
         rtn &= report(
             &mut list,
             key,
@@ -4343,6 +4397,60 @@ mod tests {
         let (trim, plane) = circle_trim_on_plane((2250.0, 2250.0, 0.003), (4500.0, 4500.0));
         let idx = failed_tests(&k, &trim, Some(&plane));
         assert!(!idx.contains(&15), "{idx:?}");
+    }
+
+    /// #37500: a trim is measured by the metric at its middle, which says nothing of a
+    /// short span on a faster strip of the surface. The sheet's `x` is `10 u` up to `u = 1`,
+    /// rises by `width` over the next `4e-8` of `u` (37.5 per `u` for 1.5e-6), and reaches
+    /// 20 at `u = 2`. The trim's linear pieces are at `u` = 0.2, 1, 1 + 4e-8, 1.8 with
+    /// parameters 0, 2, 2.5, 3, so its middle (1.5) is before the strip, where the speed 10
+    /// maps the middle piece to `10 * 4e-8 = 4e-7`, under the pole tolerance 1e-6. On the
+    /// sheet that piece is `width` long: a pole for 5e-7, none for 1.5e-6.
+    #[test]
+    fn a_trims_short_span_on_a_fast_strip_is_measured_on_that_strip() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let k = Kernel::default();
+        let gap = 4e-8;
+        let control: Vec<Vec3> = [0.2, 1.0, 1.0 + gap, 1.8]
+            .iter()
+            .map(|&u| Vec3::new(u, 0.5, 0.0))
+            .collect();
+        let trim = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 1,
+            control_points: &control,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 1, 1, 2],
+            knots: &[0.0, 2.0, 2.5, 3.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        for (width, pole) in [(5e-7, true), (1.5e-6, false)] {
+            let rows: Vec<Vec<CPoint>> = [0.0, 10.0, 10.0 + width, 20.0]
+                .iter()
+                .map(|&x| {
+                    [0.0, 10.0]
+                        .iter()
+                        .map(|&y| CPoint::new(x, y, 0.0, 1.0))
+                        .collect()
+                })
+                .collect();
+            let net = NlSurface::new(
+                rows,
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0 + gap, 2.0, 2.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+            let idx = failed_tests(&k, &trim, Some(&sheet));
+            assert_eq!(idx.contains(&15), pole, "width {width}: {idx:?}");
+        }
     }
 
     /// [`radius_clears_on_surface`] bounds the radius of the trim's image: on a plane

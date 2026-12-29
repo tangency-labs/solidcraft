@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::{Drawing, Updates};
-use solidcraft_engine::geom::{cell::Projection, paper::line::LineGroup};
+use solidcraft_engine::geom::{cell::Projection, date::DateFormat, paper::line::LineGroup};
 
 use crate::SolveApp;
 use crate::ui_kit;
@@ -136,7 +136,7 @@ fn apply(app: &mut SolveApp, settings: &mut Settings, key: &str, value: Value) {
                 settings.font_note = Some((font.to_string(), Note::Ready(reply["font_note"].as_str().map(str::to_string))));
             }
         }
-        Err(error) => app.set_status(error, true),
+        Err(error) => super::say_refused(app, COMMAND, &error),
     }
 }
 
@@ -177,6 +177,23 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
         change = Some(("language", json!(locale.id)));
     }
     help(ui, label, "ui.drawing_settings.language_help");
+
+    let label = tr!("ui.drawing_settings.dates");
+    // The computer's own order, as every drawing had before formats, comes last.
+    let older = drawing.dates == DateFormat::Computer;
+    let formats: Vec<DateFormat> = DateFormat::ALL.into_iter().chain([DateFormat::Computer]).collect();
+    let name = |format: DateFormat| format.pattern().unwrap_or(tr!("ui.drawing_settings.dates_computer"));
+    let selected = formats.iter().position(|format| *format == drawing.dates);
+    let options = || {
+        let key = |format: &DateFormat| serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        formats.iter().map(|format| (key(format), name(*format).to_string())).collect::<Vec<_>>()
+    };
+    if let Some(index) = pick(ui, label, "drawing_settings_dates", name(drawing.dates), options, selected)
+        && let Some(format) = formats.get(index)
+    {
+        change = Some(("dates", json!(format)));
+    }
+    help(ui, label, if older { "ui.drawing_settings.dates_computer_help" } else { "ui.drawing_settings.dates_help" });
 
     let label = tr!("ui.drawing_settings.updates");
     let updates = [(Updates::Automatic, "ui.drawing_panel.auto", "automatic"), (Updates::Deferred, "ui.drawing_settings.deferred", "deferred")];
@@ -244,7 +261,10 @@ fn font_row(ui: &mut egui::Ui, drawing: &Drawing, filter: &mut String, note: Opt
         options.extend(list.iter().map(|family| ui_kit::SearchOption { value: family, label: family, handle: None }));
     }
     let loading = families.is_none().then(|| tr!("sketch_text.loading_fonts"));
-    let chosen = ui_kit::row(ui, label, |ui| ui_kit::searchable_dropdown(ui, "drawing_settings_font", &current, filter, &options, None, loading));
+    let chosen = ui_kit::row(ui, label, |ui| {
+        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Sketch);
+        ui_kit::searchable_dropdown_with_painter(ui, "drawing_settings_font", &current, filter, &options, None, loading, &mut preview)
+    });
     if let Some(note) = note {
         let note = crate::i18n::tr_diagnostic(note);
         ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
