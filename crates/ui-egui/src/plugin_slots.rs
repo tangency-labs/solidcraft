@@ -92,10 +92,31 @@ struct Inventory {
 /// Preferences reuses discovery's package snapshot instead of hashing components every frame.
 pub(crate) fn preferences_inventory(app: &mut SolveApp, dir: &Path) -> Vec<plugins::Plugin> {
     if app.plugin_slots.inventory.as_ref().is_none_or(|inventory| inventory.root.as_deref() != Some(dir)) {
-        let (plugins, skipped) = plugins::inventory(Some(dir), app.session.plugin_state.packages.values());
+        let roots = plugin_roots_for(app, Some(dir));
+        let (plugins, skipped) = plugins::inventory_layers(&roots, app.session.plugin_state.packages.values());
         app.plugin_slots.inventory = Some(Inventory { root: Some(dir.to_path_buf()), plugins, skipped });
     }
     app.plugin_slots.inventory.as_ref().map(|inventory| inventory.plugins.clone()).unwrap_or_default()
+}
+
+/// Ordered plugin roots for discovery: active read-only customization layers plus `dir` as the
+/// writable user plugins folder.
+fn plugin_roots_for(app: &SolveApp, dir: Option<&Path>) -> Vec<(solidcraft_engine::io::custom_dirs::LayerOrigin, PathBuf)> {
+    let mut roots: Vec<_> = app.session.plugin_state.plugin_roots().into_iter().filter(|(origin, _)| !origin.writable).collect();
+    if let Some(dir) = dir {
+        let user_root = dir.parent().unwrap_or(dir).to_string_lossy().into_owned();
+        roots.push((
+            solidcraft_engine::io::custom_dirs::LayerOrigin {
+                name: "User".to_string(),
+                scope: solidcraft_engine::io::custom_dirs::LayerScope::User,
+                source: solidcraft_engine::io::custom_dirs::LayerSource::User,
+                writable: true,
+                root: user_root,
+            },
+            dir.to_path_buf(),
+        ));
+    }
+    roots
 }
 
 pub(crate) fn skipped(app: &SolveApp) -> &[plugins::Skipped] {
@@ -234,6 +255,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
 #[cfg(not(target_arch = "wasm32"))]
 fn start_scan(app: &mut SolveApp, root: Option<PathBuf>) {
     let inspected = app.session.plugin_state.packages.clone();
+    let roots = plugin_roots_for(app, root.as_deref());
     let ctx = app.plugin_slots.ctx.clone();
     let scanned = app.plugin_slots.scanned_signature.clone();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -243,7 +265,7 @@ fn start_scan(app: &mut SolveApp, root: Option<PathBuf>) {
         // Before the read: a change made during it differs from this, so the watcher asks again.
         let watched = Watched { root: root.clone(), inspected: inspected.values().map(PathBuf::from).collect() };
         scanned.store(signature(&watched), Ordering::Relaxed);
-        let (plugins, skipped) = plugins::inventory(root.as_deref(), inspected.values());
+        let (plugins, skipped) = plugins::inventory_layers(&roots, inspected.values());
         let _ = tx.send(Inventory { root, plugins, skipped });
         #[cfg(test)]
         std::thread::sleep(wake_after);

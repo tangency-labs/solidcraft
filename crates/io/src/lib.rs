@@ -12,6 +12,7 @@ mod airfoil;
 pub mod at_work;
 pub mod blend;
 pub mod catalog;
+pub mod custom_dirs;
 mod design;
 pub mod design_lock;
 mod design_metadata;

@@ -128,6 +128,7 @@ mod edit;
 pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
 mod edit_face;
+mod env;
 mod envelopes;
 mod export_curves;
 mod export_stamp;
@@ -1072,6 +1073,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(control_net::COMMANDS.iter());
     v.extend(net_edits::COMMANDS.iter());
     v.extend(edit_face::COMMANDS.iter());
+    v.extend(env::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());

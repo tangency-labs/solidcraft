@@ -261,7 +261,7 @@ pub fn blob<'a>(doc: &'a Document, id: &str, path: &str) -> Option<&'a [u8]> {
 /// opening a design reads a few KiB per plugin). Reading it runs no code.
 #[cfg(not(target_arch = "wasm32"))]
 fn installed(s: &Session, id: &str) -> Option<craft_plugin::Manifest> {
-    let dir = s.plugin_state.packages.get(id).map(std::path::PathBuf::from).or_else(|| s.plugin_state.plugins_dir().map(|dir| dir.join(id)))?;
+    let dir = s.plugin_state.packages.get(id).map(std::path::PathBuf::from).or_else(|| s.plugin_state.find_plugin_folder(id).map(|(_, dir)| dir))?;
     let bytes = solidcraft_io::vfs::read(&dir.join("plugin.json").to_string_lossy(), super::MAX_MANIFEST_BYTES).ok()?;
     super::parse_package_manifest(&bytes, id, &dir).ok()
 }

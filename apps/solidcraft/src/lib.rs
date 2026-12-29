@@ -813,12 +813,14 @@ fn graphics_restart_args(args: impl IntoIterator<Item = String>) -> Vec<String> 
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
         match argument.as_str() {
-            "--control" | "--theme-file" | "--max-file-size" => {
+            "--control" | "--theme-file" | "--max-file-size" | "--custom-dirs" | "--custom-dirs-file" => {
                 if let Some(value) = args.next() {
                     retained.extend([argument, value]);
                 }
             }
-            value if value.starts_with("--max-file-size=") => retained.push(argument),
+            value if value.starts_with("--max-file-size=") || value.starts_with("--custom-dirs=") || value.starts_with("--custom-dirs-file=") => {
+                retained.push(argument)
+            }
             _ => {}
         }
     }
@@ -2088,6 +2090,9 @@ pub fn run() -> eframe::Result {
     // `--theme-file PATH`: follow that theme file for this run without saving it (#7573).
     let mut theme_file: Option<String> = None;
     let mut max_file_size = None;
+    // `--custom-dirs` / `--custom-dirs-file`: ordered customization directory layers (#42504).
+    let mut custom_dir_paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut custom_dir_files: Vec<std::path::PathBuf> = Vec::new();
     // `--new-instance`: open this launch as its own app even when SolidCraft already runs.
     let mut new_instance = false;
     // `--read-only`: the files named open read-only (Save asks for a new file), here or in the
@@ -2132,6 +2137,34 @@ pub fn run() -> eframe::Result {
                 theme_file = args.next();
                 per_run = true;
             }
+            "--custom-dirs" => {
+                if let Some(value) = args.next() {
+                    custom_dir_paths.extend(std::env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()));
+                }
+                per_run = true;
+            }
+            s if s.starts_with("--custom-dirs=") => {
+                if let Some(value) = s.strip_prefix("--custom-dirs=") {
+                    custom_dir_paths.extend(std::env::split_paths(value).filter(|p| !p.as_os_str().is_empty()));
+                }
+                per_run = true;
+            }
+            "--custom-dirs-file" => {
+                if let Some(value) = args.next()
+                    && !value.is_empty()
+                {
+                    custom_dir_files.push(std::path::PathBuf::from(value));
+                }
+                per_run = true;
+            }
+            s if s.starts_with("--custom-dirs-file=") => {
+                if let Some(value) = s.strip_prefix("--custom-dirs-file=")
+                    && !value.is_empty()
+                {
+                    custom_dir_files.push(std::path::PathBuf::from(value));
+                }
+                per_run = true;
+            }
             "--max-file-size" => {
                 max_file_size = Some(args.next());
                 per_run = true;
@@ -2164,13 +2197,18 @@ pub fn run() -> eframe::Result {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: solidcraft [--control PORT] [--sample] [--theme-file THEME.json] [--crash-log] [--safe-mode] [--new-instance] [--read-only] [--max-file-size SIZE] [--view model|sketch|sheet|render|animation] [--open-url solidcraft://workshop/...] [design.sc | part.step]"
+                    "usage: solidcraft [--control PORT] [--sample] [--theme-file THEME.json] [--custom-dirs PATHS] [--custom-dirs-file FILE] [--crash-log] [--safe-mode] [--new-instance] [--read-only] [--max-file-size SIZE] [--view model|sketch|sheet|render|animation] [--open-url solidcraft://workshop/...] [design.sc | part.step]"
                 );
                 return Ok(());
             }
             _ => files.push(a),
         }
     }
+    let custom_stack = solidcraft_engine::custom_dirs::resolve_default(custom_dir_files, custom_dir_paths);
+    for diag in &custom_stack.diagnostics {
+        log::warn!("custom_dirs: {}", diag.message);
+    }
+    let _ = solidcraft_engine::custom_dirs::configure_process_custom_dirs(custom_stack);
     // A start after a crash comes back to the crashed run's designs, not to the files and link the
     // first start was given (opening one may be what crashed it); with no record of them it opens
     // those files again. Safe mode, asked for, recovers nothing by itself.

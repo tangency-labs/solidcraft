@@ -86,6 +86,8 @@ pub struct Plugin {
     pub version: String,
     pub description: String,
     pub path: String,
+    /// Customization layer that provides this package, when discovered from a layer root.
+    pub origin: Option<solidcraft_engine::io::custom_dirs::LayerOrigin>,
     /// The package hash checked by `plugin.run`.
     pub approval: String,
     pub disabled: bool,
@@ -183,6 +185,7 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         version: version.to_string(),
         description: description.to_string(),
         path: String::new(),
+        origin: None,
         approval: String::new(),
         disabled: false,
         groups: Default::default(),
@@ -377,39 +380,83 @@ pub(crate) fn inventory_reads(dir: &Path) -> usize {
 
 /// Installed and inspected packages share one reader across Preferences, menus and ribbon slots.
 pub(crate) fn inventory<'a>(dir: Option<&Path>, inspected: impl Iterator<Item = &'a String>) -> (Vec<Plugin>, Vec<Skipped>) {
+    let roots: Vec<(solidcraft_engine::io::custom_dirs::LayerOrigin, std::path::PathBuf)> = dir
+        .map(|d| {
+            let root = d.parent().unwrap_or(d).to_string_lossy().into_owned();
+            vec![(
+                solidcraft_engine::io::custom_dirs::LayerOrigin {
+                    name: "User".to_string(),
+                    scope: solidcraft_engine::io::custom_dirs::LayerScope::User,
+                    source: solidcraft_engine::io::custom_dirs::LayerSource::User,
+                    writable: true,
+                    root,
+                },
+                d.to_path_buf(),
+            )]
+        })
+        .unwrap_or_default();
+    inventory_layers(&roots, inspected)
+}
+
+/// Multi-layer plugin discovery: scans `roots` in highest-to-lowest precedence order, tags each
+/// package with its [`solidcraft_engine::io::custom_dirs::LayerOrigin`], and lets higher-precedence
+/// layers win on duplicate plugin IDs (logging a warning for shadowed packages).
+pub(crate) fn inventory_layers<'a>(
+    roots: &[(solidcraft_engine::io::custom_dirs::LayerOrigin, std::path::PathBuf)],
+    inspected: impl Iterator<Item = &'a String>,
+) -> (Vec<Plugin>, Vec<Skipped>) {
     #[cfg(test)]
-    if let Some(dir) = dir {
-        *INVENTORY_READS.lock().unwrap().entry(dir.to_path_buf()).or_default() += 1;
+    for (_, dir) in roots {
+        *INVENTORY_READS.lock().unwrap().entry(dir.clone()).or_default() += 1;
     }
-    let mut packages = std::collections::BTreeMap::new();
+    let mut packages: std::collections::BTreeMap<String, (Plugin, bool)> = std::collections::BTreeMap::new();
     // Explicitly inspected packages win over installed folders with the same id, as in plugin.run.
-    let mut found = Vec::new();
     for path in inspected {
         let dir = Path::new(path);
         if let Some(folder) = dir.file_name().and_then(|f| f.to_str())
-            && let Ok(plugin) = read_plugin(dir, folder)
+            && let Ok((plugin, executable)) = read_plugin(dir, folder)
         {
-            found.push(plugin);
-        }
-    }
-    let (installed, skipped) = dir.map(scan_packages).unwrap_or_default();
-    for (plugin, executable) in found.into_iter().chain(installed) {
-        match packages.entry(plugin.id.clone()) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((plugin, executable));
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                // The Plugins menu previously ignored metadata-only packages before deduping.
-                // Retain them for Preferences without hiding an executable copy of that id.
-                if executable && !entry.get().1 {
+            match packages.entry(plugin.id.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert((plugin, executable));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if executable && !entry.get().1 {
+                        entry.insert((plugin, executable));
+                    }
                 }
             }
         }
     }
+    let mut all_skipped = Vec::new();
+    for (origin, dir) in roots {
+        let (installed, skipped) = scan_packages(dir);
+        all_skipped.extend(skipped);
+        for (mut plugin, executable) in installed {
+            plugin.origin = Some(origin.clone());
+            match packages.entry(plugin.id.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((plugin, executable));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if executable && !entry.get().1 {
+                        entry.insert((plugin, executable));
+                    } else if let Some(winner) = entry.get().0.origin.as_ref() {
+                        log::warn!(
+                            "plugins: duplicate plugin `{}` in layer `{}` shadowed by higher-precedence layer `{}`",
+                            plugin.id,
+                            origin.name,
+                            winner.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+    all_skipped.sort_by(|a, b| a.folder.cmp(&b.folder));
     let mut plugins: Vec<_> = packages.into_values().map(|(plugin, _)| plugin).collect();
     plugins.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    (plugins, skipped)
+    (plugins, all_skipped)
 }
 
 /// Exact integer controls retain all u64 ceilings, without a float slider conversion.
@@ -1095,7 +1142,8 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
     use crate::ui_kit;
     let mut on = enabled(app, &plugin.id);
     let was_on = on;
-    let offer = crate::plugin_updates::offered(app, plugin).map(|offer| offer.version.clone());
+    let read_only_layer = plugin.origin.as_ref().filter(|origin| !origin.writable);
+    let offer = if read_only_layer.is_some() { None } else { crate::plugin_updates::offered(app, plugin).map(|offer| offer.version.clone()) };
     let update_label = offer.as_ref().map(|version| tr!("plugin_update.button", version = version));
     let labels = ui_kit::PluginCardLabels {
         show_in_folder: solidcraft_ui_text::tr_label("Show in folder"),
@@ -1103,7 +1151,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         update: update_label.as_deref(),
     };
     let remove_label = tr!(app, "prefs.plugin_remove").to_owned();
-    let can_remove = !busy(app) && Path::new(&plugin.path) == dir.join(&plugin.id);
+    let can_remove = !busy(app) && read_only_layer.is_none() && Path::new(&plugin.path) == dir.join(&plugin.id);
     let card = ui
         .push_id(&plugin.id, |ui| {
             ui_kit::settings_plugin_card_with_actions(
@@ -1115,7 +1163,12 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
                     #[cfg(not(target_arch = "wasm32"))]
                     plugin_settings(app, ui, plugin, was_on);
                     ui.add_space(solidcraft_theme::Tokens::get().space_8);
-                    ui_kit::icon_label_button(ui, &remove_label, "delete", can_remove, false)
+                    let remove_btn = ui_kit::icon_label_button(ui, &remove_label, "delete", can_remove, false);
+                    if let Some(origin) = read_only_layer {
+                        remove_btn.on_disabled_hover_text(tr!("prefs.plugin_remove_read_only", layer = &origin.name))
+                    } else {
+                        remove_btn
+                    }
                 },
             )
         })
@@ -1126,6 +1179,13 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
     ui.add_space(solidcraft_theme::Tokens::get().space_2);
     let approved = approved_text(app, plugin);
     let t = solidcraft_theme::Tokens::get();
+    if let Some(origin) = read_only_layer {
+        let layer_text = tr!("prefs.plugin_layer_read_only", layer = &origin.name);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(t.space_12);
+            ui.label(RichText::new(layer_text).size(t.font_small).color(t.text_dim));
+        });
+    }
     ui.horizontal_wrapped(|ui| {
         ui.add_space(t.space_12);
         ui.label(RichText::new(approved).size(t.font_small).color(t.text_dim));

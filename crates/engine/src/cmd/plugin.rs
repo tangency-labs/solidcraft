@@ -419,22 +419,36 @@ pub(crate) fn shared_corners(positions: impl ExactSizeIterator<Item = [f64; 3]>,
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
-    // Discovery is inert; installed packages use the app's authority.
+    // Discovery is inert; installed packages across all active layers use the app's authority.
+    // Higher-precedence layers win on duplicate plugin IDs; shadowed copies log a warning.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(root) = s.plugin_state.plugins_dir()
-        && let Ok(folders) = std::fs::read_dir(root)
     {
-        for folder in folders.flatten().take(1024) {
-            let path = folder.path().to_string_lossy().into_owned();
-            if let Ok(package) = plugin::with_installed(s, &path, || plugin::read_package(&path)) {
-                s.plugin_state.register_discovered(package.manifest.id, path);
+        let mut seen_layers: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        for (origin, root) in s.plugin_state.plugin_roots() {
+            let Ok(folders) = std::fs::read_dir(&root) else { continue };
+            let mut entries: Vec<_> = folders.flatten().take(1024).collect();
+            entries.sort_by_key(|entry| entry.path());
+            for folder in entries {
+                let path = folder.path().to_string_lossy().into_owned();
+                if let Ok(package) = plugin::with_installed(s, &path, || plugin::read_package(&path)) {
+                    let id = package.manifest.id;
+                    if let Some(winner) = seen_layers.get(&id) {
+                        log::warn!(
+                            "plugin.list: duplicate plugin `{id}` in layer `{}` ({path}) shadowed by higher-precedence layer `{winner}`",
+                            origin.name
+                        );
+                        continue;
+                    }
+                    seen_layers.insert(id.clone(), origin.name.clone());
+                    s.plugin_state.register_discovered(id, path);
+                }
             }
         }
     }
     let mut plugins = Vec::new();
     for path in s.plugin_state.packages.values() {
-        // An installed plugin is listed whatever folders the caller may use: the plugins folder
-        // is the app's own (an inspected package elsewhere is read through the caller's scope).
+        // An installed plugin is listed whatever folders the caller may use: the plugins folders
+        // are the app's own (an inspected package elsewhere is read through the caller's scope).
         if let Ok(package) = plugin::with_installed(s, path, || plugin::read_package(path)) {
             let commands = package
                 .manifest
@@ -444,7 +458,8 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                     r.entries.iter().filter(|e| e.kind == plugin::EntryKind::Command).map(|e| format!("{}.{}", package.manifest.id, e.name)).collect()
                 })
                 .unwrap_or_default();
-            plugins.push(ListedPlugin { disabled: s.disabled_plugins.contains(&package.manifest.id), manifest: package.manifest, commands });
+            let origin = s.plugin_state.plugin_origin(path).as_ref().map(crate::schema::env::LayerOriginInfo::from);
+            plugins.push(ListedPlugin { disabled: s.disabled_plugins.contains(&package.manifest.id), manifest: package.manifest, commands, origin });
         }
     }
     serde_json::to_value(ListResult {
@@ -470,13 +485,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
     s.plugin_state.refresh_stored();
-    let installed = s.plugin_state.plugins_dir();
     let grants = s
         .plugin_state
         .grants
         .iter()
         .map(|(id, grants)| {
-            let folder = installed.as_ref().map(|dir| dir.join(id));
+            let folder = s.plugin_state.find_plugin_folder(id).map(|(_, path)| path);
             let status = match folder {
                 Some(folder) if folder.exists() => {
                     let folder = folder.to_string_lossy();
@@ -591,21 +605,30 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let start = std::time::Instant::now();
-        let root = s.plugin_state.plugins_dir().ok_or_else(|| bad("plugin.precompile", "no plugins folder configured"))?;
-        let folders = std::fs::read_dir(root).map_err(|_| bad("plugin.precompile", "unknown installed plugin"))?;
+        let roots = s.plugin_state.plugin_roots();
+        if roots.is_empty() {
+            return Err(bad("plugin.precompile", "no plugins folder configured"));
+        }
+        let mut seen_ids = std::collections::BTreeSet::new();
         let mut found = None;
-        for folder in folders.flatten().take(1024) {
-            let path = folder.path().to_string_lossy().into_owned();
-            if !plugin::is_installed_folder(s, &path) {
-                continue;
-            }
-            if let Ok(package) = plugin::with_installed(s, &path, || plugin::read_package(&path))
-                && (package.manifest.id == p.plugin || package.manifest.name == p.plugin)
-            {
-                if found.is_some() {
-                    return Err(bad("plugin.precompile", "ambiguous plugin name; use its id"));
+        for (_, root) in roots {
+            let Ok(folders) = std::fs::read_dir(&root) else { continue };
+            for folder in folders.flatten().take(1024) {
+                let path = folder.path().to_string_lossy().into_owned();
+                if !plugin::is_installed_folder(s, &path) {
+                    continue;
                 }
-                found = Some(package);
+                if let Ok(package) = plugin::with_installed(s, &path, || plugin::read_package(&path)) {
+                    if !seen_ids.insert(package.manifest.id.clone()) {
+                        continue;
+                    }
+                    if package.manifest.id == p.plugin || package.manifest.name == p.plugin {
+                        if found.is_some() {
+                            return Err(bad("plugin.precompile", "ambiguous plugin name; use its id"));
+                        }
+                        found = Some(package);
+                    }
+                }
             }
         }
         let package = found.ok_or_else(|| bad("plugin.precompile", "unknown installed plugin"))?;

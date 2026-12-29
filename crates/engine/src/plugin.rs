@@ -135,6 +135,9 @@ pub struct AppState {
     /// Where `plugin.install` writes and `plugin.list` looks; `None`: the per-user
     /// `plugins` folder ([`crate::recovery::data_dir`]).
     pub plugins_dir: Option<PathBuf>,
+    /// Resolved layered customization directories for this session (`None`: read process-wide or
+    /// environment stack on demand).
+    pub custom_dirs: Option<solidcraft_io::custom_dirs::LayerStack>,
     /// Folders the user allowed linked files to be read from (Preferences, General), set by the host
     /// and never by a design. A file an importer plugin reads for a link outside the design's own
     /// folder is read only from one of these.
@@ -250,6 +253,7 @@ impl AppState {
             && self.user.dialog_folders == other.user.dialog_folders
             && self.command_groups == other.command_groups
             && self.plugins_dir == other.plugins_dir
+            && self.custom_dirs == other.custom_dirs
             && self.storage_caller == other.storage_caller
             && self.user.user_settings_dir == other.user.user_settings_dir
             && self.user.user_storage_caller == other.user.user_storage_caller
@@ -263,12 +267,79 @@ impl AppState {
         self.plugins_dir.clone().or_else(|| crate::recovery::data_dir().map(|p| p.join("plugins")))
     }
 
+    /// The active customization directory stack for this session.
+    pub fn layer_stack(&self) -> solidcraft_io::custom_dirs::LayerStack {
+        if let Some(stack) = &self.custom_dirs {
+            return stack.clone();
+        }
+        if let Some(stack) = crate::custom_dirs::process_custom_dirs() {
+            return stack;
+        }
+        crate::custom_dirs::resolve_default(Vec::new(), Vec::new())
+    }
+
+    /// Ordered plugin directories across all active customization layers (highest precedence
+    /// first), ending with the writable per-user plugins folder ([`Self::plugins_dir`]).
+    pub fn plugin_roots(&self) -> Vec<(solidcraft_io::custom_dirs::LayerOrigin, PathBuf)> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Vec::new()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use solidcraft_io::custom_dirs::{LayerOrigin, LayerScope, LayerSource, Slot};
+            let mut roots: Vec<(LayerOrigin, PathBuf)> =
+                self.layer_stack().slot_dirs(Slot::Plugins).into_iter().filter(|(origin, _)| !origin.writable).collect();
+            if let Some(user_plugins) = self.plugins_dir() {
+                let user_canon = std::fs::canonicalize(&user_plugins).ok();
+                let already = roots.iter_mut().find(|(_, existing)| {
+                    *existing == user_plugins || user_canon.as_ref().is_some_and(|uc| std::fs::canonicalize(existing).ok().as_ref() == Some(uc))
+                });
+                if let Some((origin, _)) = already {
+                    origin.writable = true;
+                } else {
+                    let user_root = user_plugins.parent().unwrap_or(&user_plugins).to_string_lossy().into_owned();
+                    roots.push((
+                        LayerOrigin { name: "User".to_string(), scope: LayerScope::User, source: LayerSource::User, writable: true, root: user_root },
+                        user_plugins,
+                    ));
+                }
+            }
+            roots
+        }
+    }
+
+    /// Find the highest-precedence installed package folder for plugin `id` across all active
+    /// plugin roots.
+    pub fn find_plugin_folder(&self, id: &str) -> Option<(solidcraft_io::custom_dirs::LayerOrigin, PathBuf)> {
+        if !valid_id(id) {
+            return None;
+        }
+        self.plugin_roots().into_iter().find_map(|(origin, root)| {
+            let folder = root.join(id);
+            folder.is_dir().then_some((origin, folder))
+        })
+    }
+
+    /// Return the customization layer origin of a package `folder` if its parent is one of the
+    /// active plugin roots.
+    pub fn plugin_origin(&self, folder: &str) -> Option<solidcraft_io::custom_dirs::LayerOrigin> {
+        let parent = Path::new(folder).parent()?;
+        let parent_canon = std::fs::canonicalize(parent).ok();
+        self.plugin_roots().into_iter().find_map(|(origin, root)| {
+            let matches = parent == root.as_path() || parent_canon.as_ref().is_some_and(|pc| std::fs::canonicalize(&root).ok().as_ref() == Some(pc));
+            matches.then_some(origin)
+        })
+    }
+
     /// A new session's plugin state: the process's plugins folder ([`configure_process_plugins`]),
-    /// and when the process keeps grants between runs, one that reads and writes its grant store.
+    /// customization layers ([`crate::custom_dirs::configure_process_custom_dirs`]), and when the
+    /// process keeps grants between runs, one that reads and writes its grant store.
     pub fn for_process() -> Self {
+        let custom_dirs = crate::custom_dirs::process_custom_dirs();
         match PROCESS_PLUGINS.get() {
-            Some((plugins, keep)) => Self { plugins_dir: plugins.clone(), stored: keep.then(Default::default), ..Default::default() },
-            None => Self::default(),
+            Some((plugins, keep)) => Self { plugins_dir: plugins.clone(), custom_dirs, stored: keep.then(Default::default), ..Default::default() },
+            None => Self { custom_dirs, ..Default::default() },
         }
     }
 
@@ -717,11 +788,10 @@ pub fn open_screen(session: &Session, path: &str, approval: &str) -> Result<Pack
     Ok(package)
 }
 
-/// Whether `folder` is an installed package in the app's own plugins folder (`{plugins}/<id>`).
+/// Whether `folder` is an installed package in any active plugin root (`{layer}/plugins/<id>`).
 pub fn is_installed_folder(session: &Session, folder: &str) -> bool {
     let path = Path::new(folder);
-    session.plugin_state.plugins_dir().is_some_and(|root| path.parent() == Some(root.as_path()))
-        && path.file_name().and_then(|n| n.to_str()).is_some_and(valid_id)
+    path.file_name().and_then(|n| n.to_str()).is_some_and(valid_id) && session.plugin_state.plugin_origin(folder).is_some()
 }
 
 /// Reads an installed package with the app's authority, whatever the caller's file scope: a
