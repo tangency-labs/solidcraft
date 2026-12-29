@@ -770,6 +770,94 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     assert_eq!((order[slide - 1].as_str(), order[slide + 1].as_str()), ("Joints", "Origin"), "{order:?}");
 }
 
+/// #38107: a subassembly's Joints row has an eye, as the design's has: it hides the joints the
+/// subassembly owns and no other, keeps each joint's own eye, and is one undo step. The design's
+/// Joints folder still hides them all, and says so at the subassembly's eye.
+#[test]
+fn a_subassemblys_joints_row_has_an_eye_for_its_own_joints() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    let part = |run: &mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value, inside: serde_json::Value, name: &str, x: i32| {
+        run("component.activate", json!({"component": inside}));
+        run("component.create", json!({"name": name}));
+        run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]}));
+        run("component.activate", json!({"component": "root"}));
+    };
+    let s = run("component.create", json!({"name": "S"}));
+    let (component, placed) = (s["component"].as_u64().unwrap(), s["occurrence"].as_u64().unwrap());
+    for (name, x) in [("P", 0), ("Q", 30), ("R", 60)] {
+        part(&mut run, json!(component), name, x);
+    }
+    part(&mut run, json!("root"), "Base", 90);
+    for (name, a, at, b, to) in [
+        ("Slide", "P:1", [10, 10, 10], "Q:1", [40, 10, 0]),
+        ("Pin", "P:1", [10, 0, 5], "R:1", [70, 0, 5]),
+        ("Bolt", "Base:1", [100, 20, 5], "P:1", [10, 20, 5]),
+    ] {
+        run("joint.create", json!({"type": "rigid", "name": name, "a": {"occurrence": a, "face": at}, "b": {"occurrence": b, "face": to}}));
+    }
+    let [slide, pin, bolt] = ["Slide", "Pin", "Bolt"].map(|n| id(&h, n));
+    let folder = format!("o:{placed}/joints");
+    // The same row, reached as a user does: S open, its Joints row the lower of the two.
+    crate::browser::reveal_joint(&mut h.app, slide);
+    h.frames(3);
+    let eye = |h: &Harness| {
+        let rows: Vec<_> = crate::browser::drawn_rows().into_iter().filter(|r| r.0 == "Joints").map(|r| r.1.center().y).collect();
+        assert_eq!(rows.len(), 2, "the design's Joints row and S's");
+        let at = crate::scenario::handle_at("eye:Joints").expect("the lower row has an eye");
+        assert_eq!(at.y, rows[1], "the eye is S's");
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 3);
+        at
+    };
+    let shown = |h: &Harness| drawn(h).into_iter().map(|(j, _)| j).collect::<Vec<_>>();
+    assert_eq!(shown(&h), [slide, pin, bolt]);
+
+    click(&mut h, "eye:Pin");
+    let steps = h.app.session.undo.len();
+    let at = eye(&h);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.folder_hidden(&folder));
+    assert_eq!(shown(&h), [bolt], "S's joints are hidden, the design's stays");
+    assert!([slide, pin, bolt].iter().all(|j| h.app.session.joint_drawn(*j) == (*j == bolt)), "the engine says the same");
+    assert!(h.app.session.joint_visible(slide) && !h.app.session.joint_visible(pin), "each joint keeps its own eye");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [slide, bolt]);
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [bolt]);
+    let at = eye(&h);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [slide, bolt], "shown again, with Pin still off");
+
+    // A named origin on S goes with S's folder, and its row, in the design's folder, says so.
+    h.app.run("component.activate", json!({"component": component})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 40, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("joint.origin", json!({"occurrence": "S:1", "face": [10, 50, 10], "name": "Tip"})).unwrap();
+    assert_eq!(h.app.session.doc.assembly.origins[0].origin.occurrence, placed, "on S itself");
+    h.frames(3);
+    let tip = |h: &Harness| (crate::dialogs_assembly::origin_drawn(&h.app.session, "Tip"), h.app.session.joint_origin_folders_shown("Tip"));
+    assert_eq!(tip(&h), (true, true));
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": false})).unwrap();
+    assert_eq!(tip(&h), (false, false));
+    assert!(h.app.session.joint_origin_visible("Tip"), "its own eye stays on");
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": true})).unwrap();
+
+    // The design's folder hides S's joints too, whatever S's eye says, and showing every joint
+    // brings S's folder back.
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/joints"], "visible": false})).unwrap();
+    assert!(shown(&h).is_empty() && !h.app.session.folder_hidden(&folder));
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": false})).unwrap();
+    h.app.run("browser.visibility", json!({"folder": "joints", "visible": true})).unwrap();
+    assert_eq!(shown(&h), [slide, pin, bolt]);
+}
+
 /// An assembly in an assembly: each placement lists only the joints of the assembly it is placed
 /// in, one level up. XY, between X and Y inside A2 (inside A1), is A2's: X and Y list it. Bolt,
 /// from the design's C to X, is the design's: it attaches A1, and neither A2 nor X lists it.

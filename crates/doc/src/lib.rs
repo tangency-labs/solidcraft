@@ -425,7 +425,7 @@ pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, part_frame, solved_shape};
-pub use eval::{patch_names_kept, surface_edge_names};
+pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use eval::{sheet_walls, sheet_walls_in_use};
