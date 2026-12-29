@@ -122,6 +122,35 @@ fn a_pasted_split_gives_the_name_to_the_piece_its_original_does() {
     }
 }
 
+/// A pasted split reads the names of its pieces as its original does, by the faces' numbers in one
+/// from a long design saved by 0.74.0 (#42797). So does a cut pasted with the body it cut (#40688); one
+/// pasted alone chooses its pieces anew.
+#[test]
+fn a_pasted_split_reads_its_pieces_names_as_its_original_does() {
+    let mut s = Session::default();
+    bar(&mut s);
+    split_bar(&mut s);
+    slot(&mut s, "Body1");
+    for name in ["Split", "Later"] {
+        let id = s.doc.find_feature(name).unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().numbered_piece_order = true;
+    }
+    let all: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    let copy = copy_features(&mut s, &all, 90.0);
+    let marked = |name: &String| s.doc.find_feature(name).unwrap().numbered_piece_order;
+    assert_eq!(copy.iter().map(marked).collect::<Vec<_>>(), [false, true, true]);
+
+    let mut s = Session::default();
+    bar(&mut s);
+    let cut = json!({"length": 1, "width": 30, "height": 30, "corner": [17, -10, -10], "operation": "cut", "targets": ["Body1"], "name": "Part cut"});
+    let id = run(&mut s, "solid.box", cut)["feature"].as_u64().unwrap();
+    s.doc_mut().feature_mut(id).unwrap().numbered_piece_order = true;
+    run(&mut s, "timeline.copy", json!({"features": ["Part cut"]}));
+    let alone = run(&mut s, "timeline.paste", json!({"translate": [-15, 0, 0]}));
+    let alone = s.doc.find_feature(alone["pasted"][0]["name"].as_str().unwrap()).unwrap();
+    assert!(!alone.numbered_piece_order);
+}
+
 /// A split pasted back onto the body it cut, once the original is deleted, is the split it was.
 #[test]
 fn a_split_pasted_onto_the_body_it_was_cut_from_is_the_split_it_was() {

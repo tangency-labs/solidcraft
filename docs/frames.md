@@ -341,6 +341,9 @@ ends are fitted where they meet this frame's tubes or, with Fit Ends to Earlier 
 A tube of this kind that ends on one of the frame's sketch tubes, or where sketch tubes end, is fitted
 to it, not mitred, whether or not Fit Ends is ticked; when two of them end at such a point, the second
 is fitted to the sketch tubes and the first.
+The same goes for tubes of this kind that end on the middle of one of their own kind: two posts of a
+3D sketch on either side of a rail both end at it. A corner override naming the two still joins them to
+each other.
 
 In the dialog a point-to-point tube is one **Path** row ("Tube n: a → b"). A first point waits with the
 prompt "Pick the second point" and is not a row yet.
@@ -369,6 +372,12 @@ at a sketch point lying at the crossing, also where another tube ends there) has
 **Gap** only: its first member stays whole (with Flip, the other tube of the pair does). Its type is
 ignored; its gap stands the pieces' ends off the tube that stays whole. Edit Feature lists an
 override of a crossing with no sketch point as a Crossing row with a bin; it still applies.
+
+Tubes are split only where they are in line. Where tubes sit at different heights off the sketch plane (groups
+with different offsets, or a **Rotate** move), a tube that the one staying whole doesn't cover from side to side
+is not split: where the two overlap it stays one tube with a notch, and where they are clear of each other
+it is left whole. **Flip** then notches the other tube, and the gap is ignored: a notch is never welded. The
+rectangle round each section is what counts, so round tubes go by their full width.
 
 Each piece is a tube of its own. The first piece keeps its line's name; a later piece is named
 `<line's name> · <crossing tube's name>`. Piece names are pinned like line names, so renaming a piece

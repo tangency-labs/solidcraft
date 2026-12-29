@@ -1,1 +1,0 @@
-offset: moving a face of a surface body whose fillet or chamfer cannot go back without its trim leaking past another rail is refused instead of silently deleting unrelated sheets (#40113)

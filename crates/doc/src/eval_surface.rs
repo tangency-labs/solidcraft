@@ -2,6 +2,7 @@
 //! Revolve, Sweep and Loft, Offset, Ruled, Untrim, Unstitch and Reverse Normal (kernel `surfaces`,
 //! `surface_offset`, `surface_ruled`, `surface_untrim`).
 
+use super::edge_picks::{Doubts, Held, Redefined, followed, kept_at};
 use super::*;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
 use cad_values::Seg2;
@@ -126,7 +127,7 @@ pub(super) fn eval(
     sides: &SeamSides,
 ) -> Result<()> {
     match &f.kind {
-        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, body, edges, crown, continuity, points, shown_pick } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
@@ -138,14 +139,9 @@ pub(super) fn eval(
                     }
                 }
                 for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
-                    let (at, p) = found.and_then(|at| Some((at, ss.profiles_3d.get(at)?))).ok_or_else(|| {
-                        DocError::Invalid(if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i)) {
-                            format!("a 3D loop of this patch is no longer in sketch `{}`: edit the patch and pick its boundary again", ss.name)
-                        } else {
-                            format!("sketch {sk} has no 3D profile {i}")
-                        })
-                    })?;
-                    if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i) && crate::patch_loop_mostly_new(ss, l, at)) {
+                    let named = loops_3d.get(k).filter(|l| l.names(ss.feature, *i));
+                    let (at, p) = found.and_then(|at| Some((at, ss.profiles_3d.get(at)?))).ok_or_else(|| no_planar_loop(ss, *i, named))?;
+                    if named.is_some_and(|l| crate::patch_loop_mostly_new(ss, l, at)) {
                         append_warning(
                             warning,
                             format!(
@@ -156,21 +152,24 @@ pub(super) fn eval(
                     }
                     made.push(kernel::patch_region(&p.plane, &p.region)?);
                 }
+                made.extend(loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)?);
             }
             if !edges.is_empty() {
                 // A design may carry an order the fill does not build yet: refused, not built lower.
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
-                made.push(from_shown(doc, st, f, *shown_pick, |st| {
+                let (patch, report) = from_shown(doc, st, f, *shown_pick, |st| {
                     let i = body_at(st, body, &crate::plain(edges))?;
                     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                     // The picks where their edges are now (#33103): the loop's, then the edges
                     // with a continuity of their own.
                     let on = patch_pick_bodies(st, i);
-                    let (loop_names, own_names) = f.edge_names.split_at(edges.len().min(f.edge_names.len()));
                     let own: Vec<crate::Position> = continuity.edges.iter().map(|e| e.edge).collect();
-                    let (edges, own) = (followed(&on, loop_names, edges), followed(&on, own_names, &own));
+                    let mut doubts = Doubts::default();
+                    let (held, own_held) = (Held::of(f, 0, edges.len()), Held::of(f, edges.len(), own.len()));
+                    let (edges, own) = (followed(&on, held, edges, &mut doubts)?, followed(&on, own_held, &own, &mut doubts)?);
+                    doubts.say(warning);
                     let spec = kernel::PatchSpec {
                         continuity: continuity.all,
                         edges: continuity.edges.iter().zip(own).map(|(e, at)| (at, e.g)).collect(),
@@ -182,7 +181,9 @@ pub(super) fn eval(
                     let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
                     Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
-                })?);
+                })?;
+                note_past_loop(warning, "patch", &report);
+                made.push(patch);
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
@@ -226,7 +227,21 @@ pub(super) fn eval(
                         (false, true) => kernel::stitch_sheets_at_requested_tolerance(bodies, tol),
                         (false, false) => kernel::stitch_at_requested_tolerance(bodies, tol),
                     })?;
-                (sewn, kernel::stitch_distance(&refs, tol))
+                let distance = kernel::stitch_distance(&refs, tol);
+                // The kernel's history is over the bodies in this order, each as it was sewn, so a
+                // face keeps the name it had on its own body (#20633).
+                let sources: Vec<Traced> = idx
+                    .iter()
+                    .zip(placed)
+                    .filter_map(|(&i, p)| {
+                        let kept = st.bodies.get(i)?.traced();
+                        Some(match p {
+                            Some(moved) => Traced::step(moved, &[&kept]),
+                            None => kept,
+                        })
+                    })
+                    .collect();
+                (Traced::step(sewn, &sources.iter().collect::<Vec<_>>()), distance)
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -255,12 +270,12 @@ pub(super) fn eval(
                 }
                 None => (mb.name, mb.feature),
             };
-            let open = sewn.open_edge_count()?;
+            let open = sewn.body.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
-                note_shared_edges(&sewn, distance, warning)?;
+                note_shared_edges(&sewn.body, distance, warning)?;
             }
-            let mut out = ModelBody::new(name, sewn, creator);
+            let mut out = ModelBody::traced_new(name, sewn, creator);
             // Sewn closed, the result is a solid unless the Stitch keeps it a surface body.
             out.sheet = *stays_surface;
             out.component = mb.component;
@@ -709,10 +724,12 @@ pub(super) fn eval(
             let saved_in = |b: &ModelBody| -> Result<Option<crate::Mat>> { if *picks_on_bodies { Ok(None) } else { from_feature(b) } };
             let into_sheet = saved_in(&mb)?;
             // The picks where their edges are now (#37145).
+            let mut doubts = Doubts::default();
             let edges: Vec<Vec3> = match into_sheet {
                 Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
-                None => followed(&[&mb], &f.edge_names, edges),
+                None => followed(&[&mb], Held::of(f, 0, edges.len()), edges, &mut doubts)?,
             };
+            doubts.say(warning);
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let placed = shown_from(doc, &mb, &own, false)?;
@@ -953,8 +970,10 @@ pub(super) fn eval(
             if *omit_construction {
                 refuse_construction_network(doc, st, &[u.as_slice(), v.as_slice()])?;
             }
-            let us = network_sources(doc, vals, st, f, u, ("U", 0))?;
-            let vs = network_sources(doc, vals, st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()))?;
+            let mut doubts = Doubts::default();
+            let us = network_sources(doc, vals, st, f, u, ("U", 0), &mut doubts)?;
+            let vs = network_sources(doc, vals, st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()), &mut doubts)?;
+            doubts.say(warning);
             let (made, notes) = kernel::boundary_surface_noted(&network_curves(&us), &network_curves(&vs))?;
             for note in &notes {
                 append_warning(warning, boundary_notice(note));
@@ -974,39 +993,68 @@ pub(super) fn eval(
                 }
                 return Ok(());
             }
-            let name = new_name(st, f, 0);
-            st.bodies.push(ModelBody::new(name, made, f.id));
+            // Its face named by its place from history, so a sketch on a flat one keeps it. One saved
+            // before that (`Feature::network_face_history`) is named from geometry, as its stored
+            // names mean.
+            if f.network_face_history {
+                push_sheet(st, f, numbered(made));
+            } else {
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::new(name, made, f.id));
+            }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
+            let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
             if edges.is_empty() {
                 return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
             }
             // Picked by a point on the face; without picks, the body's first face.
             let picked: Vec<cad_values::Vec3> = if faces.is_empty() {
                 let faces = mb.body.faces(mb.body.size() * 1e-2)?;
-                vec![faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid]
+                let first = faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid;
+                // Among several faces a point inside the first: its centroid may lie in a hole
+                // that another face fills. A match saved before goes by the centroid, as it did.
+                let inside = if *keep_other_faces && faces.len() > 1 { mb.body.point_inside_face(0) } else { Ok(first) };
+                vec![match inside {
+                    Ok(p) => p,
+                    Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                    Err(_) => first,
+                }]
             } else {
                 crate::plain(faces)
             };
+            // Read the target where it is shown from `body`, taking its saved edge picks with it
+            // (#36313).
+            let placed = shown_from(doc, &mb, &own, false)?;
+            let (tb, edge_points) = match &placed {
+                Some(m) => (st.body_in_frame(&own, m)?.body, edges.iter().map(|p| crate::apply_point(m, p.0)).collect::<Vec<_>>()),
+                None => (own.body.clone(), crate::plain(edges)),
+            };
             // A trim at the kept side the match could not keep is named in the warning: the face
-            // is rebuilt without it, as before such trims were carried (#34302).
-            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
-            if let Some(trims) = trims {
-                append_warning(warning, trims);
+            // is rebuilt without it, as before such trims were carried (#34302). So is a face of
+            // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, *order, *turned_side, *keep_other_faces)?;
+            if let Some(lost) = lost {
+                append_warning(warning, lost);
             }
-            // The result is the rebuilt face alone: a body of several faces loses the others.
-            let lost = mb.body.face_count().saturating_sub(made.face_count());
-            if lost > 0 {
-                append_warning(warning, format!("Match keeps only the face it rebuilds: `{body}` loses its other faces ({lost})."));
+            // A match saved before the other faces were kept still gives the rebuilt face alone.
+            let gone = mb.body.face_count().saturating_sub(made.face_count());
+            if !*keep_other_faces && gone > 0 {
+                append_warning(
+                    warning,
+                    format!(
+                        "Match keeps only the face it rebuilds, as matches saved by earlier versions do: `{body}` loses its other faces ({gone}). To keep them, make the match again, or edit it with `keep_other_faces: true` in a script. An Edit Face made on the rebuilt face may then have to be made again."
+                    ),
+                );
             }
             // A match rebuilds the face in place: the body keeps its name, and whatever meets it
-            // downstream still finds it.
+            // downstream still finds it. Sewn to the sheet's other faces it may close them (matched
+            // onto the sheet's own rim): still a surface body, no solid until Stitch makes it one.
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = ModelBody { sheet: mb.sheet, ..ModelBody::new(mb.name, made, mb.feature) };
+                *slot = ModelBody { sheet: mb.sheet || !made.is_surface(), ..ModelBody::new(mb.name, made, mb.feature) };
             }
             Ok(())
         }
@@ -1206,10 +1254,9 @@ pub(super) fn eval(
                 for (k, (region, corner)) in regions.chunks(1).zip(corners.chunks(1)).enumerate() {
                     each.push(walls(region, corner).map_err(|e| super::refused_draft(e, None, k, &regions))?);
                 }
-                let travel = ss.plane.normal() * reach.signum();
-                if let Some(note) =
-                    super::taper_short_note(&each, ss.plane.offset(off).origin, travel, taper, super::TaperReach::Distance(reach.abs()))
-                {
+                let drafted = super::DraftedProfiles { ss: &ss, regions: &regions, closed: &[], corner: extent.corner };
+                let distance = super::TaperReach::Distance(reach.abs());
+                for note in drafted.short_notes(&each, &ss.plane.offset(off), reach.signum(), taper, distance) {
                     append_warning(warning, note);
                 }
                 let body = match <[Body; 1]>::try_from(each) {
@@ -2204,9 +2251,9 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) {
 }
 
 /// A surface the feature built whose faces have no role of their own (a Patch, a Boundary Surface
-/// through a loop): each face named by its place in it (`face:<k>`), the name geometry gives a
-/// face that lies on no other body, but from exact history, so a sketch on a flat one finds it
-/// again when the surface is rebuilt (#5054).
+/// through a loop or a curve network): each face named by its place in it (`face:<k>`), the name
+/// geometry gives a face that lies on no other body, but from exact history, so a sketch on a flat
+/// one finds it again when the surface is rebuilt (#5054).
 fn numbered(body: kernel::Body) -> crate::lineage::Traced {
     let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
     crate::lineage::Traced::made(body, Some(roles))
@@ -2284,6 +2331,57 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
     }
 }
 
+/// Why a Patch finds no planar 3D loop `i` of `ss`, saved with the curves `named` or by its index
+/// alone: there is none, its curves are gone, or it lies in no plane (a planar loop bent since it was
+/// picked, which is not patched unasked).
+fn no_planar_loop(ss: &SolvedSketch, i: usize, named: Option<&crate::Loop3d>) -> DocError {
+    let loops = ss.closed_3d_loops();
+    let bent = match named {
+        Some(l) => loops.made_of(&l.curves).is_some_and(|(_, l)| matches!(l, solidcraft_sketch::ClosedLoop3D::Spatial(_))),
+        None => loops.get(i).is_some(),
+    };
+    DocError::Invalid(if bent {
+        format!("sketch {} has no 3D profile {i} that lies in a plane any more: pick the patch's loop again with `profiles_3d`", ss.feature)
+    } else if named.is_some() {
+        format!("a 3D loop of this patch is no longer in sketch `{}`: edit the patch and pick its boundary again", ss.name)
+    } else {
+        format!("sketch {} has no 3D profile {i}", ss.feature)
+    })
+}
+
+/// The patches of the closed 3D loops of `ss` made of the curves `loops` lists (`spatial_loops` of a
+/// Patch, #34059): each one fitted face whose edges are the loop's curves, read in the frame of
+/// component `component`, each exact as a path through 3D sketch curves reads it, its middle filled
+/// by `crown` as a fitted patch on edges is (a loop moved into a plane since it was picked gives
+/// that plane). Refused by name when a loop's curves no longer close a loop of their own, or
+/// close one that uses only part of them (two that cross in a plane).
+fn loop_3d_patches(doc: &Document, ss: &SolvedSketch, component: u64, loops: &[Vec<String>], crown: f64) -> Result<Vec<kernel::Body>> {
+    if loops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let listed = ss.closed_3d_loops();
+    let mapped = path_in_frame(doc, ss, component)?;
+    loops
+        .iter()
+        .map(|ids| {
+            let refused = |why: &str| {
+                DocError::Invalid(format!(
+                    "{} has no closed 3D loop of the curves {} any more ({why}): pick the patch's loop again with `profiles_3d`",
+                    ss.name,
+                    ids.join(", ")
+                ))
+            };
+            let (_, found) = listed.made_of(ids).ok_or_else(|| refused("one is gone, another curve joins them, or they cross"))?;
+            if !found.whole() {
+                return Err(refused("they cross"));
+            }
+            let path = path_points(&curves_in(&mapped, found.curves()), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+                .ok_or_else(|| DocError::Invalid("a 3D loop needs a 3D sketch curve".into()))?;
+            Ok(kernel::patch_path(&path, crown)?)
+        })
+        .collect()
+}
+
 /// `b` carries on from the end of `a` along the same line or the same circle.
 fn carries_on(a: &Seg2, b: &Seg2) -> bool {
     match (a, b) {
@@ -2309,76 +2407,74 @@ fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
     st.bodies.get(first).into_iter().chain(others).collect()
 }
 
-/// Points on the edges picked at `picks`, where the edges are now (#33103). A pick whose edge
-/// was named when it was picked (`names`, one a pick, empty for none) is that edge wherever a
-/// change before the feature has moved it: the pick itself while it still lies on the edge and
-/// off its ends, else the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
-/// point it was, and the edge nearest that, as before names were kept.
-fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
-    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::name_lookup::locate_edge_off_corners(b, name, at).ok());
-    picks.iter().enumerate().map(|(i, p)| names.get(i).filter(|n| !n.is_empty()).and_then(|n| now(n, p.0)).unwrap_or(p.0)).collect()
-}
-
-/// The picks of an extension of `sheet`, the model before it, where their edges are now
-/// (`names`, its `Feature::edge_names`), as evaluating it finds them: what its Edit window shows.
-pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[crate::Position]) -> Vec<crate::Position> {
-    followed(&[sheet], names, picks).into_iter().map(crate::Position).collect()
-}
-
-/// The names of the edges of `bodies` picked at `picks`, one a pick: empty for a pick that lies
-/// on no edge with a name that finds it again.
-fn names_at(bodies: &[&ModelBody], picks: &[crate::Position]) -> Vec<String> {
-    let named = |b: &&ModelBody, at: Vec3| {
-        let name = crate::naming::edge_names_at(b, &[at]).pop().filter(|n| !n.is_empty())?;
-        crate::name_lookup::locate_edge(b, &name, at).is_ok_and(|hit| hit.on_point).then_some(name)
-    };
-    picks.iter().map(|p| bodies.iter().find_map(|b| named(b, p.0)).unwrap_or_default()).collect()
-}
-
-/// The names a patch on a loop of edges, a boundary surface through edges or an extension keeps of the edges
-/// picked for it in `st` (the model before it), so they are found again when a change before it
-/// moves them (#33103; `Feature::edge_names`). A patch: its loop's edges, then the edges with a
+/// What a patch on a loop of edges, a boundary surface through edges or an extension keeps of the
+/// edges picked for it in `st` (the model before it), so they are found again when a change before
+/// it moves them (#33103): where each is (`Feature::edge_refs`, #37158) and its name
+/// (`Feature::edge_names`), one of each a pick. A patch: its loop's edges, then the edges with a
 /// continuity of their own. A boundary surface: the edges of its U curves, then of its V curves.
-/// `component` and `exact_box_pick` are the feature's. Empty for every other kind, and where no pick has a name.
-pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind, exact_box_pick: bool) -> Vec<String> {
+/// `component` and `exact_box_pick` are the feature's. `old` is the feature this one is made again from
+/// ([`Redefined`]). Both empty for every other kind, and where no pick has a name.
+pub fn surface_edge_picks(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    kind: &FeatureKind,
+    exact_box_pick: bool,
+    old: Option<&Feature>,
+) -> (Vec<EdgeRef>, Vec<String>) {
     // On the body a saved patch finds by its picks, as it is built.
     let saved = exact_box_pick.then(|| ModelState { exact_box_pick, ..st.clone() });
     let st = saved.as_ref().unwrap_or(st);
-    let names = match kind {
+    let old = old.map(Redefined::of);
+    let mut kept = Vec::new();
+    // The next picks, given on `body` and looked for on the bodies `on`.
+    let mut keep = |on: &[&ModelBody], body: Option<&crate::BodyName>, picks: &[crate::Position]| {
+        let mut fresh = kept_at(on, picks);
+        if let Some(old) = &old {
+            old.keep(on, body, kept.len(), picks, &mut fresh);
+        }
+        kept.extend(fresh);
+    };
+    match kind {
         FeatureKind::Patch { body, edges, continuity, shown_pick, .. } if !edges.is_empty() => {
             // In the model the picks were made in, as the patch is built ([`from_shown`]).
             let shown = if *shown_pick { crate::eval::state_in_frame(doc, st, component).ok() } else { None };
             let st = shown.as_deref().unwrap_or(st);
-            let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return Vec::new() };
+            let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return Default::default() };
             let on = patch_pick_bodies(st, first);
             let own: Vec<crate::Position> = continuity.edges.iter().map(|e| e.edge).collect();
-            let mut names = names_at(&on, edges);
-            names.extend(names_at(&on, &own));
-            names
+            keep(&on, body.as_ref(), edges);
+            keep(&on, body.as_ref(), &own);
         }
-        FeatureKind::SurfaceNetwork { u, v, .. } => u
-            .iter()
-            .chain(v)
-            .flat_map(|c| match c.body.as_ref().and_then(|name| st.body(name)) {
-                Some(b) => names_at(&[b], &c.edges),
-                None => vec![String::new(); c.edges.len()],
-            })
-            .collect(),
+        FeatureKind::SurfaceNetwork { u, v, .. } => {
+            for c in u.iter().chain(v) {
+                let on = c.body.as_ref().and_then(|name| st.body(name));
+                keep(on.as_slice(), c.body.as_ref(), &c.edges);
+            }
+        }
         // Only picks kept on the sheet itself: older ones are in the component's frame (#32918).
-        FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } => st.body(body).map(|b| names_at(&[b], edges)).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+        FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } => keep(st.body(body).as_slice(), Some(body), edges),
+        _ => {}
+    }
+    picks_to_keep(kept)
 }
 
-/// The names a patch by edges keeps once `old` is redefined as `kind`, whose picks are named `fresh`
-/// where they lie now ([`surface_edge_names`]). A loop sent as it was saved is the loop the patch had
+/// What a patch by edges keeps of its picks once `old` is redefined as `kind`, whose picks have the places and
+/// names `fresh` where they lie now ([`surface_edge_picks`]). A loop sent as it was saved is the loop the patch had
 /// (#41739): its points are where the edges were when they were picked, and another edge may lie there
 /// by now. It is the whole list or nothing: one saved point alone may be a new pick of another edge.
-/// Each pick of such a loop has the name it had, while an edge of `st` (the model before the feature)
-/// still answers to it. An edge with a continuity of its own has the name of the loop's pick at its
-/// point, or the one it had there. Every other pick, and every other kind, has its `fresh` name.
-pub fn patch_names_kept(doc: &Document, st: &ModelState, component: u64, old: &Feature, kind: &FeatureKind, fresh: Vec<String>) -> Vec<String> {
+/// Each pick of such a loop has the name it had, and with it the place (#37158), while an edge of `st`
+/// (the model before the feature) still answers to the name. An edge with a continuity of its own has
+/// those of the loop's pick at its point, or the ones it had there. Every other pick, and every other
+/// kind, has its `fresh` ones, which a pick whose edge still lies there has kept already.
+pub fn patch_picks_kept(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    old: &Feature,
+    kind: &FeatureKind,
+    fresh: (Vec<EdgeRef>, Vec<String>),
+) -> (Vec<EdgeRef>, Vec<String>) {
     let (FeatureKind::Patch { body: was_on, edges: was, continuity: had, .. }, FeatureKind::Patch { body, edges, continuity, shown_pick, .. }) =
         (&old.kind, kind)
     else {
@@ -2394,21 +2490,21 @@ pub fn patch_names_kept(doc: &Document, st: &ModelState, component: u64, old: &F
     let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return fresh };
     let on = patch_pick_bodies(st, first);
     let found = |b: &ModelBody, name: &str, at: &crate::Position| !name.is_empty() && crate::naming::find_edge(b, name, at.0).is_ok();
-    let (loop_names, own_names) = old.edge_names.split_at(was.len().min(old.edge_names.len()));
     // A body named only now, that none of the loop's edges are on, is a new pick.
-    let on_first = |b: &&ModelBody| loop_names.iter().zip(was).any(|(name, at)| found(b, name, at));
+    let on_first = |b: &&ModelBody| old.edge_names.iter().zip(was).any(|(name, at)| found(b, name, at));
     if was_on != body && !on.first().is_some_and(on_first) {
         return fresh;
     }
-    let kept = |name: Option<&String>, at: &crate::Position| name.filter(|n| on.iter().any(|b| found(b, n, at))).cloned();
-    let anew = |k: usize| fresh.get(k).cloned().unwrap_or_default();
-    let mut names: Vec<String> = edges.iter().enumerate().map(|(k, at)| kept(loop_names.get(k), at).unwrap_or_else(|| anew(k))).collect();
+    // What the feature had of its pick `i`, the loop's picks first.
+    let kept = |i: usize, at: &crate::Position| old.edge_pick(i).filter(|(_, name)| on.iter().any(|b| found(b, name, at)));
+    let anew = |k: usize| (fresh.0.get(k).cloned().unwrap_or(EdgeRef::NONE), fresh.1.get(k).cloned().unwrap_or_default());
+    let mut picks: Vec<(EdgeRef, String)> = edges.iter().enumerate().map(|(k, at)| kept(k, at).unwrap_or_else(|| anew(k))).collect();
     for (k, e) in continuity.edges.iter().enumerate() {
-        let of_loop = || edges.iter().position(|at| same(at, &e.edge)).and_then(|i| kept(loop_names.get(i), &e.edge));
-        let of_own = || had.edges.iter().position(|w| same(&w.edge, &e.edge)).and_then(|i| kept(own_names.get(i), &e.edge));
-        names.push(of_loop().or_else(of_own).unwrap_or_else(|| anew(edges.len() + k)));
+        let of_loop = || edges.iter().position(|at| same(at, &e.edge)).and_then(|i| kept(i, &e.edge));
+        let of_own = || had.edges.iter().position(|w| same(&w.edge, &e.edge)).and_then(|i| kept(was.len() + i, &e.edge));
+        picks.push(of_loop().or_else(of_own).unwrap_or_else(|| anew(edges.len() + k)));
     }
-    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+    picks_to_keep(picks)
 }
 
 /// A network curve resolved: its label, its source, its continuity and its tangent strength.
@@ -2416,25 +2512,25 @@ type Resolved = (String, NetSource, kernel::Continuity, f64);
 
 /// The curves of one direction of a network, resolved: each one sketch chain, 3D sketch chain,
 /// edge chain or point, labelled `U1`, `U2`, … (with `dir` "U") for messages, with its
-/// continuity and its tangent strength (1 where none is given). `first_name` is where the names
-/// of this direction's picked edges begin in the feature's edge names ([`surface_edge_names`]).
+/// continuity and its tangent strength (1 where none is given). `first_pick` is where this
+/// direction's picked edges begin in what the feature keeps of them ([`surface_edge_picks`]).
 fn network_sources(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &Feature,
     list: &[crate::NetworkCurve],
-    (dir, first_name): (&str, usize),
+    (dir, first_pick): (&str, usize),
+    doubts: &mut Doubts,
 ) -> Result<Vec<Resolved>> {
     if list.len() > MAX_NETWORK_CURVES {
         return Err(DocError::Invalid(format!("at most {MAX_NETWORK_CURVES} curves each way")));
     }
     let mut out = Vec::with_capacity(list.len());
-    let mut next_name = first_name;
+    let mut next_pick = first_pick;
     for (k, c) in list.iter().enumerate() {
-        let names = f.edge_names.get(next_name..).unwrap_or_default();
-        let names = names.get(..c.edges.len().min(names.len())).unwrap_or_default();
-        next_name += c.edges.len();
+        let held = Held::of(f, next_pick, c.edges.len());
+        next_pick += c.edges.len();
         let label = format!("{dir}{}", k + 1);
         let given = [c.sketch.is_some() || !c.curves.is_empty(), c.body.is_some() || !c.edges.is_empty(), c.point.is_some()];
         if given.iter().filter(|g| **g).count() != 1 {
@@ -2447,7 +2543,7 @@ fn network_sources(
                 return Err(DocError::Invalid(format!("{label} needs points on the edges of {name}")));
             }
             let b = st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
-            NetSource::Edges(b.body.clone(), followed(&[b], names, &c.edges))
+            NetSource::Edges(b.body.clone(), followed(&[b], held, &c.edges, doubts)?)
         } else {
             let sk = c.sketch.ok_or_else(|| DocError::Invalid(format!("{label} needs the sketch its curves are in")))?;
             if c.curves.is_empty() || c.curves.len() > MAX_CHAIN_CURVES {
@@ -3040,7 +3136,7 @@ fn seam_that_does_not_fit(sewn: &kernel::Body, round: SeamBlend<'_>, seams: &[Ve
 
 /// `p` as a seam is named by it in a refusal: `[x, y, z]`, each to a thousandth of a mm, without a
 /// minus sign on a coordinate that rounds to zero.
-fn seam_point(p: Vec3) -> String {
+pub(super) fn seam_point(p: Vec3) -> String {
     let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
     format!("[{}, {}, {}]", mm(p.x), mm(p.y), mm(p.z))
 }
@@ -3180,8 +3276,27 @@ fn round_to_faces(
             sheet.body, solid.body
         ))
     };
+    /// Largest gap (mm) between a solid's face and a surface that `extend` may still bridge across
+    /// the solid's copied face (rounded dimensions and imported geometry), provided the round
+    /// itself lands on the solid's real face.
+    const MAX_SOLID_FACE_GAP_MM: f64 = 0.01;
+    let short_refusal = |gap: f64| {
+        let shown = if gap >= 0.001 { (gap * 1000.0).round() / 1000.0 } else { gap };
+        DocError::Invalid(format!(
+            "Surface Fillet and Chamfer: the face of `{}` ends {} mm before it reaches `{}`: a solid's face can't be extended to meet a \
+             surface. Close the gap between them first.",
+            solid.body,
+            super::show_mm(shown + 0.0),
+            sheet.body
+        ))
+    };
+    let max_gap = if extend { MAX_SOLID_FACE_GAP_MM } else { 0.0 };
     let keeps = [kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0)];
-    let (ts, tf, further) = kernel::mutual_trim_noted(&sb.body, &faces.body, keeps[0], keeps[1], extend, sides.take)?;
+    let (ts, tf, further, extended_second) =
+        match kernel::mutual_trim_extending_first(&sb.body, &faces.body, keeps[0], keeps[1], extend, max_gap, sides.take)? {
+            kernel::SecondTrim::Trimmed { a, b, further, extended_second } => (a, b, further, extended_second),
+            kernel::SecondTrim::Short { gap } => return Err(short_refusal(gap)),
+        };
     let left_short = further.iter().filter(|side| side.there == kernel::OtherThere::Cut).find_map(kernel::FurtherSide::note);
     sides.told(further);
     if let Some(why) = left_short.filter(|_| faces.body.face_count() > 1) {
@@ -3208,6 +3323,11 @@ fn round_to_faces(
         Err(e) if whole || stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
+    if let Some(gap) = extended_second
+        && !kernel::rounded_parts_land_on_faces(&rounded.body, sheet.point.0, solid.point.0, &tf.body, &faces.body)?
+    {
+        return Err(short_refusal(gap));
+    }
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
     let piece = rounded.then(piece);
     if trim == FilletTrim::None {
@@ -4380,7 +4500,7 @@ fn surface_loft_along_centerline(
     let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
     // A 3D sketch's curves as they are, not the polyline through their points (a centerline is
     // new to a surface loft, so no design main builds changes).
-    let path = super::centerline_segments(doc, st, line, f.component, start, true)?;
+    let path = super::centerline_segments(doc, st, line, f.component, start, super::SpaceCurves::Exact)?;
     let body = kernel::loft_sheet_along_centerline(&outlines, &path, homogeneous_spacing)?;
     let traced = crate::lineage::SectionRoles {
         sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
@@ -4393,7 +4513,7 @@ fn surface_loft_along_centerline(
 
 /// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
 /// input: it is passed on, never tried another way.
-fn stopped(e: &DocError) -> bool {
+pub(super) fn stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()
@@ -5410,6 +5530,42 @@ mod tests {
         kernel::failure::clear();
     }
 
+    /// A variable round of two edges that neither one blend after the other nor one blend of both
+    /// builds (#29650): the failure is the first blend's, in its words and with its code, though
+    /// the blend of both fails in the kernel after it.
+    #[test]
+    fn a_variable_round_of_two_edges_keeps_the_first_blends_failure() {
+        kernel::failure::clear();
+        let (body, picks) = thin_wall();
+        let start = Vec3::new(0.0, 0.0, 10.0);
+        let law = kernel::RadiusSpline::of_points(&[(0.0, 2.5), (1.0, 3.0)], false).unwrap();
+        let input = Traced::unnamed(body.clone());
+        let first = law_in_turns(input.clone(), &picks, start, &law, false, &mut None).expect_err("wider than the wall");
+        let code = super::super::feature_failure_code(&first);
+        assert!(code.is_some(), "{first}");
+        kernel::failure::clear();
+        assert!(law_in_one_blend(&body, &picks, start, &law, false).is_err(), "wider than the wall");
+        kernel::failure::clear();
+        let err = law_by_law(input, &picks, start, &law, false, &mut None).expect_err("wider than the wall");
+        assert_eq!(err.to_string(), first.to_string());
+        assert_eq!(super::super::feature_failure_code(&err), code, "{err}");
+        kernel::failure::clear();
+    }
+
+    /// Where both build, two edges that don't meet come to the same body in one blend as one after
+    /// the other (#29650): the same volume and faces, each edge with its own whole law.
+    #[test]
+    fn a_variable_round_of_two_edges_in_one_blend_is_the_one_in_turns() {
+        let (body, picks) = thin_wall();
+        let start = Vec3::new(0.0, 0.0, 10.0);
+        let law = kernel::RadiusSpline::of_points(&[(0.0, 0.3), (1.0, 0.6)], false).unwrap();
+        let (turns, _) = law_in_turns(Traced::unnamed(body.clone()), &picks, start, &law, false, &mut None).unwrap();
+        let one = law_in_one_blend(&body, &picks, start, &law, false).unwrap().expect("two chains");
+        let volume = |b: &kernel::Body| kernel::measure(b).unwrap().volume;
+        assert!((volume(&one) - volume(&turns)).abs() < 1e-9, "{} against {}", volume(&one), volume(&turns));
+        assert_eq!(one.face_count(), turns.face_count());
+    }
+
     /// Lines drawn over two chords of a spline known only by points keep their corner: the spline
     /// is no part of the section. Picked itself, by curve or as a profile, its joints are none.
     #[test]
@@ -5439,6 +5595,7 @@ mod tests {
             profiles: solidcraft_sketch::find_profiles(sketch),
             profiles_3d: Vec::new(),
             ends: Default::default(),
+            guessed_side_names: false,
         };
         let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
             let curves = curves.iter().map(|c| c.to_string()).collect();
