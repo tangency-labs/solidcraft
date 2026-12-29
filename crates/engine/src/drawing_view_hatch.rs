@@ -358,13 +358,12 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
     Vec2::new(x, y)
 }
 
-/// `region` with each curved loop followed to within [`FLATTEN_MM`] by straight sides.
-/// Canonical full-circle holes are preserved as exact single-turn circles whenever their
-/// bounding box is clear of every curved segment of `region.outer` (padded by [`FLATTEN_MM`]),
-/// so interior holes in polygonal or filleted plates clip analytically while holes close to a
-/// flattened outer curve stay topology-consistent with it.
+/// `region` with only spline and higher-order curve segments (`Cubic`, `Conic`, `Bezier`)
+/// followed to within [`FLATTEN_MM`] by straight sides. Straight `Seg2::Line` segments,
+/// partial `Seg2::Arc` segments, and canonical full-circle loops are kept exact (unless a
+/// full-circle hole's box meets a flattened higher-order curve on `region.outer`).
 pub(crate) fn polygonal(region: &Region2) -> Region2 {
-    let ring = |l: &Loop2| {
+    let flatten_ring = |l: &Loop2| {
         let mut points: Vec<Vec2> = l.polyline(FLATTEN_MM).into_vec();
         points.dedup();
         if points.len() > 1 && points.first() == points.last() {
@@ -372,11 +371,99 @@ pub(crate) fn polygonal(region: &Region2) -> Region2 {
         }
         Loop2::polygon(&points)
     };
-    let curved_boxes: Vec<cad_geom::Aabb2> = region
+    let is_higher_order = |seg: &Seg2| !matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. });
+    let keep_arcs_ring = |l: &Loop2, is_hole: bool| -> Loop2 {
+        if let Some((center, radius)) = full_circle(l) {
+            let c = Loop2::circle(center, radius);
+            return if is_hole { c.reversed() } else { c };
+        }
+        let has_arc = l.segs.iter().any(|s| matches!(s, Seg2::Arc { .. }));
+        if !has_arc && !l.segs.iter().any(is_higher_order) {
+            return flatten_ring(l);
+        }
+        let mut out = Vec::with_capacity(l.segs.len());
+        for seg in &l.segs {
+            match *seg {
+                Seg2::Line { a, b } => {
+                    if a != b {
+                        out.push(Seg2::Line { a, b });
+                    }
+                }
+                Seg2::Arc { center, radius, start, sweep } => {
+                    if sweep.abs() < std::f64::consts::TAU {
+                        out.push(Seg2::Arc { center, radius, start, sweep });
+                    } else {
+                        return flatten_ring(l);
+                    }
+                }
+                _ => {
+                    let pts = seg.polyline(FLATTEN_MM);
+                    for w in pts.windows(2) {
+                        if let [a, b] = *w
+                            && a != b
+                        {
+                            out.push(Seg2::Line { a, b });
+                        }
+                    }
+                }
+            }
+        }
+        let n = out.len();
+        if n < 2 {
+            return flatten_ring(l);
+        }
+        for i in 0..n {
+            let prev_i = if i == 0 { n - 1 } else { i - 1 };
+            let (Some(&prev_seg), Some(&cur_seg)) = (out.get(prev_i), out.get(i)) else {
+                return flatten_ring(l);
+            };
+            match (prev_seg, cur_seg) {
+                (Seg2::Line { a, b }, Seg2::Arc { .. }) => {
+                    let target = cur_seg.start();
+                    if b.dist(target) > EPS || a == target {
+                        return flatten_ring(l);
+                    }
+                    if let Some(slot) = out.get_mut(prev_i) {
+                        *slot = Seg2::Line { a, b: target };
+                    }
+                }
+                (Seg2::Arc { .. }, Seg2::Line { a, b }) => {
+                    let target = prev_seg.end();
+                    if a.dist(target) > EPS || target == b {
+                        return flatten_ring(l);
+                    }
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = Seg2::Line { a: target, b };
+                    }
+                }
+                (Seg2::Line { a, b }, Seg2::Line { a: next_a, .. }) => {
+                    if b != next_a {
+                        if b.dist(next_a) > EPS || a == next_a {
+                            return flatten_ring(l);
+                        }
+                        if let Some(slot) = out.get_mut(prev_i) {
+                            *slot = Seg2::Line { a, b: next_a };
+                        }
+                    }
+                }
+                (Seg2::Arc { radius: r1, .. }, Seg2::Arc { radius: r2, .. }) => {
+                    let p0 = prev_seg.end();
+                    let p1 = cur_seg.start();
+                    let scale = 1.0_f64.max(p0.x.abs()).max(p0.y.abs()).max(p1.x.abs()).max(p1.y.abs()).max(r1).max(r2);
+                    if p0.dist(p1) > 32.0 * f64::EPSILON * scale {
+                        return flatten_ring(l);
+                    }
+                }
+                _ => return flatten_ring(l),
+            }
+        }
+        Loop2 { segs: out }
+    };
+    let flattened_outer_boxes: Vec<cad_geom::Aabb2> = region
         .outer
         .segs
         .iter()
-        .filter(|seg| !matches!(seg, Seg2::Line { .. }))
+        .filter(|seg| is_higher_order(seg))
         .map(|seg| {
             let b = seg.bounds();
             cad_geom::Aabb2 { min: Vec2::new(b.min.x - FLATTEN_MM, b.min.y - FLATTEN_MM), max: Vec2::new(b.max.x + FLATTEN_MM, b.max.y + FLATTEN_MM) }
@@ -385,13 +472,14 @@ pub(crate) fn polygonal(region: &Region2) -> Region2 {
     let hole = |l: &Loop2| {
         if let Some((center, radius)) = full_circle(l) {
             let hb = cad_geom::Aabb2 { min: Vec2::new(center.x - radius, center.y - radius), max: Vec2::new(center.x + radius, center.y + radius) };
-            if !curved_boxes.iter().any(|cb| cb.meets(&hb)) {
+            if !flattened_outer_boxes.iter().any(|cb| cb.meets(&hb)) {
                 return Loop2::circle(center, radius).reversed();
             }
+            return flatten_ring(l);
         }
-        ring(l)
+        keep_arcs_ring(l, true)
     };
-    Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(hole).collect() }
+    Region2 { outer: keep_arcs_ring(&region.outer, false), holes: region.holes.iter().map(hole).collect() }
 }
 
 /// Whether `region` is narrower than `spacing` everywhere: it would get one hatch line at most.
@@ -1516,8 +1604,7 @@ mod tests {
         assert!(!strokes.is_empty());
 
         // Filleted rectangle (straight sides + one R=5 corner arc at top-right):
-        // an interior circular hole clear of the corner arc stays analytic, while a hole
-        // whose box meets the corner arc's FLATTEN_MM-padded box is flattened consistently.
+        // the outer corner arc and both circular holes stay exact `Seg2::Arc`.
         let filleted_outer = Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
@@ -1532,11 +1619,71 @@ mod tests {
             holes: vec![Loop2::circle(Vec2::new(15.0, 15.0), 3.0).reversed(), Loop2::circle(Vec2::new(35.0, 35.0), 3.0).reversed()],
         };
         let converted = polygonal(&filleted_plate);
+        assert!(converted.outer.segs.iter().any(|s| matches!(s, Seg2::Arc { .. })));
         assert!(matches!(converted.holes[0].segs.first(), Some(Seg2::Arc { .. })));
-        assert!(matches!(converted.holes[1].segs.first(), Some(Seg2::Line { .. })));
+        assert!(matches!(converted.holes[1].segs.first(), Some(Seg2::Arc { .. })));
         let strokes = lines_across(std::slice::from_ref(&filleted_plate), FRAC_PI_4, 2.5, false)
             .expect("filleted plate with interior and corner-adjacent circular holes must hatch");
         assert!(!strokes.is_empty());
+
+        // Spline/cubic outer still flattens only the cubic and any circular hole whose box meets it.
+        let cubic_outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
+                Seg2::Cubic { p0: Vec2::new(40.0, 0.0), p1: Vec2::new(42.0, 13.0), p2: Vec2::new(42.0, 27.0), p3: Vec2::new(40.0, 40.0) },
+                Seg2::Line { a: Vec2::new(40.0, 40.0), b: Vec2::new(0.0, 40.0) },
+                Seg2::Line { a: Vec2::new(0.0, 40.0), b: Vec2::new(0.0, 0.0) },
+            ],
+        };
+        let cubic_plate = Region2 {
+            outer: cubic_outer,
+            holes: vec![Loop2::circle(Vec2::new(15.0, 20.0), 3.0).reversed(), Loop2::circle(Vec2::new(38.6, 20.0), 1.5).reversed()],
+        };
+        let converted_cubic = polygonal(&cubic_plate);
+        assert!(matches!(converted_cubic.holes[0].segs.first(), Some(Seg2::Arc { .. })));
+        assert!(matches!(converted_cubic.holes[1].segs.first(), Some(Seg2::Line { .. })));
+        let cubic_strokes =
+            lines_across(std::slice::from_ref(&cubic_plate), FRAC_PI_4, 2.5, false).expect("cubic-sided plate with circular holes must hatch");
+        assert!(!cubic_strokes.is_empty());
+    }
+
+    #[test]
+    fn semicircle_wedge_and_slot_hatch_to_exact_arc_endpoints() {
+        // Semicircle (R = 10, center = (0, 0), y >= 0): horizontal line at y = 5 ends at x = +/- sqrt(75).
+        let semi = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::PI },
+                    Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let strokes = lines_across(std::slice::from_ref(&semi), 0.0, 2.5, false).expect("semicircle must hatch analytically");
+        let expected_x = 75.0_f64.sqrt();
+        let exact_semi = strokes.iter().any(|s| match *s {
+            Seg2::Line { a, b } => (a.y - 5.0).abs() < 1e-9 && (a.x + expected_x).abs() < 1e-9 && (b.x - expected_x).abs() < 1e-9,
+            _ => false,
+        });
+        assert!(exact_semi, "expected semicircle stroke at y=5 to span [-sqrt(75), +sqrt(75)], got {strokes:?}");
+
+        // 90-degree pie wedge (R = 10, first quadrant): horizontal line at y = 5 spans [0, sqrt(75)].
+        let wedge = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) },
+                    Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 },
+                    Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::ZERO },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let wedge_strokes = lines_across(std::slice::from_ref(&wedge), 0.0, 2.5, false).expect("wedge must hatch analytically");
+        let exact_wedge = wedge_strokes.iter().any(|s| match *s {
+            Seg2::Line { a, b } => (a.y - 5.0).abs() < 1e-9 && a.x.abs() < 1e-9 && (b.x - expected_x).abs() < 1e-9,
+            _ => false,
+        });
+        assert!(exact_wedge, "expected wedge stroke at y=5 to span [0, sqrt(75)], got {wedge_strokes:?}");
     }
 
     #[test]

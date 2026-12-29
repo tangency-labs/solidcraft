@@ -18,6 +18,7 @@ use super::budget::{Budget, Limits};
 use super::phase::Param;
 use super::{Invalid, MAX_LENGTH_MM};
 
+mod arc;
 mod circle;
 mod exact;
 mod sweep;
@@ -317,6 +318,16 @@ fn push<T>(items: &mut Vec<T>, item: T) -> Result<()> {
     Ok(())
 }
 
+/// One straight edge of a mixed (line + arc) region.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LineEdge {
+    pub(super) a: Vec2,
+    pub(super) b: Vec2,
+    pub(super) a_key: usize,
+    pub(super) b_key: usize,
+    pub(super) loop_idx: usize,
+}
+
 /// Owned and immutable after complete, bounded topology validation.
 #[derive(Debug)]
 pub(super) struct PreparedRegion {
@@ -330,19 +341,69 @@ enum PreparedShape {
         circles: Vec<circle::Circle>,
     },
     Circular(circle::CircularRegion),
+    Mixed {
+        lines: Vec<LineEdge>,
+        arcs: Vec<arc::ArcEdge>,
+        circles: Vec<(usize, circle::Circle)>,
+    },
+}
+
+fn is_canonical_circle_loop(boundary: &crate::prism::profile::Loop2) -> bool {
+    use std::f64::consts::{PI, TAU};
+    match boundary.segs.as_slice() {
+        [Seg2::Arc { start, sweep, .. }] => {
+            (*start == 0.0 && *sweep == TAU) || (*start == TAU && *sweep == -TAU)
+        }
+        [Seg2::Arc {
+            center: c1,
+            radius: r1,
+            start: a,
+            sweep: sa,
+        }, Seg2::Arc {
+            center: c2,
+            radius: r2,
+            start: b,
+            sweep: sb,
+        }] => {
+            let forward =
+                *sa == PI && *sb == PI && ((*a == 0.0 && *b == PI) || (*b == 0.0 && *a == PI));
+            let reversed =
+                *sa == -PI && *sb == -PI && ((*a == TAU && *b == PI) || (*b == TAU && *a == PI));
+            c1 == c2 && r1 == r2 && (forward || reversed)
+        }
+        _ => false,
+    }
+}
+
+fn is_line_only_loop(boundary: &crate::prism::profile::Loop2) -> bool {
+    !boundary.segs.is_empty()
+        && boundary
+            .segs
+            .iter()
+            .all(|seg| matches!(seg, Seg2::Line { .. }))
 }
 
 impl PreparedRegion {
     pub fn new(region: &Region2, budget: &mut Budget) -> Result<Self> {
-        if matches!(region.outer.segs.first(), Some(Seg2::Arc { .. })) {
+        if region.holes.len() > Limits::default().input_pieces {
+            return Err(Invalid("too many region holes"));
+        }
+        // Fast path 1: canonical circular outer and all canonical circular holes.
+        if is_canonical_circle_loop(&region.outer)
+            && region.holes.iter().all(is_canonical_circle_loop)
+        {
             return Ok(Self {
                 shape: PreparedShape::Circular(circle::CircularRegion::new(region, budget)?),
             });
         }
-        // A canonical full-turn circular hole is a single piece, so bound hole count
-        // by `input_pieces` rather than `input_pieces / 3`; total pieces are enforced below.
-        if region.holes.len() > Limits::default().input_pieces {
-            return Err(Invalid("too many region holes"));
+        // Fast path 2: pure polygonal outer and pure polygonal or canonical circular holes.
+        let pure_poly_and_circles = is_line_only_loop(&region.outer)
+            && region
+                .holes
+                .iter()
+                .all(|h| is_line_only_loop(h) || is_canonical_circle_loop(h));
+        if !pure_poly_and_circles {
+            return Self::new_mixed(region, budget);
         }
         let mut loops = Vec::new();
         let mut circles = Vec::new();
@@ -387,6 +448,204 @@ impl PreparedRegion {
         })
     }
 
+    /// Prepares a general region whose loops contain any combination of straight
+    /// `Seg2::Line` segments, partial `Seg2::Arc` segments, and canonical full circles.
+    fn new_mixed(region: &Region2, budget: &mut Budget) -> Result<Self> {
+        use std::f64::consts::TAU;
+
+        let mut lines = Vec::new();
+        let mut arcs = Vec::new();
+        let mut circles = Vec::new();
+        let mut loop_reps = Vec::new();
+        let mut next_key = 0usize;
+        let mut next_arc_id = 0usize;
+
+        for (loop_idx, boundary) in region.loops().enumerate() {
+            let n = boundary.segs.len();
+            budget.input_pieces(n)?;
+            budget.work(n)?;
+            if n == 0 {
+                return Err(Invalid("a polygon loop needs at least three edges"));
+            }
+            if is_canonical_circle_loop(boundary) {
+                let c = circle::Circle::new(boundary, budget)?;
+                push(&mut circles, (loop_idx, c))?;
+                // Use a boundary point for the outer circle (its center may lie inside a
+                // centered hole) and the center for hole circles.
+                let rep = if loop_idx == 0 {
+                    Vec2::new(c.center.x + c.radius, c.center.y)
+                } else {
+                    c.center
+                };
+                push(&mut loop_reps, rep)?;
+                continue;
+            }
+            // Validate every segment first (rejecting splines/higher-order curves and bad params).
+            for seg in &boundary.segs {
+                seg.check(MAX_LENGTH_MM).map_err(Invalid)?;
+            }
+            if n == 1 {
+                return Err(Invalid("hatch boundary must be exactly closed"));
+            }
+            let has_arc = boundary.segs.iter().any(|s| matches!(s, Seg2::Arc { .. }));
+            if !has_arc && n < 3 {
+                return Err(Invalid("a polygon loop needs at least three edges"));
+            }
+
+            // Build canonical shared vertices around the closed loop.
+            let mut verts = Vec::new();
+            let mut vert_keys = Vec::new();
+            for i in 0..n {
+                budget.work(1)?;
+                let prev = boundary
+                    .segs
+                    .get(if i == 0 { n - 1 } else { i - 1 })
+                    .ok_or(UNCERTAIN)?;
+                let cur = boundary.segs.get(i).ok_or(UNCERTAIN)?;
+                let prev_end = prev.end();
+                let cur_start = cur.start();
+                let shared = match (*prev, *cur) {
+                    (Seg2::Line { b, .. }, Seg2::Line { a, .. }) => {
+                        if b != a {
+                            return Err(Invalid("hatch boundary must be exactly closed"));
+                        }
+                        a
+                    }
+                    (Seg2::Line { b, .. }, Seg2::Arc { radius, .. }) => {
+                        let gap = Vec2::new(b.x - cur_start.x, b.y - cur_start.y).len();
+                        if !gap.is_finite() || gap > arc::arc_closure_tol(b, cur_start, radius) {
+                            return Err(Invalid("hatch boundary must be exactly closed"));
+                        }
+                        b
+                    }
+                    (Seg2::Arc { radius, .. }, Seg2::Line { a, .. }) => {
+                        let gap = Vec2::new(prev_end.x - a.x, prev_end.y - a.y).len();
+                        if !gap.is_finite() || gap > arc::arc_closure_tol(prev_end, a, radius) {
+                            return Err(Invalid("hatch boundary must be exactly closed"));
+                        }
+                        a
+                    }
+                    (
+                        Seg2::Arc {
+                            center: c1,
+                            radius: r1,
+                            ..
+                        },
+                        Seg2::Arc {
+                            center: c2,
+                            radius: r2,
+                            ..
+                        },
+                    ) => {
+                        let gap =
+                            Vec2::new(prev_end.x - cur_start.x, prev_end.y - cur_start.y).len();
+                        // Two arcs on the exact same circle with mismatched center/radius by 1 ULP
+                        // or non-matching seams must not be silently repaired; only exact trig
+                        // evaluation rounding (e.g. sin(PI)/sin(TAU)) is absorbed.
+                        let tol = if c1 == c2 && r1 == r2 {
+                            arc::arc_closure_tol(prev_end, cur_start, r1)
+                        } else {
+                            arc::arc_closure_tol(prev_end, cur_start, r1.max(r2))
+                        };
+                        if !gap.is_finite() || gap > tol {
+                            return Err(Invalid("hatch boundary must be exactly closed"));
+                        }
+                        cur_start
+                    }
+                    _ => return Err(Invalid("not supported yet: free-form hatch boundary")),
+                };
+                push(&mut verts, shared)?;
+                push(&mut vert_keys, next_key)?;
+                next_key = next_key.checked_add(1).ok_or(UNCERTAIN)?;
+            }
+
+            let rep = *verts.first().ok_or(UNCERTAIN)?;
+            push(&mut loop_reps, rep)?;
+
+            for (i, seg) in boundary.segs.iter().enumerate() {
+                budget.work(1)?;
+                let next_i = if i + 1 == n { 0 } else { i + 1 };
+                let a = *verts.get(i).ok_or(UNCERTAIN)?;
+                let b = *verts.get(next_i).ok_or(UNCERTAIN)?;
+                let a_key = *vert_keys.get(i).ok_or(UNCERTAIN)?;
+                let b_key = *vert_keys.get(next_i).ok_or(UNCERTAIN)?;
+                match *seg {
+                    Seg2::Line { .. } => {
+                        if a == b {
+                            return Err(Invalid("collapsed curve"));
+                        }
+                        push(
+                            &mut lines,
+                            LineEdge {
+                                a,
+                                b,
+                                a_key,
+                                b_key,
+                                loop_idx,
+                            },
+                        )?;
+                    }
+                    Seg2::Arc {
+                        center,
+                        radius,
+                        start,
+                        sweep,
+                    } => {
+                        if sweep.abs() >= TAU {
+                            return Err(Invalid(
+                                "not supported yet: noncanonical circular hatch boundary",
+                            ));
+                        }
+                        let pieces = arc::minor_arcs(center, radius, start, sweep, a, b)?;
+                        let count = pieces.len();
+                        let mid_key = if count == 2 {
+                            let k = next_key;
+                            next_key = next_key.checked_add(1).ok_or(UNCERTAIN)?;
+                            Some(k)
+                        } else {
+                            None
+                        };
+                        for (pi, (pa, pb, ccw)) in pieces.into_iter().enumerate() {
+                            let (ka, kb) = match (count, pi, mid_key) {
+                                (1, _, _) => (a_key, b_key),
+                                (2, 0, Some(mk)) => (a_key, mk),
+                                (2, 1, Some(mk)) => (mk, b_key),
+                                _ => return Err(UNCERTAIN),
+                            };
+                            let edge = arc::ArcEdge {
+                                center,
+                                radius,
+                                a: pa,
+                                b: pb,
+                                a_key: ka,
+                                b_key: kb,
+                                ccw,
+                                arc_id: next_arc_id,
+                                loop_idx,
+                            };
+                            next_arc_id = next_arc_id.checked_add(1).ok_or(UNCERTAIN)?;
+                            edge.check_bounds(budget)?;
+                            push(&mut arcs, edge)?;
+                        }
+                    }
+                    _ => return Err(Invalid("not supported yet: free-form hatch boundary")),
+                }
+            }
+        }
+
+        if loop_reps.is_empty() {
+            return Err(Invalid("missing outer boundary"));
+        }
+        sweep::validate_mixed_loops(&lines, &arcs, &circles, &loop_reps, budget)?;
+        Ok(Self {
+            shape: PreparedShape::Mixed {
+                lines,
+                arcs,
+                circles,
+            },
+        })
+    }
+
     /// Projects the region once into `frame` and prepares a monotone active-edge
     /// scanline for clipping a family's ascending (`ascending == true`) or
     /// descending (`ascending == false`) normal offsets in O(E log E + K log K).
@@ -402,27 +661,55 @@ impl PreparedRegion {
     /// Encloses the complete boundary's normal range, including extremal candidates.
     #[cfg(test)]
     pub fn normal_bounds(&self, frame: &Frame, budget: &mut Budget) -> Result<(f64, f64)> {
-        let (loops, circles) = match &self.shape {
-            PreparedShape::Polygonal { loops, circles } => (loops, circles),
-            PreparedShape::Circular(region) => return region.normal_bounds(frame, budget),
-        };
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for points in loops {
-            for &p in points {
-                budget.work(1)?;
-                let (_, h) = frame.project(p)?;
-                lo = lo.min(h.lo);
-                hi = hi.max(h.hi);
+        match &self.shape {
+            PreparedShape::Circular(region) => region.normal_bounds(frame, budget),
+            PreparedShape::Polygonal { loops, circles } => {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for points in loops {
+                    for &p in points {
+                        budget.work(1)?;
+                        let (_, h) = frame.project(p)?;
+                        lo = lo.min(h.lo);
+                        hi = hi.max(h.hi);
+                    }
+                }
+                for &c in circles {
+                    let (c_lo, c_hi) = c.normal_bounds(frame, budget)?;
+                    lo = lo.min(c_lo);
+                    hi = hi.max(c_hi);
+                }
+                let bounds = Bound::new(lo, hi)?;
+                Ok((bounds.lo, bounds.hi))
+            }
+            PreparedShape::Mixed {
+                lines,
+                arcs,
+                circles,
+            } => {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for l in lines {
+                    budget.work(2)?;
+                    let (_, ah) = frame.project(l.a)?;
+                    let (_, bh) = frame.project(l.b)?;
+                    lo = lo.min(ah.lo).min(bh.lo);
+                    hi = hi.max(ah.hi).max(bh.hi);
+                }
+                for a in arcs {
+                    let (a_lo, a_hi) = a.normal_bounds(frame, budget)?;
+                    lo = lo.min(a_lo);
+                    hi = hi.max(a_hi);
+                }
+                for &(_, c) in circles {
+                    let (c_lo, c_hi) = c.normal_bounds(frame, budget)?;
+                    lo = lo.min(c_lo);
+                    hi = hi.max(c_hi);
+                }
+                let bounds = Bound::new(lo, hi)?;
+                Ok((bounds.lo, bounds.hi))
             }
         }
-        for &c in circles {
-            let (c_lo, c_hi) = c.normal_bounds(frame, budget)?;
-            lo = lo.min(c_lo);
-            hi = hi.max(c_hi);
-        }
-        let bounds = Bound::new(lo, hi)?;
-        Ok((bounds.lo, bounds.hi))
     }
 
     /// Exact scalar offsets retained for the existing clipping fixtures.
@@ -449,6 +736,11 @@ impl PreparedRegion {
         let (loops, circles) = match &self.shape {
             PreparedShape::Polygonal { loops, circles } => (loops, circles),
             PreparedShape::Circular(region) => return region.clip(line, budget),
+            PreparedShape::Mixed {
+                lines,
+                arcs,
+                circles,
+            } => return clip_mixed_line(lines, arcs, circles, None, line, budget),
         };
         let mut events = Vec::new();
         let mut base = 0usize;
@@ -591,6 +883,210 @@ struct ProjectedEdge {
     h_hi: f64,
 }
 
+/// One minor circular arc pre-projected into a `LineFamily`'s `Frame`, with certified
+/// conservative normal bounds `[h_lo, h_hi]` for monotone scanline filtering.
+#[derive(Clone, Copy)]
+struct ProjectedArc {
+    arc: arc::ArcEdge,
+    a_t: Bound,
+    b_t: Bound,
+    a_h: Bound,
+    b_h: Bound,
+    h_lo: f64,
+    h_hi: f64,
+}
+
+/// Emits exact events for a `LineEdge` against `line` (shared by `PreparedFamily` and
+/// horizontal ray-cast hole containment).
+#[allow(clippy::too_many_arguments)]
+fn emit_projected_line_events(
+    a_point: Vec2,
+    b_point: Vec2,
+    a_t: Bound,
+    b_t: Bound,
+    a_h: Bound,
+    b_h: Bound,
+    a_key: usize,
+    b_key: usize,
+    line: &Line<'_>,
+    events: &mut Vec<Event>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let offset = line.offset;
+    let a_sign = if let Ok(sign) = a_h.sub(offset)?.sign() {
+        sign
+    } else {
+        budget.work(1)?;
+        line.scaled_height(a_point)?.bound()?.sign()?
+    };
+    let b_sign = if let Ok(sign) = b_h.sub(offset)?.sign() {
+        sign
+    } else {
+        budget.work(1)?;
+        line.scaled_height(b_point)?.bound()?.sign()?
+    };
+    if a_sign == 0 {
+        event(
+            events,
+            Event {
+                at: a_t,
+                key: Key::Vertex(a_key),
+                toggle: false,
+                boundary: 0,
+                site: Site::Point(a_point),
+            },
+            budget,
+        )?;
+    }
+    if a_sign == 0 && b_sign == 0 {
+        let (first_t, first_key, first_pt, last_t, last_key, last_pt) =
+            if before_on_line(a_point, b_point, line.frame.tangent) {
+                (a_t, a_key, a_point, b_t, b_key, b_point)
+            } else {
+                (b_t, b_key, b_point, a_t, a_key, a_point)
+            };
+        event(
+            events,
+            Event {
+                at: first_t,
+                key: Key::Vertex(first_key),
+                toggle: false,
+                boundary: 1,
+                site: Site::Point(first_pt),
+            },
+            budget,
+        )?;
+        event(
+            events,
+            Event {
+                at: last_t,
+                key: Key::Vertex(last_key),
+                toggle: false,
+                boundary: -1,
+                site: Site::Point(last_pt),
+            },
+            budget,
+        )?;
+    } else if (a_sign > 0) != (b_sign > 0) {
+        let (at, key, site) = if a_sign == 0 {
+            (a_t, Key::Vertex(a_key), Site::Point(a_point))
+        } else if b_sign == 0 {
+            (b_t, Key::Vertex(b_key), Site::Point(b_point))
+        } else {
+            let (below_pt, below_t, above_pt, above_t) = if a_sign < 0 {
+                (a_point, a_t, b_point, b_t)
+            } else {
+                (b_point, b_t, a_point, a_t)
+            };
+            let down = line.scaled_height(below_pt)?.bound()?.neg();
+            let up = line.scaled_height(above_pt)?.bound()?;
+            let fraction = down.div(down.add(up)?)?;
+            (
+                below_t.add(above_t.sub(below_t)?.mul(fraction)?)?,
+                Key::Edge(a_key),
+                Site::Crossing {
+                    below: below_pt,
+                    above: above_pt,
+                },
+            )
+        };
+        event(
+            events,
+            Event {
+                at,
+                key,
+                toggle: true,
+                boundary: 0,
+                site,
+            },
+            budget,
+        )?;
+    }
+    Ok(())
+}
+
+/// Clips `line` against all primitives of a mixed region (or only those in `only_loop`
+/// when `Some(loop_idx)` is supplied for exact point-in-loop testing).
+fn clip_mixed_line(
+    lines: &[LineEdge],
+    arcs: &[arc::ArcEdge],
+    circles: &[(usize, circle::Circle)],
+    only_loop: Option<usize>,
+    line: &Line<'_>,
+    budget: &mut Budget,
+) -> Result<ClippedLine> {
+    let mut events = Vec::new();
+    for l in lines {
+        if only_loop.is_some_and(|target| l.loop_idx != target) {
+            continue;
+        }
+        budget.work(1)?;
+        let (a_t, a_h) = line.frame.project(l.a)?;
+        let (b_t, b_h) = line.frame.project(l.b)?;
+        emit_projected_line_events(
+            l.a,
+            l.b,
+            a_t,
+            b_t,
+            a_h,
+            b_h,
+            l.a_key,
+            l.b_key,
+            line,
+            &mut events,
+            budget,
+        )?;
+    }
+    for a in arcs {
+        if only_loop.is_some_and(|target| a.loop_idx != target) {
+            continue;
+        }
+        budget.work(1)?;
+        let (a_t, a_h) = line.frame.project(a.a)?;
+        let (b_t, b_h) = line.frame.project(a.b)?;
+        a.events(line, a_t, b_t, a_h, b_h, true, &mut events, budget)?;
+    }
+    for (ci, &(loop_idx, c)) in circles.iter().enumerate() {
+        if only_loop.is_some_and(|target| loop_idx != target) {
+            continue;
+        }
+        c.events_with_site(
+            line,
+            ci,
+            Site::Enclosed,
+            Site::Enclosed,
+            &mut events,
+            budget,
+        )?;
+    }
+    sweep(events, line.frame.tangent, budget)
+}
+
+/// Exact horizontal ray-cast test for whether `pt` lies strictly inside `target_loop`
+/// of a validated mixed region, reusing the exact line+arc+circle clipping engine.
+fn point_strictly_inside_loop(
+    pt: Vec2,
+    target_loop: usize,
+    lines: &[LineEdge],
+    arcs: &[arc::ArcEdge],
+    circles: &[(usize, circle::Circle)],
+    budget: &mut Budget,
+) -> Result<bool> {
+    let frame = Frame::new(pt, Vec2::new(1.0, 0.0))?;
+    let line = Line::new(&frame, Exact::sum(&[0.0])?)?;
+    let clipped = clip_mixed_line(lines, arcs, circles, Some(target_loop), &line, budget)?;
+    for &(start, end) in &clipped.ends {
+        budget.work(1)?;
+        if start.hi < 0.0 && 0.0 < end.lo {
+            return Ok(true);
+        }
+        if (start.lo <= 0.0 && 0.0 <= start.hi) || (end.lo <= 0.0 && 0.0 <= end.hi) {
+            return Err(UNCERTAIN);
+        }
+    }
+    Ok(false)
+}
+
 /// Per-`LineFamily` scanline state: projects every polygon vertex once (`O(E)`)
 /// and maintains an active edge set across ascending or descending offsets.
 pub(super) struct PreparedFamily<'a> {
@@ -615,6 +1111,18 @@ enum PreparedFamilyState<'a> {
         holes: Vec<ProjectedCircle>,
         active_holes: Vec<usize>,
         next_hole: usize,
+        ascending: bool,
+    },
+    Mixed {
+        edges: Vec<ProjectedEdge>,
+        active: Vec<usize>,
+        next_edge: usize,
+        arcs: Vec<ProjectedArc>,
+        active_arcs: Vec<usize>,
+        next_arc: usize,
+        circles: Vec<ProjectedCircle>,
+        active_circles: Vec<usize>,
+        next_circle: usize,
         ascending: bool,
     },
 }
@@ -769,6 +1277,138 @@ impl<'a> PreparedFamily<'a> {
                         edges,
                         active: Vec::new(),
                         next_edge: 0,
+                        circles: proj_circles,
+                        active_circles: Vec::new(),
+                        next_circle: 0,
+                        ascending,
+                    },
+                })
+            }
+            PreparedShape::Mixed {
+                lines,
+                arcs,
+                circles,
+            } => {
+                let mut edges = Vec::new();
+                let mut proj_arcs = Vec::new();
+                let mut proj_circles = Vec::new();
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+
+                for l in lines {
+                    budget.work(2)?;
+                    let (a_t, a_h) = frame.project(l.a)?;
+                    let (b_t, b_h) = frame.project(l.b)?;
+                    let h_lo = a_h.lo.min(b_h.lo);
+                    let h_hi = a_h.hi.max(b_h.hi);
+                    lo = lo.min(h_lo);
+                    hi = hi.max(h_hi);
+                    push(
+                        &mut edges,
+                        ProjectedEdge {
+                            a_point: l.a,
+                            b_point: l.b,
+                            a_t,
+                            b_t,
+                            a_h,
+                            b_h,
+                            a_key: l.a_key,
+                            b_key: l.b_key,
+                            h_lo,
+                            h_hi,
+                        },
+                    )?;
+                }
+                for a in arcs {
+                    budget.work(2)?;
+                    let (a_t, a_h) = frame.project(a.a)?;
+                    let (b_t, b_h) = frame.project(a.b)?;
+                    let (h_lo, h_hi) = a.normal_bounds(&frame, budget)?;
+                    lo = lo.min(h_lo);
+                    hi = hi.max(h_hi);
+                    push(
+                        &mut proj_arcs,
+                        ProjectedArc {
+                            arc: *a,
+                            a_t,
+                            b_t,
+                            a_h,
+                            b_h,
+                            h_lo,
+                            h_hi,
+                        },
+                    )?;
+                }
+                for (boundary, &(_, c)) in circles.iter().enumerate() {
+                    let (h_lo, h_hi) = c.normal_bounds(&frame, budget)?;
+                    lo = lo.min(h_lo);
+                    hi = hi.max(h_hi);
+                    push(
+                        &mut proj_circles,
+                        ProjectedCircle {
+                            circle: c,
+                            boundary,
+                            h_lo,
+                            h_hi,
+                        },
+                    )?;
+                }
+                let bounds = Bound::new(lo, hi)?;
+                if ascending {
+                    sweep::merge_sort(&mut edges, budget, |a, b| {
+                        Ok(a.h_lo
+                            .partial_cmp(&b.h_lo)
+                            .ok_or(UNCERTAIN)?
+                            .then_with(|| a.a_key.cmp(&b.a_key))
+                            .is_lt())
+                    })?;
+                    sweep::merge_sort(&mut proj_arcs, budget, |a, b| {
+                        Ok(a.h_lo
+                            .partial_cmp(&b.h_lo)
+                            .ok_or(UNCERTAIN)?
+                            .then_with(|| a.arc.arc_id.cmp(&b.arc.arc_id))
+                            .is_lt())
+                    })?;
+                    sweep::merge_sort(&mut proj_circles, budget, |a, b| {
+                        Ok(a.h_lo
+                            .partial_cmp(&b.h_lo)
+                            .ok_or(UNCERTAIN)?
+                            .then_with(|| a.boundary.cmp(&b.boundary))
+                            .is_lt())
+                    })?;
+                } else {
+                    sweep::merge_sort(&mut edges, budget, |a, b| {
+                        Ok(b.h_hi
+                            .partial_cmp(&a.h_hi)
+                            .ok_or(UNCERTAIN)?
+                            .then_with(|| a.a_key.cmp(&b.a_key))
+                            .is_lt())
+                    })?;
+                    sweep::merge_sort(&mut proj_arcs, budget, |a, b| {
+                        Ok(b.h_hi
+                            .partial_cmp(&a.h_hi)
+                            .ok_or(UNCERTAIN)?
+                            .then_with(|| a.arc.arc_id.cmp(&b.arc.arc_id))
+                            .is_lt())
+                    })?;
+                    sweep::merge_sort(&mut proj_circles, budget, |a, b| {
+                        Ok(b.h_hi
+                            .partial_cmp(&a.h_hi)
+                            .ok_or(UNCERTAIN)?
+                            .then_with(|| a.boundary.cmp(&b.boundary))
+                            .is_lt())
+                    })?;
+                }
+                Ok(Self {
+                    frame,
+                    normal_bounds: (bounds.lo, bounds.hi),
+                    state: PreparedFamilyState::Mixed {
+                        edges,
+                        active: Vec::new(),
+                        next_edge: 0,
+                        arcs: proj_arcs,
+                        active_arcs: Vec::new(),
+                        next_arc: 0,
                         circles: proj_circles,
                         active_circles: Vec::new(),
                         next_circle: 0,
@@ -1042,6 +1682,146 @@ impl<'a> PreparedFamily<'a> {
 
                 sweep(events, line.frame.tangent, budget)
             }
+            PreparedFamilyState::Mixed {
+                edges,
+                active,
+                next_edge,
+                arcs,
+                active_arcs,
+                next_arc,
+                circles,
+                active_circles,
+                next_circle,
+                ascending,
+            } => {
+                let mut events = Vec::new();
+
+                while let Some(edge) = edges.get(*next_edge) {
+                    let entered = if *ascending {
+                        edge.h_lo <= offset.hi
+                    } else {
+                        edge.h_hi >= offset.lo
+                    };
+                    if !entered {
+                        break;
+                    }
+                    budget.work(1)?;
+                    push(active, *next_edge)?;
+                    *next_edge = next_edge.checked_add(1).ok_or(UNCERTAIN)?;
+                }
+                let mut write = 0usize;
+                for read in 0..active.len() {
+                    budget.work(1)?;
+                    let idx = *active.get(read).ok_or(UNCERTAIN)?;
+                    let edge = *edges.get(idx).ok_or(UNCERTAIN)?;
+                    let still_active = if *ascending {
+                        edge.h_hi >= offset.lo
+                    } else {
+                        edge.h_lo <= offset.hi
+                    };
+                    if !still_active {
+                        continue;
+                    }
+                    *active.get_mut(write).ok_or(UNCERTAIN)? = idx;
+                    write += 1;
+                    emit_projected_line_events(
+                        edge.a_point,
+                        edge.b_point,
+                        edge.a_t,
+                        edge.b_t,
+                        edge.a_h,
+                        edge.b_h,
+                        edge.a_key,
+                        edge.b_key,
+                        &line,
+                        &mut events,
+                        budget,
+                    )?;
+                }
+                active.truncate(write);
+
+                while let Some(pa) = arcs.get(*next_arc) {
+                    let entered = if *ascending {
+                        pa.h_lo <= offset.hi
+                    } else {
+                        pa.h_hi >= offset.lo
+                    };
+                    if !entered {
+                        break;
+                    }
+                    budget.work(1)?;
+                    push(active_arcs, *next_arc)?;
+                    *next_arc = next_arc.checked_add(1).ok_or(UNCERTAIN)?;
+                }
+                let mut awrite = 0usize;
+                for read in 0..active_arcs.len() {
+                    budget.work(1)?;
+                    let idx = *active_arcs.get(read).ok_or(UNCERTAIN)?;
+                    let pa = *arcs.get(idx).ok_or(UNCERTAIN)?;
+                    let still_active = if *ascending {
+                        pa.h_hi >= offset.lo
+                    } else {
+                        pa.h_lo <= offset.hi
+                    };
+                    if !still_active {
+                        continue;
+                    }
+                    *active_arcs.get_mut(awrite).ok_or(UNCERTAIN)? = idx;
+                    awrite += 1;
+                    pa.arc.events(
+                        &line,
+                        pa.a_t,
+                        pa.b_t,
+                        pa.a_h,
+                        pa.b_h,
+                        true,
+                        &mut events,
+                        budget,
+                    )?;
+                }
+                active_arcs.truncate(awrite);
+
+                while let Some(pc) = circles.get(*next_circle) {
+                    let entered = if *ascending {
+                        pc.h_lo <= offset.hi
+                    } else {
+                        pc.h_hi >= offset.lo
+                    };
+                    if !entered {
+                        break;
+                    }
+                    budget.work(1)?;
+                    push(active_circles, *next_circle)?;
+                    *next_circle = next_circle.checked_add(1).ok_or(UNCERTAIN)?;
+                }
+                let mut cwrite = 0usize;
+                for read in 0..active_circles.len() {
+                    budget.work(1)?;
+                    let idx = *active_circles.get(read).ok_or(UNCERTAIN)?;
+                    let pc = *circles.get(idx).ok_or(UNCERTAIN)?;
+                    let still_active = if *ascending {
+                        pc.h_hi >= offset.lo
+                    } else {
+                        pc.h_lo <= offset.hi
+                    };
+                    if !still_active {
+                        continue;
+                    }
+                    *active_circles.get_mut(cwrite).ok_or(UNCERTAIN)? = idx;
+                    cwrite += 1;
+                    pc.circle.events_with_site(
+                        &line,
+                        pc.boundary,
+                        Site::Enclosed,
+                        Site::Enclosed,
+                        &mut events,
+                        budget,
+                    )?;
+                }
+                active_circles.truncate(cwrite);
+
+                sweep(events, line.frame.tangent, budget)
+            }
         }
     }
 }
@@ -1087,6 +1867,10 @@ impl Frame {
             tangent,
             norm_squared,
         })
+    }
+
+    pub fn origin(&self) -> Vec2 {
+        self.origin
     }
 
     pub fn tangent(&self) -> Vec2 {
@@ -1319,6 +2103,7 @@ enum Key {
     Vertex(usize),
     Edge(usize),
     Circle(usize, u8),
+    Arc(usize, u8),
 }
 
 #[derive(Clone, Copy)]
@@ -1379,6 +2164,11 @@ fn side_of(site: Site, below: Vec2, above: Vec2) -> Result<Option<i8>> {
 fn exactly_before(a: Event, b: Event, tangent: Vec2) -> Result<bool> {
     if let (Key::Circle(ba, ra), Key::Circle(bb, rb)) = (a.key, b.key) {
         if ba == bb {
+            return Ok(ra < rb);
+        }
+    }
+    if let (Key::Arc(aa, ra), Key::Arc(ab, rb)) = (a.key, b.key) {
+        if aa == ab {
             return Ok(ra < rb);
         }
     }

@@ -301,7 +301,13 @@ impl Circle {
 /// Evaluates the exact sign of `(a.x - b.x)^2 + (a.y - b.y)^2 - r_sum_or_diff^2`.
 /// Uses fast `Bound` interval arithmetic first and falls back to `Exact` expansion
 /// arithmetic only when the interval straddles zero.
-fn dist_sq_minus_sq_sign(p: Vec2, q: Vec2, r1: f64, r2: f64, budget: &mut Budget) -> Result<i8> {
+pub(super) fn dist_sq_minus_sq_sign(
+    p: Vec2,
+    q: Vec2,
+    r1: f64,
+    r2: f64,
+    budget: &mut Budget,
+) -> Result<i8> {
     budget.work(1)?;
     let dx = difference(p.x, q.x)?;
     let dy = difference(p.y, q.y)?;
@@ -336,6 +342,11 @@ pub(super) fn disjoint_circles(a: Circle, b: Circle, budget: &mut Budget) -> Res
 /// Returns `true` iff `p` lies strictly outside circle `c` (`||p - c||^2 > r^2`).
 pub(super) fn point_strictly_outside(p: Vec2, c: Circle, budget: &mut Budget) -> Result<bool> {
     Ok(dist_sq_minus_sq_sign(p, c.center, c.radius, 0.0, budget)? > 0)
+}
+
+/// Returns `true` iff `p` lies strictly inside circle `c` (`||p - c||^2 < r^2`).
+pub(super) fn point_strictly_inside(p: Vec2, c: Circle, budget: &mut Budget) -> Result<bool> {
+    Ok(dist_sq_minus_sq_sign(p, c.center, c.radius, 0.0, budget)? < 0)
 }
 
 /// Certifies that circle `c` is strictly disjoint from closed line segment `a -> b`
@@ -438,7 +449,7 @@ pub(super) fn disjoint_circle_segment(
     }
 }
 
-fn square_root(value: Bound, budget: &mut Budget) -> Result<Bound> {
+pub(super) fn square_root(value: Bound, budget: &mut Budget) -> Result<Bound> {
     budget.work(1)?;
     if value.lo < 0.0 {
         return Err(UNCERTAIN);

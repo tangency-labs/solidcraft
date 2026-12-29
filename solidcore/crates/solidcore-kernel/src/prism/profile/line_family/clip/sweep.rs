@@ -9,8 +9,12 @@
 
 use std::cmp::Ordering;
 
+use super::arc::{self, ArcEdge};
 use super::circle::{self, Circle};
-use super::{in_box, intersect, orient, push, Bound, Budget, Invalid, Result, Vec2, UNCERTAIN};
+use super::{
+    in_box, intersect, orient, point_strictly_inside_loop, push, Bound, Budget, Invalid, LineEdge,
+    Result, Vec2, UNCERTAIN,
+};
 
 /// Upper bound on AVL tree walk depth. An AVL tree of up to `MAX_INPUT_PIECES`
 /// (8,192) edges has height at most 18; 64 guards against corrupted invariants
@@ -1086,4 +1090,277 @@ fn validate_circles(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum MixedPrim {
+    Line(usize),
+    Arc(usize),
+    Circle(usize),
+}
+
+#[derive(Clone, Copy)]
+struct MixedBox {
+    prim: MixedPrim,
+    loop_idx: usize,
+    x_lo: f64,
+    x_hi: f64,
+    y_lo: f64,
+    y_hi: f64,
+}
+
+/// Validates a mixed region containing straight edges, minor circular arcs, and/or
+/// full circles via certified-AABB sweep-and-prune and exact horizontal ray-cast
+/// hole containment.
+pub(super) fn validate_mixed_loops(
+    lines: &[LineEdge],
+    arcs: &[ArcEdge],
+    circles: &[(usize, Circle)],
+    loop_reps: &[Vec2],
+    budget: &mut Budget,
+) -> Result<()> {
+    let loop_count = loop_reps.len();
+    let mut boxes = Vec::new();
+    let mut loop_boxes = vec![
+        [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY
+        ];
+        loop_count
+    ];
+
+    let mut expand_loop = |loop_idx: usize, b: [f64; 4]| -> Result<()> {
+        let lb = loop_boxes.get_mut(loop_idx).ok_or(UNCERTAIN)?;
+        lb[0] = lb[0].min(b[0]);
+        lb[1] = lb[1].max(b[1]);
+        lb[2] = lb[2].min(b[2]);
+        lb[3] = lb[3].max(b[3]);
+        Ok(())
+    };
+
+    for (idx, line) in lines.iter().enumerate() {
+        budget.work(1)?;
+        let b = [
+            line.a.x.min(line.b.x),
+            line.a.x.max(line.b.x),
+            line.a.y.min(line.b.y),
+            line.a.y.max(line.b.y),
+        ];
+        expand_loop(line.loop_idx, b)?;
+        push(
+            &mut boxes,
+            MixedBox {
+                prim: MixedPrim::Line(idx),
+                loop_idx: line.loop_idx,
+                x_lo: b[0],
+                x_hi: b[1],
+                y_lo: b[2],
+                y_hi: b[3],
+            },
+        )?;
+    }
+    for (idx, a) in arcs.iter().enumerate() {
+        let b = a.xy_bounds(budget)?;
+        expand_loop(a.loop_idx, b)?;
+        push(
+            &mut boxes,
+            MixedBox {
+                prim: MixedPrim::Arc(idx),
+                loop_idx: a.loop_idx,
+                x_lo: b[0],
+                x_hi: b[1],
+                y_lo: b[2],
+                y_hi: b[3],
+            },
+        )?;
+    }
+    for (idx, &(loop_idx, c)) in circles.iter().enumerate() {
+        budget.work(1)?;
+        let cx = Bound::point(c.center.x)?;
+        let cy = Bound::point(c.center.y)?;
+        let r = Bound::point(c.radius)?;
+        let b = [cx.sub(r)?.lo, cx.add(r)?.hi, cy.sub(r)?.lo, cy.add(r)?.hi];
+        expand_loop(loop_idx, b)?;
+        push(
+            &mut boxes,
+            MixedBox {
+                prim: MixedPrim::Circle(idx),
+                loop_idx,
+                x_lo: b[0],
+                x_hi: b[1],
+                y_lo: b[2],
+                y_hi: b[3],
+            },
+        )?;
+    }
+
+    // 1. Sweep-and-prune over all primitive AABBs to prove simplicity and pairwise disjointness.
+    merge_sort(&mut boxes, budget, |a, b| {
+        let ord = a.x_lo.partial_cmp(&b.x_lo).ok_or(UNCERTAIN)?;
+        Ok(ord.then_with(|| a.loop_idx.cmp(&b.loop_idx)).is_lt())
+    })?;
+    for i in 0..boxes.len() {
+        let bi = *boxes.get(i).ok_or(UNCERTAIN)?;
+        for j in (i + 1)..boxes.len() {
+            let bj = *boxes.get(j).ok_or(UNCERTAIN)?;
+            if bj.x_lo > bi.x_hi {
+                break;
+            }
+            if bj.y_lo > bi.y_hi || bj.y_hi < bi.y_lo {
+                continue;
+            }
+            budget.work(1)?;
+            check_mixed_pair(bi.prim, bj.prim, lines, arcs, circles, budget)?;
+        }
+    }
+
+    // 2. Hole containment and non-nesting via exact horizontal ray-cast.
+    if loop_count > 1 {
+        let outer_box = *loop_boxes.first().ok_or(UNCERTAIN)?;
+        let outer_rep = *loop_reps.first().ok_or(UNCERTAIN)?;
+        for h in 1..loop_count {
+            let rep = *loop_reps.get(h).ok_or(UNCERTAIN)?;
+            if rep.x < outer_box[0]
+                || rep.x > outer_box[1]
+                || rep.y < outer_box[2]
+                || rep.y > outer_box[3]
+                || !point_strictly_inside_loop(rep, 0, lines, arcs, circles, budget)?
+            {
+                return Err(Invalid("hole is not strictly inside outer boundary"));
+            }
+            let h_box = *loop_boxes.get(h).ok_or(UNCERTAIN)?;
+            if outer_rep.x >= h_box[0]
+                && outer_rep.x <= h_box[1]
+                && outer_rep.y >= h_box[2]
+                && outer_rep.y <= h_box[3]
+                && point_strictly_inside_loop(outer_rep, h, lines, arcs, circles, budget)?
+            {
+                return Err(Invalid("hole is not strictly inside outer boundary"));
+            }
+            for other in 1..loop_count {
+                if other == h {
+                    continue;
+                }
+                let ob = *loop_boxes.get(other).ok_or(UNCERTAIN)?;
+                if rep.x >= ob[0]
+                    && rep.x <= ob[1]
+                    && rep.y >= ob[2]
+                    && rep.y <= ob[3]
+                    && point_strictly_inside_loop(rep, other, lines, arcs, circles, budget)?
+                {
+                    return Err(Invalid("holes must not overlap or nest"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_mixed_pair(
+    p1: MixedPrim,
+    p2: MixedPrim,
+    lines: &[LineEdge],
+    arcs: &[ArcEdge],
+    circles: &[(usize, Circle)],
+    budget: &mut Budget,
+) -> Result<()> {
+    match (p1, p2) {
+        (MixedPrim::Line(i), MixedPrim::Line(j)) => {
+            let l1 = *lines.get(i).ok_or(UNCERTAIN)?;
+            let l2 = *lines.get(j).ok_or(UNCERTAIN)?;
+            if l1.loop_idx == l2.loop_idx
+                && (l1.a_key == l2.b_key
+                    || l1.b_key == l2.a_key
+                    || l1.a_key == l2.a_key
+                    || l1.b_key == l2.b_key)
+            {
+                let (shared, other1, other2) = if l1.b_key == l2.a_key {
+                    (l1.b, l1.a, l2.b)
+                } else if l1.a_key == l2.b_key {
+                    (l1.a, l1.b, l2.a)
+                } else if l1.a_key == l2.a_key {
+                    (l1.a, l1.b, l2.b)
+                } else {
+                    (l1.b, l1.a, l2.a)
+                };
+                if orient(other1, shared, other2)? == 0
+                    && (in_box(other2, other1, shared) || in_box(other1, shared, other2))
+                {
+                    return Err(Invalid("self-intersecting or overlapping hatch boundary"));
+                }
+                return Ok(());
+            }
+            if intersect(l1.a, l1.b, l2.a, l2.b)? {
+                return Err(if l1.loop_idx == l2.loop_idx {
+                    Invalid("self-intersecting or overlapping hatch boundary")
+                } else {
+                    Invalid("region boundaries touch or intersect")
+                });
+            }
+            Ok(())
+        }
+        (MixedPrim::Arc(i), MixedPrim::Line(j)) | (MixedPrim::Line(j), MixedPrim::Arc(i)) => {
+            let a = *arcs.get(i).ok_or(UNCERTAIN)?;
+            let l = *lines.get(j).ok_or(UNCERTAIN)?;
+            let share_a = a.loop_idx == l.loop_idx && (l.a_key == a.a_key || l.a_key == a.b_key);
+            let share_b = a.loop_idx == l.loop_idx && (l.b_key == a.a_key || l.b_key == a.b_key);
+            arc::disjoint_arc_segment(&a, l.a, l.b, share_a, share_b, budget)
+        }
+        (MixedPrim::Arc(i), MixedPrim::Arc(j)) => {
+            let a1 = *arcs.get(i).ok_or(UNCERTAIN)?;
+            let a2 = *arcs.get(j).ok_or(UNCERTAIN)?;
+            let mut shared = Vec::new();
+            if a1.loop_idx == a2.loop_idx {
+                if a1.a_key == a2.a_key || a1.a_key == a2.b_key {
+                    push(&mut shared, a1.a)?;
+                }
+                if a1.b_key == a2.a_key || a1.b_key == a2.b_key {
+                    push(&mut shared, a1.b)?;
+                }
+            }
+            arc::disjoint_arc_arc(&a1, &a2, &shared, budget)
+        }
+        (MixedPrim::Circle(i), MixedPrim::Circle(j)) => {
+            let (l1, c1) = *circles.get(i).ok_or(UNCERTAIN)?;
+            let (l2, c2) = *circles.get(j).ok_or(UNCERTAIN)?;
+            if l1 == 0 || l2 == 0 {
+                let (outer, hole) = if l1 == 0 { (c1, c2) } else { (c2, c1) };
+                if hole.radius < outer.radius
+                    && circle::dist_sq_minus_sq_sign(
+                        hole.center,
+                        outer.center,
+                        outer.radius,
+                        -hole.radius,
+                        budget,
+                    )? < 0
+                {
+                    return Ok(());
+                }
+                return Err(Invalid(
+                    "circular hatch hole must be strictly inside outer circle",
+                ));
+            }
+            circle::disjoint_circles(c1, c2, budget)
+        }
+        (MixedPrim::Circle(i), MixedPrim::Line(j)) | (MixedPrim::Line(j), MixedPrim::Circle(i)) => {
+            let (c_loop, c) = *circles.get(i).ok_or(UNCERTAIN)?;
+            let l = *lines.get(j).ok_or(UNCERTAIN)?;
+            // A segment strictly inside a circular outer (by convexity of the disk) never
+            // touches or crosses the circle boundary.
+            if c_loop == 0
+                && circle::point_strictly_inside(l.a, c, budget)?
+                && circle::point_strictly_inside(l.b, c, budget)?
+            {
+                return Ok(());
+            }
+            circle::disjoint_circle_segment(c, l.a, l.b, budget)
+        }
+        (MixedPrim::Circle(i), MixedPrim::Arc(j)) | (MixedPrim::Arc(j), MixedPrim::Circle(i)) => {
+            let (_, c) = *circles.get(i).ok_or(UNCERTAIN)?;
+            let a = *arcs.get(j).ok_or(UNCERTAIN)?;
+            arc::disjoint_arc_circle(&a, c, budget)
+        }
+    }
 }

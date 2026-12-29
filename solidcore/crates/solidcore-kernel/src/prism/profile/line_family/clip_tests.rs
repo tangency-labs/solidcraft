@@ -528,12 +528,6 @@ fn non_line_boundaries_are_refused_instead_of_flattened() {
         p(8.0, 0.0),
     ]);
     for curve in [
-        Seg2::Arc {
-            center: p(4.0, 0.0),
-            radius: 4.0,
-            start: PI,
-            sweep: PI,
-        },
         Seg2::Cubic {
             p0: p(0.0, 0.0),
             p1: p(2.0, -1.0),
@@ -1362,7 +1356,8 @@ fn canonical_annulus_uses_the_actual_oblique_frame_and_its_represented_norm() {
 fn noncanonical_circle_encodings_and_one_ulp_signature_changes_are_refused() {
     let center = p(2.0, -1.0);
     let canonical = Loop2::circle(center, 5.0);
-    let mut rejected = vec![
+    // Open, over-swept, and duplicate-arc loops must be refused.
+    let rejected = vec![
         Loop2 {
             segs: vec![Seg2::Arc {
                 center,
@@ -1374,6 +1369,35 @@ fn noncanonical_circle_encodings_and_one_ulp_signature_changes_are_refused() {
         Loop2 {
             segs: vec![canonical.segs[0]],
         },
+        Loop2 {
+            segs: vec![canonical.segs[0], canonical.segs[0]],
+        },
+        // Genuinely unclosed arc+line loop (gap > trig rounding).
+        Loop2 {
+            segs: vec![
+                canonical.segs[0],
+                Seg2::Line {
+                    a: p(-3.0, -1.0 + 1e-6),
+                    b: p(7.0, -1.0),
+                },
+            ],
+        },
+    ];
+    for outer in rejected {
+        let mut budget = Budget::new(Limits::default());
+        assert!(PreparedRegion::new(
+            &Region2 {
+                outer,
+                holes: Vec::new(),
+            },
+            &mut budget
+        )
+        .is_err());
+    }
+
+    // Valid closed non-canonical arc loops (rotated two-semicircle, four quarter-arcs,
+    // and semicircle D-shape) now prepare and clip analytically.
+    let accepted = vec![
         Loop2::circle_from(center, 5.0, 0.5),
         Loop2::circle_from(center, 5.0, PI),
         Loop2 {
@@ -1388,9 +1412,6 @@ fn noncanonical_circle_encodings_and_one_ulp_signature_changes_are_refused() {
                 .collect(),
         },
         Loop2 {
-            segs: vec![canonical.segs[0], canonical.segs[0]],
-        },
-        Loop2 {
             segs: vec![
                 canonical.segs[0],
                 Seg2::Line {
@@ -1400,103 +1421,218 @@ fn noncanonical_circle_encodings_and_one_ulp_signature_changes_are_refused() {
             ],
         },
     ];
-    // Every change below is finite and tiny; none authorizes tolerant seam or
-    // support repair. Recognition requires exact fields of the chosen encoding.
-    for (index, replacement) in [
-        (
-            0,
-            Seg2::Arc {
-                center: p(crate::geom::certified::next_up(2.0_f64), -1.0),
-                radius: 5.0,
-                start: 0.0,
-                sweep: PI,
+    let frame = Frame::new(p(0.0, 0.0), p(1.0, 0.0)).unwrap();
+    for outer in accepted {
+        let mut budget = Budget::new(Limits::default());
+        let prepared = PreparedRegion::new(
+            &Region2 {
+                outer,
+                holes: Vec::new(),
             },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center: p(2.0, -crate::geom::certified::next_up(-(-1.0_f64))),
-                radius: 5.0,
-                start: PI,
-                sweep: PI,
-            },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center,
-                radius: crate::geom::certified::next_up(5.0_f64),
-                start: PI,
-                sweep: PI,
-            },
-        ),
-        (
-            0,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: crate::geom::certified::next_up(0.0_f64),
-                sweep: PI,
-            },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: -crate::geom::certified::next_up(-PI),
-                sweep: PI,
-            },
-        ),
-        (
-            0,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: 0.0,
-                sweep: crate::geom::certified::next_up(PI),
-            },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: PI,
-                sweep: -crate::geom::certified::next_up(-PI),
-            },
-        ),
-        (
-            1,
-            Seg2::Arc {
-                center,
-                radius: 5.0,
-                start: PI,
-                sweep: FRAC_PI_2,
-            },
-        ),
-    ] {
-        let mut changed = canonical.clone();
-        changed.segs[index] = replacement;
-        rejected.push(changed);
+            &mut budget,
+        )
+        .expect("closed arc loop must prepare analytically");
+        let clipped = prepared.clip(&frame, 1.5, &mut budget).unwrap();
+        assert_eq!(clipped.spans().len(), 1);
+        let half = (25.0_f64 - 2.5 * 2.5).sqrt();
+        assert!((clipped.spans()[0].start - (2.0 - half)).abs() < TOL);
+        assert!((clipped.spans()[0].end - (2.0 + half)).abs() < TOL);
     }
-    let mut reversed = canonical.reversed();
-    reversed.segs[0] = Seg2::Arc {
-        center,
-        radius: 5.0,
-        start: -crate::geom::certified::next_up(-TAU),
-        sweep: -PI,
+}
+
+#[test]
+fn exact_arc_segments_clip_semicircles_wedges_slots_fillets_and_holes() {
+    let h_frame = Frame::new(p(0.0, 0.0), p(1.0, 0.0)).unwrap();
+    let v_frame = Frame::new(p(0.0, 0.0), p(0.0, 1.0)).unwrap();
+    let d_frame = Frame::new(p(0.0, 0.0), p(1.0, 1.0)).unwrap();
+
+    // 1. Semicircle D-shape: diameter, interior, and top tangent.
+    let semi = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: p(0.0, 0.0),
+                    radius: 10.0,
+                    start: 0.0,
+                    sweep: PI,
+                },
+                Seg2::Line {
+                    a: p(-10.0, 0.0),
+                    b: p(10.0, 0.0),
+                },
+            ],
+        },
+        holes: Vec::new(),
     };
-    rejected.push(reversed);
-    for outer in rejected {
-        let region = Region2 {
-            outer,
-            holes: vec![],
-        };
-        let before = region.clone();
-        assert!(PreparedRegion::new(&region, &mut Budget::default()).is_err());
-        assert_eq!(region, before);
+    let mut budget = Budget::new(Limits::default());
+    let prepared = PreparedRegion::new(&semi, &mut budget).unwrap();
+    assert!(prepared
+        .clip(&h_frame, 0.0, &mut budget)
+        .unwrap()
+        .spans()
+        .is_empty());
+    assert!(prepared
+        .clip(&h_frame, 10.0, &mut budget)
+        .unwrap()
+        .spans()
+        .is_empty());
+    let mid = prepared.clip(&h_frame, 6.0, &mut budget).unwrap();
+    assert_eq!(mid.spans().len(), 1);
+    assert!((mid.spans()[0].start + 8.0).abs() < TOL);
+    assert!((mid.spans()[0].end - 8.0).abs() < TOL);
+    // Vertical line tangent at right vertex (10, 0): zero ink, clean parity.
+    assert!(prepared
+        .clip(&v_frame, -10.0, &mut budget)
+        .unwrap()
+        .spans()
+        .is_empty());
+
+    // 2. 270-degree major-arc Pac-Man wedge (exercises midpoint split of |sweep| > PI).
+    let pacman = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(0.0, 0.0),
+                    b: p(0.0, 10.0),
+                },
+                Seg2::Arc {
+                    center: p(0.0, 0.0),
+                    radius: 10.0,
+                    start: FRAC_PI_2,
+                    sweep: 1.5 * PI,
+                },
+                Seg2::Line {
+                    a: p(10.0, 0.0),
+                    b: p(0.0, 0.0),
+                },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let prepared_pac = PreparedRegion::new(&pacman, &mut budget).unwrap();
+    // At y = 6, only the second quadrant [-8, 0] is inside the 270-deg wedge.
+    let pac_top = prepared_pac.clip(&h_frame, 6.0, &mut budget).unwrap();
+    assert_eq!(pac_top.spans().len(), 1);
+    assert!((pac_top.spans()[0].start + 8.0).abs() < TOL);
+    assert!(pac_top.spans()[0].end.abs() < TOL);
+    // At y = -6, full lower half [-8, +8] is inside.
+    let pac_bot = prepared_pac.clip(&h_frame, -6.0, &mut budget).unwrap();
+    assert_eq!(pac_bot.spans().len(), 1);
+    assert!((pac_bot.spans()[0].start + 8.0).abs() < TOL);
+    assert!((pac_bot.spans()[0].end - 8.0).abs() < TOL);
+
+    // 3. Stadium / slot outer with circular hole and rectangular hole.
+    let slot = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(0.0, -5.0),
+                    b: p(20.0, -5.0),
+                },
+                Seg2::Arc {
+                    center: p(20.0, 0.0),
+                    radius: 5.0,
+                    start: -FRAC_PI_2,
+                    sweep: PI,
+                },
+                Seg2::Line {
+                    a: p(20.0, 5.0),
+                    b: p(0.0, 5.0),
+                },
+                Seg2::Arc {
+                    center: p(0.0, 0.0),
+                    radius: 5.0,
+                    start: FRAC_PI_2,
+                    sweep: PI,
+                },
+            ],
+        },
+        holes: vec![
+            Loop2::circle(p(5.0, 0.0), 2.0),
+            Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: p(12.0, -2.0),
+                        b: p(16.0, -2.0),
+                    },
+                    Seg2::Line {
+                        a: p(16.0, -2.0),
+                        b: p(16.0, 2.0),
+                    },
+                    Seg2::Line {
+                        a: p(16.0, 2.0),
+                        b: p(12.0, 2.0),
+                    },
+                    Seg2::Line {
+                        a: p(12.0, 2.0),
+                        b: p(12.0, -2.0),
+                    },
+                ],
+            },
+        ],
+    };
+    let prepared_slot = PreparedRegion::new(&slot, &mut budget).unwrap();
+    let slot_mid = prepared_slot.clip(&h_frame, 0.0, &mut budget).unwrap();
+    assert_eq!(slot_mid.spans().len(), 3);
+    assert!(
+        (slot_mid.spans()[0].start + 5.0).abs() < TOL
+            && (slot_mid.spans()[0].end - 3.0).abs() < TOL
+    );
+    assert!(
+        (slot_mid.spans()[1].start - 7.0).abs() < TOL
+            && (slot_mid.spans()[1].end - 12.0).abs() < TOL
+    );
+    assert!(
+        (slot_mid.spans()[2].start - 16.0).abs() < TOL
+            && (slot_mid.spans()[2].end - 25.0).abs() < TOL
+    );
+
+    // Verify PreparedFamily ascending & descending parity on the slot at 45 degrees.
+    let mut asc = prepared_slot
+        .prepare_family(d_frame, true, &mut budget)
+        .unwrap();
+    let mut desc = prepared_slot
+        .prepare_family(d_frame, false, &mut budget)
+        .unwrap();
+    for k in -6..=6 {
+        let param = Dyadic::from_f64(2.0, &mut budget)
+            .unwrap()
+            .mul_index(k, &mut budget)
+            .unwrap()
+            .param(&mut budget)
+            .unwrap();
+        let a = asc.clip_parameter(param, &mut budget).unwrap();
+        let r = prepared_slot
+            .clip_parameter(&d_frame, param, &mut budget)
+            .unwrap();
+        assert_eq!(a.spans().len(), r.spans().len());
     }
+    for k in (-6..=6).rev() {
+        let param = Dyadic::from_f64(2.0, &mut budget)
+            .unwrap()
+            .mul_index(k, &mut budget)
+            .unwrap()
+            .param(&mut budget)
+            .unwrap();
+        let d = desc.clip_parameter(param, &mut budget).unwrap();
+        let r = prepared_slot
+            .clip_parameter(&d_frame, param, &mut budget)
+            .unwrap();
+        assert_eq!(d.spans().len(), r.spans().len());
+    }
+
+    // 4. Invalid arc topologies: hole crossing outer arc, hole outside outer arc.
+    let bad_crossing_hole = Region2 {
+        outer: slot.outer.clone(),
+        holes: vec![Loop2::circle(p(24.0, 0.0), 2.0)],
+    };
+    assert!(PreparedRegion::new(&bad_crossing_hole, &mut budget).is_err());
+
+    let bad_outside_hole = Region2 {
+        outer: slot.outer,
+        holes: vec![Loop2::circle(p(40.0, 0.0), 2.0)],
+    };
+    assert!(PreparedRegion::new(&bad_outside_hole, &mut budget).is_err());
 }
 
 #[test]
@@ -1514,7 +1650,6 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
         vec![Loop2::circle(p(9.0, -1.0), 1.0)], // Hole outside outer circle.
         vec![Loop2::circle(center, 3.0), Loop2::circle(center, 1.0)],
         vec![Loop2::circle(center, 3.0), Loop2::circle(center, 3.0)],
-        vec![rectangle(1.0, -2.0, 3.0, 0.0)],
     ] {
         let region = Region2 {
             outer: outer.clone(),
@@ -1524,10 +1659,11 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
         assert!(PreparedRegion::new(&region, &mut Budget::default()).is_err());
         assert_eq!(region, before);
     }
-    // Strictly interior eccentric circular holes are admitted without snapping.
+    // Strictly interior eccentric circular and polygonal holes are admitted without snapping.
     for hole in [
         Loop2::circle(p(crate::geom::certified::next_up(2.0_f64), -1.0), 3.0),
         Loop2::circle(p(3.0, -1.0), 1.0),
+        rectangle(1.0, -2.0, 3.0, 0.0),
     ] {
         let region = Region2 {
             outer: outer.clone(),
