@@ -234,7 +234,10 @@ mod tests {
                 let (u, v) = ((0.6 * x + 0.8 * y).abs(), (0.6 * y - 0.8 * x).abs());
                 let (du, dv) = (u - (25.0 - r), v - (10.0 - r));
                 assert!(du > -1e-9 && dv > -1e-9, "{p:?} is not at a corner");
-                assert!((du.max(0.0).hypot(dv.max(0.0)) - r).abs() < 1e-9, "{p:?}");
+                assert!(
+                    (du.max(0.0).det_hypot(dv.max(0.0)) - r).abs() < 1e-9,
+                    "{p:?}"
+                );
             }
         }
         let sharp = rounded_rectangle_outline(corners, f64::NAN, 0).unwrap_or_default();
