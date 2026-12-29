@@ -421,6 +421,27 @@ fn turned() -> (Body, f64) {
     (body, 2.0 * PI * 6.0 * 36.0)
 }
 
+/// The arch of [`turned`] and its volume, its wall held as a revolution. The kernel's own turning
+/// makes a net, so the wall is stated as a revolution of the curve its seam runs on, as another
+/// kernel would state it, and read.
+fn turned_by_definition() -> (Body, f64) {
+    let (body, volume) = turned();
+    let mut given = to_neutral(&body).unwrap();
+    let wall = given.model.surfaces.iter().position(|s| matches!(s.carrier, model::SurfaceCarrier::Nurbs(_))).expect("the arch's wall");
+    let seam = body.record().edges.iter().position(|e| matches!(e.curve, Curve::Spline { .. })).expect("the wall's seam");
+    let start = body.record().vertices[body.record().edges[seam].vertices[0] as usize].point;
+    given.model.surfaces[wall].carrier = model::SurfaceCarrier::Revolution { profile: format!("k{seam}"), origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
+    let id = given.model.surfaces[wall].id.clone();
+    for f in given.model.faces.iter_mut().filter(|f| f.surface == id) {
+        // ∂angle × ∂profile is up, out of the body, for a profile that runs inward from radius 9.
+        f.sense = if (start[0] * start[0] + start[2] * start[2]).sqrt() > 6.0 { model::Sense::Forward } else { model::Sense::Reversed };
+    }
+    given.model.coedges.iter_mut().for_each(|c| c.pcurve = None);
+    let read = from_neutral(&given).unwrap().body;
+    assert!(read.record().faces.iter().any(|f| matches!(f.surface, Surface::PlacedRevolution { .. })), "the record holds the revolution");
+    (read, volume)
+}
+
 /// A turn of 0.7 about (1, 2, 2)/3 and a move, by columns.
 fn motion() -> [[f64; 4]; 4] {
     let (k, (s, c)) = ([1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], (0.7_f64.det_sin(), 0.7_f64.det_cos()));
@@ -664,22 +685,7 @@ fn nurbs_walls_and_their_pcurves_cross() {
 
 #[test]
 fn revolutions_cross_by_their_profile_where_they_are_placed() {
-    // The kernel's own turning makes a net, so the arch's wall is stated as a revolution of the
-    // curve its seam runs on, as another kernel would state it, and read.
-    let (body, volume) = turned();
-    let mut given = to_neutral(&body).unwrap();
-    let wall = given.model.surfaces.iter().position(|s| matches!(s.carrier, model::SurfaceCarrier::Nurbs(_))).expect("the arch's wall");
-    let seam = body.record().edges.iter().position(|e| matches!(e.curve, Curve::Spline { .. })).expect("the wall's seam");
-    let start = body.record().vertices[body.record().edges[seam].vertices[0] as usize].point;
-    given.model.surfaces[wall].carrier = model::SurfaceCarrier::Revolution { profile: format!("k{seam}"), origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
-    let id = given.model.surfaces[wall].id.clone();
-    for f in given.model.faces.iter_mut().filter(|f| f.surface == id) {
-        // ∂angle × ∂profile is up, out of the body, for a profile that runs inward from radius 9.
-        f.sense = if (start[0] * start[0] + start[2] * start[2]).sqrt() > 6.0 { model::Sense::Forward } else { model::Sense::Reversed };
-    }
-    given.model.coedges.iter_mut().for_each(|c| c.pcurve = None);
-    let read = from_neutral(&given).unwrap().body;
-    assert!(read.record().faces.iter().any(|f| matches!(f.surface, Surface::PlacedRevolution { .. })), "the record holds the revolution");
+    let (read, volume) = turned_by_definition();
     let placed = crate::transform_matrix(&read, motion()).unwrap();
     for (what, body) in [("a turned arch", &read), ("a turned arch, moved", &placed)] {
         let (given, _) = round_trip(what, body, Some(volume), None);
@@ -2229,7 +2235,7 @@ fn a_line_is_read_at_the_speed_its_direction_gives() {
 /// vector runs its surface no further than its face: none of them at length 1 is the same body.
 #[test]
 fn axes_are_read_at_any_length() {
-    let (ring, ring_volume) = turned();
+    let (ring, ring_volume) = turned_by_definition();
     let sphere = crate::sphere(v(1.0, -1.0, 2.0), 3.0).unwrap();
     let torus = crate::torus(v(0.0, 0.0, 0.0), 5.0, 1.0).unwrap();
     let rod = cylinder(v(1.0, 2.0, 3.0), v(1.0, 1.0, 0.5), 2.0, 5.0).unwrap();
