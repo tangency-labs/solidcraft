@@ -15492,8 +15492,9 @@ fn parts_of_a_ball_scaled_unevenly_by_0_75_0_say_so_when_opened() {
 }
 
 /// The other side of decision 230: an M8 thread, four turns of it on a rod 5 long, scaled 1.05 times along Y
-/// alone and saved by the 0.75.0 release CLI. Its faces wind round the rod more than once, as they should: nothing
-/// is said of a wrong size, when it opens or when it is built again.
+/// alone and saved by the 0.75.0 release CLI. Nothing is said of a wrong size, when it opens or when it is built
+/// again. (0.75.0 kept its faces on surfaces that wind with the thread, none past their own turn. An outline that
+/// does wind round its surface several times is in the kernel's `only_a_jump_past_a_whole_turn_is_one`.)
 #[test]
 fn a_thread_scaled_unevenly_by_0_75_0_opens_without_a_word_of_its_size() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thread-scaled-unevenly-0.75.0.sc");
