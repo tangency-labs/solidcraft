@@ -1,0 +1,271 @@
+//! A curve made on a face (Helix, Isoparametric Curve, Project to Surface) stays on that face by
+//! its name: with the face moved away or gone, it does not go to another face that is nearer its
+//! point (#43569). A plate holds two posts of radius 8, `A` about x = 0 and `B` about x = 30.
+
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
+
+use crate::Session;
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    match s.execute(id, &p) {
+        Ok(v) => v,
+        Err(e) => panic!("{id} {p}: {e}"),
+    }
+}
+
+const CURVES: [&str; 3] = ["sketch.helix", "sketch.isoparametric_curve", "sketch.project_to_surface"];
+
+/// The plate with its posts, and the line Project to Surface projects, in front of both.
+fn posts(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [-20, 0, -5], "length": 140, "width": 40, "height": 5, "body_name": "Plate", "name": "Base"}));
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(s, "solid.cylinder", json!({"radius": 8, "height": 30, "base": [x, 20, 0], "operation": "join", "targets": ["Plate"], "name": name}));
+    }
+    // Up in this plane is -z: the line runs at z = 15.
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "Source"}));
+    run(s, "sketch.line", json!({"points": [[-30, -15], [130, -15]]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Make the curve `cmd` makes on the post about `x`, in the sketch being edited; its link.
+fn draw(s: &mut Session, cmd: &str, x: i32) -> String {
+    let p = match cmd {
+        "sketch.helix" => json!({"face": [x + 8, 20, 15], "turns": 2}),
+        "sketch.isoparametric_curve" => json!({"face": [x + 8, 20, 15], "direction": "u"}),
+        _ => json!({"face": [x, 12, 15], "curves": [{"sketch": "Source", "curve": "l1"}]}),
+    };
+    let r = run(s, cmd, p);
+    let made = if r["links"].is_array() { &r["links"][0] } else { &r };
+    made["link"].as_str().unwrap_or_else(|| panic!("{cmd}: {r}")).to_string()
+}
+
+/// [`posts`] with the curve `cmd` makes on post `A`, in the finished sketch `S`.
+fn on_a(cmd: &str) -> Session {
+    let mut s = crate::session();
+    on_a_in(&mut s, cmd);
+    s
+}
+
+fn on_a_in(s: &mut Session, cmd: &str) {
+    posts(s);
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    draw(s, cmd, 0);
+    run(s, "sketch.finish", json!({}));
+    built(s, cmd);
+}
+
+fn built(s: &Session, what: &str) {
+    let failed: Vec<_> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| (&r.name, &r.error)).collect();
+    assert!(failed.is_empty(), "{what}: {failed:?}");
+}
+
+fn feature(s: &Session, name: &str) -> u64 {
+    s.doc.features.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no {name}")).id
+}
+
+/// The points of the 3D curves of sketch `id` as the model has them.
+fn points(s: &Session, id: u64) -> Vec<[f64; 3]> {
+    let st = s.model.state();
+    let sketch = &st.sketch(id).unwrap().sketch;
+    sketch.wires.iter().flat_map(|w| w.pts.iter().map(|p| [p.x, p.y, p.z])).collect()
+}
+
+/// Whether the curves of sketch `id` go round the post about `x`, from side to side of it.
+#[track_caller]
+fn round_post(s: &Session, id: u64, x: f64, what: &str) {
+    let pts = points(s, id);
+    let lo = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let hi = pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!((lo - (x - 8.0)).abs() < 0.1 && (hi - (x + 8.0)).abs() < 0.1, "{what}: x from {lo} to {hi}, not about {x}");
+}
+
+fn move_post(s: &mut Session, post: &str, x: i32) {
+    run(s, "timeline.edit", json!({"feature": post, "set": {"base": [x, 20, 0]}}));
+}
+
+/// The design of `s` saved, its links changed by `change`, and opened again.
+fn reopened(s: &Session, change: impl Fn(&mut serde_json::Map<String, Value>)) -> Session {
+    fn links(v: &mut Value, change: &dyn Fn(&mut serde_json::Map<String, Value>)) {
+        match v {
+            Value::Object(o) => {
+                for (key, v) in o.iter_mut() {
+                    if key == "links"
+                        && let Value::Array(links) = v
+                    {
+                        links.iter_mut().filter_map(Value::as_object_mut).for_each(change);
+                    } else {
+                        links(v, change);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|v| links(v, change)),
+            _ => {}
+        }
+    }
+    let mut saved: Value = serde_json::from_str(s.doc.to_json().as_str()).unwrap();
+    links(&mut saved, &change);
+    crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+}
+
+/// The curve `cmd` makes goes with its post: near, past the other post and back, and after the
+/// design was saved and opened again.
+fn follows_its_face(cmd: &str) {
+    let mut s = on_a(cmd);
+    let id = feature(&s, "S");
+    round_post(&s, id, 0.0, cmd);
+    for x in [5, 80, 0] {
+        move_post(&mut s, "A", x);
+        built(&s, cmd);
+        round_post(&s, id, f64::from(x), cmd);
+    }
+    let mut s = reopened(&s, |_| {});
+    move_post(&mut s, "A", 80);
+    built(&s, cmd);
+    round_post(&s, id, 80.0, cmd);
+}
+
+#[test]
+fn a_helix_follows_its_face_past_another_one() {
+    follows_its_face("sketch.helix");
+}
+
+#[test]
+fn an_isoparametric_curve_follows_its_face_past_another_one() {
+    follows_its_face("sketch.isoparametric_curve");
+}
+
+#[test]
+fn a_curve_projected_to_a_face_follows_it_past_another_one() {
+    follows_its_face("sketch.project_to_surface");
+}
+
+/// With its post suppressed, the sketch names the curve `cmd` made as lost; with the post back, the
+/// curve is on it again.
+fn says_its_face_is_gone(cmd: &str) {
+    let mut s = on_a(cmd);
+    run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": true}));
+    let said = s.model.results.iter().find(|r| r.name == "S").and_then(|r| r.error.clone());
+    let said = said.unwrap_or_else(|| panic!("{cmd}: nothing said"));
+    assert!(solidcraft_doc::mentions_lost_projection(&said), "{cmd}: {said}");
+    run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": false}));
+    built(&s, cmd);
+    round_post(&s, feature(&s, "S"), 0.0, cmd);
+}
+
+#[test]
+fn a_helix_whose_face_is_gone_says_so() {
+    says_its_face_is_gone("sketch.helix");
+}
+
+#[test]
+fn an_isoparametric_curve_whose_face_is_gone_says_so() {
+    says_its_face_is_gone("sketch.isoparametric_curve");
+}
+
+#[test]
+fn a_curve_projected_to_a_face_that_is_gone_says_so() {
+    says_its_face_is_gone("sketch.project_to_surface");
+}
+
+#[test]
+fn a_pipe_along_a_helix_goes_with_the_helixs_face() {
+    let mut s = on_a("sketch.helix");
+    let wire = {
+        let st = s.model.state();
+        st.sketch(feature(&s, "S")).unwrap().sketch.wires[0].id.clone()
+    };
+    run(&mut s, "solid.pipe", json!({"path_sketch": "S", "path": [wire], "diameter": 2, "operation": "new", "name": "Coil"}));
+    move_post(&mut s, "A", 80);
+    built(&s, "pipe");
+    let st = s.model.state();
+    let coil = st.bodies.iter().find(|b| b.name != "Plate").unwrap();
+    let bounds = coil.mesh().bounds();
+    assert!((bounds.min.x - 71.0).abs() < 0.2 && (bounds.max.x - 89.0).abs() < 0.2, "{bounds:?}");
+}
+
+/// A helix put on another post by an edit keeps to that post, not to the one it was on.
+#[test]
+fn a_helix_edited_onto_another_face_follows_that_face() {
+    let mut s = on_a("sketch.helix");
+    let id = feature(&s, "S");
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    let link = s.model.state().sketch(id).unwrap().sketch.links[0].id.clone();
+    run(&mut s, "sketch.helix", json!({"face": [38, 20, 15], "turns": 2, "link": link}));
+    run(&mut s, "sketch.finish", json!({}));
+    round_post(&s, id, 30.0, "edited");
+    move_post(&mut s, "B", 90);
+    built(&s, "edited");
+    round_post(&s, id, 90.0, "edited, then moved");
+}
+
+/// A design saved without the face's name builds as it did, its curve on the face nearest the
+/// point. An edit of the sketch gives the curve the name, and it follows from then on.
+#[test]
+fn a_curve_saved_without_its_faces_name_builds_as_before_and_gets_it_by_an_edit() {
+    let unnamed = |link: &mut serde_json::Map<String, Value>| {
+        link.remove("face_name");
+        link.remove("face_name_at");
+    };
+    for cmd in CURVES {
+        let s = on_a(cmd);
+        let id = feature(&s, "S");
+        let mut old = reopened(&s, unnamed);
+        built(&old, cmd);
+        assert_eq!(points(&old, id), points(&s, id), "{cmd}: the curve of an older design changed");
+        assert!(!old.doc.to_json().as_str().contains("face_name_at"), "{cmd}: opening an older design changed it");
+        run(&mut old, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut old, "sketch.point", json!({"point": [1, 1]}));
+        run(&mut old, "sketch.finish", json!({}));
+        move_post(&mut old, "A", 80);
+        built(&old, cmd);
+        round_post(&old, id, 80.0, cmd);
+    }
+}
+
+/// An older version that puts the curve on another face saves the new point and keeps the name it
+/// does not know: the point decides, not the name left over.
+#[test]
+fn a_name_left_over_from_another_point_does_not_count() {
+    let s = on_a("sketch.helix");
+    let id = feature(&s, "S");
+    let moved = reopened(&s, |link| {
+        let source = link.get_mut("source").unwrap();
+        let mut on_b = source.to_string();
+        // The point of the helix's face, wherever the source keeps it.
+        let at = find_at(source).unwrap().to_string();
+        on_b = on_b.replacen(&format!("\"at\":{at}"), "\"at\":[38.0,20.0,15.0]", 1);
+        *source = serde_json::from_str(&on_b).unwrap();
+    });
+    built(&moved, "left over");
+    round_post(&moved, id, 30.0, "left over");
+}
+
+fn find_at(v: &Value) -> Option<&Value> {
+    let o = v.as_object()?;
+    o.get("at").or_else(|| o.values().find_map(find_at))
+}
+
+/// The curve of a component's copy (Paste New) is on the copy's post: it goes with that one, and
+/// the first component's stays.
+#[test]
+fn the_curve_of_a_copied_component_follows_the_copys_face() {
+    for cmd in CURVES {
+        let mut s = crate::session();
+        let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+        on_a_in(&mut s, cmd);
+        let of = |s: &Session, component: u64| -> Vec<u64> { s.doc.features.iter().filter(|f| f.component == component).map(|f| f.id).collect() };
+        let first = of(&s, part);
+        let (id, post) = (feature(&s, "S"), feature(&s, "A"));
+        let copy = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}))["component"].as_u64().unwrap();
+        built(&s, cmd);
+        let copies = of(&s, copy);
+        assert_eq!(copies.len(), first.len(), "{cmd}");
+        let copy_of = |of: u64| copies[first.iter().position(|f| *f == of).unwrap()];
+        run(&mut s, "timeline.edit", json!({"feature": copy_of(post), "set": {"base": [80, 20, 0]}}));
+        built(&s, cmd);
+        round_post(&s, copy_of(id), 80.0, cmd);
+        round_post(&s, id, 0.0, cmd);
+    }
+}
