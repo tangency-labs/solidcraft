@@ -428,7 +428,10 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>, ahead: Option<Ops
         log::debug!(target: "repair", "curve cusp heal not kept: no check decided it");
         return Ok(None);
     };
-    let out = Body::from_record(healed.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    // The heal only removes faces: one that was not proved is no more proved now (#38550, #40645 review).
+    let was = body.unchecked_faces();
+    let unchecked = healed.face_source.iter().enumerate().filter(|(_, source)| was.contains(source)).map(|(face, _)| face).collect();
+    let out = Body::from_smlib_record_unchecked(healed.record, unchecked)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "curve cusp heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
