@@ -74,9 +74,7 @@ use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandl
 use solidcore::topology::{edge, EdgeId};
 use solidcore::{EntityRef, Vec3};
 
-use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
-};
+use super::{blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn};
 use crate::body::Expect;
 use crate::session::with_body;
 use crate::sweep::Curve;
@@ -407,7 +405,6 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         kind,
         size,
         options,
-        split,
         ..
     } = steps;
     let sizes = vec![size; at.len()];
@@ -422,7 +419,6 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         Corners::Filled,
         options,
         InTurn::Yes,
-        split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -477,8 +473,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
 /// planned wall leaves none at any size ([`WallColumn::leaves_no_room`]: one leaning over its
 /// face, T-7242, or one whose foot is left open, ending on the picked edge,
 /// tangency-labs/solidcraft#18424), and not with the loops' columns alone: a refusal beside
-/// walls square to the face on feet that close into loops stands. `split`: the End split along
-/// a notch's line the blends are built with ([`SplitEnds`]). `square_runs`: the last answer to
+/// walls square to the face on feet that close into loops stands. `square_runs`: the last answer to
 /// the refusal, with the open runs of walls all square to the face planned too; `None` where
 /// none is planned (the build without them was tried first). `square_only`: with those runs
 /// alone, for a blend refused beside such a wall and not as running into one: the part's other
@@ -496,7 +491,6 @@ pub(super) fn blend_into_walls(
     each: &[f64],
     options: BlendOptions,
     no_room: bool,
-    split: SplitEnds,
     square_runs: bool,
     square_only: bool,
     pieces: Pieces<'_>,
@@ -631,7 +625,6 @@ pub(super) fn blend_into_walls(
         kind,
         size,
         options,
-        split,
         square_only,
         pieces,
     };
@@ -842,8 +835,6 @@ struct Steps<'a> {
     size: f64,
     /// Its options.
     options: BlendOptions,
-    /// The End split along a notch's line ([`SplitEnds`]).
-    split: SplitEnds,
     /// With the open runs of square walls alone ([`blend_into_walls`]): the blend must end by
     /// itself without the walls. Not built where its edge runs on smoothly there (it would be
     /// capped square to the edge, not on the walls) or it cuts the material under them. No foot

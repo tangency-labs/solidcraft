@@ -1545,10 +1545,6 @@ struct ConcaveTrim {
     keep_edges: std::cell::Cell<bool>,
     /// The pieces of the chain taken off the seams between them ([`off_short_seam_pieces`]).
     pieces: PieceLength,
-    /// Its sessions build an End across a notch split along the notch's line
-    /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
-    /// ([`SplitEnds`]).
-    split_ends: SplitEnds,
     /// Its concave rounds ride a sharp edge partway ([`EdgeOverflow::RideEdges`]).
     ride_edges: bool,
     /// Its sessions' sides at a joint of the blend (#20018).
@@ -1649,7 +1645,6 @@ impl ConcaveTrim {
             left_without: std::cell::RefCell::new(None),
             keep_edges: std::cell::Cell::new(true),
             pieces: PieceLength::Short,
-            split_ends: SplitEnds::No,
             ride_edges: false,
             at_joints: JointSides::Kept,
             kept_at_a_joint: std::cell::Cell::new(false),
@@ -1677,12 +1672,6 @@ impl ConcaveTrim {
     /// This trim, its blend's concave edges each one edge across the seams that split them.
     fn off_seams(mut self) -> Self {
         self.pieces = PieceLength::AnyConcave;
-        self
-    }
-
-    /// This trim, its sessions splitting an End at a notch as `split` says.
-    fn splitting(mut self, split: SplitEnds) -> Self {
-        self.split_ends = split;
         self
     }
 
@@ -2619,9 +2608,6 @@ fn pass_on(
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
         s.set_keep_edges(p.trim.keep_edges.get());
-        // read as the corners are made: an End split at a notch, only on a round's second try
-        // (#34108, [`SplitEnds`])
-        s.set_split_ends_at_notches(p.trim.split_ends == SplitEnds::AtNotches);
         // read as the corners are made: every side rolls over, only on a blend's second try
         // (#20018, [`with_joint_sides`])
         s.set_roll_over_at_joints(p.trim.at_joints == JointSides::RolledOver);
@@ -4929,7 +4915,6 @@ fn blend_impl_tried(
                     corners,
                     options,
                     InTurn::No,
-                    SplitEnds::No,
                 )
             })
         })
@@ -5429,7 +5414,6 @@ fn chords_as_balls(
                 &std::cell::Cell::new(false),
                 &std::cell::Cell::new(false),
                 &std::cell::Cell::new(PolygonLimit::default()),
-                SplitEnds::No,
             )
         })?;
         let found = read_body("rounds_beside", &copy, |_, b| {
@@ -6187,17 +6171,6 @@ enum InTurn {
     Yes,
 }
 
-/// (not upstream, tangency-labs/solidcraft#34108) Whether a blend's fillet sessions build an
-/// End across a notch split along the notch's line, each part of its cap on its own face
-/// ([`FilletSession::set_split_ends_at_notches`]). [`blend_impl_in`] asks it only of a round's
-/// second try, after the first left a body whose pointer check failed; every blend inside that
-/// try (its turns, its pieces) is asked it too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SplitEnds {
-    No,
-    AtNotches,
-}
-
 /// Where the split pass ([`pass_split_at_contact_crossings`]) may run, per thread: only once
 /// every route [`blend_impl_in`] has for a refusal has refused, so a blend that any of them
 /// builds keeps that result.
@@ -6584,11 +6557,10 @@ fn blend_impl_in(
     corners: Corners,
     options: BlendOptions,
     in_turn: InTurn,
-    split: SplitEnds,
 ) -> Result<Blended> {
     let run = || {
         blend_routes(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn,
         )
     };
     if band_seams_asked() {
@@ -6686,7 +6658,6 @@ fn blend_routes(
     corners: Corners,
     options: BlendOptions,
     in_turn: InTurn,
-    split: SplitEnds,
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
@@ -6738,7 +6709,6 @@ fn blend_routes(
             edges,
             each: &each,
             edge_turns,
-            split,
         };
         match crate::attempts::run_opt("ops.blend.step_ends", || {
             step_ends_on_original(body, asked, kind, options)
@@ -6758,7 +6728,6 @@ fn blend_routes(
             edges,
             each: &each,
             edge_turns,
-            split,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.turned_over_in_turns", || {
             turned_over_in_turns(body, asked, options)
@@ -6816,7 +6785,6 @@ fn blend_routes(
             edges,
             each: &each,
             edge_turns,
-            split,
         };
         // (not upstream) a tangent chain of lines and arcs round a plane cap first, its rounds
         // put together in closed form ([`exact_round::chain`]); any other round goes on as
@@ -7004,7 +6972,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             if let Some(blended) = blend_swallowed_strips(body, asked, kind, options)? {
                 return Ok(blended);
@@ -7043,7 +7010,6 @@ fn blend_routes(
             &met_a_turn,
             &unmapped_edge,
             &limit,
-            split,
         )
     });
     // (not upstream) a narrow strip's two long edges rounded with an end edge of it, which the
@@ -7063,7 +7029,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             let note = crate::session::note();
             let code = crate::session::code_now();
@@ -7131,7 +7096,6 @@ fn blend_routes(
                     &met_a_turn,
                     &unmapped_edge,
                     &limit,
-                    split,
                 )
             }) {
                 Ok(made) => Ok(made),
@@ -7218,7 +7182,6 @@ fn blend_routes(
                     &std::cell::Cell::new(false),
                     &unmapped_edge,
                     &limit,
-                    split,
                 );
                 tried.end(&session);
                 match session {
@@ -7263,7 +7226,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             let note = crate::session::note();
             let failed = crate::session::failed_so_far();
@@ -7292,41 +7254,6 @@ fn blend_routes(
         other => other,
     };
     let blended = match blended {
-        // (not upstream, tangency-labs/solidcraft#34108) a round the kernel built without a
-        // valid body (its pointer check failing): built again with an End across a notch split
-        // along the notch's line, each part of its cap on its own face. Only here, so that a
-        // round the first construction builds keeps its result.
-        Err(refused @ Error::NotSolidBecause(crate::SolidTest::PointersInvalid))
-            if kind == Blend::Round && split == SplitEnds::No =>
-        {
-            let note = crate::session::note();
-            let again = blend_impl_in(
-                body,
-                order,
-                kind,
-                edges,
-                sizes,
-                edge_turns,
-                setbacks,
-                corners,
-                options,
-                in_turn,
-                SplitEnds::AtNotches,
-            );
-            match again {
-                Ok(made) => return Ok(made),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e);
-                }
-                Err(_) => {
-                    crate::session::note_back(note);
-                    Err(refused)
-                }
-            }
-        }
-        other => other,
-    };
-    let blended = match blended {
         // (not upstream, #27832) rounds refused for a vertex no corner kind builds, where their
         // chain passes a vertex at which its side wall has no height: the rounds either side
         // of the vertex in turns, each ending there on the face that stands in its way
@@ -7342,7 +7269,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             match crate::attempts::run_opt("ops.blend.pinched_wall_in_turns", || {
                 pinched_wall_in_turns(body, asked, options)
@@ -7437,7 +7363,6 @@ fn blend_routes(
                 &each,
                 options,
                 no_room,
-                split,
                 false,
                 false,
                 round_into_wall::Pieces::WhereSharp(&pieces_missed),
@@ -7622,7 +7547,6 @@ fn blend_routes(
                     edges,
                     each: &each,
                     edge_turns,
-                    split,
                 };
                 if let Some(blended) = blend_swallowed_strips(body, asked, kind, options)? {
                     return Ok(blended);
@@ -7642,7 +7566,7 @@ fn blend_routes(
                 let note = crate::session::note();
                 let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.consuming_faces", || {
-                    consume::blend_consuming_faces(body, order, kind, edges, &each, options, split)
+                    consume::blend_consuming_faces(body, order, kind, edges, &each, options)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -7722,7 +7646,6 @@ fn blend_routes(
                     edges,
                     each: &each,
                     edge_turns,
-                    split,
                 };
                 match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
                     crossing_in_turns(body, asked, kind, options, &crossing, None)
@@ -7761,7 +7684,7 @@ fn blend_routes(
                 // stands, with that note
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
-                    past_opening::round_past_opening(body, order, edges, &each, options, split)
+                    past_opening::round_past_opening(body, order, edges, &each, options)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -7847,7 +7770,6 @@ fn blend_routes(
                     edges,
                     each: &each,
                     edge_turns,
-                    split,
                 };
                 match crate::attempts::run_opt("ops.blend.full_round_in_turns", || {
                     full_round_in_turns(body, asked, options)
@@ -7931,7 +7853,6 @@ fn blend_routes(
                     edges,
                     each: &each,
                     edge_turns,
-                    split,
                 };
                 match crate::attempts::run_opt("ops.blend.into_square_walls", || {
                     square_walls(body, asked, kind, options, beside)
@@ -7960,7 +7881,6 @@ fn blend_routes(
                             &each,
                             options,
                             no_room,
-                            split,
                             false,
                             false,
                             round_into_wall::Pieces::All,
@@ -8008,7 +7928,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             match blend_swallowed_strips(body, asked, kind, options)? {
                 Some(blended) => return Ok(blended),
@@ -8036,7 +7955,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             match crate::attempts::run_opt("ops.blend.curved_rim_in_passes", || {
                 curved_rim_in_passes(body, asked, options)
@@ -8088,7 +8006,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             let refused_for = |reason: RoomReason| matches!(&refused, Error::TooLarge { why: Some(why), .. } if *why == reason);
             let alone = refused_for(RoomReason::RailLeavesFace);
@@ -8175,7 +8092,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             // the refusal's note, code and words, put back where this gives up
             let note = crate::session::note();
@@ -8223,7 +8139,6 @@ fn blend_routes(
                 edges,
                 each: &each,
                 edge_turns,
-                split,
             };
             // the refusal's note, code and words, put back where this gives up
             let note = crate::session::note();
@@ -8321,8 +8236,6 @@ struct Asked<'a> {
     edges: &'a [usize],
     each: &'a [f64],
     edge_turns: &'a [EdgeTurn],
-    /// The ends split at notches, as the blend asked ([`SplitEnds`]).
-    split: SplitEnds,
 }
 
 /// The attribute id of the faces a turn of [`crossing_in_turns`] made, below [`PICKED_ID`] and
@@ -8414,7 +8327,6 @@ fn crossing_in_turns(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let (snapshot, copied_order, seen) = if let Some(o) = order {
         let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
@@ -8503,7 +8415,6 @@ fn crossing_in_turns(
                 each,
                 edge_turns,
                 options,
-                split,
             },
             caps: None,
             whole: kind == Blend::Chamfer,
@@ -8585,7 +8496,6 @@ fn sides_in_turns(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
@@ -8635,7 +8545,6 @@ fn sides_in_turns(
             each,
             edge_turns,
             options,
-            split,
         },
         caps: None,
         whole: false,
@@ -8800,7 +8709,6 @@ fn touching_faces_first(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
     let picked = read_held("blend_touching_faces", body, |_, held| {
@@ -9013,7 +8921,6 @@ fn touching_faces_first(
         Corners::Filled,
         options,
         InTurn::Yes,
-        split,
     )?;
     // the marks off; the faces the rounds made and the cylinders', by index
     let made = with_body("blend_touching_faces", &out, |_, b| {
@@ -9088,7 +8995,6 @@ fn rims_before_feet(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     // the picks' places, with the body's count of edits: the copies below must be of the body as
     // it was here, or the places would name other edges
@@ -9152,7 +9058,6 @@ fn rims_before_feet(
             ..options
         },
         InTurn::No,
-        split,
     )?;
     // what the rims left of the other edges: the edges whose middles lie on them
     let left = with_body(CALL, &out, |k, b| {
@@ -9255,7 +9160,6 @@ fn rims_before_feet(
         Corners::Filled,
         options,
         InTurn::No,
-        split,
     )?;
     // the marks off; the faces both turns made, by index
     let made = with_body(CALL, &out, |_, b| {
@@ -9322,7 +9226,6 @@ fn pinched_wall_in_turns(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
@@ -9362,7 +9265,6 @@ fn pinched_wall_in_turns(
                 each,
                 edge_turns,
                 options,
-                split,
             },
             caps: None,
             whole: false,
@@ -9417,7 +9319,6 @@ fn pinched_wall_in_turns(
             Corners::Filled,
             options,
             InTurn::Yes,
-            split,
         ) {
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(e @ Error::TooLarge { size, .. }) => {
@@ -9526,7 +9427,6 @@ fn turned_over_in_turns(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let Some(second) = turned_over_second(body, order, edges)? else {
         return Ok(None);
@@ -9545,7 +9445,6 @@ fn turned_over_in_turns(
             each,
             edge_turns,
             options,
-            split,
         },
         caps: None,
         whole: false,
@@ -9752,7 +9651,6 @@ enum TurnBuild<'a> {
         each: &'a [f64],
         edge_turns: &'a [EdgeTurn],
         options: BlendOptions,
-        split: SplitEnds,
     },
     /// [`chamfer_sides`]' chamfer: `distance` along each asked edge's first face (by its place
     /// in the body's native face list in `along`), `second` on the other, under `contract`.
@@ -10096,7 +9994,6 @@ fn in_turns_noting(
                 each: _,
                 edge_turns: _,
                 options,
-                split,
             } => blend_impl_in(
                 &out,
                 None,
@@ -10108,7 +10005,6 @@ fn in_turns_noting(
                 Corners::Filled,
                 options,
                 if alone { InTurn::No } else { InTurn::Yes },
-                split,
             )
             .map(|made| made.made),
         };
@@ -10280,7 +10176,6 @@ fn full_round_in_turns(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -10321,7 +10216,6 @@ fn full_round_in_turns(
             each,
             edge_turns,
             options,
-            split,
         },
         caps: Some(radius),
         whole: false,
@@ -10370,7 +10264,6 @@ fn square_walls(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let blended = |made| Blended {
         dropped: vec![false; edges.len()],
@@ -10390,7 +10283,6 @@ fn square_walls(
                 each,
                 options,
                 false,
-                split,
                 true,
                 square_only,
                 round_into_wall::Pieces::Either,
@@ -10431,7 +10323,6 @@ fn square_walls(
             each,
             edge_turns,
             options,
-            split,
         },
         caps: None,
         whole: false,
@@ -10470,7 +10361,6 @@ fn blend_session(
     met_a_turn: &std::cell::Cell<bool>,
     unmapped_edge: &std::cell::Cell<bool>,
     limit: &std::cell::Cell<PolygonLimit>,
-    split: SplitEnds,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
         let ran = with_body("blend", body, |k, b| {
@@ -10523,7 +10413,6 @@ fn blend_session(
     let whole_blend = |sides: JointSides, crossing: &mut Vec<[usize; 2]>| -> Result<Blended> {
         let trim = ConcaveTrim::on()
             .overflowing(overflow)
-            .splitting(split)
             .riding(options.edge_overflow)
             .joining(sides);
         let tried = crate::attempts::begin("ops.session.run");
@@ -10542,7 +10431,6 @@ fn blend_session(
                 let mut crossed = Vec::new();
                 let trim = ConcaveTrim::on()
                     .overflowing(overflow)
-                    .splitting(split)
                     .off_seams()
                     .joining(sides);
                 match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
@@ -10569,7 +10457,6 @@ fn blend_session(
                         crossing,
                         &ConcaveTrim::with(false)
                             .overflowing(overflow)
-                            .splitting(split)
                             .joining(sides),
                     )
                 })
@@ -10759,7 +10646,6 @@ fn curved_rim_in_passes(
         edges,
         each,
         edge_turns,
-        split: _,
     } = asked;
     let failed = crate::session::failed_so_far();
     let applies = measure_body("curved_rim_plan", body, |k, b| {
@@ -13765,7 +13651,6 @@ fn strips_on_joined_edges(
         edges: &places,
         each: &each,
         edge_turns: &edge_turns,
-        split: asked.split,
     };
     let Some(blended) = blend_swallowed_strips(&out, joined, Blend::Round, options)? else {
         return Ok(None);
@@ -13806,7 +13691,6 @@ fn strips_then_the_rest(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let run_out = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -13863,7 +13747,6 @@ fn strips_then_the_rest(
             each,
             edge_turns,
             options,
-            split,
         },
         caps: None,
         whole: kind == Blend::Round,
@@ -13932,7 +13815,6 @@ fn strips_without_their_ends(
         edges,
         each,
         edge_turns,
-        split,
     } = asked;
     let (copy, copied_order) = match order {
         Some(o) => body
@@ -14003,7 +13885,6 @@ fn strips_without_their_ends(
             each,
             edge_turns,
             options,
-            split,
         },
         caps: None,
         whole: true,
@@ -17185,7 +17066,6 @@ fn step_ends_on_original(
             Corners::Filled,
             options,
             InTurn::Yes,
-            asked.split,
         )?;
         for (&i, &gone) in group.iter().zip(&built.dropped) {
             if let Some(slot) = dropped.get_mut(i) {

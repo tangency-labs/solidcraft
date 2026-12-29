@@ -46135,6 +46135,102 @@ fn a_round_ending_on_two_faces_meeting_at_its_end_runs_to_each() {
     }
 }
 
+/// A block's edge that ends where two cylinders cross in a mitre (#43468): the block x -28..0, y and
+/// z A..28 (A = 28/3), on a stem inside the cylinders of radius 18 about the y and the z axis. The
+/// edge y = z = A runs from x = -28 to the stem at x = -sqrt(18^2 - A^2), where its two end faces
+/// meet in the curved seam y = z. The round's end was closed on one cylinder run on past the
+/// seam, which left a sliver standing on the other's side; each side of the seam ends on its own.
+///
+/// What the round takes off, a point `u` in from the one face and `v` from the other, reaches from
+/// x = -28 to the stem, x = -sqrt(18^2 - (A + max(u, v))^2), and is what no ball of the round
+/// covers: with the radius `r(s) = r0 + m s` a distance `s` along the edge, the largest over the
+/// ball's place `t` of `r(t)^2 - (s - t)^2 - (u - r(t))^2 - (v - r(t))^2`, a quadratic in `t`, is
+/// negative there. Integrated over `v <= u`, twice.
+#[test]
+fn a_round_ending_at_a_mitre_of_two_cylinders_runs_to_both() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let a = 28.0 / 3.0;
+    let stem_at = |h: f64| (324.0 - h * h).sqrt();
+    let length = 28.0 - stem_at(a);
+    let body = || {
+        let block = make_box([-28.0, a, a], [28.0 - a; 3]).unwrap();
+        let stem = make_box([-25.0, 7.0 / 3.0, 7.0 / 3.0], [20.0, 11.0, 11.0]).unwrap();
+        let about_z = make_cylinder([0.0, 0.0, -30.0], 18.0, 60.0).unwrap();
+        let about_y = make_cylinder([0.0, 0.0, -30.0], 18.0, 60.0).unwrap();
+        about_y
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let stem = boolean(stem, about_z, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let stem = boolean(stem, about_y, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        boolean(block, stem, BooleanOp::Union).unwrap().unwrap()
+    };
+    let taken = |r0: f64, r1: f64| {
+        let m = (r1 - r0) / length;
+        // the depth `v` of the round's face at the depth `u`, `s` along the edge: the lower root of
+        // that largest value, (g + m v)^2 / q + c + 2 r0 v - v^2, set to 0
+        let depth = |s: f64, u: f64| {
+            let q = 1.0 + m * m;
+            let g = s - r0 * m + m * u;
+            let c = r0 * r0 - s * s - (u - r0) * (u - r0) - r0 * r0;
+            let half = m * g + q * r0;
+            half - (half * half + g * g + q * c).max(0.0).sqrt()
+        };
+        let reach = r0.max(r1) * 1.1;
+        let (across, along) = (1500, 1500);
+        let mut sum = 0.0;
+        for i in 0..across {
+            let u = (f64::from(i) + 0.5) * reach / f64::from(across);
+            let to = 28.0 - stem_at(a + u);
+            let step = to / f64::from(along);
+            for j in 0..along {
+                let s = (f64::from(j) + 0.5) * step;
+                // (the round touches each face its own radius in from the edge)
+                if u < r0 + m * s {
+                    sum += depth(s, u).clamp(0.0, u) * step;
+                }
+            }
+        }
+        2.0 * sum * reach / f64::from(across)
+    };
+    for (r0, r1) in [
+        (0.5, 0.5),
+        (2.0, 2.0),
+        (3.0, 3.0),
+        (1.0, 2.0),
+        (2.0, 1.0),
+        (0.0, 3.0),
+        (3.0, 0.0),
+    ] {
+        let b = body();
+        let before = volume(&b);
+        let e = nearest_edge(&b, [-20.0, a, a]);
+        if r0 == r1 {
+            blend(&b, Blend::Round, &[e], &[r0], &[], Corners::Filled).map(|_| ())
+        } else {
+            let far = [-28.0, a, a];
+            fillet_variable_from(&b, e, far, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1])
+        }
+        .unwrap_or_else(|e| panic!("r {r0} to {r1}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "r {r0} to {r1}"
+        );
+        // closed on one cylinder it is 0.3 % to 7 % short
+        let (got, want) = (before - volume(&b), taken(r0, r1));
+        assert!(rel(got, want) < 3e-4, "r {r0} to {r1}: {got} vs {want}");
+    }
+}
+
 /// A hole inside a rim round's band that the round keeps: a cylinder of radius 20 and height 10
 /// with a hole of radius 0.5 at radius 17.2 down to z 8, its top rim rounded 3 (the band runs in
 /// to radius 17, so the hole's rim reaches into it). The round leaves the hole's void below its

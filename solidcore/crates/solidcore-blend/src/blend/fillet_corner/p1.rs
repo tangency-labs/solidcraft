@@ -3289,14 +3289,13 @@ impl FilletCorner {
             }
         }
         // the seam's two sides, with their NURBS forms: the End's definition keeps them
-        let seam_side = |from: Point3, to: Point3| -> Result<Curve> {
-            let mut line = Line::from_points(from, to, 3);
-            line.make_nurb()?;
-            Ok(Curve::from(line))
-        };
+        let seam = seam_between(env.k, [end_surface, wall_surface], s_point, w_point, tol)?;
+        let mut back = seam.copy(env.k)?;
+        let run = back.natural_interval();
+        back.reverse_parameterization(env.k, &run)?;
         first.push(head.copy(env.k)?);
-        first.push(seam_side(w_point, s_point)?);
-        let mut second: Vec<Curve> = vec![seam_side(s_point, w_point)?];
+        first.push(back);
+        let mut second: Vec<Curve> = vec![seam];
         second.extend(tail);
         second.extend(rest);
         let first_on_end = first_faces.contains(&cap.end_face);
@@ -3359,6 +3358,76 @@ impl FilletCorner {
         }
         Ok(())
     }
+}
+
+/// The seam of a cap on the two `surfaces` ([`FilletCorner::make_seam_cap_faces`]), from `s` to
+/// `w`, both on both: the segment where that lies on them, else the stretch of the surfaces'
+/// intersection between the two points.
+///
+/// # Errors
+/// [`CornerPatchMiss::SeamPointOffSideEdges`] where no intersection curve runs through both
+/// points; those of the drops, the intersection and the trim.
+fn seam_between(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    s: Point3,
+    w: Point3,
+    tol: f64,
+) -> Result<Curve> {
+    let mut straight = true;
+    for surface in surfaces {
+        for share in [0.25, 0.5, 0.75] {
+            let drop = surface.drop_point::<NoObject>(
+                k,
+                s + (w - s) * share,
+                &surface.natural_uv_domain_with_nurb(k)?,
+                &DropPointOptions::default(),
+            )?;
+            // (a seam that is straight to a tenth of the tolerance is as good a side)
+            straight &= drop.success && drop.gap <= 0.1 * tol;
+        }
+    }
+    if straight {
+        let mut line = Line::from_points(s, w, 3);
+        line.make_nurb()?;
+        return Ok(Curve::from(line));
+    }
+    let [end, wall] = surfaces;
+    let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
+        k,
+        end,
+        wall,
+        Some(0.1 * tol),
+    );
+    for mut curve in curves {
+        let run = curve.natural_interval();
+        let mut ends = [0.0; 2];
+        let mut through = true;
+        for (t, p) in ends.iter_mut().zip([s, w]) {
+            let d = curve.drop_point(k, &run, p, None, tol, None, SolverOperation::Minimize)?;
+            through &= d.success && d.distance <= tol;
+            *t = d.parameter;
+        }
+        let [t0, t1] = ends;
+        if !through || (t1 - t0).abs() <= EFF_ZERO {
+            continue;
+        }
+        curve.trim(
+            k,
+            &mut Extent1d::from_min_max(t0.min(t1), t0.max(t1)),
+            TrimMode::Notify,
+        )?;
+        if t1 < t0 {
+            let run = curve.natural_interval();
+            curve.reverse_parameterization(k, &run)?;
+        }
+        return Ok(curve);
+    }
+    status?;
+    Err(patch_miss(
+        OP_END_PATCH,
+        CornerPatchMiss::SeamPointOffSideEdges,
+    ))
 }
 
 /// Not upstream (WR-659; the fork's `sm_FaceCurveHalfAlong`, tangency-labs/smlib

@@ -526,7 +526,6 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
             edges: &edges,
             each: &[100.0; 2],
             edge_turns: &[],
-            split: SplitEnds::No,
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
             for alone in [false, true] {
@@ -579,7 +578,6 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         edges: &low_picks,
         each: &[4.767; 2],
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let opts = BlendOptions {
         edge_overflow: EdgeOverflow::RollPast,
@@ -627,7 +625,6 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         edges: &tall_picks,
         each: &[3.0; 2],
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let tall_cc = tall.copy().unwrap();
     let tall_cx = tall.copy().unwrap();
@@ -802,7 +799,6 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
         edges: &picks,
         each: &each,
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let alone = body.copy().unwrap();
     assert!(
@@ -851,7 +847,6 @@ fn crossing_in_turns_refuses_to_overwrite_a_concurrent_edit() {
         edges: &picks,
         each: &each,
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let alone = body.copy().unwrap();
     assert!(
