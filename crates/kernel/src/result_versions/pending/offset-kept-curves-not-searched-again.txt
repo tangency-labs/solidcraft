@@ -1,0 +1,1 @@
+offset: a followed curve between two exact walls that no line or conic can replace is no longer searched for a second time; what that search left stored on the walls could move a curved wall's area in the tenth digit (#44077)
