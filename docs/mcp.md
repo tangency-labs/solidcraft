@@ -1003,8 +1003,11 @@ volume, mass and body count; check `ok` and `diagnostics` before applying any ca
 ]}}
 ```
 
-Apply the selected values separately with `parameters.change {changes}` if you intend to
-edit the design. Use `describe_command` (with `schemas: true` for the full input and output schemas).
+A variant can switch features too, with or without `set`: `"suppress": {"Fillet 3": false}` builds
+a suppressed feature in the copy, `true` leaves one out.
+
+Apply the selected values separately with `parameters.change {changes}`, and features with
+`timeline.suppress`, if you intend to edit the design. Use `describe_command` (with `schemas: true` for the full input and output schemas).
 
 ### Body labels in screenshots
 
