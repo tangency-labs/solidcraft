@@ -121,7 +121,7 @@ use crate::surface::surface::p2::{
 };
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::plane_crossings::{
-    crossings_left_out, dips_through, on_plane_within, Crossing,
+    crossings_left_out, dips_between, dips_through, on_plane_within, Crossing,
 };
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
@@ -541,6 +541,7 @@ impl SurfOfExtrusion {
                 PlaneOwner::of(other)?,
                 other_uv_domain,
                 approx_tol_3d,
+                &mut Vec::new(),
             )?),
             // (an SmCylinder is not SmCone_TYPE: the default branch)
             SurfaceKind::Cone(c) if c.type_code() == CONE_TYPE => {
@@ -633,6 +634,7 @@ impl SurfOfExtrusion {
             PlaneOwner::NoFace,
             other_uv_domain,
             approx_tol_3d,
+            &mut Vec::new(),
         )
     }
 
@@ -646,8 +648,10 @@ impl SurfOfExtrusion {
         }
         let lifted = |d: &Dip, part: f64| {
             let up = self.extrusion_vec * sweep.evaluate(part);
+            let raised = |[x, y, z]: [f64; 3]| [x + up.x, y + up.y, z + up.z];
             Dip {
-                at: [d.at[0] + up.x, d.at[1] + up.y, d.at[2] + up.z],
+                at: raised(d.at),
+                middle: raised(d.middle),
                 ..*d
             }
         };
@@ -772,17 +776,14 @@ impl SurfOfExtrusion {
                 .is_some()
         };
         let position = plane.position();
-        let (left_out, dips) = crossings_left_out(
-            k,
-            gen,
-            nurb,
-            &gen.natural_interval(),
+        let (whole, at) = (
+            gen.natural_interval(),
             (position.origin(), position.z_axis()),
-            tol,
-            on_face,
-            known,
-        )?;
+        );
+        let left_out =
+            crossings_left_out(k, gen, nurb, &whole, at, tol, on_face, known, false)?.crossings;
         if !left_out.is_empty() {
+            let dips = dips_between(k, gen, nurb, &whole, at, tol)?;
             readings.crossings().note_further();
             readings.crossings().note_dips(&self.between_ends(&dips));
         }
@@ -792,12 +793,14 @@ impl SurfOfExtrusion {
     /// [`Self::intersect_with_plane`] of the surface `this` holding this extrusion (the
     /// classification's surface), with the owner of `plane` (its face's zone tolerance
     /// expands the plane's boxes, as `GetFace()->GetTolerance()` upstream).
+    /// `places` receives the generator's parameter of each ruling built from a point
+    /// solution, in the order of the curves; patches and the other special cases add none.
     ///
     /// # Errors
     ///
     /// Those of [`Self::intersect_with_plane`].
     #[allow(clippy::too_many_lines)] // one upstream function
-    #[allow(clippy::too_many_arguments)] // upstream's arguments and the owners
+    #[allow(clippy::too_many_arguments)] // upstream's arguments, the owners and the places
     pub(crate) fn intersect_with_plane_on(
         &self,
         k: &Kernel,
@@ -807,6 +810,7 @@ impl SurfOfExtrusion {
         plane_owner: PlaneOwner,
         other_uv_domain: &Extent2d,
         approx_tol_3d: Option<f64>,
+        places: &mut Vec<f64>,
     ) -> Result<ExtrusionIntersection> {
         // init output
         let mut out = ExtrusionIntersection::default();
@@ -1430,6 +1434,7 @@ impl SurfOfExtrusion {
                             // replace the last saved solution with this solution
                             out.curves_3d.pop();
                             out.curve_types.pop();
+                            places.pop();
                         } else {
                             // don't save this solution
                             continue;
@@ -1447,6 +1452,7 @@ impl SurfOfExtrusion {
                             if !out.curve_types.is_empty() {
                                 out.curve_types.remove(0);
                             }
+                            *places = places.iter().skip(1).copied().collect();
                         } else {
                             // don't save this solution
                             continue;
@@ -1471,6 +1477,7 @@ impl SurfOfExtrusion {
                 };
                 out.curves_3d.push(Curve::from(crv));
                 out.curve_types.push(curve_type);
+                places.push(param);
             }
 
             // the coincident patches' boundaries (not upstream)
@@ -2176,6 +2183,7 @@ fn wall_lines(
         owner,
         flat_domain,
         approx_tol_3d,
+        &mut Vec::new(),
     )?;
     if lines.needs_more_intersections {
         return Ok(None);
@@ -2265,6 +2273,7 @@ mod tests {
             .unwrap();
         let dip = Dip {
             at: [1.0, 0.0, 0.0],
+            middle: [0.9, 0.0, 0.0],
             tolerances: 7.0,
         };
         let held: Vec<f64> = found.between_ends(&[dip]).iter().map(|d| d.at[2]).collect();

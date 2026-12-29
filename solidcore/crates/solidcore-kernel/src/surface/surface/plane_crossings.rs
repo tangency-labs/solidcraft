@@ -33,6 +33,15 @@ pub(crate) struct Crossing {
     pub alone: f64,
 }
 
+/// What [`crossings_left_out`] gives.
+#[derive(Default)]
+pub(crate) struct LeftOut {
+    /// The crossings to be solved for again.
+    pub crossings: Vec<Crossing>,
+    /// Whether `crossings` is empty only because one of them is thin.
+    pub withheld: bool,
+}
+
 /// The parameters inside `interval` where `curve`, whose control points are `nurb`'s, is on the
 /// plane through `origin` with unit normal `normal`, in order. `None` where they cannot be read
 /// (weights that are not positive, or a height that is no number).
@@ -189,6 +198,8 @@ struct Excursion {
     far: f64,
     /// The point of the curve at that height.
     at: Point3,
+    /// The point halfway from there to the plane.
+    middle: Point3,
 }
 
 /// Where `curve`, whose control points are `nurb`'s, goes through the plane through `origin`
@@ -198,18 +209,16 @@ struct Excursion {
 /// tolerances tell, and the vertices and faces such a crossing makes are too close to its
 /// neighbours to stand. `known` tells which crossings are already found; those are left out.
 ///
-/// None at all where one that is not `known`, at a place `on_face` accepts, stays within a hundred
-/// times `tolerance` of the plane on both sides. Beside a contact, the faces' pieces there are too
-/// thin to be told apart by the side they lie on, and a body made without the crossing is off by no
-/// more than that height.
+/// None at all, unless `thin` ones are asked for, where one that is not `known`, at a place
+/// `on_face` accepts, stays within a hundred times `tolerance` of the plane on both sides. Beside a
+/// contact, the faces' pieces there are often too thin to be told apart by the side they lie on.
+/// That it was thin is told ([`LeftOut::withheld`]): a side that dips deeper elsewhere can lose that
+/// dip with the crossing (#41551).
 ///
 /// None at all where the curve changes sides along a stretch that lies on the plane, at a place
 /// `on_face` accepts (it is given the ends of the stretch). The faces are not split along such a
 /// stretch, so their pieces lie on both sides of each other there; that is refused while the split
 /// is not made anywhere, and with the other crossings made it could pass for a sound body.
-///
-/// With them, where the curve is farthest from the plane between each two of its crossings, for the
-/// body made to be held against.
 ///
 /// # Errors
 ///
@@ -224,13 +233,13 @@ pub(crate) fn crossings_left_out(
     tolerance: f64,
     on_face: impl Fn(Point3) -> bool,
     known: impl Fn(&Crossing) -> bool,
-) -> Result<(Vec<Crossing>, Vec<Dip>)> {
-    let none = (Vec::new(), Vec::new());
+    thin: bool,
+) -> Result<LeftOut> {
     let Ok(normal) = normal.unitize() else {
-        return Ok(none);
+        return Ok(LeftOut::default());
     };
     let Some(at) = meetings(nurb, interval, origin, normal) else {
-        return Ok(none);
+        return Ok(LeftOut::default());
     };
     // nothing to look at where the solve has an answer at every place
     let place = |t: f64, before: Option<f64>, after: Option<f64>| Crossing {
@@ -242,10 +251,11 @@ pub(crate) fn crossings_left_out(
         let before = i.checked_sub(1).and_then(|i| at.get(i).copied());
         known(&place(t, before, at.get(i + 1).copied()))
     }) {
-        return Ok(none);
+        return Ok(LeftOut::default());
     }
     let excursions = excursions(k, curve, interval, at, (origin, normal), tolerance)?;
-    let mut left_out = Vec::new();
+    let mut crossings = Vec::new();
+    let mut withheld = false;
     for pair in excursions.windows(2) {
         let [before, after] = pair else { continue };
         if (before.far > 0.0) == (after.far > 0.0) {
@@ -257,7 +267,7 @@ pub(crate) fn crossings_left_out(
             // (a crossing at a knot is a root of both its spans, a rounding apart)
             if p.distance(q) > tolerance {
                 if on_face(p) || on_face(q) {
-                    return Ok(none);
+                    return Ok(LeftOut::default());
                 }
                 continue;
             }
@@ -267,19 +277,95 @@ pub(crate) fn crossings_left_out(
             continue;
         }
         if before.far.abs().max(after.far.abs()) <= 100.0 * tolerance {
-            if on_face(curve.evaluate_point(k, from)?) {
-                return Ok(none);
+            let reached = on_face(curve.evaluate_point(k, from)?);
+            withheld |= reached && !thin;
+            if !(reached && thin) {
+                continue;
             }
-            continue;
         }
-        left_out.push(crossing);
+        crossings.push(crossing);
     }
-    Ok((left_out, dips_of(&excursions, tolerance)))
+    if withheld {
+        crossings.clear();
+    }
+    Ok(LeftOut {
+        crossings,
+        withheld,
+    })
 }
 
-/// Where `curve` is farthest from the plane through `origin` with unit normal `normal` between
-/// each two of its meetings `at` with it (and the ends of `interval`), where that is farther than
-/// four times `tolerance`.
+/// Where `curve`, whose control points are `nurb`'s, is farthest from the plane through `origin`
+/// with unit normal `normal` between each two places inside `interval` where it meets it, whether or
+/// not a crossing was left out there ([`crossings_left_out`]).
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+pub(crate) fn dips_between(
+    k: &Kernel,
+    curve: &Curve,
+    nurb: &NlCurve,
+    interval: &Extent1d,
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Vec<Dip>> {
+    let Ok(normal) = normal.unitize() else {
+        return Ok(Vec::new());
+    };
+    let Some(at) = meetings(nurb, interval, origin, normal) else {
+        return Ok(Vec::new());
+    };
+    let excursions = excursions(k, curve, interval, at, (origin, normal), tolerance)?;
+    Ok(dips(&excursions, tolerance))
+}
+
+/// The points where `curve`, whose control points are `nurb`'s, is farthest from the plane through
+/// `origin` with unit normal `normal` between its meetings with it, where it lies on both sides of
+/// it (not upstream, #37415). Whatever the solves find of such a curve, the body made is to hold
+/// these points on the right side: also where it crosses the plane at a clear angle, as a rise
+/// between two such crossings can be lost too. None for any other curve.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+pub(crate) fn dips_through(
+    k: &Kernel,
+    curve: &Curve,
+    nurb: &NlCurve,
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Vec<Dip>> {
+    let interval = curve.natural_interval();
+    let Ok(normal) = normal.unitize() else {
+        return Ok(Vec::new());
+    };
+    let Some(at) = meetings(nurb, &interval, origin, normal) else {
+        return Ok(Vec::new());
+    };
+    let excursions = excursions(k, curve, &interval, at, (origin, normal), tolerance)?;
+    let above = excursions.iter().any(|e| e.far > 0.0);
+    let below = excursions.iter().any(|e| e.far < 0.0);
+    Ok(if above && below {
+        dips(&excursions, tolerance)
+    } else {
+        Vec::new()
+    })
+}
+
+/// `excursions` as the operation's record takes them.
+fn dips(excursions: &[Excursion], tolerance: f64) -> Vec<Dip> {
+    excursions
+        .iter()
+        .map(|e| Dip {
+            at: [e.at.x, e.at.y, e.at.z],
+            middle: [e.middle.x, e.middle.y, e.middle.z],
+            tolerances: e.far.abs() / tolerance,
+        })
+        .collect()
+}
+
+/// The stretches of `curve` over `interval` between two of the parameters `at` where it meets the
+/// plane, that are farther than four times `tolerance` from it.
 ///
 /// # Errors
 ///
@@ -313,54 +399,11 @@ fn excursions(
                 between: [a, b],
                 far,
                 at: farthest,
+                middle: farthest - 0.5 * far * normal,
             });
         }
     }
     Ok(excursions)
-}
-
-/// The points of `excursions` for a body to be held against.
-fn dips_of(excursions: &[Excursion], tolerance: f64) -> Vec<Dip> {
-    excursions
-        .iter()
-        .map(|e| Dip {
-            at: [e.at.x, e.at.y, e.at.z],
-            tolerances: e.far.abs() / tolerance,
-        })
-        .collect()
-}
-
-/// The points where `curve`, whose control points are `nurb`'s, is farthest from the plane through
-/// `origin` with unit normal `normal` between its meetings with it, where it lies on both sides of
-/// it (not upstream, #37415). Whatever the solves find of such a curve, the body made is to hold
-/// these points on the right side: also where it crosses the plane at a clear angle, as a rise
-/// between two such crossings can be lost too. None for any other curve.
-///
-/// # Errors
-///
-/// Those of the curve's evaluation.
-pub(crate) fn dips_through(
-    k: &Kernel,
-    curve: &Curve,
-    nurb: &NlCurve,
-    (origin, normal): (Point3, Vec3),
-    tolerance: f64,
-) -> Result<Vec<Dip>> {
-    let interval = curve.natural_interval();
-    let Ok(normal) = normal.unitize() else {
-        return Ok(Vec::new());
-    };
-    let Some(at) = meetings(nurb, &interval, origin, normal) else {
-        return Ok(Vec::new());
-    };
-    let excursions = excursions(k, curve, &interval, at, (origin, normal), tolerance)?;
-    let above = excursions.iter().any(|e| e.far > 0.0);
-    let below = excursions.iter().any(|e| e.far < 0.0);
-    Ok(if above && below {
-        dips_of(&excursions, tolerance)
-    } else {
-        Vec::new()
-    })
 }
 
 #[cfg(test)]
@@ -372,6 +415,12 @@ mod tests {
     /// The curve parameters [`crossings_left_out`] gives for the plane y = 0 over 0 <= x <= `reach`
     /// and a cubic with control points (i, `heights`) and simple knots, to a tolerance of 5e-6.
     fn left_out(heights: &[f64], reach: f64) -> Vec<f64> {
+        let found = asked(heights, reach, false);
+        found.crossings.iter().map(|c| c.t).collect()
+    }
+
+    /// The same as [`crossings_left_out`] gives it, with `thin` ones or without.
+    fn asked(heights: &[f64], reach: f64, thin: bool) -> LeftOut {
         let k = Kernel::default();
         let cpts = (0_u32..)
             .zip(heights)
@@ -393,12 +442,9 @@ mod tests {
             5e-6,
             |p| p.x >= 0.0 && p.x <= reach,
             |_| false,
+            thin,
         )
         .expect("crossings")
-        .0
-        .iter()
-        .map(|c| c.t)
-        .collect()
     }
 
     /// #37415: a curve that goes through the plane has the farthest point of each stretch between its
@@ -445,6 +491,12 @@ mod tests {
         // a crossing 1.6e-4 high on one side and as deep on the other, beside contacts
         let thin = left_out(&[0.0, 0.0, 0.0, 3e-4, -3e-4, 0.0, 0.0, 0.0], 100.0);
         assert!(thin.is_empty(), "{thin:?}");
+        // it is told that it was, and it is given where thin ones are asked for (#41551)
+        let thin = [0.0, 0.0, 0.0, 3e-4, -3e-4, 0.0, 0.0, 0.0];
+        let without = asked(&thin, 100.0, false);
+        assert!(without.withheld && without.crossings.is_empty());
+        let with = asked(&thin, 100.0, true);
+        assert!(!with.withheld && with.crossings.len() == 1);
         // the same ten times as deep
         let deeper = left_out(&[0.0, 0.0, 0.0, 3e-3, -3e-3, 0.0, 0.0, 0.0], 100.0);
         assert_eq!(deeper.len(), 1, "{deeper:?}");

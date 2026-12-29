@@ -77,6 +77,7 @@ impl Design {
             features,
             edits,
             failures: failed.into_iter().map(|f| Failure { feature: f.id, name: f.name, message: f.message }).collect(),
+            warnings: doc.newer_file.iter().flat_map(|file| file.warnings()).collect(),
         })
     }
 
@@ -211,6 +212,7 @@ impl Design {
                         wires: Vec::new(),
                         direction: None,
                         drawn_polylines: false,
+                        whole_curves: false,
                         swept_through: false,
                     };
                     let id = doc.add_feature(kind, Some(name)).map_err(|e| Error::Invalid(format!("split_face `{name}`: {e}")))?;

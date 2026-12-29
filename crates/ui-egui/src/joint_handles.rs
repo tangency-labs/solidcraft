@@ -40,6 +40,7 @@ pub(crate) struct Mode {
 struct Drag {
     axis: joints::MotionAxis,
     initial: f64,
+    turn: Option<joints::Reach>,
     world: Mat,
     last_world: Mat,
     start: f64,
@@ -56,13 +57,13 @@ struct Drag {
 #[derive(Clone, Debug)]
 enum Frames {
     /// Each frame is solved on the drag's own copy of the design and shown via GPU motions; the
-    /// release applies the last value as one `joint.drive`.
+    /// release applies the last pose as one `joint.drive` or planar `joint.reach`.
     Shown(Box<Shown>),
-    /// Each frame runs `joint.drive` directly on the live design (e.g. with contact sets on).
+    /// Each frame runs the drive/reach directly on the live design (e.g. with contact sets on).
     /// `step`: the drag's undo step once a frame put it on top of the history, as the history's
     /// length then and the design the step goes back to. The length tells it from an earlier step
     /// that goes back to the same design: hiding or showing something leaves the design as it was.
-    Applied { step: Option<(usize, Arc<Document>)>, checkpoint: Option<u64> },
+    Applied { step: Option<(usize, Arc<Document>)>, checkpoint: Option<u64>, history: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -72,11 +73,19 @@ struct Shown {
     pending: BTreeMap<u64, Mat>,
     pose: Document,
     last_value: Option<f64>,
+    last_turn: Option<joints::Reach>,
+    carry: joints::FrameCarry,
 }
 
-fn on_the_design(app: &SolveApp) -> bool {
+fn on_the_design(app: &SolveApp, coupled_turn: bool) -> bool {
     let s = &app.session;
-    s.doc.assembly.contact_enabled || !s.pending_moves.is_empty() || (s.active_component != 0 && s.active_occurrence_path.is_some())
+    s.doc.assembly.contact_enabled
+        || !s.pending_moves.is_empty()
+        || (s.active_component != 0 && s.active_occurrence_path.is_some())
+        // A planar preview can change linked/loop joints too. As in joint_drag, use live
+        // frames if the release cannot carry their starting values in `from`.
+        || (coupled_turn
+            && s.doc.assembly.joints.iter().filter(|j| !j.kind.dofs().is_empty()).count() > solidcraft_engine::cmd::MAX_REACH_JOINTS)
 }
 
 pub(crate) fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
@@ -186,8 +195,12 @@ impl Mode {
     fn refresh(&mut self, app: &SolveApp) {
         self.axes = joints::motion_axes(&app.session.doc, &app.session.model.state(), self.occurrence, &self.path);
         let anchor = apply_point(&placed_world(&app.session.doc, self.occurrence, &self.path), self.local_anchor);
-        // Keep the rotation ring on the selected face's depth, on the true joint axis.
+        // A planar ring stays on the moving frame; other rings retain the true hinge axis.
+        // All rings keep the selected face's depth.
         for a in &mut self.axes {
+            if let Some(pivot) = a.planar_pivot {
+                a.origin = pivot;
+            }
             a.origin += a.axis * (anchor - a.origin).dot(a.axis);
         }
         self.doc = app.session.doc.clone();
@@ -337,6 +350,8 @@ pub(crate) fn visible(app: &SolveApp) -> bool {
         && app.tool.is_none()
         && app.session.active_sketch.is_none()
         && app.applying.is_none()
+        // Its axes stand where the design has the part, not where a release computing shows it.
+        && app.released.is_none()
         && !app.home.open
 }
 
@@ -350,6 +365,12 @@ pub(crate) fn close(app: &mut SolveApp) {
     app.menu.joint_move_warning = None;
 }
 
+/// An accepted Undo or Redo ends ownership even if it returns to the same undo step.
+fn owns_applied_history(app: &SolveApp, step: &Option<(usize, Arc<Document>)>, history: u64) -> bool {
+    app.session.history_traversals() == history
+        && step.as_ref().is_none_or(|(len, doc)| app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc)))
+}
+
 pub(crate) fn cancel(app: &mut SolveApp) -> bool {
     if app.menu.joint_move_warning.take().is_some() {
         return true;
@@ -360,10 +381,11 @@ pub(crate) fn cancel(app: &mut SolveApp) -> bool {
         app.viewport.joint_motions = None;
         match d.frames {
             Frames::Shown(_) => {}
-            Frames::Applied { step, checkpoint } => {
+            Frames::Applied { step, checkpoint, history } => {
+                let owns_step = step.is_some() && owns_applied_history(app, &step, history);
                 if let Some(checkpoint) = checkpoint {
-                    let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint}));
-                } else if step.is_some() {
+                    let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint,"forget":!owns_step}));
+                } else if owns_step {
                     let _ = app.run("edit.undo", json!({}));
                 }
             }
@@ -528,9 +550,9 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(initial) = initial else { return false };
     let start = if axis.angular { polar(proj, p, &axis).map(|q| q.0) } else { along(proj, p, &axis) };
     let Some(start) = start else { return false };
-    let frames = if on_the_design(app) {
+    let frames = if on_the_design(app, axis.planar_pivot.is_some()) {
         let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
-        Frames::Applied { step: None, checkpoint }
+        Frames::Applied { step: None, checkpoint, history: app.session.history_traversals() }
     } else {
         let s = &app.session;
         Frames::Shown(Box::new(Shown {
@@ -539,13 +561,29 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             pending: s.pending_moves.clone(),
             pose: (*s.doc).clone(),
             last_value: None,
+            last_turn: None,
+            carry: joints::FrameCarry::default(),
         }))
     };
     app.viewport.hover = None;
     let Some(mode) = app.viewport.joint_handles.as_mut() else { return false };
     let world = placed_world(&app.session.doc, mode.occurrence, &mode.path);
+    let turn = axis.planar_pivot.and_then(|_| {
+        let inverse = mat_inverse(&world)?;
+        let (direction, _) = basis(axis.axis)?;
+        Some(joints::Reach {
+            occurrence: mode.occurrence,
+            path: mode.path.clone(),
+            point: apply_point(&inverse, axis.origin),
+            to: axis.origin,
+            axis: Some((solidcraft_engine::doc::apply_vector(&inverse, direction), direction)),
+            joints: Some(BTreeSet::from([axis.joint])),
+            scope: joints::ReachScope::Chain,
+        })
+    });
     mode.drag = Some(Drag {
         axis,
+        turn,
         initial,
         world,
         last_world: world,
@@ -585,6 +623,45 @@ impl Drag {
     }
 }
 
+/// Apply either a scalar drive or a coupled planar turn with the same cancellable undo step.
+fn apply_frame(app: &mut SolveApp, step: &mut Option<(usize, Arc<Document>)>, command: &str, params: serde_json::Value) {
+    let own = if step.is_some() { app.session.undo.pop() } else { None };
+    let before = app.session.doc.clone();
+    let reply = app.run(command, params);
+    let pushed = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
+    if let Some(own_step) = own {
+        if pushed {
+            app.session.undo.pop();
+        }
+        app.session.undo.push(own_step);
+    } else if pushed {
+        let undo = &app.session.undo;
+        *step = undo.last().map(|s| (undo.len(), s.doc.clone()));
+    }
+    if let Ok(reply) = reply
+        && let Some(why) = crate::dialogs_assembly::drive_stop(&reply)
+    {
+        app.set_status(why, false);
+    }
+}
+
+/// The local point and direction of a planar turn, expressed at the command's current pose.
+fn turn_params(reach: &joints::Reach, world: &Mat) -> serde_json::Value {
+    let at = apply_point(world, reach.point);
+    let to = reach.to;
+    let mut params = json!({"occurrence":reach.occurrence,"at":[at.x,at.y,at.z],
+        "point":[to.x,to.y,to.z],"joints":reach.joints,"quiet":true,"continuous":true});
+    if !reach.path.is_empty() {
+        params["path"] = json!(reach.path);
+    }
+    if let Some((local, target)) = reach.axis {
+        let axis = solidcraft_engine::doc::apply_vector(world, local);
+        params["axis"] = json!([axis.x, axis.y, axis.z]);
+        params["z"] = json!([target.x, target.y, target.z]);
+    }
+    params
+}
+
 /// The pointer is at `p` during a drag: drives the handle's joint to the value that follows it,
 /// inside the joint's limits. The whole drag stays one undo step however often the joint is
 /// driven, and it ends when that step is no longer the last one made.
@@ -601,9 +678,7 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             app.viewport.joint_handles = Some(mode);
             return;
         }
-        Frames::Applied { step: Some((len, doc)), .. }
-            if !(app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) =>
-        {
+        Frames::Applied { step, history, .. } if !owns_applied_history(app, step, *history) => {
             mode.drag = Some(d);
             app.viewport.joint_handles = Some(mode);
             end_drag(app);
@@ -621,59 +696,82 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     };
     if let Some(amount) = amount.filter(|v| v.is_finite() && v.abs() < 1e8) {
         let mut wanted = d.initial + amount / d.axis.scale;
-        match &mut d.frames {
-            Frames::Shown(sh) => {
-                let current = joints::joint_values(&sh.pose.active_assembly().assembly);
-                if let (Some(joint), Some(values)) =
-                    (sh.pose.assembly.joints.iter().find(|j| j.id == d.axis.joint), current.get(&d.axis.joint).cloned())
-                {
-                    if let Some((lo, hi)) = joint.limits.get(d.axis.index).copied().flatten() {
-                        wanted = wanted.clamp(lo.min(hi), lo.max(hi));
-                    }
-                    let changed = values.get(d.axis.index).is_some_and(|v| (v - wanted).abs() > 1e-10);
-                    if changed {
-                        let (reached, stopped_by_loop) =
-                            solidcraft_engine::cmd::drive_preview(&mut sh.pose, &app.session.model.state(), d.axis.joint, d.axis.index, wanted);
-                        sh.last_value = Some(reached);
-                        app.session.drag_preview = Some(DragPreview { design: sh.design.clone(), moves: moves(&sh.design, &sh.pose) });
-                        if let Some(joint_name) = stopped_by_loop {
-                            let reply = json!({"stopped_by_loop": {"joint": joint_name}});
-                            if let Some(why) = crate::dialogs_assembly::drive_stop(&reply) {
+        if let Some(mut reach) = d.turn.clone() {
+            if let Some((lo, hi)) =
+                app.session.doc.assembly.joints.iter().find(|j| j.id == d.axis.joint).and_then(|j| j.limits.get(d.axis.index).copied().flatten())
+            {
+                wanted = wanted.clamp(lo.min(hi), lo.max(hi));
+            }
+            if let Some((local, direction)) = reach.axis {
+                let turn = (wanted - d.initial) * d.axis.scale;
+                reach.axis = Some((local, cad_geom::path::rotate_about(direction, Vec3::ZERO, d.axis.axis, turn)));
+            }
+            match &mut d.frames {
+                Frames::Shown(sh) => {
+                    match solidcraft_engine::cmd::reach_preview(&mut sh.pose, &app.session.model.state(), &reach, &mut sh.carry) {
+                        Ok(reached) => {
+                            sh.last_turn = Some(reach);
+                            if let Some(id) = reached.stopped_by_loop
+                                && let Some(joint) = sh.pose.assembly.joints.iter().find(|j| j.id == id)
+                                && let Some(why) = crate::dialogs_assembly::drive_stop(&json!({"stopped_by_loop":{"joint":joint.name}}))
+                            {
                                 app.set_status(why, false);
+                            }
+                        }
+                        Err(error) => {
+                            sh.last_turn = None;
+                            app.set_status(error, true);
+                        }
+                    }
+                    app.session.drag_preview = Some(DragPreview { design: sh.design.clone(), moves: moves(&sh.design, &sh.pose) });
+                }
+                Frames::Applied { step, .. } => {
+                    let world = placed_world(&app.session.doc, mode.occurrence, &mode.path);
+                    apply_frame(app, step, "joint.reach", turn_params(&reach, &world));
+                }
+            }
+        } else {
+            match &mut d.frames {
+                Frames::Shown(sh) => {
+                    let current = joints::joint_values(&sh.pose.active_assembly().assembly);
+                    if let (Some(joint), Some(values)) =
+                        (sh.pose.assembly.joints.iter().find(|j| j.id == d.axis.joint), current.get(&d.axis.joint).cloned())
+                    {
+                        if let Some((lo, hi)) = joint.limits.get(d.axis.index).copied().flatten() {
+                            wanted = wanted.clamp(lo.min(hi), lo.max(hi));
+                        }
+                        let changed = values.get(d.axis.index).is_some_and(|v| (v - wanted).abs() > 1e-10);
+                        if changed {
+                            let (reached, stopped_by_loop) =
+                                solidcraft_engine::cmd::drive_preview(&mut sh.pose, &app.session.model.state(), d.axis.joint, d.axis.index, wanted);
+                            sh.last_value = Some(reached);
+                            app.session.drag_preview = Some(DragPreview { design: sh.design.clone(), moves: moves(&sh.design, &sh.pose) });
+                            if let Some(joint_name) = stopped_by_loop {
+                                let reply = json!({"stopped_by_loop": {"joint": joint_name}});
+                                if let Some(why) = crate::dialogs_assembly::drive_stop(&reply) {
+                                    app.set_status(why, false);
+                                }
                             }
                         }
                     }
                 }
-            }
-            Frames::Applied { step, .. } => {
-                let current = joints::joint_values(&app.session.doc.active_assembly().assembly);
-                if let (Some(joint), Some(values)) =
-                    (app.session.doc.assembly.joints.iter().find(|j| j.id == d.axis.joint), current.get(&d.axis.joint).cloned())
-                {
-                    if let Some((lo, hi)) = joint.limits.get(d.axis.index).copied().flatten() {
-                        wanted = wanted.clamp(lo.min(hi), lo.max(hi));
-                    }
-                    let changed = values.get(d.axis.index).is_some_and(|v| (v - wanted).abs() > 1e-10);
-                    if changed {
-                        let value = if joint.kind.is_angle(d.axis.index) { wanted.to_degrees() } else { wanted };
-                        let own = if step.is_some() { app.session.undo.pop() } else { None };
-                        let before = app.session.doc.clone();
-                        let reply =
-                            app.run("joint.drive", json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}));
-                        let pushed = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
-                        if let Some(own_step) = own {
-                            if pushed {
-                                app.session.undo.pop();
-                            }
-                            app.session.undo.push(own_step);
-                        } else if pushed {
-                            let undo = &app.session.undo;
-                            *step = undo.last().map(|s| (undo.len(), s.doc.clone()));
+                Frames::Applied { step, .. } => {
+                    let current = joints::joint_values(&app.session.doc.active_assembly().assembly);
+                    if let (Some(joint), Some(values)) =
+                        (app.session.doc.assembly.joints.iter().find(|j| j.id == d.axis.joint), current.get(&d.axis.joint).cloned())
+                    {
+                        if let Some((lo, hi)) = joint.limits.get(d.axis.index).copied().flatten() {
+                            wanted = wanted.clamp(lo.min(hi), lo.max(hi));
                         }
-                        if let Ok(reply) = reply
-                            && let Some(why) = crate::dialogs_assembly::drive_stop(&reply)
-                        {
-                            app.set_status(why, false);
+                        let changed = values.get(d.axis.index).is_some_and(|v| (v - wanted).abs() > 1e-10);
+                        if changed {
+                            let value = if joint.kind.is_angle(d.axis.index) { wanted.to_degrees() } else { wanted };
+                            apply_frame(
+                                app,
+                                step,
+                                "joint.drive",
+                                json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}),
+                            );
                         }
                     }
                 }
@@ -703,26 +801,43 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
 pub(crate) fn end_drag(app: &mut SolveApp) {
     let Some(mut mode) = app.viewport.joint_handles.take() else { return };
     if let Some(d) = mode.drag.take() {
-        app.session.drag_preview = None;
-        app.viewport.joint_motions = None;
+        let shown_frame = app.session.drag_preview.take();
         match d.frames {
             Frames::Shown(sh) => {
                 if Arc::ptr_eq(&sh.design, &app.session.doc)
+                    && let Some(mut reach) = sh.last_turn
+                    && !moves(&sh.design, &sh.pose).is_empty()
+                {
+                    // Commit exactly the pose shown, including a limit/loop-shortened turn.
+                    let shown = placed_world(&sh.pose, mode.occurrence, &mode.path);
+                    reach.to = apply_point(&shown, reach.point);
+                    if let Some((local, _)) = reach.axis {
+                        reach.axis = Some((local, solidcraft_engine::doc::apply_vector(&shown, local)));
+                    }
+                    let mut params = turn_params(&reach, &d.world);
+                    params["from"] = solidcraft_engine::cmd::reach_from(&sh.design, &joints::joint_values(&sh.pose.assembly));
+                    app.session.drag_preview = shown_frame;
+                    // The mode is back first: the reach, which may land later, refreshes its handles.
+                    app.viewport.joint_handles = Some(mode);
+                    crate::joint_drag::release(app, "joint.reach", params, (sh.design, sh.world, sh.pending));
+                    return;
+                } else if Arc::ptr_eq(&sh.design, &app.session.doc)
                     && let Some(reached) = sh.last_value
                     && (reached - d.initial).abs() > 1e-10
                     && let Some(joint) = app.session.doc.assembly.joints.iter().find(|j| j.id == d.axis.joint)
                 {
                     let value = if joint.kind.is_angle(d.axis.index) { reached.to_degrees() } else { reached };
-                    let reply =
-                        app.run("joint.drive", json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}));
-                    if let Ok(reply) = reply
-                        && let Some(why) = crate::dialogs_assembly::drive_stop(&reply)
-                    {
-                        app.set_status(why, false);
-                    }
+                    let params = json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true});
+                    app.session.drag_preview = shown_frame;
+                    // The mode is back first: the drive, which may land later, refreshes its handles.
+                    app.viewport.joint_handles = Some(mode);
+                    crate::joint_drag::release(app, "joint.drive", params, (sh.design, sh.world, sh.pending));
+                    return;
                 }
+                app.viewport.joint_motions = None;
             }
             Frames::Applied { checkpoint, .. } => {
+                app.viewport.joint_motions = None;
                 if let Some(checkpoint) = checkpoint {
                     let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint,"forget":true}));
                 }
@@ -731,6 +846,20 @@ pub(crate) fn end_drag(app: &mut SolveApp) {
         mode.refresh(app);
     }
     app.viewport.joint_handles = Some(mode);
+}
+
+/// A release's command ran ([`crate::joint_drag::release`]): say what stopped a `joint.drive`
+/// short, and put the handles where it left the part.
+pub(crate) fn driven(app: &mut SolveApp, result: &Result<serde_json::Value, String>) {
+    if let Ok(reply) = result
+        && let Some(why) = crate::dialogs_assembly::drive_stop(reply)
+    {
+        app.set_status(why, false);
+    }
+    if let Some(mut mode) = app.viewport.joint_handles.take() {
+        mode.refresh(app);
+        app.viewport.joint_handles = Some(mode);
+    }
 }
 
 /// Draws the Move handles: each axis with its dashed line and arrows or, during a drag, only the
@@ -914,6 +1043,148 @@ mod tests {
     }
     fn drag_data(h: &Harness) -> &Drag {
         h.app.viewport.joint_handles.as_ref().unwrap().drag.as_ref().unwrap()
+    }
+
+    #[test]
+    fn planar_rotation_handle_follows_translations_in_both_reference_orders() {
+        for reverse in [false, true] {
+            for live in [false, true] {
+                let (mut h, joint) = assembly("planar", Vec3::Z, reverse);
+                if live {
+                    h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
+                }
+                move_with_handles(&mut h);
+                h.frames(3);
+                let mode = h.app.viewport.joint_handles.as_ref().unwrap();
+                let occurrence = mode.occurrence;
+                let before = placed_world(&h.app.session.doc, occurrence, &[]);
+                let pivot = mode.axes.iter().find(|a| a.angular).unwrap().origin;
+                let anchor = mode.local_anchor;
+                for (index, value) in [(0, 25.0), (1, -15.0)] {
+                    h.app.run("joint.drive", json!({"joint":joint,"index":index,"value":value})).unwrap();
+                }
+                h.frames(3);
+                let after = placed_world(&h.app.session.doc, occurrence, &[]);
+                let expected = apply_point(&mat_mul(&after, &mat_inverse(&before).unwrap()), pivot);
+                let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
+                assert!((axis.origin - expected).len() < 1e-4, "reverse={reverse}: ring {:?}, expected {:?}", axis.origin, expected);
+                let local = apply_point(&mat_inverse(&after).unwrap(), axis.origin);
+                let saved = h.app.session.doc.to_json();
+                let undo = h.app.session.undo.len();
+                let r = radius(&projection(&h), &axis).unwrap();
+                let from = angle_point(&h, &axis, r, 135.);
+                let to = angle_point(&h, &axis, r, 175.);
+                pointer(&mut h, from, true);
+                move_to(&mut h, to);
+                let drag = drag_data(&h);
+                assert!(drag.axis.angular && drag.turn.is_some());
+                assert_eq!(matches!(drag.frames, Frames::Applied { .. }), live);
+                assert!((drag.actual.to_degrees() - 40.).abs() < 0.002, "{drag:?}");
+                let pose = match &drag.frames {
+                    Frames::Shown(sh) => &sh.pose,
+                    Frames::Applied { .. } => &*h.app.session.doc,
+                };
+                let preview = placed_world(pose, occurrence, &[]);
+                assert!((apply_point(&preview, local) - expected).len() < 1e-3, "turn in place, not orbit the old origin");
+                pointer(&mut h, to, false);
+                let committed = placed_world(&h.app.session.doc, occurrence, &[]);
+                assert!(joints::transform_mismatch(&preview, &committed).0 < 1e-4, "release keeps the shown pose");
+                assert!(joints::transform_mismatch(&preview, &committed).1 < 1e-5);
+                assert_eq!(h.app.session.undo.len(), undo + 1);
+                let turned = h.app.session.doc.to_json();
+                let mut selection = h.app.session.selection.clone();
+                h.app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(h.app.session.doc.to_json(), saved);
+                h.app.run("edit.redo", json!({})).unwrap();
+                assert_eq!(h.app.session.doc.to_json(), turned);
+                // History clears the selection. Pick the moved face and start Move again.
+                for item in &mut selection {
+                    if let Sel::Face { point, .. } = item {
+                        *point = apply_point(&committed, anchor);
+                    }
+                }
+                h.app.session.selection = selection;
+                move_with_handles(&mut h);
+                h.frames(3);
+                let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
+                assert!((axis.origin - expected).len() < 1e-3);
+                let r = radius(&projection(&h), &axis).unwrap();
+                let from = angle_point(&h, &axis, r, 135.);
+                let to = angle_point(&h, &axis, r, 165.);
+                pointer(&mut h, from, true);
+                move_to(&mut h, to);
+                h.step(&json!({"key":"Escape"})).unwrap();
+                assert_eq!(h.app.session.doc.to_json(), turned, "Escape restores the translated and rotated pose");
+                assert_eq!(h.app.session.undo.len(), undo + 1);
+                pointer(&mut h, to, false);
+            }
+        }
+    }
+
+    #[test]
+    fn planar_turn_keeps_angular_limits_after_translation() {
+        let (mut h, joint) = assembly("planar", Vec3::Z, true);
+        h.app.run("joint.drive", json!({"joint":joint,"index":0,"value":25})).unwrap();
+        h.app.run("joint.limits", json!({"joint":joint,"index":2,"min":-5,"max":12})).unwrap();
+        move_with_handles(&mut h);
+        h.frames(3);
+        let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
+        let r = radius(&projection(&h), &axis).unwrap();
+        let from = angle_point(&h, &axis, r, 135.);
+        let reaches = |h: &Harness| h.app.issue_report.steps.iter().filter(|s| s["command"] == "joint.reach").count();
+        let before = reaches(&h);
+        pointer(&mut h, from, true);
+        // Turning past a full revolution must keep the upper stop, even when the target
+        // direction coincides with the initial direction again.
+        for degrees in (165..=525).step_by(30) {
+            let to = angle_point(&h, &axis, r, f64::from(degrees));
+            move_to(&mut h, to);
+            assert!((drag_data(&h).actual.to_degrees() - 12.).abs() < 0.002, "at {degrees} degrees");
+        }
+        assert_eq!(reaches(&h), before, "preview frames are not report steps");
+        let to = angle_point(&h, &axis, r, 525.);
+        pointer(&mut h, to, false);
+        assert_eq!(reaches(&h), before + 1, "the release is recorded once");
+        let recorded = h.app.issue_report.steps.iter().rev().find(|s| s["command"] == "joint.reach").unwrap();
+        assert!(recorded["params"]["from"].is_array());
+        let value = joints::joint_values(&h.app.session.doc.assembly)[&joint][2].to_degrees();
+        assert!(value.abs() <= 12.0001);
+    }
+
+    #[test]
+    fn planar_live_drag_cancel_preserves_accepted_history() {
+        for redo in [false, true] {
+            let (mut h, joint) = assembly("planar", Vec3::Z, false);
+            h.app.run("joint.drive", json!({"joint":joint,"index":0,"value":25})).unwrap();
+            h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
+            move_with_handles(&mut h);
+            h.frames(3);
+            let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
+            let r = radius(&projection(&h), &axis).unwrap();
+            let from = angle_point(&h, &axis, r, 135.);
+            let to = angle_point(&h, &axis, r, 175.);
+            let before = h.app.session.doc.to_json();
+            pointer(&mut h, from, true);
+            move_to(&mut h, to);
+            assert!(matches!(drag_data(&h).frames, Frames::Applied { .. }));
+            let turned = h.app.session.doc.to_json();
+            assert_ne!(turned, before);
+            h.app.run("edit.undo", json!({})).unwrap();
+            if redo {
+                h.app.run("edit.redo", json!({})).unwrap();
+            }
+            let expected = if redo { turned } else { before };
+            assert_eq!(h.app.session.doc.to_json(), expected);
+            let undo = h.app.session.undo.len();
+            let redo_steps = h.app.session.redo.len();
+            // Cancel can arrive before another pointer motion notices the history change.
+            assert!(cancel(&mut h.app));
+            assert!(!active(&h.app));
+            assert_eq!(h.app.session.doc.to_json(), expected);
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert_eq!(h.app.session.redo.len(), redo_steps);
+            pointer(&mut h, to, false);
+        }
     }
 
     /// Idle Joint Move handles brighten under the pointer, which only a frame draws: pointer
@@ -1101,7 +1372,7 @@ mod tests {
     fn empty_space_handles_own_the_drag_in_every_navigation_preset() {
         for preset in crate::prefs::NAV_PRESETS {
             let (mut h, _) = assembly("slider", Vec3::X, false);
-            h.app.preferences.nav = preset.id.into();
+            h.app.preferences.navigation.nav = preset.id.into();
             // Anchor at the far face so the outward arrow lies beyond the long arm.
             if let Some(Sel::Face { point, .. }) = h.app.session.selection.first_mut() {
                 *point = Vec3::new(60., 0., 10.);
@@ -1467,6 +1738,78 @@ mod tests {
         assert!(h.app.session.drag_preview.is_none());
         assert!(!Arc::ptr_eq(&h.app.session.doc, &before_doc), "release applies the drive to the live document");
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the whole handle drag");
+    }
+
+    /// A handle's release that takes long to compute lands as a part drag's does
+    /// ([`crate::joint_drag::release`]): the last frame stays, the handles come back with it.
+    #[test]
+    fn a_slow_handle_release_computes_off_the_window_thread() {
+        let (mut h, joint) = assembly("slider", Vec3::X, false);
+        move_with_handles(&mut h);
+        h.frames(3);
+        let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+        let proj = projection(&h);
+        let start = a.origin + a.axis * radius(&proj, &a).unwrap() * 0.7;
+        let (from, to) = (proj.to_screen(start).unwrap(), proj.to_screen(start + a.axis * 10.).unwrap());
+        let value = |h: &Harness| joints::joint_values(&h.app.session.doc.assembly).get(&joint).and_then(|q| q.first()).copied();
+        let (undo, at_rest) = (h.app.session.undo.len(), value(&h));
+        pointer(&mut h, from, true);
+        move_to(&mut h, to);
+        let (gate, held) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(held)));
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        pointer(&mut h, to, false);
+        h.frames(2);
+        assert!(h.app.released.is_some() && !active(&h.app) && !visible(&h.app));
+        assert!(h.app.session.drag_preview.is_some(), "the last frame stays shown");
+        assert_eq!(value(&h), at_rest);
+        gate.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.released.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the release did not land");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        assert!(h.app.session.drag_preview.is_none() && visible(&h.app));
+        assert_ne!(value(&h), at_rest);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let moved = &h.app.viewport.joint_handles.as_ref().unwrap().axes[0];
+        assert!(moved.origin.dist(a.origin) > 1.0, "the handles stand where the part now is");
+    }
+
+    /// The turn of a planar joint by its handle computes off the window thread as well.
+    #[test]
+    fn a_slow_planar_turn_computes_off_the_window_thread() {
+        let (mut h, joint) = assembly("planar", Vec3::Z, false);
+        move_with_handles(&mut h);
+        h.frames(3);
+        let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
+        let r = radius(&projection(&h), &axis).unwrap();
+        let (from, to) = (angle_point(&h, &axis, r, 135.), angle_point(&h, &axis, r, 175.));
+        let value = |h: &Harness| joints::joint_values(&h.app.session.doc.assembly)[&joint][2].to_degrees();
+        let (undo, at_rest) = (h.app.session.undo.len(), value(&h));
+        pointer(&mut h, from, true);
+        move_to(&mut h, to);
+        let (gate, held) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(held)));
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        pointer(&mut h, to, false);
+        h.frames(2);
+        assert!(h.app.released.is_some() && !active(&h.app) && !visible(&h.app));
+        assert!(h.app.session.drag_preview.is_some(), "the last frame stays shown");
+        assert_eq!(value(&h), at_rest);
+        gate.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.released.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the release did not land");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        assert!(h.app.session.drag_preview.is_none() && visible(&h.app));
+        assert!(((value(&h) - at_rest).abs() - 40.).abs() < 1., "{}", value(&h));
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let mode = h.app.viewport.joint_handles.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&mode.doc, &h.app.session.doc), "the handles stand where the part now is");
     }
 
     /// Undo during a handle drag whose frames run on the design (contact sets on) takes the drag

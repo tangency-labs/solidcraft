@@ -423,6 +423,8 @@ fn deepest<O: ClassObject>(
     let p = curve.evaluate_point(k, 0.5 * (a + b))?;
     Ok(Some(Dip {
         at: [p.x, p.y, p.z],
+        // (the face's plane is not known here, so no point of the gap is)
+        middle: [p.x, p.y, p.z],
         tolerances,
     }))
 }

@@ -36,6 +36,7 @@ pub struct AnalysisState {
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
+    #[schemars(range(min = 1.0, max = 200.0))]
     pub stripes: Option<f64>,
     pub clear: Option<bool>,
 }
@@ -314,7 +315,7 @@ pub struct BodyPlace {
 #[derive(Serialize, JsonSchema)]
 pub struct BodyThickness {
     pub body: String,
-    /// Points measured: positions of the body's display mesh, spread over every face.
+    /// Points measured: positions of the body's display mesh, spread over its faces.
     pub measured: usize,
     /// Points that could not be measured.
     pub unmeasured: usize,
@@ -347,6 +348,15 @@ pub struct BodyThickness {
 /// What `inspect.thickness` returns.
 #[derive(Serialize, JsonSchema)]
 pub struct ThicknessResult {
+    /// Whether every shown body was checked at every point the analysis has on it. False: a wall
+    /// thinner than `min` may be there with `below_min` 0, so the reply is no pass (#36377);
+    /// `incomplete` says what was not checked. Left out when the analysis is turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    /// What was not checked, one sentence for each reason with its bodies' names, when `complete`
+    /// is false.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
     pub analysis: Option<Analysis>,
     /// Which measurement method produced these numbers (`ray` or `ball`).
     pub method: crate::ThicknessMethod,

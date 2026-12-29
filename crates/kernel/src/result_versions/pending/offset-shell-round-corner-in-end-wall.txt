@@ -1,1 +1,0 @@
-offset: a shell of a part whose variable round has a radius corner nearer to its end than the wall is thick builds with the round's own radii, where it was refused or came out slightly off (#38694)
