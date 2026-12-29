@@ -1187,6 +1187,121 @@ fn the_opening_over_a_hole_that_leans_a_little_runs_along_its_axis() {
     }
 }
 
+/// The part of #41435: a floor and a wall 7.2969 high that leans 1.7119 over it, 40 long. A round at its
+/// foot fits on the wall up to a radius of 5.94014.
+fn leaning_low_wall() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    let outline = [[-12.0, -5.0], [16.77, -5.0], [16.77, 0.0], [0.0, 0.0], [1.7119, 7.2969], [-12.0, 7.2969]];
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "new", "body_name": "P"}));
+    s
+}
+
+/// What a round of radius `r`, too large for the wall of [`leaning_low_wall`], adds, by hand: its circle
+/// lies on the floor and touches the wall's top edge, so its centre is `r` up and `r` from that edge.
+/// The quadrilateral of the foot, the floor's contact, the centre and the edge, less the sector.
+fn rolled_onto_the_leaning_wall(r: f64) -> f64 {
+    let (x, h) = (1.7119, 7.2969);
+    let ahead = (r * r - (h - r) * (h - r)).sqrt();
+    let centre = x + ahead;
+    let turned = PI / 2.0 + ((h - r) / r).det_asin();
+    40.0 * (0.5 * (centre * r + centre * h - x * r) - 0.5 * r * r * turned)
+}
+
+/// #41435: a round only just too large for a leaning wall ended beside the wall's top edge, 0.004 to 0.099
+/// mm³ too large, from 5.96 on with a ledge less than 0.001 wide between the two. It ends on the edge
+/// from the first radius that does not fit on the wall, and leaves no face of the wall or a ledge.
+#[test]
+fn a_round_just_too_large_for_a_leaning_wall_ends_on_its_top_edge() {
+    for r in [5.941, 5.945, 5.95, 5.96, 5.98, 5.99, 6.05] {
+        let mut s = leaning_low_wall();
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, -20, 0]], "radius": r}));
+        let (added, expected) = (volume(&mut s) - before, rolled_onto_the_leaning_wall(r));
+        assert!((added - expected).abs() < 1e-6, "{r}: {added} against {expected}");
+    }
+}
+
+/// [`leaning_low_wall`] with a round of 5.98 saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`), its
+/// ledge beside the wall's top edge. Opened, it is shown as saved, and the rebuild says it came out differently and
+/// keeps the saved one. Undo shows the rebuild.
+#[test]
+fn a_round_0_73_0_ended_beside_a_wall_s_top_edge_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-just-too-large-for-its-wall-0.73.0.sc");
+    let wall = volume(&mut leaning_low_wall());
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 10_022.924).abs() < 1e-3, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - 10_022.924).abs() < 1e-3, "kept: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let expected = wall + rolled_onto_the_leaning_wall(5.98);
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{} against {expected}", volume(&mut s));
+}
+
+/// A rib 3 high on a plate's side, 2.5 beside a slot 4.4 wide that ends `above` its top (#43680).
+fn rib_beside_a_slot(above: f64) -> Session {
+    let mut s = Session::default();
+    let mut bar = |name: &str, y: f64, [x0, x1]: [f64; 2], [z0, z1]: [f64; 2], extrude: serde_json::Value| {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[x0, z0], [x1, z0], [x1, z1], [x0, z1]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", extrude);
+    };
+    bar("Plate", 0.0, [-15.0, 25.0], [0.0, 9.0], json!({"sketch": "Plate", "distance": 12, "operation": "new", "body_name": "P"}));
+    bar("Slot", 3.0, [2.5, 6.9], [-1.0, 5.0 + above], json!({"sketch": "Slot", "distance": 8, "operation": "cut", "targets": ["P"]}));
+    bar("Rib", 8.0, [-4.0, 0.0], [2.0, 5.0], json!({"sketch": "Rib", "distance": 8.5, "operation": "join", "targets": ["P"]}));
+    s
+}
+
+/// What a round of radius `r`, more than the 2.5 to the slot, adds at the foot of [`rib_beside_a_slot`], by
+/// hand: its circle touches the rib and the slot's near edge, so its centre is `r` from the rib and `up`
+/// over the plate's side. The 2.5 x `up` under it less the part of its disc there.
+fn round_ending_on_the_slot(r: f64) -> f64 {
+    let past = r - 2.5;
+    let up = (r * r - past * past).sqrt();
+    let disc = 0.5 * (r * r * (PI / 2.0 - (past / r).det_asin()) - past * up);
+    3.0 * (2.5 * up - disc)
+}
+
+/// #43680: beside a slot that ends just above a rib's top, or whose far side is less than two radii from the
+/// rib, a round at the rib's foot was built on the plate as if there were no slot, and cut off at the slot: 7.742
+/// for 6.648 mm³ at a radius of 3.5, with no message.
+#[test]
+fn a_foot_round_beside_a_slot_ends_on_the_slots_near_edge() {
+    for (above, r) in [(0.001, 3.1), (0.02, 3.1), (0.05, 3.1), (0.09, 3.1), (0.2, 3.1), (1.0, 3.4), (1.0, 3.5), (1.0, 3.6), (1.0, 4.4)] {
+        let mut s = rib_beside_a_slot(above);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 3.5]], "radius": r}));
+        let (added, expected) = (volume(&mut s) - before, round_ending_on_the_slot(r));
+        assert!((added - expected).abs() < 1e-5, "{above} above, {r}: {added} against {expected}");
+    }
+}
+
+/// [`rib_beside_a_slot`], the slot 1 above the rib, with a round of 3.6 saved by SolidCraft 0.76.0
+/// (`solidcraft-cli run --save`), 1.291 mm³ too large. Opened, it is shown as saved, and the rebuild says it came
+/// out differently and keeps the saved one. Undo shows the rebuild.
+#[test]
+fn a_foot_round_0_76_0_built_over_a_slot_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-foot-beside-a-slot-0.76.0.sc");
+    let plain = volume(&mut rib_beside_a_slot(1.0));
+    let saved = plain + 8.156_18;
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let expected = plain + round_ending_on_the_slot(3.6);
+    assert!((volume(&mut s) - expected).abs() < 1e-5, "{} against {expected}", volume(&mut s));
+}
+
 /// `steps` (commands with their parameters) on a new design, and its volume.
 fn built(steps: &[(&str, serde_json::Value)]) -> Result<f64> {
     let mut s = Session::default();

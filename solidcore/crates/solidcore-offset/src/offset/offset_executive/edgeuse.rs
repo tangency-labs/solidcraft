@@ -1468,6 +1468,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn tells_directions(&self) -> bool {
+        self.is_local_operation() && !self.inner.turned_over
+    }
+
     fn moves_face_surface(&self, face: Handle) -> bool {
         match face.object {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {
@@ -1632,6 +1636,11 @@ impl CreatorExecutive<Handle> for Executive<'_> {
                 self.inner.pending_periodic_mates.push((u, v));
             }
         }
+    }
+
+    fn waits_for_far_corner(&mut self) -> bool {
+        self.inner.far_corner_awaited |= !self.inner.takes_lone_branch;
+        !self.inner.takes_lone_branch
     }
 
     fn note_closed_edgeuse(&mut self, original: Handle, point: Point3) {

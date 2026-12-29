@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/extend-strip-short-of-its-wall-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a channel of two lips, one extended at an angle up to a wall, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

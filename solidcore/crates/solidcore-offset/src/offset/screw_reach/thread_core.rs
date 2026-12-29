@@ -60,13 +60,13 @@ use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::face::p4 as face4;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, Brep, FaceId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
 const OP: &str = "offset::screw_reach::thread_core";
 
 /// A thread wall's source line and its normal distance before and after the inset.
-type Wall = ([Vec3; 2], f64, f64);
+pub(super) type Wall = ([Vec3; 2], f64, f64);
 
 /// A cap of the rod: its face and its height along the screw axis.
 #[derive(Clone, Copy)]
@@ -405,6 +405,55 @@ struct Rod {
     left: Option<(Band, Ridge, ScrewMotion)>,
 }
 
+/// The two flanks of the thread whose walls are `walls` of `body`, inset by `t`: a face and the
+/// section of each. `labels` gives the faces the walls end on (0 for the root land, 1 for the
+/// crest, 2 and 3 for the two ends). `None` where `walls` are not one thread's two flanks.
+///
+/// # Errors
+///
+/// A flank that does not run from end to end between the lands, or whose pieces move apart.
+pub(super) fn wall_sections(
+    k: &Kernel,
+    body: &Brep,
+    walls: Vec<(FaceId, Surface)>,
+    motion: &ScrewMotion,
+    labels: &BTreeMap<FaceId, usize>,
+    t: f64,
+) -> Result<Option<[(FaceId, Wall); 2]>> {
+    let (ids, surfaces): (Vec<_>, Vec<_>) = walls.into_iter().unzip();
+    let Some(families) = family::collect(k, body, &ids, &surfaces, motion)? else {
+        return Ok(None);
+    };
+    let [first, second] = families.as_slice() else {
+        return Ok(None);
+    };
+    // Every wall must have joined a family: another sweep is no part of this thread.
+    if first.members.len() + second.members.len() != ids.len() {
+        return Ok(None);
+    }
+    let sections = [first, second].map(|wall| -> Result<(FaceId, Wall)> {
+        let members: Vec<_> = wall.members.iter().map(|member| member.0).collect();
+        cell::four_chains(body, &members, labels)?;
+        let mut section: Option<(FaceId, Wall)> = None;
+        for &(id, definition, (points, _, before), _) in &wall.members {
+            let signed = outward_distance(body, id, -t)?
+                .ok_or_else(|| bad("a thread wall has no outer face use"))?;
+            let moved = (
+                points,
+                before,
+                moved_screw_source(definition, signed)?.distance,
+            );
+            if section.is_some_and(|(_, other)| other != moved) {
+                return Err(bad("the pieces of a thread wall move apart"));
+            }
+            section = Some((id, moved));
+        }
+        section.ok_or_else(|| bad("empty thread family"))
+    });
+    let [a, b] = sections;
+    Ok(Some([a?, b?]))
+}
+
 /// Reads `body` as a threaded rod (module docs) and proves that its inset by `t` keeps nothing
 /// of the thread, or a sharp ridge of it ([`Ridge::left`]).
 fn threaded_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Rod>> {
@@ -509,38 +558,10 @@ fn threaded_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Rod>> {
     labels.insert(low.face, 2);
     labels.insert(high.face, 3);
 
-    let (ids, surfaces): (Vec<_>, Vec<_>) = walls.into_iter().unzip();
-    let Some(families) = family::collect(k, body, &ids, &surfaces, motion)? else {
+    let Some([(_, a), (_, b)]) = wall_sections(k, body, walls, motion, &labels, t)? else {
         return Ok(None);
     };
-    let [first, second] = families.as_slice() else {
-        return Ok(None);
-    };
-    // Every wall must have joined a family: another sweep is no part of this thread.
-    if first.members.len() + second.members.len() != ids.len() {
-        return Ok(None);
-    }
-    let sections = [first, second].map(|wall| -> Result<Wall> {
-        let members: Vec<_> = wall.members.iter().map(|member| member.0).collect();
-        cell::four_chains(body, &members, &labels)?;
-        let mut section: Option<Wall> = None;
-        for &(id, definition, (points, _, before), _) in &wall.members {
-            let signed = outward_distance(body, id, -t)?
-                .ok_or_else(|| bad("a thread wall has no outer face use"))?;
-            let moved = (
-                points,
-                before,
-                moved_screw_source(definition, signed)?.distance,
-            );
-            if section.is_some_and(|other| other != moved) {
-                return Err(bad("the pieces of a thread wall move apart"));
-            }
-            section = Some(moved);
-        }
-        section.ok_or_else(|| bad("empty thread family"))
-    });
-    let [a, b] = sections;
-    let sections = [a?, b?];
+    let sections = [a, b];
     let [([p, q], ..), ([r, s], ..)] = sections;
     let Some((radial, [away, _])) = screw_meridian(origin, axis, &[p, q, r, s]) else {
         return Ok(None);

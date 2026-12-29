@@ -204,6 +204,12 @@ no bodies were moved into or out of it, and none of its subcomponents is joined 
 design.
 When it can't, the menu shows Extract greyed out, and hovering it says why.
 
+**Extract to File** puts all the component's bodies into the one linked component. To keep its
+subcomponents in this design as well, choose **Extract to File, Keep Its Components…**, which the
+menu shows for a component with components inside it. That makes a linked subassembly, as **Keep
+its components** does in **Insert Design**, and offers no identical copies. In scripts, use
+`structure: true` on `component.extract` (default `false`).
+
 ### Unified and Linked designs
 
 A **Unified design** keeps everything in one `.sc` file: parts, assemblies and drawings. That is
@@ -792,7 +798,9 @@ sketches, subcomponents, joints, looks and the user parameters they use become t
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
 forgotten. The component keeps its name, every placement, the joints on it and the looks given in
 the assembly; links inside the linked design are broken the same way, so nothing stays linked.
-When the file can't be read, the component keeps its bodies without history and a warning names
+The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
+edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build reads
+lost, and a warning names its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
 is not brought in (it would add its components a second time; the reply's notices say so, and that
@@ -979,7 +987,8 @@ design with more than 5,000 components or 20,000 occurrences is too large for a 
 With `structure: true` it is refused. With `flexible` alone it goes into one component, and
 the reply says so.
 
-**Extract to File** and **Replace with Link** still make links of the earlier kind.
+**Extract to File**, unless it keeps the components, and **Replace with Link** make links of the
+earlier kind.
 **Replace with Link** and `component.copies` compare a component body for body with such a
 link. They refuse a link that keeps its design's components, and the message says how to go
 on: `component.link_mode` with `structure: false`, replace, then `structure: true` again.
@@ -1110,7 +1119,10 @@ each whole copy of its bodies, in every view: a bolt placed once and patterned a
 counts 4, and its row weighs one bolt. A mirror image counts only when the part is its own mirror
 image (symmetric about one of the mid-planes of its frame, as a bolt or a plain L bracket is): the
 image of a handed part (a left bracket, a handed clip) is the other hand, another part, so it doesn't
-count, and then none of that part's copies count. Copies of some of its bodies only (one more often than another), copies given their own
+count, and then none of that part's copies count. A copy that was changed afterwards counts as long as
+it has the shape of the first body: the same hole drilled in every copy leaves them one part, and a
+hole in one copy only, or in another place, makes it another part. Then none of that part's copies
+count. Copies of some of its bodies only (one more often than another), copies given their own
 material or appearance, copies that join another component (the part or what holds it is placed
 more than once) and copies the part's own features make (a part of several bodies) don't count.
 Copies that don't count stay bodies of the part, weighed as they are.
