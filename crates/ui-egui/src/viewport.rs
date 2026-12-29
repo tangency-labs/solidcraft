@@ -458,6 +458,8 @@ pub struct ViewportState {
     /// Scenes published since the last one built, each with more levels filled in: the renderer
     /// takes each as new ([`published_key`]).
     patches: u64,
+    /// Visible failures already reported, independent of scene rebuilds and body order.
+    tessellation_failures: std::collections::BTreeSet<String>,
     /// Model scenes built since the viewport started (a scene with levels filled in is not one).
     pub(crate) scenes_built: u64,
     /// Sketch scenes built since the viewport started: one per change of what that scene shows.
@@ -4361,7 +4363,25 @@ fn shared_mesh(
 fn publish_model_scene(app: &mut SolveApp, key: u64) {
     // Levels made while it is built are filled in afterwards.
     let lods = app.viewport.mesh_lods.generation();
-    let (sc, published) = build_scene_published(app);
+    let world = crate::open_meshing::shown_world(app);
+    let (sc, published) = build_scene_published(app, &world);
+    // Read only the attempts made for this scene. In particular, never start a
+    // tessellation on the window thread just to check for a failure.
+    let failures: std::collections::BTreeSet<_> = world
+        .bodies
+        .iter()
+        .filter_map(|body| {
+            let error = body.reference_error()?;
+            in_body_scene(app, body).then(|| solidcraft_engine::view::tessellation_error(body, &error))
+        })
+        .collect();
+    let previous = &app.viewport.tessellation_failures;
+    if failures != *previous
+        && let Some(message) = failures.difference(previous).next().or_else(|| failures.first())
+    {
+        app.set_status(message.clone(), true);
+    }
+    app.viewport.tessellation_failures = failures;
     // A cached highlight may still draw from the blocks the scene kept.
     if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
         let kept: std::collections::HashSet<u64> = sc.blocks.iter().map(|b| b.key).collect();
@@ -4730,19 +4750,17 @@ fn published_key(app: &SolveApp) -> u64 {
 
 #[cfg(test)]
 pub(crate) fn build_scene(app: &SolveApp) -> GpuScene {
-    build_scene_published(app).0
+    build_scene_published(app, &crate::open_meshing::shown_world(app)).0
 }
 
 /// [`build_scene`], with the bodies each block draws: a camera move that only changes how the
 /// bodies' edges are simplified rebuilds just the blocks those bodies are in
 /// ([`patch_edge_steps`]).
-fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
-    // Bodies where their occurrences place them.
-    let st = crate::open_meshing::shown_world(app);
+fn build_scene_published(app: &SolveApp, st: &Arc<solidcraft_engine::doc::ModelState>) -> (GpuScene, PublishedBlocks) {
     // The blocks the last scene built, reused when their bodies come back as they were.
     let mut kept = app.viewport.blocks.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
-    let (thin, lod) = (thin_edges(app, &st).0, lod_generation(app));
-    let (mut sc, made, draws) = body_scene(app, &st, |_| true, true, &mut kept);
+    let (thin, lod) = (thin_edges(app, st).0, lod_generation(app));
+    let (mut sc, made, draws) = body_scene(app, st, |_| true, true, &mut kept);
     app.viewport.simplified_edges.prune();
     app.viewport.bead_meshes.prune();
     app.viewport.bead_strips.prune();
@@ -4751,8 +4769,8 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     if let Ok(mut b) = app.viewport.blocks.lock() {
         *b = made;
     }
-    sc.ground_ao = ground_ao(app, ground_bounds(app, &st));
-    section_outlines(&mut sc, app, &st);
+    sc.ground_ao = ground_ao(app, ground_bounds(app, st));
+    section_outlines(&mut sc, app, st);
     continuity_seams(&mut sc, app);
     isocurves(&mut sc, app);
     control_nets(&mut sc, app);
@@ -5059,6 +5077,10 @@ fn thin_edges(
     (cache.mask_key, cache.bodies.clone())
 }
 
+fn in_body_scene(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
+    (app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some()) && !app.preview.effective_replaced().contains(&b.name)
+}
+
 /// The scene of the shown bodies of `st` that `takes` (by their place in it) and nothing else,
 /// built from the blocks in `kept` where their bodies come back as they were; with the blocks
 /// it holds by key. `whole`: all of the shown bodies (see [`Instances::new`]).
@@ -5089,9 +5111,7 @@ fn body_scene(
     // Every shown body, and the ones this scene takes. The arena and the appearance cache
     // keep every shown body, so a scene of some of them (a drag drawn as a layer) leaves the
     // others' slots and looks as they were.
-    let visible = |b: &&solidcraft_engine::doc::ModelBody| {
-        (app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some()) && !app.preview.effective_replaced().contains(&b.name)
-    };
+    let visible = |b: &&solidcraft_engine::doc::ModelBody| in_body_scene(app, b);
     let shown_names: Vec<&str> = st.bodies.iter().filter(visible).map(|b| b.name.as_str()).collect();
     let shown: Vec<&solidcraft_engine::doc::ModelBody> =
         st.bodies.iter().enumerate().filter(|(i, b)| takes(*i) && visible(b)).map(|(_, b)| b).collect();
@@ -7618,7 +7638,8 @@ pub(crate) fn body_bounds(
                     }
                     plan_before_mesh(app, b);
                     let (mesh, m) = b.mesh_in_place();
-                    let bounds = record_mesh(mesh, m, &mut |_, _| b.mesh_bounds());
+                    // Failed bodies share one empty mesh, so its address can't tell their boxes apart.
+                    let bounds = if b.mesh_in_place_made() { record_mesh(mesh, m, &mut |_, _| b.mesh_bounds()) } else { b.mesh_bounds() };
                     (b.name.clone(), bounds)
                 })
                 .collect::<Vec<_>>(),
@@ -7985,6 +8006,12 @@ pub fn pick(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
     pick_with_sketch_points(app, proj, pos, false)
 }
 
+/// The body under `pos`, also where the section on show cuts it open, whatever the active input takes.
+pub(crate) fn body_under(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<String> {
+    let hits = picks_with(app, proj, pos, PickOptions { cut_parts: true, ..PickOptions::default() })?;
+    hits.iter().find_map(crate::select_other::body_of).map(str::to_owned)
+}
+
 /// Operand picking excludes idle MID selection, including while a tool is temporarily taken
 /// out of `app.tool` to handle its click.
 pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
@@ -8339,6 +8366,8 @@ struct PickOptions<'a> {
     /// Offer the section's cut faces too (#6620): for what a click selects and Select Other. Other
     /// askers look for things of the model, where a cut face counts as nothing.
     cut_faces: bool,
+    /// Offer the section's cut of any body, whatever input waits: for menus about the part itself.
+    cut_parts: bool,
     feedback: Option<&'a egui::Context>,
     tool: Option<&'a crate::tools::Tool>,
     #[cfg(test)]
@@ -9318,11 +9347,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         surf.push(f);
     }
     // After a face at the same depth: the sort below keeps their order.
-    if options.cut_faces
+    if (options.cut_faces || options.cut_parts)
         && let Some((t_cap, plane, body)) = cut
-        && let Some(hit) = section.get(plane).and_then(|c| crate::cut_face::hit(app, c, body, o + d * t_cap))
+        && let Some(c) = section.get(plane)
     {
-        surf.push((t_cap, hit));
+        let point = o + d * t_cap;
+        let hit =
+            if options.cut_parts { Some(Hit::CutFace { body, plane: c.id, point, face: None }) } else { crate::cut_face::hit(app, c, body, point) };
+        surf.extend(hit.map(|h| (t_cap, h)));
     }
     let mut planes: Vec<(f64, Hit)> = Vec::new();
     for (name, _, q) in origin_planes(app) {
@@ -11469,6 +11501,7 @@ fn highlighted_cow(app: &SolveApp) -> std::borrow::Cow<'_, [Sel]> {
         && app.viewport.text_drag.is_none()
         && crate::joint_handles::began_on(app).is_none()
         && crate::agent_chat::hovered_chip(app).is_empty()
+        && crate::sketch_tools::highlighted(app).is_empty()
     {
         std::borrow::Cow::Borrowed(&app.session.selection)
     } else {
@@ -18995,6 +19028,88 @@ mod tests {
 
     use super::*;
     use crate::navigation::*;
+
+    #[test]
+    fn failed_tessellation_keeps_preview_picks_and_names_the_body_in_the_view() {
+        use std::sync::Arc;
+
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+        let before = app.session.model.state();
+        let original = before.bodies[0].mesh();
+        let edited = crate::test_support::untessellatable_body("Plate", &before.bodies[0]);
+        let after = before.with_bodies(vec![edited]);
+        let preview = crate::preview::build(&before, &after, crate::preview::colors(app));
+        let message = preview.error.unwrap();
+        assert!(message.contains("Plate") && message.contains("missing boss boundary"), "{message}");
+        assert!(preview.replaced.is_empty() && preview.outlines.is_empty());
+        assert!(Arc::ptr_eq(&original, &before.bodies[0].mesh()));
+        assert!(after.bodies[0].cached_mesh().is_none());
+
+        app.session.model.results.last_mut().unwrap().state = Arc::new(after);
+        publish_model_scene(app, 1);
+        assert!(matches!(&app.status, Some((text, _, true)) if text == &message), "{:?}", app.status);
+
+        app.set_status("Saved", false);
+        publish_model_scene(app, 2);
+        assert!(matches!(&app.status, Some((text, _, false)) if text == "Saved"));
+        app.session.visibility.hidden_bodies.push("Plate".into());
+        publish_model_scene(app, 3);
+        app.session.visibility.hidden_bodies.clear();
+        publish_model_scene(app, 4);
+        assert!(matches!(&app.status, Some((text, _, true)) if text == &message));
+    }
+
+    #[test]
+    fn failed_tessellation_reports_the_remaining_body_after_hiding_the_first() {
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        let before = app.session.model.state();
+        let failing = |name| crate::test_support::untessellatable_body(name, &before.bodies[0]);
+        let after = before.with_bodies(vec![failing("A"), failing("B")]);
+        app.session.model.results.last_mut().unwrap().state = std::sync::Arc::new(after);
+        publish_model_scene(app, 1);
+        assert_eq!(app.viewport.tessellation_failures.len(), 2);
+        assert!(matches!(&app.status, Some((text, _, true)) if text.starts_with("A — ")), "{:?}", app.status);
+        app.session.visibility.hidden_bodies.push("A".into());
+        publish_model_scene(app, 2);
+        assert_eq!(app.viewport.tessellation_failures.len(), 1);
+        assert!(matches!(&app.status, Some((text, _, true)) if text.starts_with("B — ")), "{:?}", app.status);
+    }
+
+    #[test]
+    fn failed_tessellation_bodies_keep_distinct_and_updated_bounds() {
+        use std::sync::Arc;
+
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"B"})).unwrap();
+        let st = app.session.model.state();
+        let a_fail = crate::test_support::untessellatable_body("A", &st.bodies[0]);
+        let b_fail = crate::test_support::untessellatable_body("B", &st.bodies[1]);
+        let both_failed = Arc::new(st.with_bodies(vec![a_fail, b_fail]));
+        let bounds = body_bounds(app, &both_failed);
+        assert_eq!(bounds.len(), 2);
+        assert_eq!(bounds[0].0, "A");
+        assert_eq!(bounds[1].0, "B");
+        assert!((bounds[0].1.max.x - 10.0).abs() < 1e-6, "{:?}", bounds[0].1);
+        assert!((bounds[1].1.max.x - 40.0).abs() < 1e-6, "{:?}", bounds[1].1);
+        assert!((bounds[1].1.max.y - 30.0).abs() < 1e-6, "{:?}", bounds[1].1);
+        assert!((bounds[1].1.max.z - 20.0).abs() < 1e-6, "{:?}", bounds[1].1);
+
+        let a_small = Arc::new(st.with_bodies(vec![crate::test_support::untessellatable_body("A", &st.bodies[0])]));
+        let small = body_bounds(app, &a_small);
+        assert!((small[0].1.max.x - 10.0).abs() < 1e-6, "{:?}", small[0].1);
+
+        let a_grown = Arc::new(st.with_bodies(vec![crate::test_support::untessellatable_body("A", &st.bodies[1])]));
+        let grown = body_bounds(app, &a_grown);
+        assert!((grown[0].1.max.x - 40.0).abs() < 1e-6, "{:?}", grown[0].1);
+        assert!((grown[0].1.max.y - 30.0).abs() < 1e-6, "{:?}", grown[0].1);
+        assert!((grown[0].1.max.z - 20.0).abs() < 1e-6, "{:?}", grown[0].1);
+    }
 
     #[test]
     fn select_other_offers_overlapping_ink_and_respects_through_picking() {
