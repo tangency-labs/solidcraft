@@ -495,9 +495,10 @@ pub fn extend_trim(
 /// As [`extend_trim`]; a neighbour never needs to meet the moved edge. At an inner corner of
 /// exactly 270° a straight neighbour longer than `distance` runs along the side, so it is
 /// shortened to end where the moved edge does, and no side is added there. `Unsupported` for a
-/// neighbour at a corner of more than 270° (one that leans back over the edge) or one at 270°
-/// that `distance` uses up, and for an extension whose new edges cross the face's other edges
-/// (one that runs into another part of the sheet).
+/// neighbour at a corner of more than 270° (one that leans back over the edge, at any distance);
+/// `ExtendRefused` ([`ExtendRefusal::CrossesOutline`], naming no distance) for one at 270° that
+/// `distance` uses up and for an extension whose new edges cross the face's other edges (one
+/// that runs into another part of the sheet): a shorter distance may build.
 pub fn extend_trim_square(
     k: &mut Kernel,
     b: &Brep,
@@ -873,8 +874,8 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         // (`leave`, the way it runs away from the end) and back over the edge (`inward`, along
         // the edge from that end) would lie under the extension. At an inner corner of 270° a
         // straight one longer than the distance runs along the side, so it ends where the moved
-        // edge does instead, shortened, as [`extend_trim`] ends it there; any other (a corner of
-        // more than 270°, or one the distance uses up) is refused. One that heads out leaning
+        // edge does instead, shortened, as [`extend_trim`] ends it there; one the distance uses up
+        // is too far, and one at a corner of more than 270° is refused. One that heads out leaning
         // away from the edge keeps clear of the side, which is added beside it.
         let over = |end: Point3, moved_end: Point3, leave: Vec3, inward: Vec3| {
             (moved_end - end).dot(leave) > tol
@@ -892,10 +893,22 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             let (in0, in1) = (picked.direction(k, false)?, -picked.direction(k, true)?);
             let short0 = shortened(&before, v0, before.start(k)?, w0, leave0)?;
             let short1 = shortened(&after, v1, after.end(k)?, w1, leave1)?;
-            if (over(v0, w0, leave0, in0) && !short0) || (over(v1, w1, leave1, in1) && !short1) {
+            // a straight neighbour along the side, at 270°, that the distance uses up: a shorter
+            // distance builds, so it is refused as too far (a search for a length shortens it)
+            let used_up = |u: &Use, end: Point3, moved_end: Point3, leave: Vec3| -> Result<bool> {
+                Ok(last > 0 && is_straight(&u.curve, tol)? && runs_to(end, moved_end, leave))
+            };
+            let over0 = over(v0, w0, leave0, in0) && !short0;
+            let over1 = over(v1, w1, leave1, in1) && !short1;
+            if (over0 && !used_up(&before, v0, w0, leave0)?)
+                || (over1 && !used_up(&after, v1, w1, leave1)?)
+            {
                 return Err(unsupported(
-                    "a neighbour at a corner of 270° or more that the side square to the edge would run over",
+                    "a neighbour at a corner of more than 270° that the side square to the edge would run over",
                 ));
+            }
+            if over0 || over1 {
+                return Err(too_far(ExtendRefusal::CrossesOutline));
             }
             (short0, short1)
         } else {
@@ -988,10 +1001,10 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
                     (c, new)
                 })
                 .collect();
+            // (a shorter distance may keep clear: refused as too far, as [`extend_trim`] refuses
+            // a grown outline that crosses itself)
             if ends::crosses(k, &marked, tol)? {
-                return Err(unsupported(
-                    "an extension with sides square to the edge that crosses the face's other edges",
-                ));
+                return Err(too_far(ExtendRefusal::CrossesOutline));
             }
             new_outer = marked.into_iter().map(|(c, _)| c).collect();
         }
@@ -1630,7 +1643,8 @@ mod tests {
 
     /// SolidCraft #32057: the L of [`an_inner_corner_s_next_edge_is_shortened`] moved up 6, then 7:
     /// the next edge (4, 4)-(4, 10) is 6 long, so the distance uses it up (6) or runs past its far
-    /// end (7), onto the edge (4, 10)-(0, 10). Not built with the sides square to the edge.
+    /// end (7), onto the edge (4, 10)-(0, 10). Refused as too far, naming no distance: a shorter
+    /// one builds.
     #[test]
     fn an_inner_corner_s_next_edge_used_up_is_refused() {
         let mut k = Kernel::default();
@@ -1650,7 +1664,11 @@ mod tests {
             assert!(
                 matches!(
                     extend_trim_square(&mut k, &b, f, e, d),
-                    Err(SolidError::Unsupported { .. })
+                    Err(SolidError::ExtendRefused {
+                        refusal: ExtendRefusal::CrossesOutline,
+                        distance: None,
+                        ..
+                    })
                 ),
                 "{d}"
             );
@@ -1689,7 +1707,8 @@ mod tests {
     /// floor, so sides are added up from (30, 10) and (10, 10). By 10 the floor ends at y = 20,
     /// below the lip y = 26 (the walls there at x = 30 + 6 x 10 / 16 = 33.75 and 10 - 3.75 =
     /// 6.25, clear of the sides): built, twelve edges, two of them added, the box unchanged. By 18 the
-    /// side x = 30 runs up to y = 28 across the lip's underside (14, 26)-(36, 26): refused.
+    /// side x = 30 runs up to y = 28 across the lip's underside (14, 26)-(36, 26): refused as too
+    /// far (a shorter distance builds).
     #[test]
     fn an_extension_into_another_part_of_the_sheet_is_refused() {
         let mut k = Kernel::default();
@@ -1724,7 +1743,10 @@ mod tests {
         );
         assert!(matches!(
             extend_trim_square(&mut k, &b, f, e, 18.0),
-            Err(SolidError::Unsupported { .. })
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::CrossesOutline,
+                ..
+            })
         ));
     }
 
