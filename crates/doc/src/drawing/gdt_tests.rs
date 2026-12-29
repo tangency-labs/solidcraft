@@ -73,7 +73,35 @@ fn the_standard_follows_the_first_sheet_until_one_is_chosen() {
     assert_eq!(d.gdt_standard_in_use(), Standard::Iso1101_2017Iso5459_2024);
 }
 
-/// Its centre lines are drawn in that standard on every sheet (#40775). As a drawing of format 37 opens,
+/// A frame or a datum alone keeps the standard too, a drawing with only a view on it doesn't, and a
+/// standard already chosen is never replaced.
+#[test]
+fn a_new_paper_keeps_the_standard_of_what_is_written_in_it() {
+    let (iso, asme) = (Standard::Iso1101_2017Iso5459_2024, Standard::AsmeY14_5_2018);
+    let on_ansi = |before: &Drawing| {
+        let mut d = before.clone();
+        Arc::make_mut(&mut d.sheets[0]).sheet.size = SheetSize::Standard(PaperSize::AnsiC);
+        d.keep_standard(before);
+        (d.gdt_standard, d.gdt_standard_in_use())
+    };
+    let (plain, view, mut ids) = drawing(PaperSize::A3);
+    assert_eq!(on_ansi(&plain), (None, asme), "nothing written in it: the paper's");
+    let mut with_datum = plain.clone();
+    datum(&mut with_datum, &mut ids, view, "A");
+    assert_eq!(on_ansi(&with_datum), (Some(iso), iso));
+    let mut with_frame = plain.clone();
+    frame(&mut with_frame, &mut ids, view, Characteristic::Flatness, &[]);
+    assert_eq!(on_ansi(&with_frame), (Some(iso), iso));
+    with_frame.gdt_standard = Some(asme);
+    assert_eq!(on_ansi(&with_frame), (Some(asme), asme), "the one chosen");
+    // A change that isn't of its paper records nothing, so the drawing saves as before.
+    let mut renamed = with_datum.clone();
+    renamed.name = "Other".into();
+    renamed.keep_standard(&with_datum);
+    assert_eq!(renamed.gdt_standard, None);
+}
+
+/// A drawing's centre lines are drawn in its standard on every sheet (#40775). As a drawing of format 37 opens,
 /// the sheets whose paper says otherwise than its standard are marked, and only they; the marks go when
 /// a standard is set, are saved until then, and a new drawing from it as a template has none.
 #[test]
@@ -116,34 +144,6 @@ fn only_an_older_drawings_sheets_on_the_other_paper_draw_their_lines_by_it() {
         opened.use_standard_lines();
         assert_eq!((look(&opened), marks(&opened)), ([by_standard; 2], [false; 2]), "{papers:?} {chosen:?}: once set");
     }
-}
-
-/// A frame or a datum alone keeps the standard too, a drawing with only a view on it doesn't, and a
-/// standard already chosen is never replaced.
-#[test]
-fn a_new_paper_keeps_the_standard_of_what_is_written_in_it() {
-    let (iso, asme) = (Standard::Iso1101_2017Iso5459_2024, Standard::AsmeY14_5_2018);
-    let on_ansi = |before: &Drawing| {
-        let mut d = before.clone();
-        Arc::make_mut(&mut d.sheets[0]).sheet.size = SheetSize::Standard(PaperSize::AnsiC);
-        d.keep_standard(before);
-        (d.gdt_standard, d.gdt_standard_in_use())
-    };
-    let (plain, view, mut ids) = drawing(PaperSize::A3);
-    assert_eq!(on_ansi(&plain), (None, asme), "nothing written in it: the paper's");
-    let mut with_datum = plain.clone();
-    datum(&mut with_datum, &mut ids, view, "A");
-    assert_eq!(on_ansi(&with_datum), (Some(iso), iso));
-    let mut with_frame = plain.clone();
-    frame(&mut with_frame, &mut ids, view, Characteristic::Flatness, &[]);
-    assert_eq!(on_ansi(&with_frame), (Some(iso), iso));
-    with_frame.gdt_standard = Some(asme);
-    assert_eq!(on_ansi(&with_frame), (Some(asme), asme), "the one chosen");
-    // A change that isn't of its paper records nothing, so the drawing saves as before.
-    let mut renamed = with_datum.clone();
-    renamed.name = "Other".into();
-    renamed.keep_standard(&with_datum);
-    assert_eq!(renamed.gdt_standard, None);
 }
 
 #[test]

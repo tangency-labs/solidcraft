@@ -18,12 +18,13 @@
 //!   datum on it, saved once it is chosen. Until then a drawing on an ISO 216 A-size first sheet reads
 //!   as ISO and any other as ASME ([`Drawing::gdt_standard_in_use`]). A drawing with a dimension, a
 //!   frame or a datum on it keeps the standard it reads in when its paper changes
-//!   ([`Drawing::keep_standard`]). Its centre marks, centre lines and projection symbols follow it too
-//!   ([`Drawing::draws_iso_lines`]).
+//!   ([`Drawing::keep_standard`]).
 //! - **Datum letters** a frame names are the letters of the drawing's datum features. A letter no
 //!   datum feature has, a frame whose grammar its standard or its pick refuses, and a frame or datum
 //!   whose reference is lost are never refused when a drawing is read and never deleted: the drawing
 //!   check lists them as needing attention ([`Drawing::gdt_findings`]).
+//! - **Centre lines**, centre marks and projection symbols are drawn in the standard too
+//!   ([`Drawing::draws_iso_lines`]).
 //!
 //! The rules, beside the record's: its view (and a dimension it controls) is one of the drawing's; a
 //! dimension it controls is in the same view and measures a size ([`is_size`]); its references keep a
