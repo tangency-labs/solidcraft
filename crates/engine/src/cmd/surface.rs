@@ -12170,6 +12170,54 @@ mod tests {
         at(&s, 200.0, 24.0, "face 2 alone");
     }
 
+    /// Two edits, one after the other: `L` of [`offset_distance_that_reads_the_first_picks_follows_it_through_a_reorder`],
+    /// face 1 by 2 and face 2 by twice that, with face 2's pick put first, which has it read face 1's own
+    /// distance by its name, and then face 1's pick taken away with the box left as it is. Face 2 alone,
+    /// 20 by 10 = 200, stays 4 out, at x = 24, its distance written out as twice 2 mm. So it does where the
+    /// design was saved and opened between the two, and again after the second edit is undone, which gives
+    /// face 1 back: 10 · (40 + 2 + 4) = 460.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_distance_that_reads_another_picks_is_written_out_when_that_one_is_taken_away() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        let (one, two) = (json!([10, 0, 5]), json!([20, 10, 5]));
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": [one, two], "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let made = s.doc.find_feature("Off").unwrap().param_names.clone();
+        run(&mut s, "parameters.change", json!({"name": made[2], "expression": format!("{} * 2", made[0])}));
+        // the box shows the first pick's distance as it is written
+        let shown = |s: &Session| {
+            let solidcraft_doc::FeatureKind::SurfaceOffset { distance, .. } = &s.doc.find_feature("Off").unwrap().kind else { panic!("an offset") };
+            distance.to_string()
+        };
+        let redefine = |s: &mut Session, faces: Value| {
+            let params = json!({"body": "L", "faces": faces, "distance": shown(s), "body_name": "O"});
+            run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        };
+        let at = |s: &Session, want: f64, what: &str| {
+            let b = solidcraft_kernel::measure(&s.world_state().unwrap().body("O").unwrap().body).unwrap().bbox;
+            assert!((area(s, "O") - want).abs() < 1e-9 && (b.max.x - 24.0).abs() < 1e-9, "{what}: {} and {b:?}", area(s, "O"));
+        };
+        redefine(&mut s, json!([two, one]));
+        at(&s, 460.0, "the other way round");
+        assert_eq!(shown(&s), format!("{} * 2", made[1]), "it reads face 1's own distance");
+        let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (what, mut s) in [("in one session", s), ("opened between", opened)] {
+            at(&s, 460.0, what);
+            for time in ["once", "again"] {
+                redefine(&mut s, json!([two]));
+                at(&s, 200.0, &format!("{what}, {time}"));
+                assert!(solidcraft_doc::expr::references(&shown(&s)).is_empty(), "{what}, {time}: {}", shown(&s));
+                run(&mut s, "edit.undo", json!({}));
+                at(&s, 460.0, &format!("{what}, {time}, undone"));
+                assert_eq!(shown(&s), format!("{} * 2", made[1]), "{what}, {time}, undone");
+            }
+        }
+    }
+
     /// Distances per face save the sheet they are for also where the command names none (#34044): the one
     /// body the first pick lies on, so a design changed before the offset by a build that doesn't read
     /// them is seen to have another sheet there. `M` stands clear of `L`. Two sheets in one place leave it
