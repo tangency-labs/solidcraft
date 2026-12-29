@@ -339,19 +339,17 @@ fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
 /// Whether the segment `a`–`b` lies along the segment `c`–`d` for a positive length (not only at
 /// an end): the seam where the two halves of a doubled sheet meet.
 fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
+    let span = b - a;
     let len = a.dist(b);
     if len <= tol {
         return false;
     }
-    let dir = (b - a) * (1.0 / len);
-    let off = |q: Vec3| {
-        let w = q - a;
-        (w - dir * w.dot(dir)).len()
-    };
+    let off = |q: Vec3| cad_geom::vec_geom::line_point_distance(a, span, q);
     if off(c) > tol || off(d) > tol {
         return false;
     }
-    let (t0, t1) = ((c - a).dot(dir), (d - a).dot(dir));
+    let along = |q: Vec3| cad_geom::lean_geom::line_param(a, span, q) / len;
+    let (t0, t1) = (along(c), along(d));
     t0.max(t1).min(len) - t0.min(t1).max(0.0) > tol
 }
 
