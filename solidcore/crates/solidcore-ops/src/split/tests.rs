@@ -348,7 +348,7 @@ fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
     };
     let (b, o) = cube();
     assert_eq!(
-        face_tool(&tube, &b, &o, &[], true).unwrap(),
+        face_tool(&tube, &b, &o, &[], true, None).unwrap(),
         Reached::AsItIs
     );
 }

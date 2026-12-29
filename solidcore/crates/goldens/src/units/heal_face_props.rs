@@ -1305,7 +1305,7 @@ fn loop_snapshot(
 /// containment and orientations.
 fn stage3_loop_snapshot(b: &Brep, p: &FaceProps<H>, face: FaceId) -> Vec<f64> {
     let t = |x: solidcore::heal::face_props::Tri| x.code() as f64;
-    let loops = b.face(face).map(|f| f.loops.clone()).unwrap_or_default();
+    let loops = b.face(face).map_or_default(|f| f.loops.clone());
     let mut o: Vec<f64> = Vec::new();
     for lp in p.loop_props.iter().take(MAX_LOOP_SNAPS) {
         let at = lp

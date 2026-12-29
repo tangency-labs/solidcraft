@@ -157,6 +157,7 @@ fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
 struct Prepared {
     straight: ChamferDefinition,
     curved: Option<(ChamferDefinition, [f64; 2])>,
+    section_feet: Option<[[f64; 2]; 2]>,
     held: Option<ChamferDefinition>,
 }
 
@@ -699,19 +700,23 @@ fn unanchored_chain_offsets_vary(
     size: ChamferSize,
     tol: f64,
 ) -> Result<bool> {
-    let mut r_min = f64::INFINITY;
-    let mut r_max = f64::NEG_INFINITY;
+    let mut r_min = [f64::INFINITY; 2];
+    let mut r_max = [f64::NEG_INFINITY; 2];
     for &other in on_chain {
         let w = wedges
             .get(other)
             .copied()
             .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
-        if let Ok([r, _]) = ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
-            r_min = r_min.min(r);
-            r_max = r_max.max(r);
+        if let Ok([r0, r1]) = ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+            r_min[0] = r_min[0].min(r0);
+            r_max[0] = r_max[0].max(r0);
+            r_min[1] = r_min[1].min(r1);
+            r_max[1] = r_max[1].max(r1);
         }
     }
-    Ok(r_min.is_finite() && r_max.is_finite() && r_max - r_min > tol)
+    Ok(r_min.iter().all(|v| v.is_finite())
+        && r_max.iter().all(|v| v.is_finite())
+        && (r_max[0] - r_min[0] > tol || r_max[1] - r_min[1] > tol))
 }
 
 /// Whether the walls of the closed rim made of `edges` at `on_chain` meet in creases: every
@@ -1395,6 +1400,16 @@ pub(super) fn wedge_at(
     Ok(det::acos(b0.dot(b1).clamp(-1.0, 1.0)))
 }
 
+/// Whether the wedge `w` ([`wedge_at`]) is that of two faces tangent to each other, as far as an
+/// angle measured from two unit vectors can tell: the cosine of the angle is within its rounding
+/// of -1 (the bound [`chain_wedge`] compares wedges by). At a tangent end the dot of the
+/// binormals comes out as -1 or a rounding above it, whichever the last digits of the faces
+/// give, and the wedge as pi or up to a few 1e-8 less. Read exactly, the one has no offsets and
+/// the other has offsets of 1e7 times the setback.
+fn faces_tangent(w: f64) -> bool {
+    1.0 + det::cos(w) <= 64.0 * f64::EPSILON
+}
+
 impl FilletSession<'_> {
     /// Prepare constant-radius solvers with independent offsets for their first
     /// and second support surfaces. Use [`FilletSurfaceGenerator::Linear`] for
@@ -1426,7 +1441,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[])
     }
 
     fn prepare_two_offsets(
@@ -1438,6 +1453,7 @@ impl FilletSession<'_> {
         generators: &[FilletSurfaceGenerator],
         chamfers: &[Option<ChamferDefinition>],
         on_curves: &[bool],
+        section_feet: &[Option<[[f64; 2]; 2]>],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -1537,6 +1553,8 @@ impl FilletSession<'_> {
                 retained.base_mut().chamfer_keeps_own_offset = keeps_own_offset;
                 retained.base_mut().chamfer_on_curves =
                     on_curves.get(index).copied().unwrap_or(false);
+                retained.base_mut().chamfer_section_feet =
+                    section_feet.get(index).copied().flatten();
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -2365,8 +2383,8 @@ impl FilletSession<'_> {
             let closed = closed_unanchored.get(index).copied().unwrap_or(false);
             if !conic && equal_chamfer && !varying_chain && !super::open_chains_one_offset() {
                 let tol = 0.5 * target.tolerance();
-                let mut low = f64::INFINITY;
-                let mut high = f64::NEG_INFINITY;
+                let mut low = [f64::INFINITY; 2];
+                let mut high = [f64::NEG_INFINITY; 2];
                 // a wedge the size has no positive offsets at: the faces tangent (the chain runs
                 // out into a tangent end, where no setback can be held: its offsets grow
                 // without bound there), or, for two setbacks that differ, a wedge so sharp that
@@ -2413,8 +2431,10 @@ impl FilletSession<'_> {
                         if let Some(w) = wedges.get(other).copied() {
                             match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
                                 Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
-                                    low = low.min(r);
-                                    high = high.max(r);
+                                    low[0] = low[0].min(r);
+                                    high[0] = high[0].max(r);
+                                    low[1] = low[1].min(r2);
+                                    high[1] = high[1].max(r2);
                                 }
                                 _ => runs_out = true,
                             }
@@ -2439,15 +2459,23 @@ impl FilletSession<'_> {
                     }
                     for w in samples {
                         match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                            // a tangent end is one however its angle rounds (#39425)
+                            Ok(_) if faces_tangent(w) => runs_out = true,
                             Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
-                                low = low.min(r);
-                                high = high.max(r);
+                                low[0] = low[0].min(r);
+                                high[0] = high[0].max(r);
+                                low[1] = low[1].min(r2);
+                                high[1] = high[1].max(r2);
                             }
                             _ => runs_out = true,
                         }
                     }
                 }
-                if !runs_out && low.is_finite() && high.is_finite() && high - low > tol {
+                if !runs_out
+                    && low.iter().all(|v| v.is_finite())
+                    && high.iter().all(|v| v.is_finite())
+                    && (high[0] - low[0] > tol || high[1] - low[1] > tol)
+                {
                     super::note_open_chain_stationwise();
                     // a closed chain has no ends and keeps main's room checks
                     for &other in on_chain.iter().filter(|_| !closed) {
@@ -2639,6 +2667,7 @@ impl FilletSession<'_> {
             } else {
                 asked
             };
+            let mut section_feet = None;
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let target: &mut crate::Brep = &mut *self.objects.target;
@@ -2692,6 +2721,11 @@ impl FilletSession<'_> {
                         // face all the same, at another size than the one asked.
                         match chamfer_section::offsets(wedge, bends, size)? {
                             chamfer_section::Section::Fits(along_first) => {
+                                section_feet =
+                                    chamfer_section::contact_coordinates(wedge, bends, size);
+                                if on_second {
+                                    section_feet = section_feet.map(|[a, b]| [b, a]);
+                                }
                                 let r = if on_second {
                                     [along_first[1], along_first[0]]
                                 } else {
@@ -2745,6 +2779,7 @@ impl FilletSession<'_> {
             built.push(Some(Prepared {
                 straight: chamfer,
                 curved,
+                section_feet,
                 held: match size {
                     _ if !stationwise => None,
                     // measured from the support the distance is along, 1 or 2
@@ -2777,6 +2812,7 @@ impl FilletSession<'_> {
         };
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
+        let mut section_contacts = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
@@ -2787,6 +2823,7 @@ impl FilletSession<'_> {
             let Some(Prepared {
                 straight,
                 curved,
+                section_feet,
                 held,
             }) = entry
             else {
@@ -2799,6 +2836,7 @@ impl FilletSession<'_> {
                 second.push(r2);
                 chamfers.push(None);
                 on_curves.push(false);
+                section_contacts.push(None);
                 continue;
             };
             let whole_chain = chain_takes_curved(
@@ -2812,6 +2850,7 @@ impl FilletSession<'_> {
                 _ => (straight, false),
             };
             on_curves.push(on_curve);
+            section_contacts.push(if on_curve { section_feet } else { None });
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
@@ -2836,6 +2875,7 @@ impl FilletSession<'_> {
             &[generator],
             &chamfers,
             &on_curves,
+            &section_contacts,
         )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)
@@ -3187,6 +3227,24 @@ mod tests {
         assert!(unanchored_chain_offsets_vary(&rim, &[0, 1, 2], size, tol).unwrap());
     }
 
+    /// #39425: a tangent end is one whether its angle rounds to pi or to the angles below it that
+    /// the dot of two opposite unit vectors gives, `acos(-1 + n 2^-53)`; a wedge a thousandth of
+    /// a degree open is not one.
+    #[test]
+    fn a_tangent_end_is_one_however_its_angle_rounds() {
+        assert!(faces_tangent(crate::math::PI));
+        for n in 1..=8_u32 {
+            let w = det::acos(-1.0 + f64::from(n) * 0.5 * f64::EPSILON);
+            // such an angle has offsets, 1e7 times the setback
+            let size = ChamferSize::Distances([0.346, 0.346]);
+            let [r, _] = ChamferDefinition::new(size, w).unwrap().offsets().unwrap();
+            assert!(r > 1e6, "{n}: {r}");
+            assert!(faces_tangent(w), "{n}: {w}");
+        }
+        assert!(!faces_tangent(179.999_f64.to_radians()));
+        assert!(!faces_tangent(0.5 * crate::math::PI));
+    }
+
     /// A chain's offsets on curves are one decision for all its edges: offsets of 1, 1 + 2^-16
     /// and 1 + 2 * 2^-16 spread 2^-15 = 3.1e-5, past a 2e-5 tolerance, so no edge takes them,
     /// though the middle one is within the tolerance of each of the others (and was taken from
@@ -3335,5 +3393,28 @@ mod tests {
         let other = crate::math::PI - det::atan(0.375);
         assert!(!offsets_agree(size, other, w, 0.5e-6));
         assert!(!offsets_agree(size, w, other, 0.5e-6));
+    }
+
+    /// Near `cos(w) = d1 / d2` (`w = pi/3` for `Distances([1, 2])`), `r0(w) = (d2 - d1 cos w)/sin w`
+    /// is stationary (`dr0/dw = 0`) while `r1(w) = (d1 - d2 cos w)/sin w` varies linearly with `w`.
+    /// `unanchored_chain_offsets_vary` must detect the variation in `r1`, not only `r0`.
+    #[test]
+    fn unanchored_chain_offsets_vary_checks_second_offset() {
+        let size = ChamferSize::Distances([1.0, 2.0]);
+        let w1 = crate::math::PI / 3.0 + 0.001;
+        let w2 = crate::math::PI / 3.0 + 0.002;
+        let [r0_1, r1_1] = ChamferDefinition::new(size, w1).unwrap().offsets().unwrap();
+        let [r0_2, r1_2] = ChamferDefinition::new(size, w2).unwrap().offsets().unwrap();
+        assert!(r0_1 > 0.0 && r1_1 > 0.0 && r0_2 > 0.0 && r1_2 > 0.0);
+        let tol = 1e-5;
+        assert!((r0_2 - r0_1).abs() < tol, "r0 should stay within tol");
+        assert!(
+            (r1_2 - r1_1).abs() > 100.0 * tol,
+            "r1 should vary far beyond tol"
+        );
+        assert!(
+            unanchored_chain_offsets_vary(&[w1, w2], &[0, 1], size, tol).unwrap(),
+            "variation in second offset must be detected"
+        );
     }
 }
