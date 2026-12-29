@@ -4,7 +4,7 @@
 //! they took (#22259): the panel lays flat with it, the flat pattern and the DXF follow, and no
 //! joint changes.
 
-use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Cut, Development, JointKind, Rigid3, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::BoolOp;
@@ -29,16 +29,6 @@ fn area(r: &[Region2]) -> f64 {
 /// `r` with its outer loop counter-clockwise and its holes clockwise.
 fn oriented(r: Region2) -> Region2 {
     Region2 { outer: r.outer.ccw(), holes: r.holes.iter().map(|h| h.ccw().reversed()).collect() }
-}
-
-/// Sketch-curve id for a tab feature's line, distinct from another sketch's `l1` on the same panel.
-fn tab_sketch_curve_key(tab_feature: u64, curve: &str) -> String {
-    format!("F{tab_feature}/{curve}")
-}
-
-fn tab_sketch_curve_owned(tab_feature: u64, id: &str) -> bool {
-    let prefix = format!("F{tab_feature}/");
-    id.starts_with(&prefix)
 }
 
 impl SurfaceSheet {
@@ -95,41 +85,6 @@ impl SurfaceSheet {
             Err(took) if !took.is_empty() => err(TAB_SEVERAL),
             Err(_) => Err(first.unwrap_or_else(|| DocError::Invalid(TAB_OFF_SHEET.into()))),
         }
-    }
-
-    /// Records a tab sketch's lines on the panel it joined, in that panel's chart (see
-    /// sketch-line rim naming in `sheet_face_names`), so rims on a bend-made panel keep the sketch
-    /// curve's name when the tab moves (#40861). Each line is stored as `F<tab_feature>/<curve>` so
-    /// this tab's rebuild does not displace another sketch's `l1` on the same panel.
-    pub(crate) fn merge_tab_sketch_curves(
-        &mut self,
-        tab_feature: u64,
-        panel: usize,
-        sketch_plane: &Plane,
-        sketch: &solidcraft_sketch::Sketch,
-    ) -> Result<()> {
-        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-        let frames = crate::sheet_surface_cuts::frames(self, &dev)?;
-        let Some(frame) = frames.get(panel).and_then(|f| *f) else {
-            return err("the tab's panel has no chart");
-        };
-        let root_panel = crate::sheet::root(&self.sheet, &self.recipes, panel);
-        let panel_key = self.sheet.panels.get(root_panel).ok_or_else(|| DocError::Invalid("tab".into()))?.name.clone();
-        let back = frame.inverse();
-        let map = |p: Vec2| {
-            let q = back.point(sketch_plane.to_world(p));
-            Vec2::new(q.x, q.y)
-        };
-        self.sketch_curves.retain(|(p, id, _, _)| p != &panel_key || !tab_sketch_curve_owned(tab_feature, id));
-        for (ci, curve) in sketch.curves.iter().enumerate() {
-            for seg in sketch.segs(ci) {
-                if let Seg2::Line { a, b } = seg {
-                    let key = tab_sketch_curve_key(tab_feature, &curve.id);
-                    self.sketch_curves.push((panel_key.clone(), key, map(a), map(b)));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Joins `profile` (panel `i`'s chart) to panel `i`'s outline. Where it meets the sheet's

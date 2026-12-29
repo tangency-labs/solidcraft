@@ -1083,7 +1083,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     }
                 }
         }
-        FeatureKind::SheetPath { edge: _, sketch, curves: _, radius: _, body } | FeatureKind::SheetTab { sketch, profiles: _, body } => {
+        FeatureKind::SheetPath { edge: _, sketch, curves: _, radius: _, body } | FeatureKind::SheetTab { sketch, profiles: _, body, named_by_sketch: _ } => {
             no_face_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && match body {

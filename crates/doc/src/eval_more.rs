@@ -2139,35 +2139,6 @@ fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: 
 /// the point the name found, and that point.
 fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     let body = st.body(&sk.body)?;
-    locate_sheet_edge_hit(body, name, near).or_else(|| legacy_tab_flange_edge_hit(sk, body, name, near))
-}
-
-/// Bend-role edge names saved before tab sketch curves renamed rims (#40861).
-fn legacy_tab_flange_edge_hit(sk: &crate::SurfaceSheet, body: &ModelBody, saved: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
-    if saved.is_empty() {
-        return None;
-    }
-    let edges = crate::naming::edge_name_index(body);
-    let mut best: Option<(usize, f64)> = None;
-    for (i, modern) in edges.names.iter().enumerate() {
-        if modern.is_empty() {
-            continue;
-        }
-        let Some(legacy) = sk.legacy_tab_flange_edge_name(body, i, modern) else { continue };
-        if legacy != saved {
-            continue;
-        }
-        let dist = solidcraft_kernel::edge_distance(&body.body, i, near).ok().flatten().unwrap_or(f64::INFINITY);
-        if best.as_ref().is_none_or(|(_, d)| dist < *d) {
-            best = Some((i, dist));
-        }
-    }
-    let (i, _) = best?;
-    locate_sheet_edge_hit(body, &edges.names[i], near)
-}
-
-/// [`named_edge_at`]'s locate: the edge's middle when the hit lies on the edge, and the hit.
-fn locate_sheet_edge_hit(body: &ModelBody, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     let hit = crate::naming::locate_edge(body, name, near).ok()?;
     let reach = crate::name_lookup::pick_reach(body);
     let on_it = solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).ok().flatten().is_some_and(|d| d <= reach);
@@ -4357,7 +4328,7 @@ pub(super) fn sheet_eval(
             front.sheet.add_jog(a, b, step, stays, &mut made)?;
             front.build(st)
         }
-        FeatureKind::SheetTab { sketch, profiles, body } => {
+        FeatureKind::SheetTab { sketch, profiles, body, named_by_sketch } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
             // The named sheet, else the one sheet with a face that takes the profile: which is never
@@ -4377,7 +4348,9 @@ pub(super) fn sheet_eval(
                 let Some(mut sk) = st.surface_sheets.get(i).cloned() else { continue };
                 match sk.add_tab(&ss.plane, &regions) {
                     Ok(panel) => {
-                        sk.merge_tab_sketch_curves(f.id, panel, &ss.plane, &ss.sketch)?;
+                        if *named_by_sketch {
+                            sk.name_tab(panel, f.id, &ss, &regions)?;
+                        }
                         took.push((i, sk));
                     }
                     Err(e) => {
@@ -5108,6 +5081,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                         segs: circle.outer.segs.iter().map(|seg| (*seg, String::new(), Some(*seg))).collect(),
                         drill_role: Some(format!("{role}:side:0")),
                         unnamed_before: false,
+                        tab: false,
                     });
                 }
                 if sheet::FlatWork::new().charge_history(
@@ -5985,7 +5959,7 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
                     on => (on, None),
                 };
                 let key = match &on {
-                    Some(SheetPart::Rim { panel, edge }) => format!("F{feature}/{panel}/{}", edge.role().replace(':', ".")),
+                    Some(SheetPart::Rim { panel, edge }) => format!("F{feature}/{panel}/{}", edge.key()),
                     _ => format!("F{feature}/{on_key}/?"),
                 };
                 made.push((p, PanelMade::Bend { feature, on, edge }, key, stands));

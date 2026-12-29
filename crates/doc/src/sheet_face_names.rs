@@ -158,7 +158,15 @@ impl<'a> FaceNamer<'a> {
                 if let Some(relief) = cut([a, mid, b]).filter(|(p, _)| matches!(p, SheetPart::Relief { .. })) {
                     return Some(relief);
                 }
-                match self.rims.get(i).and_then(|r| r.iter().find(|(p, q, _)| on(m, *p, *q))) {
+                let rim = self.rims.get(i).and_then(|r| r.iter().find(|(p, q, _)| on(m, *p, *q)));
+                // A wall of a tab is its sketch's curve's, unless a line of the panel's own sketch made it.
+                if !matches!(rim, Some((_, _, Some(RimEdge::Sketch { .. }))))
+                    && let Some(back) = self.dev.placements.get(i).copied().flatten().map(|at| at.inverse())
+                    && let Some((edge, along)) = tab_edge(holes, &parted(i)?, [a, mid, b].map(|x| back.point(x)), small)
+                {
+                    return Some((SheetPart::Rim { panel: parted(i)?, edge }, Some(along)));
+                }
+                match rim {
                     Some((_, _, Some(edge))) => Some((SheetPart::Rim { panel: parted(i)?, edge: edge.clone() }, None)),
                     Some((_, _, None)) => None,
                     None => cut([a, mid, b]),
@@ -318,7 +326,8 @@ fn hole_at(sheet: &Sheet, dev: &Development, holes: &[HoleRecord], run: [Vec2; 3
     let mut found: Option<(SheetPart, f64)> = None;
     let mut late = false;
     // The records builds always had first: a wall one of them names keeps that name.
-    for h in holes.iter().filter(|h| !h.unnamed_before).chain(holes.iter().filter(|h| h.unnamed_before)) {
+    let cut = |h: &&HoleRecord| !h.tab;
+    for h in holes.iter().filter(cut).filter(|h| !h.unnamed_before).chain(holes.iter().filter(cut).filter(|h| h.unnamed_before)) {
         if h.unnamed_before && !late {
             if found.is_some() {
                 break;
@@ -348,6 +357,19 @@ fn hole_at(sheet: &Sheet, dev: &Development, holes: &[HoleRecord], run: [Vec2; 3
         found = Some((part, start));
     }
     found
+}
+
+/// The tab whose outline the run `run` of an edge of the panel with key `panel` (from its start
+/// through its middle to its end, in the panel's chart) lies along, by the curve of the tab's sketch
+/// there (see [`SurfaceSheet::name_tab`]), and where along that curve the run starts. Where several
+/// tabs drew it, the first one made has it. None for a run along no tab.
+fn tab_edge(holes: &[HoleRecord], panel: &str, run: [Vec2; 3], small: f64) -> Option<(RimEdge, f64)> {
+    holes.iter().filter(|h| h.tab && h.panel == panel).find_map(|h| {
+        let lies = |seg: &Seg2| run.iter().all(|x| on_seg(seg, *x, small));
+        let (seg, curve, drawn) = h.segs.iter().find(|(seg, curve, _)| !curve.is_empty() && lies(seg))?;
+        let edge = RimEdge::Tab { feature: h.feature, curve: curve.clone() };
+        Some((edge, starts_at(drawn.as_ref().unwrap_or(seg), run, small)))
+    })
 }
 
 /// Where along `g` (a segment of a sketch, by its own parameter from 0 to 1) the piece of it from
@@ -452,10 +474,6 @@ fn rim_edges(
         match bend_making(sheet, r).or_else(|| contour_bend(sheet, recipes, r)) {
             None => out.push((a, b, sketch_line(sheet, curves, r, a, b), k)),
             Some((an, (lo, hi))) => {
-                if let Some(edge) = sketch_line(sheet, curves, r, a, b) {
-                    out.push((a, b, Some(edge), k));
-                    continue;
-                }
                 let along = |p: Vec2| (p - an.origin).dot(an.dir);
                 match edge_of_bend(sheet, &outline, an, (lo, hi), a, b) {
                     // Nearer the bend: its stretches past the bend's ends (the bend runs on within them).
@@ -652,77 +670,7 @@ fn edge_of_bend(
     (s0 < lo - small || s1 > hi + small).then_some(RimEdge::Past { at_origin: s0 < lo - small })
 }
 
-/// Tab sketch curve ids (`F<feature>/<curve>`), distinct from contour keys that use a sketch name.
-pub(crate) fn is_tab_sketch_curve_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix('F') else { return false };
-    let Some((digits, curve)) = rest.split_once('/') else { return false };
-    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) && !curve.is_empty()
-}
-
-fn sketch_curves_without_tabs(curves: &[(String, String, Vec2, Vec2)]) -> Vec<(String, String, Vec2, Vec2)> {
-    curves.iter().filter(|(_, id, _, _)| !is_tab_sketch_curve_id(id)).cloned().collect()
-}
-
-fn rim_edge_at_segment(
-    sheet: &Sheet,
-    recipes: &[(String, PanelMade)],
-    panel: usize,
-    curves: &[(String, String, Vec2, Vec2)],
-    a: Vec2,
-    b: Vec2,
-) -> Option<RimEdge> {
-    let r = root(sheet, recipes, panel);
-    let outline_lines: Vec<(Vec2, Vec2)> = sheet
-        .panels
-        .get(panel)?
-        .region
-        .outer
-        .segs
-        .iter()
-        .filter_map(|s| match *s {
-            Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((a, b)),
-            _ => None,
-        })
-        .collect();
-    match bend_making(sheet, r).or_else(|| contour_bend(sheet, recipes, r)) {
-        None => sketch_line(sheet, curves, r, a, b),
-        Some((an, span)) => sketch_line(sheet, curves, r, a, b).or_else(|| edge_of_bend(sheet, &outline_lines, an, span, a, b)),
-    }
-}
-
 impl SurfaceSheet {
-    /// The model edge name saved before tab sketch curves renamed rims: tab `side:F<feature>/`
-    /// roles are the bend roles from [`rim_edge_at_segment`] without those curves (#40861).
-    pub(crate) fn legacy_tab_flange_edge_name(&self, body: &crate::ModelBody, edge: usize, modern: &str) -> Option<String> {
-        if !modern.contains("side:F") {
-            return Some(modern.to_string());
-        }
-        let mid = solidcraft_kernel::edge_middle(&body.body, edge).ok().flatten()?;
-        let free = self.free_edge_at(mid).ok().flatten()?;
-        let curves = sketch_curves_without_tabs(&self.sketch_curves);
-        let bend = rim_edge_at_segment(&self.sheet, &self.recipes, free.panel, &curves, free.a, free.b)?;
-        let role = match bend {
-            RimEdge::Far | RimEdge::End { .. } | RimEdge::Past { .. } => bend.role(),
-            _ => return Some(modern.to_string()),
-        };
-        let mut out = String::with_capacity(modern.len());
-        let mut rest = modern;
-        while let Some(i) = rest.find("side:F") {
-            out.push_str(&rest[..i]);
-            rest = &rest[i + 5..];
-            let Some(slash) = rest.find('/') else {
-                out.push_str("side:F");
-                out.push_str(rest);
-                return Some(out);
-            };
-            let end = rest[slash..].find(['|', ':']).map(|j| slash + j).unwrap_or(rest.len());
-            out.push_str(&role);
-            rest = &rest[end..];
-        }
-        out.push_str(rest);
-        Some(out)
-    }
-
     /// The rim of panel `panel` along the line through `origin` along the unit `dir` (its chart),
     /// or beside it within `band` (a bend's anchor lies inside the edge its flange was drawn on,
     /// by its position's setback), as the sheet reports it ([`SheetPart::Rim`]): the nearest
@@ -754,9 +702,14 @@ impl SurfaceSheet {
         let made = match bend_making(&self.sheet, r).or_else(|| contour_bend(&self.sheet, &self.recipes, r)) {
             None => sketch_line(&self.sheet, &self.sketch_curves, r, a, b),
             Some((an, span)) => {
-                let outline_lines: Vec<(Vec2, Vec2)> = outline.iter().map(|(_, line)| *line).collect();
-                sketch_line(&self.sheet, &self.sketch_curves, r, a, b).or_else(|| edge_of_bend(&self.sheet, &outline_lines, an, span, a, b))
+                let outline: Vec<(Vec2, Vec2)> = outline.iter().map(|(_, line)| *line).collect();
+                edge_of_bend(&self.sheet, &outline, an, span, a, b)
             }
+        };
+        let tab = || tab_edge(&self.holes, &key, [a, (a + b) * 0.5, b], self.thickness * 1e-3).map(|(edge, _)| edge);
+        let made = match made {
+            Some(RimEdge::Sketch { .. }) => made,
+            _ => tab().or(made),
         };
         let edge = match made {
             Some(edge) => edge,
@@ -809,7 +762,31 @@ impl SurfaceSheet {
                 }
             })
             .collect();
-        self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None, unnamed_before: false });
+        self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None, unnamed_before: false, tab: false });
+    }
+
+    /// Keeps what names the walls of the tab the feature `feature` joined to panel `i`: the curves
+    /// of its sketch `ss` its profiles `drawn` run along, in the panel's chart (see
+    /// [`RimEdge::Tab`]). They are kept under the key of the panel a fold parted `i` from (see
+    /// [`root`]), whose chart `i` has and which names its rims.
+    pub(crate) fn name_tab(&mut self, i: usize, feature: u64, ss: &crate::SolvedSketch, drawn: &[Region2]) -> crate::Result<()> {
+        let dev = self.develop().map_err(|e| crate::DocError::Invalid(e.to_string()))?;
+        let frames = crate::sheet_surface_cuts::frames(self, &dev)?;
+        let of = root(&self.sheet, &self.recipes, i);
+        let (Some(Some(frame)), Some(key)) = (frames.get(i), self.sheet.panels.get(of).map(|p| p.name.clone())) else { return Ok(()) };
+        let back = frame.inverse();
+        let chart = |p: Vec2| {
+            let q = back.point(ss.plane.to_world(p));
+            Vec2::new(q.x, q.y)
+        };
+        let to_chart = crate::sheet_surface_convert::rigid_seg(chart);
+        let from = self.holes.len();
+        for l in drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)) {
+            let l = Loop2 { segs: l.segs.iter().map(&to_chart).collect() };
+            self.name_hole(&key, &l, feature, ss, drawn, &chart);
+        }
+        self.holes.iter_mut().skip(from).for_each(|h| h.tab = true);
+        Ok(())
     }
 }
 

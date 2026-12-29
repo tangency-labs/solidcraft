@@ -1293,7 +1293,7 @@ impl<'a> SheetBefore<'a> {
 /// is named from geometry (it has no origin). `None` where what `before`'s faces were made for is
 /// not known (another feature changed the body since): the body is then named from geometry.
 pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::SurfaceSheet, body: &Body) -> Option<Lineage> {
-    use crate::sheet_surface_convert::{PanelMade, SheetFace, SheetPart};
+    use crate::sheet_surface_convert::{PanelMade, RimEdge, SheetFace, SheetPart};
     let parts = &sheet.parts;
     if parts.len() != body.face_count() {
         return None;
@@ -1375,6 +1375,8 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                 _ => Vec::new(),
             },
             (SheetPart::Hole { .. } | SheetPart::Drill { .. }, _) => Vec::new(),
+            // A tab's wall is its feature's at every build, however a later cut parts it.
+            (SheetPart::Rim { edge: RimEdge::Tab { .. }, .. }, _) => Vec::new(),
             // A cap's place is the rank of the piece it is on among its panel's pieces (see
             // `FaceNamer::part`). With as many pieces as the body before had, it is the piece at
             // its own place, never the others (a numbered piece answers only to its own number);
@@ -1486,7 +1488,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
 /// and its side is the face of the body its panel away from the corner was, the one the corner's
 /// two bends do not share. Each corner's walls are so named apart from every other corner's, and
 /// numbered among themselves (see `FaceNamer::part`). Where a side is not known, the walls are
-/// `relief` alone. A hole's wall is `side:<curve>` of the cut that made it, and a bead's face
+/// `relief` alone. A hole's wall is `side:<curve>` of the cut that made it, a tab's of the tab, and a bead's face
 /// `<face>:<curve>` of the bead feature, after its centreline (`crown.top:<curve>`, see
 /// `sheet_surface_bead::face_role`). None for a panel nothing says what made.
 fn sheet_role(
@@ -1560,6 +1562,10 @@ fn sheet_role(
                     });
                 }
                 return None;
+            }
+            // A tab's wall is the tab's, after its own sketch's curve, as a cut's wall is.
+            if let RimEdge::Tab { feature, .. } = edge {
+                return Some(GrownFace { role: edge.role(), feature: Some(*feature), ordinal: place, ..GrownFace::default() });
             }
             // A rim past a bend's end is made from that bend end.
             let from = match edge {

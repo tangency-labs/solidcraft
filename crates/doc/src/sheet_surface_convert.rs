@@ -4847,6 +4847,9 @@ pub enum RimEdge {
     Sketch { curve: String },
     /// A generated wall on the exact original converted boundary edge.
     Converted { edge: usize, faces: [usize; 2] },
+    /// A curve of the sketch of the tab `feature` joined to the panel (its id). A tab's sketch has
+    /// ids of its own, so the feature tells them from those of the panel's sketch and of other tabs.
+    Tab { feature: u64, curve: String },
     /// On a panel a bend makes, the edge along the bend farthest from it.
     Far,
     /// On a panel a bend makes, an edge across the bend's ends: at the anchors' origin
@@ -4862,11 +4865,21 @@ impl RimEdge {
     /// the edge, never its place in the outline.
     pub(crate) fn role(&self) -> String {
         match self {
-            RimEdge::Sketch { curve } => format!("side:{curve}"),
+            RimEdge::Sketch { curve } | RimEdge::Tab { curve, .. } => format!("side:{curve}"),
             RimEdge::Converted { .. } => "side".into(),
             RimEdge::Far => "far".into(),
             RimEdge::End { at_origin } => if *at_origin { "end0" } else { "end1" }.into(),
             RimEdge::Past { at_origin } => if *at_origin { "past0" } else { "past1" }.into(),
+        }
+    }
+
+    /// The edge in the key of a panel a bend makes on it: its role, with the tab's feature for an
+    /// edge of a tab.
+    pub(crate) fn key(&self) -> String {
+        let role = self.role().replace(':', ".");
+        match self {
+            RimEdge::Tab { feature, .. } => format!("F{feature}.{role}"),
+            _ => role,
         }
     }
 }
@@ -4945,6 +4958,10 @@ pub struct HoleRecord {
     /// names stay theirs as former names (see `lineage::Operand::Grown`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) unnamed_before: bool,
+    /// No hole: a loop of the profile of the tab `feature`, whose curves name the walls it gave the
+    /// panel (see [`RimEdge::Tab`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) tab: bool,
 }
 
 /// The sketch frame of a cap of panel `i` of a sheet developed as `dev`, whose chart `frame` puts

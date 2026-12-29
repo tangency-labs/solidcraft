@@ -3075,7 +3075,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             }
             return Some((Kind::Sheet(k), ins, extra));
         }
-        FeatureKind::SheetTab { sketch, profiles, body } => {
+        FeatureKind::SheetTab { sketch, profiles, body, .. } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }

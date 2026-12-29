@@ -110,6 +110,15 @@ impl MovedSides {
                         *p = cad_geom::sketch::with_corner(*p, &corners, tol * 10.0);
                     }
                 }
+                // And the lines of the sketches of its tabs.
+                let tabs = out.holes.iter_mut().filter(|h| h.tab && h.panel == panel.name).flat_map(|h| &mut h.segs);
+                for seg in tabs.flat_map(|(seg, _, drawn)| std::iter::once(seg).chain(drawn)) {
+                    if let cad_values::Seg2::Line { a, b } = seg {
+                        for p in [a, b] {
+                            *p = cad_geom::sketch::with_corner(*p, &corners, tol * 10.0);
+                        }
+                    }
+                }
             }
             if !found {
                 continue;
