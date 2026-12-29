@@ -509,7 +509,9 @@ the corner is taken out for the inset, the two cylinders mated across it, and th
 from its apex on the axis down to the floor's inset is put back into the result
 (`tube_pinch/corners.rs`, as at a rounded outset's pinched rims). It is done only where no other
 face's inset can reach that piece, and the result is kept only where no wall measured in it is
-under d. A shell with no face open is still refused past r (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
+under d. With no face open the hollow is a cavity of its own: the pieces are put back into the
+cavity's region (`topology/brep/p3.rs`, `opening_region`), and the mitres, nearer than d until they
+are cut off at the apex, are not taken for excess faces (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
 `solidcore-ops/src/offset/tests.rs`).
 
 A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
@@ -848,6 +850,23 @@ and not searched for loop gaps or crossing loops (`close_gaps_of_faces` in `step
 back before the merge. The per-face work of those steps therefore does not grow with the unmoved
 rest of the body, such as the walls of earlier threads in a plate. Copying the faces, the merge and
 the checks before and after the operation still visit every face.
+
+**Round walls beside a moved face.** The extension turns a cylinder, cone, sphere or torus on round
+its axis past either side by at most a quarter of the turn the face leaves open, so that it never
+laps itself. A plate's side that ends on a disc round the plate's corner leaves a quarter turn open
+there and may move by up to the disc's radius, past that share. So each corner of a face in a local
+operation gives the run round the axis from where it is to where the new surfaces beside it meet
+the face's own (`LocalReach::runs`, `offset_executive/reach/turns.rs`), and the extension holds the
+runs (`Surface::extended_sides_to_hold`). Where the quarter share holds them all, the extension is
+the same as without them; runs that together take the whole open turn ask nothing. On a torus they
+are held only where each end stays within its share of the open turn (`turn_share`, `runs_within`).
+A revolved arc that is no torus, or a torus an earlier move carried on, has no runs. An earlier move
+leaves a cylinder or cone a B-spline without its label too; it is read off its form again
+(`ConeForm`), so it has runs and goes on round its axis, not straight (#41816, #41831). The runs only
+say how far to extend, and decide nothing about the result, but for one refusal: a wall whose runs take
+the whole open turn has grown until its two ends meet, so it cannot have shrunk to nothing. Where
+the result has no face of it (the side touches the disc from inside, along one line), the body is
+refused (`closed_wall_lost`, `offset_executive/p1.rs`), as it would be the plate without the disc.
 
 **Tangent edges.** An edge whose faces were tangent in the input is extended and trimmed along its
 old line, unless the reach proves that the new surfaces, a plane and a quadric, cross in every
