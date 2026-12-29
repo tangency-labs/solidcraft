@@ -23,7 +23,7 @@ type Check = Result<(), String>;
 enum Reply {
     Listed(Vec<Row>),
     Found(search::Report),
-    Checked(Vec<(usize, Check)>),
+    Checked(Vec<(usize, Check)>, search::Report),
     Applied(Box<Session>, Value, Vec<usize>),
 }
 
@@ -36,13 +36,13 @@ pub(crate) struct Manager {
     revision: u64,
     path: Option<String>,
     list: List,
-    checks: HashMap<usize, Check>,
+    choosing: Option<view::Chooser>,
+    last_choice: Option<usize>,
     job: Option<Job>,
     applying: bool,
     recursive: bool,
     independent: bool,
     search_token: Option<Arc<()>>,
-    unresolved: HashMap<usize, bool>,
     notice: String,
     error: bool,
     area: Option<egui::Rect>,
@@ -117,7 +117,8 @@ impl Manager {
         self.revision = s.revision;
         self.path = s.path.clone();
         self.row_rects.clear();
-        self.unresolved.clear();
+        self.choosing = None;
+        self.last_choice = None;
         self.search_token = None;
         self.applying = false;
         let copy = s.scratch_for_links();
@@ -125,22 +126,18 @@ impl Manager {
     }
 
     fn update_rows(&mut self, mut rows: Vec<Row>) {
-        let old: HashMap<_, _> = self.list.rows.iter().enumerate().map(|(i, r)| (r.component, (i, r))).collect();
-        let mut kept = HashMap::new();
-        for (i, row) in rows.iter_mut().enumerate() {
-            if let Some((index, before)) = old.get(&row.component)
+        let old: HashMap<_, _> = self.list.rows.iter().map(|r| (r.component, r)).collect();
+        for row in &mut rows {
+            if let Some(before) = old.get(&row.component)
                 && before.path == row.path
                 && before.file == row.file
             {
                 row.hidden = before.hidden;
                 row.target.clone_from(&before.target);
                 row.selected = before.selected;
-                if let Some(check) = self.checks.remove(index) {
-                    kept.insert(i, check);
-                }
+                row.check.clone_from(&before.check);
             }
         }
-        self.checks = kept;
         self.list.rows = rows;
         self.list.invalidate();
         self.list.refresh();
@@ -153,6 +150,22 @@ impl Manager {
     fn message(&mut self, notice: String, error: bool) {
         self.notice = notice;
         self.error = error;
+    }
+
+    fn receive_matches(&mut self, result: search::Report) {
+        for (i, file) in result.pairs {
+            let row = &mut self.list.rows[i];
+            row.target = Some(file);
+            row.check = Some(Ok(()));
+        }
+        for i in result.missing {
+            self.list.rows[i].matches = Some(rows::Copies::new(Vec::new()));
+        }
+        for (i, paths) in result.ambiguous {
+            self.list.rows[i].matches = Some(rows::Copies::new(paths));
+        }
+        self.list.invalidate();
+        self.list.refresh();
     }
 
     fn poll(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
@@ -185,18 +198,14 @@ impl Manager {
                     ),
                     !result.missing.is_empty() || !result.ambiguous.is_empty() || result.skipped != 0,
                 );
-                for (i, file) in result.pairs {
-                    self.list.rows[i].target = Some(file);
-                    self.checks.insert(i, Ok(()));
-                }
-                self.unresolved.extend(result.missing.into_iter().map(|i| (i, false)));
-                self.unresolved.extend(result.ambiguous.into_iter().map(|i| (i, true)));
-                self.list.invalidate();
-                self.list.refresh();
+                self.receive_matches(result);
             }
-            Ok(Reply::Checked(results)) => {
+            Ok(Reply::Checked(results, found)) => {
                 let first = results.iter().find_map(|(i, r)| r.as_ref().err().map(|e| format!("{} — {e}", self.list.rows[*i].name)));
-                self.checks.extend(results);
+                for (i, result) in results {
+                    self.list.rows[i].check = Some(result);
+                }
+                self.receive_matches(found);
                 if let Some(error) = first {
                     self.message(error, true);
                 }
@@ -206,14 +215,17 @@ impl Manager {
                     self.message(tr!("link_manager.stale").into(), true);
                     return;
                 }
+                // Relocation changes paths only. Keep any selection made while checking files.
+                let mut copy = copy;
+                copy.selection.clone_from(&app.session.selection);
+                copy.selection_all_bodies = app.session.selection_all_bodies;
                 if let Err(e) = app.session.accept_computed(*copy) {
                     self.message(e.to_string(), true);
                     return;
                 }
                 for &i in &ids {
-                    self.list.rows[i].target = None;
+                    self.list.rows[i].reset_proposal();
                     self.list.rows[i].selected = false;
-                    self.checks.remove(&i);
                 }
                 self.list.invalidate();
                 let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
@@ -236,6 +248,7 @@ impl Manager {
         if indices.is_empty() || !self.current(s) || self.job.is_some() {
             return;
         }
+        self.last_choice = None;
         let mut wanted = Vec::new();
         let mut proposals = Vec::with_capacity(indices.len());
         for &i in indices {
@@ -252,9 +265,7 @@ impl Manager {
         }
         if self.recursive {
             for &i in indices {
-                self.list.rows[i].target = None;
-                self.checks.remove(&i);
-                self.unresolved.remove(&i);
+                self.list.rows[i].reset_proposal();
             }
             self.list.invalidate();
             self.list.refresh();
@@ -281,22 +292,31 @@ impl Manager {
             ),
             p.unmatched + p.ambiguous > 0,
         );
-        if !p.pairs.is_empty() {
-            self.stage(s, p.pairs);
-        }
+        self.stage_batch(s, p.pairs, p.choices);
     }
 
     fn stage(&mut self, s: &Session, pairs: Vec<(usize, String)>) {
-        if pairs.is_empty() || !self.current(s) || self.job.is_some() {
+        self.stage_batch(s, pairs, Vec::new());
+    }
+
+    fn stage_batch(&mut self, s: &Session, pairs: Vec<(usize, String)>, choices: Vec<matches::Alternatives>) {
+        if (pairs.is_empty() && choices.is_empty()) || !self.current(s) || self.job.is_some() {
             return;
+        }
+        self.last_choice = None;
+        let mut alternatives = Vec::with_capacity(choices.len());
+        for (i, paths) in choices {
+            let row = &mut self.list.rows[i];
+            row.reset_proposal();
+            row.selected = true;
+            alternatives.push((i, row.component, row.path.clone(), paths));
         }
         let mut batch = Vec::with_capacity(pairs.len());
         for (i, target) in pairs {
             let row = &mut self.list.rows[i];
-            self.unresolved.remove(&i);
+            row.reset_proposal();
             row.target = Some(target.clone());
             row.selected = true;
-            self.checks.remove(&i);
             batch.push((i, row.component, row.path.clone(), target));
         }
         self.list.invalidate();
@@ -310,15 +330,33 @@ impl Manager {
                     (i, result)
                 })
                 .collect();
-            Ok(Reply::Checked(checks))
+            let mut found = search::Report::default();
+            for (i, id, old, paths) in alternatives {
+                let verified = paths.iter().filter(|p| copy.check_link_relocation(id, &old, p).is_ok()).cloned().collect();
+                found.record(i, verified);
+            }
+            Ok(Reply::Checked(checks, found))
         }));
+    }
+
+    fn choose(&mut self, s: &Session) {
+        let Some(view::Chooser { row: i, selected: Some(n) }) = self.choosing.take() else { return };
+        if !self.current(s) || self.job.is_some() || !self.list.visible().contains(&i) {
+            return;
+        }
+        let Some(path) = self.list.rows[i].matches.as_ref().and_then(|copies| copies.paths.get(n)).cloned() else { return };
+        // The file may have been moved or replaced since the scan. Recheck it, but
+        // keep every choice available so the user can change their mind before Apply.
+        let choices = self.list.rows[i].matches.take();
+        self.notice.clear();
+        self.stage(s, vec![(i, path.to_string())]);
+        self.list.rows[i].matches = choices;
+        self.last_choice = Some(i);
     }
 
     fn discard(&mut self) {
         for i in self.list.selected() {
-            self.unresolved.remove(&i);
-            self.list.rows[i].target = None;
-            self.checks.remove(&i);
+            self.list.rows[i].reset_proposal();
         }
         self.list.invalidate();
         self.list.refresh();
@@ -341,8 +379,8 @@ impl Manager {
                 self.message(tr!("link_manager.reject").to_string(), true);
                 return;
             };
-            if !matches!(self.checks.get(&i), Some(Ok(()))) {
-                let note = self.checks.get(&i).and_then(|c| c.as_ref().err()).cloned().unwrap_or_else(|| tr!("link_manager.reject").into());
+            if !matches!(row.check, Some(Ok(()))) {
+                let note = row.check.as_ref().and_then(|c| c.as_ref().err()).cloned().unwrap_or_else(|| tr!("link_manager.reject").into());
                 self.message(note, true);
                 return;
             }
@@ -387,7 +425,7 @@ fn enqueue(m: &mut Manager, session: &Session, ctx: &egui::Context) {
         return;
     }
     let files = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-    if m.applying || !m.current(session) {
+    if m.applying || m.choosing.is_some() || !m.current(session) {
         return;
     }
     let paths: Vec<_> = files.iter().filter_map(|f| f.path().to_str()).filter(|p| !p.is_empty()).map(str::to_owned).collect();
@@ -430,7 +468,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     m.poll(app, ctx);
     let stale = !m.current(&app.session);
     let blocked = app.file_picker_busy() || app.file_load_holds();
-    if !stale && !blocked && m.job.is_none() && !m.drops.is_empty() {
+    if !stale && !blocked && m.job.is_none() && m.choosing.is_none() && !m.drops.is_empty() {
         let (paths, over) = m.drops.remove(0);
         m.dropped(&app.session, &paths, over);
     }
@@ -477,18 +515,18 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Some(view::Action::Refresh) => {
                 if stale {
                     m.list = List::new(Vec::new());
-                    m.checks.clear();
                     m.drops.clear();
                 }
                 m.notice.clear();
                 m.reload(&app.session);
             }
+            Some(view::Action::Choose) if !stale => m.choose(&app.session),
             Some(view::Action::Apply) if !stale => m.apply(&app.session),
             Some(view::Action::Pick(i)) if !stale => picker = Some(i),
             _ => {}
         }
     }
-    if m.job.is_some() || !m.drops.is_empty() {
+    if m.job.is_some() || (m.choosing.is_none() && !m.drops.is_empty()) {
         ctx.request_repaint_after(Duration::from_millis(40));
     }
     app.link_manager = Some(m);

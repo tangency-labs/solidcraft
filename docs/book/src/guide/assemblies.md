@@ -1011,11 +1011,15 @@ Open a linked subassembly in its own tab to manage the references it owns.
    list. Hidden and filtered-out rows lose their ticks.
 2. Use **Choose folder for selected…** to keep each file name in the chosen folder.
    To search an entire folder tree in one pass, tick **Search subfolders** first. Only
-   a single match by both name and recorded content is proposed. Multiple matches
-   need a manual choice. Folder links and junctions are skipped.
+   a single match by both name and recorded content is proposed automatically.
+   If several copies match, click **Choose** in **New path**. Each entry shows its
+   folder in bold and the full path below. Click the intended copy and check the
+   highlighted path, then click **Use this file**. You can change your choice by
+   clicking the new path again before applying. **Cancel** leaves it as it was.
+   Folder links and junctions are skipped.
    You can also drop several files into the window. Their names are matched against the checked
-   rows, or all visible rows when none are checked. A name with several possible matches
-   is left for you to choose. Drop one file on a row or use **Choose file…** for a rename.
+   rows, or all visible rows when none are checked. The same chooser appears for
+   multiple matching copies. Drop one file on a row or use **Choose file…** for a rename.
 3. Check the proposed paths, then choose **Apply selected**. The files are checked again
    before the paths change. One failed check stops the whole selection. One Undo reverses
    all of it. Save the assembly to keep the changes.

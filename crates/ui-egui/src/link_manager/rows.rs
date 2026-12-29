@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub struct Row {
@@ -13,8 +14,42 @@ pub struct Row {
     pub state: String,
     pub reason: String,
     pub target: Option<String>,
+    pub check: Option<Result<(), String>>,
+    /// An empty set means the last search found no verified file. None means no search.
+    pub matches: Option<Copies>,
     pub selected: bool,
     pub hidden: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Copies {
+    pub paths: Vec<Arc<str>>,
+    // Exclude the shared prefix once per result, not once per copy per frame.
+    base: std::path::PathBuf,
+}
+
+impl Copies {
+    pub fn new(paths: Vec<Arc<str>>) -> Self {
+        let mut common = paths.first().and_then(|p| Path::new(p.as_ref()).parent()).and_then(Path::parent);
+        for path in &paths {
+            let folder = Path::new(path.as_ref()).parent().and_then(Path::parent);
+            while let Some(base) = common {
+                if folder.is_some_and(|dir| dir.starts_with(base)) {
+                    break;
+                }
+                common = base.parent();
+            }
+        }
+        let base = common.unwrap_or_else(|| Path::new("")).to_owned();
+        Self { paths, base }
+    }
+
+    /// Keep the parent and every distinguishing folder, including a drive or share if different.
+    pub fn folder<'a>(&self, file: &'a str) -> &'a str {
+        let Some(folder) = Path::new(file).parent() else { return file };
+        let label = folder.strip_prefix(&self.base).unwrap_or(folder);
+        if label.as_os_str().is_empty() { folder.to_str() } else { label.to_str() }.unwrap_or(file)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,23 +62,50 @@ pub enum Column {
     Target,
 }
 
+/// A backslash in an absolute Unix path belongs to the file name. Stored relative
+/// paths and drive-qualified paths may still come from a Windows design.
+pub(super) fn basename(path: &str) -> &str {
+    if cfg!(unix) && path.starts_with('/') {
+        path.rsplit('/').next().unwrap_or_default()
+    } else {
+        path.rsplit(['/', '\\']).next().unwrap_or_default()
+    }
+}
+
 impl Row {
+    pub fn status(&self) -> &str {
+        match &self.check {
+            Some(Ok(())) => "ready",
+            Some(Err(_)) => "mismatch",
+            None if self.target.is_some() => "proposed",
+            None if self.matches.as_ref().is_some_and(|copies| copies.paths.is_empty()) => "not_found",
+            None if self.matches.is_some() => "ambiguous",
+            None => &self.state,
+        }
+    }
+
+    pub fn reset_proposal(&mut self) {
+        self.target = None;
+        self.check = None;
+        self.matches = None;
+    }
+
     fn value(&self, column: Column) -> &str {
         match column {
             Column::Name => &self.name,
             Column::Path => &self.path,
             Column::File => {
                 let path = if self.file.is_empty() { &self.path } else { &self.file };
-                path.rsplit(['/', '\\']).next().unwrap_or_default()
+                basename(path)
             }
-            Column::State => &self.state,
+            Column::State => self.status(),
             Column::Target => self.target.as_deref().unwrap_or_default(),
         }
     }
 
     fn extension(&self) -> String {
         let file = if self.file.is_empty() { &self.path } else { &self.file };
-        let name = file.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = basename(file);
         Path::new(name).extension().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or(".").to_lowercase()
     }
 
@@ -320,6 +382,31 @@ mod tests {
         list.extension = "step".into();
         list.refresh();
         assert_eq!(list.visible(), [4]);
+    }
+
+    #[test]
+    fn distinguish_equal_parent_names_and_a_copy_at_the_root() {
+        let paths: Vec<Arc<str>> = ["Design/Parts/B.sc", "Design/Parts/Parts/B.sc", "Design/Cell/Parts/B.sc"].into_iter().map(Arc::from).collect();
+        let copies = Copies::new(paths);
+        assert_eq!(copies.folder(&copies.paths[0]), "Parts");
+        assert_eq!(copies.folder(&copies.paths[1]), "Parts/Parts");
+        assert_eq!(copies.folder(&copies.paths[2]), "Cell/Parts");
+    }
+
+    #[test]
+    fn status_sort_tracks_the_review_result_while_the_missing_filter_tracks_the_original() {
+        let mut list = List::new((1..=4).map(|i| row(i, "Plate", "Plate.sc", "missing")).collect());
+        list.rows[0].check = Some(Ok(()));
+        list.rows[2].check = Some(Ok(()));
+        list.rows[3].matches = Some(Copies::new(vec!["a/Plate.sc".into(), "b/Plate.sc".into()]));
+        list.problems_only = true;
+        list.invalidate();
+        list.sort_by(Column::State);
+        assert_eq!(list.visible(), [3, 1, 0, 2]);
+        list.rows[3].check = Some(Ok(()));
+        list.invalidate();
+        list.refresh();
+        assert_eq!(list.visible(), [1, 0, 2, 3]);
     }
 
     #[test]

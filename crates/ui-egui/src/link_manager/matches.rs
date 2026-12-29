@@ -3,6 +3,9 @@
 use super::rows::List;
 use solidcraft_engine::io::vfs::{self, Remote};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+pub(super) type Alternatives = (usize, Arc<[Arc<str>]>);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Proposals {
@@ -11,12 +14,13 @@ pub(super) struct Proposals {
     /// Counts of distinct dropped paths, not counts of components.
     pub(super) unmatched: usize,
     pub(super) ambiguous: usize,
+    pub(super) choices: Vec<Alternatives>,
 }
 
 /// A single ordinary name that can also be joined onto a replacement folder. Stored paths
 /// can come from another OS. Keep trailing separators and dot segments visible to this check.
 pub(super) fn leaf(path: &str) -> Option<&str> {
-    let name = path.rsplit(['/', '\\']).next()?;
+    let name = super::rows::basename(path);
     if name.is_empty()
         || name.ends_with(['.', ' '])
         || name.contains([':', '*', '?', '"', '<', '>', '|'])
@@ -91,6 +95,12 @@ pub(super) fn match_drop(list: &List, paths: &[String], over: Option<usize>) -> 
     for group in groups.into_values() {
         if group.conflict || group.dropped.len() > 1 {
             result.ambiguous += group.dropped.len();
+            if group.dropped.len() > 1 && !group.rows.is_empty() {
+                let mut paths: Vec<Arc<str>> = group.dropped.into_iter().map(Arc::from).collect();
+                paths.sort_unstable();
+                let paths: Arc<[Arc<str>]> = paths.into();
+                result.choices.extend(group.rows.into_iter().map(|i| (i, Arc::clone(&paths))));
+            }
         } else if group.rows.is_empty() {
             result.unmatched += 1;
         } else {
@@ -145,7 +155,7 @@ mod tests {
         list.show_all();
         list.select(1, true, false);
         let one = drop_files(&list, &paths, Some(3));
-        assert_eq!(one, Proposals { pairs: vec![(1, "new/A.sc".into())], unmatched: 2, ambiguous: 0 });
+        assert_eq!(one, Proposals { pairs: vec![(1, "new/A.sc".into())], unmatched: 2, ambiguous: 0, choices: vec![] });
         list.query = "other".into();
         list.refresh();
         let filtered = drop_files(&list, &paths, None);
@@ -158,7 +168,15 @@ mod tests {
         let list = links(&["p/A.sc", "q/A.sc", "p/A.sc", "p/B.sc", "p/C.sc"]);
         let paths = ["u/A.sc", "u/B.sc", "v/B.sc", "u/B.sc", "u/C.sc", "x.sc"];
         let result = drop_files(&list, &paths, Some(1));
-        assert_eq!(result, Proposals { pairs: vec![(4, "u/C.sc".into())], unmatched: 1, ambiguous: 3 });
+        assert_eq!(
+            result,
+            Proposals {
+                pairs: vec![(4, "u/C.sc".into())],
+                unmatched: 1,
+                ambiguous: 3,
+                choices: vec![(3, vec![Arc::from("u/B.sc"), Arc::from("v/B.sc")].into())]
+            }
+        );
         let mut reverse = paths;
         reverse.reverse();
         assert_eq!(result, drop_files(&list, &reverse, None));
@@ -186,6 +204,15 @@ mod tests {
         } else {
             assert_eq!(result, Proposals { unmatched: 2, ..Proposals::default() });
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_literal_backslash_in_a_native_file_name_is_not_a_separator() {
+        assert_eq!(leaf(r"/old/part\A.sc"), Some(r"part\A.sc"));
+        assert_eq!(leaf(r"C:\old\part\A.sc"), Some("A.sc"));
+        let list = links(&[r"/old/part\A.sc", "/old/A.sc"]);
+        assert_eq!(drop_files(&list, &[r"/new/part\A.sc"], None).pairs, [(0, r"/new/part\A.sc".to_owned())]);
     }
 
     #[test]

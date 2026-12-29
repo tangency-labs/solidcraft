@@ -6,11 +6,17 @@ use solidcraft_theme::Tokens;
 pub(super) enum Action {
     Refresh,
     Pick(Option<usize>),
+    Choose,
     Apply,
 }
 
 fn state_text(state: &str) -> &'static str {
     match state {
+        "ready" => tr!("link_manager.ready"),
+        "mismatch" => tr!("link_manager.mismatch"),
+        "ambiguous" => tr!("link_manager.ambiguous"),
+        "not_found" => tr!("link_manager.not_found"),
+        "proposed" => tr!("link_manager.proposed"),
         "missing" => tr!("link_manager.missing"),
         "unreadable" => tr!("link_manager.unreadable"),
         "not_allowed" => tr!("link_manager.blocked"),
@@ -38,7 +44,74 @@ fn path_cell(ui: &mut Ui, rect: Rect, path: &str, colour: egui::Color32) -> egui
     ui.put(rect, egui::Label::new(egui::RichText::new(label).color(colour)).truncate().sense(egui::Sense::click())).backing_on_hover_text(path)
 }
 
+pub(super) struct Chooser {
+    pub(super) row: usize,
+    pub(super) selected: Option<usize>,
+}
+
 impl Manager {
+    /// Keep the chooser in the existing viewport. Full paths can wrap, including two
+    /// files with the same leaf and immediate parent on different project branches.
+    fn choose_path(&mut self, ui: &mut Ui) -> Option<Action> {
+        let t = Tokens::get();
+        let chooser = self.choosing.as_mut()?;
+        let row = &self.list.rows[chooser.row];
+        let copies = row.matches.as_ref()?;
+        let paths = &copies.paths;
+        let old = if row.file.is_empty() { &row.path } else { &row.file };
+        ui.strong(tr!("link_manager.choose_for", file = matches::leaf(old).unwrap_or(old)));
+        ui.add(egui::Label::new(tr!("link_manager.original", path = old)).wrap());
+        ui.separator();
+        let limit = (ui.ctx().content_rect().height() * 0.42).max(t.control_height * 3.);
+        egui::ScrollArea::vertical().id_salt(("link_matches", row.component)).max_height(limit).auto_shrink([false, true]).show(ui, |ui| {
+            for (n, path) in paths.iter().enumerate() {
+                ui.push_id(n, |ui| {
+                    let selected = chooser.selected == Some(n);
+                    let background = ui.painter().add(egui::Shape::Noop);
+                    let line = ui.horizontal_top(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
+                        let mut tick = selected;
+                        let mark = ui_kit::checkbox_at(ui, rect.shrink(t.space_4), path, &mut tick);
+                        let label = ui.vertical(|ui| {
+                            let ink = if selected { t.selected_ink } else { t.text };
+                            let folder = ui.add(
+                                egui::Label::new(egui::RichText::new(copies.folder(path)).strong().size(t.font_heading).color(ink))
+                                    .wrap()
+                                    .sense(egui::Sense::click()),
+                            );
+                            let file = ui.add(egui::Label::new(egui::RichText::new(path.as_ref()).color(ink)).wrap().sense(egui::Sense::click()));
+                            folder.clicked() || file.clicked()
+                        });
+                        mark.changed() || label.inner
+                    });
+                    if line.inner {
+                        chooser.selected = Some(n);
+                    }
+                    if selected {
+                        let mut rect = line.response.rect;
+                        rect.max.x = ui.max_rect().right();
+                        ui.painter().set(background, egui::Shape::rect_filled(rect, t.radius_sm, t.selected_bg));
+                    }
+                    ui.separator();
+                });
+            }
+        });
+        let mut action = None;
+        let mut cancel = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(chooser.selected.is_some(), |ui| {
+                if ui_kit::button(ui, tr!("link_manager.use"), Button::Primary).clicked() {
+                    action = Some(Action::Choose);
+                }
+            });
+            cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Ghost).clicked();
+        });
+        if cancel {
+            self.choosing = None;
+        }
+        action
+    }
+
     pub(super) fn window_body(&mut self, ui: &mut Ui, stale: bool, blocked: bool) -> Option<Action> {
         use ui_kit::{Container, Surface};
         let t = Tokens::get();
@@ -187,39 +260,40 @@ impl Manager {
                         ui.push_id(row.component, |ui| {
                             let check = Rect::from_min_size(r.min, vec2(height, height)).shrink(t.space_8);
                             let clicked = ui_kit::checkbox_at(ui, check, &row.name, &mut checked).changed();
-                            let status = match self.checks.get(&i) {
-                                Some(Ok(())) => (tr!("link_manager.ready"), t.selected_ink),
-                                Some(Err(_)) => (tr!("link_manager.mismatch"), t.error),
-                                None if self.unresolved.contains_key(&i) => {
-                                    (if self.unresolved[&i] { tr!("link_manager.ambiguous") } else { tr!("link_manager.not_found") }, t.warning)
-                                }
-                                None if row.target.is_some() => (tr!("link_manager.proposed"), t.accent),
-                                None => (
-                                    state_text(&row.state),
-                                    match row.state.as_str() {
-                                        "missing" | "not_allowed" | "unreadable" => t.error,
-                                        "out_of_date" => t.warning,
-                                        _ => t.text_dim,
-                                    },
-                                ),
+                            let status = row.status();
+                            let ink = match status {
+                                "ready" => t.selected_ink,
+                                "mismatch" | "missing" | "not_allowed" | "unreadable" => t.error,
+                                "ambiguous" | "not_found" | "out_of_date" => t.warning,
+                                "proposed" => t.accent,
+                                _ => t.text_dim,
                             };
                             let now = if row.file.is_empty() { &row.path } else { &row.file };
                             let a = cell(ui, file, matches::leaf(now).unwrap_or(now), t.text);
                             let b = cell(ui, name, &row.name, t.text);
                             let c = path_cell(ui, old, now, t.text_dim);
-                            let d = path_cell(ui, new, row.target.as_deref().unwrap_or("—"), t.text);
-                            let reason = self.checks.get(&i).and_then(|c| c.as_ref().err()).unwrap_or(&row.reason);
-                            ui.put(state, egui::Label::new(egui::RichText::new(status.0).color(status.1)).truncate()).backing_on_hover_text(reason);
+                            let paths = row.matches.as_ref().map(|c| c.paths.as_slice()).unwrap_or_default();
+                            let choose = !paths.is_empty();
+                            let d = if choose && row.target.is_none() {
+                                ui_kit::button_at(ui, "choices", new, tr!("link_manager.copies", count = &paths.len().to_string()), Button::Small)
+                            } else if let (Some(copies), Some(path)) = (&row.matches, &row.target) {
+                                let label = format!("{}  ·  {}", copies.folder(path), matches::leaf(path).unwrap_or(path));
+                                ui_kit::button_at(ui, "choices", new, label, Button::Small).backing_on_hover_text(path)
+                            } else {
+                                path_cell(ui, new, row.target.as_deref().unwrap_or("—"), t.text)
+                            };
+                            let reason = row.check.as_ref().and_then(|c| c.as_ref().err()).unwrap_or(&row.reason);
+                            ui.put(state, egui::Label::new(egui::RichText::new(state_text(status)).color(ink)).truncate())
+                                .backing_on_hover_text(reason);
                             let browse = Rect::from_min_max(egui::pos2(new.right() + t.space_4, r.top()), r.max);
-                            if ui_kit::button_at(ui, "browse", browse, tr!("link_manager.browse"), Button::Small).clicked()
-                                || a.double_clicked()
-                                || b.double_clicked()
-                                || c.double_clicked()
-                                || d.double_clicked()
-                            {
+                            let browse_clicked = ui_kit::button_at(ui, "browse", browse, tr!("link_manager.browse"), Button::Small).clicked();
+                            if choose && d.clicked() {
+                                let selected = paths.iter().position(|path| Some(path.as_ref()) == row.target.as_deref());
+                                self.choosing = Some(Chooser { row: i, selected });
+                            } else if browse_clicked || a.double_clicked() || b.double_clicked() || c.double_clicked() || d.double_clicked() {
                                 *action = Some(Action::Pick(Some(i)));
                             } else {
-                                toggle = clicked || a.clicked() || b.clicked() || c.clicked() || d.clicked();
+                                toggle = clicked || a.clicked() || b.clicked() || c.clicked() || (!choose && d.clicked());
                             }
                         });
                         if toggle {
@@ -244,6 +318,11 @@ impl Manager {
             return action;
         }
         ui.add_enabled_ui(enabled, |ui| {
+            if self.choosing.is_some() {
+                self.row_rects.clear();
+                action = self.choose_path(ui);
+                return;
+            }
             self.controls(ui, &mut action);
             let over =
                 ui.input(|i| !i.raw.hovered_files.is_empty() && i.pointer.latest_pos().is_none_or(|p| self.area.is_some_and(|r| r.contains(p))));
@@ -259,6 +338,20 @@ impl Manager {
             let text = if over { tr!("link_manager.drop_now") } else { tr!("link_manager.drop_title") };
             ui.put(body, egui::Label::new(egui::RichText::new(text).color(ink).strong()).truncate()).backing_on_hover_text(tr!("link_manager.drop"));
             self.table(ui, &mut action);
+            if let Some(i) = self.last_choice
+                && let Some(row) = self.list.rows.get(i)
+                && row.selected
+                && let Some(copies) = &row.matches
+                && let Some(path) = &row.target
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(tr!("link_manager.chosen", folder = copies.folder(path)));
+                    if ui_kit::button(ui, tr!("link_manager.change"), Button::Ghost).clicked() {
+                        self.choosing = Some(Chooser { row: i, selected: copies.paths.iter().position(|p| p.as_ref() == path) });
+                    }
+                });
+                ui.add(egui::Label::new(path.as_str()).wrap());
+            }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 let any = self.list.selected_count() > 0;
@@ -268,10 +361,13 @@ impl Manager {
                 if !cfg!(target_arch = "wasm32") {
                     ui_kit::checkbox(ui, tr!("link_manager.recursive"), &mut self.recursive);
                 }
-                if any && !self.checks.is_empty() && ui_kit::button(ui, tr!("link_manager.undo"), Button::Ghost).clicked() {
+                let mut picked = self.list.visible().iter().map(|&i| &self.list.rows[i]).filter(|row| row.selected);
+                let staged = any && picked.clone().any(|row| row.target.is_some() || row.matches.is_some());
+                let ready = any && picked.all(|row| matches!(row.check, Some(Ok(()))));
+                if staged && ui_kit::button(ui, tr!("link_manager.undo"), Button::Ghost).clicked() {
                     self.discard();
                 }
-                ui.add_enabled_ui(any && !self.checks.is_empty(), |ui| {
+                ui.add_enabled_ui(ready, |ui| {
                     if ui_kit::button(ui, tr!("link_manager.apply"), Button::Primary).backing_on_hover_text(tr!("link_manager.moved")).clicked() {
                         action = Some(Action::Apply);
                     }
@@ -289,7 +385,7 @@ impl Manager {
                     tr!("link_manager.busy")
                 });
             });
-        } else if !self.notice.is_empty() {
+        } else if self.choosing.is_none() && !self.notice.is_empty() {
             ui.add(egui::Label::new(egui::RichText::new(&self.notice).color(if self.error { t.error } else { t.accent })).truncate())
                 .backing_on_hover_text(&self.notice);
         }

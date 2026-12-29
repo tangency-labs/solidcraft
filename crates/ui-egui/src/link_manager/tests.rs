@@ -88,7 +88,7 @@ fn check_candidate(h: &Harness, component: u64, expected: &Path, valid: bool) {
     let i = index(m, component);
     assert!(m.list.selected().contains(&i));
     assert_eq!(m.list.rows[i].target.as_deref().map(Path::new), Some(expected));
-    let result = m.checks.get(&i).expect("the validation worker replied for this row");
+    let result = m.list.rows[i].check.as_ref().expect("the validation worker replied for this row");
     assert_eq!(result.is_ok(), valid, "{result:?}");
 }
 
@@ -143,7 +143,7 @@ fn a_multi_file_drop_repairs_both_links_in_one_undo_step_and_survives_reopen() {
     let m = manager(&h);
     assert_eq!(h.app.session.undo.len(), undo + 1, "{}", m.notice);
     assert!(m.list.rows.iter().all(|row| row.target.is_none() && !row.selected && row.state == "up_to_date"));
-    assert!(m.checks.is_empty());
+    assert!(m.list.rows.iter().all(|r| r.check.is_none()));
     check_sources(&mut h.app.session, ids, [&plate_file, &pin_file]);
     h.app.run("edit.undo", json!({})).unwrap();
     for id in ids {
@@ -272,7 +272,7 @@ fn japanese_manager_hides_search_results_without_changing_the_design() {
     let folder = h.dir.to_string_lossy().into_owned();
     h.app.services.pick_folder = Some(Box::new(move |_| Box::pin(std::future::ready(Some(folder.clone())))));
     click(&mut h, "移動先フォルダを指定…");
-    assert_eq!(manager(&h).checks.len(), 2);
+    assert_eq!(manager(&h).list.rows.iter().filter(|r| r.check.is_some()).count(), 2);
     h.frame_with(vec![egui::Event::PointerGone]);
     h.frames(4);
     save(&h, "links-ja-ready.png");
@@ -343,17 +343,17 @@ fn recursive_search_clears_stale_candidates_only_for_the_rows_it_searches() {
     let i = index(m, plate);
     let j = index(m, pin);
     assert!(m.list.rows[i].target.is_none());
-    assert!(!matches!(m.checks.get(&i), Some(Ok(()))));
+    assert!(!matches!(m.list.rows[i].check, Some(Ok(()))));
     assert!(!m.list.rows[j].selected);
     assert_eq!(m.list.rows[j].target.as_deref().map(Path::new), Some(moved.join("Pin.sc").as_path()));
-    assert!(matches!(m.checks.get(&j), Some(Ok(()))));
+    assert!(matches!(m.list.rows[j].check, Some(Ok(()))));
     apply(&mut h);
     assert!(Arc::ptr_eq(&before, &h.app.session.doc));
 
     search_below(&mut h, &root, None);
     let m = manager(&h);
     assert!(m.list.rows.iter().all(|row| row.target.is_none()));
-    assert!(m.checks.values().all(Result::is_err));
+    assert!(m.list.rows.iter().all(|r| !matches!(r.check, Some(Ok(())))));
     apply(&mut h);
     assert!(Arc::ptr_eq(&before, &h.app.session.doc));
     assert_eq!(h.app.session.undo.len(), undo);
@@ -411,4 +411,132 @@ fn independent_window_has_its_own_drop_queue_title_and_close_button() {
     h.frames(2);
     assert!(h.app.link_manager.is_none());
     assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+}
+
+fn copies(h: &Harness) -> [PathBuf; 3] {
+    ["Archive", "Production", "Service"].map(|project| {
+        let dir = h.dir.join("Projects").join(project).join("Parts");
+        fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("Plate.sc");
+        fs::copy(h.dir.join("Moved/Plate.sc"), &copy).unwrap();
+        copy
+    })
+}
+
+fn choice_picture(h: &mut Harness, name: &str) {
+    if let Some(dir) = std::env::var_os("SC_LINK_CAPTURES") {
+        fs::create_dir_all(&dir).unwrap();
+        h.frame_with(vec![egui::Event::PointerGone]);
+        h.frames(4);
+        h.picture().save(PathBuf::from(dir).join(name)).unwrap();
+    }
+}
+
+#[test]
+fn three_matching_copies_with_the_same_parent_name_require_an_explicit_path() {
+    let (mut h, ids @ [plate, pin]) = moved_parts();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    let paths = copies(&h);
+    let root = h.dir.join("Projects");
+    let pin_file = root.join("Pin.sc");
+    fs::copy(h.dir.join("Moved/Pin.sc"), &pin_file).unwrap();
+    fs::copy(&pin_file, root.join("Plate.sc")).unwrap();
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    search_below(&mut h, &root, None);
+    let i = index(manager(&h), plate);
+    let row = &manager(&h).list.rows[i];
+    assert!(row.target.is_none());
+    assert_eq!(row.status(), "ambiguous");
+    let choices = &row.matches.as_ref().unwrap().paths;
+    assert_eq!(choices.iter().map(|p| Path::new(p.as_ref())).collect::<Vec<_>>(), paths.iter().map(|p| p.as_path()).collect::<Vec<_>>());
+    check_candidate(&h, pin, &pin_file, true);
+    choice_picture(&mut h, "choose-row.png");
+
+    click(&mut h, "Choose (3)…");
+    assert!(manager(&h).choosing.as_ref().unwrap().selected.is_none());
+    click(&mut h, paths[2].to_str().unwrap());
+    assert_eq!(manager(&h).choosing.as_ref().unwrap().selected, Some(2));
+    click(&mut h, "Cancel");
+    assert!(manager(&h).list.rows[i].target.is_none());
+    click(&mut h, "Choose (3)…");
+    click(&mut h, paths[0].to_str().unwrap());
+    click(&mut h, "Use this file");
+    check_candidate(&h, plate, &paths[0], true);
+    click(&mut h, "Change copy…");
+    assert_eq!(manager(&h).choosing.as_ref().unwrap().selected, Some(0));
+    click(&mut h, paths[1].to_str().unwrap());
+    assert!(h.widget(&Path::new("Production").join("Parts").to_string_lossy()).is_some());
+    choice_picture(&mut h, "choose-path.png");
+    h.call("ui.resize", json!({"width":800,"height":600}));
+    choice_picture(&mut h, "choose-small.png");
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    h.frames(5);
+    click(&mut h, "Use this file");
+    check_candidate(&h, plate, &paths[1], true);
+    check_candidate(&h, pin, &pin_file, true);
+    assert!(h.widget(paths[1].to_str().unwrap()).is_some());
+    choice_picture(&mut h, "chosen-folder.png");
+    assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+    assert_eq!(h.app.session.undo.len(), undo);
+    click(&mut h, "Apply selected");
+    check_sources(&mut h.app.session, ids, [&paths[1], &pin_file]);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(manager(&h).list.rows.iter().all(|r| r.matches.is_none()));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.links[&plate].path, before.links[&plate].path);
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.app.run("file.save", json!({})).unwrap();
+    let mut reopened = solidcraft_engine_app::session();
+    reopened.execute("doc.open", &json!({"path": h.dir.join("Fixture.sc")})).unwrap();
+    check_sources(&mut reopened, ids, [&paths[1], &pin_file]);
+}
+
+#[test]
+fn dropped_copies_are_checked_on_choice_and_again_on_apply() {
+    let (mut h, [plate, pin]) = moved_parts();
+    let paths = copies(&h);
+    let pin_file = h.dir.join("Moved/Pin.sc");
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    drop_on(&mut h, plate, &[&paths[2], &paths[0], &paths[1], &paths[0], &pin_file]);
+    let i = index(manager(&h), plate);
+    assert!(manager(&h).list.rows[i].target.is_none());
+    check_candidate(&h, pin, &pin_file, true);
+    click(&mut h, "Choose (3)…");
+    click(&mut h, paths[1].to_str().unwrap());
+    fs::remove_file(&paths[1]).unwrap();
+    click(&mut h, "Use this file");
+    check_candidate(&h, plate, &paths[1], false);
+    apply(&mut h);
+    assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+    click(&mut h, "Change copy…");
+    click(&mut h, paths[2].to_str().unwrap());
+    click(&mut h, "Use this file");
+    check_candidate(&h, plate, &paths[2], true);
+    fs::copy(&pin_file, &paths[2]).unwrap();
+    apply(&mut h);
+    assert!(manager(&h).error);
+    assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+    assert_eq!(h.app.session.undo.len(), undo);
+    search_below(&mut h, paths[0].parent().unwrap(), Some(plate));
+    check_candidate(&h, plate, &paths[0], true);
+    assert!(manager(&h).list.rows[i].matches.is_none());
+}
+
+#[test]
+fn clean_view_keeps_polling_and_preserves_the_live_selection_on_apply() {
+    let (mut h, ids @ [plate, _]) = moved_parts();
+    let new = h.dir.join("Moved");
+    let id = (h.app.docs.current_tab(), h.app.view_windows.current_window());
+    h.app.view_windows.clean.insert(id);
+    search_below(&mut h, &new, None);
+    assert!(h.widget("Apply selected").is_some());
+    let app = &mut *h.app;
+    app.link_manager.as_mut().unwrap().apply(&app.session);
+    assert!(app.link_manager.as_ref().unwrap().applying);
+    app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path: vec![plate] }];
+    settle(&mut h);
+    assert!(matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::Occurrence { path }] if path == &[plate]));
+    check_sources(&mut h.app.session, ids, [&new.join("Plate.sc"), &new.join("Pin.sc")]);
 }

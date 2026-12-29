@@ -1,8 +1,13 @@
-//! Scan the chosen tree once for all selected names. Retain at most one verified candidate
+//! Scan the chosen tree once for all selected names. Keep only verified paths
 //! per link. Never follow directory aliases, including Windows junctions, outside the tree.
 use super::{Session, matches};
 use solidcraft_engine::io::vfs;
-use std::{collections::HashMap, fs, path::PathBuf, sync::Weak};
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
 
 pub(super) struct Wanted {
     pub index: usize,
@@ -15,7 +20,7 @@ pub(super) struct Wanted {
 pub(super) struct Report {
     pub pairs: Vec<(usize, String)>,
     pub missing: Vec<usize>,
-    pub ambiguous: Vec<usize>,
+    pub ambiguous: Vec<(usize, Vec<Arc<str>>)>,
     pub skipped: usize,
 }
 
@@ -35,8 +40,7 @@ pub(super) fn find(s: &Session, root: &str, links: Vec<Wanted>, alive: Weak<()>)
     for (i, link) in links.iter().enumerate() {
         by_name.entry(matches::key(&link.name)).or_default().push(i);
     }
-    let mut first = vec![None; links.len()];
-    let mut multiple = vec![false; links.len()];
+    let mut found = vec![Vec::new(); links.len()];
     let mut pending = vec![PathBuf::from(root)];
     while let Some(dir) = pending.pop() {
         if alive.strong_count() == 0 {
@@ -86,29 +90,33 @@ pub(super) fn find(s: &Session, root: &str, links: Vec<Wanted>, alive: Weak<()>)
                 report.skipped += 1;
                 continue;
             }
+            let path: Arc<str> = path.into();
             for &i in indices {
                 if alive.strong_count() == 0 {
                     return Report::default();
                 }
                 let link = &links[i];
-                if !multiple[i] && s.check_link_relocation(link.component, &link.old, path).is_ok() {
-                    if first[i].is_some() {
-                        multiple[i] = true;
-                    } else {
-                        first[i] = Some(path.to_owned());
-                    }
+                if s.check_link_relocation(link.component, &link.old, &path).is_ok() {
+                    found[i].push(Arc::clone(&path));
                 }
             }
         }
     }
-    for (i, link) in links.into_iter().enumerate() {
-        if multiple[i] {
-            report.ambiguous.push(link.index);
-        } else if let Some(file) = first[i].take() {
-            report.pairs.push((link.index, file));
-        } else {
-            report.missing.push(link.index);
-        }
+    for (link, paths) in links.into_iter().zip(found) {
+        report.record(link.index, paths);
     }
     report
+}
+
+impl Report {
+    /// Directory iteration and drop order must never decide which copy is used.
+    pub(super) fn record(&mut self, index: usize, mut paths: Vec<Arc<str>>) {
+        paths.sort_unstable();
+        paths.dedup();
+        match paths.as_slice() {
+            [] => self.missing.push(index),
+            [only] => self.pairs.push((index, only.to_string())),
+            _ => self.ambiguous.push((index, paths)),
+        }
+    }
 }
