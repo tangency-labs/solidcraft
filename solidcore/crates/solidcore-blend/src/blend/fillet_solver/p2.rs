@@ -277,10 +277,27 @@ pub struct RolloverSideEdge {
 }
 
 impl RolloverSideEdge {
-    /// Whether `side_edge` is convex, judged on [`Self::sheet_side`] where there is one.
-    fn is_side_edge_convex(&self, k: &Kernel, b: &mut Brep, side_edge: EdgeId) -> Result<bool> {
+    /// Whether `side_edge` is convex: judged on [`Self::sheet_side`] where there is one, except
+    /// where the rail is off its face at an end of the blend (`off_at_end`).
+    ///
+    /// Not upstream (#41078): there the corner at that end has put the rail's end off its face
+    /// (an open end of a sheet runs its rails on to the open edges), and the ball rolls up to the
+    /// end and no further, so no part of the blend meets the face beyond `side_edge`. Judged on
+    /// the ball's side, a face standing across that run-on read as one the blend crashes into;
+    /// nothing trimmed it there, and the trim of the faces the rails enclose walked round the
+    /// rail's end and took the face the rail rolls on with every face behind it. Judged as
+    /// upstream judges it, on any of its sides, an edge between two faces is a cliff there: the
+    /// rail leaves its face, and a concave blend is refused as larger than its faces, naming the
+    /// size whose end stays on them.
+    fn is_side_edge_convex(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        side_edge: EdgeId,
+        off_at_end: bool,
+    ) -> Result<bool> {
         let tangential = self.is_tangential_side_edge;
-        match self.sheet_side {
+        match self.sheet_side.filter(|_| !off_at_end) {
             Some(side) => super::p1::sheet_side_edge_convexity(k, b, side_edge, side, tangential),
             None => test_side_edge_convexity(k, b, side_edge, tangential),
         }
@@ -2103,7 +2120,14 @@ impl FilletSolver {
         // `sqrt(r^2 + e^2)` from the arc's centre and the other end still `r`, which differ by
         // more than an arc's two radii may. The arc keeps its ends and its radius: its centre
         // is the point `r` from both, on the side it was, about `e^2 / 2r` away.
-        if moved && section == FilletSurfaceGeneratorType::Circular && !linear_section {
+        // Not upstream (solidcraft#40886): so it is where the solver left the centre a few 1e-11 off:
+        // both ends within its tolerance of the radius, their distances apart by more than an
+        // arc's may be (3 mm off a turned post 8 mm round, 13 mm up: 2.9e-11 over 2.7e-11).
+        let (r0, r1) = (p0.distance(arc_center), p1.distance(arc_center));
+        let uneven = (r0 - r1).abs()
+            > EFF_ZERO * (1.0 + p0.max_dimension() + arc_center.max_dimension())
+            && (r0 - radius).abs().max((r1 - radius).abs()) < center_tol;
+        if (moved || uneven) && section == FilletSurfaceGeneratorType::Circular && !linear_section {
             arc_center = centre_a_radius_from(arc_center, radius, p0, p1)?;
         }
 
@@ -2265,6 +2289,38 @@ impl FilletSolver {
             angle_span = 360.0;
         }
 
+        // Not upstream: whether a rail end where the round was split partway stands beside the
+        // edge itself, by its turn about the axis from the edge's start. Behind the plane through
+        // an end of an arc of more than a quarter turn lies some of the arc too, so the tests
+        // below took a rail end there for one past that end, and the piece was turned on past its
+        // own end. Only the round's first piece starts at the edge's start and only its last ends
+        // at the edge's end: there a rail end past a long arc's end may stand beside its other
+        // end, and the plane decides
+        // (a solver that lists no pieces has this one alone)
+        let is_first = s.fillet_geoms.first().is_none_or(|&g| g == fillet_geom_id);
+        let is_last = s.fillet_geoms.last().is_none_or(|&g| g == fillet_geom_id);
+        let edge_start = curve_pv(k, &curve, ivl.min())?;
+        let edge_end = curve_pv(k, &curve, ivl.max())?.0;
+        let beside_edge = |p: Point3| {
+            let from = off_axis(edge_start.0);
+            let across = unit_axis.cross(from);
+            let onward = if across.dot(edge_start.1) < 0.0 {
+                -across
+            } else {
+                across
+            };
+            let turn = |p: Point3| {
+                let v = off_axis(p);
+                let a = det::atan2(v.dot(onward), v.dot(from));
+                if a < 0.0 {
+                    a + 2.0 * PI
+                } else {
+                    a
+                }
+            };
+            off_axis(p).length() > center_tol && turn(p) < turn(edge_end)
+        };
+
         // Determine if we need to extend the span even when 'm_bExtendBefore' is FALSE
         if !closed_edge && !s.extend_after {
             // for both filletSector->edgeuses
@@ -2306,7 +2362,7 @@ impl FilletSolver {
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.min())?;
                         let tangent = tangent.unitize()?;
-                        if vector.dot(tangent) < -center_tol {
+                        if vector.dot(tangent) < -center_tol && (is_first || !beside_edge(pt)) {
                             s.extend_after = true;
                         }
                     }
@@ -2341,7 +2397,7 @@ impl FilletSolver {
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.max())?;
                         let tangent = tangent.unitize()?;
-                        if vector.dot(tangent) > center_tol {
+                        if vector.dot(tangent) > center_tol && (is_last || !beside_edge(pt)) {
                             s.extend_after = true;
                         }
                     }
@@ -3129,6 +3185,17 @@ impl FilletSolver {
             *selected = surface1;
         }
         let loaded = loaded?;
+        // Not upstream (tangency-labs/solidcraft#41907): the guess on the side edge, dropped onto
+        // the other surface, can lie nearer to another edge's ball than to this one's
+        if let (Some(start), Some(loaded)) = (ops.solver().other_rail_start, loaded.as_ref()) {
+            for (slot, value) in guess_t
+                .iter_mut()
+                .skip(loaded.surface2_index)
+                .zip([start.x, start.y])
+            {
+                *slot = value;
+            }
+        }
 
         let side_tol = edge::tolerance(
             b,
@@ -4054,6 +4121,14 @@ const fn rolls_over_tangent_edge(io: &RolloverSideEdge) -> bool {
 /// onto its face, not one it rolls over: no side edge is found, as for the rail run the other
 /// way (upstream reports that edge as a rollover, so the same round builds or fails by the
 /// direction of its edge).
+///
+/// Not upstream (tangency-labs/solidcraft#41861): a rail that leaves its face over one smooth edge
+/// and comes back over another is at no corner where the two follow each other in the outline of
+/// the face beyond: the ball rolls on over that one face past the vertex between them, which cuts
+/// only their curve (or over a closed edge past its own vertex). The rail comes back over the
+/// second edge as over the first. Upstream takes the vertex for a corner of the rollover, which
+/// gives the crossing no point to be sought from, and can find another one of the same edge, on
+/// the far side of a tank.
 pub fn find_rollover_side_edge<O: ClassObject>(
     k: &Kernel,
     pseudo: &FilletBrep,
@@ -4126,7 +4201,11 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             )?;
             io.is_tangential_side_edge = tangent;
             io.opposite_normals = opposite;
-            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
+            // the rail comes onto its face here from off it at the blend's start (a start
+            // vertex no corner has processed was skipped above)
+            let off_at_end =
+                io.curr_index == 0 && start_pc.point_class() == PointClassType::Unknown;
+            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge, off_at_end)?;
 
             // Same convexity: the fillet crashes into the adjoining face (trim it);
             // otherwise it hangs over a cliff.
@@ -4218,6 +4297,23 @@ pub fn find_rollover_side_edge<O: ClassObject>(
                     {
                         rollover_corner = true;
                     }
+                    let corner = eu::cw_edgeuse(b, eu_r)?;
+                    if rollover_corner && rolls_over_tangent_edge(io) {
+                        // not upstream (#41861): no corner where the ball goes on over one face
+                        // (see above)
+                        let (tangent, opposite) = super::p1::test_manifold_tangent_rollover_at(
+                            k,
+                            b,
+                            e1,
+                            start_param,
+                            tangency_tol_rad,
+                        )?;
+                        let next = match corner {
+                            Some(next) => eu::edge(b, next)?,
+                            None => None,
+                        };
+                        rollover_corner = !tangent || opposite || next != Some(e2);
+                    }
                     if rollover_corner {
                         let eu_r_edge =
                             eu::edge(b, eu_r)?.ok_or_else(|| invalid("edge use without edge"))?;
@@ -4226,7 +4322,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
                         io.is_tangential_side_edge = tangent;
                         io.opposite_normals = opposite;
                         io.rollover_corner_v = eu_vertex(b, eu_r)?;
-                        io.rollover_corner_eu = eu::cw_edgeuse(b, eu_r)?;
+                        io.rollover_corner_eu = corner;
                         io.side_edge = if io.is_tangential_side_edge {
                             let corner_eu = io
                                 .rollover_corner_eu
@@ -4283,7 +4379,10 @@ pub fn find_rollover_side_edge<O: ClassObject>(
         )?;
         io.is_tangential_side_edge = tangent;
         io.opposite_normals = opposite;
-        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
+        // the rail leaves its face here and is off it at the blend's end (an end vertex no
+        // corner has processed returned above)
+        let off_at_end = end_pc.point_class() == PointClassType::Unknown;
+        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge, off_at_end)?;
 
         // Cliff or crash (comment above).
         if convex_fillet == convex_side_edge && !rolls_over_tangent_edge(io) {
@@ -5221,5 +5320,40 @@ mod tests {
         let at = run_on.evaluate_point(&k, 1.0 + past).unwrap();
         assert!((at.x - 1.5).abs() < 1e-12, "{at:?}");
         assert_eq!(trim_runs_on_in(&k, &trim, 0.0, -1.0, &domain).unwrap(), 0.0);
+    }
+
+    /// #41078: a side edge the rail crosses before the blend's end is judged on the side asked,
+    /// one past an end of it as upstream judges it, whichever side is asked. A box's edge is a
+    /// quarter turn seen from inside (not convex) and three quarters from outside (convex);
+    /// upstream judges it on the side of the box's material.
+    #[test]
+    fn a_side_edge_past_the_blend_s_end_is_judged_as_upstream_on_either_side() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let e = target.edges().ids().next().unwrap();
+        let outside_region = target.infinite_region();
+        let upstream = test_side_edge_convexity(&k, &mut target, e, false).unwrap();
+        assert!(!upstream);
+        let mut seen = [0, 0];
+        for edge_use in edge::edgeuses(&target, e, None, None).unwrap() {
+            let shell = eu::shell(&target, edge_use).unwrap().unwrap();
+            let outside = target.shell(shell).unwrap().region == outside_region;
+            let io = RolloverSideEdge {
+                sheet_side: eu::faceuse(&target, edge_use).unwrap(),
+                ..Default::default()
+            };
+            assert_eq!(
+                io.is_side_edge_convex(&k, &mut target, e, false).unwrap(),
+                outside
+            );
+            assert_eq!(
+                io.is_side_edge_convex(&k, &mut target, e, true).unwrap(),
+                upstream
+            );
+            seen[usize::from(outside)] += 1;
+        }
+        assert_eq!(seen, [2, 2]);
     }
 }

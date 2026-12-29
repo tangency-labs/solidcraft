@@ -233,13 +233,19 @@ fn add_decal(s: &mut Session, p: &Value) -> Result<Value> {
     make(s, &q, cmd, true)
 }
 
+/// The index of the canvas `key` (an id or a name) stands for, `None` when there is none.
+pub(super) fn index_of(s: &Session, key: &Value, cmd: &str) -> Result<Option<usize>> {
+    crate::params::item_index(cmd, "canvas", key, s.doc.canvases.iter().map(|c| (c.id, c.name.as_str())))
+}
+
+/// The index of the canvas a command's `canvas` stands for.
 fn find(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    let key = match p.get("canvas") {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(x)) => x.clone(),
+    let (key, text) = match p.get("canvas") {
+        Some(v @ Value::Number(n)) => (v, n.to_string()),
+        Some(v @ Value::String(x)) => (v, x.clone()),
         _ => return Err(bad(cmd, "`canvas` must be an id or a name")),
     };
-    s.doc.canvases.iter().position(|c| c.id.to_string() == key || c.name == key).ok_or_else(|| bad(cmd, format!("no canvas `{key}`")))
+    index_of(s, key, cmd)?.ok_or_else(|| bad(cmd, format!("no canvas `{text}`")))
 }
 
 /// A locked canvas (#12310) keeps its place and is not deleted: the refusal names it.
@@ -1091,10 +1097,10 @@ mod tests {
         check(&s);
     }
 
-    /// A piece a join split off a body is named after it, so a canvas on the piece follows the
-    /// body's rename.
+    /// A canvas on a face that a join left on a piece of its own stays on it when the body the face was on
+    /// is renamed, and when the piece is: the piece keeps its name through the first.
     #[test]
-    fn a_canvas_on_a_piece_a_join_splits_off_follows_the_body_rename() {
+    fn a_canvas_on_a_piece_a_join_splits_off_stays_on_it_through_a_rename_of_the_body() {
         let mut s = Session::default();
         for (command, params) in [
             ("parameters.add", json!({"name": "d", "expression": "60 mm"})),
@@ -1116,7 +1122,7 @@ mod tests {
         let check = |s: &Session, body: &str| {
             let state = s.model.state();
             let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-            assert_eq!(names, [body.to_string(), format!("{body} (1)")]);
+            assert_eq!(names, [body, "Body1 (1)"]);
             let (vals, _) = s.doc.param_values();
             let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &state).unwrap_or_else(|e| panic!("{body}: {e}"));
             assert!((plane.origin.z - 20.0).abs() < 1e-9, "{body}: {:?}", plane.origin);
@@ -1126,6 +1132,10 @@ mod tests {
         check(&s, "Board");
         s.execute("edit.undo", &json!({})).unwrap();
         check(&s, "Body1");
+        s.execute("body.rename", &json!({"body": "Body1 (1)", "name": "Post"})).unwrap();
+        let (vals, _) = s.doc.param_values();
+        let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &s.model.state()).unwrap();
+        assert!((plane.origin.z - 20.0).abs() < 1e-9, "{:?}", plane.origin);
     }
 
     #[test]
@@ -1211,6 +1221,67 @@ mod tests {
         let second = s.execute("canvas.insert", &params).unwrap()["canvas"].as_u64().unwrap();
         assert!(second > first, "deleted canvas {first} was reused as {second}");
         assert!(s.execute("canvas.edit", &json!({"canvas": first, "width": 500})).is_err());
+    }
+
+    /// A name two canvases share is refused with their ids by every command that takes a canvas,
+    /// and nothing changes; their ids and a name of one canvas alone still work (#9738).
+    #[test]
+    fn a_name_two_canvases_share_is_refused_and_an_id_is_never_read_as_a_name() {
+        let mut s = Session::default();
+        let path = png(10, 10);
+        let mut insert = |name: &str| s.execute("canvas.insert", &json!({"path": path, "name": name})).unwrap()["canvas"].as_u64().unwrap();
+        let (first, second, alone) = (insert("Plan"), insert("Plan"), insert("Alone"));
+        let before = s.doc.clone();
+        let ids = format!("matching IDs: {first}, {second};");
+        for (command, params) in [
+            ("canvas.edit", json!({"canvas": "Plan", "width": 50})),
+            ("canvas.frame_sketch", json!({"canvas": "Plan"})),
+            ("canvas.calibrate", json!({"canvas": "Plan", "a": [0, 0], "b": [10, 0], "distance": 20})),
+            ("canvas.straighten", json!({"canvas": "Plan", "a": [0, 0], "b": [10, 5]})),
+            ("canvas.to_sketch", json!({"canvas": "Plan"})),
+            ("canvas.delete", json!({"canvas": "Plan"})),
+            ("selection.delete", json!({"canvases": ["Plan"]})),
+            ("selection.delete", json!({"canvases": ["Alone", "Plan"]})),
+        ] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("ambiguous canvas `Plan`") && e.contains(&ids), "{command} {params}: {e}");
+            assert_eq!(s.doc, before, "{command} {params}");
+        }
+        // The first canvas, named like the second one's id, is not taken for it.
+        s.execute("canvas.edit", &json!({"canvas": first, "name": second.to_string()})).unwrap();
+        let left = |s: &Session| s.doc.canvases.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        for (command, params) in [("canvas.delete", json!({"canvas": second})), ("selection.delete", json!({"canvases": [second]}))] {
+            s.execute(command, &params).unwrap();
+            assert_eq!(left(&s), [first, alone], "{command}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        // The same id as a text is a name first.
+        s.execute("canvas.delete", &json!({"canvas": second.to_string()})).unwrap();
+        assert_eq!(left(&s), [second, alone]);
+        s.execute("selection.delete", &json!({"canvases": ["Alone", second.to_string()]})).unwrap();
+        assert!(s.doc.canvases.is_empty());
+    }
+
+    /// A canvas given twice in one `selection.delete` goes once, with the answer and the one undo
+    /// step of giving it once: a canvas named like its id stays (#9738).
+    #[test]
+    fn a_canvas_given_twice_to_delete_takes_no_canvas_named_like_its_id() {
+        let mut s = Session::default();
+        let path = png(10, 10);
+        let mut insert = |name: &str| s.execute("canvas.insert", &json!({"path": path, "name": name})).unwrap()["canvas"].as_u64().unwrap();
+        let first = insert("Plan");
+        let (namesake, alone) = (insert(&first.to_string()), insert("Alone"));
+        let left = |s: &Session| s.doc.canvases.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        let once = s.execute("selection.delete", &json!({"canvases": [first]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        for canvases in [json!([first, first]), json!(["Plan", first]), json!([first, "Plan"])] {
+            let depth = s.undo.len();
+            let r = s.execute("selection.delete", &json!({"canvases": canvases})).unwrap();
+            assert_eq!(left(&s), [namesake, alone], "{canvases}");
+            assert_eq!(r, once, "{canvases}: the answer");
+            assert_eq!(s.undo.len(), depth + 1, "{canvases}: one undo step");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
     }
 
     /// A locked canvas (#12310) refuses a move, a resize, a turn, a flip, Calibrate and Delete,
