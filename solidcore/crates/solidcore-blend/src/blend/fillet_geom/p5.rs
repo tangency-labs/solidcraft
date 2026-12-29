@@ -158,7 +158,7 @@ use crate::curve::curve::p1::{ApproximateCurveOptions, GlobalPointSolveOptions};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::blend::BlendFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignore_status, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -716,14 +716,6 @@ fn all_places_near(
         SolutionRequested::All,
         &rail_solve_options(rail),
     )
-}
-
-/// Ignores a status upstream does not check, but never an [`SolidError::Unported`].
-fn ignore_non_unported<T>(r: Result<T>) -> Result<()> {
-    match r {
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        _ => Ok(()),
-    }
 }
 
 /// The solver of a fillet geometry in the caller's table (index `id.0`).
@@ -3256,9 +3248,9 @@ impl FilletBrep {
         // Create Rails: `m_pExecutive->GetPseudoBrep()` is the executive's pseudo B-rep,
         // the `FilletBrep` the geometries live in (`self`).
         for i in 0..2 {
-            ignore_non_unported(self.make_rail_edge(k, g, i))?;
+            ignore_status(self.make_rail_edge(k, g, i))?;
         }
-        ignore_non_unported(self.copy_geom(k, g, src, solvers))?;
+        ignore_status(self.copy_geom(k, g, src, solvers))?;
         let gtype = self.geom(src)?.fillet_geom_type();
         self.geom_mut(g)?.set_fillet_geom_type(gtype);
         Ok(g)
@@ -4070,7 +4062,7 @@ impl FilletBrep {
                         .ok_or_else(|| broken_link(OP_TRIM, SELF_INTERSECTION_GONE))?;
                     param1 = sol.start.parameters[0];
                     param2 = sol.start.parameters[1];
-                    ignore_non_unported(trim_ivl.set_min_max(param1, param1))?;
+                    ignore_status(trim_ivl.set_min_max(param1, param1))?;
                     trim_ivl.add_value(param2);
 
                     // trim curve and UVTrimCurves to interval

@@ -4526,10 +4526,20 @@ mod tests {
 
     /// The rim of a slot whose end arcs come within 1.14 mm of the plate's side (#33563): its
     /// edges close on themselves in one plane as a boss's foot does, but they are convex, so the
-    /// recipe for a foot, which keeps what the round adds, does not apply. A round of 1.5 mm is
-    /// refused for its size; some turned copies of this part came back unchanged as a success.
+    /// recipe for a foot, which keeps what the round adds, does not apply. A round of 1.5 mm
+    /// runs out over the plate's side and is cut off there; it used to be refused for its size,
+    /// and some turned copies of this part came back unchanged as a success.
+    ///
+    /// By hand, with `h` = 1.25 half the slot's straight side, `q` = 2.69 its end arcs' radius,
+    /// `g` = 1.14 from the rim to the plate's side and `r` = 1.5: at `x` from the rim the round
+    /// takes the depth `c(x) = r - sqrt(r^2 - (r - x)^2)`.
+    /// The straight side away from the plate's side loses `2h` times the integral of `c` over
+    /// 0..`r`, the near one over 0..`g`, where the plate ends. The two arcs together lose the
+    /// integral over the full turn `a` of that of `c(x) (q + x)` over `x`, from 0 to `r` or,
+    /// where that is less, to the plate's side at `(q + g) / sin a - q`. Simpson's rule gives
+    /// 11.570716655 for the sum.
     #[test]
-    fn the_rim_of_a_slot_is_not_rounded_as_a_boss_s_foot() {
+    fn the_rim_of_a_slot_is_rounded_but_not_as_a_boss_s_foot() {
         let (half, r, y, top) = (1.25, 2.69, 26.17, 20.0);
         let mut body = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, top)).unwrap();
         let cuts = [
@@ -4550,8 +4560,12 @@ mod tests {
         }
         let as_foot = concave_loop_round(&body, &rim, 1.5, |b| crate::blend_smlib::fillet(b, &rim, 1.5, FilletTurn::Mitre));
         assert!(matches!(as_foot, Ok(None)), "{:?}", as_foot.map(|b| b.is_some()));
-        let refused = fillet_removing(&body, &rim, 1.5, FilletTurn::Mitre).map(|_| ());
-        assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{refused:?}");
+        let (rounded, gone) = fillet_removing(&body, &rim, 1.5, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        let valid = crate::validity(&rounded);
+        assert!(valid.ok(), "{valid:?}");
+        let taken = crate::measure(&body).unwrap().volume - crate::measure(&rounded).unwrap().volume;
+        assert!((taken - 11.570_716_655).abs() < 1e-6, "took off {taken}");
     }
 
     /// solidcraft#39492: the foot of a wall that leans over the floor by 112.714 degrees, rounded by
@@ -5475,6 +5489,113 @@ mod tests {
         let on_arc = corner - (corner * corner - reach * reach).sqrt();
         for v in [Vec3::new(8.0, -14.0, 0.0), Vec3::new(8.0, -14.0, 40.0), Vec3::new(-14.0, 8.0, on_arc), Vec3::new(-14.0, 8.0, 40.0 - on_arc)] {
             assert!(has_vertex(&rounded, v, 1e-6), "no vertex at {v:?}");
+        }
+    }
+
+    /// solidcraft#41797: a 20 x 40 x 30 plate whose top edge at y = 0 is rounded 2, and a 2 mm tab
+    /// from its side at x = 20, the top 2 mm of it, that starts `off` past where the round ends.
+    /// With a point of the inside corner between the two.
+    fn tab_past_a_rounds_end(off: f64) -> (Body, Vec3) {
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 40.0, 30.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(10.0, 0.0, 30.0)], 2.0).unwrap();
+        let tab = crate::box_solid(Vec3::new(20.0, 2.0 + off, 28.0), Vec3::new(25.0, 14.0, 30.0)).unwrap();
+        (crate::ops::boolean(&plate, &tab, crate::BoolOp::Union).unwrap().unwrap(), Vec3::new(20.0, 2.0 + off, 29.0))
+    }
+
+    /// The volume of [`tab_past_a_rounds_end`] with its corner rounded `r` (2 at most): `u` past its
+    /// contact line on the plate the round stands r - sqrt(r^2 - u^2) off the side, and it is as
+    /// high there as the side, sqrt(4 - (2 - y)^2) under the older round (y under 2) and 2 past it.
+    /// By Simpson's rule in the angle round the new round, on each side of y = 2.
+    fn tab_past_a_rounds_end_volume(off: f64, r: f64) -> f64 {
+        let at = |t: f64| {
+            let u = r * t.det_sin();
+            let y = 2.0 + off - r + u;
+            let high = if y < 2.0 { (4.0 - (2.0 - y).det_powi(2)).max(0.0).sqrt() } else { 2.0 };
+            r * (1.0 - t.det_cos()) * high * r * t.det_cos()
+        };
+        let n = 20_000;
+        let h = std::f64::consts::FRAC_PI_2 / f64::from(n);
+        let round = h / 3.0
+            * (at(0.0) + at(h * f64::from(n)) + (1..n).map(|i| f64::from(if i % 2 == 1 { 4 } else { 2 }) * at(h * f64::from(i))).sum::<f64>());
+        24_000.0 - (4.0 - std::f64::consts::PI) * 20.0 + 5.0 * (12.0 - off) * 2.0 + round
+    }
+
+    /// [`tab_past_a_rounds_end`] with a round of 3.35 and a tab as thick, whose side leans back `lean`
+    /// degrees from square to the plate, so that the corner is that much wider (less than 0: it hangs
+    /// over).
+    fn leaning_tab_past_a_rounds_end(off: f64, lean: f64) -> (Body, Vec3) {
+        let (high, start) = (3.35, 3.35 + off);
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 40.0, 30.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(10.0, 0.0, 30.0)], high).unwrap();
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let slope = lean.to_radians().det_tan();
+        let outline = [(20.0, start), (25.0, start + 5.0 * slope), (25.0, 30.0), (20.0, 30.0)].map(|(x, y)| Vec2::new(x, y));
+        let tab = crate::build::extrude(&plane, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 30.0 - high, 30.0).unwrap();
+        let tab = tab.into_iter().next().unwrap();
+        (crate::ops::boolean(&plate, &tab, crate::BoolOp::Union).unwrap().unwrap(), Vec3::new(20.0, start, 28.5))
+    }
+
+    /// What a round of `r` adds in the corner of [`leaning_tab_past_a_rounds_end`]. Seen from above
+    /// it touches the plate `l = r / tan((90 + lean) / 2)` before the corner and the tab `l` along
+    /// its side. At `y` it reaches from the plate or the tab's side to its arc, and is as high as
+    /// the older round leaves the plate there: `sqrt(3.35^2 - (3.35 - y)^2)`, and 3.35 past it. By the
+    /// midpoint rule in an angle on each side of the corner, of the older round's end, of the
+    /// tab's contact line and of the arc's top, so that the arcs' steep ends don't matter.
+    fn leaning_tab_round(off: f64, lean: f64, r: f64) -> f64 {
+        let (high, corner) = (3.35, 3.35 + off);
+        let slope = lean.to_radians().det_tan();
+        let l = r / ((90.0 + lean) / 2.0).to_radians().det_tan();
+        let (centre, contact) = (corner - l, corner + l * lean.to_radians().det_sin());
+        let at = |y: f64| {
+            let half = (r * r - (y - centre).det_powi(2)).max(0.0).sqrt();
+            let arc = r - half;
+            // the tab's side at `y`; where it hangs over, the arc turns back down to it
+            let side = (y - corner) / slope;
+            let wide = match (y < corner, side > 0.0 && y > contact) {
+                (true, true) => side - 2.0 * half,
+                (true, false) => arc,
+                (false, _) => arc - side,
+            };
+            let up = if y < high { (high * high - (high - y).det_powi(2)).max(0.0).sqrt() } else { high };
+            wide * up
+        };
+        let mut cuts = [centre, high, corner, contact, (centre + r).min(corner.max(contact))];
+        cuts.sort_by(f64::total_cmp);
+        let n = 20_000;
+        let step = std::f64::consts::PI / f64::from(n);
+        let part = |from: f64, to: f64| {
+            let half = (to - from) / 2.0;
+            (0..n).map(|i| (f64::from(i) + 0.5) * step).map(|a| at(from + half * (1.0 - a.det_cos())) * half * a.det_sin() * step).sum::<f64>()
+        };
+        cuts.windows(2).map(|w| part(w[0], w[1])).sum()
+    }
+
+    /// The corner's round rolls on past the plate's side, over the older round. It builds wherever the
+    /// tab starts, also where that is some millionths of a millimetre from the older round's
+    /// end, whose corner and the tab's are then one within the kernel's tolerance: those starts were
+    /// refused, at one or another of the steps with the side carried on.
+    #[test]
+    fn a_round_beside_a_tab_a_hair_past_an_older_rounds_end_builds() {
+        for off in [0.0, 1e-6, 1.5e-6, 3e-6, 5e-6, 7e-6, 1e-5, 2e-5, 7e-5, 1e-3, -1e-6, -5e-6, -5e-5, -1e-4] {
+            let (body, pick) = tab_past_a_rounds_end(off);
+            let sizes: &[f64] = if off.abs() == 5e-6 { &[2.0, 1.9] } else { &[2.0] };
+            for &r in sizes {
+                let out = fillet(&body, &[pick], r).or_else(|_| fillet_removing(&body, &[pick], r, FilletTurn::Mitre).map(|x| x.0));
+                let out = out.unwrap_or_else(|e| panic!("{off} past, radius {r}: {e}"));
+                crate::validation::check_kept(&out).unwrap_or_else(|e| panic!("{off} past, radius {r}: {e}"));
+                let (m, want) = (crate::measure(&out).unwrap(), tab_past_a_rounds_end_volume(off, r));
+                // the kernel's length tolerance of 1e-5 on the corner's place, over the tab's side
+                assert!(m.shells == 1 && (m.volume - want).abs() < 2e-4, "{off} past, radius {r}: {} not {want}", m.volume);
+            }
+        }
+        // the tab's side leaning back 5.1 degrees, and hanging over by as much
+        for (off, lean) in [(3.794e-5, 5.1), (2e-5, 5.1), (3.794e-5, -5.1)] {
+            let (body, pick) = leaning_tab_past_a_rounds_end(off, lean);
+            let before = crate::measure(&body).unwrap().volume;
+            let out = fillet_removing(&body, &[pick], 3.042, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{off} past, leaning {lean}: {e}")).0;
+            crate::validation::check_kept(&out).unwrap_or_else(|e| panic!("{off} past, leaning {lean}: {e}"));
+            let (m, want) = (crate::measure(&out).unwrap(), leaning_tab_round(off, lean, 3.042));
+            assert!(m.shells == 1 && (m.volume - before - want).abs() < 2e-4, "{off} past, leaning {lean}: {} not {want}", m.volume - before);
         }
     }
 
