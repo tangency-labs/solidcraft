@@ -2331,12 +2331,8 @@ impl Document {
             LinePick::Edge { pick, path } => {
                 let mut picker = Picker::new(self, model, path);
                 let (body, edge) = picker.edge(pick)?;
-                let straight = picker
-                    .state
-                    .bodies
-                    .get(body)
-                    .and_then(|b| b.body.try_record().ok()?.edges.get(edge).map(|e| matches!(e.curve, Curve::Line { .. })))
-                    .unwrap_or(false);
+                let straight =
+                    picker.state.bodies.get(body).and_then(|b| b.body.edge_exact(edge)).is_some_and(|e| matches!(e.curve, Curve::Line { .. }));
                 if !straight && picker.round(body, edge).is_err() {
                     let body_name = picker.state.bodies.get(body).map_or("", |b| b.name.as_str());
                     return Err(DocError::Invalid(format!(
@@ -2559,25 +2555,31 @@ impl Document {
     /// The outermost point of the one circle or arc edge `at` lies on, least far or farthest along
     /// `along`, when `at` is that point: as a dimension saves it. Edges of bodies `drawn` turns
     /// away are set aside when an edge of a drawn body is there too, as a corner's are (#25952).
+    /// Another edge as near to `at`, such as a cylinder's seam where its rim starts, is passed over
+    /// unless its own outermost point is there too (#36399).
     fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
-        let (body, edge) = picker.edge_drawn(&EdgePick::Point(at), drawn).ok()?;
-        let (body, origin_feature, edges) = picker.names(body, &[(edge, Some(at))]).ok()?;
+        let near = picker.edges_drawn(&EdgePick::Point(at), drawn).ok()?;
         let mut lookup = Lookup::new(self, model);
-        [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
-            let point = BodyPoint {
-                body: body.clone(),
-                origin_feature,
-                edges: edges.clone(),
-                centre: false,
-                end_of_first: None,
-                extreme: Some(side),
-                extreme_along: Some([along.x, along.y, along.z]),
-                path: path.to_vec(),
-            };
-            let found = lookup.extreme(&point, side, Some(along));
-            found.is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)).then_some(ModelPoint::Body(point))
-        })
+        let mut outermost = near.into_iter().filter_map(|(body, edge)| {
+            let (body, origin_feature, edges) = picker.names(body, &[(edge, Some(at))]).ok()?;
+            [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
+                let point = BodyPoint {
+                    body: body.clone(),
+                    origin_feature,
+                    edges: edges.clone(),
+                    centre: false,
+                    end_of_first: None,
+                    extreme: Some(side),
+                    extreme_along: Some([along.x, along.y, along.z]),
+                    path: path.to_vec(),
+                };
+                let found = lookup.extreme(&point, side, Some(along));
+                found.is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)).then_some(ModelPoint::Body(point))
+            })
+        });
+        let one = outermost.next()?;
+        outermost.next().is_none().then_some(one)
     }
 
     /// Where an edge crosses the cutting plane `plane` at `p`, saved as that crossing: `None` when
@@ -4290,7 +4292,7 @@ impl<'a> Lookup<'a> {
     }
 
     /// The midpoint `point` names (#32542): halfway between the ends of its one named straight edge,
-    /// read exactly from the body's record, never its mesh, so it moves with the edge. A split edge
+    /// read exactly from the body, never its mesh, so it moves with the edge. A split edge
     /// has no one middle: its pieces are listed, and none is chosen.
     fn midpoint(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its midpoint names no edge"))?;
@@ -4748,13 +4750,12 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
     (b.body.size() * 1e-7).max(1e-9) * 10.0
 }
 
-/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its record's two
-/// vertices, never its mesh. A line of a virtual sharp and a midpoint read it alike.
+/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its two vertices
+/// from start to end, never its mesh. A line of a virtual sharp and a midpoint read it alike.
 fn straight_ends(b: &ModelBody, e: usize, frame: &Mat) -> Option<[Vec3; 2]> {
-    let record = b.body.try_record().ok()?;
-    let edge = record.edges.get(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
-    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| apply_point(frame, Vec3::from(v.point)));
-    let [Some(start), Some(end)] = edge.vertices.map(vertex) else { return None };
+    b.body.edge_exact(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
+    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p));
+    let [Some(start), Some(end)] = b.body.topology().edge_vertices(e)?.map(vertex) else { return None };
     Some([start, end])
 }
 
@@ -5330,15 +5331,14 @@ impl<'a> Picker<'a> {
         one_edge(pick, &on)
     }
 
-    /// As [`Picker::edge`], with edges of bodies `drawn` turns away set aside when an edge of a
-    /// drawn body is at the pick too (#25952). When none there are drawn, every edge stays. The
-    /// drawn bodies are looked through first, so a hidden body's edge through the point never
-    /// keeps a drawn curve's from being found.
-    fn edge_drawn(&mut self, pick: &EdgePick, drawn: impl Fn(&str) -> bool) -> Result<(usize, usize)> {
+    /// Every edge at `pick`, with edges of bodies `drawn` turns away set aside when an edge of a
+    /// drawn body is there too (#25952). When none there are drawn, every edge stays. The drawn
+    /// bodies are looked through first, so a hidden body's edge through the point never keeps a
+    /// drawn curve's from being found.
+    fn edges_drawn(&mut self, pick: &EdgePick, drawn: impl Fn(&str) -> bool) -> Result<Vec<(usize, usize)>> {
         let state = Arc::clone(&self.state);
         let shown = self.edges_on(pick, &|i| state.bodies.get(i).is_some_and(|b| drawn(&b.name)))?;
-        let on = if shown.is_empty() { self.edges_on(pick, &|_| true)? } else { shown };
-        one_edge(pick, &on)
+        if shown.is_empty() { self.edges_on(pick, &|_| true) } else { Ok(shown) }
     }
 
     /// Every edge `pick` can name on the bodies `keep` takes: each body's index and the edge's own.

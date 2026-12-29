@@ -1007,7 +1007,7 @@ pub(super) fn eval(
         FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
+            let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
             if edges.is_empty() {
                 return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
             }
@@ -1026,10 +1026,17 @@ pub(super) fn eval(
             } else {
                 crate::plain(faces)
             };
+            // Read the target where it is shown from `body`, taking its saved edge picks with it
+            // (#36313).
+            let placed = shown_from(doc, &mb, &own, false)?;
+            let (tb, edge_points) = match &placed {
+                Some(m) => (st.body_in_frame(&own, m)?.body, edges.iter().map(|p| crate::apply_point(m, p.0)).collect::<Vec<_>>()),
+                None => (own.body.clone(), crate::plain(edges)),
+            };
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302). So is a face of
             // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
-            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side, *keep_other_faces)?;
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, *order, *turned_side, *keep_other_faces)?;
             if let Some(lost) = lost {
                 append_warning(warning, lost);
             }

@@ -27,7 +27,7 @@ use solidcraft_geom::compare::TriangleTree;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel::FaceSurface;
-use solidcraft_kernel::api::record::brep::Loop;
+use solidcraft_kernel::api::topology::TopoLoop;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -206,24 +206,31 @@ struct Faces<'a> {
     /// Each face's surface, where it is a plane, cylinder, cone, sphere or torus, and whether the
     /// face is all of it (a whole ball or ring has no edge to tell its inside by).
     surfaces: Vec<Option<(FaceSurface, bool)>>,
-    /// Each face's box, grown by the tolerance; `None` when the kernel gives none.
+    /// Each face's box, grown by the tolerance; `None` without boxes or a safe bound.
     boxes: Option<Vec<Aabb3>>,
+}
+
+/// A loop consisting of a single vertex (a pole) does not trim the surface.
+fn comparison_surface(surface: FaceSurface, loops: &[TopoLoop]) -> Option<(FaceSurface, bool)> {
+    let whole = !loops.iter().any(|l| matches!(l, TopoLoop::Edges(_)));
+    (!whole || matches!(surface, FaceSurface::Sphere { .. } | FaceSurface::Torus { .. })).then_some((surface, whole))
+}
+
+/// A point can lie outside the box by a vertex's or edge's own tolerance and still
+/// be on the face. Without any one of those bounds we cannot rule out a face by its box.
+fn search_band(tolerance: f64, mut local: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    local.try_fold(tolerance, |band, t| Some(band.max(t?)))
 }
 
 impl<'a> Faces<'a> {
     fn of(body: &'a solidcraft_kernel::Body, tol: f64) -> Faces<'a> {
         let query = solidcraft_kernel::query::Query::of(body);
-        let r = query.record();
-        let surface = |f: usize| {
-            let surface = solidcraft_kernel::face_surface(body, f)?;
-            let whole = !r.faces.get(f)?.loops.iter().any(|l| matches!(l, Loop::Edges { .. }));
-            (!whole || matches!(surface, FaceSurface::Sphere { .. } | FaceSurface::Torus { .. })).then_some((surface, whole))
-        };
+        let surface = |f| comparison_surface(solidcraft_kernel::face_surface(body, f)?, &query.face_loops(f)?);
         let surfaces = (0..query.face_count()).map(surface).collect();
-        // A face takes a point within its vertices' and edges' own tolerances too, which may lie
-        // that far outside its box.
-        let band = r.vertices.iter().map(|v| v.tolerance).chain(r.edges.iter().map(|e| e.tolerance)).fold(query.tolerance(), f64::max);
-        let boxes = body.face_boxes().map(|b| b.into_iter().map(|b| b.inflated(tol + band)).collect());
+        let vertices = (0..body.vertex_count()).map(|v| body.vertex_tolerance(v));
+        let edges = (0..body.edge_count()).map(|e| body.edge_tolerance(e));
+        let band = search_band(query.tolerance(), vertices.chain(edges));
+        let boxes = band.and_then(|band| body.face_boxes().map(|b| b.into_iter().map(|b| b.inflated(tol + band)).collect()));
         Faces { body, query, surfaces, boxes }
     }
 
