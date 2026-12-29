@@ -567,12 +567,10 @@ impl FilletSolver {
                                 ));
                             };
                             let t = foot.start.param(0)?;
-                            let grows = ivl.length() > 0.0
-                                && (ivl.min() > natural.min() || ivl.max() < natural.max());
-                            if ivl.contains_value(t, -EFF_ZERO) || !grows {
-                                break t;
+                            match wider_foot_search(&ivl, &natural, t) {
+                                Some(wider) => ivl = wider,
+                                None => break t,
                             }
-                            ivl.expand_relative(2.0);
                         };
                         // Not upstream (tangency-labs/solidcore#3486): see `law_station`.
                         let station = law_station(k, curve, foot, srf_pt)?;
@@ -1961,9 +1959,51 @@ pub(crate) fn law_station(k: &Kernel, curve: &Curve, t: f64, pnt: Point3) -> Res
     Ok(t + line_closest_point(at, along, pnt))
 }
 
+/// The interval to search a curve in again for a point's foot, where the search of `searched`
+/// stopped at its own end and gave `t` there: `searched` expanded by twice its length on each
+/// side. `None` where `t` stands: it lies inside `searched`, the end beside it already reaches
+/// the end of the curve's `natural` interval, or that end does not move (an unbounded one stays
+/// where it is). Each search so goes further than the last, and the searching ends.
+fn wider_foot_search(searched: &Extent1d, natural: &Extent1d, t: f64) -> Option<Extent1d> {
+    if searched.contains_value(t, -EFF_ZERO) {
+        return None;
+    }
+    let mut wider = *searched;
+    wider.expand_relative(2.0);
+    let goes_on = if t - searched.min() <= searched.max() - t {
+        searched.min() > natural.min() && wider.min() < searched.min()
+    } else {
+        searched.max() < natural.max() && wider.max() > searched.max()
+    };
+    goes_on.then_some(wider)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #43473: the search for a foot goes on past the end it stopped at, by twice its length,
+    /// only while that end can move and the curve runs on there. From [0, 1] stopped at 1 it is
+    /// [-2, 3]; a foot inside stands, and so does one at an end that is the curve's own, or that
+    /// reads as unbounded, which expanding leaves where it is.
+    #[test]
+    fn a_foot_search_widens_only_while_its_end_moves() {
+        use crate::math::{INFINITE_PARAMETER, INFINITE_PARAMETER_SQRT};
+        let line = Extent1d::from_min_max(-INFINITE_PARAMETER, INFINITE_PARAMETER);
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        for t in [0.0, 1.0] {
+            let wider = wider_foot_search(&unit, &line, t).unwrap();
+            assert!(wider.min() == -2.0 && wider.max() == 3.0, "{t}: {wider:?}");
+        }
+        assert!(wider_foot_search(&unit, &line, 0.5).is_none());
+        assert!(wider_foot_search(&unit, &unit, 1.0).is_none());
+        for end in [INFINITE_PARAMETER_SQRT, INFINITE_PARAMETER] {
+            let up = Extent1d::from_min_max(0.0, end);
+            assert!(wider_foot_search(&up, &line, end).is_none(), "{end}");
+            let down = Extent1d::from_min_max(-end, 0.0);
+            assert!(wider_foot_search(&down, &line, -end).is_none(), "-{end}");
+        }
+    }
 
     /// Fork 66b02de (`SplitAndTrimFilletSurface`: `SER( sIvl.Intersect(..) )`): two
     /// intervals that do not meet. Upstream drops the status and trims to an unset
