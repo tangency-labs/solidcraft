@@ -5001,19 +5001,47 @@ impl Session {
     /// timeline comes to the values the joints were captured at: one that has changed since (a
     /// parameter in a table outside the design, say) places them itself.
     fn keep_uncaptured_drives_on_open(&mut self) {
-        if !self.doc.has_capture_position_timeline() || self.uncaptured_joint_count() == 0 {
+        if !self.doc.has_capture_position_timeline() {
             return;
         }
+        let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-9);
         let resolved = self.model.resolved_joints();
-        let as_captured = |j: &solidcraft_doc::joints::Joint| match (&j.captured, resolved.get(&j.id)) {
-            (None, None) => true,
-            (Some(was), Some(now)) => was.len() == now.values.len() && was.iter().zip(&now.values).all(|(a, b)| (a - b).abs() <= 1e-9),
-            _ => false,
-        };
-        let joints = &self.doc.assembly.joints;
-        if joints.iter().filter(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid).all(as_captured) {
-            self.last_capture_state = Some((self.model.resolved_occurrences().clone(), resolved.clone()));
+        let values = solidcraft_doc::joints::joint_values(&self.doc.assembly);
+        let mut driven = false;
+        // Joints that stand at their captured value with an expression that isn't the captured one:
+        // files of older versions keep a typed value there, which holds the joint still.
+        let mut stale = Vec::new();
+        for j in self.doc.assembly.joints.iter().filter(|j| j.kind != solidcraft_doc::joints::JointKind::Rigid) {
+            match (&j.captured, resolved.get(&j.id)) {
+                (None, None) => {}
+                (Some(was), Some(now)) if same(was, &now.values) => {
+                    let dofs = j.kind.dofs().len();
+                    let mut value = values.get(&j.id).unwrap_or(&j.values).clone();
+                    value.resize(dofs, 0.0);
+                    if !same(&value, was) {
+                        driven = true;
+                    } else if (0..dofs).any(|i| j.exprs.value(i) != now.exprs.get(i).and_then(Option::as_deref)) {
+                        stale.push((j.id, now.exprs.clone()));
+                    }
+                }
+                _ => return,
+            }
         }
+        if !driven {
+            return;
+        }
+        let state = (self.model.resolved_occurrences().clone(), resolved.clone());
+        if !stale.is_empty() {
+            let doc = self.doc_mut();
+            for (id, exprs) in stale {
+                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+                    for i in 0..j.kind.dofs().len() {
+                        j.exprs.set_value(i, exprs.get(i).cloned().flatten());
+                    }
+                }
+            }
+        }
+        self.last_capture_state = Some(state);
     }
 
     /// Synchronizes occurrence transforms and joint snapshots from `Model::resolved_occurrences()`

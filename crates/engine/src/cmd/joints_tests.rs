@@ -9914,3 +9914,29 @@ fn a_captured_joint_opens_by_a_timeline_that_changed() {
     assert_eq!(opened.doc.assembly.joints[0].values, vec![8.0]);
     assert_eq!(opened.uncaptured_joint_count(), 0);
 }
+
+/// A typed value that an older file keeps on a joint standing at its captured value is let go on
+/// opening, also beside another joint that was driven on and stays where it is (#44017).
+#[test]
+fn a_driven_joint_opens_beside_one_with_a_typed_value_of_an_older_file() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "C", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [0, 60, 0], "body_name": "CubeC"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "A:1", "b": "C:1", "name": "Other"}));
+    for joint in ["Rail", "Other"] {
+        run(&mut s, "joint.drive", json!({"joint": joint, "value": 3}));
+    }
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    doc.assembly.joints[1].exprs.set_value(0, Some("3 mm".into()));
+    let mut opened = Session::new(doc);
+    let values = |s: &Session| (s.doc.assembly.joints[0].values[0], s.doc.assembly.joints[1].values[0]);
+    assert_eq!(values(&opened), (5.0, 3.0));
+    assert_eq!(opened.doc.assembly.joints[1].exprs.value(0), None);
+    run(&mut opened, "joint.drive", json!({"joint": "Other", "value": 9}));
+    assert_eq!(values(&opened), (5.0, 9.0));
+}
