@@ -459,10 +459,62 @@ fn a_pattern_copy_is_not_moved_on_its_own() {
     assert_eq!((at(&s, seed)[2], at(&s, copy)[2]), (7.0, 7.0));
     run(&mut s, "occurrence.move", json!({"occurrence": seed, "translate": [0, 5, 0]}));
     assert_eq!((at(&s, copy)[0], at(&s, copy)[1]), (30.0, 5.0));
+    // A joint holds a copy only while it is not suppressed.
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "name": "Hold", "a": copy, "b": seed}));
+    run(&mut s, "joint.edit", json!({"joint": "Hold", "suppressed": true}));
+    let params = json!({"occurrence": copy, "translate": [0, 5, 0]});
+    let why = s.execute("occurrence.move", &params).unwrap_err().to_string();
+    assert!(why.contains("is a copy a pattern places"), "{why}");
+    run(&mut s, "joint.delete", json!({"joint": "Hold"}));
     // A placement the pattern didn't make still moves.
     run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [0, 50, 0]}));
     let own = s.doc.occurrences.iter().map(|o| o.id).max().unwrap();
     run(&mut s, "occurrence.move", json!({"occurrence": own, "translate": [0, 5, 0]}));
+}
+
+/// In a two-way pattern a copy is placed from another copy: the refusal names the occurrence that
+/// can be moved, and a copy goes along with it though the copies between are not chosen.
+#[test]
+fn a_copy_of_a_pattern_copy_answers_to_the_original() {
+    let mut s = Session::default();
+    let (_, seed) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let two_ways = json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "dir2": [0, 1, 0], "count2": 2, "spacing2": 30});
+    run(&mut s, "solid.pattern.rectangular", two_ways);
+    let at = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform[3]).unwrap();
+    let far = s.doc.occurrences.iter().map(|o| o.id).find(|&id| (at(&s, id)[0], at(&s, id)[1]) == (30.0, 30.0)).unwrap();
+    let why = s.execute("occurrence.move", &json!({"occurrence": far, "translate": [0, 0, 5]})).unwrap_err().to_string();
+    assert!(why.contains("move Pin:1 instead"), "{why}");
+    let paths = vec![vec![seed], vec![far]];
+    assert_eq!(s.without_carried_copies(paths), vec![vec![seed]]);
+    assert_eq!(s.without_carried_copies(vec![vec![far]]), vec![vec![far]]);
+    run(&mut s, "occurrence.align", json!({"occurrences": [seed, far], "from": [0, 0, 0], "to": [0, 0, 7]}));
+    assert_eq!((at(&s, seed)[2], at(&s, far)[2]), (7.0, 7.0));
+}
+
+/// A copy welded to its seed is dragged with it, so dragging the copy moves it: not refused.
+#[test]
+fn a_pattern_copy_welded_to_its_seed_drags_with_it() {
+    let mut s = Session::default();
+    let (_, seed) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 4, "corner": [0, 0, 0], "body_name": "Lap"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [3, 0, 4], "count1": 2, "spacing1": 5}));
+    let copy = s.doc.occurrences.iter().find(|o| o.id != seed).unwrap().id;
+    let world = s.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &world.body(name).unwrap().body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let other = world.bodies.iter().find(|b| b.name != "Lap").unwrap().name.clone();
+    let line = [face("Lap", [0.0, 0.0, 1.0], [20.0, 10.0, 4.0]), face(&other, [-1.0, 0.0, 0.0], [3.0, 10.0, 6.0])];
+    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 2}, "picks": {"line": line}}));
+    run(&mut s, "occurrence.drag", json!({"occurrence": copy, "at": [0, 0, 0], "point": [0, 5, 0]}));
+    let at = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform[3][1]).unwrap();
+    assert_eq!((at(seed), at(copy)), (5.0, 5.0));
 }
 
 /// A copy of a placement is marked as its source is: a body hidden, locked or drawn see-through

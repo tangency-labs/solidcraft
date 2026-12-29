@@ -1099,7 +1099,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
             let matrix = chained.then(|| matrix_rows(&m));
-            let expanded = expanded_placements(app, &places);
+            let expanded = app.session.without_carried_copies(expanded_placements(app, &places));
             for path in &expanded {
                 let Some(&occurrence) = path.last() else { continue };
                 moved.push(occurrence);

@@ -236,9 +236,12 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(id) = path.last() {
         super::mirror::placed_by_mirror(s, *id, cmd)?;
-        super::placed_by_pattern(s, *id, cmd)?;
     }
     let group = s.drag_group(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    // A copy welded to what it is placed from drags it along, and so moves.
+    if let Some(&id) = path.last() {
+        super::placed_by_pattern(s, id, &group.iter().filter_map(|member| member.last().copied()).collect(), cmd)?;
+    }
     let dragged = s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
     let inverse = mat_inverse(&dragged.parent_world).ok_or_else(|| bad(cmd, "parent frame is singular"))?;
     let local_delta = mat_mul(&mat_mul(&inverse, &world_move), &dragged.parent_world);
