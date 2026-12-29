@@ -1432,6 +1432,10 @@ struct WitnessCheck {
 /// answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
+/// Up to how many points [`Witnesses::refute_whole`] asks against the result's faces before it
+/// compares the volumes.
+const POINTS_ASKED_FIRST: usize = 64;
+
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
@@ -1590,17 +1594,23 @@ impl Witnesses {
             if outside.is_empty() {
                 continue;
             }
-            // Asked before the faces are: two volumes cost far less than hundreds of points
-            // against hundreds of faces. (the operand itself is what the other check is held
-            // against)
+            // (the operand itself is what the other check is held against)
             let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
-            if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
+            let another_volume =
+                || operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against));
+            // Whichever costs less is asked first: two volumes cost far less than hundreds of
+            // points against hundreds of faces, and more than a small body's few points.
+            let volumes_first = outside.len() > POINTS_ASKED_FIRST;
+            if volumes_first && another_volume() {
                 continue;
             }
             // Kept is a point on a face of the result: a right result can have as many faces,
             // edges and vertices as the operand (a ring round a chamfered end), and none of the
             // operand's points outside the other. A read that fails is no evidence.
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
+                if !volumes_first && another_volume() {
+                    continue;
+                }
                 if let Some((at, _)) = outside.get(i) {
                     return Ok(Done::Refused(Error::IntersectionKeptOutside {
                         at: [at.x, at.y, at.z],
