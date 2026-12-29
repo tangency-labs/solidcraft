@@ -3420,8 +3420,14 @@ pub enum FeatureKind {
     TabSlot {
         /// The plates that get tabs.
         tab_plates: Vec<PlatePick>,
+        /// Upstream features whose live created bodies are dynamically resolved as tab plates.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tab_plate_features: Vec<FeatureId>,
         /// The plates that get slots.
         slot_plates: Vec<PlatePick>,
+        /// Upstream features whose live created bodies are dynamically resolved as slot plates.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slot_plate_features: Vec<FeatureId>,
         /// The sheet metal route's inputs (not built yet; see [`SheetPick`]). The plate route
         /// takes `tab_plates` and `slot_plates`; a pair with a sheet metal plate also goes to the
         /// sheet metal route.
@@ -4984,9 +4990,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<FacePick>,
         base: BodyName,
+        // The two reference faces are picked (and named), so the morph follows them (#38548).
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_face: Option<Position>,
         control: BodyName,
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         control_face: Option<Position>,
         #[serde(default)]
@@ -7495,6 +7504,7 @@ impl FeatureKind {
             | FeatureKind::BoundingSolid { body_features, .. }
             | FeatureKind::Stitch { body_features, .. } => !body_features.is_empty(),
             FeatureKind::Thicken { body_features, target_features, .. } => !body_features.is_empty() || !target_features.is_empty(),
+            FeatureKind::TabSlot { tab_plate_features, slot_plate_features, .. } => !tab_plate_features.is_empty() || !slot_plate_features.is_empty(),
             FeatureKind::Extrude { target_features, .. }
             | FeatureKind::Revolve { target_features, .. }
             | FeatureKind::Loft { target_features, .. }
@@ -7543,6 +7553,15 @@ impl FeatureKind {
             FeatureKind::Thicken { body_features, target_features, .. } => {
                 let mut ids = body_features.clone();
                 for id in target_features {
+                    if !ids.contains(id) {
+                        ids.push(*id);
+                    }
+                }
+                ids
+            }
+            FeatureKind::TabSlot { tab_plate_features, slot_plate_features, .. } => {
+                let mut ids = tab_plate_features.clone();
+                for id in slot_plate_features {
                     if !ids.contains(id) {
                         ids.push(*id);
                     }

@@ -1422,6 +1422,61 @@ fn mirror_object_type_switch_back_restores_preselected_feature() {
     assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
 }
 
+/// The last cut crossed two bodies. Only one has a draft, and the spare is hidden.
+/// The shortcut must repeat both steps on the picked plate alone, using the midplane.
+#[test]
+fn mirror_cut_keeps_the_draft_plane_and_picked_body() {
+    let mut h = Harness::new();
+    for body in ["Plate", "Spare"] {
+        h.app.run("solid.box", json!({"length":100,"width":40,"height":10,"corner":[-50,-20,0],"body_name":body})).unwrap();
+    }
+    h.app.run("solid.box", json!({"operation":"cut","length":12,"width":22,"height":14,"corner":[-52,-2,-2],"name":"Notch"})).unwrap();
+    h.app.run("solid.draft", json!({"body":"Plate","faces":[[-45,-2,5]],"angle":20,"neutral":"XY","name":"Side draft"})).unwrap();
+    let plane = h.app.run("construct.plane.offset", json!({"base":"YZ","offset":0,"name":"Mid"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("browser.visibility", json!({"items":["Spare"],"visible":false})).unwrap();
+    let before = h.app.session.model.state();
+    let plate = Sel::Body { name: "Plate".into() };
+    h.app.session.selection = vec![plate.clone(), Sel::Feature { id: plane }];
+    h.app.start("solid.mirror");
+    h.frames_after_preview(8);
+    let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    assert_eq!(commands(&h)["combine"], true);
+    h.step(&json!({"click":{"handle":"dialog:action:mirror_cut"}})).unwrap();
+    h.frames_after_preview(5);
+    let params = commands(&h);
+    assert_eq!(params["plane"], plane.to_string());
+    assert_eq!(params["features"], json!(["Notch", "Side draft"]));
+    assert_eq!(params["participants"], json!(["Plate"]));
+    assert!(params.get("bodies").is_none() && params.get("combine").is_none());
+    let draft = h.app.dialog.as_mut().unwrap().inputs[0].items.pop().unwrap();
+    assert_eq!(commands(&h)["participants"], json!(["Plate"]), "dropping the draft must not cut the hidden spare");
+    let extra = Sel::Feature { id: h.app.session.doc.features[0].id };
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(extra);
+    assert_eq!(commands(&h)["participants"], json!(["Plate"]), "adding a feature must not widen the cut either");
+    let picks = &mut h.app.dialog.as_mut().unwrap().inputs[0].items;
+    let notch = picks.remove(0);
+    assert!(commands(&h).get("participants").is_none(), "an unrelated selection has its own scope");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![notch, draft];
+    mirror_object_type(&mut h, "Bodies");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [plate]);
+    assert!(commands(&h).get("participants").is_none());
+    mirror_object_type(&mut h, "Features");
+    h.frames_after_preview(5);
+    assert_eq!(commands(&h), params);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.step(&json!({"until":{"dialog":null,"features":6}})).unwrap();
+    let after = h.app.session.model.state();
+    assert_eq!(after.bodies.len(), 2);
+    assert!(before.body("Spare").unwrap().body.same(&after.body("Spare").unwrap().body));
+    let solid = &after.body("Plate").unwrap().body;
+    for x in [-45.0, 45.0] {
+        assert_eq!(solid.classify_point(Vec3::new(x, 10.0, 5.0)).unwrap(), solidcraft_engine::kernel::PointClass::Outside);
+        // The drafted wall recedes between these two heights on both sides.
+        assert_eq!(solid.classify_point(Vec3::new(x, -3.0, 2.0)).unwrap(), solidcraft_engine::kernel::PointClass::Inside);
+        assert_eq!(solid.classify_point(Vec3::new(x, -3.0, 8.0)).unwrap(), solidcraft_engine::kernel::PointClass::Outside);
+    }
+}
+
 /// A construction plane picked for Mirror goes to the command by its feature id, and the mirror
 /// keeps that plane (#28984).
 #[test]

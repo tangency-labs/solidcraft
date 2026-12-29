@@ -17,6 +17,15 @@ Copy bodies or features to the other side of a plane: model half of a symmetric 
 | Operation (Bodies only) | New Body keeps the copy as its own body. Join merges it with the original into one body. | Join when you modelled half a part and want one solid. New Body for a left-hand and right-hand pair. |
 | Remove Originals (Bodies with New Body only) | Removes the picked bodies once their copies are made, so only the copies stay. Off at the start. | Turn a right-hand bracket into a left-hand one in a single step. |
 
+#### Repeat a cut on a full-width part
+
+If the mirror plane passes through the body, **Join** can fill a pocket with material from the opposite side.
+The preview shows the joined solid. To keep both pockets, choose **Mirror cut** when the window offers
+the cut you want. Check the features and the target body, then click **OK**. The mirror keeps your plane.
+
+You can also set **Object Type** to **Features** and select the cut in the History.
+If a separate **Draft** tilts a wall of the pocket, select that step too.
+
 #### Try it: model half, mirror the rest
 
 1. Sketch a 2 in × 1.5 in rectangle on the XY plane with one 1.5 in short edge on the Y axis, so the 2 in side runs along X, and Extrude it 0.5 in. This is the right half of a 4 in wide block.

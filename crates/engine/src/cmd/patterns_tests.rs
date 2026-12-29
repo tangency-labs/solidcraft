@@ -362,6 +362,19 @@ fn a_mirror_meets_its_body_when_the_copy_touches_or_overlaps_it() {
     assert_eq!(s.model.state().bodies.len(), 1, "nothing is made");
 }
 
+#[test]
+fn mirror_preview_distinguishes_a_touch_from_a_crossing_in_either_pick_order() {
+    use super::MirrorContact;
+    let mut s = Session::default();
+    for (name, x) in [("Half", 0), ("Whole", -5)] {
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name}));
+    }
+    let contact = |bodies: &[&str]| s.mirror_contact(&json!({"bodies":bodies,"plane":"YZ"})).unwrap();
+    assert_eq!(contact(&["Half"]), Some(MirrorContact::Touching));
+    assert_eq!(contact(&["Half", "Whole"]), Some(MirrorContact::Crossing));
+    assert_eq!(contact(&["Whole", "Half"]), Some(MirrorContact::Crossing));
+}
+
 /// #31221: the Mirror dialog's Join or New Body guess reads the plane as the Mirror builds it. In
 /// an inch design with `w` at 0.2 in, a plane at z `1 - w` is at 20.32 mm, through a block 25 mm
 /// tall: the copy meets it. Read in millimetres it was at -4.08 mm, below the block, apart.
