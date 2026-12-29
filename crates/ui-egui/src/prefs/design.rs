@@ -173,7 +173,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let projections = [Projection::First, Projection::Third];
                     let labels = [tr!(app, "ui.first_angle"), tr!(app, "ui.third_angle")];
                     let mut selected = projections.iter().position(|p| *p == app.preferences.default_projection).unwrap_or(1);
-                    ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() });
+                    let locked = app.policy.locks("default_projection");
+                    crate::policy::row(ui, locked, |ui| {
+                        ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() })
+                    });
                     if let Some(projection) = projections.get(selected) {
                         app.preferences.default_projection = *projection;
                     }
@@ -183,10 +186,18 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // File… picks one.
                 let can_browse = app.services.pick_open.is_some();
                 let mut browse = None;
+                let part_locked = app.policy.locks("part_drawing_template");
+                let assembly_locked = app.policy.locks("assembly_drawing_template");
                 let p = &mut app.preferences;
-                for (label, id, chosen, assembly) in [
-                    ("ui.template_for_new_part_drawings", "pref_part_drawing_template", &mut p.part_drawing_template, false),
-                    ("ui.template_for_new_assembly_drawings", "pref_assembly_drawing_template", &mut p.assembly_drawing_template, true),
+                for (label, id, chosen, assembly, locked) in [
+                    ("ui.template_for_new_part_drawings", "pref_part_drawing_template", &mut p.part_drawing_template, false, part_locked),
+                    (
+                        "ui.template_for_new_assembly_drawings",
+                        "pref_assembly_drawing_template",
+                        &mut p.assembly_drawing_template,
+                        true,
+                        assembly_locked,
+                    ),
                 ] {
                     let file = super::is_template_file(chosen).then(|| chosen.clone());
                     let mut names: Vec<String> = super::templates_for(assembly).into_iter().map(str::to_string).collect();
@@ -199,23 +210,25 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
                     // Choose File… at the right, as the folder rows' Browse; the dropdown fills the rest.
                     ui_kit::row(ui, solidcraft_ui_text::tr_by_id(label), |ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if can_browse {
-                                let response = ui_kit::button(ui, tr!("ui.template_file_choose"), ui_kit::Button::Normal);
-                                crate::scenario::publish_target(&format!("prefs:{id}:choose_file"), response.rect);
-                                if response.clicked() {
-                                    browse = Some(assembly);
+                        crate::policy::row(ui, locked, |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if can_browse {
+                                    let response = ui_kit::button(ui, tr!("ui.template_file_choose"), ui_kit::Button::Normal);
+                                    crate::scenario::publish_target(&format!("prefs:{id}:choose_file"), response.rect);
+                                    if response.clicked() {
+                                        browse = Some(assembly);
+                                    }
                                 }
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let mut selected = names.iter().position(|name| name == chosen).unwrap_or(0);
-                                let response = ui_kit::dropdown(ui, id, &mut selected, &titles);
-                                if let Some(file) = &file {
-                                    response.on_hover_text(file.as_str());
-                                }
-                                if let Some(name) = names.get(selected) {
-                                    chosen.clone_from(name);
-                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let mut selected = names.iter().position(|name| name == chosen).unwrap_or(0);
+                                    let response = ui_kit::dropdown(ui, id, &mut selected, &titles);
+                                    if let Some(file) = &file {
+                                        response.on_hover_text(file.as_str());
+                                    }
+                                    if let Some(name) = names.get(selected) {
+                                        chosen.clone_from(name);
+                                    }
+                                });
                             });
                         });
                     });
@@ -390,7 +403,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let labels = [tr!(app, "ui.weld.standard.iso_a"), tr!(app, "ui.weld.standard.iso_b"), tr!(app, "ui.weld.standard.aws")];
             let mut selected = ids.iter().position(|id| *id == app.preferences.weld_symbol_standard).unwrap_or(0);
             let locked = app.policy.locks("weld_symbol_standard");
-            crate::policy::row(ui, locked, |ui| ui_kit::choice_row(ui, tr!(app, "ui.weld.standard"), "weld_symbol_standard", &mut selected, &labels));
+            ui_kit::row(ui, tr!(app, "ui.weld.standard"), |ui| {
+                crate::policy::row(ui, locked, |ui| ui_kit::dropdown(ui, "weld_symbol_standard", &mut selected, &labels));
+            });
             if let Some(id) = ids.get(selected) {
                 app.preferences.weld_symbol_standard = (*id).into();
             }

@@ -17,6 +17,7 @@
 //! This is not the launcher of `update::managed_by`, which installs and updates a copy.
 
 use crate::SolveApp;
+use solidcraft_engine::geom::cell::Projection;
 use std::collections::BTreeMap;
 
 /// The registry key of the mandatory values, under either hive.
@@ -74,8 +75,13 @@ enum Kind {
     /// A `REG_SZ`: the path of a theme file to follow, as `theme_follow` takes it (at most
     /// [`crate::theme_files::MAX_FOLLOW_PATH`] bytes, no control characters, never empty).
     ThemeFile,
+    /// A `REG_SZ`: a built-in template for the drawings of an assembly (`assembly`) or a part, in
+    /// any case, or the full path of a template file (no control characters).
+    Template { assembly: bool },
 }
 
+/// `DrawingProjection`: the projections a new drawing can start with.
+const PROJECTIONS: &[&str] = &["first", "third"];
 /// `MeshExportFormat`: the formats the Save Mesh dialog offers.
 const MESH_FORMATS: &[&str] = &["stl", "3mf", "3mf-tagged"];
 /// `MeshExportQuality`: how closely an exported mesh follows curved faces.
@@ -122,9 +128,11 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: "AiFeatures", pref: "ai_features", kind: Kind::Switch },
     Lock { policy: "AiPermissions", pref: "ai_permissions", kind: Kind::Permission },
     Lock { policy: "AiToolbarButton", pref: "ai_toolbar_button", kind: Kind::Switch },
+    Lock { policy: "AssemblyDrawingTemplate", pref: "assembly_drawing_template", kind: Kind::Template { assembly: true } },
     Lock { policy: CHECK_FOR_UPDATES, pref: "check_updates", kind: Kind::Switch },
     Lock { policy: "ConnectAiApps", pref: "connect_ai_apps", kind: Kind::Switch },
     Lock { policy: "DefaultUnits", pref: "default_units", kind: Kind::Units },
+    Lock { policy: "DrawingProjection", pref: "default_projection", kind: Kind::Choice(PROJECTIONS) },
     Lock { policy: "DxfDashedHiddenLines", pref: "view_dxf_dashed", kind: Kind::Switch },
     Lock { policy: "DxfOrigin", pref: "view_dxf_zero", kind: Kind::Choice(DXF_ORIGINS) },
     Lock { policy: "DxfTolerance", pref: "view_dxf_tolerance", kind: Kind::Millimetres { min: 0.001, max: 1.0 } },
@@ -133,6 +141,7 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: "Layout", pref: "layout", kind: Kind::Choice(LAYOUTS) },
     Lock { policy: "MeshExportFormat", pref: "save_mesh_format", kind: Kind::Choice(MESH_FORMATS) },
     Lock { policy: "MeshExportQuality", pref: "save_mesh_quality", kind: Kind::Choice(MESH_QUALITIES) },
+    Lock { policy: "PartDrawingTemplate", pref: "part_drawing_template", kind: Kind::Template { assembly: false } },
     Lock { policy: "ReopenDesigns", pref: "reopen_designs", kind: Kind::Switch },
     Lock { policy: "RibbonLabels", pref: "ribbon_labels", kind: Kind::Switch },
     Lock { policy: "SavedModelCompression", pref: "saved_model_compression", kind: Kind::Choice(SAVED_MODEL_COMPRESSIONS) },
@@ -142,6 +151,7 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: "StatusBar", pref: "status_bar", kind: Kind::Switch },
     Lock { policy: "Theme", pref: "theme", kind: Kind::Theme },
     Lock { policy: THEME_FILE, pref: "theme_follow", kind: Kind::ThemeFile },
+    Lock { policy: "WeldSymbolStandard", pref: "weld_symbol_standard", kind: Kind::Choice(solidcraft_engine::doc::weld::SYMBOL_STANDARDS) },
 ];
 
 /// Security and sender controls are mandatory only.
@@ -516,6 +526,15 @@ fn parse(kind: Kind, value: &Value) -> Option<Setting> {
         // Checked before `follow_path` trims, so a newline or tab at either end is refused too.
         (Kind::ThemeFile, Value::Text(text)) if text.chars().any(char::is_control) => None,
         (Kind::ThemeFile, Value::Text(text)) => crate::theme_files::follow_path(text).ok().filter(|path| !path.is_empty()).map(Setting::Text),
+        // As for `ThemeFile`: control characters are refused before trimming.
+        (Kind::Template { .. }, Value::Text(text)) if text.chars().any(char::is_control) => None,
+        (Kind::Template { assembly }, Value::Text(text)) => {
+            let text = text.trim();
+            let built_in = crate::prefs::templates_for(assembly).into_iter().find(|name| name.eq_ignore_ascii_case(text));
+            // A relative path would depend on where SolidCraft was started.
+            let file = || (std::path::Path::new(text).is_absolute() && crate::prefs::is_template_file(text)).then_some(text);
+            built_in.or_else(file).map(|name| Setting::Text(name.into()))
+        }
         _ => None,
     }
 }
@@ -560,11 +579,14 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
         "ai_features" => Setting::Switch(p.ai_features),
         "ai_permissions" => Setting::Text(p.ai_permissions.id().into()),
         "ai_toolbar_button" => Setting::Switch(p.ai_toolbar_button),
+        "assembly_drawing_template" => Setting::Text(p.assembly_drawing_template.clone()),
         "check_updates" => Setting::Switch(p.check_updates),
         "connect_ai_apps" => Setting::Switch(p.connect_ai_apps),
+        "default_projection" => Setting::Text(projection_id(p.default_projection).into()),
         "default_units" => Setting::Text(p.default_units.clone()),
         "language" => Setting::Text(p.language.clone()),
         "layout" => Setting::Text(layout_id(p.layout).into()),
+        "part_drawing_template" => Setting::Text(p.part_drawing_template.clone()),
         "reopen_designs" => Setting::Switch(p.reopen_designs),
         "ribbon_labels" => Setting::Switch(p.ribbon_labels),
         "save_mesh_format" => Setting::Text(p.save_mesh_format.clone()),
@@ -580,6 +602,7 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
         "view_dxf_dashed" => Setting::Switch(p.view_dxf_dashed),
         "view_dxf_tolerance" => Setting::Decimal(p.view_dxf_tolerance),
         "view_dxf_zero" => Setting::Text(p.view_dxf_zero.clone()),
+        "weld_symbol_standard" => Setting::Text(p.weld_symbol_standard.clone()),
         _ => return None,
     })
 }
@@ -596,13 +619,18 @@ fn set(p: &mut crate::prefs::Prefs, pref: &str, setting: &Setting) {
             }
         }
         ("ai_toolbar_button", Setting::Switch(on)) => p.ai_toolbar_button = *on,
+        ("assembly_drawing_template", Setting::Text(name)) => p.assembly_drawing_template.clone_from(name),
         ("check_updates", Setting::Switch(on)) => p.check_updates = *on,
         ("connect_ai_apps", Setting::Switch(on)) => p.connect_ai_apps = *on,
+        ("default_projection", Setting::Text(id)) => {
+            p.default_projection = if id == "first" { Projection::First } else { Projection::Third };
+        }
         ("default_units", Setting::Text(text)) => p.default_units.clone_from(text),
         ("language", Setting::Text(text)) => p.language.clone_from(text),
         ("layout", Setting::Text(text)) => {
             p.layout = if text == "compact" { crate::ui_kit::LayoutMode::Docked } else { crate::ui_kit::LayoutMode::Floating };
         }
+        ("part_drawing_template", Setting::Text(name)) => p.part_drawing_template.clone_from(name),
         ("reopen_designs", Setting::Switch(on)) => p.reopen_designs = *on,
         ("ribbon_labels", Setting::Switch(on)) => p.ribbon_labels = *on,
         ("save_mesh_format", Setting::Text(text)) => p.save_mesh_format.clone_from(text),
@@ -622,7 +650,16 @@ fn set(p: &mut crate::prefs::Prefs, pref: &str, setting: &Setting) {
         ("view_dxf_dashed", Setting::Switch(on)) => p.view_dxf_dashed = *on,
         ("view_dxf_tolerance", Setting::Decimal(mm)) => p.view_dxf_tolerance = *mm,
         ("view_dxf_zero", Setting::Text(text)) => p.view_dxf_zero.clone_from(text),
+        ("weld_symbol_standard", Setting::Text(id)) => p.weld_symbol_standard.clone_from(id),
         _ => {}
+    }
+}
+
+/// The id of `projection`, as `ui.prefs` and the `DrawingProjection` policy name it.
+fn projection_id(projection: Projection) -> &'static str {
+    match projection {
+        Projection::First => "first",
+        Projection::Third => "third",
     }
 }
 
@@ -2207,6 +2244,110 @@ mod tests {
         assert!(h.app.policy.own.is_empty());
         assert_eq!(saved(&h.app)["show_donate_button"], serde_json::json!(false));
         assert!(h.call("ui.prefs", serde_json::json!({"default_units": "cm"}))["ok"].as_bool().unwrap_or_default());
+    }
+
+    #[test]
+    fn a_drawing_template_is_a_built_in_of_its_kind_or_a_full_path_and_anything_else_is_not_set() {
+        for (policy, own, other) in
+            [("PartDrawingTemplate", "iso-a3-part", "iso-a2-assembly"), ("AssemblyDrawingTemplate", "iso-a2-assembly", "iso-a3-part")]
+        {
+            assert_eq!(one(policy, Value::Text(format!(" {} ", own.to_uppercase()))), text(own), "case and spaces do not matter");
+            for name in ["Shop A2.scdwgt", "shop.scdwg", "shop.json"] {
+                let file = std::env::temp_dir().join(name).to_string_lossy().into_owned();
+                assert_eq!(one(policy, Value::Text(file.clone())), text(&file), "read when a drawing is made, so it may be missing here");
+                assert_eq!(one(policy, Value::Text(format!("{file}\n"))), None);
+            }
+            let pdf = std::env::temp_dir().join("shop.pdf").to_string_lossy().into_owned();
+            for hostile in [other.into(), "shop.scdwgt".into(), pdf, String::new(), format!("/{}.scdwgt", "x".repeat(100_000))] {
+                assert_eq!(one(policy, Value::Text(hostile)), None, "{policy}");
+            }
+            assert_eq!(one(policy, Value::Number(1)), None);
+        }
+    }
+
+    /// #40779: a company sets the projection, the templates and the weld symbols new drawings and
+    /// designs start with, as it can the units.
+    #[test]
+    fn drawing_defaults_are_set_by_the_policy_and_keep_the_persons_choice() {
+        use serde_json::json;
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let own = json!({"default_projection": "third", "part_drawing_template": "iso-a4-part", "assembly_drawing_template": "iso-a1-assembly", "weld_symbol_standard": "iso2553_2019_a"});
+        assert_eq!(h.call("ui.prefs", own.clone())["ok"], json!(true));
+        let file = std::env::temp_dir().join("company.scdwgt").to_string_lossy().into_owned();
+        let company = json!({"DrawingProjection": "First", "PartDrawingTemplate": "ISO-A3-part", "AssemblyDrawingTemplate": file, "WeldSymbolStandard": "iso2553_2019_b"});
+        h.app.policy = Policy::from_json(&company.to_string());
+        h.frame();
+        let p = &h.app.preferences;
+        assert_eq!((p.default_projection, p.part_drawing_template.as_str()), (Projection::First, "iso-a3-part"));
+        assert_eq!((p.assembly_drawing_template.as_str(), p.weld_symbol_standard.as_str()), (file.as_str(), "iso2553_2019_b"));
+        for (pref, value) in own.as_object().into_iter().flatten() {
+            assert_eq!(&saved(&h.app)[pref], value, "{pref} is saved as the person chose it");
+        }
+        for (pref, other) in [
+            ("default_projection", "first"),
+            ("part_drawing_template", "iso-a2-part"),
+            ("assembly_drawing_template", "iso-a3-assembly"),
+            ("weld_symbol_standard", "iso2553_2019_b"),
+        ] {
+            let refused = h.call("ui.prefs", json!({ pref: other }));
+            assert_eq!(refused["ok"], json!(false), "{pref}: {refused}");
+        }
+        // Each row is greyed out and says who set it; the other projection can't be clicked.
+        h.call("ui.prefs", json!({"language": "en", "open": "Design"}));
+        for row in ["Projection of new drawings", "Template for new part drawings", "Template for new assembly drawings", "Weld symbol standard"] {
+            h.app.prefs_window.shell.filter = row.into();
+            h.frames(5);
+            assert!(h.widget("Set by your organization").is_some(), "{row} says who set it");
+        }
+        h.app.prefs_window.shell.filter = "Projection of new drawings".into();
+        h.frames(5);
+        assert!(h.step(&json!({"click": "Third angle"})).is_err(), "a greyed-out button can't be clicked");
+        h.frames(2);
+        assert_eq!(h.app.preferences.default_projection, Projection::First);
+        assert_eq!(saved(&h.app)["default_projection"], json!("third"));
+        // Recommended values are only where a person starts.
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(&json!({"Recommended": company}).to_string());
+        h.frame();
+        assert_eq!((h.app.preferences.default_projection, h.app.policy.managed()), (Projection::First, false));
+        assert_eq!(h.call("ui.prefs", json!({"default_projection": "third"}))["ok"], json!(true));
+        h.frame();
+        assert_eq!(h.app.preferences.default_projection, Projection::Third);
+        assert_eq!(h.app.preferences.weld_symbol_standard, "iso2553_2019_b");
+        // Values none of these take are no policy.
+        let policy = Policy::from_json(r#"{"DrawingProjection": "second", "PartDrawingTemplate": "shop.scdwgt", "WeldSymbolStandard": "jis"}"#);
+        assert!(policy.locked().is_empty() && !policy.managed(), "{:?}", policy.locked());
+    }
+
+    /// #40779: a row that asks whether the organization set it looks lockable, so a policy must
+    /// exist for it (the weld standard asked, and none did).
+    #[test]
+    fn every_lock_the_window_asks_for_exists() {
+        // The kit's appearance page asks for these too; no policy sets them yet.
+        const NOT_YET: [&str; 2] = ["color_vision", "ui_scale"];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut folders = vec![src.join("../../ui-kit/src"), src];
+        let mut asked = std::collections::BTreeSet::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap().map(Result::unwrap) {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let code = std::fs::read_to_string(&path).unwrap();
+                    for call in [".locks(\"", ".locked(\""] {
+                        asked.extend(code.split(call).skip(1).filter_map(|rest| rest.split('"').next()).map(str::to_owned));
+                    }
+                }
+            }
+        }
+        assert!(asked.contains("weld_symbol_standard") && asked.contains("default_units"), "{asked:?}");
+        for name in asked.iter().map(String::as_str).filter(|name| !NOT_YET.contains(name)) {
+            // "usage_statistics" is locked by its own value.
+            assert!(name == "usage_statistics" || LOCKS.iter().any(|lock| lock.pref == name), "no policy sets `{name}`");
+        }
     }
 
     #[test]

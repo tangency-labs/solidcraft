@@ -17,6 +17,7 @@
       <definition name="SUPPORTED_SolidCraft_0_51" displayName="$(string.SUPPORTED_SolidCraft_0_51)" />
       <definition name="SUPPORTED_SolidCraft_0_54" displayName="$(string.SUPPORTED_SolidCraft_0_54)" />
       <definition name="SUPPORTED_SolidCraft_0_70" displayName="$(string.SUPPORTED_SolidCraft_0_70)" />
+      <definition name="SUPPORTED_SolidCraft_0_77" displayName="$(string.SUPPORTED_SolidCraft_0_77)" />
     </definitions>
   </supportedOn>
   <categories>
@@ -100,6 +101,61 @@
           <item displayName="$(string.DefaultUnits_ft)">
             <value>
               <string>ft</string>
+            </value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+    <policy name="DrawingProjection" class="Both" displayName="$(string.DrawingProjection)" explainText="$(string.DrawingProjection_Explain)" presentation="$(presentation.DrawingProjection)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_77" />
+      <elements>
+        <enum id="DrawingProjection" valueName="DrawingProjection" required="true">
+          <item displayName="$(string.DrawingProjection_first)">
+            <value>
+              <string>first</string>
+            </value>
+          </item>
+          <item displayName="$(string.DrawingProjection_third)">
+            <value>
+              <string>third</string>
+            </value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+    <policy name="PartDrawingTemplate" class="Both" displayName="$(string.PartDrawingTemplate)" explainText="$(string.PartDrawingTemplate_Explain)" presentation="$(presentation.PartDrawingTemplate)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_77" />
+      <elements>
+        <text id="PartDrawingTemplate" valueName="PartDrawingTemplate" maxLength="4096" required="true" />
+      </elements>
+    </policy>
+    <policy name="AssemblyDrawingTemplate" class="Both" displayName="$(string.AssemblyDrawingTemplate)" explainText="$(string.AssemblyDrawingTemplate_Explain)" presentation="$(presentation.AssemblyDrawingTemplate)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_77" />
+      <elements>
+        <text id="AssemblyDrawingTemplate" valueName="AssemblyDrawingTemplate" maxLength="4096" required="true" />
+      </elements>
+    </policy>
+    <policy name="WeldSymbolStandard" class="Both" displayName="$(string.WeldSymbolStandard)" explainText="$(string.WeldSymbolStandard_Explain)" presentation="$(presentation.WeldSymbolStandard)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_77" />
+      <elements>
+        <enum id="WeldSymbolStandard" valueName="WeldSymbolStandard" required="true">
+          <item displayName="$(string.WeldSymbolStandard_iso2553_2019_a)">
+            <value>
+              <string>iso2553_2019_a</string>
+            </value>
+          </item>
+          <item displayName="$(string.WeldSymbolStandard_iso2553_2019_b)">
+            <value>
+              <string>iso2553_2019_b</string>
+            </value>
+          </item>
+          <item displayName="$(string.WeldSymbolStandard_aws_a2_4_2020)">
+            <value>
+              <string>aws_a2_4_2020</string>
             </value>
           </item>
         </enum>
@@ -681,6 +737,61 @@
           <item displayName="$(string.DefaultUnits_ft)">
             <value>
               <string>ft</string>
+            </value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+    <policy name="RecommendedDrawingProjection" class="Both" displayName="$(string.DrawingProjection)" explainText="$(string.RecommendedDrawingProjection_Explain)" presentation="$(presentation.DrawingProjection)" key="Software\Policies\SolidCraft\Recommended">
+      <parentCategory ref="Recommended" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_77" />
+      <elements>
+        <enum id="DrawingProjection" valueName="DrawingProjection" required="true">
+          <item displayName="$(string.DrawingProjection_first)">
+            <value>
+              <string>first</string>
+            </value>
+          </item>
+          <item displayName="$(string.DrawingProjection_third)">
+            <value>
+              <string>third</string>
+            </value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+    <policy name="RecommendedPartDrawingTemplate" class="Both" displayName="$(string.PartDrawingTemplate)" explainText="$(string.RecommendedPartDrawingTemplate_Explain)" presentation="$(presentation.PartDrawingTemplate)" key="Software\Policies\SolidCraft\Recommended">
+      <parentCategory ref="Recommended" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_77" />
+      <elements>
+        <text id="PartDrawingTemplate" valueName="PartDrawingTemplate" maxLength="4096" required="true" />
+      </elements>
+    </policy>
+    <policy name="RecommendedAssemblyDrawingTemplate" class="Both" displayName="$(string.AssemblyDrawingTemplate)" explainText="$(string.RecommendedAssemblyDrawingTemplate_Explain)" presentation="$(presentation.AssemblyDrawingTemplate)" key="Software\Policies\SolidCraft\Recommended">
+      <parentCategory ref="Recommended" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_77" />
+      <elements>
+        <text id="AssemblyDrawingTemplate" valueName="AssemblyDrawingTemplate" maxLength="4096" required="true" />
+      </elements>
+    </policy>
+    <policy name="RecommendedWeldSymbolStandard" class="Both" displayName="$(string.WeldSymbolStandard)" explainText="$(string.RecommendedWeldSymbolStandard_Explain)" presentation="$(presentation.WeldSymbolStandard)" key="Software\Policies\SolidCraft\Recommended">
+      <parentCategory ref="Recommended" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_77" />
+      <elements>
+        <enum id="WeldSymbolStandard" valueName="WeldSymbolStandard" required="true">
+          <item displayName="$(string.WeldSymbolStandard_iso2553_2019_a)">
+            <value>
+              <string>iso2553_2019_a</string>
+            </value>
+          </item>
+          <item displayName="$(string.WeldSymbolStandard_iso2553_2019_b)">
+            <value>
+              <string>iso2553_2019_b</string>
+            </value>
+          </item>
+          <item displayName="$(string.WeldSymbolStandard_aws_a2_4_2020)">
+            <value>
+              <string>aws_a2_4_2020</string>
             </value>
           </item>
         </enum>

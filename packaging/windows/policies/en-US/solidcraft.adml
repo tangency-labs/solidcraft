@@ -11,6 +11,7 @@
       <string id="SUPPORTED_SolidCraft_0_51">SolidCraft 0.51 or later</string>
       <string id="SUPPORTED_SolidCraft_0_54">SolidCraft 0.54 or later</string>
       <string id="SUPPORTED_SolidCraft_0_70">SolidCraft 0.70 or later</string>
+      <string id="SUPPORTED_SolidCraft_0_77">SolidCraft 0.77 or later</string>
       <string id="CheckForUpdates">Check for updates</string>
       <string id="CheckForUpdates_Explain">Controls whether SolidCraft asks GitHub for the latest release at start and once a day.
 
@@ -69,6 +70,71 @@ The change applies the next time SolidCraft starts.</string>
       <string id="DefaultUnits_m">Meters (m)</string>
       <string id="DefaultUnits_in">Inches (in)</string>
       <string id="DefaultUnits_ft">Feet (ft)</string>
+      <string id="DrawingProjection">Projection of new drawings</string>
+      <string id="DrawingProjection_Explain">Whether a new drawing starts in first or third angle projection (Preferences, Design, Projection of new drawings). Drawings that already exist keep theirs.
+
+Enabled: the value chosen here is used, and people cannot change the preference.
+
+Disabled or Not configured: each person chooses in Preferences.
+
+In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedDrawingProjection_Explain">Whether a new drawing starts in first or third angle projection (Preferences, Design, Projection of new drawings). Drawings that already exist keep theirs.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
+      <string id="DrawingProjection_first">First angle</string>
+      <string id="DrawingProjection_third">Third angle</string>
+      <string id="PartDrawingTemplate">Template for new part drawings</string>
+      <string id="PartDrawingTemplate_Explain">The template a new drawing of a part starts from (Preferences, Design, Template for new part drawings). Drawings that already exist keep theirs.
+
+Enabled: enter the name of a built-in template, for example iso-a3-part, or the full path of a template file (.scdwgt, .scdwg or .json), for example C:\ProgramData\ACME\part.scdwgt or a file on a network share. Keep the file where people cannot change it. If it cannot be read, New Drawing says so. Any other text counts as not configured. People cannot change the preference.
+
+Disabled or Not configured: each person chooses in Preferences.
+
+In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedPartDrawingTemplate_Explain">The template a new drawing of a part starts from (Preferences, Design, Template for new part drawings). Drawings that already exist keep theirs.
+
+Enabled: enter the name of a built-in template, for example iso-a3-part, or the full path of a template file (.scdwgt, .scdwg or .json), for example C:\ProgramData\ACME\part.scdwgt or a file on a network share. Keep the file where people cannot change it. If it cannot be read, New Drawing says so. Any other text counts as not configured. It is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
+      <string id="AssemblyDrawingTemplate">Template for new assembly drawings</string>
+      <string id="AssemblyDrawingTemplate_Explain">The template a new drawing of an assembly starts from (Preferences, Design, Template for new assembly drawings). Drawings that already exist keep theirs.
+
+Enabled: enter the name of a built-in template, for example iso-a2-assembly, or the full path of a template file (.scdwgt, .scdwg or .json), for example C:\ProgramData\ACME\assembly.scdwgt or a file on a network share. Keep the file where people cannot change it. If it cannot be read, New Drawing says so. Any other text counts as not configured. People cannot change the preference.
+
+Disabled or Not configured: each person chooses in Preferences.
+
+In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedAssemblyDrawingTemplate_Explain">The template a new drawing of an assembly starts from (Preferences, Design, Template for new assembly drawings). Drawings that already exist keep theirs.
+
+Enabled: enter the name of a built-in template, for example iso-a2-assembly, or the full path of a template file (.scdwgt, .scdwg or .json), for example C:\ProgramData\ACME\assembly.scdwgt or a file on a network share. Keep the file where people cannot change it. If it cannot be read, New Drawing says so. Any other text counts as not configured. It is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
+      <string id="WeldSymbolStandard">Weld symbol standard</string>
+      <string id="WeldSymbolStandard_Explain">The standard new weld symbols follow (Preferences, Design, Weld symbol standard). Welds that already exist keep theirs.
+
+Enabled: the value chosen here is used, and people cannot change the preference.
+
+Disabled or Not configured: each person chooses in Preferences.
+
+In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedWeldSymbolStandard_Explain">The standard new weld symbols follow (Preferences, Design, Weld symbol standard). Welds that already exist keep theirs.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
+      <string id="WeldSymbolStandard_iso2553_2019_a">ISO 2553 A</string>
+      <string id="WeldSymbolStandard_iso2553_2019_b">ISO 2553 B</string>
+      <string id="WeldSymbolStandard_aws_a2_4_2020">AWS A2.4</string>
       <string id="Language">Interface language</string>
       <string id="Language_Explain">The language of SolidCraft's interface (Preferences, General, Language).
 
@@ -527,6 +593,22 @@ The change applies the next time SolidCraft starts.</string>
       </presentation>
       <presentation id="DefaultUnits">
         <dropdownList refId="DefaultUnits" noSort="true" defaultItem="0">Units of new designs:</dropdownList>
+      </presentation>
+      <presentation id="DrawingProjection">
+        <dropdownList refId="DrawingProjection" noSort="true" defaultItem="1">Projection of new drawings:</dropdownList>
+      </presentation>
+      <presentation id="PartDrawingTemplate">
+        <textBox refId="PartDrawingTemplate">
+          <label>Template name or file path:</label>
+        </textBox>
+      </presentation>
+      <presentation id="AssemblyDrawingTemplate">
+        <textBox refId="AssemblyDrawingTemplate">
+          <label>Template name or file path:</label>
+        </textBox>
+      </presentation>
+      <presentation id="WeldSymbolStandard">
+        <dropdownList refId="WeldSymbolStandard" noSort="true" defaultItem="0">Weld symbol standard:</dropdownList>
       </presentation>
       <presentation id="Language">
         <textBox refId="Language">

@@ -28,6 +28,10 @@ can run it. People without administrator rights can install it just for themselv
 | Organization name | `OrganizationName` | `REG_SZ` | The name shown as **Managed by** and the name, up to 64 characters on one line. It changes no setting. |
 | Update feed | `UpdateFeedUrl` | `REG_SZ` | An `https://` address, up to 2048 characters on one line, that SolidCraft asks for the latest release instead of GitHub. See [Your own update feed](#your-own-update-feed). An address that is not https, has a user name or password, or is too long counts as not configured. SolidCraft 0.54 or later. |
 | Units of new designs | `DefaultUnits` | `REG_SZ` | `mm`, `cm`, `m`, `in` or `ft` (Preferences, Design). Designs that already exist keep their units. SolidCraft 0.46 or later. |
+| Projection of new drawings | `DrawingProjection` | `REG_SZ` | `first` or `third`: the projection a new drawing starts with (Preferences, Design). Drawings that already exist keep theirs. SolidCraft 0.77 or later. |
+| Template for new part drawings | `PartDrawingTemplate` | `REG_SZ` | the name of a built-in template for parts, such as `iso-a3-part`, or the full path of a template file (`.scdwgt`, `.scdwg` or `.json`), up to 4096 characters on one line (Preferences, Design). New Drawing says so when the file cannot be read. SolidCraft 0.77 or later. |
+| Template for new assembly drawings | `AssemblyDrawingTemplate` | `REG_SZ` | the same for the drawings of an assembly, such as `iso-a2-assembly`. SolidCraft 0.77 or later. |
+| Weld symbol standard | `WeldSymbolStandard` | `REG_SZ` | `iso2553_2019_a`, `iso2553_2019_b` or `aws_a2_4_2020`: the standard new weld symbols follow (Preferences, Design). Welds that already exist keep theirs. SolidCraft 0.77 or later. |
 | Interface font | `InterfaceFont` | `REG_SZ` | the name of a font family installed on the computer, such as `Segoe UI`: the interface font, which people cannot change or replace with a font file; a family the computer does not have leaves the built-in font showing, and a file path counts as not configured. SolidCraft 0.51 or later. |
 | Interface language | `Language` | `REG_SZ` | `system` to follow the operating system, or the code of a language SolidCraft has, such as `en`, `de`, `fr`, `pt-BR` or `zh-TW` (Preferences, General, Language lists them). SolidCraft 0.46 or later. |
 | Reopen designs at start | `ReopenDesigns` | `REG_DWORD` | `1`: reopens the designs that were open when SolidCraft closed. `0`: does not, for example on shared computers. SolidCraft 0.46 or later. |
@@ -76,7 +80,7 @@ then the built-in default. Existing saved preference keys count as personal choi
 choices equal to the built-in default. Untouched defaults are omitted when saving so later
 recommendations can apply. Recommended never locks a control.
 
-Interface, units, startup, theme, export, compression, and slicer preferences can be recommended.
+Interface, units, drawing, weld symbol, startup, theme, export, compression, and slicer preferences can be recommended.
 AI, agent permissions and connections, update controls, telemetry, reports, EasyPrint restrictions,
 log location, organization identity, and settings profiles remain mandatory-only. Recommended
 values for those keys have no effect.
