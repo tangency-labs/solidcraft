@@ -1329,9 +1329,10 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
 /// so no other knot moves. A corner beside a knot leaves a narrow patch there, or none.
 ///
 /// The cut is made at parameters 2^80 times as large, or by the largest power of two under that
-/// which leaves every difference of two knots finite (a half for the largest), because the span search
+/// which leaves every difference of two knots finite (a half for the largest), each direction by its
+/// own, so that large parameters in one leave narrow spans of the other apart. The span search
 /// ([`KnotVector::find_span`]) takes two knots within 1e-12 of each other at an end for one:
-/// there that reaches 1e-36 of the surface's own parameters. A power of two changes no digit of a
+/// at 2^80 that reaches 1e-36 of the surface's own parameters. A power of two changes no digit of a
 /// knot or of a ratio of knots' differences, so where no corner lies beside a knot this is
 /// [`extract_patch`] bit for bit.
 ///
@@ -1341,39 +1342,39 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
 pub fn extract_patch_unsnapped(sur: &Surface, rect: Rectangle) -> Result<Surface> {
     const OP: &str = "nurbs::srf_tool::p1::extract_patch_unsnapped";
     const SCALE: f64 = 1_208_925_819_614_629_174_706_176.0; // 2^80
-    let scale = |s: &mut Surface, by: f64| {
+    let scale = |s: &mut Surface, by_u: f64, by_v: f64| {
         for knot in s.u_knots_mut() {
-            *knot *= by;
+            *knot *= by_u;
         }
         for knot in s.v_knots_mut() {
-            *knot *= by;
+            *knot *= by_v;
         }
     };
-    let corners = [rect.ul, rect.ur, rect.vb, rect.vt];
-    let parameters = || {
-        [sur.u_knots(), sur.v_knots(), &corners]
-            .into_iter()
-            .flatten()
+    let factor = |knots: &[f64], corners: [f64; 2]| {
+        let parameters = || knots.iter().chain(&corners);
+        if parameters().any(|knot| !knot.is_finite()) {
+            return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+        }
+        let largest = parameters().fold(0.0_f64, |most, knot| most.max(knot.abs()));
+        // (a half is enough for any finite knot, so this ends)
+        let mut by = SCALE;
+        while !(2.0 * (largest * by)).is_finite() {
+            by *= 0.5;
+        }
+        Ok(by)
     };
-    if parameters().any(|knot| !knot.is_finite()) {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
-    }
-    let largest = parameters().fold(0.0_f64, |most, knot| most.max(knot.abs()));
-    // (a half is enough for any finite knot, so this ends)
-    let mut by = SCALE;
-    while !(2.0 * (largest * by)).is_finite() {
-        by *= 0.5;
-    }
+    let by_u = factor(sur.u_knots(), [rect.ul, rect.ur])?;
+    let by_v = factor(sur.v_knots(), [rect.vb, rect.vt])?;
     let mut large = sur.clone();
-    scale(&mut large, by);
+    scale(&mut large, by_u, by_v);
     let rect = Rectangle {
-        ul: rect.ul * by,
-        ur: rect.ur * by,
-        vb: rect.vb * by,
-        vt: rect.vt * by,
+        ul: rect.ul * by_u,
+        ur: rect.ur * by_u,
+        vb: rect.vb * by_v,
+        vt: rect.vt * by_v,
     };
     let mut patch = patch_over(&large, rect, false)?;
-    scale(&mut patch, 1.0 / by);
+    scale(&mut patch, 1.0 / by_u, 1.0 / by_v);
     Ok(patch)
 }
 
@@ -1786,6 +1787,24 @@ mod tests {
             let (a, b) = (part.cpt(0, 0).unwrap(), part.cpt(1, 1).unwrap());
             assert_eq!((a.x, a.y, b.x, b.y), (0.5, 0.5, 1.0, 1.0));
         }
+        // and beside such knots in one direction, a narrow span of the other is kept
+        let (most, narrow) = (f64::MAX, 1.5e-12);
+        let net = (0..2)
+            .map(|i| {
+                [0.0, 100.0, 101.0]
+                    .map(|y| CPoint::new(f64::from(i), y, 0.0, NOW))
+                    .to_vec()
+            })
+            .collect();
+        let (u, v) = (
+            vec![-most, -most, most, most],
+            vec![0.0, 0.0, narrow, 1.0, 1.0],
+        );
+        let long = Surface::new(net, 1, 1, u, v.clone()).unwrap();
+        let part = extract_patch_unsnapped(&long, Rectangle::new(-most, most, 0.0, 1.0)).unwrap();
+        assert_eq!(part.v_knots(), v);
+        assert_eq!(part.cpts(), long.cpts());
+
         let endless = Rectangle::new(0.0, f64::INFINITY, 0.0, 1.0);
         assert!(extract_patch_unsnapped(&square(0.0, 1.0), endless).is_err());
     }

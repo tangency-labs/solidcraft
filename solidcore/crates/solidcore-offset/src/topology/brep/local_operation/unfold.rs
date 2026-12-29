@@ -34,6 +34,10 @@ use crate::topology::{Brep, FaceId};
 const HALVINGS: usize = 2;
 /// How many times a trim curve's piece is halved at most to tell the spans it enters.
 const TRIM_HALVINGS: usize = 14;
+/// How many spans are looked at between two polls of the cancel token.
+const SPANS_A_POLL: usize = 64;
+
+const OP: &str = "topology::brep::local_operation::unfold::unfold_unused";
 
 /// Unfolds what is unused of each face's surface that fails its check, and leaves every other
 /// face, and one it does not cure, as it is. Returns how many faces it cured. No point of any
@@ -169,6 +173,10 @@ impl Spans {
             let mut piece = vec![start];
             let mut at = 0;
             while let Some(&(i, j)) = piece.get(at) {
+                // (a poll is a unit of an operation's work, a span far less)
+                if at % SPANS_A_POLL == 0 {
+                    k.check_cancelled(OP)?;
+                }
                 at += 1;
                 for next in [
                     (i.wrapping_sub(1), j),
@@ -231,6 +239,7 @@ fn enter(
     halvings: usize,
     entered: &mut BTreeSet<(usize, usize)>,
 ) -> Result<bool> {
+    k.check_cancelled(OP)?;
     let Some(bx) = trim.certified_bounding_box(k, piece)? else {
         return Ok(false);
     };
@@ -374,6 +383,33 @@ mod tests {
     use crate::nurbs::srf_basic::Surface as Nurb;
     use crate::primitive::api_primitives::create_box;
     use crate::topology::face::p3 as face3;
+
+    /// The search for the spans a trim enters stops at a cancel.
+    #[test]
+    fn a_cancel_stops_the_search_for_the_spans_a_trim_enters() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, crate::math::Point3::ZERO, 4.0, 3.0, 2.0).unwrap();
+        let f = bp1::faces(&b, None).unwrap()[0];
+        face3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+        let lu = face4::upward_loopuses(&b, f, false, None).unwrap()[0];
+        let edgeuse = eu::loopuse_edgeuses(&b, lu).unwrap()[0];
+        let trim = eu::uv_trim_curve(&b, edgeuse).unwrap().0.unwrap();
+        let spans = [vec![-100.0, 100.0], vec![-100.0, 100.0]];
+        let marked = |k: &Kernel| {
+            let mut entered = BTreeSet::new();
+            let all = trim.natural_interval();
+            enter(k, trim, &all, &spans, TRIM_HALVINGS, &mut entered).map(|_| entered)
+        };
+        assert_eq!(marked(&k).unwrap(), BTreeSet::from([(0, 0)]));
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let stopped = marked(&k);
+        assert!(matches!(
+            stopped,
+            Err(crate::error::SolidError::Cancelled { .. })
+        ));
+    }
 
     /// The top of a box on a net that is the top's plane over the face and doubles back past it is
     /// laid out flat there. What the face uses stays bit for bit, two knots nearer each other than

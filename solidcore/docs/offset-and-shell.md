@@ -1017,8 +1017,10 @@ line that has left those heights cannot come back to them. Unproved, the refusal
 face. The face is sound and the check of its whole net is not, so the body was refused. After such a
 refusal the control points that no part of the face depends on are laid out again
 (`local_operation/unfold.rs`), and curves that turn too sharply are made again by the certified heal
-(`heal/curve_cusps.rs`), within the tolerances the body has. The body is then judged again by the
-same gate. No point of a face moves, and a body that passes at first is left alone.
+(`heal/curve_cusps.rs`), each within its edge's tolerance, or within the certified gap it had from
+its edge before where that is larger. The body is then judged again by the same gate. Laying a net
+out again moves no point of a face; a trim made again can move the face's boundary within that
+limit. A body that passes at first is left alone.
 
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
 slot, touches its walls along their common edges, so those edges cannot be found again as

@@ -92,6 +92,9 @@ const ONE_WAY_BOXES: usize = 1024;
 /// between two curved outlines, bent both ways, takes some 100,000 of them, about two seconds.
 const NEAR_BOXES: usize = 1 << 17;
 
+/// How many of those boxes are looked at between two polls of the cancel token: about a millisecond.
+const BOXES_A_POLL: usize = 64;
+
 /// The most pieces [`rows_coincide`] proves two boundary rows one over before it gives up.
 const ROW_PIECES: usize = 4096;
 
@@ -1617,8 +1620,8 @@ impl Net {
     /// # Errors
     ///
     /// A cancel.
-    pub(super) fn runs_one_way(&self, normal: Vec3) -> Result<bool> {
-        self.passes_one_way(normal, None)
+    pub(super) fn runs_one_way(&self, k: &Kernel, normal: Vec3) -> Result<bool> {
+        self.passes_one_way(k, normal, None)
     }
 
     /// Whether each of the net's lines in one of its parameter directions is proved to rise, or each
@@ -1638,7 +1641,12 @@ impl Net {
     ///
     /// A cancel.
     #[allow(clippy::many_single_char_names)] // a box of the parameters and its middle
-    pub(super) fn passes_one_way(&self, normal: Vec3, near: Option<(Vec3, f64)>) -> Result<bool> {
+    pub(super) fn passes_one_way(
+        &self,
+        k: &Kernel,
+        normal: Vec3,
+        near: Option<(Vec3, f64)>,
+    ) -> Result<bool> {
         let [(u0, u1), (v0, v1)] = self.range;
         // (heights are measured along `normal` as it is, of any length)
         let near = near.map(|(on, within)| (on, round_up(within * length_bound(point(normal)))));
@@ -1654,6 +1662,10 @@ impl Net {
                 let Some([a, b, c, d]) = boxes.pop() else {
                     break true;
                 };
+                // (a poll is a unit of an operation's work, a box far less)
+                if seen % BOXES_A_POLL == 0 {
+                    k.check_cancelled(super::LOCAL_OP)?;
+                }
                 seen += 1;
                 let (u, v) = (0.5 * (a + b), 0.5 * (c + d));
                 let Some((about, su, sv)) = self.at(u, v)? else {
@@ -5169,7 +5181,7 @@ mod tests {
         };
         let passes = |wall: &Net, within: f64| {
             let turned = [Vec3::Z, Vec3::Z * -3.0].map(|normal| {
-                wall.passes_one_way(normal, Some((Vec3::new(7.0, 7.0, 0.0), within)))
+                wall.passes_one_way(&k, normal, Some((Vec3::new(7.0, 7.0, 0.0), within)))
                     .unwrap()
             });
             assert_eq!(turned[0], turned[1]);
@@ -5177,16 +5189,23 @@ mod tests {
         };
         // up to 18 by the middle, where it dips by less than 1
         let dips = wall([-5.0, 40.0, 0.0, 30.0]);
-        assert!(!dips.runs_one_way(Vec3::Z).unwrap());
+        assert!(!dips.runs_one_way(&k, Vec3::Z).unwrap());
         assert!(passes(&dips, 2.0) && passes(&dips, 10.0));
         assert!(!passes(&dips, 20.0));
 
         let rises = wall([-5.0, 5.0, 15.0, 20.0]);
-        assert!(rises.runs_one_way(Vec3::Z).unwrap() && passes(&rises, 2.0));
+        assert!(rises.runs_one_way(&k, Vec3::Z).unwrap() && passes(&rises, 2.0));
         assert!(!passes(&wall([-5.0, 5.0, 15.0, 10.0]), 2.0));
 
         let crest = wall([0.0, -0.4, 7.0, -10.0]);
         assert!(!passes(&crest, 0.9) && !passes(&crest, 0.1));
+
+        let mut stopped = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        stopped.set_cancel_token(token);
+        let found = rises.runs_one_way(&stopped, Vec3::Z);
+        assert!(matches!(found, Err(SolidError::Cancelled { .. })));
     }
 
     /// The plane x = `x` as a bilinear net over y in [−5, 5], z in [−5, 5].

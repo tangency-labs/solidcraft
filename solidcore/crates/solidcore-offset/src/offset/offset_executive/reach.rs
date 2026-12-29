@@ -1212,7 +1212,7 @@ fn cut_back(
     if torus {
         return Ok(false);
     }
-    held.map_or(Ok(false), |held| held.runs_one_way(normal))
+    held.map_or(Ok(false), |held| held.runs_one_way(k, normal))
 }
 
 /// Whether the torus of the second of `faces` stands past the flat first one at their edge `e`,
@@ -7483,7 +7483,7 @@ pub fn local_extension_reach_across(
                             }
                             None => None,
                         };
-                        if n.passes_one_way(plane.raw, near)? {
+                        if n.passes_one_way(k, plane.raw, near)? {
                             bounds.forget(e, pair);
                             found = met(true, bounds);
                         }
