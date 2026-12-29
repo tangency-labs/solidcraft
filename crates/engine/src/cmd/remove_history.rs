@@ -85,10 +85,11 @@ pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
     freeze_step(s, body).map(|(frozen, _)| frozen)
 }
 
-/// [`freeze`] for a copy that must hold the body exactly (a package without history): a flawed
-/// body STEP does not bring back as it is (an imported open body, #37071), or whose shape the
-/// kernel cannot measure to tell, is kept as records that say what is wrong with it, as a linked
-/// design's is.
+/// [`freeze`] for a copy that must hold the body exactly (a package without history, a body whose
+/// history is removed): a flawed body STEP does not bring back as it is (an imported open body,
+/// #37071), or whose shape the kernel cannot measure to tell, is kept as records that say what is
+/// wrong with it, as a linked design's is. That the STEP text reads is not enough: of a solid with
+/// a face it does not take, scx brings in the other faces.
 pub(super) fn freeze_exact(s: &Session, body: &ModelBody) -> Result<Frozen> {
     if let Some(payload) = try_freeze_native(body) {
         return Ok(as_records(s, body, payload));
@@ -163,7 +164,8 @@ const SAVED_GAP: f64 = 0.01;
 /// gap: it is frozen as its own record with the gap stated as the edge's tolerance, where that
 /// comes back as it was saved and passes the check. Only a closed body is, and only opening a saved design asks for it.
 /// One whose STEP text is no single body, as of a body in two pieces that fails a check
-/// (#40692), is frozen as its own record where that comes back as it was saved: it is what the
+/// (#40692), or reads as another body, as of a solid with a face scx does not take (the others come
+/// in), is frozen as its own record where that comes back as it was saved: it is what the
 /// design was saved with, and the choice left is to show another body in its place.
 pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let frozen = freeze(s, body);
@@ -174,7 +176,7 @@ pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
         }
         Err(_) => false,
     };
-    if back || body.body.is_surface() {
+    if back {
         return frozen;
     }
     let stated = || {
@@ -189,13 +191,16 @@ pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
         kept.then_some(records)
     };
     let as_it_is = || {
-        let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
+        // A closed surface body as the surface it is, as [`try_freeze_native`] keeps it.
+        let as_shown = body.exchange_body().ok()?;
+        let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &as_shown, issues: Vec::new() };
         let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
         let read = solidcraft_kernel::records_import(&records).ok()?;
         let kept = read.warnings.is_empty() && matches!(read.bodies.as_slice(), [read] if comes_back(body, &read.body));
         kept.then_some(records)
     };
-    let Some(records) = stated().or_else(|| if frozen.is_err() { as_it_is() } else { None }) else { return frozen };
+    let with_its_gaps = if body.body.is_surface() { None } else { stated() };
+    let Some(records) = with_its_gaps.or_else(as_it_is) else { return frozen };
     Ok(Frozen {
         payload: FrozenPayload::Records(records),
         faces: (0..body.body.face_count()).map(Some).collect(),
@@ -470,7 +475,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // The body as the last feature that built it left it: anything after that changed none of its
     // geometry.
     let at_last = s.model.result(last).and_then(|r| r.state.body(&name).cloned()).ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
-    let frozen = freeze(s, &at_last)?;
+    let frozen = freeze_exact(s, &at_last)?;
     let looks: Vec<LookPieces> = s.doc.face_look_pieces(&at_last);
     // The other bodies as they are, each measured only if a trial gives back a different body
     // for it ([`trial`]): measuring every body of a large design was most of the command's time.
