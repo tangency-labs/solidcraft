@@ -257,6 +257,50 @@ fn an_odd_order_crossing_cuts_and_an_even_order_contact_leaves_no_edge() {
     }
 }
 
+/// A row of half pipes of radius 1 along x, each resting on z = 0, with one V in their place
+/// from x = 2 `v` that reaches z = -1.
+fn row_of_pipes_with_a_v(count: u32, v: u32, height: f64) -> Body {
+    let mut profile = Vec::new();
+    for i in 0..count {
+        let x = f64::from(2 * i);
+        if i == v {
+            let low = [x + 1.0, 0.0, -1.0];
+            profile.push(line([x, 0.0, 1.0], low));
+            profile.push(line(low, [x + 2.0, 0.0, 1.0]));
+        } else {
+            profile.push(Curve::Arc {
+                center: [x + 1.0, 0.0, 1.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 1.0,
+                start: -PI,
+                end: 0.0,
+            });
+        }
+    }
+    let up = [0.0, 1.0, 0.0];
+    extrude(&profile, up, height, 0.0, DraftCorner::Round, false).unwrap()
+}
+
+#[test]
+fn a_tool_of_many_faces_cuts_only_where_one_of_them_crosses() {
+    // The V falls 2 over 1, so it crosses z = 0 at x = 10.5 and 11.5. The eleven half pipes only
+    // touch, at x = 1, 3 ... 9, 13 ... 23, and leave no edge.
+    let flat = planar_faces(&polygon(&[
+        [0.5, 0.0, 0.0],
+        [23.5, 0.0, 0.0],
+        [23.5, 10.0, 0.0],
+        [0.5, 10.0, 0.0],
+    ]))
+    .unwrap();
+    let row = row_of_pipes_with_a_v(12, 5, 10.0);
+    for (x, want) in [(2.0, 100.0), (11.0, 10.0), (20.0, 120.0)] {
+        let kept = trim_sheet(&flat, &row, &[[x, 5.0, 0.0]]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-6, "{x}: {}", area(&kept));
+        assert_eq!(kept.counts().unwrap(), [1, 4, 4], "{x}");
+    }
+}
+
 #[test]
 fn shallow_crossing_planes_keep_their_partition() {
     let (flat, _, _) = flat_and_pipe(5.0, 8.0, 10.0, false, 0.0);

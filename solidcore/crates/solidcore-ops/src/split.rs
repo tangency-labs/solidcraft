@@ -29,7 +29,7 @@ use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepFaceServices;
-use solidcore::query::continuity::{edge_partition, EdgePartition};
+use solidcore::query::continuity::{edge_partition, partition_reach, EdgePartition};
 use solidcore::query::face::p1::calculate_bounding_box;
 use solidcore::query::plane_touch;
 use solidcore::query::tool_reach::{sides_meeting, sides_to_continue, Target};
@@ -216,14 +216,21 @@ pub(crate) fn remove_partition_contacts(
     keep_face: Option<FaceId>,
 ) -> solidcore::Result<Vec<EdgeId>> {
     let mut contacts = Vec::new();
+    // A tool of many faces has only a few near each edge: their boxes leave out the rest.
+    let mut reaches = Vec::new();
+    if !new_edges.is_empty() {
+        for (surface, domain) in tools {
+            reaches.push(partition_reach(k, surface, domain)?);
+        }
+    }
     for &e in new_edges {
         if contacts.contains(&e) {
             continue;
         }
         let mut contact = false;
         let mut keep = false;
-        for (surface, domain) in tools {
-            match edge_partition(k, b, e, surface, domain)? {
+        for ((surface, domain), reach) in tools.iter().zip(&reaches) {
+            match edge_partition(k, b, e, surface, domain, reach.as_ref())? {
                 EdgePartition::Contact => contact = true,
                 EdgePartition::Away => {}
                 EdgePartition::Cut | EdgePartition::Undecided => {

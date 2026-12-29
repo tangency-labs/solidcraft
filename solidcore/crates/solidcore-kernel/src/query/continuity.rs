@@ -42,6 +42,7 @@ use crate::eval::normal_section::normal_section;
 use crate::eval::{Partials, MAX_PARTIAL_ORDER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -58,7 +59,7 @@ use crate::query::api_queries::face_classify_uv;
 use crate::query::brep as qbrep;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
@@ -255,6 +256,34 @@ pub enum EdgePartition {
     Undecided,
 }
 
+/// A box that provably holds the part of `cutter` over `domain`, or `None` where none is known:
+/// a plane's from its corners, any other surface's [`Surface::certified_bounding_box`].
+/// [`edge_partition`] needs no drop for a point this box shows to be off the cutter.
+///
+/// # Errors
+/// A cancellation or an exhausted kernel work budget. After any other failure no box is known.
+pub fn partition_reach(
+    k: &Kernel,
+    cutter: &Surface,
+    domain: &Extent2d,
+) -> Result<Option<Extent3d>> {
+    let read = || {
+        if !matches!(cutter.kind(), SurfaceKind::Plane(_)) {
+            return cutter.certified_bounding_box(k, domain);
+        }
+        let mut reach = Extent3d::new();
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            reach.add_point(cutter.evaluate_point(k, domain.evaluate(u, v))?);
+        }
+        Ok(Some(reach))
+    };
+    match read() {
+        Err(err) if err.is_cancelled() => Err(err),
+        Err(_) => Ok(None),
+        reach => reach,
+    }
+}
+
 /// Whether a new edge partitions its target across `cutter`. The target has already been
 /// imprinted: its two faces beside the edge contain no further cutter crossings. Read their
 /// sides with the same exact-surface drops as [`point_side`], stepping into each face until
@@ -266,6 +295,9 @@ pub enum EdgePartition {
 /// an unsuccessful query or an exhausted step budget leaves the edge undecided. The samples
 /// rely on the imprint's partition, rather than certifying an arbitrary unsplit curve.
 ///
+/// `reach` is the cutter's [`partition_reach`], worked out once for all edges. A station it
+/// shows to lie farther than the tolerance from the cutter is off it without a drop.
+///
 /// # Errors
 /// A cancellation or an exhausted kernel work budget. Other query failures are undecided.
 pub fn edge_partition(
@@ -274,9 +306,10 @@ pub fn edge_partition(
     e: EdgeId,
     cutter: &Surface,
     domain: &Extent2d,
+    reach: Option<&Extent3d>,
 ) -> Result<EdgePartition> {
     k.check_cancelled(OP)?;
-    match edge_partition_read(k, b, e, cutter, domain) {
+    match edge_partition_read(k, b, e, cutter, domain, reach) {
         Err(err) if err.is_cancelled() => Err(err),
         Err(_) => Ok(EdgePartition::Undecided),
         answer => answer,
@@ -289,6 +322,7 @@ fn edge_partition_read(
     e: EdgeId,
     cutter: &Surface,
     domain: &Extent2d,
+    reach: Option<&Extent3d>,
 ) -> Result<EdgePartition> {
     let Some(first) = edge::primary_edgeuse(b, e)? else {
         return Ok(EdgePartition::Undecided);
@@ -320,6 +354,10 @@ fn edge_partition_read(
             return Ok(EdgePartition::Undecided);
         };
         let p = curve.evaluate_point(k, t)?;
+        if reach.is_some_and(|reach| !reach.may_reach_point(p, tolerance)) {
+            away += 1;
+            continue;
+        }
         let Some(on) = side(k, cutter, 1.0, p, None)? else {
             return Ok(EdgePartition::Undecided);
         };
@@ -1171,6 +1209,28 @@ mod tests {
     use crate::topology::face::p1::turn_over;
 
     #[test]
+    fn a_cutters_reach_holds_it_and_shows_what_lies_off_it() {
+        let mut k = Kernel::default();
+        let plane = create_plane(&mut k, Point3::ZERO, 10.0, 10.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::ZERO, 5.0).unwrap();
+        for b in [plane, ball] {
+            for &f in b.face_list() {
+                let face = b.face(f).unwrap();
+                let (surface, domain) = (face.surface.as_ref().unwrap(), &face.uv_domain);
+                let reach = partition_reach(&k, surface, domain).unwrap().unwrap();
+                for u in 0..=8 {
+                    for v in 0..=8 {
+                        let uv = domain.evaluate(f64::from(u) / 8.0, f64::from(v) / 8.0);
+                        let p = surface.evaluate_point(&k, uv).unwrap();
+                        assert!(reach.may_reach_point(p, 1e-4), "{p:?} of {reach:?}");
+                    }
+                }
+                assert!(!reach.may_reach_point(Point3::new(0.0, 0.0, 40.0), 1e-4));
+            }
+        }
+    }
+
+    #[test]
     fn an_undecided_partition_keeps_cancellation_and_work_budget_errors() {
         use crate::kernel::CancelToken;
         let mut k = Kernel::default();
@@ -1181,15 +1241,18 @@ mod tests {
         let domain = b.face(f).unwrap().uv_domain;
         // A boundary edge has no target on its other side: no partition verdict.
         assert_eq!(
-            edge_partition(&k, &mut b, e, &surface, &domain).unwrap(),
+            edge_partition(&k, &mut b, e, &surface, &domain, None).unwrap(),
             EdgePartition::Undecided
         );
         let token = CancelToken::new();
         token.cancel();
         k.set_cancel_token(token);
-        assert!(edge_partition(&k, &mut b, e, &surface, &domain).is_err_and(|e| e.is_cancelled()));
+        assert!(
+            edge_partition(&k, &mut b, e, &surface, &domain, None).is_err_and(|e| e.is_cancelled())
+        );
         k.set_cancel_token(CancelToken::with_fuel(0));
-        assert!(edge_partition(&k, &mut b, e, &surface, &domain).is_err_and(|e| e.is_out_of_fuel()));
+        assert!(edge_partition(&k, &mut b, e, &surface, &domain, None)
+            .is_err_and(|e| e.is_out_of_fuel()));
     }
 
     /// A point above a flat sheet and one below are on its two sides, one on it is on it; the
