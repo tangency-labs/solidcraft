@@ -271,6 +271,19 @@ fn two_distances_chamfer_has_an_arrow_along_each_face() {
     }
 }
 
+/// Whether the last frame painted a text that reads `text`.
+fn painted(h: &Harness, text: &str) -> bool {
+    let mut found = false;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(t) = shape {
+                found |= t.galley.text() == text;
+            }
+        });
+    }
+    found
+}
+
 /// The texts painted in the main value box in the view, left to right.
 fn value_box_texts(h: &Harness) -> Vec<String> {
     fn walk(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<(f32, String)>) {
@@ -1038,10 +1051,17 @@ fn blend_with_parameters(edit: bool, end: &str) -> Harness {
 fn the_grips_of_a_variable_fillet_can_be_reached_in_small_windows() {
     let (mut h, _) = variable(true, ["2 mm", "3 mm"], json!([[0.5, "4 mm"]]));
     let names = ["arrow", "blend_mid0", "blend_place0", "arrow2"];
-    for (width, height) in [(1280, 720), (960, 600)] {
+    for (width, height, yaw) in [(1280, 720, None), (960, 600, None), (960, 600, Some(0.35))] {
         h.call("ui.resize", json!({"width": width, "height": height}));
+        if let Some(yaw) = yaw {
+            // The end's arrow beside the window, with the middle point's handles on its other side.
+            h.call("ui.camera", json!({"target": [20, 8, 12], "distance": 95, "yaw": yaw, "pitch": 0.5}));
+        }
         settle_preview(&mut h);
         let at: Vec<egui::Pos2> = names.iter().map(|n| crate::scenario::handle_at(n).unwrap_or_else(|| panic!("{width}: no {n}"))).collect();
+        for tag in ["Mid Radius 4 mm", "End Radius 3 mm"] {
+            assert!(painted(&h, tag), "{width}: {tag}");
+        }
         let field = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box");
         for (i, p) in at.iter().enumerate() {
             assert!(!crate::shell::covered(&h.app, *p), "{width}: {} at {p:?} is under a panel", names[i]);
@@ -1105,6 +1125,7 @@ fn turning_a_chamfers_angle_keeps_its_distance() {
         let (centre, on) = (on_screen(&mut h, Vec3::new(20.0, 4.0, 20.0)), on_screen(&mut h, turned(45.0)));
         let off = (grip - centre).normalized() - (on - centre).normalized();
         assert!(off.length() < 0.02, "edit {edit}: the grip is at the angle: {grip:?} {on:?}");
+        assert!(painted(&h, "Angle 45 deg"), "edit {edit}: the angle's name and value beside its grip");
         pull(&mut h, "blend_angle", turned(30.0));
         let read = |h: &Harness| {
             let Some(Kind::Fillet { radius, angle, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("a chamfer window") };
@@ -1151,6 +1172,9 @@ fn a_vertex_chamfer_has_an_arrow_for_each_distance() {
         for ((name, dir), size) in ["arrow", "arrow2", "arrow3"].into_iter().zip(along).zip([5.0, 4.0, 3.0]) {
             let (tip, end) = (crate::scenario::handle_at(name).expect(name), on_screen(&mut h, CORNER + dir * size));
             assert!(tip.distance(end) < 1.0, "edit {edit}: {name} {tip:?} {end:?}");
+        }
+        for tag in ["Distance 2 4 mm", "Distance 3 3 mm"] {
+            assert!(painted(&h, tag), "edit {edit}: {tag}");
         }
         pull(&mut h, "arrow3", CORNER + along[2] * 6.0);
         release(&mut h);

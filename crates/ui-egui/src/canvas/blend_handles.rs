@@ -48,6 +48,12 @@ const LEAST_APART: f32 = 26.0;
 const PLACE_BEHIND: f32 = 16.0;
 const PLACE_GRIP: f32 = 18.0;
 
+/// The square a press takes the angle's grip in, how far beside a handle its value stands, clear of
+/// that square, and how far above or below it, the nearest with room (points).
+const TURN_GRIP: f32 = 28.0;
+const TAG_ASIDE: f32 = 20.0;
+const TAG_OFF: [f32; 3] = [8.0, 28.0, 48.0];
+
 /// How many straight pieces the edge's line on screen has, which a diamond slides along.
 const LINE_PIECES: u32 = 96;
 
@@ -835,7 +841,7 @@ fn turn(
         crate::dialogs_move::Increments::Automatic,
         &mut turned,
     )?;
-    obstacles.push(egui::Rect::from_center_size(grip, vec2(28.0, 28.0)));
+    obstacles.push(egui::Rect::from_center_size(grip, egui::Vec2::splat(TURN_GRIP)));
     // A press that has not moved keeps the angle typed, though it is no whole step.
     let moved = ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|by| by != egui::Vec2::ZERO);
     if crate::motion::primary_dragging(ui.ctx(), Field::Angle.id()) && moved && !rests {
@@ -978,11 +984,12 @@ fn values(
         let Some(text) = text(d, other.field) else { continue };
         let tag = tag(painter, other.label, text.trim());
         let size = tag.size();
-        let sides = [vec2(16.0, -8.0 - size.y), vec2(16.0, 8.0), vec2(-16.0 - size.x, -8.0 - size.y), vec2(-16.0 - size.x, 8.0)];
-        let spot = sides
-            .into_iter()
-            .map(|by| egui::Rect::from_min_size(other.at + by, size).expand(4.0))
-            .find(|spot| proj.rect.contains_rect(*spot) && !taken.iter().any(|t| t.intersects(*spot)));
+        // Right above, right below, left above, left below; then the same further off.
+        let sides = TAG_OFF.into_iter().flat_map(|off| {
+            [vec2(TAG_ASIDE, -off - size.y), vec2(TAG_ASIDE, off), vec2(-TAG_ASIDE - size.x, -off - size.y), vec2(-TAG_ASIDE - size.x, off)]
+        });
+        let mut sides = sides.map(|by| egui::Rect::from_min_size(other.at + by, size).expand(4.0));
+        let spot = sides.find(|spot| proj.rect.contains_rect(*spot) && !taken.iter().any(|t| t.intersects(*spot)));
         if let Some(spot) = spot {
             taken.push(spot);
             paint_tag(painter, spot.shrink(4.0), tag);
