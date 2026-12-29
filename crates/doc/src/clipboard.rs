@@ -621,6 +621,77 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
     }
 }
 
+impl crate::AxisRef {
+    /// Point the sketch whose line this is, or the construction axis kept as model geometry, at
+    /// its copy. (An axis kept as a construction feature is one of the feature's references.)
+    pub(crate) fn remap_owner(&mut self, ids: &BTreeMap<u64, u64>) {
+        let owner = match self {
+            Self::SketchLine { sketch: Some(sketch), .. } => sketch,
+            Self::Model { geo: crate::construct::GeoRef::Axis { feature } } => &mut feature.0,
+            _ => return,
+        };
+        if let Some(new) = ids.get(owner) {
+            *owner = *new;
+        }
+    }
+
+    /// A fixed X, Y or Z axis, or a stated line, carried by `moved` and then seen from the frame
+    /// `into` leads to. A fixed axis becomes the line it lands on, or stays the fixed axis when it
+    /// is only slid along. `None` for any other axis: it is found again on what it lies on.
+    fn carried(&self, moved: &crate::Mat, into: &crate::Mat) -> Option<Self> {
+        if matches!(self, Self::World { .. } | Self::Line { .. }) && crate::is_identity(moved) {
+            return Some(self.clone());
+        }
+        match self {
+            Self::World { axis } => {
+                let at = crate::apply_point(moved, cad_values::Vec3::ZERO);
+                let (dir, beside) = match axis.to_ascii_uppercase().as_str() {
+                    "X" => (cad_values::Vec3::X, [at.y, at.z]),
+                    "Y" => (cad_values::Vec3::Y, [at.x, at.z]),
+                    "Z" => (cad_values::Vec3::Z, [at.x, at.y]),
+                    _ => return None,
+                };
+                let turned = crate::apply_vector(moved, dir);
+                if turned == dir && beside == [0.0; 2] {
+                    return Some(self.clone());
+                }
+                Some(Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) })
+            }
+            Self::Line { origin, dir } => {
+                let mut origin = origin.clone();
+                crate::map_point_expr(moved, &mut origin);
+                Some(Self::Line { origin, dir: crate::Dir(crate::apply_vector(moved, dir.0)) })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl crate::Document {
+    /// Ids for the sources that `features`, about to be copied into this design in this order, only
+    /// keep places for ([`crate::Feature::copy_places`]): deleted ones, and ones not copied before them.
+    /// Each gets one of its own from the counter. With the id it had, or one the transfer leaves free, a
+    /// feature made here later could get that id too and take over its places. In the design they come
+    /// from (`same_design`), a source that is still there keeps its id. Without a source left out, no id
+    /// is used.
+    pub fn ids_for_left_out_sources(&mut self, features: &[crate::Feature], same_design: bool) -> crate::Result<BTreeMap<u64, u64>> {
+        let mut known = BTreeSet::from([crate::FeatureId::DANGLING.0]);
+        if same_design {
+            known.extend(self.features.iter().map(|f| f.id));
+        }
+        let mut ids = BTreeMap::new();
+        for feature in features {
+            for crate::CopyLevel(crate::FeatureId(owner), ..) in feature.copy_places.iter().flatten() {
+                if known.insert(*owner) {
+                    ids.insert(*owner, self.allocate_model_id()?);
+                }
+            }
+            known.insert(feature.id);
+        }
+        Ok(ids)
+    }
+}
+
 impl crate::Feature {
     /// Clone identities through typed reference fields. Sketch-local entity IDs stay local.
     pub fn remap_clone(
@@ -646,6 +717,20 @@ impl crate::Feature {
         frozen_faces: FrozenFaces<'_>,
     ) -> crate::Result<()> {
         self.remap_references(ids, names, bodies, parameters, PlacementRemap::Clone(placements), frozen_body_imports, frozen_faces)
+    }
+
+    /// [`crate::Feature::copy_places`] for a copy of this feature: its sources have the ids `ids` gives
+    /// the features copied with it, the others those of `left_out`
+    /// ([`crate::Document::ids_for_left_out_sources`]).
+    pub fn copy_places_with(&self, ids: &BTreeMap<u64, u64>, left_out: &BTreeMap<u64, u64>) -> Vec<Vec<crate::CopyLevel>> {
+        let mut places = self.copy_places.clone();
+        for level in places.iter_mut().flatten().filter(|level| level.0 != crate::FeatureId::DANGLING) {
+            let crate::FeatureId(owner) = level.0;
+            if let Some(&id) = ids.get(&owner).or_else(|| left_out.get(&owner)) {
+                level.0 = crate::FeatureId(id);
+            }
+        }
+        places
     }
 
     /// Remap references within the current design. Occurrence paths keep
@@ -760,11 +845,35 @@ impl crate::Feature {
                 }
             }
             K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => checked_geo(at, 0)?,
+            // A Form Revolve about an edge or face, as a Revolve about one.
+            K::Form { definition, .. } => {
+                if let Some(crate::AxisRef::Model { geo }) = definition.pipe.as_deref().and_then(crate::forms::Pipe::axis) {
+                    checked_geo(geo, 0)?;
+                }
+            }
             _ => {}
         }
         // Typed feature references are remapped once here. The geometry pass handles
         // occurrence paths, topology and sketch IDs embedded in geometry references.
         self.kind.remap_refs(ids, names);
+        for fid in &mut self.participant_features {
+            if let Some(&mapped) = ids.get(&fid.0) {
+                fid.0 = mapped;
+            }
+        }
+        if matches!(placements, PlacementRemap::InPlace) {
+            // A source that takes the id of one kept only in the places leaves its own to that one, so
+            // the two stay apart. An id given up in the same design is below its counter: no later
+            // feature gets it.
+            let sources: BTreeSet<_> = ids.keys().copied().collect();
+            let targets: BTreeSet<_> = ids.values().copied().collect();
+            let swapped: BTreeMap<_, _> = targets.difference(&sources).copied().zip(sources.difference(&targets).copied()).collect();
+            self.copy_places = self.copy_places_with(ids, &swapped);
+        } else {
+            // Which ids are free depends on the whole transfer: whoever copies the feature brings its
+            // places with `copy_places_with`.
+            self.copy_places.clear();
+        }
         for n in &mut self.body_names {
             mapped_name(n, bodies);
         }
@@ -775,6 +884,9 @@ impl crate::Feature {
             mapped_name(n, parameters);
         }
         for n in &mut self.face_names {
+            *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
+        }
+        for n in self.sheet_walls.iter_mut().flat_map(|w| w.walls.iter_mut().chain([&mut w.face])) {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
         for (i, n) in self.edge_names.iter_mut().enumerate() {
@@ -791,23 +903,14 @@ impl crate::Feature {
         match &mut self.kind {
             // An attached side keeps its chain's edges, and its pins, by name.
             K::SurfaceTspline { attached, start, sewn, .. } => {
-                for a in attached {
-                    a.remap_names(ids, bodies);
-                }
-                // A fill keeps its rim's edges by name, and a replacement its edges and its face,
-                // as an attached chain does.
-                if let Some(start) = start {
-                    start.remap_names(ids, bodies);
-                }
-                if let Some(face) = sewn.as_mut().and_then(|s| s.face.as_mut())
-                    && !face.name.is_empty()
-                {
-                    face.name = crate::remap_topology(&face.name, ids, bodies);
-                }
+                remap_tspline_names(attached, start.as_mut(), sewn.as_mut(), ids, bodies, |_| true);
             }
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
                     pipe.source.remap_names(ids, bodies);
+                    if let Some(crate::AxisRef::Model { geo }) = pipe.axis_mut() {
+                        remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                    }
                 }
                 if let Some(profile) = &mut definition.profile {
                     profile.remap_names(ids, bodies);
@@ -1000,6 +1103,35 @@ impl crate::Feature {
 }
 
 impl crate::FeatureKind {
+    /// The axis a revolve or coil turns its profile about.
+    pub fn turning_axis(&self) -> Option<&crate::AxisRef> {
+        match self {
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            _ => None,
+        }
+    }
+
+    /// Give a revolve or coil another axis to turn about. Any other feature has none.
+    pub fn set_turning_axis(&mut self, new: crate::AxisRef) {
+        if let Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } = self {
+            *axis = new;
+        }
+    }
+
+    /// The axis this revolve or coil has once it is copied or moved and its profile has gone by
+    /// `motion`, from where the feature's component saw it to where the new one does: the axis goes
+    /// with the profile, so the shape stays. `from` and `to` place the two components. `None` for
+    /// an axis that follows what it lies on.
+    pub fn axis_with_profile(&self, motion: &crate::Mat, from: &crate::Mat, to: &crate::Mat) -> Option<crate::AxisRef> {
+        let axis = self.turning_axis()?;
+        if let (Self::Coil { .. }, crate::AxisRef::World { .. }) = (self, axis) {
+            // A coil's fixed axis is the design's, not its component's.
+            let world = crate::mat_mul(to, &crate::mat_mul(motion, &crate::mat_inverse(from)?));
+            return axis.carried(&world, &crate::mat_inverse(to)?);
+        }
+        axis.carried(motion, &crate::IDENTITY)
+    }
+
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
     /// inputs, placements, a sketch's texts and equations, and a Capture Position's joint values.
     pub fn clone_expressions(&mut self, parameters: &BTreeMap<String, String>) {
@@ -1011,6 +1143,9 @@ impl crate::FeatureKind {
         }
         for e in self.placement_exprs_mut() {
             *e = clone_expression(e, parameters).into();
+        }
+        for e in self.hole_record_texts_mut() {
+            *e = clone_expression(e, parameters);
         }
         if let Self::Sketch { sketch, .. } = self {
             for e in sketch.text_exprs_mut() {
@@ -1051,7 +1186,50 @@ impl crate::FeatureKind {
                 };
             }
         });
+        // The CAD edges a Form pipe, extrusion or revolve is made of are kept by their names
+        // beside their picks, as a copy into a new component remaps them.
+        if let Self::Form { definition, .. } = self
+            && let Some(pipe) = &mut definition.pipe
+        {
+            pipe.source.remap_names(ids, bodies);
+        }
+        // A T-spline's edges and faces are kept by name on the bodies it stands on, which paste has
+        // already pointed at their copies: named as the copies' are. On a body the paste left
+        // behind they keep their names.
+        if let Self::SurfaceTspline { attached, start, sewn, .. } = self {
+            let copied = |body: &str| bodies.values().any(|copy| copy == body);
+            remap_tspline_names(attached, start.as_mut(), sewn.as_mut(), ids, bodies, copied);
+        }
         result
+    }
+}
+
+/// The edge and face names a T-spline Surface keeps, as its copies' features and bodies name them:
+/// its attached sides' chains and pins, a fill's rim, a replacement's edges and its face. Only those
+/// on a body `on` takes (by the name the feature has for it now).
+fn remap_tspline_names(
+    attached: &mut [crate::tspline_surface::Attachment],
+    start: Option<&mut crate::tspline_surface::Start>,
+    sewn: Option<&mut crate::tspline_surface::Sewn>,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    on: impl Fn(&str) -> bool,
+) {
+    for a in attached {
+        if a.body().is_none_or(|b| on(b.as_ref())) {
+            a.remap_names(ids, bodies);
+        }
+    }
+    let target = start.as_ref().and_then(|s| s.target(sewn.as_deref())).is_none_or(|b| on(b.as_ref()));
+    if let Some(start) = start.filter(|_| target) {
+        start.remap_names(ids, bodies);
+    }
+    if let Some(sewn) = sewn
+        && on(sewn.body.as_ref())
+        && let Some(face) = sewn.face.as_mut()
+        && !face.name.is_empty()
+    {
+        face.name = crate::remap_topology(&face.name, ids, bodies);
     }
 }
 
@@ -1149,7 +1327,10 @@ mod clone_tests {
         let bodies = BTreeMap::from([("Source".into(), "Joined".into())]);
         assert!(feature.remap_clone(&ids, &BTreeMap::new(), &bodies, &BTreeMap::new(), None).is_err());
         let mut feature = before.clone();
+        let level = |id| crate::CopyLevel(crate::FeatureId(id), 1, 1);
+        feature.copy_places = vec![vec![level(0), level(17)], vec![level(0), level(7)]];
         feature.remap_references_in_place(&ids, &BTreeMap::new(), &bodies).unwrap();
+        assert_eq!(feature.copy_places, [vec![level(0), level(7)], vec![level(0), level(17)]]);
         let FeatureKind::Mirror { features, plane, bodies, placements, .. } = &feature.kind else { panic!("expected mirror") };
         assert_eq!(features, &[crate::names::FeatureId(17)]);
         assert_eq!(bodies, &[crate::BodyName("Joined".into())]);
@@ -1157,6 +1338,54 @@ mod clone_tests {
         let PlaneRef::Datum { datum } = plane else { panic!("expected placement datum") };
         assert_eq!(datum.path, [4, 9]);
         assert_eq!(datum.item, DatumItem::XY);
+    }
+
+    /// #39109: deleted sources a pattern or mirror still keeps places for get ids of their own in the
+    /// design it is copied into, the same one for every feature copied, so no feature made there later
+    /// takes over their places. A copy without such a source uses no id.
+    #[test]
+    fn sources_left_out_of_a_transfer_get_ids_of_their_own() {
+        let level = |id| crate::CopyLevel(crate::FeatureId(id), 1, 1);
+        let kind = || FeatureKind::Mirror {
+            features: vec![crate::names::FeatureId(3)],
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies: Vec::new(),
+            combine: false,
+            placements: Vec::new(),
+        };
+        let mirror = |id, copy_places| {
+            let mut doc = crate::Document::new("Source");
+            let made = doc.add_feature(kind(), None).unwrap();
+            crate::Feature { id, copy_places, ..doc.feature(made).unwrap().clone() }
+        };
+        // Copied: 4 and 7. Deleted in the source: 5 and 6.
+        let first = mirror(4, vec![vec![level(0)], vec![level(0), level(5)]]);
+        let second = mirror(7, vec![vec![level(0), level(4)], vec![level(0), level(6), level(5)]]);
+        let features = [first, second];
+
+        let mut doc = crate::Document::new("Target");
+        let left_out = doc.ids_for_left_out_sources(&features, false).unwrap();
+        assert_eq!(left_out, BTreeMap::from([(5, 1), (6, 2)]));
+        assert_eq!(doc.next_model_id(), 3);
+        // The copies get 3 and 4.
+        let ids = BTreeMap::from([(4, 3), (7, 4)]);
+        assert_eq!(features[0].copy_places_with(&ids, &left_out), [vec![level(0)], vec![level(0), level(1)]]);
+        assert_eq!(features[1].copy_places_with(&ids, &left_out), [vec![level(0), level(3)], vec![level(0), level(2), level(1)]]);
+
+        let ordinary = [mirror(4, vec![vec![level(0)]]), mirror(7, vec![vec![level(0), level(4)]])];
+        assert_eq!(doc.ids_for_left_out_sources(&ordinary, false).unwrap(), BTreeMap::new());
+        assert_eq!(doc.next_model_id(), 3);
+
+        // Within a design, a source that is still there keeps its id. One that is gone doesn't: Undo can
+        // have freed it since the copy was taken.
+        let there = doc.add_feature(kind(), None).unwrap();
+        let next = doc.next_model_id();
+        let within = [mirror(8, vec![vec![level(0), level(there)], vec![level(0), level(next)]])];
+        assert_eq!(doc.ids_for_left_out_sources(&within, true).unwrap(), BTreeMap::from([(next, next)]));
+        assert_eq!(doc.ids_for_left_out_sources(&within, false).unwrap(), BTreeMap::from([(there, next + 1), (next, next + 2)]));
+
+        doc.next_id = u64::MAX;
+        assert!(doc.ids_for_left_out_sources(&features, false).is_err());
     }
 
     #[test]
@@ -1217,6 +1446,7 @@ mod clone_tests {
             json!({"type": "construction_axis", "def": {"type": "two_points", "a": {"type": "construct_point", "feature": 5}, "b": {"type": "point", "p": [1, 2, 3]}}}),
             json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "axis", "feature": 5}, "plane": origin}}),
             json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": origin, "line": {"type": "axis", "feature": 5}}}),
+            json!({"type": "revolve", "sketch": 7, "profiles": {"type": "all"}, "axis": {"type": "model", "geo": {"type": "axis", "feature": 5}}, "angle": "360 deg"}),
         ] {
             let mut value = kind;
             value["id"] = json!(1);

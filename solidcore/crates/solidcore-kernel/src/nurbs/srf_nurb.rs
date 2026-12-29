@@ -491,82 +491,111 @@ fn univariate_derivs<const N: usize>(
     Ok(ku)
 }
 
-/// [`univariate_derivs`] for `dr = 1`: the span index, with the basis functions and
-/// their first derivatives (`du[0]`, `du[1]`) for degree `pu < N`. The same arithmetic in
-/// the same order (`compute_basis_functions`, then `compute_derivatives` at `k = 1`, then
-/// the factor `p`), on unchecked-free stack tables: every index is below `N`, which the
-/// caller has checked.
-fn univariate_first<const N: usize>(
-    uk: &[f64],
-    m: usize,
-    pu: usize,
-    t: f64,
-    side: Side,
-    op: &'static str,
-) -> Result<(usize, [f64; N], [f64; N])> {
-    if pu >= N {
-        return Err(oob(op));
-    }
-    let knt = KnotVector::new(uk, m)?;
-    let ku = knt.find_span(pu, t, side)?;
-    let at = |i: usize| uk.get(i).copied();
-    let g = |a: &[[f64; N]; N], i: usize, j: usize| {
-        a.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0.0)
-    };
-    let put = |a: &mut [[f64; N]; N], i: usize, j: usize, v: f64| {
-        if let Some(x) = a.get_mut(i).and_then(|r| r.get_mut(j)) {
-            *x = v;
+/// The knots that the basis functions of degree `degree < N` over one knot span are made of:
+/// what [`SpanKnots::first`] reads of a knot vector at every parameter of that span.
+#[derive(Debug, Clone, Copy)]
+struct SpanKnots<const N: usize> {
+    degree: usize,
+    /// `low[j] = U[k + 1 - j]` and `high[j] = U[k + j]` over the span `U[k]..U[k + 1]`, for
+    /// `j` in `1..=degree`.
+    low: [f64; N],
+    high: [f64; N],
+}
+
+impl<const N: usize> SpanKnots<N> {
+    /// The span that holds `t` ([`KnotVector::find_span`]) by its index, and its knots.
+    fn find(
+        uk: &[f64],
+        m: usize,
+        degree: usize,
+        t: f64,
+        side: Side,
+        op: &'static str,
+    ) -> Result<(usize, Self)> {
+        if degree >= N {
+            return Err(oob(op));
         }
-    };
-    // `left[j] = t - U[ku + 1 - j]`, `right[j] = U[ku + j] - t` (rows of upstream's `a`).
-    let mut left = [0.0_f64; N];
-    let mut right = [0.0_f64; N];
-    let mut ndu = [[0.0_f64; N]; N];
-    put(&mut ndu, 0, 0, 1.0);
-    for j in 1..=pu {
-        let lo = (ku + 1)
-            .checked_sub(j)
-            .and_then(at)
-            .ok_or_else(|| oob(op))?;
-        let hi = at(ku + j).ok_or_else(|| oob(op))?;
-        if let (Some(l), Some(r)) = (left.get_mut(j), right.get_mut(j)) {
-            *l = t - lo;
-            *r = hi - t;
-        }
-        let mut saved = 0.0;
-        for r in 0..j {
-            let rt = right.get(r + 1).copied().unwrap_or(0.0);
-            let lf = left.get(j - r).copied().unwrap_or(0.0);
-            put(&mut ndu, j, r, rt + lf);
-            let temp = g(&ndu, r, j - 1) / g(&ndu, j, r);
-            put(&mut ndu, r, j, saved + rt * temp);
-            saved = lf * temp;
-        }
-        put(&mut ndu, j, j, saved);
-    }
-    let mut d0 = [0.0_f64; N];
-    let mut d1 = [0.0_f64; N];
-    for (j, x) in d0.iter_mut().enumerate().take(pu + 1) {
-        *x = g(&ndu, j, pu);
-    }
-    if pu >= 1 {
-        // `compute_derivatives` at k = 1: `a[s1][0] = 1`, so `a[s2][0] = 1 / ndu[p][r-1]`
-        // and `a[s2][1] = -1 / ndu[p][r]`; then the factor `p`.
-        let p = pu - 1;
-        for (r, x) in d1.iter_mut().enumerate().take(pu + 1) {
-            let mut d = 0.0;
-            if r >= 1 {
-                let v = 1.0 / g(&ndu, p + 1, r - 1);
-                d = v * g(&ndu, r - 1, p);
+        let span = KnotVector::new(uk, m)?.find_span(degree, t, side)?;
+        let at = |i: usize| uk.get(i).copied();
+        let (mut low, mut high) = ([0.0_f64; N], [0.0_f64; N]);
+        for (j, (lo, hi)) in low.iter_mut().zip(&mut high).enumerate().take(degree + 1) {
+            if j > 0 {
+                *lo = (span + 1)
+                    .checked_sub(j)
+                    .and_then(at)
+                    .ok_or_else(|| oob(op))?;
+                *hi = at(span + j).ok_or_else(|| oob(op))?;
             }
-            if r <= p {
-                let v = -1.0 / g(&ndu, p + 1, r);
-                d += v * g(&ndu, r, p);
-            }
-            *x = d * pu as f64;
         }
+        Ok((span, Self { degree, low, high }))
     }
-    Ok((ku, d0, d1))
+
+    /// [`univariate_derivs`] for `dr = 1`: the basis functions of the span at `t` and their
+    /// first derivatives (`du[0]`, `du[1]`). The same arithmetic in the same order
+    /// (`compute_basis_functions`, then `compute_derivatives` at `k = 1`, then the factor
+    /// `p`), on unchecked-free stack tables: every index is below `N`, which
+    /// [`SpanKnots::find`] has checked.
+    #[inline]
+    fn first(&self, t: f64) -> ([f64; N], [f64; N]) {
+        let pu = self.degree;
+        let g = |a: &[[f64; N]; N], i: usize, j: usize| {
+            a.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0.0)
+        };
+        let put = |a: &mut [[f64; N]; N], i: usize, j: usize, v: f64| {
+            if let Some(x) = a.get_mut(i).and_then(|r| r.get_mut(j)) {
+                *x = v;
+            }
+        };
+        // `left[j] = t - U[ku + 1 - j]`, `right[j] = U[ku + j] - t` (rows of upstream's `a`).
+        let mut left = [0.0_f64; N];
+        let mut right = [0.0_f64; N];
+        let mut ndu = [[0.0_f64; N]; N];
+        put(&mut ndu, 0, 0, 1.0);
+        for j in 1..=pu {
+            if let (Some(l), Some(r), Some(lo), Some(hi)) = (
+                left.get_mut(j),
+                right.get_mut(j),
+                self.low.get(j),
+                self.high.get(j),
+            ) {
+                *l = t - lo;
+                *r = hi - t;
+            }
+            let mut saved = 0.0;
+            for r in 0..j {
+                let rt = right.get(r + 1).copied().unwrap_or(0.0);
+                let lf = left.get(j - r).copied().unwrap_or(0.0);
+                put(&mut ndu, j, r, rt + lf);
+                let temp = g(&ndu, r, j - 1) / g(&ndu, j, r);
+                put(&mut ndu, r, j, saved + rt * temp);
+                saved = lf * temp;
+            }
+            put(&mut ndu, j, j, saved);
+        }
+        let mut d0 = [0.0_f64; N];
+        let mut d1 = [0.0_f64; N];
+        for (j, x) in d0.iter_mut().enumerate().take(pu + 1) {
+            *x = g(&ndu, j, pu);
+        }
+        if pu >= 1 {
+            // `compute_derivatives` at k = 1: `a[s1][0] = 1`, so `a[s2][0] = 1 / ndu[p][r-1]`
+            // and `a[s2][1] = -1 / ndu[p][r]`; then the factor `p`.
+            let p = pu - 1;
+            for (r, x) in d1.iter_mut().enumerate().take(pu + 1) {
+                let mut d = 0.0;
+                if r >= 1 {
+                    let v = 1.0 / g(&ndu, p + 1, r - 1);
+                    d = v * g(&ndu, r - 1, p);
+                }
+                if r <= p {
+                    let v = -1.0 / g(&ndu, p + 1, r);
+                    d += v * g(&ndu, r, p);
+                }
+                *x = d * pu as f64;
+            }
+        }
+        (d0, d1)
+    }
 }
 
 /// [`univariate_derivs`] for `dr < D` (`dr <= 3`) and degree `pu < N`, using `usize`
@@ -902,6 +931,167 @@ fn derivative_matrix<const N: usize, R: AsMut<[Vec3]>, A: Fn(usize) -> Result<f6
 pub struct EuclidNet {
     points: Vec<Vec<Vec3>>,
     weights: Vec<Vec<f64>>,
+}
+
+/// What a surface's first derivatives read of it along the line at one `u`, over one v knot
+/// span: the basis functions of the u span at that `u` and their derivatives, the v span's
+/// knots, and the span's control points. The degrees are below `NU` and `NV`.
+#[derive(Debug, Clone, Copy)]
+struct SpanNet<const NU: usize, const NV: usize> {
+    pu: usize,
+    du0: [f64; NU],
+    du1: [f64; NU],
+    v_knots: SpanKnots<NV>,
+    no_w: bool,
+    no_z: bool,
+    /// the weights and the Euclidean points
+    w: [[f64; NV]; NU],
+    pe: [[Vec3; NV]; NU],
+}
+
+impl<const NU: usize, const NV: usize> SpanNet<NU, NV> {
+    /// [`Surface::first_derivs_into`] at `v` of the span: the arithmetic of
+    /// [`Surface::basis_derivs_n`] (its rational recurrence for orders `k, l <= 1`, each
+    /// product and sum in its order) and of `derivative_matrix`, fused into one pass over
+    /// the span's control points, so the same bits
+    /// (`first_derivs_into_matches_derivs_bit_for_bit`) without the per-entry checked
+    /// tables.
+    #[inline]
+    fn first_derivs(&self, v: f64, upper: bool, bd_op: &'static str) -> Result<[[Vec3; 2]; 2]> {
+        let Self {
+            pu,
+            du0,
+            du1,
+            v_knots,
+            no_w,
+            no_z,
+            w,
+            pe,
+        } = self;
+        let (pu, qu, no_w, no_z) = (*pu, v_knots.degree, *no_w, *no_z);
+        let (dv0, dv1) = v_knots.first(v);
+        let mut s = [[Vec3::ZERO; 2]; 2];
+        let add = |s: &mut Vec3, alpha: f64, pt: Vec3| {
+            s.x += alpha * pt.x; // upstream: alpha * P.x + sd.x
+            s.y += alpha * pt.y; // upstream: alpha * P.y + sd.y
+            if !no_z {
+                s.z += alpha * pt.z; // upstream: alpha * P.z + sd.z
+            }
+        };
+        if no_w {
+            for (i, p_row) in pe.iter().enumerate().take(pu + 1) {
+                let (a0, a1) = (
+                    du0.get(i).copied().unwrap_or(0.0),
+                    du1.get(i).copied().unwrap_or(0.0),
+                );
+                for ((pt, b0), b1) in p_row.iter().zip(&dv0).zip(&dv1).take(qu + 1) {
+                    let [[s00, s01], [s10, s11]] = &mut s;
+                    add(s00, a0 * b0, *pt);
+                    add(s01, a0 * b1, *pt);
+                    add(s10, a1 * b0, *pt);
+                    if !upper {
+                        add(s11, a1 * b1, *pt);
+                    }
+                }
+            }
+        } else {
+            // Derivatives of the denominator, `d[k][l]`.
+            let mut d = [[0.0_f64; 2]; 2];
+            for (l, dvl) in [&dv0, &dv1].into_iter().enumerate() {
+                let mut tu = [0.0_f64; NU];
+                for (t, w_row) in tu.iter_mut().zip(w).take(pu + 1) {
+                    for (wij, dvlj) in w_row.iter().zip(dvl).take(qu + 1) {
+                        *t += wij * dvlj;
+                    }
+                }
+                for (duk, dk) in [du0, du1].into_iter().zip(d.iter_mut()) {
+                    let mut x = 0.0;
+                    for (t, duki) in tu.iter().zip(duk).take(pu + 1) {
+                        x += t * duki;
+                    }
+                    if let Some(slot) = dk.get_mut(l) {
+                        *slot = x;
+                    }
+                }
+            }
+            let [[d00, d01], [d10, d11]] = d;
+            if float_op_is_bad(1.0, d00, FloatOp::Division) {
+                return Err(SolidError::nurbs(bd_op, NurbsFailure::NotConverged));
+            }
+            let inv_w00 = 1.0 / d00;
+            let t11 = pascal_entry(1, 1).ok_or_else(|| oob(bd_op))?;
+            let (c0, c1, c2) = (t11 * d01, t11 * d10, t11 * d11);
+            for (i, (w_row, p_row)) in w.iter().zip(pe).enumerate().take(pu + 1) {
+                let (a0, a1) = (
+                    du0.get(i).copied().unwrap_or(0.0),
+                    du1.get(i).copied().unwrap_or(0.0),
+                );
+                for (((wnm, pt), b0), b1) in
+                    w_row.iter().zip(p_row).zip(&dv0).zip(&dv1).take(qu + 1)
+                {
+                    // The rational basis function's derivatives, upstream's recurrence.
+                    let r00 = (wnm * a0 * b0) * inv_w00;
+                    let r01 = (wnm * a0 * b1 - c0 * r00) * inv_w00;
+                    let mut v10 = wnm * a1 * b0;
+                    v10 -= c1 * r00;
+                    v10 -= t11 * 0.0;
+                    let r10 = v10 * inv_w00;
+                    let [[s00, s01], [s10, s11]] = &mut s;
+                    add(s00, r00, *pt);
+                    add(s01, r01, *pt);
+                    add(s10, r10, *pt);
+                    if !upper {
+                        let mut v11 = wnm * a1 * b1;
+                        v11 -= c0 * r10;
+                        v11 -= c1 * r01;
+                        let v2 = 0.0 + c2 * r00;
+                        v11 -= t11 * v2;
+                        add(s11, v11 * inv_w00, *pt);
+                    }
+                }
+            }
+        }
+        Ok(s)
+    }
+}
+
+/// A line of constant `u` of a surface over the inside of one of its v knot spans
+/// ([`Surface::iso_u_span`]): what every point of it shares, read once.
+#[derive(Debug, Clone)]
+pub struct IsoUSpan {
+    /// The span's knots: between them, and not on them, this span is the one evaluated from
+    /// either side.
+    inside: (f64, f64),
+    net: IsoUNet,
+}
+
+/// The net of an [`IsoUSpan`], its tables sized to the surface's degrees (the same arithmetic
+/// in the same order whatever the size).
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // made for every line of an integral: no allocation up to cubics
+enum IsoUNet {
+    Quadratic(SpanNet<DEG2_NP, DEG2_NP>),
+    Cubic(SpanNet<TINY_NP, TINY_NP>),
+    Small(Box<SpanNet<SMALL_NP, SMALL_NP>>),
+}
+
+impl IsoUSpan {
+    /// The point and first derivatives at `v`, bit for bit what
+    /// [`Surface::first_derivs_into`] writes with `upper`; `None` for a `v` that is not
+    /// inside the span, and where that evaluation fails.
+    #[must_use]
+    pub fn first_derivs(&self, v: f64) -> Option<[[Vec3; 2]; 2]> {
+        const BD_OP: &str = "nurbs::srf_nurb::Surface::basis_derivs";
+        if !(self.inside.0 < v && v < self.inside.1) {
+            return None;
+        }
+        match &self.net {
+            IsoUNet::Quadratic(net) => net.first_derivs(v, true, BD_OP),
+            IsoUNet::Cubic(net) => net.first_derivs(v, true, BD_OP),
+            IsoUNet::Small(net) => net.first_derivs(v, true, BD_OP),
+        }
+        .ok()
+    }
 }
 
 impl Surface {
@@ -1791,12 +1981,8 @@ impl Surface {
         Ok(())
     }
 
-    /// [`Surface::first_derivs_into`] for degrees below `N`, rational or not: the
-    /// arithmetic of [`Surface::basis_derivs_n`] (its rational recurrence for orders
-    /// `k, l <= 1`, each product and sum in its order) and of `derivative_matrix`, fused
-    /// into one pass over the span's control points, so the same bits
-    /// (`first_derivs_into_matches_derivs_bit_for_bit`) without the per-entry checked
-    /// tables.
+    /// [`Surface::first_derivs_into`] for degrees below `NU` and `NV`, rational or not: the
+    /// span's net ([`Surface::span_net`]) evaluated once.
     #[allow(clippy::too_many_arguments)] // the evaluation arguments plus both names
     fn first_derivs_span<const NU: usize, const NV: usize>(
         &self,
@@ -1810,13 +1996,33 @@ impl Surface {
         op: &'static str,
         bd_op: &'static str,
     ) -> Result<()> {
+        let (_, net) = self.span_net::<NU, NV>(u, v, ufl, vfl, euclid, op, bd_op)?;
+        *sd = net.first_derivs(v, upper, bd_op)?;
+        Ok(())
+    }
+
+    /// What the surface's first derivatives at `u` read of it over the v knot span that
+    /// holds `v`, with that span's index.
+    #[allow(clippy::too_many_arguments)] // the evaluation arguments plus both names
+    #[inline]
+    fn span_net<const NU: usize, const NV: usize>(
+        &self,
+        u: f64,
+        v: f64,
+        ufl: Side,
+        vfl: Side,
+        euclid: Option<&EuclidNet>,
+        op: &'static str,
+        bd_op: &'static str,
+    ) -> Result<(usize, SpanNet<NU, NV>)> {
         let (pu, qu) = self.degrees();
         if pu >= NU || qu >= NV {
             return Err(oob(op));
         }
         let (_, _, s1u, s2u) = self.array_sizes();
-        let (ku, du0, du1) = univariate_first::<NU>(self.u_knots(), s1u, pu, u, ufl, bd_op)?;
-        let (kv, dv0, dv1) = univariate_first::<NV>(self.v_knots(), s2u, qu, v, vfl, bd_op)?;
+        let (ku, u_knots) = SpanKnots::<NU>::find(self.u_knots(), s1u, pu, u, ufl, bd_op)?;
+        let (kv, v_knots) = SpanKnots::<NV>::find(self.v_knots(), s2u, qu, v, vfl, bd_op)?;
+        let (du0, du1) = u_knots.first(u);
         let p00 = self.cpt(0, 0)?;
         let no_w = p00.w == NOW;
         let no_z = p00.z == NOZ;
@@ -1824,15 +2030,24 @@ impl Surface {
         let first_v = kv.checked_sub(qu).ok_or_else(|| oob(op))?;
 
         // The span's (p+1) x (q+1) control points: weights and Euclidean points.
-        let mut w = [[0.0_f64; NV]; NU];
-        let mut pe = [[Vec3::ZERO; NV]; NU];
-        for (i, (w_row, p_row)) in w.iter_mut().zip(pe.iter_mut()).take(pu + 1).enumerate() {
-            if let Some(net) = euclid {
+        let mut net = SpanNet {
+            pu,
+            du0,
+            du1,
+            v_knots,
+            no_w,
+            no_z,
+            w: [[0.0_f64; NV]; NU],
+            pe: [[Vec3::ZERO; NV]; NU],
+        };
+        let rows = net.w.iter_mut().zip(net.pe.iter_mut());
+        for (i, (w_row, p_row)) in rows.take(pu + 1).enumerate() {
+            if let Some(euclid) = euclid {
                 // (made by `to_euclid_spec` on these points: the same values)
-                let (points, weights) = net
+                let (points, weights) = euclid
                     .points
                     .get(first_u + i)
-                    .zip(net.weights.get(first_u + i))
+                    .zip(euclid.weights.get(first_u + i))
                     .and_then(|(p, w)| {
                         Some((
                             p.get(first_v..=first_v + qu)?,
@@ -1859,90 +2074,44 @@ impl Surface {
                 *pij = to_euclid_spec(no_z, no_w, *c);
             }
         }
+        Ok((kv, net))
+    }
 
-        let mut s = [[Vec3::ZERO; 2]; 2];
-        let add = |s: &mut Vec3, alpha: f64, pt: Vec3| {
-            s.x += alpha * pt.x; // upstream: alpha * P.x + sd.x
-            s.y += alpha * pt.y; // upstream: alpha * P.y + sd.y
-            if !no_z {
-                s.z += alpha * pt.z; // upstream: alpha * P.z + sd.z
-            }
-        };
-        if no_w {
-            for (i, p_row) in pe.iter().enumerate().take(pu + 1) {
-                let (a0, a1) = (
-                    du0.get(i).copied().unwrap_or(0.0),
-                    du1.get(i).copied().unwrap_or(0.0),
-                );
-                for ((pt, b0), b1) in p_row.iter().zip(&dv0).zip(&dv1).take(qu + 1) {
-                    let [[s00, s01], [s10, s11]] = &mut s;
-                    add(s00, a0 * b0, *pt);
-                    add(s01, a0 * b1, *pt);
-                    add(s10, a1 * b0, *pt);
-                    if !upper {
-                        add(s11, a1 * b1, *pt);
-                    }
-                }
-            }
-        } else {
-            // Derivatives of the denominator, `d[k][l]`.
-            let mut d = [[0.0_f64; 2]; 2];
-            for (l, dvl) in [&dv0, &dv1].into_iter().enumerate() {
-                let mut tu = [0.0_f64; NU];
-                for (t, w_row) in tu.iter_mut().zip(&w).take(pu + 1) {
-                    for (wij, dvlj) in w_row.iter().zip(dvl).take(qu + 1) {
-                        *t += wij * dvlj;
-                    }
-                }
-                for (duk, dk) in [&du0, &du1].into_iter().zip(d.iter_mut()) {
-                    let mut x = 0.0;
-                    for (t, duki) in tu.iter().zip(duk).take(pu + 1) {
-                        x += t * duki;
-                    }
-                    if let Some(slot) = dk.get_mut(l) {
-                        *slot = x;
-                    }
-                }
-            }
-            let [[d00, d01], [d10, d11]] = d;
-            if float_op_is_bad(1.0, d00, FloatOp::Division) {
-                return Err(SolidError::nurbs(bd_op, NurbsFailure::NotConverged));
-            }
-            let inv_w00 = 1.0 / d00;
-            let t11 = pascal_entry(1, 1).ok_or_else(|| oob(bd_op))?;
-            let (c0, c1, c2) = (t11 * d01, t11 * d10, t11 * d11);
-            for (i, (w_row, p_row)) in w.iter().zip(&pe).enumerate().take(pu + 1) {
-                let (a0, a1) = (
-                    du0.get(i).copied().unwrap_or(0.0),
-                    du1.get(i).copied().unwrap_or(0.0),
-                );
-                for (((wnm, pt), b0), b1) in
-                    w_row.iter().zip(p_row).zip(&dv0).zip(&dv1).take(qu + 1)
-                {
-                    // The rational basis function's derivatives, upstream's recurrence.
-                    let r00 = (wnm * a0 * b0) * inv_w00;
-                    let r01 = (wnm * a0 * b1 - c0 * r00) * inv_w00;
-                    let mut v10 = wnm * a1 * b0;
-                    v10 -= c1 * r00;
-                    v10 -= t11 * 0.0;
-                    let r10 = v10 * inv_w00;
-                    let [[s00, s01], [s10, s11]] = &mut s;
-                    add(s00, r00, *pt);
-                    add(s01, r01, *pt);
-                    add(s10, r10, *pt);
-                    if !upper {
-                        let mut v11 = wnm * a1 * b1;
-                        v11 -= c0 * r10;
-                        v11 -= c1 * r01;
-                        let v2 = 0.0 + c2 * r00;
-                        v11 -= t11 * v2;
-                        add(s11, v11 * inv_w00, *pt);
-                    }
-                }
-            }
+    /// The surface's line at `u`, read from `ufl`'s side of a knot there, over the inside of
+    /// the v knot span that holds `v`: for evaluating many points of one such line
+    /// ([`IsoUSpan::first_derivs`]).
+    ///
+    /// `None` for a degree of [`SMALL_NP`] or more, and where the surface's own evaluation
+    /// fails.
+    #[must_use]
+    pub fn iso_u_span(&self, u: f64, v: f64, ufl: Side) -> Option<IsoUSpan> {
+        const OP: &str = "nurbs::srf_nurb::Surface::derivs";
+        const BD_OP: &str = "nurbs::srf_nurb::Surface::basis_derivs";
+        macro_rules! span {
+            ($nu:expr, $nv:expr) => {
+                self.span_net::<{ $nu }, { $nv }>(u, v, ufl, Side::Left, None, OP, BD_OP)
+                    .ok()?
+            };
         }
-        *sd = s;
-        Ok(())
+        let (pu, qu) = self.degrees();
+        let degree = pu.max(qu);
+        let (span, net) = if degree < DEG2_NP {
+            let (span, net) = span!(DEG2_NP, DEG2_NP);
+            (span, IsoUNet::Quadratic(net))
+        } else if degree < TINY_NP {
+            let (span, net) = span!(TINY_NP, TINY_NP);
+            (span, IsoUNet::Cubic(net))
+        } else if degree < SMALL_NP {
+            let (span, net) = span!(SMALL_NP, SMALL_NP);
+            (span, IsoUNet::Small(Box::new(net)))
+        } else {
+            return None;
+        };
+        let knots = self.v_knots();
+        Some(IsoUSpan {
+            inside: (*knots.get(span)?, *knots.get(span + 1)?),
+            net,
+        })
     }
 
     /// [`Surface::derivs`] with `udr = vdr = 2` into the caller's 3x3 block `sd`
@@ -2216,7 +2385,8 @@ impl Surface {
         net_bbox(&ntl)
     }
 
-    /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`).
+    /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`), a cone's apex once
+    /// ([`Self::map_points`]).
     ///
     /// Errors with `InvalidInput` (changing nothing) when `rma`'s storage is smaller
     /// than 4x4.
@@ -2227,11 +2397,48 @@ impl Surface {
                 rma.get(i, j).map_err(|_| oob(OP))?;
             }
         }
+        self.map_points(|p| p.transform(rma))
+    }
+
+    /// Takes every control point by `moved`, an affine map that keeps the weight.
+    ///
+    /// Not upstream (tangency-labs/solidcraft#41119): a side that is one point and that straight
+    /// lines run into, a cone's apex, stays one. Its control points hold that point times their own
+    /// weights, so taken one by one they round apart, by the coordinates they come from: a cone a
+    /// few metres across, moved so that its apex comes to the origin, had a ring of points a few
+    /// 1e-12 apart there, over the 1e-12 the pole and continuity tests allow at the origin. The
+    /// point is moved once, and each control point of the side is its image times its weight. A
+    /// side counts as one point where its control points agree to 4 units in the last place of
+    /// their coordinates, of the order of the rounding with which each is moved by itself.
+    ///
+    /// A pole that curves run into, a ball's, is moved point by point like the rest of the net:
+    /// whether two turned parts of one ball join depends on the last digits of those points, and
+    /// moved once they made joins fail that build otherwise.
+    ///
+    /// Errors of `moved`.
+    pub fn map_points(&mut self, moved: impl Fn(CPoint) -> Result<CPoint>) -> Result<()> {
+        let mut images = [None; 4];
+        // (only a rational side: equal points of any other are moved to equal points)
+        if self.is_rational() {
+            // The degree of the lines that run into each side, `[UMin, VMin, UMax, VMax]`.
+            let into = [self.p(), self.q(), self.p(), self.q()];
+            let poles = self.clamped_collapsed_sides(0.0).into_iter().zip(into);
+            for (image, (pole, degree)) in images.iter_mut().zip(poles) {
+                if let Some(p) = pole.filter(|_| degree == 1) {
+                    *image = Some(moved(CPoint::weighted(p, 1.0))?);
+                }
+            }
+        }
         let (n, m, _, _) = self.array_sizes();
         for i in 0..=n {
             for j in 0..=m {
+                let on = [i == 0, j == 0, i == n, j == m];
+                let side = images.iter().zip(on).find_map(|(p, on)| p.filter(|_| on));
                 let pw = self.cpt_mut(i, j)?;
-                *pw = pw.transform(rma)?;
+                *pw = match side {
+                    Some(p) => CPoint::new(p.x * pw.w, p.y * pw.w, p.z * pw.w, pw.w),
+                    None => moved(*pw)?,
+                };
             }
         }
         Ok(())
@@ -3505,6 +3712,87 @@ pub fn cone_elliptic_ends(c: &EllipticCone) -> Result<Surface> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::math::MatrixType;
+
+    /// tangency-labs/solidcraft#41119: the apex of a cone's net is one point after a move, also
+    /// where the move brings it to the origin and its coordinates cancel. Its nine control points
+    /// hold the apex times 1 and times 1/sqrt(2); taken one by one they came out up to 4e-12 apart.
+    /// The rest of the net is moved as it was, point by point.
+    #[test]
+    fn a_moved_side_that_is_one_point_stays_one() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+        ];
+        let knots = [
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        for i in 1..=200 {
+            let (radius, height) = (43.531 * f64::from(i), 104.4744 * f64::from(i));
+            let net = |apex_first: bool| -> Vec<Vec<CPoint>> {
+                (circle.iter().enumerate())
+                    .map(|(j, &(x, y))| {
+                        let w = if j % 2 == 0 { 1.0 } else { half };
+                        let rim = CPoint::new(radius * x * w, radius * y * w, 0.0, w);
+                        let apex = CPoint::new(0.0, 0.0, height * w, w);
+                        if apex_first {
+                            vec![apex, rim]
+                        } else {
+                            vec![rim, apex]
+                        }
+                    })
+                    .collect()
+            };
+            // leant by a 3-4-5 triangle, the apex brought to the origin
+            let rows = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.8, -0.6, 0.6 * height],
+                [0.0, 0.6, 0.8, -0.8 * height],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let mut matrix = RealMatrix::new(3, 3, MatrixType::Full, 3).unwrap();
+            for (r, row) in rows.iter().enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    matrix.set(r, c, v).unwrap();
+                }
+            }
+            for apex_first in [false, true] {
+                let points = net(apex_first);
+                let (apex, rim) = if apex_first { (0, 1) } else { (1, 0) };
+                let mut s = Surface::new(
+                    points.clone(),
+                    2,
+                    1,
+                    knots.to_vec(),
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+                .unwrap();
+                s.transform(&matrix).unwrap();
+                let first = s.cpt(0, apex).unwrap();
+                for (j, row) in points.iter().enumerate() {
+                    let at = s.cpt(j, apex).unwrap();
+                    assert_eq!(at.w, row[apex].w);
+                    for (a, b) in [(at.x, first.x), (at.y, first.y), (at.z, first.z)] {
+                        assert!(
+                            (a - b * at.w).abs() <= f64::EPSILON * b.abs(),
+                            "height {height}: {a:e} is not {b:e} times {}",
+                            at.w
+                        );
+                    }
+                    let alone = row[rim].transform(&matrix).unwrap();
+                    assert_eq!(s.cpt(j, rim).unwrap(), alone);
+                }
+            }
+        }
+    }
 
     fn bilinear() -> Surface {
         let net = vec![
@@ -3748,6 +4036,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A line of constant u read once over a v span gives inside it the bits of the surface's
+    /// own evaluation, from either side in v, and nothing on the span's knots or past them.
+    #[test]
+    fn an_iso_u_span_matches_first_derivs_into_bit_for_bit() {
+        let bits = |d: [[Vec3; 2]; 2]| d.map(|r| r.map(|p| [p.x, p.y, p.z].map(f64::to_bits)));
+        let surfaces = [
+            bilinear(),
+            spline(2, 2, 6, 8, true),
+            spline(2, 1, 4, 5, false),
+            spline(1, 3, 3, 7, true),
+            spline(3, 3, 6, 6, false),
+            spline(5, 2, 7, 4, true),
+            spline(7, 7, 9, 9, true),
+        ];
+        for s in &surfaces {
+            let mut spans = 0;
+            for ends in s.v_knots().windows(2).filter(|e| e[0] < e[1]) {
+                let (lo, hi) = (ends[0], ends[1]);
+                spans += 1;
+                for u in [-0.2, 0.0, 0.25, 1.0 / 3.0, 0.5, 1.0, 1.3] {
+                    for ufl in [Side::Left, Side::Right] {
+                        let line = s.iso_u_span(u, 0.5 * (lo + hi), ufl).unwrap();
+                        for part in [1e-12, 0.1, 0.5, 0.77, 1.0 - 1e-12] {
+                            let v = lo + part * (hi - lo);
+                            let got = bits(line.first_derivs(v).unwrap());
+                            for vfl in [Side::Left, Side::Right] {
+                                let mut want = [[Vec3::ZERO; 2]; 2];
+                                s.first_derivs_into(u, v, ufl, vfl, true, &mut want)
+                                    .unwrap();
+                                assert_eq!(got, bits(want), "({u}, {v}) from {ufl:?}, {vfl:?}");
+                            }
+                        }
+                        for v in [lo - 0.1, lo, hi, hi + 0.1, f64::NAN] {
+                            assert!(line.first_derivs(v).is_none(), "{v} of {lo}..{hi}");
+                        }
+                    }
+                }
+            }
+            assert_eq!(spans, s.array_sizes().1 + 1 - s.degrees().1);
+        }
+        // a degree past the kept tables' size is left to the surface
+        assert!(spline(8, 1, 9, 2, false)
+            .iso_u_span(0.5, 0.25, Side::Left)
+            .is_none());
     }
 
     #[test]

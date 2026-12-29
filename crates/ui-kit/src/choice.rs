@@ -1,6 +1,5 @@
 //! Choice elements for dense cards; see `docs/ui-kit.md` for tokens and usage.
 use super::{
-    fields::dropdown,
     layout::{label, section},
     metrics::*,
     text::paint_text,
@@ -84,18 +83,25 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         .iter()
         .map(|option| ui.painter().layout_no_wrap((*option).to_owned(), crate::type_face::semibold(font_size), t.form_ink).size().x)
         .fold(0.0, f32::max);
-    let need = if intrinsic { total } else { (widest + 2.0 * t.space_8) * options.len() as f32 };
+    // Equal segments need the room of the widest, segments as wide as their own words that of them
+    // all. Proportional ones shrink together, for as long as each word still fits its segment.
+    let need = if intrinsic {
+        total
+    } else if proportional {
+        total * natural.iter().map(|width| 1.0 - t.space_16 / width.max(t.space_16)).fold(0.0, f32::max)
+    } else {
+        (widest + 2.0 * t.space_8) * options.len() as f32
+    };
     if enabled.is_empty()
         && disabled.is_empty()
         && disabled_reasons.is_empty()
-        && !proportional
         && !compact
         && !super::fits_steadily(ui, label(ui), need, segment_width * options.len() as f32)
     {
         let before = *selected;
         let id = format!("segments_fallback_{}", label(ui));
-        dropdown(ui, &id, selected, options);
-        return *selected != before;
+        let picked = super::fields::dropdown_in_place_of_segments(ui, &id, selected, options, targets);
+        return picked || *selected != before;
     }
     let desired = if intrinsic { total.min(dimension(ui.available_width())) } else { dimension(ui.available_width()) };
     let (rect, response) = ui.allocate_exact_size(
@@ -469,29 +475,21 @@ fn checkbox_response(ui: &mut egui::Ui, label: &str, on: bool, help: Option<&str
     (rect, response.backing_on_hover_text(help.unwrap_or(label)))
 }
 
-/// The host's text for [`text_emphasis`]: the two style names, and why Bold is off.
+/// The host's text for [`text_emphasis`]: the two style names.
 pub struct EmphasisLabels<'a> {
     pub bold: &'a str,
     pub italic: &'a str,
-    pub no_bold: &'a str,
 }
 
 /// Compact bold/italic toggles for text. Tokens: scope font/control tokens.
 /// The glyphs keep the familiar B/I treatment; accessible names are the host's style names.
-pub fn text_emphasis(ui: &mut Ui, bold: &mut bool, italic: &mut bool, bold_enabled: bool, labels: &EmphasisLabels<'_>) {
+pub fn text_emphasis(ui: &mut Ui, bold: &mut bool, italic: &mut bool, labels: &EmphasisLabels<'_>) {
     use crate::type_face::RichTextExt as _;
-    for (key, text, value, label, enabled) in [
-        ("Bold", egui::RichText::new("B").semibold(), bold, labels.bold, bold_enabled),
-        ("Italic", egui::RichText::new("I").italics(), italic, labels.italic, true),
-    ] {
-        if !enabled {
-            *value = false;
-        }
-        let mut response = ui.add_enabled_ui(enabled, |ui| ui.toggle_value(value, text).backing_on_hover_text(label)).inner;
-        if !enabled {
-            response = response.backing_on_disabled_hover_text(labels.no_bold);
-        }
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled() && enabled, *value, label));
+    for (key, text, value, label) in
+        [("Bold", egui::RichText::new("B").semibold(), bold, labels.bold), ("Italic", egui::RichText::new("I").italics(), italic, labels.italic)]
+    {
+        let response = ui.toggle_value(value, text).backing_on_hover_text(label);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *value, label));
         solidcraft_ui_registry::publish_target_as(&format!("dialog:{key}"), &format!("dialog:emphasis:{key}"), response.rect);
     }
 }

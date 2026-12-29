@@ -223,7 +223,7 @@ fn not_le(a: f64, b: f64) -> bool {
 }
 
 /// `smsurf_DropVectors(du, dv, 1, &CrvDeriv, &UVDeriv(srf))` for both surfaces.
-pub(super) fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
+pub(crate) fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
     for s in [SrfIndex::First, SrfIndex::Second] {
         let v = drop_vectors(p.srf_du(s), p.srf_dv(s), &[p.crv_deriv()])?;
         *p.uv_deriv_mut(s) = v.first().copied().unwrap_or(Vec2::new(0.0, 0.0));
@@ -1025,6 +1025,8 @@ impl SurfaceIntersector<'_> {
             .map(|&id| self.point(id).cloned())
             .collect::<Result<Vec<_>>>()?;
 
+        let pnts = self.close_ring_at_its_side(k, pnts)?;
+
         let lone_start_on_found_curve = self.lone_start_on_found_curve.take();
 
         // check no points to flush.
@@ -1651,10 +1653,13 @@ impl SurfaceIntersector<'_> {
         // the samples are read against it ([`SurfaceIntersector::is_gap_open`]). Where they
         // cross at less, every boundary is tangent and the curve may cross it square on (wr579,
         // wr580); across a seam the surface goes on, and there is nothing behind it (#19692,
-        // #22813): there the samples are read against themselves, as upstream
-        let crossing = !point
-            .srf_norm(SrfIndex::First)
-            .is_parallel_to(point.srf_norm(SrfIndex::Second), deg2rad(2.0));
+        // #22813): there the samples are read against themselves, as upstream. So are they all
+        // unless thin dips are cut, an operation's further try: read so at first, some beads
+        // that build otherwise were refused
+        let crossing = k.contact_readings().takes_thin_dips()
+            && !point
+                .srf_norm(SrfIndex::First)
+                .is_parallel_to(point.srf_norm(SrfIndex::Second), deg2rad(2.0));
         let mut beside_seam = false;
         for (s, b) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(&bounds) {
             if !b.tangent_u() && !b.tangent_v() {
@@ -1816,7 +1821,7 @@ impl SurfaceIntersector<'_> {
     }
 
     /// `m_vUVDomain[srf]`.
-    const fn domain(&self, s: SrfIndex) -> &Extent2d {
+    pub(crate) const fn domain(&self, s: SrfIndex) -> &Extent2d {
         match s {
             SrfIndex::First => &self.uv_domains[0],
             SrfIndex::Second => &self.uv_domains[1],
@@ -2708,8 +2713,8 @@ mod tests {
             .unwrap();
             if p.crv_deriv().x < 0.0 {
                 p.curve_pv[1] = -p.curve_pv[1];
-                for s in 0..2 {
-                    p.uv_curve_pv[s][1] = -p.uv_curve_pv[s][1];
+                for uv in &mut p.uv_curve_pv {
+                    uv[1] = -uv[1];
                 }
             }
             p.curve_parameter = t;
