@@ -2233,6 +2233,14 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
     s.sketch_by_person == Some(id) && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
 }
 
+/// Put the history marker back where it was before Edit Sketch rolled the timeline back to its sketch.
+pub(crate) fn restore_history_marker(s: &mut Session, marker: Option<usize>) {
+    let marker = marker.filter(|m| *m < s.doc.features.len());
+    if s.doc.marker != marker {
+        s.doc_mut().marker = marker;
+    }
+}
+
 /// Finish the model receiver even when another window has a drawing open. `fold` groups the
 /// sketch's own steps into one undo step, as Finish Sketch does. Another edit that finishes
 /// the sketch leaves them apart (#15414): one Undo then takes back one change of the sketch,
@@ -2252,10 +2260,7 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             keep_edit_history(s, &entry, marker);
         }
         if restore {
-            let marker = marker.filter(|m| *m < s.doc.features.len());
-            if s.doc.marker != marker {
-                s.doc_mut().marker = marker;
-            }
+            restore_history_marker(s, marker);
         }
         s.selection.clear();
     } else if let Some(sketch) = id {
@@ -4876,6 +4881,7 @@ fn turn_line(sk: &mut Sketch, a: usize, b: usize, horizontal: bool) {
 
 fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.coincident";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["a", "b"]);
     if let Some(reply) = super::sketch_3d::coincident_3d(s, p, cmd)? {
         return Ok(reply);
     }
@@ -5393,6 +5399,7 @@ fn c_collinear(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.midpoint";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["a", "b", "point", "line"]);
     if let Some(reply) = super::sketch_3d::midpoint_3d(s, p, cmd)? {
         return Ok(reply);
     }
@@ -5808,6 +5815,7 @@ fn round_center(sk: &Sketch, c: usize) -> Option<usize> {
 
 fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.fix";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["entity", "entities"]);
     let want = bool_(p, "fixed");
     let mut refs = string_list(cmd, p, "entities")?;
     if let Some(e) = str_(p, "entity") {
@@ -5999,6 +6007,7 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`dimension`]'s reply, as the typed value the output schema describes.
 fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let cmd = "sketch.dimension";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["entities"]);
     if let Some(reply) = super::sketch_3d::dimension_3d(s, p, cmd)? {
         return Ok(reply);
     }
@@ -7159,7 +7168,7 @@ fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u6
         } else if !whole.is_empty() {
             let loops: Vec<Vec<String>> = whole.iter().map(|(outer, _)| outer.clone()).collect();
             let holes: Vec<Vec<Vec<String>>> = whole.iter().map(|(_, holes)| holes.clone()).collect();
-            if let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops, sides: Vec::new(), holes }) {
+            if let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops, sides: Vec::new(), holes, beside: Vec::new() }) {
                 f.kind = kind;
             }
         }
