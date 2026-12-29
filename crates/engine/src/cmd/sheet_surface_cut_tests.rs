@@ -5005,6 +5005,41 @@ fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
     assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
 
+/// #42830: a thin extrude along an open line, joined to or cut from a sheet made from surfaces, was
+/// refused with "has no closed profiles", as if `thin` had not been given: the sheet's join and cut
+/// readers took the sketch's closed profiles. It is built, as on a solid.
+#[test]
+fn a_thin_extrude_along_an_open_line_joins_and_cuts_a_sheet() {
+    for operation in ["join", "cut"] {
+        let mut s = plate();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall line"}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 30], [70, 30]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Wall line", "operation": operation, "thin": true, "thickness": "2 mm", "side": "center", "distance": 10});
+        let before = exact_volume(&s);
+        run(&mut s, "solid.extrude", p);
+        // A wall 40 x 2 x 10 from the underside of the 2 mm sheet: 8 mm of it stands above.
+        let want = before + if operation == "join" { 640.0 } else { -160.0 };
+        assert!((exact_volume(&s) - want).abs() < 1e-3, "{operation}: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// #42830: a thin cut along a closed profile takes its wall from the sheet, not the whole inside.
+#[test]
+fn a_thin_cut_along_a_closed_profile_takes_only_its_wall_from_a_sheet() {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 90, "width": 60, "height": T, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [45, 30, T]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [11, 11], "p1": [79, 49]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let p = json!({"sketch": "Frame", "operation": "cut", "thin": true, "thickness": "2 mm", "side": "center", "distance": 10});
+    run(&mut s, "solid.extrude", p);
+    let want = (90.0 * 60.0 - (70.0 * 40.0 - 66.0 * 36.0)) * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-3, "{} vs {want}", exact_volume(&s));
+}
+
 /// #42424: an L, shortened by a cut across its bend, a flange on the cut edge and a flange on the
 /// end of that one. Laid flat the second reaches over what the cut took, and was clipped or lost.
 #[test]
