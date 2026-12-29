@@ -2616,6 +2616,60 @@ fn a_0_18_2_design_keeps_its_caps_when_an_edit_moves_them() {
     }
 }
 
+/// #20235: a design a build since 0.44 saved with 0.44's name for a contour flange's third panel, 40
+/// along x, under a sketch. Opened, the sketch has the panel's name of today, with nothing unsaved,
+/// and goes along when the profile gets wider. So does it where the flange was suppressed and is
+/// switched on later, and where the profile had got wider while the old name was kept.
+#[test]
+fn a_sketch_with_an_old_panel_name_gets_todays_as_its_design_opens() {
+    let design = |width: f64, suppressed: bool| {
+        let point = |id: &str, x: f64, y: f64| json!({"id": id, "pos": [x, y], "fixed": id == "origin"});
+        let line = |id: &str, a: u32, b: u32| json!({"id": id, "type": "line", "a": a, "b": b, "construction": false});
+        json!({
+            "format": "solidcraft/99", "name": "U", "units": "mm", "params": [], "next_id": 4,
+            "features": [
+                {"id": 1, "name": "Profile", "suppressed": false, "type": "sketch", "plane": {"type": "origin", "name": "XZ"}, "sketch": {
+                    "points": [point("origin", 0.0, 0.0), point("p1", 0.0, 0.0), point("p2", 0.0, 20.0), point("p3", width, 20.0), point("p4", width, 0.0)],
+                    "curves": [line("l1", 1, 2), line("l2", 2, 3), line("l3", 3, 4)],
+                    "constraints": [], "counters": {"l": 3, "p": 4},
+                }},
+                {"id": 2, "name": "Flange", "suppressed": suppressed, "type": "sheet_contour", "sketch": 1, "curves": ["l1", "l2", "l3"], "distance": "50", "body_names": ["Body1"]},
+                {"id": 3, "name": "On panel", "suppressed": false, "type": "sketch", "plane": {
+                    "type": "face", "name": "sheet:Body1:#1:bottom", "at": [40.0, 25.0, -10.0],
+                    "plane": {"origin": [40.0, 0.0, 0.0], "x_dir": [0.0, 0.0, 1.0], "y_dir": [0.0, -1.0, 0.0]},
+                }, "sketch": {"points": [point("origin", 0.0, 0.0)], "curves": [], "constraints": []}},
+            ],
+        })
+    };
+    let check = |s: &Session, x: f64, when: &str| {
+        let f = s.doc.find_feature("On panel").unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { name, .. }, .. } = &f.kind else { panic!("{f:?}") };
+        assert_eq!((name.as_deref(), f.old_cap_names.len()), (Some("F2:top:l3"), 0), "{when}");
+        assert_eq!(s.model.result(f.id).unwrap().error, None, "{when}");
+        let at = s.model.state().sketch(f.id).unwrap().plane.origin.x;
+        assert!((at - x).abs() < 1e-9, "{when}: the sketch lies at {at}, not {x}");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (width, suppressed) in [(40.0, false), (40.0, true), (50.0, false)] {
+        let when = format!("{width} wide, suppressed {suppressed}");
+        let path = dir.path().join(format!("{width}-{suppressed}.json"));
+        std::fs::write(&path, design(width, suppressed).to_string()).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(!s.document_differs(), "{when}");
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": "Flange", "suppressed": false}));
+        }
+        check(&s, width, &when);
+        let mut doc = (*s.doc).clone();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.features[0].kind else { panic!("{:?}", doc.features[0]) };
+        sketch.points.iter_mut().filter(|p| ["p3", "p4"].contains(&p.id.as_str())).for_each(|p| p.pos.x = 60.0);
+        s.set_doc(doc);
+        s.refresh();
+        check(&s, 60.0, &format!("{when}, then 60"));
+    }
+}
+
 /// A cap picked today keeps to its name when an edit moves the other cap to where it was picked:
 /// the post 38 to 42 becomes 42 to 46, and the pin up to its upper cap goes from 42 to 46.
 #[test]

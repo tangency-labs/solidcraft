@@ -1,5 +1,6 @@
 //! The names of the caps of two-sided extrudes in a design from before format 52 (#37119), given as
-//! this build names them once the design is evaluated ([`solidcraft_doc::old_cap_names`]).
+//! this build names them once the design is evaluated ([`solidcraft_doc::old_cap_names`]), and those
+//! of contour flanges' panels that a build since 0.44 left (#20235, [`solidcraft_doc::old_panel_names`]).
 
 use solidcraft_doc::{Document, Feature};
 
@@ -8,8 +9,27 @@ use crate::Session;
 
 /// Rename them in `s`, just opened, or after a command for those an open could not settle (of an
 /// extrude that was suppressed, say). It is no unsaved change and no undo step, and it is kept only
-/// where the design comes out the same with the new names. Returns whether a rename was kept.
+/// where the design comes out the same with the new names. A panel's new name is always kept: its
+/// saved place tells it, and a feature whose old name found nothing may build with it. Returns
+/// whether a rename was kept.
 pub(crate) fn settle(s: &mut Session) -> bool {
+    let panels = settle_panels(s);
+    settle_caps(s) || panels
+}
+
+fn settle_panels(s: &mut Session) -> bool {
+    let Some(doc) = solidcraft_doc::old_panel_names::renamed(&s.doc, &s.model) else { return false };
+    let clean = !s.document_differs();
+    s.set_doc(doc);
+    s.refresh();
+    if clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    true
+}
+
+fn settle_caps(s: &mut Session) -> bool {
     let Some(doc) = solidcraft_doc::old_cap_names::renamed(&s.doc, &s.model) else { return false };
     let clean = !s.document_differs();
     let before = (s.doc.clone(), s.model.clone());

@@ -7739,7 +7739,8 @@ pub struct Feature {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sheet_by_order: bool,
     /// The names this feature still has from before format 52 of the caps of two-sided extrudes, which
-    /// those builds named otherwise ([`crate::old_cap_names`]). Given their name of today when the
+    /// those builds named otherwise ([`crate::old_cap_names`]), and those 0.44 and older gave the
+    /// panels of contour flanges ([`crate::old_panel_names`]). Given their name of today when the
     /// design opens; one that could not be stays here and is read the old way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub old_cap_names: Vec<String>,

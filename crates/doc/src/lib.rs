@@ -117,6 +117,7 @@ pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
 pub mod old_cap_names;
+pub mod old_panel_names;
 mod params;
 pub mod parting_draft;
 mod pattern_pieces;
