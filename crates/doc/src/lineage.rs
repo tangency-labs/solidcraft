@@ -2028,6 +2028,7 @@ impl crate::ModelBody {
         remade.source_name = self.source_name.clone();
         remade.source_transform = self.source_transform.clone();
         remade.support_frame = self.support_frame.clone();
+        remade.aligned = self.aligned.clone();
         // A surface stays a surface through a change to its shape (#21969). One read from a file
         // that closes on itself is a surface by its record alone, which holds nothing inside, and
         // the change may rebuild it around material (#40402).

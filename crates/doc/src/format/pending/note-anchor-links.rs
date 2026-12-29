@@ -5,3 +5,8 @@
 //! about the newer format, shows each note at its saved anchor, the place it was last found, and
 //! keeps the link it cannot read when saving. An anchor moved there goes back to what the note is
 //! linked to when this version opens the design: the link decides, and `anchor` is only its last place.
+//!
+//! The model cache keeps with each body what its Aligns did to the frame a note's place is kept in
+//! (`aligned`), and marks a cache of a design with an Align that holds them (`align_records`).
+//! Without the mark, such a design is evaluated again as it opens; every other one is adopted as
+//! before. The frame a Form's support is saved in stays without them, so Forms build as they did.

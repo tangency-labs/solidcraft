@@ -1,7 +1,9 @@
 //! Note commands (#1631): add, edit, delete, list, undo, and persistence.
 
+use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -501,4 +503,110 @@ fn a_linked_note_keeps_its_place_when_a_deferred_edit_is_evaluated() {
     assert_eq!(s.doc.notes[0].anchor.z, 35.0, "saved, not only shown");
     run(&mut s, "timeline.suppress", json!({"feature": block, "suppressed": true}));
     assert_at(&listed(&mut s)[0], [10.0, 10.0, 35.0]);
+}
+
+/// #34414: a note stays on its spot of the body when the body is aligned, as when it is moved: by a
+/// shift, by a turn, and with a Move and a transfer after the Align.
+#[test]
+fn a_linked_note_stays_on_its_spot_when_its_body_is_aligned() {
+    let mut s = crate::session();
+    let at = noted_block(&mut s);
+    let shifted = run(&mut s, "solid.align", json!({"bodies": ["Block"], "from": [0, 0, 0], "to": [500, 0, 0]}))["feature"].clone();
+    let far = at.map(|p| [p[0] + 500.0, p[1], p[2]]);
+    assert_all_at(&mut s, far, "aligned");
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model is taken");
+    assert_all_at(&mut s, far, "read from the saved model");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [525, 20, 15], "operation": "cut"}));
+    assert_all_at(&mut s, far, "cut after the Align");
+    run(&mut s, "timeline.suppress", json!({"feature": shifted, "suppressed": true}));
+    assert_all_at(&mut s, at, "the Align suppressed");
+
+    let mut s = crate::session();
+    let at = noted_block(&mut s);
+    let level = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    run(&mut s, "solid.align", json!({"bodies": ["Block"], "from_plane": level, "to_plane": level, "flip": true, "angle": "90 deg"}));
+    let turned = at.map(|p| [-p[1], p[0], p[2]]);
+    assert_all_at(&mut s, turned, "turned");
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [0, 0, 10]}));
+    let raised = turned.map(|p| [p[0], p[1], p[2] + 10.0]);
+    assert_all_at(&mut s, raised, "moved after the Align");
+    let part = run(&mut s, "component.create", json!({"name": "Part", "parent": 0}))["component"].clone();
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Block"], "component": part}));
+    assert_all_at(&mut s, raised, "into a part after the Align");
+    run(&mut s, "solid.align", json!({"bodies": ["Block"], "from": [0, 0, 0], "to": [0, 7, 0]}));
+    assert_all_at(&mut s, raised.map(|p| [p[0], p[1] + 7.0, p[2]]), "aligned again");
+}
+
+/// `aligned-body-form-0.76.0.sc` was saved by SolidCraft 0.76.0: `Block` aligned 500 mm along x, and a
+/// Form Surface in place of the round top of `Support`, a cylinder an Align turned 90 degrees. The Form's
+/// rim is saved in the frame of its support without the Align: with the turn in that frame, the Form
+/// is refused.
+/// The design opens and rebuilds as it was saved, with a window and without one, and a note put on
+/// the aligned block stays on its spot when the block is made again (#34414).
+#[test]
+fn a_design_with_an_align_saved_by_0_76_0_builds_the_same_and_keeps_new_notes_in_place() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/aligned-body-form-0.76.0.sc");
+    let bodies = |state: &solidcraft_doc::ModelState| -> Vec<(String, f64, Vec3)> {
+        let measured = state.bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap()));
+        measured.map(|(name, m)| (name, m.volume, m.centroid)).collect()
+    };
+    let (_, saved) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("0.76.0's saved model");
+    let want = bodies(&saved.final_state().unwrap());
+    assert_eq!(want.len(), 2);
+    for window in [true, false] {
+        for early in [true, false] {
+            let when = format!("window {window}, noted before the rebuild ends {early}");
+            let mut s = crate::session();
+            if window {
+                s.open_stale = Some(Box::new(|_| ()));
+            }
+            run(&mut s, "doc.open", json!({"path": path}));
+            let note = |s: &mut Session| {
+                run(s, "note.add", json!({"anchor": [510, 10, 20], "text": "face", "link": true}));
+                run(s, "note.add", json!({"text": "body", "link": {"body": "Block", "offset": [1, 2, 3]}}));
+            };
+            if early {
+                note(&mut s);
+            }
+            assert_eq!(s.settle_recheck(true), Vec::<String>::new(), "{when}");
+            if !early {
+                note(&mut s);
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+            assert_eq!(s.doc.features.len(), 5, "{when}: nothing is kept as saved");
+            for ((name, volume, at), (was, was_volume, was_at)) in bodies(&s.model.state()).iter().zip(&want) {
+                assert_eq!(name, was, "{when}");
+                assert!((volume - was_volume).abs() < 1e-6, "{when}: {name} {volume} {was_volume}");
+                assert!(at.dist(*was_at) < 1e-6, "{when}: {name} {at:?} {was_at:?}");
+            }
+            let notes = listed(&mut s);
+            assert_at(&notes[0], [510.0, 10.0, 20.0]);
+            assert_at(&notes[1], [501.0, 2.0, 3.0]);
+            let block = s.doc.features[0].id;
+            run(&mut s, "timeline.edit", json!({"feature": block, "set": {"height": "25"}}));
+            let notes = listed(&mut s);
+            assert!(notes.iter().all(|n| n["link"]["status"] == "ok"), "{when}: {notes:?}");
+            assert_at(&notes[0], [510.0, 10.0, 25.0]);
+            assert_at(&notes[1], [501.0, 2.0, 3.0]);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        }
+    }
+}
+
+/// #34414: a saved model of a design with an Align says that its bodies hold what the Align did to
+/// them. One without that, from an older version, is not taken: the design is evaluated again.
+#[test]
+fn a_saved_model_without_what_an_align_did_is_evaluated_again() {
+    use solidcraft_doc::Model;
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    let plain = s.model.saved(&s.doc).unwrap();
+    assert!(plain.records.get("align_records").is_none() && Model::adopt(&s.doc, &plain).is_ok(), "no Align: no mark, and none needed");
+    run(&mut s, "solid.align", json!({"bodies": ["Block"], "from": [0, 0, 0], "to": [500, 0, 0]}));
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    assert!(Model::adopt(&s.doc, &saved).is_ok() && Model::adopt_from_another_build(&s.doc, &saved).is_ok());
+    saved.records.as_object_mut().unwrap().remove("align_records");
+    assert!(Model::adopt(&s.doc, &saved).is_err() && Model::adopt_from_another_build(&s.doc, &saved).is_err());
+    assert!(Model::adopt_final_only(&s.doc, &saved).is_ok(), "a linked design is read as before");
 }

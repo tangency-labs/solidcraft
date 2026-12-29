@@ -11315,10 +11315,10 @@ impl Document {
     }
 
     /// The frame `body` was made in, placed as [`Document::body_frame_at`] places its geometry: with
-    /// the turns and shifts of the Moves and the transfers since. A spot kept in it stays on the
+    /// the turns and shifts of the Moves, the Aligns and the transfers since. A spot kept in it stays on the
     /// body wherever the body goes.
     pub(crate) fn body_made_at(&self, body: &crate::ModelBody, path: &[u64]) -> Result<crate::Mat> {
-        Ok(crate::mat_mul(&self.body_frame_at(body, path)?, &body.support_frame()))
+        Ok(crate::mat_mul(&self.body_frame_at(body, path)?, &body.made_frame()))
     }
 
     /// Add a component under `parent` and return its id.

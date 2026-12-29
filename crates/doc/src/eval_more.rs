@@ -286,6 +286,7 @@ pub(super) fn eval(
                     // exact history, as Move does, instead of naming the result by overlap
                     // with the body still at its old position (#20288).
                     *mb = mb.remade(Traced::step(nb, &[&mb.traced()]));
+                    mb.add_align(&m);
                     crate::body_transfer_sheet::move_surface_sheet(&mut st.surface_sheets, mb, &m)?;
                 }
             }
@@ -2348,6 +2349,7 @@ pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     next.source_name = mb.source_name.clone();
     next.source_transform = mb.source_transform.clone();
     next.support_frame = mb.support_frame.clone();
+    next.aligned = mb.aligned.clone();
     next.imported = mb.imported.clone();
     *mb = next;
 }

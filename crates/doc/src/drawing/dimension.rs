@@ -3434,7 +3434,7 @@ impl<'a> NoteFinder<'a> {
         for (face, at) in faces {
             let on = |b: &&ModelBody| b.name == face.body && b.feature == face.origin_feature && !b.body.is_mesh();
             let Some((i, b)) = state.bodies.iter().enumerate().find(|(_, b)| on(b)) else { continue };
-            let at = apply_point(&b.support_frame(), at);
+            let at = apply_point(&b.made_frame(), at);
             asked.entry(i).or_default().extend(faces_named(b, &face.name).0.into_iter().map(|f| (f, [at.x, at.y, at.z])));
         }
         for (i, pairs) in asked {
@@ -3464,7 +3464,7 @@ impl<'a> NoteFinder<'a> {
         if found.is_empty() {
             return (self.lookup.lost_face(i, &face.name), None);
         }
-        let at = apply_point(&b.support_frame(), at);
+        let at = apply_point(&b.made_frame(), at);
         let pairs: Vec<(usize, [f64; 3])> = found.iter().map(|f| (*f, [at.x, at.y, at.z])).collect();
         let known: Option<Vec<Near>> = pairs.iter().map(|(face, at)| self.near.get(&face_probe(i, *face, *at)).copied()).collect();
         let near = match known.map_or_else(

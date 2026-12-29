@@ -129,6 +129,10 @@ pub struct ModelBody {
     /// support definition lies in this body's frame; `None` until a Move moves the body in place.
     /// Kept apart so a Move never shifts sketches already drawn on the body's faces (T-2073).
     pub(crate) support_frame: Option<std::sync::Arc<crate::Mat>>,
+    /// What the Aligns made since add to [`Self::support_frame`], on its right: a Move or a transfer
+    /// after them leaves it as it is. `None` until an Align moves the body. Kept apart because a
+    /// Form's support definition is saved in the frame without it ([`Self::made_frame`], #34414).
+    pub(crate) aligned: Option<std::sync::Arc<crate::Mat>>,
     pub body: Body,
     /// Feature that created it.
     pub feature: u64,
@@ -619,6 +623,7 @@ impl ModelBody {
             source_name: self.source_name.clone(),
             source_transform: self.source_transform.clone(),
             support_frame: self.support_frame.clone(),
+            aligned: self.aligned.clone(),
             component: self.component,
             transferred: self.transferred,
             imported: self.imported.clone(),
@@ -643,6 +648,7 @@ impl ModelBody {
             source_name: None,
             source_transform: crate::SharedMat::IDENTITY,
             support_frame: None,
+            aligned: None,
             body,
             feature,
             tangent_corners: 0,
@@ -992,6 +998,19 @@ impl ModelBody {
     /// with the in-place Moves made since composed in.
     pub fn support_frame(&self) -> crate::Mat {
         self.support_frame.as_deref().copied().unwrap_or(*self.source_transform)
+    }
+
+    /// The frame the body was made in, where the Moves and the Aligns since have put it. A spot kept
+    /// in it stays on the body.
+    pub(crate) fn made_frame(&self) -> crate::Mat {
+        let frame = self.support_frame();
+        self.aligned.as_deref().map_or(frame, |aligned| crate::mat_mul(&frame, aligned))
+    }
+
+    /// Take the Align `motion`, made of the body in place, into [`Self::made_frame`].
+    pub(crate) fn add_align(&mut self, motion: &crate::Mat) {
+        let Some(inverse) = crate::mat_inverse(&self.support_frame()) else { return };
+        self.aligned = Some(std::sync::Arc::new(crate::mat_mul(&inverse, &crate::mat_mul(motion, &self.made_frame()))));
     }
     pub fn definition_name(&self) -> &str {
         self.source_name.as_deref().unwrap_or(&self.name)
@@ -3349,6 +3368,10 @@ impl ModelState {
                 // retaining ownership must not replace it with the input frame.
                 if !matches!(f.kind, FeatureKind::Move { copy: false, .. }) {
                     b.support_frame = old.support_frame.clone();
+                }
+                // As Move, Align has already added its own turn and shift.
+                if !matches!(f.kind, FeatureKind::Align { .. }) {
+                    b.aligned = old.aligned.clone();
                 }
             }
             // An in-place operation can replace the solid while keeping its producer.
@@ -10673,6 +10696,7 @@ fn passed_through(before: &ModelBody, after: &ModelBody) -> bool {
         && (before.component, before.transferred) == (after.component, after.transferred)
         && before.source_transform == after.source_transform
         && before.support_frame == after.support_frame
+        && before.aligned == after.aligned
 }
 
 impl Relative {
@@ -20638,6 +20662,7 @@ fn kept_pieces(
     body.component = from.component;
     body.source_transform = source_transform;
     body.support_frame = support_frame;
+    body.aligned = from.aligned.clone();
     body.transferred = true;
     body.kept_removed = true;
     let pieces = if body.body.is_mesh() { Vec::new() } else { body.body.lumps().unwrap_or_default() };
@@ -20688,6 +20713,7 @@ fn named_pieces_of(
         // piece's body a later piece's name and mark, so the first carries the frame too.
         piece.source_transform = mb.source_transform.clone();
         piece.support_frame = mb.support_frame.clone();
+        piece.aligned = mb.aligned.clone();
         if k == 0 {
             piece.separated_from = mb.separated_from.clone();
         }
@@ -48540,6 +48566,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.source_name = b.source_name.clone();
     moved.source_transform = crate::mat_mul(m, &b.source_transform).into();
     moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
+    moved.aligned = b.aligned.clone();
     moved.imported = b.imported.clone();
     moved.repair_issue = b.repair_issue.clone();
     moved.rim_anchor = crate::naming::moved_rim_anchor(b, &placed.body, m);
@@ -48733,6 +48760,7 @@ fn world_state_placed(
             placed.source_name = Some(b.definition_name().to_string());
             placed.source_transform = crate::mat_mul(&bm, &b.source_transform).into();
             placed.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&bm, s)));
+            placed.aligned = b.aligned.clone();
             placed.component = comp;
             placed.transferred = b.transferred;
             // A placed copy is what its definition is: a closed surface stays a surface (#35999).
@@ -50623,6 +50651,7 @@ fn finish_split(
         piece.transferred = true;
         piece.source_transform = source_transform.clone();
         piece.support_frame = support_frame.clone();
+        piece.aligned = mb.aligned.clone();
         additional.push(piece);
     }
     if let Some(slot) = st.bodies.get_mut(index) {

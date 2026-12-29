@@ -429,6 +429,7 @@ struct BodyKey {
     source_name: Option<String>,
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
+    aligned: Option<[[u64; 4]; 4]>,
     split_from: Option<String>,
     separated_from: Option<(String, u64)>,
     copied_from: Option<(String, u64)>,
@@ -460,6 +461,7 @@ impl BodyKey {
             source_name: b.source_name.clone(),
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
+            aligned: b.aligned.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
             split_from: b.split_from.clone(),
             separated_from: b.separated_from.clone(),
             copied_from: b.copied_from.clone(),
@@ -687,6 +689,9 @@ impl Writer {
         }
         if let Some(anchor) = &b.rim_anchor {
             r["rim_anchor"] = json!(anchor.as_ref());
+        }
+        if let Some(m) = b.aligned.as_deref() {
+            r["aligned"] = json!(m);
         }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
@@ -1230,6 +1235,9 @@ impl Model {
             if has_move_read_by_copier(doc) {
                 records["move_records"] = json!(1);
             }
+            if has_align(doc) {
+                records["align_records"] = json!(1);
+            }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1448,6 +1456,13 @@ impl SavedModel {
                     return Err(bad("saved model: rim anchor"));
                 }
                 b.rim_anchor = Some(Arc::new(anchor));
+            }
+            if let Some(m) = r.get("aligned") {
+                let m: crate::Mat = decode(m).map_err(|_| bad("saved model: aligned"))?;
+                if m.iter().flatten().any(|x| !x.is_finite()) {
+                    return Err(bad("saved model: aligned"));
+                }
+                b.aligned = Some(std::sync::Arc::new(m));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
@@ -2375,6 +2390,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("move_records") {
             records["move_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("align_records") {
+            records["align_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -2531,6 +2549,12 @@ impl Model {
         // differently.
         if fingerprints_match && has_move_read_by_copier(doc) && saved.records.get("move_records").and_then(Json::as_u64) != Some(1) {
             return Err(bad("saved model: Move records need reevaluation"));
+        }
+        // A model saved before its bodies kept what an Align did to them (#34414) would have a note
+        // put on an aligned body jump by it once the body is made again: the design is evaluated
+        // again as it opens. Not for a linked design, of which only the final bodies are read.
+        if !final_only && has_align(doc) && saved.records.get("align_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: Align records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -3282,6 +3306,11 @@ fn cache_adopted_result(
 /// (#32379): only such a design needs the Moves' records in its saved model.
 fn has_move_read_by_copier(doc: &Document) -> bool {
     doc.features.iter().enumerate().any(|(at, f)| matches!(f.kind, FeatureKind::Move { copy: false, .. }) && crate::eval::copier_after(doc, at))
+}
+
+/// Whether `doc` has an Align: only such a design's bodies have [`ModelBody::aligned`] to save.
+fn has_align(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Align { .. }))
 }
 
 /// Whether `doc` has a tapped hole whose thread is cut into its wall.
