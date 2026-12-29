@@ -14,6 +14,9 @@
 //!   list, keeps the plain lines.
 //! - **Scale and angle** turn and stretch the pattern on paper, about the paper's origin. Pattern
 //!   lengths are paper millimetres, so a section at 1:10 and one at 1:2 hatch with the same spacing.
+//! - **The quarter turn only tells touching parts apart.** Parts of one material start from the
+//!   same hatch, so where two of them touch, the section draws one a quarter turn further, or with
+//!   its spacing changed, as it does for plain hatches. The turn says nothing else about the part.
 //!
 //! Validate after deserialization and before use: serde does not call [`MaterialHatch::validate`].
 
