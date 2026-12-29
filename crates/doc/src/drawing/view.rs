@@ -1228,7 +1228,9 @@ impl Drawing {
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
-        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear and angle dimensions".into())
+        require(contents.is_empty(), || {
+            "a broken view can only have linear and angle dimensions for now: remove its other annotations and sketches first".into()
+        })
     }
 
     /// Whether a view can be made from view `parent`, the one rule a new view, a saved one and a
