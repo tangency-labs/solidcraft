@@ -520,6 +520,26 @@ fn a_sheet_brought_down_to_meet_an_edge_at_an_inside_corner_cuts_nothing_off_the
     }
 }
 
+/// The same two sheets in a Mutual Trim with Extend. Both are flat, so neither is short of where the other's
+/// plane runs, and nothing is extended until they meet: the sheet goes down to the L, and the L is trimmed
+/// along y = 6, all across, as any trim by a flat sheet is. Kept below it, 12 × 5 + 4 × 1 = 64; the sheet is
+/// 5 high.
+#[test]
+fn a_trim_with_extend_of_a_sheet_over_an_inside_corner_cuts_the_leg_it_crosses() {
+    let l = outline(&[[0.0, 0.0], [12.0, 0.0], [12.0, 5.0], [4.0, 5.0], [4.0, 12.0], [0.0, 12.0]]);
+    let keep_l = crate::TrimKeep::Side(Vec3::new(8.0, 2.0, 0.0));
+    for (from, to) in [(-20.0, 60.0), (4.0, 12.0)] {
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![line([from, 6.0], [to, 6.0])]], 1.0, 5.0).unwrap();
+        let keep = crate::TrimKeep::Side(Vec3::new(0.5 * (from + to), 6.0, 4.0));
+        let first = crate::mutual_trim(&l, &wall, keep_l, keep, true).unwrap();
+        let (up, ell) = crate::mutual_trim(&wall, &l, keep, keep_l, true).unwrap();
+        for (ell, up) in [first, (ell, up)] {
+            let areas = [measure(&ell).unwrap().area, measure(&up).unwrap().area];
+            assert!((areas[0] - 64.0).abs().max((areas[1] - 5.0 * (to - from)).abs()) < 1e-6, "x = {from}…{to}: {areas:?}");
+        }
+    }
+}
+
 /// #43244: up to a slanted plane the L would lose the end of its long leg: refused. The plane through (4, 6) and (12, 7) crosses that leg
 /// at x = 0, y = 5.5.
 #[test]
