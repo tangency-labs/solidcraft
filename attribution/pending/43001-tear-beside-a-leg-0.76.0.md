@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/sheet-tear-beside-a-leg-0.76.0.sc | SolidCraft contributors | Original synthetic plate with a leg and one flange on its lower face, saved by the SolidCraft 0.76.0 release CLI for issue #43001; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

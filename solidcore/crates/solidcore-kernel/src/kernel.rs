@@ -343,6 +343,51 @@ impl TraceEnds {
     }
 }
 
+/// How an intersection leaves the pieces a domain side, such as a seam, cuts the crossing of two
+/// nearly touching surfaces into (not upstream, tangency-labs/solidcraft#39711): as they were
+/// traced, or joined where they meet at the side. A boolean asks for the second only after the
+/// first gave a result in doubt ([`Kernel::with_side_pieces`]). A clone notes into the same
+/// record, as [`TraceEnds`]'s does.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SidePieces {
+    joined: bool,
+    /// Whether pieces were left as traced that would be joined; `None` where nobody asks.
+    left: Option<Arc<AtomicBool>>,
+    /// Points along the crossings that the surfaces last intersected are proved to have, and that
+    /// could not be followed. Only the faces tell whether one runs in them.
+    lost: RefCell<Vec<crate::math::Point3>>,
+}
+
+impl SidePieces {
+    /// Whether anything is to be looked for: they are joined, or somebody asks.
+    pub(crate) fn wanted(&self) -> bool {
+        self.joined || self.left.is_some()
+    }
+
+    /// Whether they are joined.
+    pub(crate) const fn are_joined(&self) -> bool {
+        self.joined
+    }
+
+    /// Notes points along a crossing that could not be followed.
+    pub(crate) fn lose(&self, points: Vec<crate::math::Point3>) {
+        self.lost.borrow_mut().extend(points);
+    }
+
+    /// The points noted since the last call.
+    pub(crate) fn take_lost(&self) -> Vec<crate::math::Point3> {
+        self.lost.take()
+    }
+
+    /// Whether pieces that `differ` once joined are joined. Notes them where they are not.
+    pub(crate) fn join(&self, differ: bool) -> bool {
+        if let (false, true, Some(left)) = (self.joined, differ, &self.left) {
+            left.store(true, Ordering::Relaxed);
+        }
+        self.joined
+    }
+}
+
 /// Whether a trimmed offset is carried on where the hair of it left past a knot closes to a point
 /// (not upstream, tangency-labs/solidcraft#40953), and whether one was left as it is that could be.
 /// A clone notes into the same record, as with [`TraceEnds`].
@@ -1249,8 +1294,8 @@ pub struct Caches {
     pub(crate) exact_plane_lift: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#21194): whether a boolean works at a finer zone
     /// where a cylinder is sunk a hair into a flat face. Set by
-    /// [`Kernel::set_sunk_cylinders_apart`].
-    pub(crate) sunk_cylinders_apart: bool,
+    /// [`Kernel::set_sunk_cylinders_apart`]. A [`Cell`] as [`Self::refit_raising_trims`].
+    pub(crate) sunk_cylinders_apart: Cell<bool>,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -1317,6 +1362,9 @@ pub struct Caches {
     /// end point it stops just short of, and whether one was left short
     /// ([`Kernel::with_trace_ends_closed`]). Crate-private: not a kernel option.
     pub(crate) trace_ends: TraceEnds,
+    /// Not upstream (tangency-labs/solidcraft#39711): whether the pieces a seam cuts a crossing
+    /// into are joined ([`Kernel::with_side_pieces`]). Crate-private: not a kernel option.
+    pub(crate) side_pieces: SidePieces,
     /// Not upstream (tangency-labs/solidcraft#40953): whether a hair of an offset that closes to a
     /// point is carried on, and whether one was left ([`Kernel::with_closing_hairs`]).
     /// Crate-private: not a kernel option.
@@ -1346,7 +1394,7 @@ impl Default for Caches {
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
             exact_plane_lift: Cell::new(false),
-            sunk_cylinders_apart: false,
+            sunk_cylinders_apart: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
@@ -1358,6 +1406,7 @@ impl Default for Caches {
             loft_walls_remade: Cell::new(false),
             loft_walls: Cell::default(),
             trace_ends: TraceEnds::default(),
+            side_pieces: SidePieces::default(),
             closing_hairs: ClosingHairs::default(),
             contacts: ContactReadings::default(),
         }
@@ -1377,7 +1426,7 @@ impl Caches {
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
             exact_plane_lift: Cell::new(self.exact_plane_lift.get()),
-            sunk_cylinders_apart: self.sunk_cylinders_apart,
+            sunk_cylinders_apart: Cell::new(self.sunk_cylinders_apart.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
@@ -1388,6 +1437,7 @@ impl Caches {
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
+            side_pieces: self.side_pieces.clone(),
             closing_hairs: self.closing_hairs.clone(),
             contacts: self.contacts.clone(),
             ..Self::default()
@@ -4471,7 +4521,7 @@ impl Kernel {
                 // (and trims meet at a vertex as the caller's do)
                 trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
                 exact_plane_lift: Cell::new(k.caches.exact_plane_lift.get()),
-                sunk_cylinders_apart: k.caches.sunk_cylinders_apart,
+                sunk_cylinders_apart: Cell::new(k.caches.sunk_cylinders_apart.get()),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -4483,6 +4533,8 @@ impl Kernel {
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (its workers' traces end as its own do, and note into its record)
                 trace_ends: k.caches.trace_ends.clone(),
+                // (and so do the pieces a seam cuts a crossing into)
+                side_pieces: k.caches.side_pieces.clone(),
                 closing_hairs: k.caches.closing_hairs.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
@@ -4920,6 +4972,26 @@ impl Kernel {
         (out, left_short.load(Ordering::Relaxed))
     }
 
+    /// Runs `f` with the pieces a seam cuts the crossing of two nearly touching surfaces into
+    /// `joined`, or left as they were traced, and gives with its result whether any were left that
+    /// would be joined; then restores the previous mode (tangency-labs/solidcraft#39711).
+    pub fn with_side_pieces<T>(
+        &mut self,
+        joined: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let left = Arc::default();
+        let pieces = SidePieces {
+            joined,
+            left: Some(Arc::clone(&left)),
+            lost: RefCell::default(),
+        };
+        let held = std::mem::replace(&mut self.caches.side_pieces, pieces);
+        let out = f(self);
+        self.caches.side_pieces = held;
+        (out, left.load(Ordering::Relaxed))
+    }
+
     /// Runs `f` with every hair of a trimmed offset that closes to a point carried on until it does
     /// not (`carried_on`) or left as it is, and gives with its result whether one was left; then
     /// restores the previous mode (tangency-labs/solidcraft#40953). Carrying one on moves where the
@@ -4994,13 +5066,13 @@ impl Kernel {
     /// two apart (`boolean::operand_tolerances`). Off by default. A caller sets it for the second
     /// try at a boolean refused without it, so every boolean that builds keeps its result.
     pub fn set_sunk_cylinders_apart(&mut self, apart: bool) {
-        self.caches.sunk_cylinders_apart = apart;
+        self.caches.sunk_cylinders_apart.set(apart);
     }
 
     /// Not upstream: what [`Self::set_sunk_cylinders_apart`] set.
     #[must_use]
     pub fn sunk_cylinders_apart(&self) -> bool {
-        self.caches.sunk_cylinders_apart
+        self.caches.sunk_cylinders_apart.get()
     }
 
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap
