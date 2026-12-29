@@ -219,12 +219,7 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
                 }
             }
             FaceLabel::Spline => {
-                if !body
-                    .try_record()
-                    .ok()
-                    .and_then(|r| r.faces.get(face))
-                    .is_some_and(|rec| k::spline_hull_contains(&rec.surface, arr(position), tol))
-                {
+                if !body.face_exact(face).is_some_and(|exact| k::spline_hull_contains(&exact.surface, arr(position), tol)) {
                     continue;
                 }
                 let Ok(Some(foot)) = body.point_lies_on_face(face, position, tol) else { continue };

@@ -50,6 +50,21 @@ pub fn member(doc: &Document, st: &ModelState, plane: &PlaneRef) -> Result<Membe
     let PlaneRef::Face { anchor: Some(anchor), .. } = plane else { return Err(invalid("an end cap needs a planar face picked on a frame member")) };
     let source = doc.feature(anchor.target.origin_feature).ok_or_else(|| invalid("the capped member's feature no longer exists"))?;
     if !matches!(source.kind, FeatureKind::FrameMember { .. }) {
+        if matches!(source.kind, FeatureKind::FrameTrim { .. })
+            && let Some(body) = doc.anchored_body(st, &anchor.target)
+            && let Ok((indices, _)) = doc.anchored_face_indices(st, body, &anchor.target)
+            && let Some(record) = st.frame_members.iter().find(|r| r.body == body.name)
+            && record.fitted.iter().flatten().any(|fit| {
+                let planes = fit.exposed_planes(&body.body);
+                planes.len() > 1
+                    && indices
+                        .iter()
+                        .filter_map(|&i| body.body.planar_face(i))
+                        .any(|face| planes.iter().any(|p| p.matches_oriented_face(face.origin, face.normal(), 1.0 - 1e-12, 1e-6)))
+            })
+        {
+            return Err(invalid("an end cap needs a full square end, and this face is only part of a fitted end"));
+        }
         return Err(invalid("the face is not on a frame member"));
     }
     let line = crate::frame::member_of_body(doc, st, source, &anchor.target.body)?
