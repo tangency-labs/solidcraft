@@ -2329,6 +2329,29 @@ fn edge_lies_along_face(
     Ok(true)
 }
 
+/// Whether edge `e` of `sheet`, which lies on the surface of face `f` of `target`, comes to `f`
+/// itself: some of it, or an end of it, lies in the face or on its boundary within `tol`.
+///
+/// # Errors
+/// Those of the classification.
+fn edge_reaches_face(
+    k: &Kernel,
+    sheet: &Brep,
+    e: EdgeId,
+    target: &mut Brep,
+    f: FaceId,
+    tol: f64,
+) -> Result<bool> {
+    let curve = edge_curve(k, sheet, e)?;
+    let all = curve.natural_interval();
+    let runs = face::p2::classify_free_curve_on_face(k, target, f, &curve, all, tol, true)?;
+    Ok(runs.iter().any(|run| {
+        [run.start.0, run.mid, run.end.0]
+            .iter()
+            .any(|&class| class != PointClassType::Unknown)
+    }))
+}
+
 /// Along-`away` extent from `p_v` of the uncut sheet rails on `support_face`, together with
 /// their crossing with `end_plane` nearest `p_v`.
 #[allow(clippy::too_many_arguments)]
@@ -4570,6 +4593,32 @@ impl FilletSession<'_> {
             // end lays that face open, not another in its plane
             if on.iter().any(|f| ceilings.contains(f)) {
                 on.retain(|f| ceilings.contains(f));
+            }
+            // (tangency-labs/solidcraft#4499) a ledge that a notch cuts in two is two faces in one
+            // plane: a blend that ends on one of them lays that one open, and not the other,
+            // which it never reaches
+            if on.len() > 1 {
+                let mut at_ends = Vec::new();
+                for s in edge::faces(&sheet, e, None)? {
+                    let round = piece_round.get(&s).or_else(|| round_of.get(&s));
+                    if let Some(&be) = round.and_then(|&i| blended_edges.get(i)) {
+                        let (start, end) = edge::start_end_vertices(self.objects.target, be)?;
+                        for v in [start, end].into_iter().flatten() {
+                            at_ends.extend(vertex::faces(self.objects.target, v)?);
+                        }
+                    }
+                }
+                if on.iter().any(|f| at_ends.contains(f)) {
+                    let mut reached = Vec::new();
+                    for f in on {
+                        if at_ends.contains(&f)
+                            || edge_reaches_face(k, &sheet, e, self.objects.target, f, tol)?
+                        {
+                            reached.push(f);
+                        }
+                    }
+                    on = reached;
+                }
             }
             // (a blend that ends there crosses the wall from one of its faces to the other: one
             // wider than the notch comes back to the face it left, and does not end on it)
