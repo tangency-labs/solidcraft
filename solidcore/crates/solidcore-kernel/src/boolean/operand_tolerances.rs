@@ -526,17 +526,25 @@ fn distinct_clearances(k: &Kernel, a: &Brep, b: &Brep) -> Result<(f64, f64)> {
     Ok((first.min(second), distinct_parallel_planes(k, a, b)?))
 }
 
-/// The operands as they were before the gap between two parallel planes tightened them, for a
-/// boolean that is refused at that finer tolerance ([`matched_tolerances_or_without_planes`]).
-pub struct WithoutPlanes {
+/// The operands as they were before the gap between two parallel planes, or between two rims,
+/// tightened them, for a boolean that is refused at that finer tolerance
+/// ([`matched_tolerances_or_without_gap`]).
+pub struct WithoutGap {
     a: Snapshot,
     b: Snapshot,
-    /// The clearance of the corner feet, which holds whatever the planes do.
-    feet: f64,
+    left_out: LeftOut,
 }
 
-impl WithoutPlanes {
-    /// Both operands, matched by every rule of [`matched_tolerances`] but that of the planes.
+/// The rule of [`matched_tolerances`] a [`WithoutGap`] leaves out.
+enum LeftOut {
+    /// The planes', with the clearance of the corner feet, which holds whatever the planes do.
+    Planes { feet: f64 },
+    /// The rims'. The rules before it have been applied.
+    Rims,
+}
+
+impl WithoutGap {
+    /// Both operands, matched by every rule of [`matched_tolerances`] but the one left out.
     ///
     /// # Errors
     /// As [`matched_tolerances`].
@@ -544,8 +552,13 @@ impl WithoutPlanes {
         let (mut a, mut b) = (Brep::new(), Brep::new());
         a.restore(self.a);
         b.restore(self.b);
-        tighten_for_clearance(k, &mut a, &mut b, self.feet)?;
-        matched_after_clearance(k, &mut a, &mut b)?;
+        match self.left_out {
+            LeftOut::Planes { feet } => {
+                tighten_for_clearance(k, &mut a, &mut b, feet)?;
+                matched_after_clearance(k, &mut a, &mut b)?;
+            }
+            LeftOut::Rims => matched_after_rims(k, &mut a, &mut b)?,
+        }
         Ok((a, b))
     }
 }
@@ -554,15 +567,15 @@ fn resolve_distinct_corner_feet(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-) -> Result<Option<WithoutPlanes>> {
+) -> Result<Option<WithoutGap>> {
     let (feet, planes) = distinct_clearances(k, a, b)?;
     let before = (a.tolerance(), b.tolerance());
     let need = zone_tolerance(FEATURE_MARGIN * planes);
     let kept = if planes < feet && need > 0.0 && need < before.0.max(before.1) {
-        Some(WithoutPlanes {
+        Some(WithoutGap {
             a: a.snapshot()?,
             b: b.snapshot()?,
-            feet,
+            left_out: LeftOut::Planes { feet },
         })
     } else {
         None
@@ -749,7 +762,7 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
-    matched_tolerances_or_without_planes(k, a, b).map(|_| ())
+    matched_tolerances_or_without_gap(k, a, b).map(|_| ())
 }
 
 /// [`matched_tolerances`], and the operands to run the boolean on once more if it is refused.
@@ -759,25 +772,54 @@ pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<
 /// curved side whose edges close only to the tolerance it came with, the finer one can leave the
 /// boolean's loops open there: a box cut from beside a twisted leg, 0.000015 mm below the top of
 /// the plate the leg stands on (#37439). At the tolerances the operands came with it builds.
-/// `None` where the planes tightened nothing.
+///
+/// So does a gap between two rims about one centre ([`distinct_circular_rims`]). A flange's rim
+/// and the ring that is to cut it off, solved to 40.0000000001 and 40, left a skin that thin to
+/// imprint, and the boolean was refused at the tolerance it asks for (SolidCraft #7549). At the
+/// tolerances the operands came with, the two walls are one.
+///
+/// `None` where neither tightened anything. Where both did, only the planes' is left out.
 ///
 /// # Errors
 /// As [`matched_tolerances`].
-pub fn matched_tolerances_or_without_planes(
+pub fn matched_tolerances_or_without_gap(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-) -> Result<Option<WithoutPlanes>> {
+) -> Result<Option<WithoutGap>> {
     tightened_to_finer(k, a, b)?;
-    let without = resolve_distinct_corner_feet(k, a, b)?;
-    matched_after_clearance(k, a, b)?;
-    Ok(without)
+    let without_planes = resolve_distinct_corner_feet(k, a, b)?;
+    let without_rims = matched_after_clearance(k, a, b)?;
+    Ok(without_planes.or(without_rims))
 }
 
-/// The rules of [`matched_tolerances`] after the feet's and the planes'.
-fn matched_after_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
-    let rim_clearance = distinct_circular_rims(k, a, b)?;
-    tighten_for_clearance(k, a, b, rim_clearance)?;
+/// The rules of [`matched_tolerances`] after the feet's and the planes'. The operands as they
+/// were before the rims' rule, where it tightened them.
+fn matched_after_clearance(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<Option<WithoutGap>> {
+    let rims = distinct_circular_rims(k, a, b)?;
+    let before = (a.tolerance(), b.tolerance());
+    let need = zone_tolerance(FEATURE_MARGIN * rims);
+    let kept = if need > 0.0 && need < before.0.max(before.1) {
+        Some(WithoutGap {
+            a: a.snapshot()?,
+            b: b.snapshot()?,
+            left_out: LeftOut::Rims,
+        })
+    } else {
+        None
+    };
+    tighten_for_clearance(k, a, b, rims)?;
+    let kept = kept.filter(|_| (a.tolerance(), b.tolerance()) != before);
+    matched_after_rims(k, a, b)?;
+    Ok(kept)
+}
+
+/// The rules of [`matched_tolerances`] after the rims'.
+fn matched_after_rims(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let circle_clearance = distinct_smooth_circles(k, a, b)?;
     tighten_for_clearance(k, a, b, circle_clearance)?;
     squeezed_into_balls(k, b, a)?;
