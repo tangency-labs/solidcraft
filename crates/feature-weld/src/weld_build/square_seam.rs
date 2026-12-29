@@ -8,8 +8,8 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, affine};
 
 use super::{
-    FaceSurface, GrooveSide, Picked, SMOOTH_JOIN, TOUCH, arrow_side, cross, distances, dot, end_across, face_surface, picked, plate, read_plate, seam,
-    vsub, vunit,
+    FaceSurface, GrooveSide, Picked, SMOOTH_JOIN, TOUCH, arrow_side, cross, distances, dot, end_across, face_surface, picked, plate, read_plate,
+    seam, vsub, vunit,
 };
 use crate::weld::WeldSettings;
 
@@ -204,8 +204,7 @@ impl End {
                     return false;
                 }
                 let on = normal_point(body, self.face);
-                dot(d, n).abs() > SMOOTH_JOIN
-                    || (dot(d, n).abs() < level && (parallel || on.is_some_and(|p| dot(vsub(o, p), n).abs() < level * r)))
+                dot(d, n).abs() > SMOOTH_JOIN || (dot(d, n).abs() < level && (parallel || on.is_some_and(|p| dot(vsub(o, p), n).abs() < level * r)))
             }
             _ => false,
         }

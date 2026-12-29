@@ -416,9 +416,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             let hint = if state.closed_run && in_lengths {
                 Some("This joint runs closed (a ring): what is set under Length is laid round it, each length with its own two ends.")
             } else if state.closed_run {
-                Some(
-                    "This joint runs closed (a ring): the bead goes all the way round, with no ends. All around sets only the circle in its symbol.",
-                )
+                Some("This joint runs closed (a ring): the bead goes all the way round, with no ends. All around sets only the circle in its symbol.")
             } else if state.all_around {
                 Some("All around: the bead runs round the standing part's foot, its ends too.")
             } else {

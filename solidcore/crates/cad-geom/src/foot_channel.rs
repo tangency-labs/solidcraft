@@ -560,7 +560,11 @@ impl<'a> Ends<'a> {
         match self.hang {
             None => vec![(-turn, turn, false)],
             Some(hang) if hang < turn => {
-                vec![(-turn, -hang, false), (-hang, hang, true), (hang, turn, false)]
+                vec![
+                    (-turn, -hang, false),
+                    (-hang, hang, true),
+                    (hang, turn, false),
+                ]
             }
             Some(_) => vec![(-turn, turn, true)],
         }
@@ -644,7 +648,11 @@ impl<'a> Ends<'a> {
         let mut arcs = Vec::new();
         for (way, root) in [(-1.0, first), (1.0, end)] {
             let at = |curve: &Vec<P3>| {
-                let point = if way < 0.0 { curve.first() } else { curve.last() };
+                let point = if way < 0.0 {
+                    curve.first()
+                } else {
+                    curve.last()
+                };
                 point.copied()
             };
             let rails = if way < 0.0 {
@@ -940,9 +948,13 @@ mod tests {
                 assert_eq!(to, key(patch.edges[(k + 1) % n][0]), "a loop is open");
                 assert_ne!(from, to, "an edge of no length");
                 // (two edges with the same ends differ in their middle)
-                let middle = key(scaled(add(edge[edge.len() / 2], edge[(edge.len() - 1) / 2]), 0.5));
-                *runs.entry((from.min(to), from.max(to), middle)).or_insert(0) +=
-                    if from < to { 1 } else { 10 };
+                let middle = key(scaled(
+                    add(edge[edge.len() / 2], edge[(edge.len() - 1) / 2]),
+                    0.5,
+                ));
+                *runs
+                    .entry((from.min(to), from.max(to), middle))
+                    .or_insert(0) += if from < to { 1 } else { 10 };
             }
         }
         assert!(runs.values().all(|n| *n == 11), "{runs:?}");
@@ -983,7 +995,10 @@ mod tests {
             let patches = on.patches(&HERE).unwrap();
             closes(&patches);
             let got = volume(&on, &patches);
-            assert!((got - want).abs() < 5e-4 * want, "{what}: {got}, not {want}");
+            assert!(
+                (got - want).abs() < 5e-4 * want,
+                "{what}: {got}, not {want}"
+            );
             for edge in patches.last().unwrap().edges.iter().flat_map(|e| points(e)) {
                 let high = edge[2] + on.round;
                 let off = (edge[0] * edge[0] + high * high).sqrt() - on.round;
@@ -1021,7 +1036,10 @@ mod tests {
             let patches = on.patches(&place).unwrap();
             closes(&patches);
             let got = volume(&on, &patches);
-            assert!((got - want).abs() < 5e-4 * want, "{what}: {got}, not {want}");
+            assert!(
+                (got - want).abs() < 5e-4 * want,
+                "{what}: {got}, not {want}"
+            );
             for patch in &patches {
                 assert!((dot(patch.out, patch.out) - 1.0).abs() < 1e-9, "{what}");
             }
@@ -1068,7 +1086,10 @@ mod tests {
             let patches = on.patches(&HERE).unwrap();
             closes(&patches);
             let got = volume(&on, &patches);
-            assert!((got - want).abs() < 5e-4 * want, "{what}: {got}, not {want}");
+            assert!(
+                (got - want).abs() < 5e-4 * want,
+                "{what}: {got}, not {want}"
+            );
             for edge in patches.last().unwrap().edges.iter().flat_map(|e| points(e)) {
                 let high = edge[2] + on.round + on.gap;
                 let off = (edge[0] * edge[0] + high * high).sqrt() - on.round;
@@ -1106,7 +1127,10 @@ mod tests {
             },
             FootChannel { limit: 8.0, ..TUBE },
         ] {
-            assert!(on.reach().is_none() && on.patches(&HERE).is_none(), "{on:?}");
+            assert!(
+                on.reach().is_none() && on.patches(&HERE).is_none(),
+                "{on:?}"
+            );
         }
     }
 
@@ -1152,7 +1176,10 @@ mod tests {
             let patches = on.patches(&HERE).unwrap();
             closes(&patches);
             let got = volume(&on, &patches);
-            assert!((got - want).abs() < 5e-4 * want, "{what}: {got}, not {want}");
+            assert!(
+                (got - want).abs() < 5e-4 * want,
+                "{what}: {got}, not {want}"
+            );
             assert!((on.half().unwrap() - half).abs() < 1e-3, "{what}");
             // out to the rim, and down to the end of the corner
             let edges = patches.iter().flat_map(|p| &p.edges);
@@ -1209,7 +1236,10 @@ mod tests {
             let patches = on.patches(&HERE).unwrap();
             closes(&patches);
             let got = volume(&on, &patches);
-            assert!((got - want).abs() < 5e-4 * want, "{what}: {got}, not {want}");
+            assert!(
+                (got - want).abs() < 5e-4 * want,
+                "{what}: {got}, not {want}"
+            );
             assert!((on.half().unwrap() - half).abs() < 1e-3, "{what}");
             // out to the box's side and no further, and a depth is measured in from there
             let edges = patches.iter().flat_map(|p| &p.edges);

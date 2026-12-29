@@ -16,8 +16,8 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use super::{
-    BuiltWeld, END_FIT, Result, StraightCorner, TOUCH, WeldBuildRefusal, WeldNotice, arr, direct, dot, faced_section, foot, joint_faces,
-    leg_room, root_arc, sections_told, start_pick, straight_corner, vadd, vscale, vsub, vunit,
+    BuiltWeld, END_FIT, Result, StraightCorner, TOUCH, WeldBuildRefusal, WeldNotice, arr, direct, dot, faced_section, foot, joint_faces, leg_room,
+    root_arc, sections_told, start_pick, straight_corner, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, Row};

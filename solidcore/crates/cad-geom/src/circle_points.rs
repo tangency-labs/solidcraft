@@ -750,7 +750,11 @@ mod tests {
             assert!((made.ahead.len() - radius).abs() < TOL && (made.ahead.y - 1.0).abs() < 1e-3);
             let corners: Vec<Vec2> = made.outline.iter().map(Seg2Geom::start).collect();
             for (k, seg) in made.outline.iter().enumerate() {
-                assert!(seg.end().dist(corners[(k + 1) % 4]) < TOL, "{:?}", made.outline);
+                assert!(
+                    seg.end().dist(corners[(k + 1) % 4]) < TOL,
+                    "{:?}",
+                    made.outline
+                );
             }
             let turned: f64 = (0..4).map(|k| corners[k].cross(corners[(k + 1) % 4])).sum();
             assert!(turned > 0.0, "counter-clockwise");

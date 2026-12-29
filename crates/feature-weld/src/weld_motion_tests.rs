@@ -68,10 +68,7 @@ pub(crate) fn sheet(z: f64, t: f64) -> Body {
 pub(crate) fn face_at(b: &Body, n: [f64; 3], p: [f64; 3]) -> usize {
     let level = |f: &usize| b.face_square_level(*f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9);
     let off = |f: &usize| b.closest_to_point(&[*f], &[], p).unwrap().map_or(f64::INFINITY, |c| c.distance);
-    (0..b.face_count())
-        .filter(level)
-        .min_by(|f, g| off(f).total_cmp(&off(g)))
-        .unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
+    (0..b.face_count()).filter(level).min_by(|f, g| off(f).total_cmp(&off(g))).unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
 }
 
 /// Runs the cases of a table one after another and fails at its end with all that came out wrong, so that one does

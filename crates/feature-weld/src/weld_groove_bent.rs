@@ -1116,9 +1116,8 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], [throug
         let right_toe = right_toe.ok_or(no(JointPart::Right))?;
         walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?
     };
-    let in_pieces = |pieces: &[(usize, Seg2)], wall: &[(usize, Seg2)]| {
-        wall.last().is_some_and(|(last, _)| pieces.iter().filter(|(f, _)| f == last).count() > 1)
-    };
+    let in_pieces =
+        |pieces: &[(usize, Seg2)], wall: &[(usize, Seg2)]| wall.last().is_some_and(|(last, _)| pieces.iter().filter(|(f, _)| f == last).count() > 1);
     let hollow = [in_pieces(&left_pieces, &left_wall), in_pieces(&right_pieces, &right_wall)];
     let faces = [left_wall.iter().map(|&(f, _)| f).collect(), right_wall.iter().map(|&(f, _)| f).collect()];
     let walls = [left_wall.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), right_wall.into_iter().map(|(_, s)| s).collect()];

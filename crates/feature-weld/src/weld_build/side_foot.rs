@@ -112,11 +112,8 @@ pub(super) fn feet(p: &Picked, parts: &[(&str, &Body)]) -> Vec<Picked> {
         }
         let ends = [arr(first), arr(last)];
         // (not its ends: a seam up the side ends on the foot too)
-        let inner: Vec<[f64; 3]> = if points.len() > 2 {
-            points[1..points.len() - 1].iter().map(|&v| arr(v)).collect()
-        } else {
-            vec![vscale(vadd(ends[0], ends[1]), 0.5)]
-        };
+        let inner: Vec<[f64; 3]> =
+            if points.len() > 2 { points[1..points.len() - 1].iter().map(|&v| arr(v)).collect() } else { vec![vscale(vadd(ends[0], ends[1]), 0.5)] };
         // the nearest point, else others along the edge: at one place a cope may lie flat on its run
         let near = inner.iter().copied().min_by(|&a, &b| far(a).total_cmp(&far(b)));
         let along = [1, 2, 3].map(|k| inner.get(k * inner.len() / 4).copied());
@@ -156,9 +153,8 @@ pub(super) fn left_out_on_a_curved_seat(s: &WeldSettings, parts: &[(&str, &Body)
     };
     let Ok(line) = picked(s, "line", parts) else { return false };
     let Some(seats) = line.iter().map(under).collect::<Option<Vec<_>>>() else { return false };
-    let read = |&(part, face): &(usize, usize)| {
-        matches!(face_surface(parts[part].1, face), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }))
-    };
+    let read =
+        |&(part, face): &(usize, usize)| matches!(face_surface(parts[part].1, face), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
     !seats.iter().all(read)
 }
 

@@ -15,7 +15,6 @@ fn fillet(size: f64) -> WeldSide {
     }
 }
 
-
 /// A groove's root gap inside its sign, on one side of the line only, and its included angle
 /// outside it on both (ISO 2553:2019 6.2, 6.3): a double V of 50 and 60 degrees, 2.04 apart, the gap as
 /// given (W549: it was 2). A gap of nothing is left off, and neither is taken by a fillet.
@@ -780,7 +779,6 @@ const EVERY_KIND: [Kind; 21] = [
     Kind::BackingRun,
     Kind::BackingStrip,
 ];
-
 
 /// W426: a plug's depth of filling stands inside its sign (ISO 2553:2019 5.6, 5.7), not before it; a
 /// plug to the full depth has no number.

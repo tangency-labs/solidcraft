@@ -37,9 +37,9 @@ use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, boolean, transform_matrix};
 
+use crate::weld_build::TOUCH;
 use crate::weld_repeat;
 use crate::weld_rolled::{Round, cross};
-use crate::weld_build::TOUCH;
 use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, SeamSite, add, corners, lay, scale, seam_site_curved, site, sub};
 use crate::weld_spot::{SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotZone, check_sheets, positive};
 
@@ -522,7 +522,8 @@ pub fn fusion_seam_on(sheets: &[&Body], site: &SeamSite, weld: &FusionWeld) -> R
                 if let (Some((_, falls, (_, drawn))), Some(round)) = (below, far.as_ref().and_then(|far| far.round.as_ref())) {
                     let body = if falls { piece.body } else { transform_matrix(&piece.body, widen(drawn)?)? };
                     let op = if falls { BoolOp::Cut } else { BoolOp::Intersect };
-                    piece.body = boolean(&body, &round.solid(span)?, op)?.ok_or(FusionRefusal::Invalid("a fusion seam's root that came out empty"))?;
+                    piece.body =
+                        boolean(&body, &round.solid(span)?, op)?.ok_or(FusionRefusal::Invalid("a fusion seam's root that came out empty"))?;
                 }
                 pieces.push(piece);
                 continue;
@@ -659,8 +660,7 @@ fn on_a_slant(weld: &FusionWeld, round: &Round, far: Option<&Far>, slant: &Slant
     let (over, cap, cap_drawn) = dome(r, falls, (a, h));
     let slope = (top - bottom) / (t1 + deep);
     let wide = top + slope * over;
-    let mut long =
-        Sizes { top: -t1 - over, rim: over - t1, t1, t2, cap, zone: (wide, run_on(bottom, slope, past), deep + past), root: None };
+    let mut long = Sizes { top: -t1 - over, rim: over - t1, t1, t2, cap, zone: (wide, run_on(bottom, slope, past), deep + past), root: None };
     let mut root_drawn = 1.0;
     if let Some((face, falls, root)) = below {
         let (under, root, drawn) = dome(face.radius, falls, root);
@@ -950,14 +950,7 @@ fn square_round(sheets: &[&Body], on: &SeamSite) -> Result<bool> {
 /// # Errors
 /// [`fusion_seam_site`]'s, but for the sheets apart, overlapping or tilted; there
 /// [`seam_site_as_found`]'s.
-pub fn fusion_seam_site_as_found(
-    sheets: &[&Body],
-    picked: usize,
-    face: usize,
-    start: [f64; 3],
-    path: &[SeamPiece],
-    width: f64,
-) -> Result<SeamFound> {
+pub fn fusion_seam_site_as_found(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64) -> Result<SeamFound> {
     match fusion_seam_site(sheets, picked, face, start, path, width) {
         Ok(site) => Ok(SeamFound { site, notices: Vec::new(), gaps: Vec::new() }),
         Err(FusionRefusal::Path(SeamRefusal::AtJoint {

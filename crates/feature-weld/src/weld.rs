@@ -1455,7 +1455,12 @@ impl WeldSettings {
         {
             return Err("quality must be a known standard and level, e.g. ISO 5817-C".into());
         }
-        for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128), ("root insert note", &self.root_insert_note, 128)] {
+        for (name, value, max) in [
+            ("wps", &self.wps, 64),
+            ("tail_text", &self.tail_text, 256),
+            ("filler", &self.filler, 128),
+            ("root insert note", &self.root_insert_note, 128),
+        ] {
             plain(name, value.as_deref(), max)?;
         }
         if let Some(t) = &self.treatment {

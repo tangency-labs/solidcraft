@@ -2331,9 +2331,8 @@ fn a_hole_welded_shut_has_no_plug_sign_on_the_model_until_a_part_lies_under_it()
 fn a_plug_s_hole_is_read_again_only_when_a_part_changes_w628() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    let plate = |name: &str, x: f64, z: f64| {
-        json!({"length": 40, "width": 40, "height": 8, "corner": [x, -20, z], "operation": "new", "body_name": name})
-    };
+    let plate =
+        |name: &str, x: f64, z: f64| json!({"length": 40, "width": 40, "height": 8, "corner": [x, -20, z], "operation": "new", "body_name": name});
     h.app.run("parameters.add", json!({"name": "d", "expression": "12", "unit": "mm"})).unwrap();
     h.app.run("solid.box", plate("Plate", -20.0, 0.0)).unwrap();
     h.app.run("solid.hole", json!({"position": [0, 0, 8], "direction": [0, 0, -1], "diameter": "d", "targets": ["Plate"]})).unwrap();

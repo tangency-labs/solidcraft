@@ -60,16 +60,25 @@ mod tests {
         assert!((level_rim(25.0, 1.0) - 7.0).abs() < 1e-12);
         assert!(level_rim(1.0, 3.0).abs() < 1e-12);
         // half the radius aside is a twelfth of a turn
-        assert!(turn_to(30.0, 15.0).is_some_and(|turn| (turn - std::f64::consts::FRAC_PI_6).abs() < 1e-12));
+        assert!(
+            turn_to(30.0, 15.0)
+                .is_some_and(|turn| (turn - std::f64::consts::FRAC_PI_6).abs() < 1e-12)
+        );
         assert!(turn_to(30.0, 30.0).is_none());
         for (falls, off) in [(true, 1.0), (false, -1.0)] {
             // the height of each round over the wall's level, 7 out, is as far off as the wall
             let (down, up, across) = squeezed(25.0, falls, 7.0, 2.0);
             let out = 7.0 / across;
-            assert!((up * (1.0 - out * out).sqrt() - down + off).abs() < 1e-9, "squeezed, falls {falls}");
+            assert!(
+                (up * (1.0 - out * out).sqrt() - down + off).abs() < 1e-9,
+                "squeezed, falls {falls}"
+            );
             let (ball, drawn) = along(25.0, falls, 7.0, 2.0);
             let out = 7.0 / drawn;
-            assert!(((ball * ball - out * out).sqrt() - (ball - 2.0) + off).abs() < 1e-9, "along, falls {falls}");
+            assert!(
+                ((ball * ball - out * out).sqrt() - (ball - 2.0) + off).abs() < 1e-9,
+                "along, falls {falls}"
+            );
         }
     }
 }

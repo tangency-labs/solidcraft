@@ -370,4 +370,3 @@ fn spread(long: &[f64], turned: &[bool], placement: &TackPlacement) -> std::resu
     }
     Ok(out)
 }
-

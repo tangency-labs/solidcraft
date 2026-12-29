@@ -5,7 +5,7 @@ use core::f64::consts::TAU;
 
 use cad_values::Vec3;
 
-use crate::about_line::{same_line, Swing};
+use crate::about_line::{Swing, same_line};
 use crate::path::PathSpan;
 use crate::vec_geom::Vec3Geom;
 

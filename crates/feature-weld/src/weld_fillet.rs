@@ -641,7 +641,8 @@ const ENDS_TOO_LONG: &str = "a span shorter than its two ends need";
 type LaidGroup = ([End; 2], Vec<[f64; 2]>, Stretches);
 
 /// Told where [`shaped_or_square`] shaped the ends of a length within what there is of it.
-pub(crate) const ENDS_SHORTENED: &str = "Lengths too short for whole tapered or rounded ends at this size: their ends are shorter and meet in the middle.";
+pub(crate) const ENDS_SHORTENED: &str =
+    "Lengths too short for whole tapered or rounded ends at this size: their ends are shorter and meet in the middle.";
 /// Told where it left them square.
 const ENDS_SQUARED: &str = "Lengths too short for their tapered or rounded ends are built with square ends.";
 
@@ -1780,9 +1781,9 @@ fn hole_there(parts: &[&Body], one: &Placed, part: usize, face: BeadFace, spans:
     let cut = |[from, to]: [f64; 2]| from + GOLDEN * (to - from);
     let first: Vec<[f64; 2]> = asked.iter().map(|&s| [s[0], cut(s)]).collect();
     let last: Vec<[f64; 2]> = asked.iter().map(|&s| [cut(s), s[1]]).collect();
-    [first, last]
-        .iter()
-        .any(|spans| bead::holes_under(parts, std::slice::from_ref(one), face, spans).map_or(true, |found| found.iter().any(|hole| hole.part == part)))
+    [first, last].iter().any(|spans| {
+        bead::holes_under(parts, std::slice::from_ref(one), face, spans).map_or(true, |found| found.iter().any(|hole| hole.part == part))
+    })
 }
 
 /// [`hole_notices`] for each of `placed` over its own stretches in `groups`.
@@ -2906,7 +2907,8 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                 if on_line.is_empty() {
                     placed.push((Placed::Meet(meet), joint, told));
                 }
-                placed.extend(on_line.iter().map(|one| (Placed::Between(Between { parts: [a, b], faces: [f, g], line: one.ends, size }), joint, told)));
+                placed
+                    .extend(on_line.iter().map(|one| (Placed::Between(Between { parts: [a, b], faces: [f, g], line: one.ends, size }), joint, told)));
             }
         }
     }

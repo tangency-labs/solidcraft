@@ -420,8 +420,7 @@ fn welded_round_slot(out: &JointWelds, group: &str, picks: &[WeldPick], parts: [
     // same (W419)
     let on_lid = |k: usize| {
         let shares = |p: &Vec<WeldPick>| {
-            p.len() == picks.len()
-                && p.iter().zip(picks).enumerate().all(|(i, (a, b))| a.body == b.body && (i != k || a.index == b.index))
+            p.len() == picks.len() && p.iter().zip(picks).enumerate().all(|(i, (a, b))| a.body == b.body && (i != k || a.index == b.index))
         };
         out.welds.iter().filter_map(|(_, w)| w.picks.get(group)).any(shares)
             && lid_between_walls(parts[1 - k], parts[k], faces[k].face).ok().flatten().is_some()

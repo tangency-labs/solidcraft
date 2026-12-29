@@ -188,7 +188,8 @@ fn in_rows(thickness: f64, layers: usize) -> SurfacingStyle {
 #[test]
 fn bead_rows_run_round_a_shaft_and_a_bore_rowsround() {
     let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
-    let lay = |part: &Body, at: [f64; 3], layers: usize| surfacing(part, &[at], None, &in_rows(2.0, layers), &WeldSettings::default(), Level::C).unwrap();
+    let lay =
+        |part: &Body, at: [f64; 3], layers: usize| surfacing(part, &[at], None, &in_rows(2.0, layers), &WeldSettings::default(), Level::C).unwrap();
     let one = lay(&shaft, [10.0, 0.0, 7.0], 1);
     assert!(one.notices.is_empty(), "{:?}", one.notices);
     check(&one.layers[0], "rows round a shaft");

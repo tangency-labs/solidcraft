@@ -3,11 +3,11 @@
 //! gap builder only joints across a gap: each joint across a gap is built on its own, and its bead added
 //! to the others', cut back where they fill.
 
-use super::{WeldBuildRefusal, distance_within, vadd, vscale, vsub};
 use super::{
     BuiltWeld, GAP_SLACK, Picked, TOUCH, WeldNotice, as_face_picks, beside, boxes_beyond, fillet_joined, fillet_joints, find_joints, in_order_of,
     joint_faces, joint_picks, names_joint, nearest, one_by_one, other_side_added, picked,
 };
+use super::{WeldBuildRefusal, distance_within, vadd, vscale, vsub};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, no_edge_between};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, max_gap};

@@ -5,8 +5,7 @@
 use solidcraft_kernel::{Body, PointClass};
 
 use super::{
-    DEFAULT_REACH_MM, FilletPick, OFF_JOINT, Picked, TOUCH, box_beyond, dot, faces_meet, joint_faces, on_face, picked, vadd, vscale, vsub,
-    vunit,
+    DEFAULT_REACH_MM, FilletPick, OFF_JOINT, Picked, TOUCH, box_beyond, dot, faces_meet, joint_faces, on_face, picked, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 

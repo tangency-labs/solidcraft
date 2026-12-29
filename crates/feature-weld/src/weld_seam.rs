@@ -1280,11 +1280,7 @@ fn nugget_on_rolled(sheets: &[&Body], site: &SeamSite, gap: f64, width: f64, (lo
     };
     // the rims' level: under the path's where the sheets fall away from it, over it in a hollow
     let sag = r - (r * r - a * a).sqrt();
-    let level = if round {
-        0.0
-    } else {
-        (if face.outward(u) { -sag } else { sag }).min((0.5 * up).min(a - down)).max((-0.5 * down).max(up - a))
-    };
+    let level = if round { 0.0 } else { (if face.outward(u) { -sag } else { sag }).min((0.5 * up).min(a - down)).max((-0.5 * down).max(up - a)) };
     let quarter = affine::rotation([0.0; 3], u, FRAC_PI_2)?;
     let left = affine::apply_point(&quarter, t);
     let build = || -> Result<Body> {
@@ -1451,7 +1447,15 @@ fn marks_on_faces(sheets: &[&Body], site: &SeamSite, width: f64, look: SeamLook)
 /// the face's cylinder in the zone's column, and a seam of the same path elsewhere on them (its lengths)
 /// is the first one moved. The site has proved that the faces hold the column. `None` on any other face,
 /// or where the path comes too near a quarter turn round one for its skin.
-fn rolled_marks(sheets: &[&Body], site: &SeamSite, laid: &[Laid], radii: [f64; 3], h: f64, reach: f64, look: SeamLook) -> Result<Option<Vec<SpotPiece>>> {
+fn rolled_marks(
+    sheets: &[&Body],
+    site: &SeamSite,
+    laid: &[Laid],
+    radii: [f64; 3],
+    h: f64,
+    reach: f64,
+    look: SeamLook,
+) -> Result<Option<Vec<SpotPiece>>> {
     let (tol, start, u) = (profiles::zone_tolerance()?, site.start, site.normal);
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
         return bad("fewer than two sheets");

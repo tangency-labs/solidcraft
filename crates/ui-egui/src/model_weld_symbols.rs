@@ -150,8 +150,7 @@ fn tie_parts<'a>(record: &WeldRecord, all: &[(&'a str, &'a Body)]) -> Vec<(&'a s
 /// of them to find, on the window thread. (One alone, and one the kernel fails on, is [`tie_of`]'s.)
 fn find_ties(doc: &Document, all: &[(&str, &Body)]) {
     let drawn = |r: &&WeldRecord| !r.symbol_deleted && (r.symbol.is_some() || r.settings.symbol().is_ok());
-    let missing: Vec<_> =
-        doc.welds.iter().filter(drawn).map(|r| (r, tie_parts(r, all))).filter(|(r, parts)| kept_tie(r, parts).is_none()).collect();
+    let missing: Vec<_> = doc.welds.iter().filter(drawn).map(|r| (r, tie_parts(r, all))).filter(|(r, parts)| kept_tie(r, parts).is_none()).collect();
     if missing.len() < 2 {
         return;
     }
@@ -629,4 +628,3 @@ fn format_number(value: f64) -> weld::Result<(String, f64)> {
         format_number(value, 6, &NumberFormat { trailing_zeros: false, ..Default::default() }).map_err(|_| weld::Invalid("invalid dimension"))?;
     Ok((shown.text, shown.value))
 }
-

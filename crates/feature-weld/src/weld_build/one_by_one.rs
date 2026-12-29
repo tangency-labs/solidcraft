@@ -6,8 +6,8 @@
 use super::lying;
 use super::{
     BuiltWeld, MOST_JOINTS_ALONE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, as_face_picks, boxes_beyond, build_any, corners, cross,
-    distance_within, faces_meet, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, openings, other_kinds, picked, planes_fillet, vunit,
-    walls,
+    distance_within, faces_meet, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, openings, other_kinds, picked, planes_fillet,
+    vunit, walls,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletRefusal};

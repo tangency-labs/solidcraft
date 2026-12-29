@@ -453,7 +453,8 @@ impl Foot {
             let (from, to, face) = if let Some(run) = run {
                 let on_base = |far: f64| {
                     toes.iter().all(|p| {
-                        let over = vadd(vadd(*p, vscale(down, self.deep - low - OFF)), vscale(out, cad_geom::section_points::right_of(toe, foot) + far));
+                        let over =
+                            vadd(vadd(*p, vscale(down, self.deep - low - OFF)), vscale(out, cad_geom::section_points::right_of(toe, foot) + far));
                         base.face_hits_by_ray(over, down).is_ok_and(|hits| hits.first().is_some_and(|hit| (hit.distance - OFF).abs() < TOUCH))
                     })
                 };

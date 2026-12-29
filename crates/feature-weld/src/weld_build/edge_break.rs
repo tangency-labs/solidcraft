@@ -189,11 +189,7 @@ impl Sharp {
         for (notch, whole) in &self.notches {
             let run = notch.run();
             for [from, to] in notch.laid(&built.bodies) {
-                let fill = if from <= TOUCH && to >= run - TOUCH {
-                    Some(whole.clone())
-                } else {
-                    notch.fill(from, to, parts[self.part].1)
-                };
+                let fill = if from <= TOUCH && to >= run - TOUCH { Some(whole.clone()) } else { notch.fill(from, to, parts[self.part].1) };
                 match fill {
                     Some(fill) => join(&mut bodies, fill),
                     None => hollow = true,

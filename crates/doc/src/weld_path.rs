@@ -102,10 +102,9 @@ impl Drawn {
         let solved = state.sketch(sketch);
         let (ends, flat) = match pick {
             PathPick::Contour(index) => (None, solved.and_then(|ss| ss.profiles.get(*index)).map(|p| p.region.outer.segs.clone())),
-            PathPick::Curve(id) => (
-                solved.and_then(|ss| curve_ends(ss, id)),
-                solved.and_then(|ss| ss.sketch.curve_index(id).map(|curve| ss.sketch.segs(curve))),
-            ),
+            PathPick::Curve(id) => {
+                (solved.and_then(|ss| curve_ends(ss, id)), solved.and_then(|ss| ss.sketch.curve_index(id).map(|curve| ss.sketch.segs(curve))))
+            }
         };
         Self { sketch, ends, flat: flat.unwrap_or_default() }
     }

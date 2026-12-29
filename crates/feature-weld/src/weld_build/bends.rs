@@ -192,8 +192,9 @@ fn below_wall(p: &Picked, line: &[Picked], parts: &[(&str, &Body)]) -> Vec<Lying
     // from the click, before the bend: W473)
     let beside = match one_face::near_the_joint(vec![*p], parts)[..] {
         [_, other] => Some(other),
-        _ => face_as_faces(p, at, parts)
-            .and_then(|[_, q]| face_at(parts, q).map(|(part, index, _)| Picked { part, index, at: Some(q), edge: false })),
+        _ => {
+            face_as_faces(p, at, parts).and_then(|[_, q]| face_at(parts, q).map(|(part, index, _)| Picked { part, index, at: Some(q), edge: false }))
+        }
     };
     if beside.is_some_and(|o| meets(&o)) {
         return Vec::new();

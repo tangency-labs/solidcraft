@@ -6,7 +6,10 @@
 use solidcraft_kernel::Body;
 
 use super::contact::contact_edges;
-use super::{FilletPick, NEIGHBOUR_REACH, OFF_JOINT, Picked, Ring, TOUCH, arr, box_beyond, corner_behind, dot, edge_as_faces, face_at, far_pick, joint_faces, joint_picks, on_face, ring_joint, to_segment, vadd, vscale, vsub, vunit};
+use super::{
+    FilletPick, NEIGHBOUR_REACH, OFF_JOINT, Picked, Ring, TOUCH, arr, box_beyond, corner_behind, dot, edge_as_faces, face_at, far_pick, joint_faces,
+    joint_picks, on_face, ring_joint, to_segment, vadd, vscale, vsub, vunit,
+};
 
 type P3 = [f64; 3];
 /// The part, the face and its normal at each of a joint's two points.

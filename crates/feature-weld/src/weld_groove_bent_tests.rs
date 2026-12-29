@@ -466,7 +466,11 @@ fn both_sides_of_a_v_round_a_bend_lay_a_backing_run_and_the_other_side_alone_is_
             assert!(!built.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "side {side}: {:?}", built.notices);
         }
         let other = weld("flat", false, "other");
-        assert!(matches!(&other, Err(e @ WeldBuildRefusal::WrongJoint(_)) if e.to_string().contains("open on the other face")), "side {side}: {:?}", other.err());
+        assert!(
+            matches!(&other, Err(e @ WeldBuildRefusal::WrongJoint(_)) if e.to_string().contains("open on the other face")),
+            "side {side}: {:?}",
+            other.err()
+        );
     }
 }
 

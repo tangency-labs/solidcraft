@@ -10,8 +10,8 @@ use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
 use solidcraft_kernel::{Body, extrude_planar_regions, union_all};
 
 use super::{
-    Asking, BuiltWeld, Picked, Result, WeldNotice, arr, boxes_beyond, build_as_is, cross, dot, fillet_joints, fillet_size, joint_faces, on_face, open_foot,
-    picked, standing_first, to_segment, vadd, vscale, vsub, vunit,
+    Asking, BuiltWeld, Picked, Result, WeldNotice, arr, boxes_beyond, build_as_is, cross, dot, fillet_joints, fillet_size, joint_faces, on_face,
+    open_foot, picked, standing_first, to_segment, vadd, vscale, vsub, vunit,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletSize};

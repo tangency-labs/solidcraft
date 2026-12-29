@@ -1,8 +1,8 @@
 //! A surfacing layer beside the other parts: it stops round one standing on its face, or lying over
 //! it (B27-8).
 
-use crate::weld::WeldSettings;
 use super::{LengthRow, row_of};
+use crate::weld::WeldSettings;
 use solidcraft_kernel::{Body, BoolOp, PointClass};
 use solidcraft_weld_curved::Cover;
 

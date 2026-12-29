@@ -329,15 +329,7 @@ fn check_rows(rows: Rows) -> Result<()> {
 /// [`SurfacingRefusal::Invalid`] for a thickness, count, width or overlap out of range,
 /// [`SurfacingRefusal::Lengths`] for lengths that leave no gap; the errors of the kernel calls
 /// otherwise.
-pub fn float_rows(
-    plane: &Plane,
-    region: &Region2,
-    thickness: f64,
-    layers: usize,
-    rows: Rows,
-    below: bool,
-    row: Option<&Row>,
-) -> Result<Surfacing> {
+pub fn float_rows(plane: &Plane, region: &Region2, thickness: f64, layers: usize, rows: Rows, below: bool, row: Option<&Row>) -> Result<Surfacing> {
     if !positive(thickness) || layers == 0 {
         return bad("a layer thickness that is not finite and positive, or no layer");
     }

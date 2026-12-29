@@ -70,10 +70,16 @@ pub struct DishedSection {
 /// one for a straight line, two halves for a circle. `face` is the face's height off the plane at a place in it.
 /// `None` where the face is not found, or the dish of a circle reaches its middle.
 #[must_use]
-pub fn dished_sections(line: DishedLine, dish: &Dish, face: &dyn Fn([f64; 2]) -> Option<f64>) -> Option<Vec<Vec<DishedSection>>> {
+pub fn dished_sections(
+    line: DishedLine,
+    dish: &Dish,
+    face: &dyn Fn([f64; 2]) -> Option<f64>,
+) -> Option<Vec<Vec<DishedSection>>> {
     let (extent, past) = match line {
         DishedLine::Straight { half } => (half, PAST * dish.reach),
-        DishedLine::Circle { radius } => (radius, (PAST * dish.reach).min((radius - dish.reach) / 2.0)),
+        DishedLine::Circle { radius } => {
+            (radius, (PAST * dish.reach).min((radius - dish.reach) / 2.0))
+        }
     };
     if !(dish.reach > 0.0 && past > 0.0 && extent > 0.0) {
         return None;
@@ -93,10 +99,25 @@ pub fn dished_sections(line: DishedLine, dish: &Dish, face: &dyn Fn([f64; 2]) ->
     let wide = dish.reach + past;
     // the top over -wide to wide: the cubic through four heights
     let top = |origin: [f64; 2], across: [f64; 2], beyond: f64| {
-        let height = |s: f64| Some(face([origin[0] + s * across[0], origin[1] + s * across[1]])? + dish.at(beyond * beyond + s * s));
-        let q = [height(-wide)?, height(-wide / 3.0)?, height(wide / 3.0)?, height(wide)?];
+        let height = |s: f64| {
+            Some(
+                face([origin[0] + s * across[0], origin[1] + s * across[1]])?
+                    + dish.at(beyond * beyond + s * s),
+            )
+        };
+        let q = [
+            height(-wide)?,
+            height(-wide / 3.0)?,
+            height(wide / 3.0)?,
+            height(wide)?,
+        ];
         let inner = |a: f64, b: f64, c: f64, d: f64| (18.0 * b - 5.0 * a - 9.0 * c + 2.0 * d) / 6.0;
-        Some([q[0], inner(q[0], q[1], q[2], q[3]), inner(q[3], q[2], q[1], q[0]), q[3]])
+        Some([
+            q[0],
+            inner(q[0], q[1], q[2], q[3]),
+            inner(q[3], q[2], q[1], q[0]),
+            q[3],
+        ])
     };
     let mut parts = Vec::new();
     match line {
@@ -107,7 +128,11 @@ pub fn dished_sections(line: DishedLine, dish: &Dish, face: &dyn Fn([f64; 2]) ->
             let after = (1..=PAST_END).map(|k| half + wide * step(k, PAST_END));
             let one = before.chain(along).chain(after).map(|x| {
                 let (origin, across) = ([x, 0.0], [0.0, 1.0]);
-                Some((origin, across, top(origin, across, (x.abs() - half).max(0.0))?))
+                Some((
+                    origin,
+                    across,
+                    top(origin, across, (x.abs() - half).max(0.0))?,
+                ))
             });
             parts.push(one.collect::<Option<Vec<_>>>()?);
         }
@@ -124,20 +149,53 @@ pub fn dished_sections(line: DishedLine, dish: &Dish, face: &dyn Fn([f64; 2]) ->
         }
     }
     // one level floor, under the face everywhere
-    let lowest = parts.iter().flatten().flat_map(|(_, _, q)| q).copied().fold(f64::INFINITY, f64::min);
+    let lowest = parts
+        .iter()
+        .flatten()
+        .flat_map(|(_, _, q)| q)
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     let floor = lowest - dish.most() - dish.reach;
     let section = |(origin, across, q): ([f64; 2], [f64; 2], [f64; 4])| {
         let feet = [Vec2::new(-wide, floor), Vec2::new(wide, floor)];
-        let p = [Vec2::new(-wide, q[0]), Vec2::new(-wide / 3.0, q[1]), Vec2::new(wide / 3.0, q[2]), Vec2::new(wide, q[3])];
-        let outline = vec![
-            Seg2::Line { a: feet[0], b: feet[1] },
-            Seg2::Line { a: feet[1], b: p[3] },
-            Seg2::Cubic { p0: p[3], p1: p[2], p2: p[1], p3: p[0] },
-            Seg2::Line { a: p[0], b: feet[0] },
+        let p = [
+            Vec2::new(-wide, q[0]),
+            Vec2::new(-wide / 3.0, q[1]),
+            Vec2::new(wide / 3.0, q[2]),
+            Vec2::new(wide, q[3]),
         ];
-        DishedSection { origin, across, outline }
+        let outline = vec![
+            Seg2::Line {
+                a: feet[0],
+                b: feet[1],
+            },
+            Seg2::Line {
+                a: feet[1],
+                b: p[3],
+            },
+            Seg2::Cubic {
+                p0: p[3],
+                p1: p[2],
+                p2: p[1],
+                p3: p[0],
+            },
+            Seg2::Line {
+                a: p[0],
+                b: feet[0],
+            },
+        ];
+        DishedSection {
+            origin,
+            across,
+            outline,
+        }
     };
-    Some(parts.into_iter().map(|part| part.into_iter().map(section).collect()).collect())
+    Some(
+        parts
+            .into_iter()
+            .map(|part| part.into_iter().map(section).collect())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -147,7 +205,9 @@ mod tests {
 
     /// The top's height at `t`, 0 at the far side (-wide) to 1.
     fn top(section: &DishedSection, t: f64) -> f64 {
-        let Seg2::Cubic { p0, p1, p2, p3 } = section.outline[2] else { panic!("the top is a cubic") };
+        let Seg2::Cubic { p0, p1, p2, p3 } = section.outline[2] else {
+            panic!("the top is a cubic")
+        };
         let u = 1.0 - t;
         t * t * t * p0.y + 3.0 * t * t * u * p1.y + 3.0 * t * u * u * p2.y + u * u * u * p3.y
     }
@@ -158,16 +218,24 @@ mod tests {
     /// at the end x = 6.1, past the 5.4 the face is read to, 0.1 + 0.3 x 1.21 - 0.01 x 37.21 = 0.0909.
     #[test]
     fn a_dish_follows_its_line_and_the_face_under_it_w15() {
-        let dish = Dish { reach: 1.0, rim: 0.4, middle: 0.1 };
+        let dish = Dish {
+            reach: 1.0,
+            rim: 0.4,
+            middle: 0.1,
+        };
         let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} for {b}");
-        let halves = dished_sections(DishedLine::Circle { radius: 3.0 }, &dish, &|_| Some(0.0)).unwrap();
+        let halves =
+            dished_sections(DishedLine::Circle { radius: 3.0 }, &dish, &|_| Some(0.0)).unwrap();
         assert_eq!(halves.iter().map(Vec::len).collect::<Vec<_>>(), [9, 9]);
         for section in halves.iter().flatten() {
             near(top(section, 0.5), 0.1);
             near(top(section, 0.0), 0.463);
             near(top(section, 1.0), 0.463);
         }
-        for (a, b) in [(&halves[0][8], &halves[1][0]), (&halves[1][8], &halves[0][0])] {
+        for (a, b) in [
+            (&halves[0][8], &halves[1][0]),
+            (&halves[1][8], &halves[0][0]),
+        ] {
             near(a.origin[0], b.origin[0]);
             near(a.origin[1], b.origin[1]);
         }
@@ -183,6 +251,8 @@ mod tests {
         assert!(dish.most() > 0.1 + 0.3 * 2.42);
         // no face there, and a circle its dish fills
         assert!(dished_sections(DishedLine::Straight { half: 5.0 }, &dish, &|_| None).is_none());
-        assert!(dished_sections(DishedLine::Circle { radius: 1.0 }, &dish, &|_| Some(0.0)).is_none());
+        assert!(
+            dished_sections(DishedLine::Circle { radius: 1.0 }, &dish, &|_| Some(0.0)).is_none()
+        );
     }
 }

@@ -107,9 +107,9 @@ pub(super) fn rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     match state.projection.shape {
         1 => {
             let listed = listed_length(d).map(|lengths| lengths.map(|mm| state.shown(mm)));
-            let hint = listed.as_ref().map_or_else(unlisted, |[least, most]| {
-                tr!("ui.weld.projection.long.hint", least = least, most = most, unit = &unit).to_string()
-            });
+            let hint = listed
+                .as_ref()
+                .map_or_else(unlisted, |[least, most]| tr!("ui.weld.projection.long.hint", least = least, most = most, unit = &unit).to_string());
             let empty = listed.map(|[least, _]| least).unwrap_or_default();
             let label = tr!("ui.weld.projection.length", unit = &unit);
             render(
@@ -123,18 +123,10 @@ pub(super) fn rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         }
         2 => {
             let listed = listed_inner(d).map(|mm| state.shown(mm));
-            let hint = listed
-                .as_ref()
-                .map_or_else(unlisted, |inner| tr!("ui.weld.projection.ring.hint", inner = inner, unit = &unit).to_string());
+            let hint = listed.as_ref().map_or_else(unlisted, |inner| tr!("ui.weld.projection.ring.hint", inner = inner, unit = &unit).to_string());
             let empty = listed.unwrap_or_default();
             let label = tr!("ui.weld.projection.inner", unit = &unit);
-            render(
-                sink,
-                [
-                    Field::text("projection_inner", &label, &mut state.projection.inner, &empty),
-                    Field::hint("projection_inner_hint", &hint),
-                ],
-            );
+            render(sink, [Field::text("projection_inner", &label, &mut state.projection.inner, &empty), Field::hint("projection_inner_hint", &hint)]);
         }
         _ => {}
     }

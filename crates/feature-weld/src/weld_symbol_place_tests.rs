@@ -65,7 +65,6 @@ fn the_arrow_lands_along_the_joint_and_the_elbow_sits_in_the_joint_s_frame() {
     assert_eq!(point.resolve(&Placement { along: Some(0.9), offset: None }).arrow, [1.0, 2.0, 3.0]);
 }
 
-
 #[test]
 fn hostile_ties_and_placements_are_refused_and_a_default_saves_nothing() {
     assert_eq!(Tie::new([[0.0; 3]; 2], [0.0; 3]), None);

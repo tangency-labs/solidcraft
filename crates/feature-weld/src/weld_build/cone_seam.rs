@@ -40,7 +40,8 @@ const CUT: WeldBuildRefusal = WeldBuildRefusal::Picks(
 );
 const ONE_FACE: WeldBuildRefusal = WeldBuildRefusal::Picks("a seam through several clicks on a cone needs them all on the same cone face");
 const ONE_PLACE: WeldBuildRefusal = WeldBuildRefusal::Picks("the seam's clicks lie at one place on the cone: click its end further on");
-const PAST_ROUND: WeldBuildRefusal = WeldBuildRefusal::Picks("the clicks go round the cone more than once: one click runs the seam all the way round");
+const PAST_ROUND: WeldBuildRefusal =
+    WeldBuildRefusal::Picks("the clicks go round the cone more than once: one click runs the seam all the way round");
 const NARROW: WeldBuildRefusal =
     WeldBuildRefusal::Picks("this piece of a cone is too narrow there for the seam: make the seam narrower, or click where the cone is wider");
 const UNEQUAL: WeldBuildRefusal = WeldBuildRefusal::Picks(
@@ -180,8 +181,7 @@ fn read(s: &WeldSettings, parts: &[(&str, &Body)]) -> std::result::Result<ConeSe
     let own: Vec<Picked> = line.iter().filter(|p| p.part == lead.part).copied().collect();
     let (click, w, zone) = (Vec3::from(lead.at.ok_or(None)?), size(s, "w").map_err(Some)?, zone_tolerance().map_err(|_| None)?);
     let body = parts.get(lead.part).ok_or(None)?.1;
-    let (face, Wall { taper: on, reach: [low, high], .. }) =
-        cones.into_iter().find_map(|f| Some((f, wall(body, f, zone)?))).ok_or(Some(CUT))?;
+    let (face, Wall { taper: on, reach: [low, high], .. }) = cones.into_iter().find_map(|f| Some((f, wall(body, f, zone)?))).ok_or(Some(CUT))?;
     if own.len() > 1 && own.iter().any(|p| p.edge || p.index != lead.index) {
         return Err(Some(ONE_FACE));
     }
@@ -220,14 +220,7 @@ fn read(s: &WeldSettings, parts: &[(&str, &Body)]) -> std::result::Result<ConeSe
             Some((taper, [at - low, high - at], round))
         };
         let (a, b) = (read(near.face, near.distance)?, read(far.face, far.distance)?);
-        Some(Sheet {
-            part,
-            faces: [near.face, far.face],
-            walls: [a.0, b.0],
-            at: [near.distance, far.distance],
-            reach: [a.1, b.1],
-            round: [a.2, b.2],
-        })
+        Some(Sheet { part, faces: [near.face, far.face], walls: [a.0, b.0], at: [near.distance, far.distance], reach: [a.1, b.1], round: [a.2, b.2] })
     };
     let mut sheets: Vec<Sheet> = order.iter().filter_map(cone).collect();
     sheets.sort_by(|a, b| a.at[0].total_cmp(&b.at[0]));
@@ -368,7 +361,6 @@ impl ConeSeam {
         let told = told.collect();
         (gaps, told)
     }
-
 
     /// The seam welded by a fusion process, each of its From/To and lengths a seam with both its ends.
     fn melted(&self, s: &WeldSettings, parts: &[(&str, &Body)], shape: FusionShape) -> Result<BuiltWeld> {

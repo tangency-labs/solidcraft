@@ -16,8 +16,8 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface};
 
 use super::crossing::{Bar, off_skin};
 use super::{
-    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, cross, dot,
-    fillet_leg, lengths, named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, run_length, vadd, vscale, vsub, walked_apart,
+    Asking, BuiltWeld, GAP_SLACK, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, cross, dot, fillet_leg,
+    lengths, named, on_face, partly_off, picked_as_saved, plate_thickness, row_of, run_length, vadd, vscale, vsub, walked_apart,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet_apart::FilletRefusal;

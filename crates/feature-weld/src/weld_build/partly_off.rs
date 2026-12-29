@@ -93,9 +93,8 @@ fn foot(line: &[Picked], parts: &[(&str, &Body)], around: bool, near: f64) -> Op
             [f, g] if flat(g) && !flat(f) => Some((g as usize, f as usize)),
             _ => None,
         };
-        let floors: Vec<usize> = (0..parts.len())
-            .filter(|&b| b != part && (named.len() == 1 || named.contains(&b)) && !boxes_beyond(body, parts[b].1, near))
-            .collect();
+        let floors: Vec<usize> =
+            (0..parts.len()).filter(|&b| b != part && (named.len() == 1 || named.contains(&b)) && !boxes_beyond(body, parts[b].1, near)).collect();
         let mut found: Option<(usize, usize)> = None;
         let mut walls: Vec<usize> = Vec::new();
         for (e, (fs, pts)) in edges.iter().enumerate() {

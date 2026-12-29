@@ -10,9 +10,7 @@ use super::{Aabb3, Building, Built, WeldBeads, apart, build, cut_short, shape_of
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldRecord, WeldSettings};
-use solidcraft_doc::weld_build::{
-    LessShared, TOUCH, WeldNotice, end_corners, joints_laid, less_shared, round_corner, smooth_corners, still_bare,
-};
+use solidcraft_doc::weld_build::{LessShared, TOUCH, WeldNotice, end_corners, joints_laid, less_shared, round_corner, smooth_corners, still_bare};
 use solidcraft_doc::weld_follow::{follow_picks, weld_workers};
 use solidcraft_doc::{ModelBody, ModelState};
 use std::collections::{BTreeMap, BTreeSet};
@@ -536,7 +534,6 @@ impl Session {
         }
         beads
     }
-
 }
 
 #[cfg(test)]
@@ -695,7 +692,6 @@ mod tests {
         is("the fillet", &drawn(&s, &s.weld_beads())[1..], &[3000.0]);
         assert!(s.weld_beads.lock().unwrap().shared.left.values().all(|(_, cut)| cut.left.is_none() && cut.refused == 0));
     }
-
 
     /// The box corner's first weld made a body lays its 2500 mm3 still: the others lay 2382.15 and 1852.69 as before,
     /// drawn and weighed. It is cut at none itself, whatever its builder does at a body beside a joint.

@@ -640,7 +640,10 @@ fn rings_and_ovals_on_curved_sheets_follow_the_faces() {
                 assert!((va - vb).abs() <= 3e-2 * vb, "projection {i}, {dimple:?}, {:?} {:?}: {va} for {vb}", a.side, a.zone);
                 check(&a.body, "a dished ring's or oval's mark on a curved face");
                 for sheet in both {
-                    assert!(solidcraft_kernel::boolean(&a.body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(), "a dished mark inside a sheet");
+                    assert!(
+                        solidcraft_kernel::boolean(&a.body, sheet, solidcraft_kernel::BoolOp::Intersect).unwrap().is_none(),
+                        "a dished mark inside a sheet"
+                    );
                 }
             }
         }

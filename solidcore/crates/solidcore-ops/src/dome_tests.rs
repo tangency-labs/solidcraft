@@ -242,7 +242,11 @@ fn a_slot_s_cap_lacks_no_trim_curve_and_each_is_flat() {
         assert_eq!(cap.edge_list().len(), 5);
         for eu in edgeuses(&cap, None).unwrap() {
             let (trim, _) = uv_trim_curve(&cap, eu).unwrap();
-            assert_eq!(trim.map(solidcore::curve::curve::Curve::dim), Some(2), "{eu:?}");
+            assert_eq!(
+                trim.map(solidcore::curve::curve::Curve::dim),
+                Some(2),
+                "{eu:?}"
+            );
         }
         Ok(())
     })

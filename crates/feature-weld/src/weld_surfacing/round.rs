@@ -31,10 +31,20 @@ const FOOT_SUNK: f64 = 0.1;
 /// The line the rows lie on, in a plane through the axis: `s` along the face, `h` off it.
 #[derive(Clone, Copy)]
 enum Course {
-    Line { from: [f64; 3], along: [f64; 3], out: [f64; 3] },
+    Line {
+        from: [f64; 3],
+        along: [f64; 3],
+        out: [f64; 3],
+    },
     /// From `start` (a unit direction from the centre) counter-clockwise about `turn`; `sense`: 1
     /// where the face looks away from the centre, else -1.
-    Arc { centre: [f64; 3], turn: [f64; 3], start: [f64; 3], radius: f64, sense: f64 },
+    Arc {
+        centre: [f64; 3],
+        turn: [f64; 3],
+        start: [f64; 3],
+        radius: f64,
+        sense: f64,
+    },
 }
 
 impl Course {

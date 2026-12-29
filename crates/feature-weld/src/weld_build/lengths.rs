@@ -360,9 +360,8 @@ fn cut(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool)
     let _span = solidcraft_profile::span("weld", "lengths_cut");
     let one = |s: &WeldSettings, shift: f64, second: bool, from: Option<[f64; 3]>| -> Result<BuiltWeld> {
         let whole = whole(&whole_of(s), parts, task, curved)?;
-        let cut_to = |bodies: &[Body], notices: &[WeldNotice]| {
-            lay(s, parts, Some((task, curved)), bodies, notices, &whole.paths, shift, second, from)
-        };
+        let cut_to =
+            |bodies: &[Body], notices: &[WeldNotice]| lay(s, parts, Some((task, curved)), bodies, notices, &whole.paths, shift, second, from);
         // (a foot's own bead tells its course)
         let round_foot = s.weld_type == "fillet" && s.blend_toes && whole.notices.iter().any(|n| matches!(n, WeldNotice::PathCourse { .. }));
         match cut_to(&whole.bodies, &whole.notices) {
@@ -805,7 +804,6 @@ pub(super) fn past_round_notch(line: &[Picked], parts: &[(&str, &Body)]) -> Vec<
     }
     out
 }
-
 
 /// Whether the two of `pieces` that an opening between `ends` parts are one joint: edges of one part along one face of it, which
 /// runs on past the notch. Two webs in line are two joints.

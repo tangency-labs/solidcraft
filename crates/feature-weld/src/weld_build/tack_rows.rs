@@ -4,9 +4,9 @@
 use solidcraft_kernel::{Body, EdgeCurveKind, open_stretches_among};
 
 use super::{
-    BuiltWeld, INSIDE_SHARE, NEIGHBOUR_REACH, Picked, Result, WeldBuildRefusal, WeldNotice, arr, box_beyond, boxes_beyond, boxes_cross,
-    cut_to_spans, distance_within, dot, instances_told, left_out, named, names_joint, out_of_parts, picked, read_plate, shared_body, tacks,
-    to_segment, vadd, vscale, vsub, vunit,
+    BuiltWeld, INSIDE_SHARE, NEIGHBOUR_REACH, Picked, Result, WeldBuildRefusal, WeldNotice, arr, box_beyond, boxes_beyond, boxes_cross, cut_to_spans,
+    distance_within, dot, instances_told, left_out, named, names_joint, out_of_parts, picked, read_plate, shared_body, tacks, to_segment, vadd,
+    vscale, vsub, vunit,
 };
 use crate::weld::WeldSettings;
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints};
@@ -149,14 +149,10 @@ impl<'a> Row<'a> {
                 }
                 None
             };
-            let on_another = |mid: f64| {
-                spans.iter().enumerate().any(|(i, [a, b])| i != tack && (mid - (a + b) / 2.0).abs() < half + (b - a) / 2.0 - HAIR)
-            };
+            let on_another =
+                |mid: f64| spans.iter().enumerate().any(|(i, [a, b])| i != tack && (mid - (a + b) / 2.0).abs() < half + (b - a) / 2.0 - HAIR);
             let off = |mid: f64| (mid - from).abs();
-            let to = [true, false]
-                .into_iter()
-                .filter_map(free)
-                .min_by(|x, y| on_another(*x).cmp(&on_another(*y)).then(off(*x).total_cmp(&off(*y))));
+            let to = [true, false].into_iter().filter_map(free).min_by(|x, y| on_another(*x).cmp(&on_another(*y)).then(off(*x).total_cmp(&off(*y))));
             if let Some(mid) = to {
                 told.push(TackNotice::Beside { tack, by: off(mid) });
                 let mid = if round { mid.rem_euclid(long) } else { mid };

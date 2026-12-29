@@ -30,9 +30,9 @@
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
-use crate::bezier::{bezier_point, HPoint, SpaceBezier};
+use crate::bezier::{HPoint, SpaceBezier, bezier_point};
 use crate::det::DetMath;
-use crate::profile::{binom, Seg2Geom as _};
+use crate::profile::{Seg2Geom as _, binom};
 use crate::vector::{add, cross, dot, length, scaled, sub, unit};
 
 type P2 = [f64; 2];
@@ -175,10 +175,7 @@ impl RunOut {
 
     /// The run-out itself: a circle's arc where its two tangents are as long as each other.
     fn curve(&self) -> Seg2 {
-        let (came, goes) = (
-            sub2(self.corner, self.end),
-            sub2(self.leaves, self.corner),
-        );
+        let (came, goes) = (sub2(self.corner, self.end), sub2(self.leaves, self.corner));
         let (one, other) = (length2(came), length2(goes));
         if (one - other).abs() > 1e-9 * one {
             let at = |p: P2| Vec2::new(p[0], p[1]);
@@ -916,10 +913,7 @@ impl Rails {
                 })
                 .collect()
         };
-        let (heel, end) = (
-            rail(p.floor[1], q.floor[1])?,
-            rail(p.floor[0], q.floor[0])?,
-        );
+        let (heel, end) = (rail(p.floor[1], q.floor[1])?, rail(p.floor[0], q.floor[0])?);
         let (knee, tip) = if let Way::Side(_) = way {
             (rail(p.wall[1], q.wall[1])?, rail(p.tip, q.tip)?)
         } else {
@@ -1036,7 +1030,16 @@ impl Rails {
 
     /// The faces those rails span from `p` to `q`.
     fn faces(&self, p: &Place, q: &Place, way: Way) -> Option<Vec<RingFace>> {
-        let Self { root, end, heel, leaves, crown, comes, knee, tip } = *self;
+        let Self {
+            root,
+            end,
+            heel,
+            leaves,
+            crown,
+            comes,
+            knee,
+            tip,
+        } = *self;
         let mut face = vec![leaves, comes];
         if let Some(crown) = crown {
             face.insert(1, crown);
@@ -1861,19 +1864,29 @@ mod tests {
         assert!(got.outer.is_ccw() && got.outer.is_closed(1e-9));
         let moment = got.area() * got.centroid().x;
         assert!((moment - 15.062).abs() < 0.05, "{moment}");
-        let circles = |s: &&Seg2| matches!(s, Seg2::Arc { radius, .. } if (radius - r).abs() < 1e-9);
+        let circles =
+            |s: &&Seg2| matches!(s, Seg2::Arc { radius, .. } if (radius - r).abs() < 1e-9);
         assert_eq!(got.outer.segs.iter().filter(circles).count(), 2);
         // the nodes of the section lie on it, arched too, and off the wall's foot
         for bow in [0.0, 0.5, -0.5] {
             let whole = outline([z, z], &shape(bow), 7.0).unwrap();
             assert!(whole.outer.is_closed(1e-9), "bow {bow}");
-            let nodes = section([0.0, 1.0], [z, z], &shape(bow), 0.0, 0.0).unwrap().nodes;
+            let nodes = section([0.0, 1.0], [z, z], &shape(bow), 0.0, 0.0)
+                .unwrap()
+                .nodes;
             for n in nodes {
                 let p = Vec2::new(n[0] + 7.0, n[1]);
                 let off = |q: Vec2| length2([q.x - p.x, q.y - p.y]);
                 let steps = (0..=4000).map(|k| f64::from(k) / 4000.0);
-                let near = whole.outer.segs.iter().flat_map(|s| steps.clone().map(move |t| off(s.point_at(t))));
-                assert!(near.fold(f64::INFINITY, f64::min) < 2e-3, "bow {bow}: {n:?}");
+                let near = whole
+                    .outer
+                    .segs
+                    .iter()
+                    .flat_map(|s| steps.clone().map(move |t| off(s.point_at(t))));
+                assert!(
+                    near.fold(f64::INFINITY, f64::min) < 2e-3,
+                    "bow {bow}: {n:?}"
+                );
             }
         }
     }
@@ -1996,7 +2009,10 @@ mod tests {
             let piece = Piece::round([1.0, 2.0, 0.0], [out(0.0), out(degrees)], UP).unwrap();
             // positive starts along out x up, here -y
             let turns = |a: f64| (a + degrees.to_radians()).abs() < 1e-12;
-            assert!(matches!(piece.course, Course::Round(a) if turns(a)), "{piece:?}");
+            assert!(
+                matches!(piece.course, Course::Round(a) if turns(a)),
+                "{piece:?}"
+            );
             assert!(piece.ends_at(out(90.0)) && piece.ends_at(out(degrees + 90.0)));
             assert!(!piece.ends_at(UP));
         }
@@ -2010,7 +2026,9 @@ mod tests {
         .unwrap();
         let piece = Piece::round_bend(&bend).unwrap();
         assert!(far(piece.at, [0.0; 3]) < 1e-12 && (piece.off - 6.0).abs() < 1e-12);
-        assert!(matches!(piece.course, Course::Round(a) if (a + std::f64::consts::FRAC_PI_2).abs() < 1e-12));
+        assert!(
+            matches!(piece.course, Course::Round(a) if (a + std::f64::consts::FRAC_PI_2).abs() < 1e-12)
+        );
         let foot = [[0.0; 3], [0.0, 5.0, 0.0]];
         let side = Piece::straight(foot, out(0.0), UP, [None; 2], 3.0).unwrap();
         assert!(far(side.at, [0.0, 5.0, 0.0]) < 1e-12);
@@ -2082,7 +2100,10 @@ mod tests {
             let (side, _) = skin_between(&from, &p, Way::Side(y), UP).unwrap();
             assert_eq!(side.len(), 5);
             assert_eq!(side[2].rows.is_none(), bow == 0.0);
-            let round = side.iter().flat_map(|f| &f.edges).filter(|e| e.degree() > 1);
+            let round = side
+                .iter()
+                .flat_map(|f| &f.edges)
+                .filter(|e| e.degree() > 1);
             assert_eq!(round.count(), if bow == 0.0 { 4 } else { 6 });
         }
     }
@@ -2113,7 +2134,10 @@ mod tests {
             let [x, y, z] = on_patch(skins[0], 0.0, u);
             let (a, b) = (x / 9.8394, y / 6.2426);
             let ellipse = a * a + b * b;
-            assert!((0.9999..1.3).contains(&ellipse) && z.abs() < 1e-12, "{ellipse}");
+            assert!(
+                (0.9999..1.3).contains(&ellipse) && z.abs() < 1e-12,
+                "{ellipse}"
+            );
             assert!(far(on_patch(skins[2], 1.0, u), [top, 0.0, top]) < 1e-9);
             assert!(far(on_patch(skins[0], 1.0, u), on_patch(skins[1], 0.0, u)) < 1e-9);
             assert!(far(on_patch(skins[1], 1.0, u), on_patch(skins[2], 0.0, u)) < 1e-9);

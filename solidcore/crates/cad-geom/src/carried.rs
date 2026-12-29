@@ -691,7 +691,10 @@ mod tests {
                 (14.0 + p.x, -p.y)
             } else {
                 let turn = crate::det::atan2(p.x, 20.0 - p.y);
-                (14.0 + 20.0 * turn, crate::det::hypot(p.x, 20.0 - p.y) - 20.0)
+                (
+                    14.0 + 20.0 * turn,
+                    crate::det::hypot(p.x, 20.0 - p.y) - 20.0,
+                )
             };
             let want = 4.0 * ends[0].size(s).0 * ends[1].size(20.0 - s).0;
             assert!((out - want).abs() <= 2e-3, "{s}: {out} for {want}");

@@ -954,9 +954,8 @@ fn seam_paths([(a, fa), (b, fb)]: [(&Body, usize); 2], inside: bool, picked: &[[
         let held: Vec<usize> = picked.iter().filter_map(|&q| nearest(q)).collect();
         // and the round between two edges picked: one bead along all three
         let ends = |e: &CutEdge| [e.pts[0], e.pts[e.pts.len() - 1]];
-        let meets = |e: &CutEdge, p: [f64; 3]| {
-            edges.iter().any(|o| o.edge != e.edge && held.contains(&o.edge) && ends(o).iter().any(|&q| near(p, q)))
-        };
+        let meets =
+            |e: &CutEdge, p: [f64; 3]| edges.iter().any(|o| o.edge != e.edge && held.contains(&o.edge) && ends(o).iter().any(|&q| near(p, q)));
         let between = |e: &CutEdge| {
             let [p, q] = ends(e);
             let chord = sub(q, p);

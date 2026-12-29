@@ -11,8 +11,8 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, boolean, edge_circle, face_su
 
 use super::super::{all_touch, edges_close};
 use super::{
-    By, DEFAULT_REACH_MM, GAP_SLACK, OFF_JOINT, Open, P3, Picked, TOUCH, arr, axis_at, box_beyond, boxes_beyond, distance_within,
-    distances, dot, edge_samples, named, nearest_point, on_face, others_near, to_segment, vadd, vscale, vsub, vunit,
+    By, DEFAULT_REACH_MM, GAP_SLACK, OFF_JOINT, Open, P3, Picked, TOUCH, arr, axis_at, box_beyond, boxes_beyond, distance_within, distances, dot,
+    edge_samples, named, nearest_point, on_face, others_near, to_segment, vadd, vscale, vsub, vunit,
 };
 use crate::weld_plug::{curved_openings, inner_point};
 use crate::weld_surfacing::whole_face;

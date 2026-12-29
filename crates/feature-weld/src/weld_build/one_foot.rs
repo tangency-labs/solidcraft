@@ -15,7 +15,11 @@
 //! click ([`bends::heels_clicked`], W536).
 //! shortcut: what a foot not clicked does to the size is undone ([`freed`]) on straight joints only.
 
-use super::{GAP_SLACK, NEIGHBOUR_REACH, NO_BEAD_ON, Result, WeldBuildRefusal, apart_legs, bends, bends_for_face, beside, box_beyond, build_as_set, direct, dot, end_shapes, face_fit, fillet_apart_along, fillet_faces, fillet_passes, fillet_size, fillet_told, foot_off, holds, in_plain_words, kept, larger_than_parts, level, meant, out_of_parts, picked_as_saved, stand_apart, unread_picks, vadd, vscale, vsub};
+use super::{
+    GAP_SLACK, NEIGHBOUR_REACH, NO_BEAD_ON, Result, WeldBuildRefusal, apart_legs, bends, bends_for_face, beside, box_beyond, build_as_set, direct,
+    dot, end_shapes, face_fit, fillet_apart_along, fillet_faces, fillet_passes, fillet_size, fillet_told, foot_off, holds, in_plain_words, kept,
+    larger_than_parts, level, meant, out_of_parts, picked_as_saved, stand_apart, unread_picks, vadd, vscale, vsub,
+};
 use std::collections::BTreeSet;
 
 use solidcraft_kernel::bead::JointRead;

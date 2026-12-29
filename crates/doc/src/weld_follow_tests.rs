@@ -335,16 +335,12 @@ fn a_fillet_goes_on_past_a_cut_through_its_joint() {
     }
 }
 
-
-
-
 /// `features` with feature 3, a Split Face of the face of part `of` at `at` by the origin plane `plane`.
 fn with_split(mut features: Vec<Value>, of: u64, at: [f64; 3], plane: &str) -> std::sync::Arc<ModelState> {
     let body = part(&evaluated(features.clone()).state(), of).name.clone();
     features.push(json!({"id": 3, "name": "Split", "type": "split_face", "faces": [at], "body": body, "plane": {"type": "origin", "name": plane}}));
     evaluated(features).state()
 }
-
 
 /// An edge cut in two with the face beside it is picked on both halves; a spot keeps its place on a sheet that
 /// slides 10 mm with its top split under it, by its own edges (one of them in two pieces), not by the split line.
@@ -371,7 +367,6 @@ fn an_edge_and_a_spot_follow_a_split_face_w535() {
     assert_eq!(place.from_edges, named.picks["point"][0].from_edges);
     assert!((total(&there) - total(&spot)).abs() < 1e-6 * total(&spot), "{} {}", total(&there), total(&spot));
 }
-
 
 #[test]
 fn a_spot_that_no_longer_fits_names_the_size_that_fits() {

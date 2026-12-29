@@ -56,7 +56,6 @@ impl Row {
     pub(crate) fn on_mitre(&self) -> bool {
         self.mitre && self.own.len() + self.past.len() > 1
     }
-
 }
 
 /// The edge weld `s`, laid in lengths, with the pieces of its joints past a notch picked too, for the build alone; `None`

@@ -16,9 +16,7 @@
 use super::{fillet_leg, plate_thickness};
 use solidcraft_geom::PlaneGeom as _;
 use solidcraft_kernel::api::{Plane, Vec3};
-use solidcraft_kernel::{
-    Body, BoolOp, FaceSurface, PointClass, affine, boolean, face_surface, half_space, levels_along_direction, transform_matrix,
-};
+use solidcraft_kernel::{Body, BoolOp, FaceSurface, PointClass, affine, boolean, face_surface, half_space, levels_along_direction, transform_matrix};
 
 use super::{
     Asking, BuiltWeld, GAP_SLACK, OFF_JOINT, Picked, TOUCH, WeldNotice, arr, beside, boxes_beyond, build_touching, carried, distance_within,

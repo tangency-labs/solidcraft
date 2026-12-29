@@ -13,8 +13,8 @@ use super::beside::SAME_WAY;
 use super::edge_stack::{in_line, not_picked, notched};
 use super::{
     Asking, BuiltWeld, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, as_face_picks, distance_within, dot, face_picks, far_joints,
-    far_pick, fillet_joints, find_joints, joint_faces, lengths, on_face, openings, picked, run_length, side_foot, to_segment, vadd,
-    vscale, vsub, with_far_corner,
+    far_pick, fillet_joints, find_joints, joint_faces, lengths, on_face, openings, picked, run_length, side_foot, to_segment, vadd, vscale, vsub,
+    with_far_corner,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::FilletPick;
@@ -196,7 +196,6 @@ pub(super) fn past_notch(s: &WeldSettings, parts: &[(&str, &Body)], built: &Buil
     let left = pieces_past(&faces_named(joints, parts), parts).into_iter().map(|past| past.joint.path);
     not_picked(&left.filter(|&path| !covered(path, &built.bodies)).collect::<Vec<[[f64; 3]; 2]>>())
 }
-
 
 /// Whether the weld `s` is laid in lengths: a From/To, or intermittent.
 fn in_lengths(s: &WeldSettings) -> bool {
