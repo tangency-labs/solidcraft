@@ -373,15 +373,32 @@ fn a_projection_saved_as_lost_keeps_the_curves_a_profile_is_picked_by() {
     assert_eq!(followed.curves.len(), 1, "the circle");
 
     let curves: Vec<&str> = saved.curves.iter().map(|curve| curve.id.as_str()).collect();
-    let extrude = serde_json::json!({
-        "type": "extrude", "sketch": id, "profiles": {"type": "curves", "loops": [curves]}, "extent": {"distance": "5"}
-    });
-    doc.add_feature(serde_json::from_value(extrude).unwrap(), None).unwrap();
-    let (kept, warnings) = refresh(&doc, true);
-    assert_eq!(kept, saved);
-    let [warning] = &warnings[..] else { panic!("{warnings:?}") };
-    assert!(warning.contains("was lost when the design was saved and has another shape now"), "{warning}");
-    assert_eq!(refresh(&doc, false).0.curves, followed.curves);
+    let sided: Vec<_> = curves.iter().map(|curve| serde_json::json!({"curve": curve, "side": "left"})).collect();
+    let by_curves = serde_json::json!({"type": "curves", "loops": [curves]});
+    let picks = [
+        by_curves.clone(),
+        serde_json::json!({"type": "sided_curves", "loops": [sided]}),
+        serde_json::json!({"type": "whole_boundaries", "profiles": [{"outer": curves, "holes": []}]}),
+        serde_json::json!({"type": "whole_boundaries", "profiles": [{"outer": ["drawn"], "holes": [curves]}]}),
+        serde_json::json!({"type": "mixed", "picks": [{"type": "indices", "indices": [0]}, by_curves]}),
+    ];
+    let extruded = |profiles: &serde_json::Value| {
+        let mut doc = doc.clone();
+        let extrude = serde_json::json!({"type": "extrude", "sketch": id, "profiles": profiles, "extent": {"distance": "5"}});
+        doc.add_feature(serde_json::from_value(extrude).unwrap(), None).unwrap();
+        doc
+    };
+    for pick in &picks {
+        let doc = extruded(pick);
+        let (kept, warnings) = refresh(&doc, true);
+        assert_eq!(kept, saved, "{pick}");
+        let [warning] = &warnings[..] else { panic!("{pick}: {warnings:?}") };
+        assert!(warning.contains("was lost when the design was saved and has another shape now"), "{warning}");
+        assert_eq!(refresh(&doc, false).0.curves, followed.curves, "{pick}");
+    }
+    // A profile picked by its place names no curve, so the sketch follows the face.
+    let by_place = extruded(&serde_json::json!({"type": "indices", "indices": [0]}));
+    assert_eq!(refresh(&by_place, true).0.curves, followed.curves);
 }
 
 /// A projected corner is found by its place, and lies a hair away once the design is opened. Held

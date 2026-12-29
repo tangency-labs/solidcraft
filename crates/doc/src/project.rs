@@ -3716,10 +3716,34 @@ pub(crate) fn sketch_curves_unnamed(doc: &Document, id: u64) -> bool {
 fn profile_curves_dropped(doc: &Document, id: u64, before: &Sketch, now: &Sketch) -> bool {
     let kept: std::collections::BTreeSet<&str> = now.curves.iter().map(|curve| curve.id.as_str()).collect();
     let dropped: Vec<&str> = before.curves.iter().map(|curve| curve.id.as_str()).filter(|curve| !kept.contains(curve)).collect();
-    !dropped.is_empty() && doc.features.iter().flat_map(|feature| feature.kind.profile_sels()).any(|(sketch, profiles)| {
-        sketch == id
-            && matches!(profiles, crate::ProfileSel::Curves { loops, .. } if loops.iter().flatten().any(|curve| dropped.contains(&curve.as_str())))
-    })
+    !dropped.is_empty()
+        && doc
+            .features
+            .iter()
+            .flat_map(|feature| feature.kind.profile_sels())
+            .any(|(sketch, profiles)| sketch == id && profile_names_curve(profiles, &|curve| dropped.contains(&curve)))
+}
+
+/// Whether `profiles` finds a profile by a curve `is` takes. The forms that name no curve (every
+/// profile, an index, a point, a link of the sketch) are found without one.
+fn profile_names_curve(profiles: &crate::ProfileSel, is: &dyn Fn(&str) -> bool) -> bool {
+    use crate::ProfileSel as Sel;
+    match profiles {
+        Sel::Curves { loops, .. } => loops.iter().flatten().any(|curve| is(curve)),
+        Sel::SidedCurves { loops } => loops.iter().flatten().any(|sided| is(&sided.curve)),
+        Sel::WholeBoundaries { profiles } => {
+            profiles.iter().any(|profile| profile.outer.iter().chain(profile.holes.iter().flatten()).any(|curve| is(curve)))
+        }
+        Sel::Mixed { picks } => picks.iter().any(|pick| profile_names_curve(pick, is)),
+        Sel::All
+        | Sel::DrawnMaterial
+        | Sel::DrawnMaterialFilled
+        | Sel::Indices { .. }
+        | Sel::OffsetBoundaries { .. }
+        | Sel::Points { .. }
+        | Sel::TextRegions { .. }
+        | Sel::LinkedFaces { .. } => false,
+    }
 }
 
 /// [`refresh_links`] for a sketch attached to a face by `anchor`.
