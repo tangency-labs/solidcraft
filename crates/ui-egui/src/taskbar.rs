@@ -30,9 +30,10 @@ const LOOK_EVERY_S: f64 = 0.25;
 #[derive(Debug, Default)]
 pub(crate) struct Follow {
     looked: Option<f64>,
-    /// Since when something has been under way.
-    since: Option<f64>,
-    /// The key of the work shown, so that the bar doesn't jump between several.
+    /// The key of each work under way, and since when it has been (s).
+    since: Vec<(String, f64)>,
+    /// The key of the work shown, which is followed until it ends: the bar doesn't jump between
+    /// several.
     key: Option<String>,
     told: Taskbar,
 }
@@ -41,22 +42,23 @@ impl Follow {
     /// Take in the work under way at `now` (s): each one's key and how far it is (0 to 1), where
     /// it says. What to tell the icon, when that changed.
     fn step(&mut self, work: &[(String, Option<f32>)], now: f64) -> Option<Taskbar> {
-        let shown = work.iter().find(|(key, _)| Some(key) == self.key.as_ref());
-        // One that counts before one that doesn't: it says more.
-        let shown = shown.filter(|(_, far)| far.is_some()).or_else(|| work.iter().find(|(_, far)| far.is_some())).or(shown).or(work.first());
+        self.since.retain(|(key, _)| work.iter().any(|(k, _)| k == key));
+        for (key, _) in work {
+            if !self.since.iter().any(|(k, _)| k == key) {
+                self.since.push((key.clone(), now));
+            }
+        }
+        // Each by its own time: short work after short work doesn't show either.
+        let long = |key: &String| self.since.iter().any(|(k, since)| k == key && now - since >= SHOW_AFTER_S);
+        let may_show = || work.iter().filter(|(key, _)| long(key));
+        // The one shown before; else one that counts before one that doesn't: it says more.
+        let shown = may_show()
+            .find(|(key, _)| Some(key) == self.key.as_ref())
+            .or_else(|| may_show().find(|(_, far)| far.is_some()))
+            .or_else(|| may_show().next());
         self.key = shown.map(|(key, _)| key.clone());
-        let next = match shown {
-            None => {
-                self.since = None;
-                Taskbar::Idle
-            }
-            Some((_, far)) => {
-                if now - *self.since.get_or_insert(now) < SHOW_AFTER_S {
-                    return None;
-                }
-                far.map_or(Taskbar::Busy, |far| Taskbar::Percent((far.clamp(0.0, 1.0) * 100.0).floor() as u8))
-            }
-        };
+        let next =
+            shown.map_or(Taskbar::Idle, |(_, far)| far.map_or(Taskbar::Busy, |far| Taskbar::Percent((far.clamp(0.0, 1.0) * 100.0).floor() as u8)));
         (std::mem::replace(&mut self.told, next) != next).then_some(next)
     }
 }
@@ -84,7 +86,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             tell(next);
         }
     }
-    if app.taskbar.since.is_some() {
+    if !app.taskbar.since.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(LOOK_EVERY_S));
     }
 }
@@ -124,16 +126,33 @@ mod tests {
         assert_eq!(f.step(&[], 22.5), None);
     }
 
-    /// Of several, the one shown stays until it ends; one that counts goes before one that doesn't.
+    /// Of several, the one shown stays until it ends, whether it counts or not; then one that counts
+    /// goes before one that doesn't.
     #[test]
     fn the_icon_stays_with_one_of_several() {
         let mut f = Follow::default();
         f.step(&[at("check", None)], 0.0);
         assert_eq!(f.step(&[at("check", None)], 1.0), Some(Taskbar::Busy));
-        assert_eq!(f.step(&[at("check", None), at("save", Some(0.5))], 2.0), Some(Taskbar::Percent(50)));
-        assert_eq!(f.step(&[at("meshing", Some(0.1)), at("check", None), at("save", Some(0.6))], 3.0), Some(Taskbar::Percent(60)));
-        assert_eq!(f.step(&[at("meshing", Some(0.2)), at("check", None)], 4.0), Some(Taskbar::Percent(20)));
-        assert_eq!(f.step(&[at("check", None)], 5.0), Some(Taskbar::Busy));
+        let (check, mesh, save) = (at("check", None), at("mesh", None), at("save", Some(0.5)));
+        assert_eq!(f.step(&[mesh.clone(), save.clone(), check.clone()], 2.0), None);
+        assert_eq!(f.step(&[mesh.clone(), save.clone(), check], 4.0), None, "the check still runs");
+        assert_eq!(f.step(&[mesh.clone(), save.clone()], 5.0), Some(Taskbar::Percent(50)), "running for 3 s: no wait");
+        assert_eq!(f.step(&[at("file:1", Some(0.1)), mesh.clone(), save], 7.0), None);
+        assert_eq!(f.step(&[mesh], 8.0), Some(Taskbar::Busy));
+    }
+
+    /// Each work waits its own second: short ones in a row never show, and one that starts as a
+    /// longer one ends shows only once it has run that long.
+    #[test]
+    fn short_work_in_a_row_never_shows() {
+        let mut f = Follow::default();
+        for i in 0..8 {
+            let key = format!("command:{}", i / 2);
+            assert_eq!(f.step(&[at(&key, None)], f64::from(i) * 0.4), None, "at {i}");
+        }
+        assert_eq!(f.step(&[at("command:3", None)], 3.5), Some(Taskbar::Busy));
+        assert_eq!(f.step(&[at("command:4", Some(0.5))], 3.75), Some(Taskbar::Idle));
+        assert_eq!(f.step(&[at("command:4", Some(0.6))], 4.75), Some(Taskbar::Percent(60)));
     }
 
     /// The app's own work reaches the icon without a frame being drawn, as in a minimized window,
