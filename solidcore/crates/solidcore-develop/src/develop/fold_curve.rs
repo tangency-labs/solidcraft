@@ -719,8 +719,8 @@ fn fold_as(
     // the curve stays within its length of its start, and that as far from the anchor as drawn.
     let from = anchor.from;
     let drawn = pieces.first().and_then(|s| s.at(span[0]));
-    let drawn = drawn.map_or(0.0, |(p, _)| det::hypot(p.x - from.x, p.y - from.y));
-    let size = anchor.at.length() + drawn + 2.0 * length;
+    let far = drawn.map_or(0.0, |(p, _)| det::hypot(p.x - from.x, p.y - from.y));
+    let size = anchor.at.length() + far + 2.0 * length;
     let rounding = ROUNDING * size;
     let kept = exact
         .then(|| anchor.exact(curve, span, [&start, &end], slack + rounding, target))
@@ -1351,7 +1351,6 @@ impl Follow<'_> {
         let [Step { ends: [a, b], .. }] = self.made.as_slice() else {
             return None;
         };
-        let [t] = [self.made.first()?.t];
         let slack = self.rounding + a.p_rad.max(b.p_rad);
         let bound = (self.chord + slack) * (1.0 + ROUNDING);
         // The line is read over [0, 1] of the curve's own parameter.

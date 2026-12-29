@@ -425,10 +425,12 @@ fn walls_that_dont_unroll_are_refused() {
 /// The rulings of a tangent developable turn: a small figure on it closes and keeps its lengths.
 #[test]
 fn a_tangent_developable_keeps_lengths() {
-    let wall = tangent_developable();
+    let wall = tangent_developable(0.5, 1.5);
     let k = Kernel::default();
-    let (_, foot) = Wall::new(&k, &wall, Vec3::new(1.5, 1.5, 1.0)).unwrap();
-    let at = foot.at + Vec3::new(1.5, 1.5, 1.0);
+    // The point at u = 0.5, l = 1.
+    let near = Vec3::new(1.5, 1.25, 7.0 / 12.0);
+    let (_, foot) = Wall::new(&k, &wall, near).unwrap();
+    let at = foot.at + near;
     let side = (at, foot.normal);
     let anchor =
         FlatAnchor::on_wall(&k, &wall, at, side, foot.ruling, (Vec2::ZERO, 0.4), false).unwrap();
