@@ -74,6 +74,9 @@ pub enum DatumFailure {
     ArcLengthNotSolved,
     /// A direction has no length.
     NoDirection,
+    /// A curve does not bend where it is read (a line, a straight stretch, an inflection): it has
+    /// a tangent there, but no one normal and no centre of curvature.
+    NoCurvature,
     /// There are no points to choose from (the nearest of none).
     NoPoints,
     /// A chain of curves is not connected head to tail: piece `after` does not end within the
@@ -124,7 +127,8 @@ impl DatumFailure {
             | Self::BehindApex
             | Self::ArcLengthNotSolved
             | Self::LengthBelowFloor { .. }
-            | Self::NoDirection => ErrorKind::Degenerate,
+            | Self::NoDirection
+            | Self::NoCurvature => ErrorKind::Degenerate,
         }
     }
 }
@@ -161,6 +165,7 @@ impl core::fmt::Display for DatumFailure {
                 "the tolerance needs the length to {asked}, but it is certified no closer than {floor}"
             ),
             Self::NoDirection => f.write_str("the direction has no length"),
+            Self::NoCurvature => f.write_str("the curve does not bend there"),
             Self::NoPoints => f.write_str("there are no points to choose from"),
             Self::ChainNotConnected { after } => write!(
                 f,

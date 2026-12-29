@@ -165,6 +165,7 @@ impl DatumRefusalExt for DatumRefusal {
                 Self::LengthBelowFloor { asked, floor }
             }
             kd::DatumFailure::NoDirection => Self::NoDirection,
+            kd::DatumFailure::NoCurvature => Self::NoCurvature,
             kd::DatumFailure::NoPoints => Self::NoVertex,
             kd::DatumFailure::ChainNotConnected { after } => Self::ChainNotConnected { after },
         }
@@ -195,7 +196,8 @@ impl DatumRefusalExt for DatumRefusal {
             | Self::BehindApex
             | Self::ArcLengthNotSolved
             | Self::LengthBelowFloor { .. }
-            | Self::NoDirection => ErrorKind::Degenerate,
+            | Self::NoDirection
+            | Self::NoCurvature => ErrorKind::Degenerate,
             // The refusal is non-exhaustive and now lives in cad-refusals; a variant added there
             // without a kind here is a degenerate input until it is given one.
             _ => ErrorKind::Degenerate,
@@ -787,6 +789,19 @@ pub fn point_along_curve(curve: &Curve, interval: [f64; 2], fraction: f64) -> Re
 /// tail; [`Error::Argument`] for no curves, a curve the record refuses or a number not finite.
 pub fn point_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64) -> Result<Along> {
     finite_scalar(fraction)?;
+    let converted = chain_curves(curves)?;
+    run("datum::point_along_curves", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        let pieces: Vec<(&solidcore::eval::Curve, [f64; 2])> =
+            converted.iter().map(|(c, i)| (c, *i)).collect();
+        Ok(oalong(kd::curve::point_at_fraction_of_chain(
+            k, &pieces, fraction, &tol,
+        )?))
+    })
+}
+
+/// A chain's record curves as the kernel's, each over its interval.
+fn chain_curves(curves: &[(Curve, [f64; 2])]) -> Result<Vec<(solidcore::eval::Curve, [f64; 2])>> {
     if curves.is_empty() {
         return Err(Error::Argument);
     }
@@ -797,12 +812,31 @@ pub fn point_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64) -> Result
         let c = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
         converted.push((c, *interval));
     }
-    run("datum::point_along_curves", |k| {
+    Ok(converted)
+}
+
+/// The plane square to a chain of curves a fraction of the way along it, where
+/// [`point_along_curves`] puts its point, turned with the curve there: normal the tangent in the
+/// direction of travel (`reversed` travels from the chain's end), x towards the centre of
+/// curvature, y along the binormal ([`kd::curve::section_at_fraction_of_chain`]).
+///
+/// # Errors
+/// [`DatumRefusal::NoCurvature`] where the curve does not bend (a line, a straight stretch, an
+/// inflection), [`DatumRefusal::NoDirection`] where it has no tangent, and those of
+/// [`point_along_curves`].
+pub fn section_along_curves(
+    curves: &[(Curve, [f64; 2])],
+    fraction: f64,
+    reversed: bool,
+) -> Result<Plane> {
+    finite_scalar(fraction)?;
+    let converted = chain_curves(curves)?;
+    run("datum::section_along_curves", |k| {
         let tol = kd::Tolerances::of_model(k);
         let pieces: Vec<(&solidcore::eval::Curve, [f64; 2])> =
             converted.iter().map(|(c, i)| (c, *i)).collect();
-        Ok(oalong(kd::curve::point_at_fraction_of_chain(
-            k, &pieces, fraction, &tol,
+        Ok(oplane(kd::curve::section_at_fraction_of_chain(
+            k, &pieces, fraction, reversed, &tol,
         )?))
     })
 }
@@ -1035,6 +1069,22 @@ pub fn point_along_edge(record: &Brep, edge: usize, fraction: f64) -> Result<Alo
     let e = record.edges.get(edge).ok_or(Error::Argument)?;
     let interval = edge_curve_interval(e).ok_or(Error::Argument)?;
     point_along_curve(&e.curve, interval, fraction)
+}
+
+/// The plane square to an edge a fraction of the way along it from its start, turned with the
+/// edge's curve there ([`section_along_curves`]).
+///
+/// # Errors
+/// As [`section_along_curves`].
+pub fn section_along_edge(
+    record: &Brep,
+    edge: usize,
+    fraction: f64,
+    reversed: bool,
+) -> Result<Plane> {
+    let e = record.edges.get(edge).ok_or(Error::Argument)?;
+    let interval = edge_curve_interval(e).ok_or(Error::Argument)?;
+    section_along_curves(&[(e.curve.clone(), interval)], fraction, reversed)
 }
 
 /// The vertex nearest `p` (the lowest index on a tie) and its point.

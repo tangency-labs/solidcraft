@@ -176,6 +176,14 @@ impl Datums for Solidcore {
         od::point_along_curves(curves, fraction).map(|a| (vec3(a.point), vec3(a.tangent))).map_err(|e| err("point_along_curves", e))
     }
 
+    fn section_along_edge(&self, record: &Brep, edge: usize, fraction: f64, reversed: bool) -> Result<Plane, DatumRefused> {
+        plane_of("section_along_edge", od::section_along_edge(record, edge, fraction, reversed))
+    }
+
+    fn section_along_curves(&self, curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Plane, DatumRefused> {
+        plane_of("section_along_curves", od::section_along_curves(curves, fraction, reversed))
+    }
+
     fn arc_curve(&self, center: Vec3, normal: Vec3, radius: f64, start: Vec3, sweep: f64) -> Result<(Curve, [f64; 2]), DatumRefused> {
         arc_curve(center, normal, radius, start, sweep)
     }

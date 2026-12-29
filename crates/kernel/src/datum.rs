@@ -308,6 +308,20 @@ pub fn point_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64) -> Result
     }
 }
 
+/// The plane square to a chain of record curves a fraction of the way along it, turned with the
+/// curve there ([`Datums::section_along_curves`]).
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn section_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Plane> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.section_along_curves(curves, fraction, reversed)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("section_along_curves")),
+    }
+}
+
 /// The circle record curve of an arc about `center` with `normal` and `radius`, from `start`
 /// turning `sweep` radians counter-clockwise about `normal`, on `[0, sweep]`.
 ///
@@ -365,6 +379,20 @@ pub fn point_along_edge(b: &Body, edge: usize, fraction: f64) -> Result<Line> {
         Which::Solidcore => Ok(Solidcore.point_along_edge(exact_record(b)?, edge, fraction)?),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("point_along_edge")),
+    }
+}
+
+/// The plane square to edge `edge` a fraction of the way along it from its start, turned with
+/// the edge's curve there ([`Datums::section_along_edge`]).
+///
+/// # Errors
+/// As [`point_along_edge`], and where the curve does not bend.
+pub fn section_along_edge(b: &Body, edge: usize, fraction: f64, reversed: bool) -> Result<Plane> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.section_along_edge(exact_record(b)?, edge, fraction, reversed)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("section_along_edge")),
     }
 }
 

@@ -9,11 +9,12 @@
 //! | [`circle_of`]                    | (none)   |
 //! | [`point_at_fraction`], [`Along`] | (none)   |
 //! | [`point_at_fraction_of_chain`]   | (none)   |
+//! | [`section_at_fraction`], [`section_at_fraction_of_chain`] | (none) |
 //! | [`beside`], [`Beside`]           | (none)   |
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
-use super::{unit_or_no_direction, Circle, DatumFailure, Line, Tolerances};
+use super::{unit_or_no_direction, Circle, DatumFailure, Line, Plane, Tolerances};
 use crate::curve::from_parameters::from_parameters;
 use crate::error::{Result, SolidError};
 use crate::eval::{Curve as Record, Frame};
@@ -369,6 +370,46 @@ fn along_by_arc_length(
     budget: f64,
     tol: &Tolerances,
 ) -> Result<Along> {
+    let found = place_by_arc_length(k, c, interval, fraction, budget, tol)?;
+    let samples = found.curve.evaluate(k, found.at, 1, false, false)?;
+    let (point, tangent) = match samples.as_slice() {
+        [p, d] => (*p, unit_or_no_direction(*d, OP)?),
+        _ => {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the evaluation gave no point and tangent",
+            ))
+        }
+    };
+    Ok(Along {
+        point,
+        tangent,
+        bound: found.bound,
+    })
+}
+
+/// A place on a curve found by arc length ([`place_by_arc_length`]).
+struct Place {
+    /// The curve the parameter is on.
+    curve: crate::curve::curve::Curve,
+    /// The parameter of the place.
+    at: f64,
+    /// How far along the curve the place may be from the exact one ([`Along::bound`]).
+    bound: f64,
+    /// The curve's length over the interval.
+    length: f64,
+}
+
+/// The parameter a fraction of the way along a curve by arc length, enclosed to the linear
+/// tolerance (see [`point_at_fraction`]).
+fn place_by_arc_length(
+    k: &Kernel,
+    c: &Record,
+    interval: [f64; 2],
+    fraction: f64,
+    budget: f64,
+    tol: &Tolerances,
+) -> Result<Place> {
     let e = from_parameters(k, c, interval)?;
     let whole = e
         .curve
@@ -403,21 +444,91 @@ fn along_by_arc_length(
     if !end.converged {
         return Err(refuse(DatumFailure::ArcLengthNotSolved));
     }
-    let samples = e.curve.evaluate(k, end.end_param, 1, false, false)?;
-    let (point, tangent) = match samples.as_slice() {
-        [p, d] => (*p, unit_or_no_direction(*d, OP)?),
-        _ => {
-            return Err(SolidError::invalid_input(
-                OP,
-                "the evaluation gave no point and tangent",
-            ))
-        }
-    };
-    Ok(Along {
-        point,
-        tangent,
+    Ok(Place {
+        curve: e.curve,
+        at: end.end_param,
         bound,
+        length: whole.mid(),
     })
+}
+
+/// The plane square to a curve a fraction of the way along it by arc length
+/// ([`point_at_fraction`]), turned with the curve: its normal is the unit tangent in the
+/// direction of travel (`reversed` travels against the curve's own), its x axis the principal
+/// normal, towards the centre of curvature, and so its y axis the binormal, tangent × normal.
+/// The principal normal is the same whichever way the curve is travelled; the binormal turns
+/// over with the tangent.
+///
+/// A circle label's normal is exact, towards its centre. Any other curve's is the part of its
+/// second derivative square to the tangent, and the curve counts as not bending there when an
+/// arc of the curvature read, as long as the curve, stands off its chord by no more than
+/// `tol.linear` (a sagitta of `curvature length² / 8`): on a straight stretch and at an
+/// inflection the direction left is rounding.
+///
+/// # Errors
+///
+/// - [`DatumFailure::NoCurvature`] for a line, and where the curve does not bend as above (a
+///   polyline bends nowhere between its points);
+/// - [`DatumFailure::NoDirection`] where the curve has no tangent (a cusp);
+/// - those of [`point_at_fraction`].
+pub fn section_at_fraction(
+    k: &Kernel,
+    c: &Record,
+    interval: [f64; 2],
+    fraction: f64,
+    reversed: bool,
+    tol: &Tolerances,
+) -> Result<Plane> {
+    section_within(k, c, interval, fraction, reversed, tol.linear, tol)
+}
+
+/// [`section_at_fraction`] with the place's bound held within `budget`, as [`point_within`].
+fn section_within(
+    k: &Kernel,
+    c: &Record,
+    interval: [f64; 2],
+    fraction: f64,
+    reversed: bool,
+    budget: f64,
+    tol: &Tolerances,
+) -> Result<Plane> {
+    let across = |point: Point3, tangent: Vec3, towards: Vec3| -> Result<Plane> {
+        Ok(Plane {
+            origin: point,
+            normal: if reversed { -tangent } else { tangent },
+            x: unit_or_no_direction(towards - tangent * towards.dot(tangent), OP)?,
+        })
+    };
+    match c {
+        Record::Line { .. } => {
+            point_within(k, c, interval, fraction, budget, tol)?;
+            Err(refuse(DatumFailure::NoCurvature))
+        }
+        Record::Circle { frame, radius } => {
+            let along = point_within(k, c, interval, fraction, budget, tol)?;
+            let centre = circle_on(frame, *radius)?.centre;
+            across(along.point, along.tangent, centre - along.point)
+        }
+        _ => {
+            // Checks the fraction and the interval, as the point does.
+            let along = point_within(k, c, interval, fraction, budget, tol)?;
+            let found = place_by_arc_length(k, c, interval, fraction, budget, tol)?;
+            let jet = found.curve.evaluate(k, found.at, 2, false, false)?;
+            let [_, first, second] = jet.as_slice() else {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "the evaluation gave no second derivative",
+                ));
+            };
+            let bend = *second - along.tangent * second.dot(along.tangent);
+            let curvature = bend.length() / first.dot(*first);
+            let sagitta = curvature * found.length * found.length / 8.0;
+            if sagitta.is_nan() || sagitta <= tol.linear {
+                return Err(refuse(DatumFailure::NoCurvature));
+            }
+            across(along.point, along.tangent, bend)
+        }
+    }
 }
 
 /// The point a fraction of the way along a chain of curves, each over its interval, by arc
@@ -458,6 +569,75 @@ pub fn point_at_fraction_of_chain(
     fraction: f64,
     tol: &Tolerances,
 ) -> Result<Along> {
+    let budget = tol.linear;
+    let found = piece_of_chain(k, pieces, fraction, tol)?;
+    let along = point_within(k, found.curve, found.interval, found.local, found.left, tol)
+        .map_err(|e| found.of_chain(e, budget))?;
+    let bound = found.carried + along.bound;
+    if bound > budget {
+        return Err(refuse(DatumFailure::LengthBelowFloor {
+            asked: budget,
+            floor: bound,
+        }));
+    }
+    Ok(Along { bound, ..along })
+}
+
+/// The plane square to a chain of curves a fraction of the way along it, turned with the piece
+/// it falls on ([`section_at_fraction`]); where two pieces meet, with the one that ends there.
+/// `reversed` travels the chain from its end to its start.
+///
+/// # Errors
+///
+/// Those of [`point_at_fraction_of_chain`] and [`section_at_fraction`].
+pub fn section_at_fraction_of_chain(
+    k: &Kernel,
+    pieces: &[(&Record, [f64; 2])],
+    fraction: f64,
+    reversed: bool,
+    tol: &Tolerances,
+) -> Result<Plane> {
+    let f = piece_of_chain(k, pieces, fraction, tol)?;
+    section_within(k, f.curve, f.interval, f.local, reversed, f.left, tol)
+        .map_err(|e| f.of_chain(e, tol.linear))
+}
+
+/// The piece of a chain a place falls on ([`piece_of_chain`]).
+struct Piece<'a> {
+    curve: &'a Record,
+    interval: [f64; 2],
+    /// How far along the piece the place is, 0 to 1.
+    local: f64,
+    /// What the chain's lengths add to the place's bound.
+    carried: f64,
+    /// What they leave of the linear tolerance for the piece's own.
+    left: f64,
+}
+
+impl Piece<'_> {
+    /// The piece's refusal as the chain's: its floor is reported with what it carries added,
+    /// asked the caller's tolerance.
+    fn of_chain(&self, e: SolidError, asked: f64) -> SolidError {
+        match e.datum_failure() {
+            Some(&DatumFailure::LengthBelowFloor { floor, .. }) => {
+                refuse(DatumFailure::LengthBelowFloor {
+                    asked,
+                    floor: self.carried + floor,
+                })
+            }
+            _ => e,
+        }
+    }
+}
+
+/// The piece the place a fraction of the way along a chain falls on
+/// ([`point_at_fraction_of_chain`] says how).
+fn piece_of_chain<'a>(
+    k: &Kernel,
+    pieces: &[(&'a Record, [f64; 2])],
+    fraction: f64,
+    tol: &Tolerances,
+) -> Result<Piece<'a>> {
     const OP: &str = "geom::datum::curve::point_at_fraction_of_chain";
     if fraction.is_nan() {
         return Err(SolidError::invalid_input(
@@ -539,26 +719,13 @@ pub fn point_at_fraction_of_chain(
             floor: carried,
         }));
     }
-    // the piece's floor is reported as the chain's: what it carries added, asked the caller's
-    // tolerance
-    let along =
-        point_within(k, c, *interval, local, left, tol).map_err(|e| match e.datum_failure() {
-            Some(&DatumFailure::LengthBelowFloor { floor, .. }) => {
-                refuse(DatumFailure::LengthBelowFloor {
-                    asked: budget,
-                    floor: carried + floor,
-                })
-            }
-            _ => e,
-        })?;
-    let bound = carried + along.bound;
-    if bound > budget {
-        return Err(refuse(DatumFailure::LengthBelowFloor {
-            asked: budget,
-            floor: bound,
-        }));
-    }
-    Ok(Along { bound, ..along })
+    Ok(Piece {
+        curve: c,
+        interval: *interval,
+        local,
+        carried,
+        left,
+    })
 }
 
 /// The point of an evaluated curve at parameter `t`.

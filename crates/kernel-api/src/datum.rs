@@ -106,6 +106,13 @@ pub trait Datums: Backend {
     /// The point a fraction of the way along a chain of record curves (each with its interval),
     /// and its unit tangent there.
     fn point_along_curves(&self, curves: &[(Curve, [f64; 2])], fraction: f64) -> Result<Line, DatumRefused>;
+    /// The plane square to edge `edge` of `record` a fraction of the way along it from its start,
+    /// turned with the edge's curve there: normal the tangent in the direction of travel
+    /// (`reversed` travels from its end), x towards the centre of curvature, y the binormal.
+    /// Refused where the curve does not bend ([`DatumRefusal::NoCurvature`]).
+    fn section_along_edge(&self, record: &Brep, edge: usize, fraction: f64, reversed: bool) -> Result<Plane, DatumRefused>;
+    /// [`Datums::section_along_edge`] of a chain of record curves, each with its interval.
+    fn section_along_curves(&self, curves: &[(Curve, [f64; 2])], fraction: f64, reversed: bool) -> Result<Plane, DatumRefused>;
     /// The circle record curve of an arc about `center` with `normal` and `radius`, from `start`
     /// turning `sweep` radians counter-clockwise about `normal`, on `[0, sweep]`.
     fn arc_curve(&self, center: Vec3, normal: Vec3, radius: f64, start: Vec3, sweep: f64) -> Result<(Curve, [f64; 2]), DatumRefused>;

@@ -176,6 +176,31 @@ pub fn gap_probe(
 mod tests {
     use super::*;
 
+    /// 25 along a path of 100 is a quarter of it, along one of 200 an eighth.
+    #[test]
+    fn a_distance_along_a_path_is_a_fraction_of_its_length() {
+        assert_eq!(fraction_at(100.0, 25.0), Some(0.25));
+        assert_eq!(fraction_at(200.0, 25.0), Some(0.125));
+        assert_eq!(fraction_at(100.0, 0.0), Some(0.0));
+        assert_eq!(fraction_at(100.0, 100.0 + 1e-8), Some(1.0));
+        assert_eq!(fraction_at(100.0, -1e-8), Some(0.0));
+        for (length, distance) in [
+            (100.0, 100.1),
+            (100.0, -0.1),
+            (0.0, 0.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (100.0, f64::NAN),
+            (100.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                fraction_at(length, distance),
+                None,
+                "{distance} of {length}"
+            );
+        }
+    }
+
     /// Two lines meeting end to end are one stretch, a third apart is another, and a ring of
     /// three arcs' ends (each meeting the next) is one; the lengths add up whatever the count.
     #[test]
@@ -509,4 +534,14 @@ pub fn chain_place(chain: &Chain, paths: &[Vec<[f64; 3]>], lengths: &[f64], p: [
 /// `steps + 1` parameters from `a` to `b` in equal steps, `a` and `b` among them.
 pub fn even_steps(a: f64, b: f64, steps: usize) -> impl Iterator<Item = f64> {
     (0..=steps).map(move |i| a + (b - a) * i as f64 / steps as f64)
+}
+
+/// The fraction of the way along a path of `length` that lies `distance` from its start: 0 at the
+/// start, 1 at the end. A distance past either end by no more than rounding (`1e-9` of the length,
+/// and of a length below 1) is that end. `None` past either end, for a path with no length and for
+/// a number that is not finite.
+pub fn fraction_at(length: f64, distance: f64) -> Option<f64> {
+    let slack = 1e-9 * length.max(1.0);
+    let on = length > 0.0 && length.is_finite() && distance >= -slack && distance <= length + slack;
+    on.then(|| (distance / length).clamp(0.0, 1.0))
 }

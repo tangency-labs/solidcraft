@@ -806,3 +806,143 @@ fn a_bent_spline_is_no_line_or_circle_beside_a_point() -> Result<()> {
     assert_eq!(beside(&bent, Point3::new(2.0, 3.0, 0.0), 1.5, &tol)?, None);
     Ok(())
 }
+
+/// The section's origin, normal, x and y against directions known by hand.
+fn assert_section(s: &Plane, at: [f64; 3], normal: [f64; 3], x: [f64; 3], y: [f64; 3], tol: f64) {
+    for (got, want) in [
+        (s.origin.to_array(), at),
+        (s.normal.to_array(), normal),
+        (s.x.to_array(), x),
+        (s.normal.cross(s.x).to_array(), y),
+    ] {
+        let off = Vec3::from_array(got) - Vec3::from_array(want);
+        assert!(off.length() <= tol, "{got:?} is not {want:?}");
+    }
+}
+
+fn section_refusal(result: Result<Plane>) -> Option<DatumFailure> {
+    result.err().and_then(|e| e.datum_failure().copied())
+}
+
+/// Half way round a quarter circle of radius 20 about the origin, from X to Y: 45 degrees round,
+/// at (10 sqrt 2, 10 sqrt 2), travelling along (-1, 1), the centre along (-1, -1). (-1, 1, 0) x
+/// (-1, -1, 0) = (0, 0, 2), so the binormal is +Z. Travelled from the other end the tangent and
+/// the binormal turn over and the normal still points at the centre.
+#[test]
+fn a_section_of_a_quarter_circle_faces_its_centre() -> Result<()> {
+    use std::f64::consts::{FRAC_1_SQRT_2 as S, FRAC_PI_2};
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let arc = eval::Curve::Circle {
+        frame: frame([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        radius: 20.0,
+    };
+    let place = [20.0 * S, 20.0 * S, 0.0];
+    let ahead = section_at_fraction(&k, &arc, [0.0, FRAC_PI_2], 0.5, false, &tol)?;
+    assert_section(
+        &ahead,
+        place,
+        [-S, S, 0.0],
+        [-S, -S, 0.0],
+        [0.0, 0.0, 1.0],
+        1e-12,
+    );
+    let back = section_at_fraction(&k, &arc, [0.0, FRAC_PI_2], 0.5, true, &tol)?;
+    assert_section(
+        &back,
+        place,
+        [S, -S, 0.0],
+        [-S, -S, 0.0],
+        [0.0, 0.0, -1.0],
+        1e-12,
+    );
+    Ok(())
+}
+
+/// The twisted cubic (10 u, 10 u², 10 u³) for u from -1 to 1. Its speed is even in u, so u = 0 is
+/// its middle: there the first derivative is along X and the second along Y, so the normal is Y
+/// and the binormal X x Y = Z. Near u = 0 the directions turn by about 2 du (the tangent) and
+/// 3 du (the normal, about the tangent), and 10 du is at most the linear tolerance.
+#[test]
+fn a_section_of_a_twisted_cubic_has_its_frame() -> Result<()> {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let third = 10.0 / 3.0;
+    let c = cubic(vec![
+        [-10.0, 10.0, -10.0],
+        [-third, -third, 10.0],
+        [third, -third, -10.0],
+        [10.0, 10.0, 10.0],
+    ]);
+    let s = section_at_fraction(&k, &c, [0.0, 1.0], 0.5, false, &tol)?;
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    assert_section(&s, [0.0; 3], x, y, z, tol.linear + 1e-9);
+    Ok(())
+}
+
+/// A line, a spline along a line and the inflection of (10 u, 10 u³) at its middle have no
+/// normal; the same cubic a quarter of the way along bends, towards -Y (its second derivative
+/// is 60 u, and u is below 0 there).
+#[test]
+fn a_section_where_a_curve_does_not_bend_is_refused() -> Result<()> {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let line = eval::Curve::Line {
+        start: [0.0; 3],
+        end: [10.0, 0.0, 0.0],
+    };
+    let third = 10.0 / 3.0;
+    let bent = cubic(vec![
+        [-10.0, -10.0, 0.0],
+        [-third, 10.0, 0.0],
+        [third, -10.0, 0.0],
+        [10.0, 10.0, 0.0],
+    ]);
+    for c in [&line, &cubic(bezier_points()), &bent] {
+        assert_eq!(
+            section_refusal(section_at_fraction(&k, c, [0.0, 1.0], 0.5, false, &tol)),
+            Some(DatumFailure::NoCurvature)
+        );
+    }
+    let s = section_at_fraction(&k, &bent, [0.0, 1.0], 0.25, false, &tol)?;
+    assert!(s.x.y < 0.0, "{:?}", s.x);
+    assert_eq!(
+        section_refusal(section_at_fraction(&k, &line, [0.0, 1.0], 1.5, false, &tol)),
+        Some(DatumFailure::PastEnd { fraction: 1.5 })
+    );
+    Ok(())
+}
+
+/// Along a line of 10 and the arc after it, the section turns with the piece it falls on: none on
+/// the line, and half way round the arc (centre (10, 10), radius 10) the tangent is (1, 1) and the
+/// normal (-1, 1), so the binormal is +Z.
+#[test]
+fn a_chain_section_turns_with_its_piece() -> Result<()> {
+    use std::f64::consts::{FRAC_1_SQRT_2 as S, FRAC_PI_2, PI};
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let (line, arc) = line_then_arc();
+    let pieces = [(&line, [0.0, 1.0]), (&arc, [-FRAC_PI_2, 0.0])];
+    let total = 10.0 + 5.0 * PI;
+    assert_eq!(
+        section_refusal(section_at_fraction_of_chain(
+            &k,
+            &pieces,
+            5.0 / total,
+            false,
+            &tol
+        )),
+        Some(DatumFailure::NoCurvature)
+    );
+    let s = section_at_fraction_of_chain(&k, &pieces, (10.0 + 2.5 * PI) / total, false, &tol)?;
+    let place = [10.0 + 10.0 * S, 10.0 - 10.0 * S, 0.0];
+    assert_section(
+        &s,
+        place,
+        [S, S, 0.0],
+        [-S, S, 0.0],
+        [0.0, 0.0, 1.0],
+        tol.linear,
+    );
+    Ok(())
+}
