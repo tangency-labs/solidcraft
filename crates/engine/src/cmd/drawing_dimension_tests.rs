@@ -602,7 +602,7 @@ fn a_radius_is_jogged_when_asked() {
     let jogged = run(&mut s, INSPECT, json!({"dimension": id}));
     reads(&jogged, 28.0, "R28.00");
     assert_eq!(jogged["record"]["jogged"], json!(true), "{jogged}");
-    assert!((start(&jogged) - 18.5_f64.hypot(5.0)).abs() < 1e-9, "{jogged}");
+    assert!((start(&jogged) - (18.5_f64 * 18.5 + 5.0 * 5.0).sqrt()).abs() < 1e-9, "{jogged}");
     let saved = s.drawing("test").unwrap().to_json().unwrap();
     assert_eq!(&Drawing::from_json(&saved).unwrap(), s.drawing("test").unwrap().as_ref());
     assert_eq!(edit(&mut s, &id, json!({"diameter": true}))["changed"], json!(["jogged", "diameter"]));
