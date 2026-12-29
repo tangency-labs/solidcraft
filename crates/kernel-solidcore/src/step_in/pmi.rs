@@ -16,6 +16,8 @@
 //! when several edges bound the same faces, the one between its ends' vertices. Anything those do
 //! not decide is left out and listed, never guessed.
 
+mod sheets;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_step::p21::{self, Entity, Exchange, Param};
@@ -38,6 +40,7 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
     let _span = solidcraft_profile::span("kernel", "step_read_pmi");
     let ex = p21::parse(text).map_err(|e| KernelError::Invalid(format!("STEP PMI: the file does not read: {e}")))?;
     let (by_id, ids, mut not_read) = read_ids(&ex);
+    sheets::report(&ex, &mut not_read);
     let found = Found::new(&ex, bodies);
     let mut pmi = StepPmi::default();
     let mut datum_ids = PmiDatumIds { established: ids.established, ..PmiDatumIds::default() };
