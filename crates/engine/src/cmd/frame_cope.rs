@@ -46,7 +46,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Number(v)) => v.as_f64().ok_or_else(|| bad(cmd, "invalid seam angle"))?,
         Some(_) => {
             let e = expr(p, "seam").ok_or_else(|| bad(cmd, "invalid seam angle"))?;
-            s.doc.eval(&e, solidcraft_doc::expr::Kind::Angle)?
+            crate::cmd::features::typed_value(&s.doc, &e, solidcraft_doc::expr::Kind::Angle)?
         }
     };
     let tolerance = match p.get("tolerance") {

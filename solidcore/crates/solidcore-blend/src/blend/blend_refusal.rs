@@ -2,6 +2,7 @@
 //! [`crate::SolidError::BlendRefused`]), and the queries the refusals rest on: the tangent
 //! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
 //! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
+//! an end where a chord round flattens out ([`chord_round_at_tangent_end`]),
 //! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
 //! or has a corner where the edge closes ([`law_corner_where_it_closes`])
 //! and a chamfer's or weld bead's setback below the body's resolution
@@ -11,6 +12,8 @@
 //! running on tangentially at a vertex ([`continuing_edges`], the fork's
 //! `EndAtSmoothVertex`), and an edge has a blend where it has a blend edge use
 //! ([`edge::blend_edgeuse_or_why`]). No recursion.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::blend::blend_corner::end::continuing_edges;
 use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANCES};
@@ -90,6 +93,69 @@ fn runs_on_into(
     Ok(out)
 }
 
+struct ChainDsu {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    label: Vec<usize>,
+}
+
+impl ChainDsu {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+            size: vec![1; len],
+            label: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while let Some(&p) = self.parent.get(x) {
+            if p == x {
+                break;
+            }
+            let gp = self.parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = self.parent.get_mut(x) {
+                *slot = gp;
+            }
+            x = gp;
+        }
+        x
+    }
+
+    fn union_keep_first(&mut self, i: usize, j: usize) {
+        let ri = self.find(i);
+        let rj = self.find(j);
+        if ri == rj {
+            return;
+        }
+        let Some(&keep) = self.label.get(ri) else {
+            return;
+        };
+        let si = self.size.get(ri).copied().unwrap_or(1);
+        let sj = self.size.get(rj).copied().unwrap_or(1);
+        let (big, small) = if si >= sj { (ri, rj) } else { (rj, ri) };
+        if let Some(p) = self.parent.get_mut(small) {
+            *p = big;
+        }
+        if let Some(s) = self.size.get_mut(big) {
+            *s = si + sj;
+        }
+        if let Some(l) = self.label.get_mut(big) {
+            *l = keep;
+        }
+    }
+
+    fn finish(mut self) -> Vec<usize> {
+        let n = self.parent.len();
+        (0..n)
+            .map(|i| {
+                let r = self.find(i);
+                self.label.get(r).copied().unwrap_or(i)
+            })
+            .collect()
+    }
+}
+
 /// Which tangent chain among `edges` each of them is on: one number per edge, the same for
 /// two edges exactly when a run of edges of `edges` joins them, each running on into the next
 /// at a vertex as in [`tangent_chain`] (an edge not in `edges` joins nothing). A closed
@@ -103,34 +169,102 @@ pub fn chains_among(
     edges: &[EdgeId],
     tangency: f64,
 ) -> Result<Vec<usize>> {
-    let mut chains: Vec<usize> = (0..edges.len()).collect();
-    let mut ends = Vec::new();
-    for &e in edges {
-        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+    let mut dsu = ChainDsu::new(edges.len());
+    let mut ends: Vec<[Option<VertexId>; 2]> = Vec::new();
+    let mut vertex_counts: HashMap<VertexId, usize> = HashMap::new();
+    let mut edge_index: HashMap<EdgeId, usize> = HashMap::with_capacity(edges.len());
+    for (i, &e) in edges.iter().enumerate() {
+        edge_index.entry(e).or_insert(i);
+        let pair = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+        if let Some(v) = pair[0] {
+            *vertex_counts.entry(v).or_insert(0) += 1;
+        }
+        if let Some(v) = pair[1] {
+            if pair[1] != pair[0] {
+                *vertex_counts.entry(v).or_insert(0) += 1;
+            }
+        }
+        ends.push(pair);
     }
     for (i, &e) in edges.iter().enumerate() {
         // only an edge sharing a vertex with another of them can run on into it
-        let meets = |(j, other): (usize, &[Option<VertexId>; 2])| {
-            let mine = ends.get(i).into_iter().flatten().flatten();
-            j != i && mine.into_iter().any(|v| other.contains(&Some(*v)))
-        };
-        if !ends.iter().enumerate().any(meets) {
+        let shares = ends
+            .get(i)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|v| vertex_counts.get(v).copied().unwrap_or(0) > 1);
+        if !shares {
             continue;
         }
         for (_, f) in runs_on_into(k, b, e, tangency, false)? {
-            let Some(j) = edges.iter().position(|&x| x == f) else {
+            let Some(&j) = edge_index.get(&f) else {
                 continue;
             };
-            if let (Some(&keep), Some(&gone)) = (chains.get(i), chains.get(j)) {
-                for c in &mut chains {
-                    if *c == gone {
-                        *c = keep;
-                    }
+            dsu.union_keep_first(i, j);
+        }
+    }
+    Ok(dsu.finish())
+}
+
+/// Which of `edges` only touch each other at a corner ([`corner_touches`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CornerTouches {
+    /// The pairs that touch, each by its places in the edges asked.
+    pub pairs: Vec<[usize; 2]>,
+    /// A place that stands for each edge's group, the same for all of it: the edges joined to
+    /// it, one after the other, by a face that two of them share at a common end.
+    pub group: Vec<usize>,
+}
+
+/// The pairs of `edges` that end at one vertex, share no face and do not run on into each other
+/// there within `tangency` radians (opposite edges of a corner of four), and the groups their
+/// blends must be built in. The blends of such a pair have no wall in common. Two edges with a
+/// common end and a face between them are of one group: their blends meet on that face.
+///
+/// # Errors
+/// The kernel's, reading the edges' ends, faces and end tangents.
+pub fn corner_touches(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<CornerTouches> {
+    let mut at: HashMap<VertexId, Vec<usize>> = HashMap::new();
+    let mut faces = Vec::new();
+    for (i, &e) in edges.iter().enumerate() {
+        faces.push(edge::faces(b, e, None)?);
+        let (start, end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+        for v in start.into_iter().chain(end.filter(|_| end != start)) {
+            at.entry(v).or_default().push(i);
+        }
+    }
+    let mut dsu = ChainDsu::new(edges.len());
+    let mut pairs = Vec::new();
+    for (&v, here) in &at {
+        for (n, &i) in here.iter().enumerate() {
+            for &j in here.iter().skip(n + 1) {
+                let (Some(&e), Some(&f), Some(fe), Some(ff)) =
+                    (edges.get(i), edges.get(j), faces.get(i), faces.get(j))
+                else {
+                    continue;
+                };
+                if fe.iter().any(|x| ff.contains(x))
+                    || vertex::are_edges_tangent(k, b, v, e, f, rad_to_deg(tangency))?
+                {
+                    dsu.union_keep_first(i, j);
+                } else {
+                    pairs.push([i, j]);
                 }
             }
         }
     }
-    Ok(chains)
+    pairs.sort_unstable();
+    pairs.dedup();
+    Ok(CornerTouches {
+        pairs,
+        group: dsu.finish(),
+    })
 }
 
 /// The tangent chain of `edges`: `edges` (each once, in order), then every edge with a
@@ -159,9 +293,10 @@ pub fn tangent_chain(
         ));
     }
     let mut chain: Vec<EdgeId> = Vec::new();
+    let mut seen: HashSet<EdgeId> = HashSet::with_capacity(edges.len());
     for &e in edges {
         b.edge(e)?;
-        if !chain.contains(&e) {
+        if seen.insert(e) {
             chain.push(e);
         }
     }
@@ -169,7 +304,8 @@ pub fn tangent_chain(
     while let Some(&e) = chain.get(next) {
         next += 1;
         for (_, f) in runs_on_into(k, b, e, tangency, false)? {
-            if !chain.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !seen.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+                seen.insert(f);
                 chain.push(f);
             }
         }
@@ -188,9 +324,10 @@ pub fn continuation(
     edges: &[EdgeId],
     tangency: f64,
 ) -> Result<Option<(EdgeId, VertexId, EdgeId)>> {
+    let in_edges: HashSet<EdgeId> = edges.iter().copied().collect();
     for &e in edges {
         for (v, f) in runs_on_into(k, b, e, tangency, true)? {
-            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !in_edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 return Ok(Some((e, v, f)));
             }
         }
@@ -240,9 +377,10 @@ pub fn chain_continuation(
             "a tangency angle between 0 and a right angle",
         ));
     }
+    let in_edges: HashSet<EdgeId> = edges.iter().copied().collect();
     for &e in edges {
         for (v, f) in runs_on_into(k, b, e, tangency, false)? {
-            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            if !in_edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 return Ok(Some((e, v, f)));
             }
         }
@@ -362,6 +500,155 @@ fn other_face_of_edge(b: &Brep, e: EdgeId, shared: FaceId) -> Result<Option<Face
     Ok(faces.into_iter().find(|&f| f != shared))
 }
 
+/// Perpendicular distance from the rolling-ball rail on `f_common` to a wall face whose
+/// outward normal makes angle `turn` with `f_common`'s outward normal:
+/// `r * (1 - cos(turn))` (`r` at 90°, `0.5 r` at 120° dihedral, `1.5 r` at 60° dihedral,
+/// for both convex and concave edges). `None` for non-positive or non-finite inputs.
+fn wall_band_reach_from_normals(n0: Vec3, n1: Vec3, radius: f64) -> Result<Option<f64>> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(None);
+    }
+    let turn = n0.angle_between(n1)?;
+    let reach = radius * (1.0 - det::cos(turn));
+    Ok((reach.is_finite() && reach > 0.0).then_some(reach))
+}
+
+/// The unit gradient of [`Implicit::signed_distance`] at `x`; `None` where it has none (on an
+/// axis, at a centre).
+fn distance_gradient(s: &Implicit, x: Point3) -> Option<Vec3> {
+    let radial = |o: Point3, axis: Vec3| {
+        let v = x - o;
+        (v - axis * v.dot(axis)).unitize().ok()
+    };
+    match *s {
+        Implicit::Plane { normal, .. } => Some(normal),
+        Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        } => (radial(origin, axis)? - axis * tan_angle).unitize().ok(),
+        Implicit::Sphere { centre, .. } => (x - centre).unitize().ok(),
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            ..
+        } => (x - (centre + radial(centre, axis)? * major))
+            .unitize()
+            .ok(),
+    }
+}
+
+/// [`wall_band_reach_from_normals`] where a face is curved: the distance to `wall` from the
+/// point where the ball of `radius` rolling along the edge touches `common`. `at` is a point of
+/// the edge, `n0` and `n1` the outward normals of `common` and `wall` there, `into` the
+/// direction square to the edge into the common face.
+///
+/// The ball's centre lies in the plane square to the edge, `radius` from both surfaces: inside
+/// the material at a convex edge, outside at a concave one. Newton's method finds it from the
+/// centre the tangent planes give. `None` where it finds no such ball (one wider than a concave
+/// face it would roll in).
+fn curved_wall_band_reach(
+    [common, wall]: [&Implicit; 2],
+    at: Point3,
+    [n0, n1]: [Vec3; 2],
+    into: Vec3,
+    radius: f64,
+) -> Option<f64> {
+    const MOST_STEPS: usize = 50;
+    let (n0, n1) = (n0.unitize().ok()?, n1.unitize().ok()?);
+    let offset = if into.dot(n1) < 0.0 { -radius } else { radius };
+    // the section's axes: the common face's normal and the direction across it
+    let across = (n1 - n0 * n0.dot(n1)).unitize().ok()?;
+    // each surface's distance, signed as its face's outward normal is
+    let outward = |s: &Implicit, n: Vec3| {
+        distance_gradient(s, at).map(|g| if g.dot(n) < 0.0 { -1.0 } else { 1.0 })
+    };
+    let (o0, o1) = (outward(common, n0)?, outward(wall, n1)?);
+    let close = 1e-12 * (radius + at.length());
+    let mut centre = at + (n0 + n1) * (offset / (1.0 + n0.dot(n1)));
+    for _ in 0..MOST_STEPS {
+        let g0 = distance_gradient(common, centre)? * o0;
+        let g1 = distance_gradient(wall, centre)? * o1;
+        let f0 = common.signed_distance(centre) * o0 - offset;
+        let f1 = wall.signed_distance(centre) * o1 - offset;
+        if f0.abs().max(f1.abs()) <= close {
+            let reach = wall.distance(centre - g0 * offset);
+            return (reach.is_finite() && reach > 0.0).then_some(reach);
+        }
+        let (a, b, c, d) = (g0.dot(n0), g0.dot(across), g1.dot(n0), g1.dot(across));
+        let det = a * d - b * c;
+        let (x, y) = ((b * f1 - d * f0) / det, (c * f0 - a * f1) / det);
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        centre = centre + n0 * x + across * y;
+    }
+    None
+}
+
+/// Wall-band reach of a round of `radius` along `e` at its arriving vertex `vertex`, `common`
+/// and `wall` the faces it rolls on: from the ball's contacts where a face is a cylinder, cone,
+/// sphere or torus ([`curved_wall_band_reach`]), else from the faces' normals there, exact for
+/// two planes and the tangent planes' reach for a free-form face.
+fn wall_band_reach(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    vertex: VertexId,
+    [common, wall]: [FaceId; 2],
+    radius: f64,
+) -> Result<Option<f64>> {
+    let Some(eu) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(other) = eu1::radial(b, eu)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    let t = if edge::start_vertex(b, e)? == Some(vertex) {
+        interval.min()
+    } else if edge::end_vertex(b, e)? == Some(vertex) {
+        interval.max()
+    } else {
+        return Ok(None);
+    };
+    let options = BinormalOptions::default();
+    let (eu, other) = if eu1::face(b, eu)? == Some(wall) {
+        (other, eu)
+    } else {
+        (eu, other)
+    };
+    let on_common = evaluate_binormal(k, b, eu, t, false, &options)?;
+    let normals = [
+        on_common.face_normal,
+        evaluate_binormal(k, b, other, t, false, &options)?.face_normal,
+    ];
+    let tol = b.tolerance();
+    let mut analytic = Vec::new();
+    for f in [common, wall] {
+        if let Some(surface) = face::p2::surface(b, f)? {
+            analytic.extend(analytic_of(k, surface, tol)?.map(|found| found.implicit));
+        }
+    }
+    if let [c, w] = analytic.as_slice() {
+        let flat = |s: &Implicit| matches!(s, Implicit::Plane { .. });
+        if radius.is_finite() && radius > 0.0 && !(flat(c) && flat(w)) {
+            let into = on_common.binormal;
+            return Ok(curved_wall_band_reach(
+                [c, w],
+                on_common.point,
+                normals,
+                into,
+                radius,
+            ));
+        }
+    }
+    let [n0, n1] = normals;
+    wall_band_reach_from_normals(n0, n1, radius)
+}
+
 /// Unpicked edges that tangentially bridge two distinct picked edges of `edges` at matching
 /// radii `radii`, where both picked edges' blends run out past their vertices into the bridge
 /// (`run_on_leaves_the_part`) and the entire bridge curve (certified via its positive-weight
@@ -472,8 +759,14 @@ pub fn swallowed_tangent_bridges(
         let Some(pts) = edge_control_polygon(k, b, cand, tol)? else {
             continue;
         };
-        if hull_within_wall_band(k, &pts, &s_wall_0, a0.radius, tol)?
-            && hull_within_wall_band(k, &pts, &s_wall_1, a1.radius, tol)?
+        let (Some(reach_0), Some(reach_1)) = (
+            wall_band_reach(k, b, a0.edge, a0.vertex, [f_common, f_wall_0], a0.radius)?,
+            wall_band_reach(k, b, a1.edge, a1.vertex, [f_common, f_wall_1], a1.radius)?,
+        ) else {
+            continue;
+        };
+        if hull_within_wall_band(k, &pts, &s_wall_0, reach_0, tol)?
+            && hull_within_wall_band(k, &pts, &s_wall_1, reach_1, tol)?
         {
             bridges.push((cand, a0.radius));
         }
@@ -552,6 +845,45 @@ pub fn round_too_small(
     }))
 }
 
+/// The first end of `edges` where the edge's two faces turn tangent (within
+/// [`edge::blend_edgeuse`]'s tangency angle), or `None` (#37786). A chord round keeps its width
+/// w, so where the faces' normals turn by a its ball's radius is w / (2 sin(a / 2)): towards
+/// such an end the round flattens out and the radius grows without bound. The round can still
+/// be a sound shape there, but the trace follows the ball's centre, to a radius of ten widths
+/// ([`crate::blend::fillet_standard_solver::p1::ConstantDistanceFs`]), and does not reach it.
+/// Edges without a blend edge use are passed over.
+///
+/// # Errors
+/// Those of [`edge::blend_edgeuse`], the binormal evaluations and the edge's curve.
+pub fn chord_round_at_tangent_end(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+) -> Result<Option<Point3>> {
+    let tangent = PI / 180.0 * (90.0 - edge::CREASE_ANGLE);
+    let options = BinormalOptions::default();
+    for &e in edges {
+        let Some(eu) = edge::blend_edgeuse(k, b, e)? else {
+            continue;
+        };
+        let Some(other) = eu1::radial(b, eu)? else {
+            continue;
+        };
+        let interval = b.edge(e)?.interval;
+        for t in [interval.min(), interval.max()] {
+            let n0 = evaluate_binormal(k, b, eu, t, false, &options)?.face_normal;
+            let n1 = evaluate_binormal(k, b, other, t, false, &options)?.face_normal;
+            if n0.angle_between(n1)? > tangent {
+                continue;
+            }
+            if let Some(curve) = edge::evaluation_curve(b, e)? {
+                return Ok(Some(curve.evaluate_point(k, t)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// [`BlendRefusal::LawEndsApart`] for a variable round of `e` by `law`, or `None` where `e` is
 /// not closed or the law's two end balls are not shown apart by the body's intersection
 /// tolerance.
@@ -613,8 +945,9 @@ pub fn law_ends_apart(
 /// at its vertex in one section (the closed Join), so it has no such corner: where the two
 /// circles nearly coincide the join still builds, and where they do not the round can fail
 /// later, at the law's corners or its trim. So this refuses nothing by itself: it tells that
-/// the law has the corner (`solidcore_ops`' variable round gives it, with the failure as its
-/// cause, in place of a failure with no reason of its own).
+/// the law has the corner (`solidcore_ops`' variable round builds a circular rim again with its
+/// vertex moved off the corner, `blend::closed_rim`, and gives this, with the failure as its
+/// cause, where that does not build either, in place of a failure with no reason of its own).
 ///
 /// The slopes are taken along the edge's length: the law's derivative at the edge map's two
 /// ends (from inside it), times the map's scale, times the edge's interval over its arc
@@ -753,5 +1086,188 @@ mod tests {
         assert!(hull_within_wall_band(&k, &contained, &plane, 5.0, 1e-5).unwrap());
         // Same polygon at r = 2.0 (< 3.3): rejected.
         assert!(!hull_within_wall_band(&k, &contained, &plane, 2.0, 1e-5).unwrap());
+    }
+
+    fn quick_find_reference(len: usize, merges: &[(usize, usize)]) -> Vec<usize> {
+        let mut chains: Vec<usize> = (0..len).collect();
+        for &(i, j) in merges {
+            if let (Some(&keep), Some(&gone)) = (chains.get(i), chains.get(j)) {
+                for c in &mut chains {
+                    if *c == gone {
+                        *c = keep;
+                    }
+                }
+            }
+        }
+        chains
+    }
+
+    #[test]
+    fn chain_dsu_matches_quick_find_bit_for_bit() {
+        let small_cases: &[(usize, &[(usize, usize)])] = &[
+            (0, &[]),
+            (1, &[]),
+            (6, &[(0, 1), (1, 2), (3, 4), (4, 5), (2, 3)]),
+            (8, &[(7, 6), (5, 4), (6, 4), (0, 2), (2, 4), (1, 1), (4, 0)]),
+            (
+                10,
+                &[(0, 5), (2, 7), (5, 2), (9, 8), (8, 7), (1, 3), (3, 1)],
+            ),
+        ];
+        for &(len, merges) in small_cases {
+            let expected = quick_find_reference(len, merges);
+            let mut dsu = ChainDsu::new(len);
+            for &(i, j) in merges {
+                dsu.union_keep_first(i, j);
+            }
+            assert_eq!(dsu.finish(), expected, "len={len}, merges={merges:?}");
+        }
+
+        // Large chain parity check (n = 2000) alternating merge directions.
+        let n = 2000_usize;
+        let merges: Vec<(usize, usize)> = (0..n.saturating_sub(1))
+            .map(|i| if i % 3 == 0 { (i + 1, i) } else { (i, i + 1) })
+            .collect();
+        let expected = quick_find_reference(n, &merges);
+        let mut dsu = ChainDsu::new(n);
+        for &(i, j) in &merges {
+            dsu.union_keep_first(i, j);
+        }
+        assert_eq!(dsu.finish(), expected, "parity mismatch at n={n}");
+    }
+
+    #[test]
+    fn chains_among_and_tangent_chain_preserve_behavior_on_box() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let edges = crate::topology::brep::p1::edges(&b, None).unwrap();
+        let tangency = 0.25;
+        let chains = chains_among(&k, &mut b, &edges, tangency).unwrap();
+        assert_eq!(chains.len(), edges.len());
+        // Sharp box edges do not run on tangentially into one another.
+        assert_eq!(chains, (0..edges.len()).collect::<Vec<_>>());
+        // Duplicate edge in slice preserves distinct indices and completes cleanly.
+        let dup = vec![edges[0], edges[0], edges[1]];
+        assert_eq!(chains_among(&k, &mut b, &dup, tangency).unwrap().len(), 3);
+        // Deduplicating tangent_chain seed preserves order.
+        let tc = tangent_chain(&k, &mut b, &[edges[0], edges[0], edges[1]], tangency).unwrap();
+        assert_eq!(tc, vec![edges[0], edges[1]]);
+        assert_eq!(continuation(&k, &mut b, &edges, tangency).unwrap(), None);
+        assert_eq!(
+            chain_continuation(&k, &mut b, &edges, tangency).unwrap(),
+            None
+        );
+    }
+
+    /// The ball's contacts worked out by hand, in the plane `x = 0` square to an edge along `x`.
+    #[test]
+    fn a_curved_walls_band_reach_is_measured_from_the_balls_contact() {
+        let top = Implicit::Plane {
+            origin: Vec3::ZERO,
+            normal: Vec3::Z,
+        };
+        let reach = |wall: &Implicit, y: f64, n1: Vec3, into: Vec3, r: f64| {
+            let at = Point3::new(0.0, y, 0.0);
+            curved_wall_band_reach([&top, wall], at, [Vec3::Z, n1], into, r)
+        };
+        let cylinder = |radius: f64, z: f64| Implicit::Cone {
+            origin: Vec3::new(0.0, 0.0, z),
+            axis: Vec3::X,
+            radius,
+            tan_angle: 0.0,
+        };
+
+        // A bar of radius 5 about z = -0.5, cut flat at z = 0. A ball of 1 inside it stands 4
+        // from the axis at z = -1, so it touches the flat at y² = 16 - 0.25, 4 from the axis: 1
+        // from the wall, where the normals alone give 0.9.
+        let bar = cylinder(5.0, -0.5);
+        let y = 24.75_f64.sqrt();
+        let n1 = Vec3::new(0.0, y, 0.5) / 5.0;
+        let got = reach(&bar, y, n1, -Vec3::Y, 1.0).unwrap();
+        assert!((got - 1.0).abs() < 1e-10, "{got}");
+        let wedge = wall_band_reach_from_normals(Vec3::Z, n1, 1.0)
+            .unwrap()
+            .unwrap();
+        assert!((wedge - 0.9).abs() < 1e-10, "{wedge}");
+
+        // The same bar standing out of the flat z = 0, the ball in the notch beside it: 6 from
+        // the axis at z = 1, touching the flat at y² = 36 - 2.25, sqrt(34) from the axis.
+        let got = reach(&bar, y, n1, Vec3::Y, 1.0).unwrap();
+        assert!((got - (34.0_f64.sqrt() - 5.0)).abs() < 1e-10, "{got}");
+
+        // A round boss square to the flat: the ball touches the flat its radius from the wall.
+        let boss = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 5.0,
+            tan_angle: 0.0,
+        };
+        let got = reach(&boss, 5.0, Vec3::Y, Vec3::Y, 2.0).unwrap();
+        assert!((got - 2.0).abs() < 1e-10, "{got}");
+
+        // A cone's wall is straight in the section, so the normals' reach is its own.
+        let cone = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 20.0,
+            tan_angle: -1.0,
+        };
+        let n1 = Vec3::new(0.0, 0.5_f64.sqrt(), 0.5_f64.sqrt());
+        let got = reach(&cone, 20.0, n1, -Vec3::Y, 2.0).unwrap();
+        let want = 2.0 * (1.0 - 0.5_f64.sqrt());
+        assert!((got - want).abs() < 1e-10, "{got} against {want}");
+
+        // No ball of 6 fits inside a bar of radius 5.
+        assert_eq!(
+            reach(&bar, y, Vec3::new(0.0, y, 0.5) / 5.0, -Vec3::Y, 6.0),
+            None
+        );
+    }
+
+    #[test]
+    fn wall_band_reach_follows_dihedral_angle_not_radius() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let n_common = Vec3::new(0.0, 0.0, 1.0);
+        let radius = 10.0;
+
+        // 90° dihedral (normal turn = 90°): reach == r.
+        let reach_90 = wall_band_reach_from_normals(n_common, Vec3::new(0.0, 1.0, 0.0), radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_90 - 10.0).abs() < 1e-12, "{reach_90}");
+
+        // 120° obtuse dihedral (normal turn = 60°): reach == 0.5 * r.
+        let n_obtuse = Vec3::new(0.0, 3.0_f64.sqrt() / 2.0, 0.5);
+        let reach_120 = wall_band_reach_from_normals(n_common, n_obtuse, radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_120 - 5.0).abs() < 1e-12, "{reach_120}");
+
+        // 60° acute dihedral (normal turn = 120°): reach == 1.5 * r.
+        let n_acute = Vec3::new(0.0, 3.0_f64.sqrt() / 2.0, -0.5);
+        let reach_60 = wall_band_reach_from_normals(n_common, n_acute, radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_60 - 15.0).abs() < 1e-12, "{reach_60}");
+
+        // Tangent edge (normal turn = 0°): no positive band reach.
+        assert_eq!(
+            wall_band_reach_from_normals(n_common, n_common, radius).unwrap(),
+            None
+        );
+
+        // Plane y = 0 representing the wall face.
+        let wall = Surface::from(Plane::from_normal(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ));
+        // On a 120° obtuse wall (reach = 5.0), a bridge at distance 8.0 (0.8 * r) is outside.
+        let at_8 = [Point3::new(0.0, 8.0, 0.0), Point3::new(1.0, 8.0, 0.0)];
+        assert!(!hull_within_wall_band(&k, &at_8, &wall, reach_120, 1e-5).unwrap());
+        // On a 60° acute wall (reach = 15.0), a bridge at distance 12.0 (1.2 * r) is inside.
+        let at_12 = [Point3::new(0.0, 12.0, 0.0), Point3::new(1.0, 12.0, 0.0)];
+        assert!(hull_within_wall_band(&k, &at_12, &wall, reach_60, 1e-5).unwrap());
     }
 }

@@ -64,6 +64,20 @@
 //!   (3.3e-3 against 2.8e-3 on an imported edge), so that the curve/edge intersection finds
 //!   no crossing; taken for inside the face, the end became a vertex 8.8e-3 short of the
 //!   edge and the intersection loop stayed open there.
+//! - **An interval one end puts inside** (not upstream, #37969). `ClassifyFaceInterval` reads an
+//!   interval's side from the directions at its ends, and asks for a point of it only where no
+//!   end says. Where the curve leaves the boundary at an angle too small to read (two end caps
+//!   whose rims cross at 3e-4 rad, each within the tolerance of the other for a while), the
+//!   one end classified could put the interval inside while it ran round the far side of the
+//!   other cylinder, hundreds of millimetres outside the face. It was imprinted there, no loop
+//!   closed, and the Boolean lost a whole operand. Such an interval, its other end
+//!   unclassified, is now inside only if some point along it is not well outside the trims
+//!   (ten tolerances: a crossing 5e-4 long just past a chamfer's corner keeps its reading), or
+//!   if some point close to the classified end is strictly inside them: a curve that dips into
+//!   the face past the rim and leaves it again (two caps of rods crossing at a few degrees,
+//!   0.1 mm along and 3.6e-5 deep) was read right at its end, and the body needs its imprint.
+//!   Only for a curve in the plane of a flat face, where a point's place is certain, and not
+//!   for a fillet's rails (`doing_fillets`), which may run past the face on its surface.
 //! - **Debug-only work** (`SM_DEBUG_CODE`, `SM_DBG_WARN`, `bReportProb` messages, the
 //!   unused `AreCoincidentMaybe` angle check) is dropped; the angle is still computed.
 //! - **Topology members.** `SmEdge::GetCurve` / `GetInterval` / `IsConnectedTo`,
@@ -139,7 +153,9 @@ use crate::geom::expansion;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
-use crate::geom::tol::{eff_zero_ang_rad, scaled_zero, xsect_tol_3d_from_zones, ScaledZero};
+use crate::geom::tol::{
+    eff_zero_ang_rad, scaled_zero, well_off_tol3d, xsect_tol_3d_from_zones, ScaledZero,
+};
 use crate::intersect::curve_class::p3::{curve_is_degenerate, straight_run_on_line};
 use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::intersect::point_class::{
@@ -155,6 +171,7 @@ use crate::nurbs::knots::Side;
 use crate::query::face::p1 as qf1;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::proto_topology::p2::VD_TOL_FACTOR;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 use super::p1::{
@@ -1391,6 +1408,34 @@ impl<O: ClassObject> CurveClassification<O> {
                 let near_vertex = tgt_end.gap_3d(k, geometry, None)? > scaled_zero() * 100.0;
                 let tight_crv_xsect = tgt_beg.gap_3d(k, geometry, None)? < scaled_zero() * 100.0;
 
+                // Not upstream (tangency-labs/solidcraft#35136): the case-2 heuristic takes a
+                // short run that crosses the edge at one end and ends near a vertex for a
+                // mislabel, and removes its vertex end, which joins the run to its neighbour
+                // past the vertex. A run proved to lie within the intersection tolerance of the
+                // edge over its whole length, by enclosure ([`Curve::proved_near`], as #3339
+                // proves a run along a seam), is no mislabel: it is coincident with the edge, as
+                // a straight run on a straight edge is by certificate (#15718), and the vertex
+                // end is a real event. Joined across it, the run took the neighbour's class:
+                // where a tool's end face cut a face that the tool's corner grazed within the
+                // tolerance, the run along one corner edge was labelled as on the other corner
+                // edge beyond their common vertex, its edge definition found no vertex on that
+                // edge at its start, and the cut was left open there. As for a seam (#3339)
+                // the run must also lie inside the other face (its mate's middle on a face):
+                // a run along an edge of each operand is two edges a hair less than tangent,
+                // which touch at one point (docs/booleans.md §6), and the heuristic still
+                // shortens it towards that point. And the vertex must stay a vertex of its own
+                // (`run_vertex_is_crowded`): where the curve's next point on either side of it
+                // lies within the imprint's combine radius, the heuristic removes the run. And the
+                // curve must go on past the vertex: a run the curve ends with has no neighbour
+                // there to be joined to and take the class of, and the heuristic removes it as
+                // before (a block's bottom plane over the end of a curvature-continuous round of
+                // a slab's top edge: the whole curve is such a run, 5e-4 to 8e-3 long, and with
+                // it kept the union merged a solid into the outside).
+                let ends_at_vertex = if ii < 2 {
+                    index.checked_add(1).is_none_or(|next| next >= self.size())
+                } else {
+                    index == 0
+                };
                 if !rtn
                     && tgt_end.point_class() == PointClassType::Vertex
                     && near_vertex
@@ -1398,6 +1443,28 @@ impl<O: ClassObject> CurveClassification<O> {
                     && (cm_len < edge_len / 10.0
                         || cm_len < total_cc_len / 10.0
                         || cm_len < EFF_ZERO_SQRT)
+                    && (on_surface
+                        || ends_at_vertex
+                        || mate_mid.point_class() != PointClassType::Face
+                        || tgt_class.run_vertex_is_crowded(
+                            k,
+                            geometry,
+                            tgt_curve_3d,
+                            mate_owner,
+                            index,
+                            ii < 2,
+                        )?
+                        || !SeamProofs::proved_near(
+                            proofs.as_deref_mut(),
+                            k,
+                            SeamRun {
+                                curve: tgt_class.curve(),
+                                edge: edge_obj,
+                                tolerance: xsect_tol_3d,
+                            },
+                            (tgt_curve_3d, &tgt_ivl.interval),
+                            (edge_curve, &edge_ivl),
+                        )?)
                 {
                     // remove the non-vertex end of the interval
                     position = end_end;
@@ -1428,6 +1495,72 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // arrive here when no removable coincident-maybe segments were found
         Ok((CoincidentMaybe::No, position))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#35136): whether the vertex that ends interval
+    /// `index` of this classification of the 3D curve `curve`, a run along an edge (at the
+    /// interval's max when `at_max`, else its min), is crowded: the curve's boundary before
+    /// it (the run's other end) or after it (the far end of the next interval) lies within
+    /// the radius the imprint combines two vertex definitions in, `VD_TOL_FACTOR` times
+    /// their summed tolerances. `mate` is the other classification of the curve.
+    ///
+    /// A run kept there needs a vertex of its own between two points the imprint does not
+    /// hold apart from it. A tool corner 1e-7 above the face its end face cuts, whose wall
+    /// crosses that face 5e-5 from the corner, was made one vertex with the crossing, had to
+    /// cover the whole run and reached the next vertex (`MergedVertexReaches`); one whose
+    /// other wall crosses the face 2.5e-5 past the corner gave a body that was not closed.
+    /// Both cuts build with the run removed. The factor for exactly placed definitions
+    /// (`EXACT_TOL_FACTOR`) is not taken: the second cut's two points are exactly placed.
+    ///
+    /// A run within the intersection tolerance is a speck, one point, and `false` here:
+    /// `CleanupAndValidate`'s degenerate rule collapses it onto its vertex, where removing
+    /// its vertex end would lose the vertex.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for `index` past either classification; those of the
+    /// curve evaluations and of the objects' zone tolerances.
+    fn run_vertex_is_crowded(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        curve: &Curve,
+        mate: &Self,
+        index: usize,
+        at_max: bool,
+    ) -> Result<bool> {
+        let zone = self.src_zone_tol_3d();
+        let speck_tol = xsect_tol_3d_from_zones(k, zone, zone);
+        if curve_is_degenerate(k, Some(curve), &self.at(index)?.interval, speck_tol)? {
+            return Ok(false);
+        }
+        let next = if at_max {
+            index.checked_add(1).filter(|&i| i < self.size())
+        } else {
+            index.checked_sub(1)
+        };
+        for i in [Some(index), next].into_iter().flatten() {
+            let (piece, mate_piece) = (self.at(i)?, mate.at(i)?);
+            let mut summed = 0.0;
+            for end in [
+                [&piece.start, &mate_piece.start],
+                [&piece.end, &mate_piece.end],
+            ] {
+                let mut tolerance: f64 = 0.0;
+                for pc in end {
+                    tolerance = tolerance
+                        .max(pc.src_zone_tol_3d())
+                        .max(pc.obj_zone_tol_3d(k, geometry)?);
+                }
+                summed += tolerance;
+            }
+            let start = curve.evaluate_point(k, piece.interval.min())?;
+            let end = curve.evaluate_point(k, piece.interval.max())?;
+            if start.distance(end) <= VD_TOL_FACTOR * summed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Classifies interval `index`, known to lie on `face`, against it
@@ -1492,9 +1625,41 @@ impl<O: ClassObject> CurveClassification<O> {
         uv_space_okay: bool,
         face_index: Option<u64>,
     ) -> Result<()> {
+        self.classify_face_interval_mut_cached(
+            k,
+            geometry,
+            index,
+            do_point_classify,
+            face,
+            old_face,
+            uv_space_okay,
+            face_index,
+            None,
+        )
+    }
+
+    /// [`Self::classify_face_interval_mut`] with what the caller keeps of `face` for its points
+    /// (not upstream): the same answers, without a walk over every loop of the face for each.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::classify_face_interval_mut`].
+    #[allow(clippy::too_many_arguments)] // upstream's arguments
+    pub(crate) fn classify_face_interval_mut_cached(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        index: usize,
+        do_point_classify: bool,
+        face: O,
+        old_face: Option<O>,
+        uv_space_okay: bool,
+        face_index: Option<u64>,
+        points: Option<&qf2::FacePointCache>,
+    ) -> Result<()> {
         self.classify_face_interval_with(
             k,
-            &mut Mutable(geometry),
+            &mut Mutable(geometry, points),
             index,
             do_point_classify,
             face,
@@ -1718,7 +1883,8 @@ pub fn set_do_filleting_geometry_mut<O: ClassObject>(
     other: Option<&CurveClassification<O>>,
     todo: u64,
 ) -> Result<()> {
-    set_do_filleting_geometry_with(k, &mut Mutable(geometry), index, this, other, todo, false)
+    let access = &mut Mutable(geometry, None);
+    set_do_filleting_geometry_with(k, access, index, this, other, todo, false)
 }
 
 /// The same operation with an explicitly linked, actual local peer.
@@ -1756,7 +1922,7 @@ pub(super) fn set_do_filleting_geometry_mut_linked<O: ClassObject>(
 ) -> Result<()> {
     set_do_filleting_geometry_with(
         k,
-        &mut Mutable(geometry),
+        &mut Mutable(geometry, None),
         index,
         this,
         Some(other),
@@ -2284,6 +2450,25 @@ fn classify_face_interval_on<O: ClassObject>(
         }
     }
 
+    // Not upstream (#37969; see the module's Deviations): an interval that only one end puts
+    // inside the face, its other end unclassified, is inside only if some point along it is not
+    // well outside the face's trims.
+    let one_end_inside = match (did_min, did_max) {
+        (true, false) => min.inside && ivl.end.point_class() == PointClassType::Unknown,
+        (false, true) => max.inside && ivl.start.point_class() == PointClassType::Unknown,
+        _ => false,
+    };
+    if ctx.do_point_classify
+        && !ctx.doing_fillets
+        && one_end_inside
+        && !did_mid
+        && runs_outside_face(k, access, ctx, &ivl.interval)?
+        && !starts_inside_face(k, access, ctx, &ivl.interval, did_min)?
+    {
+        k.work_counters.add_crossing_outside_a_face();
+        return Ok(());
+    }
+
     // 5. check for endPoint-based classification conflicts
     if did_min && did_max && min.inside != max.inside {
         // Fix 1: use lone classification not marked as problematic
@@ -2387,6 +2572,92 @@ fn classify_face_interval_on<O: ClassObject>(
     }
 
     Ok(())
+}
+
+/// Not upstream (#37969): whether the classified curve runs in the plane of the flat face over
+/// `interval`, well outside its trims: at four parameters along it, its point lies in the plane
+/// and within ten tolerances of no part of the face, its boundary included. A curve off the
+/// plane, or a face that is not flat, is no evidence: past the box a curved face's surface is
+/// kept over, a point can't be told from one off the surface. The first point on the face ends
+/// the test, so an interval that is inside costs one classification.
+fn runs_outside_face<O: ClassObject>(
+    k: &Kernel,
+    access: &mut impl FaceQueries<O>,
+    ctx: &FaceIntervalContext<O>,
+    interval: &Extent1d,
+) -> Result<bool> {
+    let tol = well_off_tol3d(ctx.src_zone_tol_3d);
+    let Some((origin, normal)) = face_plane(access.geometry(), ctx.face)? else {
+        return Ok(false);
+    };
+    for fraction in [0.4567, 0.75, 0.25, 0.1] {
+        let t = interval.evaluate(fraction);
+        let point = context_curve(access.geometry(), ctx)?.evaluate_point(k, t)?;
+        if (point - origin).dot(normal).abs() > ctx.src_zone_tol_3d {
+            return Ok(false);
+        }
+        let mut sample = PointClassification::new(tol);
+        let uv = match context_uv_curve1(access.geometry(), ctx)? {
+            Some(uv_curve) if ctx.uv_space_okay => {
+                let p = uv_curve.evaluate_point(k, t)?;
+                Some(Point2::new(p.x, p.y))
+            }
+            _ => None,
+        };
+        let read = if let Some(uv) = uv {
+            ignored(access.point_classify(k, ctx.face, uv, tol, true, true, &mut sample))?
+        } else {
+            ignored(access.point_3d_classify(k, ctx.face, point, tol, true, &mut sample))?
+        };
+        if read.is_none() || sample.point_class() != PointClassType::Unknown {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream (#37969): whether the classified curve is strictly inside the face, by more than
+/// its zone tolerance, at one of four parameters close to one end of `interval`: its start when
+/// `at_start`, else its end. Within the tolerance of the rim both sides read as on the face, so a
+/// point there does not tell which side the curve left on.
+fn starts_inside_face<O: ClassObject>(
+    k: &Kernel,
+    access: &mut impl FaceQueries<O>,
+    ctx: &FaceIntervalContext<O>,
+    interval: &Extent1d,
+    at_start: bool,
+) -> Result<bool> {
+    let tol = ctx.src_zone_tol_3d;
+    for fraction in [0.001, 0.003, 0.01, 0.03] {
+        let t = interval.evaluate(if at_start { fraction } else { 1.0 - fraction });
+        let point = context_curve(access.geometry(), ctx)?.evaluate_point(k, t)?;
+        let mut sample = PointClassification::new(tol);
+        let read = ignored(access.point_3d_classify(k, ctx.face, point, tol, true, &mut sample))?;
+        if read.is_some() && sample.point_class() == PointClassType::Face {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Not upstream (#37969): a point of the plane face `face` lies on and its unit normal; `None`
+/// for a face on another surface, or a handle the adapter cannot resolve.
+fn face_plane<O: ClassObject>(
+    geometry: &impl ClassGeometry<O>,
+    face: O,
+) -> Result<Option<(Point3, Vec3)>> {
+    let Some((b, f)) = resolve_face(geometry, face) else {
+        return Ok(None);
+    };
+    Ok(
+        match crate::topology::face::p2::surface(b, f)?.map(Surface::kind) {
+            Some(SurfaceKind::Plane(plane)) => {
+                let (origin, x, y) = plane.position().canonical();
+                Some((origin, x.cross(y)))
+            }
+            _ => None,
+        },
+    )
 }
 
 // ---- partial coincidence ---------------------------------------------------------------
@@ -3049,8 +3320,9 @@ impl<O: ClassObject, G: ClassGeometry<O>> FaceQueries<O> for ReadOnly<'_, G> {
 
 /// A mutable adapter: the face queries run on the B-rep that
 /// [`ClassGeometryMut::topology_entity_mut`] resolves the face handle to. A face handle
-/// it cannot resolve falls back to [`ReadOnly`].
-struct Mutable<'g, G>(&'g mut G);
+/// it cannot resolve falls back to [`ReadOnly`]. The second member is what the caller keeps
+/// of the classified face for the points asked of it (not upstream).
+struct Mutable<'g, G>(&'g mut G, Option<&'g qf2::FacePointCache>);
 
 impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
     type Geometry = G;
@@ -3195,13 +3467,16 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
                 point_class,
             );
         };
-        let r = qf2::point_classify(
+        let r = qf2::point_classify_live_cached(
             k,
-            b,
+            b.into(),
             f,
             uv,
             &mut pc,
             point_classify_options(src_zone_tol_3d, do_xsects, use_uv),
+            None,
+            self.1,
+            None,
         );
         let geometry = &*self.0;
         let (b, _) = resolve_face(geometry, face).ok_or_else(unresolved_uv)?;
@@ -3235,7 +3510,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
                 point_class,
             );
         };
-        let r = qf1::point_3d_classify(
+        let r = qf1::point_3d_classify_cached(
             k,
             b,
             f,
@@ -3244,6 +3519,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
             do_xsects,
             &mut pc,
             qf1::Point3dClassifyOptions::default(),
+            self.1,
         );
         let geometry = &*self.0;
         let (b, _) = resolve_face(geometry, face).ok_or_else(unresolved_3d)?;
@@ -4320,7 +4596,7 @@ pub(crate) struct SeamRun<O> {
     /// The handle of the classification's curve (`None` only for a classification with no
     /// curve, which `AreCoincidentMaybe` refuses before it asks).
     pub(crate) curve: Option<O>,
-    /// The seam edge.
+    /// The seam edge (#3339), or the edge a case-2 run ends along (#35136).
     pub(crate) edge: O,
     /// The radius the run is proved within.
     pub(crate) tolerance: f64,

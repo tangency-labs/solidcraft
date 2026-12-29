@@ -88,6 +88,88 @@ pub fn sweep_direction(samples: &[Sample], given: Option<Vec3>) -> Result<Vec3, 
     Ok(dir)
 }
 
+/// How a curve lies to the faces it splits at one of its points: how far it is from them there,
+/// and how far the line through it along the sweep runs to each place it meets them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Crossing {
+    /// The distance from the point to the nearest point of the faces.
+    pub off: f64,
+    /// The cosine of the angle between the sweep and the face's normal there, whatever its sign.
+    pub slant: f64,
+    /// The distances to the faces ahead, along the sweep.
+    pub ahead: Vec<f64>,
+    /// The distances to the faces behind, against the sweep.
+    pub behind: Vec<f64>,
+}
+
+/// The heights along the sweep, below and above the curve, that a sheet swept from a curve lying
+/// on the faces may span to meet them along the curve alone: half way to the next place the sweep
+/// meets them at any of `samples`, infinite on a side where it meets them nowhere else. `lies` is
+/// how far from the faces a curve on them may be. `None` where the whole sweep is to be taken:
+/// it meets the faces nowhere else, the curve is off them, the sweep runs along them within
+/// [`ALONG_FACE`] at some sample, or the next place is too near the curve to be told from it.
+#[must_use]
+pub fn span_on_faces(samples: &[Crossing], lies: f64) -> Option<[f64; 2]> {
+    let (mut behind, mut ahead, mut own) = (f64::INFINITY, f64::INFINITY, 0.0_f64);
+    for s in samples {
+        let on = s.off <= lies && s.slant >= ALONG_FACE;
+        if !on {
+            return None;
+        }
+        // The sweep's meeting with the face the curve is on: `off` away square to the face, so
+        // `off / slant` along the sweep, twice that for the face's bend in between.
+        let here = 2.0 * (s.off + 1e-3 * lies) / s.slant;
+        own = own.max(here);
+        let next = |hits: &[f64]| {
+            hits.iter()
+                .copied()
+                .filter(|d| *d > here)
+                .fold(f64::INFINITY, f64::min)
+        };
+        behind = behind.min(next(&s.behind));
+        ahead = ahead.min(next(&s.ahead));
+    }
+    let nearest = 0.5 * behind.min(ahead);
+    (nearest.is_finite() && nearest > 2.0 * own).then_some([-0.5 * behind, 0.5 * ahead])
+}
+
+/// The cosine of the angle between the sweep along `dir` and a face with the unit normal
+/// `normal`, whatever its sign ([`Crossing::slant`]).
+#[must_use]
+pub fn slant(normal: Vec3, dir: Vec3) -> f64 {
+    normal.dot(dir).abs()
+}
+
+/// The heights `span` along the sweep `dir`, told along the axis of a cylinder whose reference
+/// directions are `x` and `y`: the axis runs with the sweep or against it.
+#[must_use]
+pub fn span_on_axis(x: Vec3, y: Vec3, dir: Vec3, span: [f64; 2]) -> [f64; 2] {
+    let [low, high] = span;
+    if x.cross(y).dot(dir) >= 0.0 {
+        [low, high]
+    } else {
+        [-high, -low]
+    }
+}
+
+/// Whether `p` is below or above the sheet of the curve through `points` that spans the heights
+/// `span` along the unit sweep direction `dir`: its height over the point of the curve nearest it
+/// as seen along the sweep. `false` for a curve with no points.
+#[must_use]
+pub fn past_span(points: &[Vec3], dir: Vec3, span: [f64; 2], p: Vec3) -> bool {
+    let [low, high] = span;
+    let seen = |q: &Vec3| {
+        let d = p - *q;
+        let h = d.dot(dir);
+        ((d - dir * h).length(), h)
+    };
+    points
+        .iter()
+        .map(seen)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .is_some_and(|(_, h)| h < low || h > high)
+}
+
 /// A line swept along a direction: the plane through `origin` (the line's start) spanned by `u`,
 /// the unit sweep direction, and `v`, square to it, the line's direction with its part along `u`
 /// taken out: the line runs `length` along `v` (and on along `u`, which the strip, unbounded
@@ -247,6 +329,20 @@ pub fn extruded_rows(
     box_min: Point3,
     box_max: Point3,
 ) -> Option<[Vec<[f64; 4]>; 2]> {
+    let all = [f64::NEG_INFINITY, f64::INFINITY];
+    extruded_rows_within(ctrl, dir, box_min, box_max, all)
+}
+
+/// [`extruded_rows`] no lower and no higher than the two heights `span` from the curve along the
+/// sweep, where the box reaches further. `None` too for a span that leaves no height.
+#[must_use]
+pub fn extruded_rows_within(
+    ctrl: &[[f64; 4]],
+    dir: Vec3,
+    box_min: Point3,
+    box_max: Point3,
+    span: [f64; 2],
+) -> Option<[Vec<[f64; 4]>; 2]> {
     if ctrl.len() < 2
         || ctrl
             .iter()
@@ -279,6 +375,8 @@ pub fn extruded_rows(
             (lo, hi) = (lo.min(h), hi.max(h));
         }
     }
+    let [low, high] = span;
+    (lo, hi) = (lo.max(low), hi.min(high));
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return None;
     }
@@ -687,6 +785,83 @@ mod tests {
         assert!(point(&pieces[0], 0.0).distance(start) < 1e-12);
         assert!(arc_beziers(start, c, k, TWO_PI + 0.1).is_none());
         assert!(arc_beziers(start, c, k, 0.0).is_none());
+    }
+
+    #[test]
+    fn a_span_bounds_the_extruded_rows_where_the_box_reaches_further() {
+        let ctrl = [[0.0, 0.0, 1.0, 1.0], [10.0, 0.0, 2.0, 1.0]];
+        let (min, max) = (Vec3::new(-1.0, -1.0, -50.0), Vec3::new(11.0, 1.0, 50.0));
+        let within = |span| extruded_rows_within(&ctrl, Vec3::Z, min, max, span);
+        // Each control point 3 below and 4 above itself, the slant of the line kept.
+        let [lo, hi] = within([-3.0, 4.0]).unwrap();
+        assert_eq!(lo, vec![[0.0, 0.0, -2.0, 1.0], [10.0, 0.0, -1.0, 1.0]]);
+        assert_eq!(hi, vec![[0.0, 0.0, 5.0, 1.0], [10.0, 0.0, 6.0, 1.0]]);
+        // Open above: the box's top, 50 - 1 over the lowest point.
+        let [lo, hi] = within([-3.0, f64::INFINITY]).unwrap();
+        assert_eq!((lo[0][2], hi[0][2]), (-2.0, 50.0));
+        assert!(within([4.0, 4.0]).is_none());
+    }
+
+    #[test]
+    fn a_curve_on_the_faces_spans_half_way_to_where_its_sweep_meets_them_again() {
+        // On the front of a cylinder of radius 40, swept square to its axis: at 0 and 15 across,
+        // the far side is 2 sqrt(40² - x²) behind and nothing is ahead.
+        let at = |x: f64| Crossing {
+            off: 0.0,
+            slant: (1600.0 - x * x).sqrt() / 40.0,
+            ahead: vec![],
+            behind: vec![0.0, 2.0 * (1600.0 - x * x).sqrt()],
+        };
+        let far = (1600.0_f64 - 225.0).sqrt();
+        let span = span_on_faces(&[at(0.0), at(15.0)], 0.01).unwrap();
+        assert_eq!(span, [-far, f64::INFINITY]);
+        // Nothing else met, off the faces, along them, or the next place too near: no span.
+        let only = |c: Crossing| span_on_faces(&[c], 0.01);
+        assert_eq!(
+            only(Crossing {
+                behind: vec![0.0],
+                ..at(0.0)
+            }),
+            None
+        );
+        assert_eq!(
+            only(Crossing {
+                off: 0.02,
+                ..at(0.0)
+            }),
+            None
+        );
+        assert_eq!(
+            only(Crossing {
+                slant: 0.01,
+                ..at(0.0)
+            }),
+            None
+        );
+        assert_eq!(
+            only(Crossing {
+                off: 0.01,
+                behind: vec![0.05],
+                ..at(0.0)
+            }),
+            None
+        );
+        assert_eq!(span_on_faces(&[], 0.01), None);
+    }
+
+    #[test]
+    fn a_span_runs_along_the_cylinders_axis_and_ends_the_sheet() {
+        let span = [-3.0, 4.0];
+        assert_eq!(span_on_axis(Vec3::X, Vec3::Y, Vec3::Z, span), span);
+        // The axis against the sweep: the same heights told from the other end.
+        assert_eq!(span_on_axis(Vec3::Y, Vec3::X, Vec3::Z, span), [-4.0, 3.0]);
+        assert_eq!(slant(Vec3::Z, Vec3::new(0.0, 0.6, -0.8)), 0.8);
+        // Heights are over the curve's nearest point: 10 up at x = 0, 20 up at x = 5.
+        let curve = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(5.0, 0.0, 20.0)];
+        let past = |x: f64, z: f64| past_span(&curve, Vec3::Z, span, Vec3::new(x, 0.0, z));
+        assert!(!past(1.0, 13.0) && past(1.0, 15.0) && past(1.0, 6.0));
+        assert!(!past(4.0, 23.0) && past(4.0, 13.0));
+        assert!(!past_span(&[], Vec3::Z, span, Vec3::X));
     }
 
     #[test]

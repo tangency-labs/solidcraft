@@ -297,6 +297,75 @@ fn rims_that_cannot_cut_or_break_through_run_no_intersection() {
     assert!(k.work_counters.band_face_solves() > 0);
 }
 
+/// #36542: one ray answers for all 32 sections of a rim, since no face of the plate comes
+/// between the middles of two neighbouring ones; before, each section fired its own, through
+/// all the holes of the plate. Rims of holes of several sizes, one of them beside a hole whose
+/// wall stands 0.3 off the band, rounded and chamfered 0.5: one ray each, and the volume is that of
+/// the plate less each rim's by Pappus, as in
+/// [`rims_that_cannot_cut_or_break_through_run_no_intersection`].
+///
+/// A band that does reach through the part is still found: over the slot of the bridged block
+/// the run ends at the slot's wall, the sections there fire their own rays, and the chamfer is
+/// refused.
+#[test]
+fn one_ray_answers_for_a_rim_that_no_face_comes_between() {
+    use std::f64::consts::PI;
+    let holes = [
+        (10.0, 10.0, 2.0),
+        (30.0, 10.0, 5.0),
+        (10.0, 30.0, 0.5),
+        (28.0, 28.0, 8.0),
+    ];
+    for xsect in [1, 0] {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::ZERO, 40.0, 40.0, 10.0).unwrap();
+        // a hole of its own rim, 0.8 off the first one's: 0.3 off its band
+        let beside = create_cylinder(&mut k, Point3::new(14.3, 10.0, -1.0), 1.5, 12.0).unwrap();
+        b = boolean_difference(&mut k, b, beside).unwrap();
+        let mut want = 16000.0 - PI * 1.5 * 1.5 * 10.0;
+        let mut rims = Vec::new();
+        for (x, y, r) in holes {
+            let hole = create_cylinder(&mut k, Point3::new(x, y, -1.0), r, 12.0).unwrap();
+            b = boolean_difference(&mut k, b, hole).unwrap();
+            rims.push(Point3::new(x, y + r, 10.0));
+            let rim = if xsect == 1 {
+                (1.0 - PI / 4.0)
+                    * 0.25
+                    * 2.0
+                    * PI
+                    * (r + 0.5 * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI))
+            } else {
+                0.125 * 2.0 * PI * (r + 0.5 / 3.0)
+            };
+            want -= PI * r * r * 10.0 + rim;
+        }
+        let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+        k.work_counters.reset();
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &edges, 0.5, xsect, 2, 0.0)
+            .unwrap();
+        let done = session.do_fillet(&mut k);
+        assert!(done.is_ok(), "{done:?}: {}", session.error_info().comment);
+        drop(session);
+        assert_eq!(
+            k.work_counters.band_middles_classified(),
+            4,
+            "xsect {xsect}"
+        );
+        let v = volume(&k, &mut b);
+        assert!(
+            (v - want).abs() <= 1e-7 * want,
+            "xsect {xsect}: {v} vs {want}"
+        );
+    }
+    let mut k = kernel();
+    let mut b = bridged_block(&mut k);
+    k.work_counters.reset();
+    assert!(blend(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 6.0, 0).is_err());
+    assert!(k.work_counters.band_middles_classified() > 1);
+}
+
 /// Tangency tests of rims chamfered 0.5 on a 40 x 40 x 10 plate with `n` x `n` holes of
 /// radius 2 at pitch `40 / n`, and the chamfered volume against Pappus's (as above).
 fn holed_plate_rim_tangency_tests(n: u32) -> u64 {
@@ -440,6 +509,117 @@ fn face_deletes_read_their_asked_vertices_once() {
             "{n} x {n}: {reads} asked-vertex reads, over 4 for each of the {holes} holes"
         );
     }
+}
+
+/// #38247: rounding every rim edge of a plate of square holes keeps each count below in step with
+/// the edges, not with their square. A `8 n` x `8 n` x 10 plate with `n` x `n` square holes 4 wide through
+/// it, all `4 n^2` edges of their top rims rounded 1 in one call, their corners mitred, for
+/// `n = 4` and `n = 8`. Each count is held to a number for each edge on both plates:
+///
+/// - the stations at which the creases beside the rounds are measured, before anything is built
+///   (each edge of the top face is measured once, and a right angle told by its first station);
+/// - the copies of the body made to ask whether an edge is concave (one for the blend);
+/// - the sections' middles classified against the part (one ray an edge, not one a section);
+/// - the notification records visited, the loops walked and the faces the shell walks visit.
+///
+/// The volume is the closed form: at `x` from a wall the round of radius `r` takes the depth
+/// `h(x) = r - sqrt(r^2 - (r - x)^2)` along the square `4 + 2 x` wide, in all
+/// `16 r^2 (1 - pi/4) + 8 r^3 (5/6 - pi/4)` a hole.
+#[test]
+fn rounds_of_many_rim_edges_take_work_in_step_with_the_edges() {
+    for n in [4, 8] {
+        let (k, refused) = rounded_square_holed_plate(n, 1.0);
+        assert!(refused.is_none(), "{n} x {n}: refused");
+        let work = &k.work_counters;
+        let edges = u64::from(4 * n * n);
+        assert_eq!(work.rollover_body_copies(), 1, "{n} x {n}: body copies");
+        for (what, count, most) in [
+            ("crease stations", work.crease_turn_stations(), 6),
+            ("middles classified", work.band_middles_classified(), 1),
+            ("records visited", work.fillet_record_visits(), 430),
+            ("loops walked", work.loop_walks(), 15),
+            ("shell faces walked", work.shell_traversal_faces(), 8),
+        ] {
+            eprintln!("{n} x {n} holes, {edges} edges: {what} {count}");
+            assert!(count > 0, "{n} x {n}: {what}: none");
+            assert!(
+                count <= most * edges,
+                "{n} x {n}: {what}: {count}, over {most} for each of the {edges} edges"
+            );
+        }
+    }
+}
+
+/// #38247: rounded 2.5, the rounds of two holes 4 apart overlap: refused naming the size at which
+/// they meet, 2, less the fit margin. The meeting is searched for only between bands near enough
+/// to meet, a few for each edge, not between every two edges of the face (`(4 n^2)^2` pairs).
+#[test]
+fn rounds_that_overlap_are_sized_from_the_bands_beside_each() {
+    for n in [4, 8] {
+        let (k, refused) = rounded_square_holed_plate(n, 2.5);
+        let (size, kind, _) = refused.and_then(|r| r.fit).expect("a fit size");
+        assert_eq!(kind, FitKind::Radius);
+        let searched = k.work_counters.band_meet_searches();
+        let edges = u64::from(4 * n * n);
+        eprintln!("{n} x {n} holes, {edges} edges: fit {size}, {searched} pairs searched");
+        assert!((size - 2.0).abs() <= 0.02, "{n} x {n}: fit {size}");
+        assert!(searched > 0, "{n} x {n}: no pair was searched");
+        assert!(
+            searched <= 25 * edges,
+            "{n} x {n}: {searched} pairs searched, over 25 for each of the {edges} edges"
+        );
+    }
+}
+
+/// The kernel, with its work counts of the blend alone, after the rims of the plate of
+/// [`rounds_of_many_rim_edges_take_work_in_step_with_the_edges`] are rounded `r`: the volume
+/// checked, or the refusal.
+fn rounded_square_holed_plate(n: u32, r: f64) -> (Kernel, Option<Refusal>) {
+    use solidcore::blend::blend_corner::TurnChoice;
+    use solidcore::blend::contact_crossings::split_at_contact_crossings;
+    use std::f64::consts::PI;
+    let side = 8.0 * f64::from(n);
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::ZERO, side, side, 10.0).unwrap();
+    let mut rims = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (8.0 * f64::from(i) + 4.0, 8.0 * f64::from(j) + 4.0);
+            let hole = create_box(&mut k, Point3::new(x - 2.0, y - 2.0, -1.0), 4.0, 4.0, 12.0);
+            b = boolean_difference(&mut k, b, hole.unwrap()).unwrap();
+            for (dx, dy) in [(2.0, 0.0), (0.0, 2.0), (-2.0, 0.0), (0.0, -2.0)] {
+                rims.push(Point3::new(x + dx, y + dy, 10.0));
+            }
+        }
+    }
+    let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+    k.work_counters.reset();
+    let split = split_at_contact_crossings(&mut k, &mut b, &edges, &vec![r; edges.len()]);
+    assert!(split.unwrap().is_none(), "no round here leaves its faces");
+    let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+    session.set_turns(TurnChoice::Mitre);
+    session
+        .prepare_constant_radius_edges(&mut k, &edges, r, 1, 2, 0.0)
+        .unwrap();
+    if session.do_fillet(&mut k).is_err() {
+        let info = session.error_info();
+        let refusal = Refusal {
+            comment: info.comment.clone(),
+            reason: info.no_room_reason(),
+            fit: session
+                .fit_size()
+                .map(|f| (f.size, f.kind, f.edge.is_some())),
+        };
+        drop(session);
+        return (k, Some(refusal));
+    }
+    drop(session);
+    let holes = f64::from(n * n);
+    let rim = 16.0 * r * r * (1.0 - PI / 4.0) + 8.0 * r * r * r * (5.0 / 6.0 - PI / 4.0);
+    let want = side * side * 10.0 - holes * (160.0 + rim);
+    let v = volume(&k, &mut b);
+    assert!((v - want).abs() <= 1e-7 * want, "{n} x {n}: {v} vs {want}");
+    (k, None)
 }
 
 /// Rolling past (how fillets saved before #30466 build), the bridged block rounded r9 takes all

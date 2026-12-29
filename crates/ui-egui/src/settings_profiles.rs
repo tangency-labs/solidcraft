@@ -53,6 +53,7 @@ const PROFILE_KEYS: &[&str] = &[
     "browser_eye_left",
     "browser_indent_guides",
     "browser_scroll_wheel",
+    "catia_edge_roll",
     "center_arc_follows_cursor",
     "color_vision",
     "command_search_centred",
@@ -67,6 +68,7 @@ const PROFILE_KEYS: &[&str] = &[
     "free_orbit",
     "free_orbit_key",
     "free_orbit_upright",
+    "freecad_edge_roll",
     "hidden_toolbar_tabs",
     "hide_constraint_glyphs_zoomed_out",
     "history_in_browser",
@@ -109,6 +111,7 @@ const PROFILE_KEYS: &[&str] = &[
     "project_options_dialog",
     "quick_measure",
     "radial_context_menu",
+    "radial_tools",
     "ribbon_click_ends_tool",
     "ribbon_help",
     "ribbon_icon_grid",
@@ -176,7 +179,7 @@ const PROFILE_KEYS: &[&str] = &[
 
 /// The preferences a profile holds, by their stored key.
 pub fn keys() -> impl Iterator<Item = &'static str> {
-    prefs::FIELD_PAGES.iter().map(|(key, _)| *key).filter(|key| PROFILE_KEYS.contains(key))
+    prefs::field_pages().into_iter().map(|(key, _)| key).filter(|key| PROFILE_KEYS.contains(key))
 }
 
 /// The kept profiles, which one was applied or saved last, and the Preferences section's state.
@@ -494,7 +497,7 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
         app.keymap.load(s);
     }
     if let Some(f) = doc.get("favourites").and_then(Value::as_array) {
-        app.sbox.pinned = f.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        app.sbox.pinned = crate::shortcut_box::entries(f.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
     }
     if let Some(t) = doc.get("toolbar") {
         app.toolbar_custom.load(t);

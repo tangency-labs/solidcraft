@@ -54,9 +54,9 @@ use crate::geom::geom_utility::{
     p1::{line_closest_point, line_point_distance},
     p2::ContinuityType,
 };
-use crate::geom::tol::scaled_zero2;
+use crate::geom::tol::{scaled_zero2, xsect_tol_3d_from_zones};
 use crate::kernel::Kernel;
-use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::math::{det, max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
 use crate::nurbs::math::{NOW, NOZ};
@@ -106,6 +106,104 @@ fn refuse_vanishing_turn(angle_deg: f64) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Not upstream (#32255): a partial plain revolve of `angle_deg` degrees that brings a straight
+/// profile edge back within the intersection tolerance of where it started, along its whole
+/// length, is refused with [`PrimitiveFailure::TurnClosesInsideTolerance`]. The edge's side face
+/// would have its start and end boundaries within that tolerance from end to end, which the
+/// surface check refuses as coincident at the seam (`assert_test_surface6`), whatever its edges
+/// do. A point `d` from the axis comes back `2 d |sin(angle / 2)|` away. Along a straight edge in
+/// the profile's plane the distance from the axis is largest at an end, so the edge comes back
+/// within the tolerance where its farther end does. The tolerance is the check's own: the two
+/// boundaries' zone tolerances summed, each the body's `tolerance`. An edge within `tolerance` of
+/// the axis at both ends lies on it and makes no side face. Only an edge straight by its
+/// definition is judged ([`straight_by_definition`]).
+fn refuse_turn_closing_inside_tolerance(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    axis_base: Point3,
+    axis: Vec3,
+    angle_deg: f64,
+    tolerance: f64,
+) -> Result<()> {
+    let x_tol = xsect_tol_3d_from_zones(k, tolerance, tolerance);
+    let mut nearest = f64::INFINITY;
+    for curve in curves.iter().flatten() {
+        if !straight_by_definition(k, curve)? {
+            continue;
+        }
+        let ends = curve.ends(k)?;
+        let (start, _) = line_point_distance(axis_base, axis, ends.start);
+        let (end, _) = line_point_distance(axis_base, axis, ends.end);
+        let farther = start.max(end);
+        if farther >= tolerance {
+            nearest = nearest.min(farther);
+        }
+    }
+    let gap = 2.0 * nearest * det::sin(0.5 * angle_deg.to_radians()).abs();
+    if gap.is_nan() || gap > x_tol {
+        return Ok(());
+    }
+    let builds = turn_that_builds(nearest, x_tol, angle_deg).unwrap_or(360.0);
+    Err(SolidError::primitive(
+        OP,
+        PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: angle_deg,
+            distance: nearest,
+            gap,
+            tolerance: x_tol,
+            builds: builds.copysign(angle_deg),
+        },
+    ))
+}
+
+/// Whether `curve` is a straight segment by its definition: a line, or a B-spline on two control
+/// points a length apart, which runs along the segment between them whatever its weights.
+///
+/// # Errors
+/// Those of the control point count and of [`Curve::is_linear`], exact for two control points.
+fn straight_by_definition(k: &Kernel, curve: &Curve) -> Result<bool> {
+    Ok(match curve.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(_) => {
+            curve.number_control_points()? == 2 && curve.is_linear(k, EFF_ZERO, false)?.linear
+        }
+        _ => false,
+    })
+}
+
+/// The partial turn, in degrees on six decimals and on the side of a half turn `angle_deg` is
+/// (its sign aside), nearest `angle_deg` at which a point `nearest` from the axis comes back
+/// farther than `x_tol` from where it started: `2 nearest |sin(turn / 2)| > x_tol`. The turn's
+/// distance from none (or from a whole turn) where it comes back exactly `x_tol` away is
+/// `2 asin(x_tol / (2 nearest))`, rounded outward to six decimals; where that rounding lands on
+/// the bound itself (the distance already on six decimals), the next six-decimal step outward is
+/// taken, so the named turn builds. `None` when no partial turn does: a point at most half the
+/// tolerance from the axis comes back at most `2 nearest`, the tolerance, even at a half turn.
+fn turn_that_builds(nearest: f64, x_tol: f64, angle_deg: f64) -> Option<f64> {
+    if nearest.is_nan() || nearest <= 0.5 * x_tol || !x_tol.is_finite() {
+        return None;
+    }
+    let gap = |deg: f64| 2.0 * nearest * det::sin(0.5 * deg.to_radians()).abs();
+    let delta = 2.0 * det::asin((0.5 * x_tol / nearest).min(1.0)).to_degrees();
+    let near_whole = angle_deg.abs() % 360.0 > 180.0;
+    let (mut micro, step) = if near_whole {
+        (((360.0 - delta) * 1e6).floor(), -1.0)
+    } else {
+        ((delta * 1e6).ceil(), 1.0)
+    };
+    for _ in 0..4 {
+        let deg = micro / 1e6;
+        if deg <= 0.0 || deg >= 360.0 {
+            return None;
+        }
+        if gap(deg) > x_tol {
+            return Some(deg);
+        }
+        micro += step;
+    }
+    None
 }
 
 /// Flags shared by the repeated linear and partial rotational sweeps.
@@ -953,8 +1051,23 @@ impl PrimitiveCreation {
             if options.test_continuity {
                 split(a, brep, curves)?;
             }
-            if angle_deg >= 359.99999 {
+            if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+                let axis = if angle_deg < 0.0 { -axis } else { axis };
                 return self.create_rotational_sweep(a, brep, curves, axis_base, axis);
+            }
+            // Not upstream (#32255): a turn that brings a straight profile edge back within the
+            // tolerance along its whole length has no valid solid. Path-sweep corner arcs
+            // (`corner_scale`) are not judged here.
+            if corner_scale.is_none() {
+                let tolerance = a.brep(brep)?.tolerance();
+                refuse_turn_closing_inside_tolerance(
+                    a.kernel(brep)?,
+                    curves,
+                    axis_base,
+                    axis,
+                    angle_deg,
+                    tolerance,
+                )?;
             }
             if options.cap_ends && options.repetitions != 1 {
                 return Err(SolidError::primitive(
@@ -1346,6 +1459,7 @@ fn closed_profile_normal_to_axis(
 
 #[cfg(test)]
 mod tests {
+    use super::turn_that_builds;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
     use crate::math::{Point3, Vec3};
@@ -1379,6 +1493,47 @@ mod tests {
                 tol,
             );
             assert!(r.is_err(), "tolerance {tol} accepted");
+        }
+    }
+
+    /// The turn `turn_that_builds` names comes back past the tolerance: an end `r` from the
+    /// axis comes back `2 r |sin(turn / 2)|` away, against 2e-5. The radii are those at which
+    /// the turn reaching exactly 2e-5 lies on six decimals, k millionths of a degree from none or
+    /// from a whole turn (k from 1 to 2000), so rounding it outward lands on the bound itself;
+    /// the named turn is then the next step out, within 2e-6 degrees of that distance. An end at
+    /// most half the tolerance from the axis, 1e-5 here, comes back at most 2e-5 even at a half
+    /// turn: no partial turn is named.
+    #[test]
+    fn the_turn_named_for_a_revolve_closing_inside_the_tolerance_builds() {
+        let x_tol = 2e-5;
+        let gap = |r: f64, deg: f64| 2.0 * r * crate::math::det::sin(0.5 * deg.to_radians()).abs();
+        let mut wrong = Vec::new();
+        for k in 1..=2000 {
+            let delta = f64::from(k) * 1e-6;
+            let r = 0.5 * x_tol / crate::math::det::sin(0.5 * delta.to_radians());
+            for (angle, from) in [(0.5 * delta, 0.0), (360.0 - 0.5 * delta, 360.0)] {
+                match turn_that_builds(r, x_tol, angle) {
+                    Some(t)
+                        if gap(r, t) > x_tol
+                            && ((t - from).abs() - delta).abs() <= 2.0e-6 + 1e-12 => {}
+                    other => wrong.push(format!("k {k} r {r} angle {angle}: {other:?}")),
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of 4000: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
+        );
+        for r in [1e-5, 0.6e-5] {
+            for angle in [90.0, 180.0, 270.0] {
+                assert_eq!(
+                    turn_that_builds(r, x_tol, angle),
+                    None,
+                    "r {r} angle {angle}"
+                );
+            }
         }
     }
 }

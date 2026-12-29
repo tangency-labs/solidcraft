@@ -21,7 +21,7 @@ use super::component::MatrixParam;
 use super::inspect::SketchTarget as ExactSketchTarget;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
-use super::sketch_shapes::Created;
+use super::sketch_shapes::{Created, DrawId, DrawIds};
 use super::types::{Point3, PointExpr3, SketchRef, present};
 use crate::params;
 
@@ -60,6 +60,11 @@ pub struct Create3dResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct Line3dParams {
+    /// One name or a list in segment order, at most one per segment. The sketch names the rest.
+    /// Each name must be unique in the sketch and fit in 512 UTF-8 bytes. As well as the 2D
+    /// restrictions, 3D names exclude whitespace and the reference separators `.`, `:` and `@`.
+    #[serde(default)]
+    pub ids: Option<DrawIds>,
     // Optional in the type and required in the schema (`points_required`): left out, the handler
     // refuses it with its own message, not the check's "is required".
     /// The world points [x, y, z] in mm, 2 to 500: one line per segment between neighbours.
@@ -253,6 +258,11 @@ pub struct ControlSpline3dParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = ends_required)]
 pub struct Arc3dParams {
+    /// Optional name for the arc, unique within this sketch. The same 512-byte limit and
+    /// character restrictions apply as for `sketch.line3d`.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DrawId")]
+    pub id: Option<DrawId>,
     // Optional in the type and required in the schema, as `Line3dParams::points`: left out,
     // the handler refuses the call with its own "`start` must be a point [x, y, z]".
     /// The arc's first end, as a world point [x, y, z] in mm.
@@ -325,10 +335,12 @@ pub struct Move3dParams {
 }
 
 /// Join an end of one 3D curve to an end of another with one curve that is tangent to both where
-/// it meets them. The ends are those of curves drawn in the 3D sketch (3D Line, 3D Arc, 3D
-/// Spline, 3D Control Point Spline) or of model edges included in it with `sketch.include_3d`.
-/// The new curve is a 3D control point spline of four control points. Needs 3D Sketch on for the
-/// sketch (`sketch.options` with `sketch_3d: true`). One undo step.
+/// it meets them, or curvature continuous and more with `continuity`. The ends are those of
+/// curves drawn in the 3D sketch (3D Line, 3D Arc, 3D Spline, 3D Control Point Spline) or of
+/// model edges included in it with `sketch.include_3d`. The new curve is a 3D control point
+/// spline of 4, 6, 8 or 10 control points (g1 to g4); with `continuity` given it follows the
+/// curves when they move or turn. Needs 3D Sketch on for the sketch (`sketch.options` with `sketch_3d: true`). One undo
+/// step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = blend_ends_required)]
 pub struct BlendCurve3dParams {
@@ -341,6 +353,11 @@ pub struct BlendCurve3dParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CurveEnd")]
     pub b: Option<CurveEnd>,
+    /// g1 (the default), g2, g3 or g4: how far the new curve matches each curve where it meets
+    /// it (tangent, then curvature, then its rate and the torsion, then the next derivative).
+    /// Given, the new curve follows the curves when they move or turn.
+    #[serde(default)]
+    pub continuity: Option<super::sketch_create::BlendContinuity>,
     /// The sketch the curves are in: its feature id or its name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,

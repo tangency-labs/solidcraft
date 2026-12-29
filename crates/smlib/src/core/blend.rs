@@ -87,7 +87,7 @@ pub(super) fn pick_miss(m: solidcore_ops::pick::Miss) -> Error {
 /// body it keeps. That check then finds every face, edge and vertex this one passed in the
 /// kernel's check memo, instead of checking the result twice. `None` where a step fails: the
 /// level-2 check of the result decides then.
-fn judged_as_kept(result: Body) -> Option<bool> {
+pub(super) fn judged_as_kept(result: Body) -> Option<bool> {
     let made = crate::Brep::made_core(result);
     let (record, order) = made.to_native_ordered().ok()?;
     let uncertified = made.unchecked_faces(&order).ok()?;
@@ -134,7 +134,7 @@ fn take_input_checked(body: &Body) -> bool {
 /// input ([`super::call::ops_as`]: the session's fixes, the stop token, the profiler span, the
 /// call running now, and `body` left in the dump folder should it fail), its refusal as
 /// SolidCraft's error ([`blend_refused`]).
-fn ops<T>(call: &'static str, body: &Body, f: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
+fn ops<T>(call: &'static str, body: &Body, f: impl FnMut() -> solidcore_ops::Result<T>) -> Result<T> {
     super::call::ops_as(call, &[("brep", body)], blend_refused, f)
 }
 
@@ -161,18 +161,19 @@ fn failed(call: &'static str, body: &Body, e: Error) -> Error {
 /// too short, a swept turn not built, a corner no blend handles), the kernel's statuses as the
 /// status, the blend refusals and failures ops types carried as they are ([`Error::Refused`]),
 /// and every other error as any solidcore-ops call's ([`super::call::error`]).
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
+    if let Some(code) = e.passed_status() {
+        return Error::Status(code);
+    }
     match e {
-        Ops::Status(code) => Error::Status(code),
         // the kernel's refusal of its input (`SM_ERR_INVALID_INPUT`), with its reason
         Ops::Refused { operation, reason } => Error::Rejected { operation, reason },
         Ops::NoRoom | Ops::SetbackTooLong { .. } => Error::NoRoom,
         Ops::TooLarge { size, kind, at, face, why, builds, below } => Error::TooLarge { size, kind, at, face, why, builds, below },
         Ops::SetbackTooShort { least, at, builds, rails_cross, .. } => Error::SetbackTooShort { least, at, builds, rails_cross },
         Ops::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
-        Ops::FaceClosesToPoint { at } => Error::FaceClosesToPoint { at },
+        Ops::FaceClosesToPoint { at, walls_gap } => Error::FaceClosesToPoint { at, walls_gap },
         Ops::CornerRefused { corner } => Error::CornerRefused { corner },
         Ops::TurnRefused { room, why, at, .. } => Error::TurnRefused { room, why, at },
         Ops::NoEffect => Error::NoEffect,
@@ -183,9 +184,15 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::EdgeNotBlendable { .. }
         | Ops::ContinuesInto { .. }
         | Ops::RoundTooSmall { .. }
+        | Ops::StripEdgeLeftSharp { .. }
+        | Ops::StripEndLeftOver { .. }
+        | Ops::ChamferUnderBoss { .. }
         | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
-        | Ops::RoundsCross { .. }) => Error::Refused(e),
+        | Ops::RoundsCross { .. }
+        | Ops::NoRoomBecause { .. }
+        // a generic failure named by ops (`generic_status` keeps its 1001 for the status readers)
+        | Ops::NoSectorForNewEdgeuse) => Error::Refused(e),
         e => super::call::error(call, e, detail),
     }
 }
@@ -227,7 +234,7 @@ fn picked_edges(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance:
 /// How a blend operation names the edges to blend: by 3D points nearest each edge, or by
 /// resolved indices in SMLib's own edge order.
 #[derive(Clone, Copy)]
-enum Edges<'a> {
+pub(crate) enum Edges<'a> {
     Nearest { points: &'a [[f64; 3]], tolerance: f64 },
     Native(&'a [usize]),
 }
@@ -318,8 +325,20 @@ pub(crate) fn blend_dropping_turns(
     tolerance: f64,
 ) -> Result<(Body, Vec<bool>)> {
     let mut dropped = vec![false; points.len()];
-    let (b, _) =
-        blend_call(body, kind, turn, edge_turns, Edges::Nearest { points, tolerance }, sizes, tolerance, &[], &[], Corners::Filled, &mut dropped)?;
+    let (b, _) = blend_call(
+        body,
+        kind,
+        turn,
+        edge_turns,
+        Edges::Nearest { points, tolerance },
+        sizes,
+        tolerance,
+        &[],
+        &[],
+        Corners::Filled,
+        &mut dropped,
+        false,
+    )?;
     Ok((b, dropped))
 }
 
@@ -333,7 +352,20 @@ pub(crate) fn blend_dropping_turns_edges(
     sizes: &[f64],
 ) -> Result<(Body, Vec<bool>)> {
     let mut dropped = vec![false; edges.len()];
-    let (b, _) = blend_call(body, kind, turn, edge_turns, Edges::Native(edges), sizes, 0.0, &[], &[], Corners::Filled, &mut dropped)?;
+    let (b, _) = blend_call(body, kind, turn, edge_turns, Edges::Native(edges), sizes, 0.0, &[], &[], Corners::Filled, &mut dropped, false)?;
+    Ok((b, dropped))
+}
+
+/// [`blend_dropping`] as a caller's last try (solidcore#3466): with
+/// `solidcore_ops::BlendOptions::square_wall_runs`, a blend refused as running into an open run
+/// of walls square to its face, that its edge runs into at its end, built cut off by them.
+pub(crate) fn blend_dropping_into_square_walls(body: &Body, kind: Blend, turn: Turn, edges: Edges<'_>, sizes: &[f64]) -> Result<(Body, Vec<bool>)> {
+    let tolerance = match edges {
+        Edges::Nearest { tolerance, .. } => tolerance,
+        Edges::Native(_) => 0.0,
+    };
+    let mut dropped = vec![false; edges.len()];
+    let (b, _) = blend_call(body, kind, turn, &[], edges, sizes, tolerance, &[], &[], Corners::Filled, &mut dropped, true)?;
     Ok((b, dropped))
 }
 
@@ -369,6 +401,7 @@ pub(crate) fn blend_holes(
         setbacks,
         open,
         &mut vec![false; points.len()],
+        false,
     )
 }
 
@@ -384,7 +417,20 @@ pub(crate) fn blend_holes_edges(
     corner_tolerance: f64,
     open: Corners,
 ) -> Result<(Body, Vec<Hole>)> {
-    blend_call(body, kind, Turn::Mitre, &[], Edges::Native(edges), sizes, corner_tolerance, corners, setbacks, open, &mut vec![false; edges.len()])
+    blend_call(
+        body,
+        kind,
+        Turn::Mitre,
+        &[],
+        Edges::Native(edges),
+        sizes,
+        corner_tolerance,
+        corners,
+        setbacks,
+        open,
+        &mut vec![false; edges.len()],
+        false,
+    )
 }
 
 /// `blend_call`: [`blend_holes`], with per point in `dropped` whether it picked an edge an
@@ -409,6 +455,7 @@ fn blend_call(
     setbacks: &[f64],
     open: Corners,
     dropped: &mut [bool],
+    square_wall_runs: bool,
 ) -> Result<(Body, Vec<Hole>)> {
     let one_size = sizes.len() == 1;
     let has_swept = if edge_turns.is_empty() { turn == Turn::Swept } else { edge_turns.iter().any(|t| t.turn == Turn::Swept) };
@@ -476,10 +523,13 @@ fn blend_call(
         turn: map_turn(turn),
         judge: Some(solidcore_ops::body::FinishJudge(judged_as_kept)),
         input_checked,
+        square_wall_runs,
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+            crate::Overflow::RideEdges => solidcore_ops::EdgeOverflow::RideEdges,
         },
+        paired_riser: crate::paired_riser(),
         // How chamfers close a corner where every edge is chamfered (#14244); a round takes the
         // mitre, which ops asks of every blend that is not a chamfer.
         chamfer_corner: match crate::chamfer_corner() {
@@ -713,6 +763,35 @@ fn fillet_variable_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: 
     Ok(w)
 }
 
+/// The `[position, radius, reach]` points of the rolling-ball law along the chain `edges` whose
+/// round touches the face nearer `on` along the hold line `hold`, 0 at the chain's end nearest
+/// `start` ([`solidcore_ops::hold_line_radii`]): the law [`fillet_variable_chain`] takes.
+fn hold_line_radii(body: &Body, edges: Edges<'_>, start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+    if !edges.is_ok() || !start.iter().chain(&on).all(|x| x.is_finite()) || hold.len() < 2 || hold.len() > MAX_POINTS {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_hold_line_radii";
+    let picked = resolve_edges(CALL, body, edges)?;
+    ops(CALL, body, || solidcore_ops::hold_line_radii(body, &picked.entities, start, hold, on))
+}
+
+/// [`hold_line_radii`] of the edges nearest `points`, each within `tolerance`.
+pub(crate) fn hold_line_radii_near(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    start: [f64; 3],
+    hold: &[[f64; 3]],
+    on: [f64; 3],
+) -> Result<Vec<[f64; 3]>> {
+    hold_line_radii(body, Edges::Nearest { points, tolerance }, start, hold, on)
+}
+
+/// [`hold_line_radii`] of SMLib's edges `edges`.
+pub(crate) fn hold_line_radii_edges(body: &Body, edges: &[usize], start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+    hold_line_radii(body, Edges::Native(edges), start, hold, on)
+}
+
 /// The edges nearest `points`, one tangent chain, rounded with one radius law of `degree`,
 /// `knots` and `radii` along the whole chain, 0 at the chain's end nearest `start`
 /// ([`solidcore_ops::fillet_variable_chain_from`], on a copy of the body).
@@ -725,7 +804,7 @@ pub(crate) fn fillet_variable_chain(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, degree, knots, radii)
+    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, (degree, knots, radii), false)
 }
 
 /// [`fillet_variable_chain`] taking SMLib edge indices directly instead of picking by 3D points.
@@ -737,10 +816,43 @@ pub(crate) fn fillet_variable_chain_edges(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    fillet_variable_chain_with(body, Edges::Native(edges), start, degree, knots, radii)
+    fillet_variable_chain_with(body, Edges::Native(edges), start, (degree, knots, radii), false)
 }
 
-fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+/// [`fillet_variable_chain`] with the law of [`hold_line_radii_near`]
+/// ([`solidcore_ops::fillet_measured_chain_from`]).
+pub(crate) fn fillet_measured_chain(
+    body: &Body,
+    points: &[[f64; 3]],
+    tolerance: f64,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, (degree, knots, radii), true)
+}
+
+/// [`fillet_measured_chain`] of SMLib's edges `edges`.
+pub(crate) fn fillet_measured_chain_edges(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    fillet_variable_chain_with(body, Edges::Native(edges), start, (degree, knots, radii), true)
+}
+
+/// The chain rounded with the law (degree, knots, radii), one `measured` along it or not.
+fn fillet_variable_chain_with(
+    body: &Body,
+    edges: Edges<'_>,
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    measured: bool,
+) -> Result<Body> {
     if !edges.is_ok() || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
@@ -750,7 +862,54 @@ fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], de
     const CALL: &str = "smlib_fillet_variable_chain";
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
-    ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii))?;
+    ops(CALL, &w, || {
+        let round = if measured { solidcore_ops::fillet_measured_chain_from } else { solidcore_ops::fillet_variable_chain_from };
+        round(&w, &picked.entities, start, degree, knots, radii)
+    })?;
+    Ok(w)
+}
+
+/// Several tangent chains, each the edges nearest one of `chains`, rounded in one blend, each with
+/// the radius law of `degree`, `knots` and `radii` along it as [`fillet_variable_chain`]'s
+/// ([`solidcore_ops::fillet_variable_chains_from`], on a copy of the body).
+pub(crate) fn fillet_variable_chains(
+    body: &Body,
+    chains: &[Vec<[f64; 3]>],
+    tolerance: f64,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    let chains: Vec<_> = chains.iter().map(|points| Edges::Nearest { points, tolerance }).collect();
+    fillet_variable_chains_with(body, chains, start, degree, knots, radii)
+}
+
+/// [`fillet_variable_chains`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn fillet_variable_chains_edges(
+    body: &Body,
+    chains: &[Vec<usize>],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    let chains: Vec<_> = chains.iter().map(|edges| Edges::Native(edges)).collect();
+    fillet_variable_chains_with(body, chains, start, degree, knots, radii)
+}
+
+fn fillet_variable_chains_with(body: &Body, chains: Vec<Edges<'_>>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+    let ok = !chains.is_empty() && chains.iter().all(|edges| edges.is_ok());
+    if !ok || chains.len() > MAX_POINTS || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
+        return Err(Error::Argument);
+    }
+    if law_pinches(degree, knots, radii) {
+        return Err(Error::Unsupported);
+    }
+    const CALL: &str = "smlib_fillet_variable_chains";
+    let w = copy(CALL, body)?;
+    let picked = chains.into_iter().map(|edges| Ok(resolve_edges(CALL, &w, edges)?.entities)).collect::<Result<Vec<_>>>()?;
+    ops(CALL, &w, || solidcore_ops::fillet_variable_chains_from(&w, &picked, start, degree, knots, radii))?;
     Ok(w)
 }
 
