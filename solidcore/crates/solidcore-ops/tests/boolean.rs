@@ -28008,3 +28008,54 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
         assert!(distance <= 1e-9, "{at:?} is {distance:e} off the result");
     }
 }
+
+/// Two equal rings side by side whose holes touch in one point: there the hollow above and the
+/// hollow below them meet. A point level with the touch and to the left of it was taken for
+/// outside the united rings, as its ray ends in that point, so the union was refused as one that
+/// had lost material (tangency-labs/solidcraft#14150).
+///
+/// The rings' cross-sections at one height are two equal flat rings, so what they share is an
+/// integral of circle overlaps; the expected volumes are worked out so, without the kernel.
+#[test]
+fn two_rings_whose_holes_touch_in_a_point_join() {
+    all_fixes();
+    for (major, tube, together) in [
+        (12.0, 7.0, 17_650.852_735_518),
+        (20.0, 5.0, 18_342.849_365_942),
+        (9.0, 6.0, 8_836.332_547_616),
+    ] {
+        let apart = 2.0 * (major - tube);
+        let ring = || solidcore_ops::make_torus([0.0; 3], major, tube).unwrap();
+        let left = ring();
+        moved(&left, [-apart, 0.0, 0.0]);
+        let joined = boolean(ring(), left, BooleanOp::Union).unwrap().unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{major} {tube}: {}", report.text);
+        let volume = joined.volume(1e-9).unwrap();
+        assert!(near(volume, together), "{major} {tube}: {volume}");
+        // level with the touch, in the left ring, past it on both sides, and in the open
+        let level = [
+            [-apart - major, 0.0, 0.0],
+            [tube - major - 1.0, 0.0, 0.0],
+            [tube - major + 1.0, 0.0, 0.0],
+            [major, 0.0, 0.0],
+            [-apart - major - tube - 1.0, 0.0, 0.0],
+            [tube - major, 0.0, 1.0],
+        ];
+        let inside = [true, true, true, true, false, false];
+        for (at, inside) in joined
+            .locate_points(&level)
+            .unwrap()
+            .into_iter()
+            .zip(inside)
+        {
+            let at = at.unwrap();
+            assert_eq!(
+                at == solidcore_ops::PointLocation::Inside,
+                inside,
+                "{major} {tube}: {at:?}"
+            );
+            assert_ne!(at, solidcore_ops::PointLocation::OnBoundary);
+        }
+    }
+}

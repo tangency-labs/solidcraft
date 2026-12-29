@@ -2700,6 +2700,16 @@ fn ray_fire_split_vote<'e>(
         }
     }
 
+    // Not upstream (solidcraft#14150): a ray that reaches a vertex where two faces of an edge
+    // touch says nothing about that edge's sectors, and the next ray is fired instead.
+    if let (PointClassType::Vertex, Some(EntityRef::Vertex(v))) =
+        (intersection.point_class(), intersection.object())
+    {
+        if split_vote == SplitVertexVote::Refuse && faces_touch_at(k, b.reborrow(), v)? {
+            return Err(SolidError::query(OP, QueryFailure::VertexSectorsDisagree));
+        }
+    }
+
     // make temporary [StartPoint,IntersectionPoint] line segement
     let end = start + best.start.solution_value * ray;
     let line = Curve::from(BSplineCurve::create_line_segment(3, start, end)?);
@@ -2847,6 +2857,59 @@ fn solids_at(b: &Brep, object: Option<EntityRef>) -> Result<Vec<RegionId>> {
         }
     }
     Ok(out)
+}
+
+/// The angle below which [`faces_touch_at`] takes two faces of an edge for touching, in radians.
+/// The sectors are read a few tolerances off the edge. Over so short a step faces further apart
+/// than this do not cross again, unless they curve more tightly than a tenth of a mm.
+const TOUCHING_FACES: f64 = 1e-3;
+
+/// Whether two faces that bound a sector of an edge at vertex `v` leave the edge there in one
+/// direction, so that they touch at `v`. Away from `v` such faces part, and which of them is in
+/// front changes from one edge of `v` to the next: where the holes of two equal rings touch, the
+/// four edges through that point part the void above it and the void below it from the material on
+/// both sides. The sectors are read by stepping off the edge ([`local_curve_sector`]), which at
+/// `v` lands past the next edge, where the order is the other one. All the edges then agree on the
+/// wrong region, so their votes do not show it.
+///
+/// Wire and lamina edges have no two such faces, and a face whose direction does not evaluate is
+/// not taken to touch.
+///
+/// # Errors
+///
+/// Those of the topology reads; port errors and cancellation of the directions.
+fn faces_touch_at(k: &Kernel, mut b: BrepEdit<'_>, v: VertexId) -> Result<bool> {
+    for vu in vertex::vertexuses(&b, v)? {
+        if !vu1::is_edge_vertexuse(&b, vu)? {
+            continue;
+        }
+        let Some(eu) = vu1::edgeuse(&b, vu)? else {
+            continue;
+        };
+        let (Some(e), Some(radial)) = (b.edgeuse(eu)?.edge, eu1::radial(&b, eu)?) else {
+            continue;
+        };
+        if edge::is_wire(&b, e)? || eu1::edge_is_lamina(&b, e)? {
+            continue;
+        }
+        let interval = b.edge(e)?.interval;
+        let t = if b.edgeuse(eu)?.orientation == OrientType::Same {
+            interval.min()
+        } else {
+            interval.max()
+        };
+        let mut into_face = |of| -> Result<Option<Vec3>> {
+            let options = eu3::BinormalOptions::default();
+            let read = eu3::evaluate_binormal(k, b.edit()?, of, t, false, &options);
+            Ok(native_failure(read)?.map(|at| at.binormal))
+        };
+        if let (Some(one), Some(other)) = (into_face(eu)?, into_face(radial)?) {
+            if one.dot(other) > 0.0 && one.cross(other).length() < TOUCHING_FACES {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `ray` (a unit direction) meets edge `e` of `b` at its curve parameter `t` too close
