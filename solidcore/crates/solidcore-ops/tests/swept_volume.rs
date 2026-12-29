@@ -33,6 +33,10 @@ const TAN_30: f64 = 0.577_350_269_189_625_8;
 const TAN_2: f64 = 0.034_920_769_491_747_73;
 const COS_20: f64 = 0.939_692_620_785_908_4;
 const SIN_20: f64 = 0.342_020_143_325_668_7;
+/// asin 3.1/13.7, asin 3.1/8.9 and asin 1.4/3.3, half the angles a strip cuts from circles.
+const ASIN_31_137: f64 = 0.228_254_222_661_160_7;
+const ASIN_31_89: f64 = 0.355_772_514_272_340_6;
+const ASIN_14_33: f64 = 0.438_125_128_400_020_16;
 
 fn degrees(d: f64) -> f64 {
     d * PI / 180.0
@@ -3912,6 +3916,43 @@ fn a_prism_a_hair_off_the_axis_is_turned() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// A six-sided prism turned by 30 degrees about an axis that leans 1.5 degrees from its sides
+/// (solidcraft issue 40583). The walls its faces sweep lie along the prism's own, and some of their
+/// edges run beside another within 5.2e-6 for all their length: those are not split where they end
+/// (tangency-labs/solidcraft#40935), which left strips that no union joined.
+///
+/// The volume is summed ring by ring about the axis: at each radius and height, the arcs inside
+/// the prism's half spaces, each 30 degrees longer and joined where they meet. That sum, over 6000
+/// radii by 1500 heights, is within 2e-6 of the volumes here.
+#[test]
+fn a_prism_turned_about_a_leaning_axis_joins_walls_that_run_together() {
+    all_fixes();
+    let section = [
+        [20.1937, 3.3859, 0.0],
+        [18.1937, 6.850_001_615, 0.0],
+        [14.1937, 6.850_001_615, 0.0],
+        [12.1937, 3.3859, 0.0],
+        [14.1937, -0.078_201_615, 0.0],
+        [18.1937, -0.078_201_615, 0.0],
+    ];
+    let mut wrong = Vec::new();
+    for (height, expected) in [(6.0, 660.131), (7.0, 770.215), (9.3, 1023.82)] {
+        let up = [0.0, 0.0, 1.0];
+        let sides = polygon(&section);
+        let tool = extrude(&sides, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+        let motion = Motion::Turn {
+            point: [0.0; 3],
+            axis: [-0.025_891_317_378_547_867, 0.0, 0.999_664_763_650_496_6],
+            angle: degrees(30.0),
+        };
+        let made = swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+        if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 5e-3) {
+            wrong.push(format!("{height}: {made:?}, expected {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The parts of the same cylinder's turn, apart ([`swept_parts`]): each a solid no larger than the
 /// sweep, and every point the cylinder passes through is in one of them.
 #[test]
@@ -4997,4 +5038,128 @@ fn a_turned_box_whose_union_is_refused_reads_the_ends_beside_corners_the_other_w
         assert!((v - volume).abs() < 1e-3, "box at {x}: {v}, not {volume}");
         assert_eq!(swept.counts().unwrap()[0], faces, "box at {x}");
     }
+}
+
+/// Every face of `body` that is no plane is a cylinder in the record, and there is one.
+fn only_cylinders(name: &str, body: &Body) {
+    use solidcore_record::brep::Surface;
+    let (record, _) = body.to_record().unwrap();
+    let curved: Vec<&Surface> = record
+        .faces
+        .iter()
+        .map(|f| &f.surface)
+        .filter(|s| !matches!(s, Surface::Plane { .. }))
+        .collect();
+    assert!(
+        !curved.is_empty() && curved.iter().all(|s| matches!(s, Surface::Cylinder { .. })),
+        "{name}: {curved:?}"
+    );
+}
+
+fn meet(a: Body, b: Body) -> Body {
+    boolean(a, b, BooleanOp::Intersect).unwrap().unwrap()
+}
+
+/// `body`'s volume against a closed form, to 1e-9 of it.
+fn holds(name: &str, body: &Body, volume: f64) {
+    let v = body.volume(1e-11).unwrap();
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "{name}: volume {v} (closed form {volume})"
+    );
+}
+
+/// A strip cut across a stepped round post and pushed up: the arcs of its rims, each part of a
+/// circle and square to the push, sweep cylinders, and what they sweep can be pushed on.
+#[test]
+fn arcs_cut_from_a_circle_sweep_cylinders_that_sweep_again() {
+    let (big, low, small, high, half) = (13.7, 4.3, 8.9, 5.1, 3.1);
+    let post = boolean(
+        make_cylinder([0.0; 3], big, low).unwrap(),
+        make_cylinder([0.0; 3], small, low + high).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let strip = make_box([-half, 0.0, -1.3], [2.0 * half, 17.9, 13.1]).unwrap();
+    let start = meet(post, strip);
+    // the strip's part of a disc of radius r: the integral of sqrt(r^2 - x^2) over |x| <= half
+    let part = |r: f64, asin: f64| half * det::sqrt(r * r - half * half) + r * r * asin;
+    let (wide, narrow) = (part(big, ASIN_31_137), part(small, ASIN_31_89));
+    let volume = wide * low + narrow * high;
+    holds("start", &start, volume);
+    let (first, again) = (27.4, 11.3);
+    let swept = slid(&start, [0.0, 0.0, first]);
+    holds("swept", &swept, volume + wide * first);
+    only_cylinders("swept", &swept);
+    let twice = slid(&swept, [0.0, 0.0, again]);
+    holds("twice", &twice, volume + wide * (first + again));
+    only_cylinders("twice", &twice);
+    // what the push added, pushed on
+    let added = slid(&cut(swept, start), [0.0, 0.0, again]);
+    holds("added", &added, wide * (first + again));
+    only_cylinders("added", &added);
+}
+
+/// A square bar of a block with a drilled blind hole in it, pushed aslant along itself across the
+/// hole, the block's part of it taken away again and the rest pushed on: the hole's rim and its
+/// bottom's sweep walls that are no cylinders, but whose lines run along the push.
+///
+/// Each line along the push that leaves the block through the hole's wall is refilled from
+/// there to the bar's end, so the end adds the bar's section times both pushes, and the wall the
+/// integral over it of the distance to the end's plane.
+#[test]
+fn walls_swept_aslant_from_a_drilled_hole_sweep_again() {
+    let (r, top, bottom, tip, half) = (3.3, 7.9, 2.6, 0.7, 1.4);
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let hole = upright_revolution(
+        0.0,
+        &[[0.0, tip], [r, bottom], [r, top + 1.7], [0.0, top + 1.7]],
+    );
+    let block = make_box([-11.3, -4.7, -5.9], [24.1, 9.7, top + 5.9]).unwrap();
+    // the push (-0.6, 0, -0.8), and (0.8, 0, -0.6) across it
+    let along = |s: f64| [-0.6 * s, 0.0, -0.8 * s];
+    let (near, far, back, end) = (-3.4, 2.2, -14.9, 2.7);
+    let at = |across: f64, s: f64| [0.8 * across - 0.6 * s, -half, -0.6 * across - 0.8 * s];
+    let corners = [at(near, back), at(near, end), at(far, end), at(far, back)];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| line(corners[i], corners[(i + 1) % 4]))
+        .collect();
+    let bar = extrude(
+        &sides,
+        [0.0, 1.0, 0.0],
+        2.0 * half,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let start = meet(cut(block, hole), bar);
+    let (first, again) = (12.3, 14.9);
+    let swept = slid(&start, along(first));
+    let all = swept.volume(1e-11).unwrap();
+    let section = (far - near) * 2.0 * half;
+    let pushed_on = slid(&swept, along(again));
+    holds("pushed on", &pushed_on, all + section * again);
+    let added = slid(&cut(swept, start), along(again));
+    // over the wall's y in [-half, half] and z in [bottom, top], x = sqrt(r^2 - y^2):
+    // 0.6 (end + 0.6 x + 0.8 z)
+    let high = top - bottom;
+    let root = half * det::sqrt(r * r - half * half) + r * r * ASIN_14_33;
+    let refilled =
+        0.6 * (2.0 * half * (end * high + 0.4 * (top * top - bottom * bottom)) + 0.6 * high * root);
+    holds("added", &added, section * (first + again) + refilled);
+}
+
+/// A round slab pushed aslant, and what it sweeps pushed on the same way: a convex solid adds its
+/// shadow along the push, here the slab's end and its silhouette, each time.
+#[test]
+fn a_slab_pushed_aslant_is_pushed_on() {
+    let (r, h, by) = (7.31, 4.93, [1.97, 0.0, 6.83]);
+    let slab = PI * r * r * h;
+    let step = PI * r * r * by[2] + 2.0 * r * h * by[0];
+    let once = slid(&make_cylinder([0.0; 3], r, h).unwrap(), by);
+    holds("once", &once, slab + step);
+    let twice = slid(&once, by);
+    holds("twice", &twice, slab + 2.0 * step);
 }
