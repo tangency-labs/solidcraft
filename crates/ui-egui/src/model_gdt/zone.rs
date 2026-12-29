@@ -69,7 +69,7 @@ impl Picture {
         let mesh = body.mesh();
         let face_id = u32::try_from(index).map_err(|_| missing())?;
         let fill = mesh.face_facets(face_id, world).ok_or_else(missing)?;
-        let mut rims = Vec::new();
+        let mut rims: Vec<Vec<Vec3>> = Vec::new();
         for i in mesh.face_edges(face_id) {
             let edge = mesh.edges.get(i).ok_or_else(missing)?;
             if edge.len() >= 2 {
