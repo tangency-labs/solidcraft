@@ -73,6 +73,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     s.copied_profiles = copied_profiles(s, &copied);
     (s.clipboard_ups, s.clipboard_picks) = body_frames(s, &copied);
     s.clipboard_names = names_on_copied_bodies(s, &copied);
+    s.clipboard_splits_own = splits_of_copied_bodies(s, &copied);
     let pieces = |f: &solidcraft_doc::Feature| s.model.result(f.id).map(|r| (f.id, split_off(&r.state, f.id)));
     s.clipboard_splits = copied.iter().filter_map(pieces).filter(|(_, pieces)| !pieces.is_empty()).collect();
     s.clipboard = copied;
@@ -196,6 +197,31 @@ fn names_on_copied_bodies(s: &Session, copied: &[solidcraft_doc::Feature]) -> BT
     copied.iter().filter(|f| !names(f).is_empty()).map(|f| (f.id, on_copies(f))).collect()
 }
 
+/// What [`Session::clipboard_splits_own`] keeps of `copied`. Only a feature of an older design, which
+/// orders the pieces another way, is looked at. One the history is rolled back before is left out.
+fn splits_of_copied_bodies(s: &Session, copied: &[solidcraft_doc::Feature]) -> std::collections::BTreeSet<u64> {
+    let ids: std::collections::BTreeSet<u64> = copied.iter().map(|f| f.id).collect();
+    let own = |f: &&solidcraft_doc::Feature| {
+        let Some(result) = s.model.result(f.id).filter(|r| !r.skipped) else { return false };
+        let state = &result.state;
+        let split = state.split_off(f.id);
+        let pieces: Vec<_> = state.bodies.iter().filter(|b| b.feature == f.id || split.contains(&b.name)).collect();
+        if pieces.is_empty() {
+            return false;
+        }
+        // The piece that keeps the body's name is ordered with those split off it.
+        let mut bodies: std::collections::BTreeSet<&str> =
+            pieces.iter().flat_map(|b| std::iter::once(b.name.as_str()).chain(b.split_from.as_deref())).collect();
+        if let FeatureKind::Split { body, .. } = &f.kind {
+            bodies.insert(body.as_ref());
+        }
+        // A name each of them answers to: that of its first face by number.
+        let faces: Vec<String> = bodies.iter().map(|name| format!("{name}:face:0")).collect();
+        solidcraft_doc::named_on_copied_bodies(state, &faces, &ids).len() == faces.len()
+    };
+    copied.iter().filter(|f| f.shell_piece_order || f.least_face_piece_order).filter(own).map(|f| f.id).collect()
+}
+
 /// Whether the face names of the features `copies` maps to their copies sort as those of the copies do.
 /// Names are compared as text, where `F10:` comes before `F8:`: an order by the least face name
 /// (`Feature::least_face_piece_order`) is the original's only then.
@@ -244,6 +270,42 @@ pub(in crate::cmd) fn name_pieces_by_target(s: &mut Session, joins: &[(u64, Vec<
             f.split_names = names;
         }
         s.refresh();
+    }
+}
+
+/// Take the names of its picks off each feature of `made` that does not build with them, or is not built
+/// (suppressed, so nothing shows whether they are there). The copy's own face or edge can be gone
+/// where the original's is not: pasted in place, the copied body joins the original and takes on
+/// its faces. Such a pick is found by its point, as every pasted pick was before #43004. A cylinder
+/// Emboss keeps its name, the only way it finds its face. Whether any was taken off; `s` is
+/// evaluated.
+fn picks_by_point_where_lost(s: &mut Session, made: &[Pasted]) -> bool {
+    let named = |f: &solidcraft_doc::Feature| {
+        !(f.face_names.is_empty() && f.edge_names.is_empty()) && !matches!(f.kind, FeatureKind::Emboss { face: Some(_), .. })
+    };
+    let mut any = false;
+    // All at once, as each evaluation can take seconds. What builds again can take a face from a
+    // later feature that had it: another turn, and each takes the names off one more at least.
+    loop {
+        let lost: Vec<u64> = made
+            .iter()
+            .map(|pasted| pasted.id)
+            .filter(|id| s.doc.feature(*id).is_some_and(named) && !s.model.result(*id).is_some_and(|r| !r.skipped && r.error.is_none()))
+            .collect();
+        if lost.is_empty() {
+            return any;
+        }
+        for id in lost {
+            if let Some(f) = s.doc_mut().feature_mut(id) {
+                f.face_names = Vec::new();
+                f.edge_names = Vec::new();
+                f.old_cap_names = Vec::new();
+                f.plain_face_names = false;
+                f.piece_face_names = false;
+            }
+        }
+        s.refresh();
+        any = true;
     }
 }
 
@@ -756,6 +818,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         // name (#1035): it keeps it in any case.
         let emboss = matches!(f.kind, FeatureKind::Emboss { face: Some(_), .. });
         let on_copies = s.clipboard_names.get(&f.id);
+        let splits_own = s.clipboard_splits_own.contains(&f.id);
         let pasted_names = |names: &[String]| -> Vec<String> {
             let pasted = |n: &String| {
                 if emboss {
@@ -884,6 +947,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plate_face_history = f.plate_face_history;
             // A copied Boundary Surface through a curve network names its face as its original does.
             nf.network_face_history = f.network_face_history;
+            // A copied Import of a linked design names its faces after that design's, as its original
+            // does: the features pasted with it pick them by those names.
+            nf.link_faces = f.link_faces.clone();
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // A copied Frame Member names its faces as its original does (by line), so a face
@@ -908,10 +974,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // One that keeps the order of its original's pieces reads their names as that does (#42797).
             nf.numbered_piece_order = f.numbered_piece_order && !anew;
             // In an older design the pieces of a face or a body are counted as the build that saved it
-            // counted them, and the copy's features name them by those numbers.
+            // counted them, and the copy's features name them by those numbers. A body left behind
+            // is cut into other pieces here, which are counted as in a design made now.
             nf.kernel_piece_order = f.kernel_piece_order;
-            nf.shell_piece_order = f.shell_piece_order && !anew;
-            nf.least_face_piece_order = f.least_face_piece_order && !anew && sort_alike(&sketches);
+            nf.shell_piece_order = f.shell_piece_order && !anew && splits_own;
+            nf.least_face_piece_order = f.least_face_piece_order && !anew && splits_own && sort_alike(&sketches);
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -986,6 +1053,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     keep_axes_with_profiles(s, &turned);
     // After that: a pasted revolve has the pieces of its copy only with its axis in place.
     name_pieces_by_target(s, &splits);
+    if picks_by_point_where_lost(s, &made) {
+        name_pieces_by_target(s, &splits);
+    }
     let errors: Vec<PasteError> = made
         .iter()
         .map(|m| m.id)
@@ -2269,6 +2339,103 @@ mod tests {
                 assert!(alike(&got, &want), "{name}, from {from}: {got:?}, not {want:?}");
             }
         }
+    }
+
+    /// An older design's order of the pieces is the copy's only where the copy makes all of them, the
+    /// one that keeps the body's name too. A bar with a boss on its middle is cut in three: with the
+    /// boss, the copy's cut and split keep the order; without the boss, or without the bar, the
+    /// pieces have other faces than the original's, and are ordered as in a design made now.
+    #[test]
+    fn an_older_designs_order_of_pieces_is_copied_only_with_all_that_made_them() {
+        for by_split in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "body_name": "Bar", "name": "Long"}));
+            let boss = json!({"length": 4, "width": 4, "height": 4, "corner": [40, 3, 10], "operation": "join", "name": "Boss"});
+            run(&mut s, "solid.box", boss);
+            if by_split {
+                let plane = json!({"origin": [60, 0, 0], "normal": [1, 0, 0]});
+                run(&mut s, "solid.split_body", json!({"body": "Bar", "plane": plane, "name": "Cut"}));
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slots"}));
+                for [from, to] in [[20, 25], [60, 70]] {
+                    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [from, -5], "p1": [to, 15]}));
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "Slots", "profiles": "all", "distance": 20, "operation": "cut", "name": "Cut"}));
+            }
+            assert_eq!(s.model.state().bodies.len(), if by_split { 2 } else { 3 });
+            for (with, kept) in [(&["Long", "Boss"][..], true), (&["Long"], false), (&["Boss"], false), (&[], false)] {
+                let mut s = as_older(&s, true);
+                let slots = (!by_split).then_some("Slots");
+                let names: Vec<&str> = with.iter().copied().chain(slots).chain(["Cut"]).collect();
+                run(&mut s, "timeline.copy", json!({"features": names}));
+                let r = run(&mut s, "timeline.paste", json!({"translate": [3, 0, 0]}));
+                let id = r["pasted"].as_array().unwrap().iter().find(|p| p["from"] == "Cut").unwrap()["id"].as_u64().unwrap();
+                let copy = s.doc.feature(id).unwrap();
+                assert!(copy.kernel_piece_order);
+                assert_eq!(copy.shell_piece_order, kept, "split {by_split}, copied {names:?}");
+                assert!(kept || !copy.least_face_piece_order, "split {by_split}, copied {names:?}");
+            }
+        }
+    }
+
+    /// Pasted in place, a box 40 x 20 x 5 with a boss (radius 4, 6 high) joins the original, and the
+    /// edges its two copied 0.5 mm Fillets name are edges of the original's box: the copy's own box
+    /// has none left. Both Fillets find theirs by its point. By hand: 40 · 20 · 5 + π · 4² · 6 −
+    /// 2 · (1 − π/4) · 0.5² · 40 = 4000 + 301.592894745 − 4.292036732 = 4297.300858013.
+    #[test]
+    fn fillets_pasted_in_place_with_a_body_that_joins_the_original_round_their_edges() {
+        for older in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Part"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, 10, 5], "radius": 4, "height": 6, "operation": "join"}));
+            if older {
+                s = as_older(&s, true);
+            }
+            run(&mut s, "solid.fillet", json!({"edges": [[18, 0, 5]], "radius": 0.5, "name": "Front"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[18, 20, 5]], "radius": 0.5, "name": "Back"}));
+            assert!((volume(&mut s) - 4_297.300_858_013).abs() < 1e-6);
+            let names: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+            run(&mut s, "timeline.copy", json!({"features": names}));
+            let r = run(&mut s, "timeline.paste", json!({}));
+            assert_eq!(r["errors"], json!([]), "older {older}: {r}");
+            let got = volume(&mut s);
+            assert!((got - 4_297.300_858_013).abs() < 1e-6, "older {older}: {got}, not 4297.300858013");
+        }
+    }
+
+    /// An inserted design's faces are named after those of its own file. Copied with an Offset Face and
+    /// a Fillet, and pasted, the copy's faces have the same names, so both find theirs: each copy is
+    /// 41 x 20 x 5 less a 0.5 mm round of its 41 mm edge, 4100 − (1 − π/4) · 0.5² · 41 = 4097.800331175.
+    #[test]
+    fn features_on_an_inserted_design_are_pasted_with_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-paste-inserted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Part.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Part"}));
+        run(&mut part, "file.save_as", json!({"path": path}));
+        for older in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.insert_design", json!({"path": path}));
+            if older {
+                s = as_older(&s, true);
+            }
+            run(&mut s, "solid.offset_face", json!({"faces": [[40, 10, 2.5]], "distance": 1, "name": "Longer"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[18, 0, 5]], "radius": 0.5, "name": "Round"}));
+            assert!(!s.doc.find_feature("Round").unwrap().edge_names[0].is_empty());
+            let names: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+            run(&mut s, "timeline.copy", json!({"features": names}));
+            let r = run(&mut s, "timeline.paste", json!({}));
+            assert_eq!(r["errors"], json!([]), "older {older}: {r}");
+            let all = run(&mut s, "inspect.measure", json!({}))["bodies"].as_array().cloned().unwrap();
+            assert_eq!(all.len(), 2, "older {older}: {all:?}");
+            for body in &all {
+                let got = body["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+                assert!((got - 4_097.800_331_175).abs() < 1e-6, "older {older}: {got}, not 4097.800331175");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A feature pasted with no body, or with a body something it leaves behind made or changed,
