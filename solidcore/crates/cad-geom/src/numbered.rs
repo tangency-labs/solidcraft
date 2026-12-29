@@ -350,6 +350,33 @@ impl NumberedRegion {
         std::iter::once(&self.outer).chain(&self.holes)
     }
 
+    /// For each segment of `joined` (this region with runs of its segments joined into one, the
+    /// same way round), the first of this region's segments that it stands for: the one that
+    /// follows a segment outside the run.
+    #[must_use]
+    pub fn firsts(&self, joined: &NumberedRegion) -> Vec<Option<Seg2>> {
+        // Each segment by its number, with the number of the segment before it.
+        let mut drawn = std::collections::HashMap::new();
+        for l in self.loops() {
+            let mut before = l.from.last().and_then(|from| from.first());
+            for (s, from) in l.lp.segs.iter().zip(&l.from) {
+                let Some(n) = from.first() else { continue };
+                drawn.insert(*n, (*s, before));
+                before = Some(n);
+            }
+        }
+        let first = |run: &Vec<usize>| {
+            let starts = |n: &&usize| {
+                drawn
+                    .get(*n)
+                    .is_some_and(|(_, before)| before.is_none_or(|b| !run.contains(b)))
+            };
+            let n = run.iter().find(starts).or_else(|| run.first())?;
+            drawn.get(n).map(|(s, _)| *s)
+        };
+        joined.loops().flat_map(|l| &l.from).map(first).collect()
+    }
+
     /// The region's geometry.
     pub fn region(&self) -> Region2 {
         Region2 {
@@ -633,6 +660,39 @@ mod tests {
         }])
         .remove(0);
         assert_eq!(pair.end_to_end(1e-6, 1e-3).lp, pair.lp);
+    }
+
+    /// #23836: a line of 3e-5 whose start is moved to 1.9e-5 along it, joined with the long line
+    /// after it, still stands for the short one first, though the long one starts nearer; also
+    /// with the loop starting inside the run, and run the other way, where the long one is first.
+    #[test]
+    fn a_joined_line_stands_for_its_first_line_wherever_its_start_was_moved() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let short = line(v(0.0, 0.0), v(3e-5, 0.0));
+        let long = line(v(3e-5, 0.0), v(10.0, 0.0));
+        let rest = [
+            line(v(10.0, 0.0), v(10.0, 5.0)),
+            line(v(10.0, 5.0), v(1.9e-5, 0.0)),
+        ];
+        for segs in [
+            vec![short, long, rest[0], rest[1]],
+            vec![long, rest[0], rest[1], short],
+        ] {
+            let outer = number_loops([&Loop2 { segs }]).remove(0);
+            for (outer, first) in [(outer.clone(), short), (outer.reversed(), long.reversed())] {
+                let drawn = NumberedRegion {
+                    outer,
+                    holes: vec![],
+                };
+                let joined =
+                    drawn.map_loops(|l| l.end_to_end(1e-6, 1e-3).merged_lines(continues_straight));
+                let firsts = drawn.firsts(&joined);
+                assert_eq!(firsts.len(), 3);
+                let k = joined.outer.from.iter().position(|f| f.len() == 2).unwrap();
+                assert_eq!(firsts[k], Some(first));
+            }
+        }
     }
 
     /// A cubic arriving at (3, 0) along (1, 1), and three that start there: along (2, 2), the same

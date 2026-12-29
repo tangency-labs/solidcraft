@@ -47,28 +47,9 @@ pub(crate) fn pieces<'a>(loops: impl IntoIterator<Item = &'a NumberedLoop>) -> V
 
 /// The pieces of `joined` (`drawn` with its ends put together and collinear lines joined): outer
 /// loop, then holes, each named by the segment as drawn that it stands for, a joined line by the
-/// first line drawn under it. Of the segments a piece stands for, that is the one that starts
-/// where the piece does, or nearest to it where the piece's end was moved.
+/// first line drawn under it.
 pub(crate) fn region_pieces(joined: &NumberedRegion, drawn: &NumberedRegion) -> Vec<Piece> {
-    let mut by_number: std::collections::HashMap<usize, Vec<Seg2>> = std::collections::HashMap::new();
-    for l in drawn.loops() {
-        for (i, s) in l.lp.segs.iter().enumerate() {
-            for n in l.numbers(i) {
-                by_number.entry(*n).or_default().push(*s);
-            }
-        }
-    }
-    pieces(joined.loops())
-        .into_iter()
-        .map(|mut x| {
-            let off = |s: &Seg2| s.start().dist(x.seg.start());
-            let first = x.numbers.iter().filter_map(|n| by_number.get(n)).flatten().min_by(|s, t| off(s).total_cmp(&off(t)));
-            if let Some(first) = first {
-                x.drawn = *first;
-            }
-            x
-        })
-        .collect()
+    pieces(joined.loops()).into_iter().zip(drawn.firsts(joined)).map(|(x, first)| Piece { drawn: first.unwrap_or(x.seg), ..x }).collect()
 }
 
 fn not_supported(what: &str) -> KernelError {
