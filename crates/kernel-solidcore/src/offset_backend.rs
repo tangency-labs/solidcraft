@@ -760,7 +760,7 @@ fn walls_to_try(thickness: f64, failure: &SmError) -> Vec<f64> {
 /// must not be lost behind the first refusal, which names a cause in the body where the kernel
 /// failed (#34749 review).
 pub(crate) fn answers(refusal: Option<&KernelError>, redrawn: bool) -> bool {
-    refusal.is_none_or(|e| crate::smlib_boolean::stopped(e) || (redrawn && matches!(e, KernelError::Internal(_))))
+    refusal.is_none_or(|e| crate::smlib_boolean::stopped(e) || (redrawn && ends_the_search(e)))
 }
 
 /// A refusal, and whether its wall had been drawn before.
@@ -790,10 +790,15 @@ pub(crate) fn stands_as_drawn<T, E>(done: &std::result::Result<T, Drawn<E>>, err
     }
 }
 
-/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside. No other wall is
-/// tried after it, and it is the answer.
-fn ends_the_search(e: &KernelError) -> bool {
-    matches!(e, KernelError::Stopped(_) | KernelError::Internal(_))
+/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside, by a panic or by a
+/// statement of its own that the kernel broke. No other wall is tried after it, and it is the answer.
+/// Pinned by `a_kernel_s_own_defect_ends_the_search`.
+pub(crate) fn ends_the_search(e: &KernelError) -> bool {
+    match e {
+        KernelError::Stopped(_) | KernelError::Internal(_) => true,
+        KernelError::Wrapper { error, .. } => error.offset == Some(solidcraft_kernel_api::OffsetCause::Defect),
+        _ => false,
+    }
 }
 
 /// The first of `walls` that `builds`, each a whole shell, tried beside each other
@@ -1184,8 +1189,8 @@ pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wal
     // which designs refer to.
     let flat = if closed || stopped() { None } else { flat_volume(b, thickness.abs())? };
     let (r, h) = match (made, flat) {
-        (Err(e @ KernelError::Internal(_)), _) | (Err(e), None) => return Err(e),
-        (Err(e), _) if stopped() => return Err(e),
+        (Err(e), None) => return Err(e),
+        (Err(e), _) if stopped() || ends_the_search(&e) => return Err(e),
         (Err(e), Some(want)) => exactly_lifted(b, thickness, symmetric, want)?.ok_or(e)?,
         (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
         (Ok(made), _) => made,

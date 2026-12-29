@@ -840,16 +840,8 @@ pub fn shell_with(
 pub(crate) const fn is_the_answer(made: &Result<()>) -> bool {
     matches!(
         made,
-        Ok(())
-            | Err(Error::Cancelled
-                | Error::OutOfFuel { .. }
-                | Error::Internal(_)
-                | Error::Invariant { defect: true, .. }
-                | Error::OffsetRefused {
-                    why: OffsetRefusal::Phrase { defect: true, .. },
-                    ..
-                })
-    )
+        Ok(()) | Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::Internal(_))
+    ) || matches!(made, Err(e) if e.is_own_defect())
 }
 
 std::thread_local! {

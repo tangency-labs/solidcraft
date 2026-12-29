@@ -358,6 +358,8 @@ pub use offset::shell;
 pub use offset::thicken;
 pub use offset::thicken_closed;
 pub use order::Order;
+/// The class that [`Error::Invariant`] and [`OffsetRefusal::Phrase`] carry.
+pub use solidcore::error::ErrorKind;
 pub use solidcore::mesh_reduce::ReducedMesh;
 pub use step_assembly::placed_bodies;
 pub use step_assembly::PlacedBody;

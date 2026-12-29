@@ -476,6 +476,7 @@ impl FaceClearance {
             if exact && !(again && on.is_none()) && leans(&a, &s, *side, deep) {
                 let mut inner = true;
                 for leaf in &a.leaves {
+                    k.check_cancelled(OP)?;
                     let tangents = leaf.tangents(binomials)?;
                     let jumps = creases.within(&leaf.piece);
                     inner = tangents.ahead(leaf, (&s, own.slack), (jumps, gap), binomials)?

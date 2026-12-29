@@ -540,6 +540,12 @@ impl NotifyRecords {
         RecordsPoint(None)
     }
 
+    /// Whether an undo log runs.
+    #[cfg(test)]
+    pub(crate) const fn logs_for_undo(&self) -> bool {
+        self.undo.0.is_some()
+    }
+
     /// Ends the edit `point` was taken for: with `keep` its writes stand, else the store is
     /// again what it was at `point`. The number of records copied to be able to.
     pub(crate) fn settle_undo(&mut self, point: RecordsPoint, keep: bool) -> usize {

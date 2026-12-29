@@ -3055,6 +3055,35 @@ mod tests {
         }
     }
 
+    /// (solidcraft#39522 review) An outer edit gets its calls back as each edit inside it ends. They
+    /// stay in the buffer they are in: moved into a new one each time, a thousand inner edits copied
+    /// half a million calls. The room set aside in that buffer is still there at the end.
+    #[test]
+    fn an_edit_keeps_its_calls_in_one_buffer_through_the_edits_inside_it() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut k = Kernel::default();
+        k.context
+            .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+        let outer = |k: &mut Kernel| {
+            relay_event(&mut k.context, 0);
+            let held = k.context.pending_notifications.as_mut().unwrap();
+            held.reserve(1000);
+            for key in 1..=20 {
+                Context::with_notifications_kept_if(
+                    k,
+                    |k| relay_event(&mut k.context, key),
+                    |()| true,
+                );
+            }
+            let held = k.context.pending_notifications.as_ref().unwrap();
+            assert_eq!(held.len(), 21);
+            assert!(held.capacity() > 1000, "{}", held.capacity());
+        };
+        Context::with_notifications_kept_if(&mut k, outer, |()| true);
+        let want: Vec<ObjectKey> = (0..=20).map(ObjectKey).collect();
+        assert_eq!(*log.lock().unwrap(), want);
+    }
+
     /// (solidcraft#39522 review) A lease taken in a trial is given to another context inside an edit
     /// there, and the trial ends before that edit does. The edit is kept, but it ran inside the trial:
     /// its call is told where the trial was kept, after the trial's own, and dropped where it was
