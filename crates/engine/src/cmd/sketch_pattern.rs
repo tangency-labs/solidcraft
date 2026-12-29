@@ -12,7 +12,10 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
     let sketch_id = super::sketch_store::target(s, p, cmd).ok();
     // What was on copies that an edited pattern no longer makes.
     let mut lost = Vec::new();
+    let paper = s.sheet_sketching();
     let (out, info) = edit(s, p, cmd, true, |sk, doc| {
+        let typed = if circular || paper { p.clone() } else { lengths_with_units(sk, doc, p, cmd)? };
+        let p = &typed;
         if sk.patterns.len() >= solidcraft_sketch::limits::max_constraints() {
             return Err(bad(cmd, "too many sketch patterns"));
         }
@@ -406,6 +409,70 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         cmd,
         PatternResult { lost_with_copies, pattern, center, curves, constraints, dimensions, groups, sketch: info, created: None, param_warnings },
     )
+}
+
+/// `p` with the spacings and extents it gives as text written with the design's unit, as the pattern
+/// keeps them. The rebuild, the spacing's dimension and an edit all read a bare number in mm, so in an
+/// inch design `1/4` is kept as `(1/4) * 1 in` and `p + 1/8` as `p + 1/8 in` (#44106). A text the
+/// edited pattern already has is left as it is: one saved without a unit stays in mm.
+fn lengths_with_units(sk: &Sketch, doc: &solidcraft_doc::Document, p: &Value, cmd: &str) -> Result<Value> {
+    use solidcraft_doc::expr;
+    let unit = expr::length_unit_or_mm(&doc.units);
+    if unit == "mm" {
+        return Ok(p.clone());
+    }
+    let old = str_(p, "pattern").and_then(|id| sk.patterns.iter().find(|x| x.id == id));
+    // The spacing's dimension holds its text, or else the pattern does.
+    let spacing = |second: bool, key: &str| {
+        let old = old?;
+        let param = sk.constraints.iter().find_map(|c| match &c.kind {
+            ConstraintKind::PatternSpacing { pattern, second: s, .. } if *pattern == old.id && *s == second => c.param.as_deref(),
+            _ => None,
+        });
+        let in_mm = |name: &str| doc.param(name).filter(|p| expr::length_unit_or_mm(&p.unit) == "mm");
+        param.and_then(in_mm).map(|p| p.expr.as_str()).or_else(|| old.expressions.get(key).map(String::as_str))
+    };
+    let rows = match old.map(|old| &old.kind) {
+        Some(SketchPatternKind::Rectangular { row, row2, .. }) => [Some(row), Some(row2)],
+        _ => [None, None],
+    };
+    let written = |key: &str, given: &Value, saved: Option<&str>| -> Result<Option<Value>> {
+        let Some(text) = given.as_str().map(str::trim).filter(|text| !text.is_empty() && text.len() <= 4096) else { return Ok(None) };
+        // What can't be read is reported where the value is used.
+        if saved.is_some_and(|saved| saved.trim() == text)
+            || crate::cmd::features::typed(text).is_err()
+            || solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), text, expr::Kind::Length).is_err()
+        {
+            return Ok(None);
+        }
+        let (name, length) = expr::definition(text).map_or((None, text), |(name, rhs)| (Some(name), rhs));
+        let kept = crate::section_attachment::kept_length(doc, length)
+            .ok_or_else(|| bad(cmd, format!("`{key}`: write the unit of each length in `{length}`, as in `1 {unit}`")))?;
+        Ok(Some(json!(match name {
+            Some(name) => format!("{name} = {kept}"),
+            None => kept,
+        })))
+    };
+    let mut out = p.clone();
+    for (second, key, k, row) in [(false, "spacing", "1", rows[0]), (true, "spacing2", "2", rows[1])] {
+        if let Some(given) = p.get(key)
+            && let Some(text) = written(key, given, spacing(second, key))?
+        {
+            out[key] = text;
+        }
+        let (extent, list) = (format!("extent{k}"), format!("spacing_list{k}"));
+        if let Some(given) = p.get(&extent)
+            && let Some(text) = written(&extent, given, row.and_then(|row| row.extent.as_deref()))?
+        {
+            out[&extent] = text;
+        }
+        for (i, given) in p.get(&list).and_then(Value::as_array).into_iter().flatten().enumerate() {
+            if let Some(text) = written(&list, given, row.and_then(|row| row.spacing_list.get(i)).map(String::as_str))? {
+                out[&list][i] = text;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Curves, points and closed sketch group ids named in `entities` for `sketch.pattern.*`.
