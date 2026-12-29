@@ -13595,8 +13595,8 @@ mod tests {
     /// 315°, where the search comes to the full turn at 20 high too, and the far end needs more room
     /// beside the wall than on a sheet of one face. Those two had the piece on the far side for the
     /// same reason; both ends at once were refused, the rim between them taken for a far end. The
-    /// plane through 315° and 345° crosses the wall too, at y = -2, and splits it there in two, which
-    /// both stay: three faces, all of one sheet.
+    /// plane through 315° and 345° crosses the wall too, at y = -2, which is no part of what is
+    /// extended and stays whole (#38413): the wall and the arc, two faces of one sheet.
     #[test]
     fn extend_a_tall_sheet_up_to_a_plane_stops_at_the_first_crossing() {
         let once = 10.0 * (std::f64::consts::PI - 0.6f64.det_acos());
@@ -13610,7 +13610,7 @@ mod tests {
                 ("one end", false, 90.0, json!([end]), x6, once, 1),
                 ("both ends", false, 90.0, json!([end, [10, 0, up]]), plane_across(130.0, 320.0), round(170.0), 1),
                 ("after a wall", true, 90.0, json!([end]), plane_across(110.0, 250.0), 15.0 + round(110.0), 2),
-                ("after a wall, far round", true, 240.0, json!([far]), plane_across(315.0, 345.0), 15.0 + round(315.0), 3),
+                ("after a wall, far round", true, 240.0, json!([far]), plane_across(315.0, 345.0), 15.0 + round(315.0), 2),
             ] {
                 let mut s = Session::default();
                 tall_arc(&mut s, wall, degrees, height);
