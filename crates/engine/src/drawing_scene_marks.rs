@@ -22,7 +22,7 @@ use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 
-use super::{CMD, CentreEnd, CentreState, is_iso_a_sheet};
+use super::{CMD, CentreEnd, CentreState};
 use crate::drawing_view::{self, ShownSet, Unmeasured};
 use crate::params::bad;
 use crate::{Result, Session};
@@ -490,9 +490,9 @@ pub(super) fn view_automatic_drawn(
     Ok(drawn)
 }
 
-/// Whether view `id`'s sheet is an ISO A sheet, whose centre lines are drawn to ISO 128.
+/// Whether view `id`'s centre lines are drawn to ISO 128, as its sheet's are ([`Drawing::draws_iso_lines`]).
 fn iso_view(drawing: &Drawing, id: u64) -> bool {
-    drawing.view(id).and_then(|view| drawing.sheets.iter().find(|sheet| sheet.id == view.sheet)).is_some_and(|sheet| is_iso_a_sheet(sheet))
+    drawing.view(id).and_then(|view| drawing.sheets.iter().find(|sheet| sheet.id == view.sheet)).is_some_and(|sheet| drawing.draws_iso_lines(sheet))
 }
 
 /// The rims of each automatic mark and centre line view `id` can draw, whatever its kinds keep and

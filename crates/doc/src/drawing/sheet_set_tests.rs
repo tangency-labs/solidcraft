@@ -29,6 +29,7 @@ fn drawing(names: &[&str]) -> Drawing {
             line_group: None,
             terminator: None,
             saved_zones: false,
+            lines_by_paper: false,
             scale: None,
         }));
     }

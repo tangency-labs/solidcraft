@@ -18,7 +18,8 @@
 //!   datum on it, saved once it is chosen. Until then a drawing on an ISO 216 A-size first sheet reads
 //!   as ISO and any other as ASME ([`Drawing::gdt_standard_in_use`]). A drawing with a dimension, a
 //!   frame or a datum on it keeps the standard it reads in when its paper changes
-//!   ([`Drawing::keep_standard`]).
+//!   ([`Drawing::keep_standard`]). Its centre marks, centre lines and projection symbols follow it too
+//!   ([`Drawing::draws_iso_lines`]).
 //! - **Datum letters** a frame names are the letters of the drawing's datum features. A letter no
 //!   datum feature has, a frame whose grammar its standard or its pick refuses, and a frame or datum
 //!   whose reference is lost are never refused when a drawing is read and never deleted: the drawing
@@ -40,7 +41,7 @@ use super::by_id::Record;
 use cad_values::Vec3;
 
 use super::dimension::{DimensionKind, Lookup, ModelEdge, ModelFace, Reference, Status, check_edge, check_face};
-use super::{Drawing, require};
+use super::{Drawing, Sheet, require};
 use crate::{Document, Model, Result, ids};
 
 /// The most feature control frames a drawing may have.
@@ -262,19 +263,25 @@ pub fn check_letters(letters: &str) -> Result<()> {
     gdt::DatumIdentifier { standard: Standard::AsmeY14_5_2018, letters: letters.into() }.validate().map_err(|e| crate::DocError::Invalid(e.0.into()))
 }
 
+/// Whether `sheet` is an ISO 216 A size.
+fn is_iso_paper(sheet: &Sheet) -> bool {
+    matches!(sheet.sheet.size, SheetSize::Standard(PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5))
+}
+
 impl Drawing {
     /// The standard its GD&T reads in: the one chosen, else ISO on an ISO 216 A-size first sheet and
     /// ASME on any other.
     pub fn gdt_standard_in_use(&self) -> Standard {
         self.gdt_standard.unwrap_or_else(|| {
-            let iso = self.sheets.first().is_some_and(|sheet| {
-                matches!(
-                    sheet.sheet.size,
-                    SheetSize::Standard(PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5)
-                )
-            });
-            if iso { Standard::Iso1101_2017Iso5459_2024 } else { Standard::AsmeY14_5_2018 }
+            if self.sheets.first().is_some_and(|sheet| is_iso_paper(sheet)) { Standard::Iso1101_2017Iso5459_2024 } else { Standard::AsmeY14_5_2018 }
         })
+    }
+
+    /// Whether `sheet`'s centre marks, centre lines and projection symbol are drawn as ISO's: where the
+    /// drawing's standard is ISO ([`Drawing::gdt_standard_in_use`]), whatever the sheet's own paper. A
+    /// sheet still marked [`Sheet::lines_by_paper`] goes by its paper instead.
+    pub fn draws_iso_lines(&self, sheet: &Sheet) -> bool {
+        if sheet.lines_by_paper { is_iso_paper(sheet) } else { self.gdt_standard_in_use() == Standard::Iso1101_2017Iso5459_2024 }
     }
 
     /// Keeps the standard `before` this change it read in, when it has something written in one: a

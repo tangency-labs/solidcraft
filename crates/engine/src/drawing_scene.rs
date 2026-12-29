@@ -99,7 +99,6 @@ use solidcraft_feature_drawing::{detail_window, polyline_thin};
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
-use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame, is_paper_coordinate};
 use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
@@ -1545,7 +1544,7 @@ fn built_sheet(
     let mut assembly = assemble(
         record,
         drawing.projection,
-        projection_symbol_line_group(record, drawing.line_group),
+        projection_symbol_line_group(drawing, record),
         &text,
         &images,
         &logos,
@@ -1854,7 +1853,8 @@ fn draw_sketch(s: &Session, drawing: &Drawing, record: &SheetSketch) -> DrawnSke
         ))
     };
     let result = drawing.open_sheet_sketch(&s.doc, id).map_err(|e| bad(CMD, e.to_string())).and_then(|solved| {
-        let group = sketch::styled_group(&solved, LineKind::Visible.width_mm(line_group), line_group, paper.is_some_and(|on| is_iso_a_sheet(on)))?;
+        let group =
+            sketch::styled_group(&solved, LineKind::Visible.width_mm(line_group), line_group, paper.is_some_and(|on| drawing.draws_iso_lines(on)))?;
         Ok((group, solved.missing))
     });
     match result {
@@ -4129,14 +4129,10 @@ fn banded(of: DrawnFor) -> impl Fn(SheetObject) -> (u8, SheetObject) {
     move |object| (object.kind.band(of), object)
 }
 
-fn is_iso_a_sheet(record: &Sheet) -> bool {
-    matches!(record.sheet.size, SheetSize::Standard(PaperSize::A0 | PaperSize::A1 | PaperSize::A2 | PaperSize::A3 | PaperSize::A4 | PaperSize::A5))
-}
-
-/// On ISO A-size sheets, the projection symbol's centre lines use the sheet's line group, falling
-/// back to the drawing's group.
-fn projection_symbol_line_group(record: &Sheet, drawing_group: LineGroup) -> Option<LineGroup> {
-    is_iso_a_sheet(record).then_some(record.line_group.unwrap_or(drawing_group))
+/// Where sheet `record` of `d` is drawn as ISO's ([`Drawing::draws_iso_lines`]), the projection
+/// symbol's centre lines use the sheet's line group, falling back to the drawing's group.
+fn projection_symbol_line_group(d: &Drawing, record: &Sheet) -> Option<LineGroup> {
+    d.draws_iso_lines(record).then_some(record.line_group.unwrap_or(d.line_group))
 }
 
 /// The scene of sheet `record`: its border, then `images`, then each of `views` (its id, centre and
@@ -4333,7 +4329,7 @@ fn assemble_with_sketches<D: Borrow<Drawn>, K: Borrow<DrawnSketch>>(
     views: impl Iterator<Item = (u64, Vec2, D)>,
     sketches: impl Iterator<Item = (u64, K)>,
 ) -> Result<(Scene, Vec<ViewState>, Vec<SheetObject>, Vec<SketchState>)> {
-    let mut assembly = assemble(record, projection, projection_symbol_line_group(record, LineGroup::DEFAULT), &Set::default(), images, &[], views)?;
+    let mut assembly = assemble(record, projection, Some(LineGroup::DEFAULT), &Set::default(), images, &[], views)?;
     assembly.add_sketches(sketches, |_| 0.0);
     let sketches = std::mem::take(&mut assembly.sketches);
     let (scene, views, objects, _, _, _) = assembly.finish()?;
@@ -5369,7 +5365,7 @@ impl Cache {
         Inputs {
             sheet: record.clone(),
             projection: d.projection,
-            symbol_line_group: projection_symbol_line_group(record, d.line_group),
+            symbol_line_group: projection_symbol_line_group(d, record),
             images,
             logos,
             views,

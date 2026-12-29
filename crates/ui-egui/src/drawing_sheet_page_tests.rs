@@ -12151,6 +12151,44 @@ fn choosing_asme_again_gives_an_older_asme_drawing_its_zones() {
     assert!(keeps(&h), "undo brings the old border back");
 }
 
+/// #40775: an ISO drawing on ANSI B saved by 0.77.0 (drawing format 37) keeps its centre lines as that
+/// paper had them. Choosing ISO again in the frame tool's panel draws them as ISO's; once they are, the
+/// same choice changes nothing.
+#[test]
+fn choosing_iso_again_gives_an_older_iso_drawing_on_ansi_paper_its_centre_lines() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "ansi_b"}}})).unwrap();
+    h.app.run("drawing.gdt.standard", json!({"standard": "iso"})).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&h.app.session.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    saved["format"] = json!("solidcraft-drawing/37");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    let older = solidcraft_doc::drawing::Drawing::from_json(&saved.to_string()).unwrap();
+    h.app.session.doc_mut().put_drawing(std::sync::Arc::new(older));
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+    h.frames(4);
+    let iso_lines = |h: &Harness| {
+        let d = h.app.session.drawing("test").unwrap();
+        d.draws_iso_lines(&d.sheets[0])
+    };
+    let choose_iso = |h: &mut Harness| {
+        crate::test_support::click(h, "drawing:gdt:standard");
+        crate::test_support::click(h, "drawing:gdt:standard:iso");
+    };
+    assert!(!iso_lines(&h), "opened as it was saved");
+    choose_iso(&mut h);
+    assert!(iso_lines(&h), "ISO chosen again");
+    let steps = h.app.session.undo.len();
+    choose_iso(&mut h);
+    assert_eq!(h.app.session.undo.len(), steps, "nothing left to change");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!iso_lines(&h), "undo brings the saved lines back");
+}
+
 /// A flanged bush in a component, Part (#33758): a shaft Ø30 x 40 on a flange Ø60 x 8, a Ø12 bore
 /// through both, and four Ø9 bolt holes on a Ø45 circle at 45°. On an A3 sheet at 1:1: section A-A
 /// through its axis, centred at (280, 145), so paper x is 280 + x and y is 125 + z; and section B-B

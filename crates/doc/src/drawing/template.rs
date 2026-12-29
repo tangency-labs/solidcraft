@@ -138,8 +138,10 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
     for sheet in &mut drawing.sheets {
         let sheet = Arc::make_mut(sheet);
         sheet.id = fresh(sheet.id)?;
-        // A new drawing has nothing placed against the border an older template was saved with.
+        // A new drawing has nothing placed against the border an older template was saved with, and its
+        // centre lines follow its standard from the start.
         sheet.saved_zones = false;
+        sheet.lines_by_paper = false;
         if let Some(block) = &mut sheet.title_block {
             for cell in &mut block.cells {
                 if let CellKind::Text(text) = &mut cell.kind {

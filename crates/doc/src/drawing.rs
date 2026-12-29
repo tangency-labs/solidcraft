@@ -472,6 +472,11 @@ pub struct Sheet {
     /// whatever zones the drawing's profile gives, until a standard or profile is set again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_zones: bool,
+    /// It was saved when its paper alone decided how its centre lines and projection symbol were drawn,
+    /// and its drawing's standard says otherwise: they keep going by its paper until a standard is set
+    /// again ([`Drawing::draws_iso_lines`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lines_by_paper: bool,
 }
 
 /// A component of one of the drawing's designs.
@@ -672,6 +677,7 @@ impl Drawing {
             line_group: None,
             terminator: None,
             saved_zones: false,
+            lines_by_paper: false,
         };
         let drawing = Drawing {
             format: DRAWING.format_string(DRAWING.current()),
@@ -1374,6 +1380,18 @@ impl Drawing {
     pub fn use_profile_zones(&mut self) {
         for sheet in self.sheets.iter_mut().filter(|sheet| sheet.saved_zones) {
             Arc::make_mut(sheet).saved_zones = false;
+        }
+    }
+
+    /// Whether a sheet draws its centre lines by its paper, as it was saved ([`Sheet::lines_by_paper`]).
+    pub fn keeps_lines_by_paper(&self) -> bool {
+        self.sheets.iter().any(|sheet| sheet.lines_by_paper)
+    }
+
+    /// Every sheet draws its centre lines in the drawing's standard, which was just set.
+    pub fn use_standard_lines(&mut self) {
+        for sheet in self.sheets.iter_mut().filter(|sheet| sheet.lines_by_paper) {
+            Arc::make_mut(sheet).lines_by_paper = false;
         }
     }
 

@@ -631,6 +631,7 @@ fn the_views_rules_are_kept_on_reading() {
         line_group: None,
         terminator: None,
         saved_zones: false,
+        lines_by_paper: false,
         scale: None,
     }));
     let other_id = ids::encode(other);
