@@ -14,14 +14,14 @@
 //!
 //! **Where it declines** (`None`: the shell is refused as before). The open faces are not all the
 //! flat faces of two ends, each square to the one cylinder at its rim, or no edge joins the two; the
-//! part has a face besides the bars' sides, ends and bottoms, such as a hole across them or a plate they
-//! stand on (the longer bars' shell was refused for all of these that were tried, after as long a wait
-//! as the first); the ends' edge does not lie in the wall alone
-//! ([`solidcore_ops::measure::bar_ends_part_after`]); a bar's bottom reaches past an end, where the longer
-//! bars could meet it; a step of the above is refused; or the result is no valid body in as many pieces as
-//! the part, has no opening on one of the ends, or a face whose outer face is not told. Bars that are not
-//! round, and one bar with a slanted cut, are such cases; the offset itself has no rule for two openings
-//! that part.
+//! part has a face that is neither flat nor a bar's side, such as a hole across them or the rim of a round
+//! plate they stand on (nothing here tells which face the wall inside it was moved in from, so the shell
+//! was left out in the end, after as long a wait as the first); the ends' edge does not lie in the wall
+//! alone ([`solidcore_ops::measure::bar_ends_part_after`]); a flat face that is no part of the bars' ends
+//! reaches past an end, where the longer bars could meet it; a step of the above is refused; or the result
+//! is no valid body in as many pieces as the part, has no opening on one of the ends, or a face whose
+//! outer face is not told. Bars that are not round, and one bar with a slanted cut, are such cases; the
+//! offset itself has no rule for two openings that part.
 
 use std::collections::BTreeSet;
 
@@ -105,8 +105,8 @@ fn made(b: &Body, open: &[usize], wall: f64) -> Result<Option<(Body, History)>> 
     .0
 }
 
-/// The two ends whose flat faces `open` are, all of them, with an edge between the two, of a part that
-/// is two round bars and nothing else; `None` where they are anything else.
+/// The two ends whose flat faces `open` are, all of them, with an edge between the two, of a part
+/// whose every other face is flat or a bar's side; `None` where they are anything else.
 fn ends(b: &Body, open: &[usize]) -> Result<Option<[End; 2]>> {
     let mut left: BTreeSet<usize> = open.iter().copied().collect();
     let mut found = Vec::new();
@@ -152,15 +152,9 @@ fn ends(b: &Body, open: &[usize]) -> Result<Option<[End; 2]>> {
     let shared = beside(&one.faces).iter().any(|f| two.faces.contains(f));
     // Every other face at either end is one of the bars' own.
     let of_the_bars = ends.iter().all(|e| beside(&e.faces).iter().all(|&f| ends.iter().any(|e| e.faces.contains(&f) || on_bar(b, f, e, 0.0))));
-    let nothing_else = || (0..b.face_count()).all(|f| ends.iter().any(|e| e.faces.contains(&f) || on_bar(b, f, e, 0.0) || is_bottom(b, f, e)));
-    Ok((shared && of_the_bars && nothing_else()).then_some(ends))
-}
-
-/// Whether face `f` of `body` is flat and faces the way a bar's bottom does, out of the bar of `end`
-/// against its axis. Told by its way alone: a flat of something else comes with sides that lie on
-/// neither bar.
-fn is_bottom(body: &Body, f: usize, end: &End) -> bool {
-    body.planar_face(f).is_some_and(|flat| cosine_between(flat.normal().into(), end.axis.into()) <= -ONE_WAY)
+    // [`moved_in_from`] knows no other curved face, so a hollow with a wall inside one is dropped at the end.
+    let all_told = || (0..b.face_count()).all(|f| b.planar_face(f).is_some() || ends.iter().any(|e| on_bar(b, f, e, 0.0)));
+    Ok((shared && of_the_bars && all_told()).then_some(ends))
 }
 
 /// The flat faces of `body` in the plane `plane`, each with its normal out of the material. Told by
@@ -184,7 +178,7 @@ fn on_bar(body: &Body, f: usize, end: &End, wall: f64) -> bool {
         && distance_to_line(end.centre.into(), end.axis.into(), origin.into()) <= tolerance
 }
 
-/// Whether a face of `b` that is neither on one of the two bars nor one of their ends, a bottom, reaches
+/// Whether a face of `b` that is neither on one of the two bars nor one of their ends, a flat one, reaches
 /// past the plane of an end, by the corners of its box; `None` where the faces have no boxes.
 fn reached_by_others(b: &Body, ends: &[End; 2]) -> Option<bool> {
     let boxes = b.face_boxes()?;
@@ -401,11 +395,11 @@ mod tests {
         assert!(e.contains("no longer meet at their corner"), "{e}");
     }
 
-    /// Only a part that is two bars and nothing else is taken (#43343's review): with a hole across the
-    /// bars, or on a round plate, the longer bars' shell is refused too, and the wait for it was all this
-    /// added. Bars turned in space and a bar whose side is split in halves are taken.
+    /// Only a part whose other faces are all flat is taken (#43343's review): with a hole across the bars,
+    /// or on a round plate, the shell is refused after the longer bars' too, and the wait for that was all
+    /// this added. Bars turned in space and a bar whose side is split in halves are taken.
     #[test]
-    fn a_part_with_more_than_two_bars_is_declined_at_once() {
+    fn bars_with_another_curved_face_are_declined_at_once() {
         let sizes = [(13.0, 80.0), (13.0, 80.0)];
         let (b, open) = (bars(17.0, sizes), flats(17.0, sizes));
         let taken = |b: &Body, open: &[Vec3]| ends(b, &faces_at(b, open)).unwrap().is_some();
@@ -432,6 +426,22 @@ mod tests {
         let halves = crate::splitface::split_faces(&b, &side, &crate::SplitTool::Plane(middle)).unwrap();
         assert!(halves.face_count() > b.face_count(), "{} faces of {}", halves.face_count(), b.face_count());
         assert!(taken(&halves, &open), "a side in halves");
+    }
+
+    /// A flat notch in the first bar's side, 2 deep and from 5 to 25 up, is no reason to decline. By hand the
+    /// part loses a segment of the disc of radius 13 past 11, 20 high, and the hollow one of the disc of
+    /// radius 11 past 9, 24 high; what the second bar has there lies in the first.
+    #[test]
+    fn bars_with_a_flat_notch_are_shelled() {
+        let sizes = [(13.0, 80.0), (13.0, 80.0)];
+        let block = box_solid(Vec3::new(-20.0, -20.0, 5.0), Vec3::new(-11.0, 20.0, 25.0)).unwrap();
+        let b = crate::ops::boolean(&bars(17.0, sizes), &block, BoolOp::Cut).unwrap().unwrap();
+        let made = crate::offset_backend::shell(&b, &flats(17.0, sizes), 2.0).unwrap();
+        let segment = |r: f64, x: f64| r * r * (x / r).det_acos() - x * (r * r - x * x).sqrt();
+        let want = 17216.7991 - 20.0 * segment(13.0, 11.0) + 24.0 * segment(11.0, 9.0);
+        let got = measure(&made).unwrap().volume;
+        assert!((got - want).abs() < 1e-3, "{got} against {want}");
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
     }
 
     /// The shell of the longer bars says nothing of thinner walls, for nobody sees it. The user's own does:
