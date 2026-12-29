@@ -437,6 +437,22 @@ impl JointForm {
         }
     }
 
+    /// Apply made this joint and the window stays open for the next one (#42511): the type, how the
+    /// parts are picked and the Options stay. The name, Flip, the alignments, the position, the
+    /// limits and what was found for them belong to the pair of parts just joined.
+    pub(crate) fn start_next(&mut self, doc: &solidcraft_engine::doc::Document) {
+        let mut next = JointForm {
+            kind: self.kind,
+            between_faces: self.between_faces,
+            preview_alignment_on_hover: self.preview_alignment_on_hover,
+            capture_position: self.capture_position,
+            primary_order: self.primary_order,
+            ..JointForm::new(self.as_built, doc)
+        };
+        next.fit_limits(doc);
+        *self = next;
+    }
+
     fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
         if self.kind == kind {
             return;
@@ -1134,6 +1150,23 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
         }
     }
     best.map(|(_, sel)| sel)
+}
+
+/// The Joint, As-built Joint or Edit Joint window is open.
+pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
+}
+
+/// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
+/// under the pointer, or beside the parts to show everything again (#40808). False when no such
+/// window is open, or when a right-click confirms the dialog's input instead (Preferences).
+pub(crate) fn open_part_menu(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    if app.preferences.right_click_confirms || !joint_window_open(app) {
+        return false;
+    }
+    let body = crate::viewport::body_under(app, proj, at);
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::JointPart { body });
+    true
 }
 
 /// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
@@ -2390,10 +2423,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 f.animate = false;
             }
             if f.animate {
-                let now = host.time_seconds();
-                // 48 steps over 3 s: each one a preview.
-                f.phase = ((now / 3.0).fract() * 48.0).floor() / 48.0;
-                host.request_frame_after(std::time::Duration::from_millis(30));
+                play_on(app, host, &mut f.phase, 3.0, 48.0);
             }
         }
         Asm::JointOrigin { name, frame, .. } => {
@@ -2481,14 +2511,20 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 };
                 let cur = crate::length_input::eval(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
                 let (mut shown, scale) = if angle { (cur.to_degrees(), 1f64.to_degrees()) } else { (cur, 1.0) };
-                let mut changed = false;
-                host.show([Field::control(
-                    &format!("{key}_slider"),
-                    Control::Scrub { value: &mut shown, range: lo * scale..=hi * scale, target: &format!("drive_slider:{i}"), changed: &mut changed },
-                )]);
-                if changed {
-                    *v = if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) };
-                }
+                let slider = format!("{key}_slider");
+                host.scrub_source(&slider, v, |host| {
+                    let mut changed = false;
+                    host.show([Field::control(
+                        &slider,
+                        Control::Scrub {
+                            value: &mut shown,
+                            range: lo * scale..=hi * scale,
+                            target: &format!("drive_slider:{i}"),
+                            changed: &mut changed,
+                        },
+                    )]);
+                    changed.then(|| if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) })
+                });
                 // The slider's range: the joint's limits, or the default span when it has none.
                 let limited = j.limits.get(i).copied().flatten().is_some();
                 let fmt = |x: f64| {
@@ -4388,6 +4424,18 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     })
 }
 
+/// Moves a playing joint on to the step of its motion that is due, one round of `steps` steps
+/// taking `seconds`: each step is a preview. While the preview is refused (a minimum above the
+/// maximum), the motion stands still, so the refusal stays on screen instead of coming and going
+/// with every step. It goes on once another input is accepted.
+pub(crate) fn play_on(app: &SolveApp, host: &impl ToolBody, phase: &mut f64, seconds: f64, steps: f64) {
+    if app.preview.error.is_some() {
+        return;
+    }
+    *phase = ((host.time_seconds() / seconds).fract() * steps).floor() / steps;
+    host.request_frame_after(std::time::Duration::from_millis(30));
+}
+
 /// The preview's commands: OK's, with the joint's values playing its motion while animating.
 pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
     if let Asm::Coupling(f) = k {
@@ -4430,7 +4478,7 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
                 None
             }
             // As-built joints start at zero: drive the new one after it is made.
-            None => app.session.doc.next_item_id().ok(),
+            None => app.session.next_item_id().ok(),
         },
     };
     if let Some(id) = drive {
@@ -4498,6 +4546,9 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         WorldScene::Feature
     };
     Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
+        // As a preview of the design unplaced says it (#35111): its Combine, Pattern and Mirror run
+        // their cut here instead.
+        built.sealed = preview.model.sealed_by_cut(&preview.doc, preview.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
             let before_frames = s.placed_document().body_frames_with_source(&raw);

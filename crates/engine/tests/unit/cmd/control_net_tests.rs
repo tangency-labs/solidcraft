@@ -1,3 +1,4 @@
+use cad_geom::vec_geom::Vec3Geom;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -30,6 +31,17 @@ fn sheet(s: &mut Session) {
 
 fn n(v: &Value) -> usize {
     v.as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX)
+}
+
+/// The display sag used by the picking premises, independent of exact face queries.
+fn mesh_gap(body: &solidcraft_doc::ModelBody, point: cad_values::Vec3) -> f64 {
+    let mesh = body.mesh();
+    mesh.triangles
+        .iter()
+        .filter_map(|triangle| mesh.tri(triangle))
+        .map(|[a, b, c]| cad_geom::simplify::closest_on_triangle(point, a, b, c).dist(point))
+        .min_by(f64::total_cmp)
+        .unwrap()
 }
 
 /// The extruded cubic's net: 4 by 2 points (the cubic along one direction, the straight run along
@@ -234,7 +246,7 @@ fn an_isocurve_pick_on_a_curved_face_names_its_own_body_not_a_nearer_mesh() {
         let n = [q[0] - c.to[0], q[1] - c.to[1], q[2] - c.to[2]];
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         let on = cad_values::Vec3::new(c.to[0], c.to[1], c.to[2]);
-        let (sag, _) = solidcraft_doc::appearance::nearest_face(b, on).unwrap();
+        let sag = mesh_gap(b, on);
         (on, [n[0] / len, n[1] / len, n[2] / len], sag)
     };
     assert!(sag > 1e-5, "the point lies off the wall's display triangles: {sag}");
@@ -243,7 +255,7 @@ fn an_isocurve_pick_on_a_curved_face_names_its_own_body_not_a_nearer_mesh() {
     run(&mut s, "solid.move", json!({"bodies": ["Shadow"], "translate": [out[0] * shift, out[1] * shift, out[2] * shift]}));
     {
         let world = s.model.state();
-        let mesh = |name: &str| solidcraft_doc::appearance::nearest_face(world.body(name).unwrap(), on).unwrap().0;
+        let mesh = |name: &str| mesh_gap(world.body(name).unwrap(), on);
         assert!(mesh("Shadow") < mesh("Lens"), "the copy's mesh is the nearer: {} against {}", mesh("Shadow"), mesh("Lens"));
     }
     let r = run(&mut s, "inspect.isocurve", json!({"faces": [[on.x, on.y, on.z]]}));
@@ -386,7 +398,7 @@ fn a_point_on_a_curved_face_reads_the_net_of_its_own_body_not_of_a_nearer_mesh()
         let c = b.body.closest_to_point(&[wall], &[], [63.0, 6.0, 10.0]).unwrap().unwrap();
         let on = cad_values::Vec3::new(c.to[0], c.to[1], c.to[2]);
         let out = b.body.face_normal_at(wall, on).unwrap().unwrap();
-        let (sag, _) = solidcraft_doc::appearance::nearest_face(b, on).unwrap();
+        let sag = mesh_gap(b, on);
         (on, out, sag)
     };
     assert!(sag > 1e-5, "the point lies off the wall's display triangles: {sag}");
@@ -395,7 +407,7 @@ fn a_point_on_a_curved_face_reads_the_net_of_its_own_body_not_of_a_nearer_mesh()
     run(&mut s, "solid.move", json!({"bodies": ["Shadow"], "translate": [out.x * shift, out.y * shift, out.z * shift]}));
     {
         let world = s.model.state();
-        let mesh = |name: &str| solidcraft_doc::appearance::nearest_face(world.body(name).unwrap(), on).unwrap().0;
+        let mesh = |name: &str| mesh_gap(world.body(name).unwrap(), on);
         assert!(mesh("Shadow") < mesh("Lens"), "the copy's mesh is the nearer: {} against {}", mesh("Shadow"), mesh("Lens"));
     }
     let r = run(&mut s, "model.control_net", json!({"face": [on.x, on.y, on.z]}));
@@ -421,7 +433,7 @@ fn a_net_shown_on_a_curved_wall_near_a_cap_is_still_shown_when_read_again() {
         let wall = solidcraft_doc::appearance::one_face_at(b, cad_values::Vec3::new(70.0, 8.0, 10.0)).unwrap();
         let c = b.body.closest_to_point(&[wall], &[], [63.0, 6.0, sag.map_or(z, |sag| 20.0 - sag / 4.0)]).unwrap().unwrap();
         let on = cad_values::Vec3::new(c.to[0], c.to[1], c.to[2]);
-        (on, solidcraft_doc::appearance::nearest_face(b, on).unwrap().0)
+        (on, mesh_gap(b, on))
     };
     let (_, sag) = on_wall(10.0, None);
     assert!(sag > 1e-5, "the wall's triangles lie off the surface: {sag}");
