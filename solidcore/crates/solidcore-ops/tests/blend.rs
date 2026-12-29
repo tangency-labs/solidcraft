@@ -831,41 +831,93 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
     assert_eq!(b.counts().unwrap()[0], 6, "the body as it was");
 }
 
-/// A clamped cubic with six spans. Reversing the controls after reflecting x preserves
-/// the extrusion's orientation while swapping the seam's ends.
-fn closed_budget_rim(sign: f64) -> (Body, usize) {
+/// The natural fit spline and bore of the passing seam-chamfer tests in
+/// `blend_chamfer_corner.rs`, without the crossing box. Reverse the reflected fit points
+/// to preserve the extrusion's orientation while exchanging the seam's ends.
+fn closed_budget_rim(sign: f64, distance: f64) -> (Body, usize, (f64, f64)) {
+    use solidcore::curve::fit_projection::fit_beziers;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::join_profile_pieces;
+
     let mut points = [
-        [10.0, 0.0],
-        [9.97382, 6.0],
-        [0.0, 10.5],
-        [-7.2, 7.1],
-        [-10.5, 0.0],
-        [-7.0, -7.5],
-        [0.0, -10.0],
-        [9.97382, -6.0],
-        [10.0, 0.0],
+        [1003.520817528608, 2.0],
+        [1003.2132349946639, 3.2411233837264657],
+        [1002.1, 3.6997073116406014],
+        [1001.0357333486509, 2.9250719302951484],
+        [1000.3352329491711, 2.0],
+        [1001.0074095656888, 1.0423794875025252],
+        [1002.1, 0.41040542278277004],
+        [1003.2002651159793, 0.9179485479645175],
+        [1003.520817528608, 2.0],
     ]
-    .map(|[x, y]| [sign * x, y, 0.0, 1.0]);
+    .map(|[x, y]| solidcore::math::Vec2::new(sign * x, y));
     if sign < 0.0 {
         points.reverse();
     }
-    let body = extrude(
-        &[Curve::Nurbs {
+    let spans = fit_beziers(&points, false).unwrap();
+    assert_eq!(spans.len(), 8);
+    assert!(spans
+        .iter()
+        .flatten()
+        .all(|p| (p.x - sign * 1002.1).abs() < 4.0 && (p.y - 2.0).abs() < 4.0));
+    let power = |p: [f64; 4]| {
+        [
+            p[0],
+            3.0 * (p[1] - p[0]),
+            3.0 * (p[2] - 2.0 * p[1] + p[0]),
+            p[3] - 3.0 * p[2] + 3.0 * p[1] - p[0],
+        ]
+    };
+    let mut area = 0.0;
+    let mut length_bound = 0.0;
+    for span in &spans {
+        let x = power(span.map(|p| p.x - sign * 1002.1));
+        let y = power(span.map(|p| p.y - 2.0));
+        for (i, yi) in y.into_iter().enumerate() {
+            for (j, xj) in x.into_iter().enumerate().skip(1) {
+                area -= yi * xj * f64::from(u32::try_from(j).unwrap())
+                    / f64::from(u32::try_from(i + j).unwrap());
+            }
+        }
+        length_bound += span
+            .iter()
+            .zip(span.iter().skip(1))
+            .map(|(a, b)| (b.x - a.x).hypot(b.y - a.y))
+            .sum::<f64>();
+    }
+    // An interior point of the outer rim, not the bore or the upright seam edge.
+    let first = spans.first().unwrap();
+    let midpoint = (first[0] + first[1] * 3.0 + first[2] * 3.0 + first[3]) * 0.125;
+    let pieces: Vec<_> = spans
+        .into_iter()
+        .map(|span| Curve::Nurbs {
             degree: 3,
-            points: points.to_vec(),
-            knots: vec![
-                0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0, 6.0, 6.0,
-            ],
-        }],
+            points: span.map(|p| [p.x, p.y, 0.0, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        })
+        .collect();
+    let body = extrude(
+        &[join_profile_pieces(&pieces).unwrap()],
         [0.0, 0.0, 1.0],
-        9.5,
+        2.0,
         0.0,
         DraftCorner::default(),
         true,
     )
     .unwrap();
-    let picked = closed_budget_top(&body, 9.5);
-    (body, picked)
+    let bore = built(|k| {
+        create_cylinder(
+            k,
+            Vec3::new(sign * 1001.8167699578702, 1.9542664188005259, -0.1),
+            0.3926525266420826,
+            3.0,
+        )
+    });
+    let body = boolean(body, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let picked = edge_at(&body, [midpoint.x, midpoint.y, 2.0]);
+    let upper = 2.0 * (area - PI * 0.3926525266420826_f64.powi(2));
+    let loss = length_bound * distance * distance + PI * distance * distance * distance / 3.0;
+    (body, picked, (upper - loss, upper))
 }
 
 fn closed_budget_top(body: &Body, height: f64) -> usize {
@@ -886,29 +938,34 @@ fn closed_budget_top(body: &Body, height: f64) -> usize {
     edge_at(body, [at.x, at.y, at.z])
 }
 
-/// The seam angle is 2 atan((10-9.97382)/6), about 0.5 degrees: inside plain
-/// tangency, outside the section's intersection bound at R0.5. The unbudgeted `Tight`
-/// construction is the reference for bit preservation, not a source of expected volumes.
-/// Independently, the cubic's knot polygon encloses [-4,4]^2 and its control hull lies
-/// in [-10.5,10.5]^2. Height 9.5 gives 608 <= V0 <= 4189.5 mm^3. Its control polygon
-/// has length < 80 mm. A round is contained in the width-R tube of the rim; integrating
-/// 2 L s + pi s^2 over 0..R bounds its removal by L R^2 + pi R^3/3 < 21 mm^3.
-/// Thus 587 < V < 4189.5, without taking a volume from a run. Reflection and reversal
-/// preserve these bounds, the corner eligibility and the budget. The neighbouring
-/// tangent cylinder below checks a closed-form volume and that the plain path stays uncounted.
+/// The issue's natural fit spline has an 8.8-degree seam, inside plain tangency but
+/// outside the section's intersection bound. Its chamfer and reflection already build
+/// in the seam tests. The unbudgeted `Tight` construction supplies only the bit comparison.
+/// Independently, Green's theorem gives `A = -integral(y dx)`: for cubic power coefficients,
+/// each term is `-yi*j*xj/(i+j)`. The bore and height give `V0 = 2*(A-pi*r^2)`.
+/// The Bezier control polygons bound the rim's length L. Integrating its planar tube-area
+/// bound `2*L*s + pi*s^2` over `0..d` bounds the chamfer's removal by `L*d^2 + pi*d^3/3`.
+/// Thus `V0-loss <= V < V0`, without a measured volume oracle. Translated controls are below 4;
+/// coefficient absolute sums are at most 27*4 and 54*4 for the derivative. Eight quintic
+/// integrals times height 2, with `gamma(100)` rounding per integral, contribute below 1e-8 mm^3.
+/// The 1e-6 allowance also covers the volume query, as in the existing seam tests.
+/// Reflection and reversal preserve the enclosure, eligibility and budget. The tangent
+/// cylinder below keeps its closed-form volume and uncounted plain path.
 #[test]
 fn a_closed_rim_retry_keeps_its_built_body_bits() {
     use solidcore::blend::fillet_executive::session::{with_closed_rim_joins, ClosedRimJoins};
     all_fixes();
+    let distance = 0.020000000000000004_f64;
     for sign in [1.0, -1.0] {
-        let (body, picked) = closed_budget_rim(sign);
+        let (body, picked, (lower, upper)) = closed_budget_rim(sign, distance);
+        assert!((body.volume(1e-10).unwrap() - upper).abs() < 1e-6);
         let plain = body.copy().unwrap();
         let (first, watched) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
             blend(
                 &plain,
-                Blend::Round,
+                Blend::Chamfer,
                 &[picked],
-                &[0.5],
+                &[distance],
                 &[],
                 Corners::Filled,
             )
@@ -923,9 +980,9 @@ fn a_closed_rim_retry_keeps_its_built_body_bits() {
             solidcore_ops::with_estimated_sizes(|| {
                 blend(
                     &unbudgeted,
-                    Blend::Round,
+                    Blend::Chamfer,
                     &[picked],
-                    &[0.5],
+                    &[distance],
                     &[],
                     Corners::Filled,
                 )
@@ -942,9 +999,9 @@ fn a_closed_rim_retry_keeps_its_built_body_bits() {
         };
         blend_with(
             &body,
-            Blend::Round,
+            Blend::Chamfer,
             &[picked],
-            &[0.5],
+            &[distance],
             &[],
             Corners::Filled,
             options,
@@ -952,7 +1009,10 @@ fn a_closed_rim_retry_keeps_its_built_body_bits() {
         .unwrap();
         assert!(body.check(CheckLevel::All).unwrap().is_valid());
         let volume = body.volume(1e-10).unwrap();
-        assert!((587.0..4189.5).contains(&volume), "{volume}");
+        assert!(
+            volume >= lower - 1e-6 && volume < upper,
+            "sign {sign}: {volume}, enclosure [{lower}, {upper})"
+        );
         assert_eq!(
             volume.to_bits(),
             unbudgeted.volume(1e-10).unwrap().to_bits()
