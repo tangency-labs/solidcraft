@@ -41,10 +41,10 @@ pub fn round_loses_a_feature(code: &ErrorCode) -> bool {
 }
 
 /// What the kernel says it does not build, whatever the size
-/// ([`solidcore::error::ErrorKind::Unsupported`]), told by its kind, never its words.
+/// ([`solidcore_ops::FailureCode::UNSUPPORTED`]), told by its kind, never its words.
 #[must_use]
 pub fn not_supported(code: &ErrorCode) -> bool {
-    code.kind == solidcore::error::ErrorKind::Unsupported.code()
+    code.kind == solidcore_ops::FailureCode::UNSUPPORTED
 }
 
 /// Forgets the last failed call on this thread: before the work whose failure [`code_in`] is

@@ -679,7 +679,7 @@ fn lone_blends_in_turn(
         let Some(&mid) = middles.get(i) else { return Ok(None) };
         steps.push((vec![mid], vec![i]));
     }
-    blends_in_steps(body, edges, &steps, None, step)
+    blends_in_steps(body, edges, &steps, step)
 }
 
 /// The edges picked at `edges` and their middles ([`crate::blend_smlib::picked_middles`]), `None`
@@ -751,19 +751,46 @@ fn inside_blends_first(
         })
         .chain(std::iter::once((rest.iter().filter_map(|&i| middles.get(i).copied()).collect(), rest)))
         .collect();
-    blends_in_steps(body, edges, &steps, Some(&picked), step)
+    blends_in_steps(body, edges, &steps, |out, at, stands_for| {
+        if stands_for.iter().filter_map(|i| picked.get(*i)).any(|e| !first.contains(e)) && !whole_after(&rec, &picked, &middles, &first, out)? {
+            return Err(KernelError::Failed("a round cut another picked edge in two".into()));
+        }
+        step(out, at, stands_for)
+    })
+}
+
+/// Whether the rounds of the edges `first` of `rec` left each other edge of `picked` in one piece
+/// on `out`, the one its middle picks: each end of it that no `first` edge has is still that
+/// piece's end, and a closed edge is still closed. A round may only trim an edge from a corner
+/// they share: one that crosses it further on would leave a piece that nothing picks.
+fn whole_after(rec: &Faces, picked: &[usize], middles: &[Vec3], first: &BTreeSet<usize>, out: &Body) -> Result<bool> {
+    let now = Faces::of(out)?;
+    let tol = (out.size() * 1e-6).max(1e-6);
+    let vertices = |r: &Faces, e: usize| r.rec.edges.get(e).map(|x| x.vertices);
+    for (&e, &mid) in picked.iter().zip(middles).filter(|(e, _)| !first.contains(e)) {
+        let (found, _) = crate::blend_smlib::picked_middles(out, &[mid])?;
+        let (Some(was), Some(is)) = (vertices(rec, e), found.first().and_then(|&n| vertices(&now, n))) else { return Ok(false) };
+        if was[0] == was[1] && is[0] != is[1] {
+            return Ok(false);
+        }
+        let kept = was
+            .iter()
+            .filter(|v| !first.iter().any(|&f| vertices(rec, f).is_some_and(|ends| ends.contains(v))))
+            .all(|&v| rec.point(v).is_some_and(|p| is.iter().any(|&w| now.point(w).is_some_and(|q| (p - q).length() <= tol))));
+        if !kept {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `steps` one after the other, each on the body the one before made: the points it picks its edges
 /// at, and the places in `edges` of the picks they stand for. After the first step the points are
-/// the edges' middles. With `picked`, the edges of `edges`' picks, `Ok(None)` also where an earlier
-/// step left an edge in more than one piece: its middle picks only one of them. `step`, the
-/// result and `Ok(None)` otherwise as for [`lone_blends_in_turn`].
+/// the edges' middles. `step`, the result and `Ok(None)` as for [`lone_blends_in_turn`].
 fn blends_in_steps(
     body: &Body,
     edges: &[Vec3],
     steps: &[(Vec<Vec3>, Vec<usize>)],
-    picked: Option<&[usize]>,
     step: impl Fn(&Body, &[Vec3], &[usize]) -> Result<(Body, Vec<Vec3>)>,
 ) -> Result<Option<(Body, Vec<Vec3>)>> {
     let mut out = body.clone();
@@ -776,17 +803,6 @@ fn blends_in_steps(
         // these are picked by their middles, which an earlier blend must have left on them
         if k > 0 && !at.iter().all(|&mid| crate::blend_smlib::edge_still_at(&out, mid)) {
             return Ok(None);
-        }
-        if let Some(picked) = picked
-            && k > 0
-        {
-            let pieces = |of: usize| {
-                let origin = crate::history::EdgeOrigin::Edge { operand: 0, edge: of };
-                history.as_ref().map(|h| h.edges.iter().filter(|e| e.origins.contains(&origin)).count())
-            };
-            if !stands_for.iter().filter_map(|&i| picked.get(i)).all(|&e| pieces(e) == Some(1)) {
-                return Ok(None);
-            }
         }
         let (next, step_gone) = match step(&out, at, stands_for) {
             Ok(built) => built,

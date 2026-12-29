@@ -86,6 +86,10 @@ impl FailureCode {
     /// compute ([`ErrorKind::CornerEdgesNotComputed`]), for a caller that tells that failure by
     /// its kind.
     pub const CORNER_EDGES_NOT_COMPUTED: u16 = ErrorKind::CornerEdgesNotComputed.code();
+
+    /// The kind of a call the kernel does not support, whatever its sizes
+    /// ([`ErrorKind::Unsupported`]), for a caller that has another way to build it.
+    pub const UNSUPPORTED: u16 = ErrorKind::Unsupported.code();
 }
 
 /// `call · kind · operation`, as a failure signature writes it (`fillet · 108 · blend::…`).

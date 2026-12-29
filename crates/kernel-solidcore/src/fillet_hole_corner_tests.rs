@@ -68,7 +68,7 @@ fn rounds_picked_with_a_corner_over_a_hole_build_as_each_alone() {
 /// by `angle` degrees about the x axis and moved `shift` along y.
 fn bar_with_a_twisted_arm(height: f64, length: f64, angle: f64, shift: f64) -> Body {
     let bar = box_solid(Vec3::ZERO, Vec3::new(20.0, 22.0, height)).unwrap();
-    let (sin, cos) = angle.to_radians().sin_cos();
+    let (sin, cos) = cad_geom::det::sin_cos(angle.to_radians());
     let section = || Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(22.0, 0.0), Vec2::new(22.0, height), Vec2::new(0.0, height)]);
     let near = Plane { origin: Vec3::new(20.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
     let far = Plane { origin: Vec3::new(20.0 + length, shift, 0.0), x: Vec3::new(0.0, cos, sin), y: Vec3::new(0.0, -sin, cos) };
@@ -76,14 +76,17 @@ fn bar_with_a_twisted_arm(height: f64, length: f64, angle: f64, shift: f64) -> B
     boolean(&bar, &arm, BoolOp::Union).unwrap().unwrap()
 }
 
-/// #58's bars: the top edge where the arm starts is an inside one, whose round needs the bar's top
+/// #43867's bars: the top edge where the arm starts is an inside one, whose round needs the bar's top
 /// carried on past its side, and the upright edge below it on the side is an outside one. They
 /// share no face, and SMLib refuses them together at every size. Picked together, in either
 /// order, they give what two fillets give, the inside one first. Alone, each round changes the
-/// volume by its own part of that: the two overlap in less than a hundred-thousandth of a mm3.
+/// volume by its own part of that: the two overlap in less than a hundred-thousandth of a mm3. The
+/// last bar's round is so small that the inside one trims the outside one's edge at the corner.
 #[test]
 fn an_inside_round_carried_on_past_its_face_builds_with_an_outside_one_at_its_corner() {
-    for (height, length, angle, shift, r) in [(2.5, 20.0, 18.23, 2.409, 6.249), (7.0, 8.0, 11.97, 2.32, 0.977), (7.0, 45.0, 24.58, 16.771, 9.143)] {
+    for (height, length, angle, shift, r) in
+        [(2.5, 20.0, 18.23, 2.409, 6.249), (7.0, 8.0, 11.97, 2.32, 0.977), (7.0, 45.0, 24.58, 16.771, 9.143), (7.0, 8.0, 25.96, 23.409, 0.234)]
+    {
         let what = format!("height {height} length {length} angle {angle} shift {shift} r {r}");
         let body = bar_with_a_twisted_arm(height, length, angle, shift);
         let before = measure(&body).unwrap().volume;
