@@ -98,6 +98,7 @@ pub mod offset_ends;
 pub mod opposite_rounds;
 pub mod panel_drill;
 pub mod parted;
+pub mod passing;
 pub mod path;
 pub mod path_corner;
 pub mod placed_copy;
