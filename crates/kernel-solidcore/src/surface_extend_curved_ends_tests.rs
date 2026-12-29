@@ -189,6 +189,23 @@ fn assert_refused(sheet: &Body, pick: Vec3, limit: ExtendLimit) {
     }
 }
 
+/// Refused as the target would cut off a part of the sheet as it was (#43244). That is asked last, of a
+/// sheet whose moved side was cut all along by the target.
+fn assert_cuts_the_sheet(sheet: &Body, pick: Vec3, limit: ExtendLimit) {
+    let e = match extend_surface_noted(sheet, &[pick], &ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0 }) {
+        Err(e) => e.to_string(),
+        Ok((b, _)) => panic!("built, {} in area", measure(&b).unwrap().area),
+    };
+    assert!(e.contains("the target also cuts through another part of the surface, which would be cut off with the extension"), "{e}");
+}
+
+/// The sheet square to the xz plane over the lines through `at`, given in x and z, over y 0…110.
+fn standing(at: &[[f64; 2]]) -> Body {
+    let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    let chain = at.windows(2).map(|w| line(w[0], w[1])).collect();
+    crate::extrude_sheet(&xz, &[chain], -110.0, 0.0).unwrap()
+}
+
 /// The plane z = `at` + `slope` x.
 fn slanted(at: f64, slope: f64) -> SplitTool<'static> {
     SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, at), Vec3::new(-slope, 0.0, 1.0)).unwrap())
@@ -196,30 +213,35 @@ fn slanted(at: f64, slope: f64) -> SplitTool<'static> {
 
 /// The step's side, moved down, ends on the wall over x = 0, which runs from z = 16 down to 10. Up to the
 /// plane z = 8 + 0.6 x no length short of the wall's lower end brings that end onto it: refused, though
-/// it cuts the side off right of there. The plane z = 12 + 0.2 x is reached all along: it adds
-/// ∫ (4 − 0.2 x) ds over x 0…10 and, running on through the sheet, takes off its corner under it,
-/// ∫ (2 + 0.2 x) ds over x −10…0. With s = 20 asin(x / 20) the two parts in 0.2 x are the same, and the
-/// rest is (4 − 2) · 20 asin(1 / 2).
+/// it cuts the side off right of there. The plane z = 12 + 0.2 x is reached all along, but it runs on
+/// through the sheet beside the wall, from 12 there to 10 at x = −10, and would cut off that sheet's
+/// corner under it, ∫ (2 + 0.2 x) ds over x −10…0: refused (#43244). A body over the same line that turns
+/// down along the wall cuts nothing off the sheet, and adds ∫ (4 − 0.2 x) ds over x 0…10. With x = 20 sin t
+/// and ds = 20 dt that is 80 · (π / 6) − 0.2 · 400 (1 − cos(π / 6)).
 #[test]
 fn a_side_that_ends_on_its_neighbour_on_a_cylinder_is_cut_all_along_or_refused() {
     let sheet = cylinder(stepped());
     let pick = on_cylinder(5.0, 16.0);
     assert_refused(&sheet, pick, ExtendLimit::UpTo(&slanted(8.0, 0.6)));
-    let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpTo(&slanted(12.0, 0.2)));
-    assert_gained(&out, &sheet, 40.0 * 0.5_f64.det_asin());
+    assert_cuts_the_sheet(&sheet, pick, ExtendLimit::UpTo(&slanted(12.0, 0.2)));
+    let bent = standing(&[[0.0, 5.0], [0.0, 12.0], [20.0, 16.0]]);
+    let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpToBody(&bent));
+    assert_gained(&out, &sheet, 80.0 * PI / 6.0 - 80.0 * (1.0 - (PI / 6.0).det_cos()));
 }
 
-/// The step's side slanted, z = 16 + `slope` x over x 0…10, extended down up to the plane z = 12: at one end
-/// it ends on the wall over x = 0, at the other the side over x = 10 is carried on, and the plane cuts it all
-/// along. It adds ∫ (4 + `slope` x) ds over x 0…10, and the plane takes 2 off the sheet over x −10…0. With
-/// x = 20 sin t and ds = 20 dt that is 40 · (π / 6) + `slope` · 400 (1 − cos(π / 6)).
+/// The step's side slanted, z = 16 + `slope` x over x 0…10, extended down to z = 12: at one end it ends on
+/// the wall over x = 0, at the other the side over x = 10 is carried on. Up to a body that is level there
+/// and turns down along the wall it is cut all along and adds ∫ (4 + `slope` x) ds over x 0…10. With
+/// x = 20 sin t and ds = 20 dt that is 80 · (π / 6) + `slope` · 400 (1 − cos(π / 6)). The plane z = 12 would
+/// also take the lowest 2 off the sheet over x −10…0, which reaches down to 10: refused (#43244).
 ///
 /// The wall ends at z = 10, 6 below the corner: the moved side runs past its end once it is
 /// 6 cos(atan `slope`) away, and at most 6. At 0.3 that is 5.75, and the plane under the side's far end, 7
 /// below it, needs more than 6.7: no length does both, so it is refused.
 #[test]
-fn a_slanted_side_at_an_inside_corner_of_a_cylinder_extends_up_to_a_plane() {
+fn a_slanted_side_at_an_inside_corner_of_a_cylinder_extends_up_to_a_target() {
     let up_to = slanted(12.0, 0.0);
+    let bent = standing(&[[0.0, 5.0], [0.0, 12.0], [20.0, 12.0]]);
     let step = |slope: f64| {
         let mut outline = stepped();
         outline[2] = line([0.0, 16.0], [10.0, 16.0 + 10.0 * slope]);
@@ -228,9 +250,10 @@ fn a_slanted_side_at_an_inside_corner_of_a_cylinder_extends_up_to_a_plane() {
     };
     for slope in [0.1, -0.1, -0.2] {
         let (sheet, pick) = step(slope);
-        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpTo(&up_to));
-        assert_gained(&out, &sheet, 40.0 * PI / 6.0 + slope * 400.0 * (1.0 - (PI / 6.0).det_cos()));
-        assert!((measure(&out).unwrap().bbox.min.z - 12.0).abs() < 1e-6);
+        assert_cuts_the_sheet(&sheet, pick, ExtendLimit::UpTo(&up_to));
+        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpToBody(&bent));
+        assert_gained(&out, &sheet, 80.0 * PI / 6.0 + slope * 400.0 * (1.0 - (PI / 6.0).det_cos()));
+        assert!((measure(&out).unwrap().bbox.min.z - 10.0).abs() < 1e-6);
     }
     let (sheet, pick) = step(0.3);
     assert_refused(&sheet, pick, ExtendLimit::UpTo(&up_to));
@@ -263,11 +286,25 @@ fn bulged(side: f64) -> (Body, Vec3) {
     (sheet, on_wide(side * 12.0, 5.0 + 40.0 / 3.0))
 }
 
+/// The body over the line z = `at` + `slope` `side` x that turns up along the wall of [`bulged`],
+/// z = 15 − 7 (x − 2) / 24 in x times `side`, where it meets it, at x = c, and runs on past the wall's top.
+/// And the area of the sheet between z = 5 and them: ∫ (z − 5) ds over x −22…c under the wall and over
+/// c…22 under the line. On the cylinder ∫ ds = 100 asin(x / 100) and ∫ x ds = −100 √(100² − x²).
+fn up_along_the_wall(side: f64, at: f64, slope: f64) -> (Body, f64) {
+    let (top, fall) = (15.0 + 7.0 / 12.0, 7.0 / 24.0);
+    let c = (top - at) / (slope + fall);
+    let body = standing(&[[-46.0, 29.0], [c, at + slope * c], [40.0, at + slope * 40.0]].map(|[x, z]| [side * x, z]));
+    let strip = |a: f64, b: f64, x: f64| 100.0 * (a * (x / 100.0).det_asin() - b * (1e4 - x * x).sqrt());
+    let under = |a: f64, b: f64, from: f64, to: f64| strip(a - 5.0, b, to) - strip(a - 5.0, b, from);
+    (body, under(top, -fall, -22.0, c) + under(at, slope, c, 22.0))
+}
+
 /// Moved out, the top of [`bulged`] runs on straight along the cylinder past its end to the wall. Up to
 /// z = 23, over the wall's top, a length that takes the whole curve past the plane leaves the lower part
 /// of the straight piece on the wall, never on the plane: refused, up to the plane, a face on it and a
-/// body. Up to z = 19 it is reached all along, the plane cutting off the wall's top too: the sheet is all
-/// of the cylinder over x −22…22 from z = 5 to 19, 14 · 200 asin(0.22) in area.
+/// body. Up to z = 19 it is reached all along, but the plane or the face's surface also runs through the
+/// sheet under the wall's top, which climbs to 22, and would cut that off: refused (#43244). Up to
+/// a body at z = 19 that turns up along the wall it is built, the wall as it was past the body.
 #[test]
 fn a_curved_side_that_runs_on_to_its_neighbour_on_a_cylinder_is_cut_all_along_or_refused() {
     let level = |z: f64| {
@@ -277,14 +314,16 @@ fn a_curved_side_that_runs_on_to_its_neighbour_on_a_cylinder_is_cut_all_along_or
     };
     let (over, under) = (level(23.0), level(19.0));
     let face = |body| SplitTool::Face { body, face: 0 };
-    for (sheet, pick) in [bulged(1.0), bulged(-1.0)] {
+    for side in [1.0, -1.0] {
+        let (sheet, pick) = bulged(side);
         for limit in [ExtendLimit::UpTo(&slanted(23.0, 0.0)), ExtendLimit::UpTo(&face(&over)), ExtendLimit::UpToBody(&over)] {
             assert_refused(&sheet, pick, limit);
         }
         for limit in [ExtendLimit::UpTo(&slanted(19.0, 0.0)), ExtendLimit::UpTo(&face(&under))] {
-            let out = extended(&sheet, &[pick], ExtendMode::Natural, limit);
-            let (got, want) = (measure(&out).unwrap().area, 2800.0 * 0.22_f64.det_asin());
-            assert!((got - want).abs() < 1e-3 * want, "{got}, not {want}");
+            assert_cuts_the_sheet(&sheet, pick, limit);
         }
+        let (bent, want) = up_along_the_wall(side, 19.0, 0.0);
+        let got = measure(&extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpToBody(&bent))).unwrap().area;
+        assert!((got - want).abs() < 1e-3 * want, "{got}, not {want}");
     }
 }
