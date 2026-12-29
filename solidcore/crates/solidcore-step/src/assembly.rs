@@ -621,6 +621,9 @@ impl<'t> Assembly<'t> {
     /// take most of such a read where many edges lie on spline faces (#40448). The gap found is
     /// covered with the margin of any edge the kernel does not prove, so a pcurve that strays
     /// from its edge only between two samples keeps a tolerance that does not hold it (#17740).
+    /// Only that proof is left out: a spline face of one loop of three or four edges along its
+    /// patch's sides still has those edges' distance from the sides proved, before its pcurves
+    /// are made.
     pub fn edge_gaps_at_samples(mut self) -> Self {
         self.edge_gap_proof = false;
         self
