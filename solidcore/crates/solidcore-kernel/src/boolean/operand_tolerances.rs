@@ -25,8 +25,8 @@ use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, contact_tol_3d, size_estimate_to_zone_tol_3d,
-    zone_reach_3d, GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO, UNINIT_TOL, USE_DEFAULT,
-    ZONE_TOL_3D,
+    xsect_tol_3d, zone_reach_3d, SmallTopoType, GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO,
+    UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
@@ -507,6 +507,7 @@ fn cylinder_radius(body: &Brep, f: FaceId) -> Result<Option<f64>> {
 /// is that one beside a wall that comes nearer or falls away.
 fn distinct_smooth_circles(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
+    let sideways = xsect_tol_3d(k, SmallTopoType::NormalSize);
     for (body, other) in [(a, b), (b, a)] {
         let circles = smooth_circles(k, body)?;
         if circles.is_empty() {
@@ -521,11 +522,13 @@ fn distinct_smooth_circles(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
             for &(f, cylinder) in &walls {
                 k.check_cancelled(OP_SMOOTH_CIRCLES)?;
                 if circle.end {
-                    // a cheap look first, at twice what is asked below: a part can have many holes
+                    // A cheap look first: a part can have many holes. It passes all that can pass
+                    // below, where the two axes' offset is taken off the gap: that is at most
+                    // `sideways`, or the wall is not taken for coaxial.
                     let near = |radius: f64| -> Result<bool> {
                         let tolerance = circle.tolerance + other.face(f)?.tolerance;
                         let reach = zone_reach_3d(tolerance, circle.radius + radius);
-                        Ok((radius - circle.radius).abs() <= 2.0 * reach)
+                        Ok((radius - circle.radius).abs() <= 2.0 * (reach + sideways))
                     };
                     if !cylinder.map_or(Ok(false), near)? {
                         continue;
