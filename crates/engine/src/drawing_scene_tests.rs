@@ -54,6 +54,8 @@ pub(crate) fn front_and_top() -> (Session, u64, [u64; 2]) {
 /// has. No other view goes out of date with it, as one can by a change to the model or to a parent view.
 pub(crate) fn out_of_date(s: &mut Session, view: u64) {
     s.drawing_scenes.views.get_mut(&view).unwrap().view.view.rotation += 1.0;
+    // The sheet's last answer, handed on while nothing is drawn, was made before this.
+    s.drawing_scenes.last = None;
 }
 
 /// Makes view `view` one the sheet can't draw yet: shaded, in a position of its own (a joint the
