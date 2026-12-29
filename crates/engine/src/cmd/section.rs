@@ -929,7 +929,7 @@ fn attachment(s: &Session, p: &mut Value) -> Result<Box<SectionAttachment>> {
         Some(e) => {
             // Refused for what it is, before the unit is looked at.
             length(s, p, "offset", cmd)?;
-            crate::section_attachment::kept_offset(&s.doc, &e).ok_or_else(|| {
+            crate::section_attachment::kept_length(&s.doc, &e).ok_or_else(|| {
                 let unit = solidcraft_doc::expr::length_unit_or_mm(&s.doc.units);
                 bad(cmd, format!("offset: write the unit of each length in `{e}`, as in `1 {unit}`"))
             })?

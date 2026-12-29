@@ -6750,7 +6750,7 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
         run(&mut old, "inspect.section.show", json!({"section": "S"}));
         at(&old, first, &format!("an old {offset}"));
         // Typed again as the dialog shows it, it is where it was.
-        assert_eq!(old.section_offset_text(offset), typed);
+        assert_eq!(old.kept_length_text(offset, "mm"), typed);
         run(&mut old, "inspect.section", follow(typed));
         at(&old, first, &format!("an old {offset} saved again"));
         run(&mut old, "parameters.change", json!({"name": "p", "expression": "1/2"}));

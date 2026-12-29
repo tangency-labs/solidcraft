@@ -82,10 +82,10 @@ fn with_unit(doc: &Document, e: &str, unit: &str, scale: f64) -> Option<String> 
     [(1.137, 0.271), (7.3, 5.1), (-2.3, -3.7)].into_iter().all(|(by, plus)| lasts(by, plus)).then_some(text)
 }
 
-/// The offset `e` typed in this design as a followed section keeps it. Every rebuild reads it with
-/// its bare numbers in mm, so a design in another unit keeps it with that unit written in. `None`:
-/// the unit can't be written ([`with_unit`]).
-pub(crate) fn kept_offset(doc: &Document, e: &str) -> Option<String> {
+/// The length `e` typed in this design as a followed section keeps its offset and a sketch pattern
+/// its spacings. Every rebuild reads it with its bare numbers in mm, so a design in another unit
+/// keeps it with that unit written in. `None`: the unit can't be written ([`with_unit`]).
+pub(crate) fn kept_length(doc: &Document, e: &str) -> Option<String> {
     use solidcraft_doc::expr;
     let typed = doc.with_design_unit(e, Kind::Length);
     let unit = expr::length_unit_or_mm(&doc.units);
@@ -94,13 +94,17 @@ pub(crate) fn kept_offset(doc: &Document, e: &str) -> Option<String> {
 }
 
 impl Session {
-    /// The offset a followed section keeps, to be typed again: one saved without a unit is in mm,
-    /// which a design in another unit has to be told.
-    pub fn section_offset_text(&self, kept: &str) -> String {
-        if solidcraft_doc::expr::length_unit_or_mm(&self.doc.units) == "mm" {
+    /// A length kept by a followed section or a sketch pattern, to be typed again: one saved without
+    /// a unit is in `unit` (mm, or the unit of the parameter that holds it), which a design in
+    /// another unit has to be told.
+    pub fn kept_length_text(&self, kept: &str, unit: &str) -> String {
+        use solidcraft_doc::expr;
+        let unit = expr::length_unit_or_mm(unit);
+        if expr::length_unit_or_mm(&self.doc.units) == unit {
             return kept.to_string();
         }
-        with_unit(&self.doc, kept, "mm", 1.0).unwrap_or_else(|| kept.to_string())
+        let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+        with_unit(&self.doc, kept, unit, scale).unwrap_or_else(|| kept.to_string())
     }
 
     pub fn saved_section_plane(&self, saved: u64, plane: u64) -> Option<&SavedSectionPlane> {
