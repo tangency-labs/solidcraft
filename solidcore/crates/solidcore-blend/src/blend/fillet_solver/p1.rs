@@ -743,6 +743,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
     /// round's exact conic between faces that bend in the section is built only from those.
     pub chamfer_on_curves: bool,
+    /// The exact section's requested contacts on the crossing opposite the edge's local one,
+    /// in support order: along each face's tangent
+    /// into the face and square to it towards the other face. These identify the intended
+    /// offset-intersection component even where it is farther from the picked edge.
+    pub(crate) chamfer_section_feet: Option<[[f64; 2]; 2]>,
     /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
     /// where its chain's edges between planes have another. Where that face is flat under the
     /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
@@ -775,6 +780,10 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// Not upstream (tangency-labs/solidcraft#41907): where the next solve of a rail's end on a
+    /// side edge (`rail_edgeuse_intersect`) starts on the other rail's surface, instead of where
+    /// the guess on the side edge drops onto it.
+    pub(crate) other_rail_start: Option<Point2>,
     /// Smooth seams, by rail, when a pair of contact stations reversed order.
     pub(crate) crossed_seams: Option<[EdgeId; 2]>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
@@ -978,6 +987,7 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            other_rail_start: None,
             crossed_seams: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
@@ -985,6 +995,7 @@ impl FilletSolver {
             end_plans: [None, None],
             chamfer: None,
             chamfer_on_curves: false,
+            chamfer_section_feet: None,
             chamfer_keeps_own_offset: false,
             station_weights: [1.0, 1.0],
             station_rates: None,

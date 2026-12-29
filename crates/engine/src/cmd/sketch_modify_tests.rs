@@ -4828,6 +4828,38 @@ fn text_extrudes_with_its_counters_and_beside_other_curves() {
     near(&body_volumes(&mut s), &[2.0 * 47.4584]);
 }
 
+/// Deleting one line of a letter breaks the text into plain curves, and a feature that took every
+/// profile no longer fills the letter's hole (an O becomes a disc): it takes the default pick
+/// instead, which leaves a loop inside another open whatever drew it.
+#[test]
+fn deleting_part_of_a_text_keeps_its_letters_holes_in_an_extrude() {
+    // A text is drawn as one body per letter; the O carries its hole as a counter. Deleting one
+    // line of the H makes the text plain curves; the O must keep its hole, so its volume is its
+    // hole-out area times 3 mm, not a solid disc of its full outer area.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.text", json!({"text": "HOLE", "at": [0, 0], "height": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 3}));
+    let before = body_volumes(&mut s);
+    assert_eq!(before.len(), 4, "one body per letter: {before:?}");
+
+    // Reopen the text's sketch, delete one line of the H, and finish: the O keeps its hole.
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    let line = {
+        let sk = sketch(&s);
+        let h = sk.links.iter().find(|l| matches!(&l.source, solidcraft_sketch::LinkSource::Text { .. })).map(|l| l.id.clone()).unwrap();
+        sk.curves[sk.link_curves(&h)[0]].id.clone()
+    };
+    run(&mut s, "sketch.delete", json!({"entities": [line]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let after = body_volumes(&mut s);
+    // The O (outer 83.3133 mm², hole 47.4584 mm², at capital height 10) keeps its hole: its body
+    // is the hole-out area x 3, not the solid disc it would be if every profile filled the hole.
+    let o = (83.3133 - 47.4584) * 3.0;
+    assert!(after.iter().any(|v| (v - o).abs() < 0.02), "the O keeps its hole: {after:?}");
+}
+
 #[test]
 fn text_embossed_or_debossed_leaves_its_counters_alone() {
     // A 40 x 30 x 5 plate (6000 mm³) with 10 mm tall text raised from, or cut 1 mm into, its top. Only the letters
@@ -9363,6 +9395,104 @@ fn a_mirrored_ellipse_follows_the_minor_radius_of_its_source() {
     let sk = sketch(&s);
     let centre = |id: &str| sk.point(sk.resolve_point(&format!("{id}.center")).unwrap()).unwrap();
     assert!(centre(&copy).dist(Vec2::new(-20.0, 10.0)) < 1e-6, "still mirrored: {:?}", centre(&copy));
+}
+
+#[test]
+fn dragging_a_mirrored_conic_reshapes_both_sides_alike() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let source = sketch(&s).curves[0].id.clone();
+    let copy = run(&mut s, "sketch.mirror", json!({"entities": [source.clone()], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+    let rho = |s: &Session, id: &str| match sketch(s).curves[sketch(s).curve_index(id).unwrap()].kind {
+        CurveKind::Conic { rho, .. } => rho,
+        _ => panic!("{id} is not a conic"),
+    };
+    // At x = 20 the curve's middle is at height 20 * rho.
+    for (grabbed, x, to) in [(&source, 20.0, 14.0), (&copy, -20.0, 6.0)] {
+        let from = 20.0 * rho(&s, grabbed);
+        run(&mut s, "sketch.drag", json!({"entity": grabbed, "from": [x, from], "to": [x, to]}));
+        assert!((rho(&s, grabbed) - to / 20.0).abs() < 1e-6, "{grabbed}: {}", rho(&s, grabbed));
+        assert!((rho(&s, &source) - rho(&s, &copy)).abs() < 1e-9, "mirrored: {} {}", rho(&s, &source), rho(&s, &copy));
+    }
+}
+
+/// The copy of a conic that is fixed or projected keeps its shape too: a drag moves neither.
+#[test]
+fn dragging_the_copy_of_a_locked_conic_reshapes_neither() {
+    let conic = json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false});
+    let mut fixed = new_sketch();
+    run(&mut fixed, "sketch.conic", conic.clone());
+    let source = sketch(&fixed).curves[0].id.clone();
+    run(&mut fixed, "sketch.constraint.fix", json!({"entity": source, "fixed": true}));
+    let mut projected = new_sketch();
+    run(&mut projected, "sketch.conic", conic);
+    let source = sketch(&projected).curves[0].id.clone();
+    run(&mut projected, "sketch.finish", json!({}));
+    run(&mut projected, "sketch.create", json!({"plane": "XY", "offset": 5}));
+    run(&mut projected, "sketch.project", json!({"refs": [{"sketch": 1, "curve": source}]}));
+    for (case, mut s) in [("fixed", fixed), ("projected", projected)] {
+        run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+        let source = sketch(&s).curves[0].id.clone();
+        let copy = run(&mut s, "sketch.mirror", json!({"entities": [source], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.drag", json!({"entity": copy, "from": [-20, 10], "to": [-20, 6]}));
+        for id in [&source, &copy] {
+            let CurveKind::Conic { rho, .. } = sketch(&s).curves[sketch(&s).curve_index(id).unwrap()].kind else {
+                panic!("{case}: {id} is not a conic")
+            };
+            assert!((rho - 0.5).abs() < 1e-9, "{case}: {id} has {rho}");
+        }
+    }
+}
+
+/// Drags the middle of a conic (chord on y = 0, apex at height 20) from `rho` `from` to `to`.
+fn drag_rho(s: &mut Session, id: &str, x: f64, from: f64, to: f64) {
+    run(s, "sketch.drag", json!({"entity": id, "from": [x, 20.0 * from], "to": [x, 20.0 * to]}));
+}
+
+fn rhos(s: &Session, ids: &[&str]) -> Vec<f64> {
+    let sk = sketch(s);
+    let rho = |id: &&str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+        CurveKind::Conic { rho, .. } => (rho * 1e6).round() / 1e6,
+        _ => panic!("{id} is not a conic"),
+    };
+    ids.iter().map(rho).collect()
+}
+
+/// Two conics on the same points are no images of each other, whatever else is mirrored.
+#[test]
+fn dragging_one_of_two_conics_on_the_same_points_leaves_the_other() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    let sk = sketch(&s);
+    let CurveKind::Conic { a, b, apex, .. } = sk.curves[0].kind else { panic!("a conic") };
+    let id = |p: usize| sk.points[p].id.clone();
+    run(&mut s, "sketch.conic", json!({"start": id(a), "apex": id(apex), "end": id(b), "rho": 0.3, "connect": false}));
+    let ids: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 20], "radius": 3}));
+    let circle = sketch(&s).curves.last().unwrap().id.clone();
+    run(&mut s, "sketch.mirror", json!({"entities": [circle], "line": "ax"}));
+    drag_rho(&mut s, &ids[0], 20.0, 0.5, 0.7);
+    assert_eq!(rhos(&s, &[&ids[0], &ids[1]]), [0.7, 0.3]);
+}
+
+/// A pattern's copy has its seed's shape, so neither it nor its mirror image is reshaped alone.
+#[test]
+fn dragging_a_patterned_conic_keeps_its_mirror_image_alike() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 20], "end": [30, 0], "rho": 0.5, "connect": false}));
+    let seed = sketch(&s).curves[0].id.clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 2, "spacing": 40}));
+    let copy = sketch(&s).patterns[0].instances[0].curves[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    let image = run(&mut s, "sketch.mirror", json!({"entities": [copy], "line": "ax"}))["curves"][0].as_str().unwrap().to_string();
+    drag_rho(&mut s, &copy, 60.0, 0.5, 0.7);
+    let first = rhos(&s, &[&seed, &copy, &image]);
+    let at = first[2];
+    drag_rho(&mut s, &image, -60.0, at, 0.3);
+    assert_eq!(first, [0.5; 3]);
+    assert_eq!(rhos(&s, &[&seed, &copy, &image]), [0.5; 3]);
 }
 
 /// #24228: a curve listed twice is mirrored once, and each copy is tied to its own source. The
