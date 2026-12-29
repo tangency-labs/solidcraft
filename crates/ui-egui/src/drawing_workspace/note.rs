@@ -189,7 +189,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
             Ok(_) => {
                 close_panel(app);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, "drawing.note.edit", &error),
         }
     }
 }
@@ -224,7 +224,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: crate::d
             Ok(_) => {
                 close_panel(app);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, "drawing.note.add", &error),
         }
     }
 }
