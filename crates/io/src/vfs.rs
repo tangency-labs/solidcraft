@@ -443,7 +443,7 @@ pub fn outside_scope(error: &Error) -> bool {
         && ["agent", "plugin"].iter().any(|who| text.contains(&format!("outside the folders this {who} may use")))
 }
 
-/// A resolved folder as a person writes it: without the `\\\\?\\` Windows puts before a drive.
+/// A resolved folder as a person writes it: without the `\\?\` Windows puts before a drive.
 fn plain(folder: &std::path::Path) -> String {
     let text = folder.display().to_string();
     match text.strip_prefix(r"\\?\") {
@@ -3010,6 +3010,7 @@ mod tests {
             follow_open_design: false,
             read_only: Vec::new(),
             assistant: false,
+            plugin: false,
         };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
