@@ -2439,6 +2439,9 @@ pub struct RecoveryDiscardParams {
 pub struct RecoveryDiscardResult {
     /// The ids deleted.
     pub discarded: Vec<String>,
+    /// The ids that are deleted once the batch this is a step of stands. One taken back keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_batch: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

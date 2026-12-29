@@ -556,17 +556,17 @@ fn normals(m: &Mesh, nf: usize) -> Vec<Vec<Vec3>> {
     per
 }
 
-/// Triangle centroids spread over each face: face → points.
-fn samples(m: &Mesh, nf: usize) -> Vec<Vec<Vec3>> {
+/// Triangle centroids (with unit normals) spread over each face: face → samples.
+fn samples(m: &Mesh, nf: usize) -> Vec<Vec<(Vec3, Option<Vec3>)>> {
     samples_up_to(m, nf, SAMPLES)
 }
 
 /// [`samples`] with up to `most` points per face.
-fn samples_up_to(m: &Mesh, nf: usize, most: usize) -> Vec<Vec<Vec3>> {
-    let mut per: Vec<Vec<Vec3>> = vec![Vec::new(); nf];
+fn samples_up_to(m: &Mesh, nf: usize, most: usize) -> Vec<Vec<(Vec3, Option<Vec3>)>> {
+    let mut per: Vec<Vec<(Vec3, Option<Vec3>)>> = vec![Vec::new(); nf];
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         if let (Some(v), Some([a, b, c])) = (per.get_mut(*f as usize), m.tri(t)) {
-            v.push((a + b + c) * (1.0 / 3.0));
+            v.push(((a + b + c) * (1.0 / 3.0), cad_geom::retained_triangle::triangle_unit_normal([a, b, c])));
         }
     }
     per.into_iter()
@@ -636,22 +636,50 @@ impl FaceIndex {
 
     /// The face a point lies on (within `tol`) and its distance to the point.
     fn face_and_dist_at(&self, p: Vec3, tol: f64) -> Option<(f64, usize)> {
-        let mut best: Option<(f64, usize)> = None;
+        self.face_and_dist_at_with_normal(p, None, tol)
+    }
+
+    /// The face a point lies on (within `tol`) and its distance to the point, preferring a face
+    /// whose triangle normal agrees with `normal` when candidates tie within coplanar tolerance
+    /// (for example back-to-back zero-width sheet-metal tear-relief walls).
+    fn face_and_dist_at_with_normal(&self, p: Vec3, normal: Option<Vec3>, tol: f64) -> Option<(f64, usize)> {
+        let tie_tol = (tol * 1e-4).max(1e-9);
+        let mut best_any: Option<(f64, usize)> = None;
+        let mut best_aligned: Option<(f64, usize)> = None;
         for (i, (bounds, tris)) in self.faces.iter().enumerate() {
             if !bounds.inflated(tol).contains(p) {
                 continue;
             }
-            let d = tris.iter().map(|[a, b, c]| closest(p, *a, *b, *c).dist(p)).fold(f64::MAX, f64::min);
-            if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, i));
+            for tri in tris {
+                let d = closest(p, tri[0], tri[1], tri[2]).dist(p);
+                if d > tol {
+                    continue;
+                }
+                if best_any.is_none_or(|(bd, _)| d < bd) {
+                    best_any = Some((d, i));
+                }
+                if let Some(n) = normal
+                    && cad_geom::retained_triangle::triangle_unit_normal(*tri).is_some_and(|tn| cad_geom::facing::normals_agree(tn, n, 0.5))
+                    && best_aligned.is_none_or(|(bd, _)| d < bd)
+                {
+                    best_aligned = Some((d, i));
+                }
             }
         }
-        best
+        match (best_aligned, best_any) {
+            (Some((da, ia)), Some((d, _))) if da <= d + tie_tol => Some((da, ia)),
+            (_, any) => any,
+        }
     }
 
     /// The face a point lies on (within `tol`).
     fn face_at(&self, p: Vec3, tol: f64) -> Option<usize> {
         self.face_and_dist_at(p, tol).map(|(_, i)| i)
+    }
+
+    /// The face a point lies on (within `tol`), breaking near-ties using `normal`.
+    fn face_at_with_normal(&self, p: Vec3, normal: Option<Vec3>, tol: f64) -> Option<usize> {
+        self.face_and_dist_at_with_normal(p, normal, tol).map(|(_, i)| i)
     }
 }
 
@@ -1257,7 +1285,9 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
     let m = b.mesh();
     let size = b.body.size().max(1e-6);
     let tol = (size * 1e-4).max(1e-6);
-    let pts = samples(&m, nf);
+    let sample_pairs = samples(&m, nf);
+    let pts: Vec<Vec<Vec3>> = sample_pairs.iter().map(|v| v.iter().map(|&(p, _)| p).collect()).collect();
+    let sample_ns: Vec<Vec<Option<Vec3>>> = sample_pairs.iter().map(|v| v.iter().map(|&(_, n)| n).collect()).collect();
     let bb = m.bounds();
     // Inputs that overlap this body.
     let overlaps = |x: &ModelBody| {
@@ -1296,7 +1326,7 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
         .collect();
     let fid = o.feature.id;
     let ns = normals(&m, nf);
-    let mut names: Vec<Option<String>> = pts.iter().map(|ps| vote(ps, &inputs, tol, None)).collect();
+    let mut names: Vec<Option<String>> = pts.iter().zip(&sample_ns).map(|(ps, sns)| vote_with_normals(ps, sns, &inputs, tol, None)).collect();
     // A pattern or mirror copy: its faces lie on its source's faces moved by one instance.
     let found = names.iter().filter(|n| n.is_some()).count();
     if !o.mats.is_empty() && found * 2 < nf.max(1) {
@@ -1315,6 +1345,9 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             names = got.into_iter().map(|n| n.map(|n| format!("{n}@F{fid}.{}", k + 1))).collect();
         }
     }
+    if matches!(o.feature.kind, FeatureKind::SurfaceMatch { keep_other_faces: true, .. }) {
+        name_matched_sheet(b, o, named, &mut names);
+    }
     // A feature that built a tool and reported no history. Two meshes of one curved face are only
     // as close as their chord tolerances, which follow the body's size: a tool that makes the body
     // bigger divides its round walls differently, and those walls miss their own faces at `tol`.
@@ -1323,8 +1356,8 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
         let chord = b.display_tol() + inputs.iter().map(|(x, _, _)| x.display_tol()).fold(0.0, f64::max);
         for (fi, name) in names.iter_mut().enumerate().filter(|(_, name)| name.is_none()) {
             let curved = ns.get(fi).is_some_and(|n| n.windows(2).any(|w| w[0].cross(w[1]).len() > 1e-6));
-            if curved && let Some(ps) = pts.get(fi) {
-                *name = vote(ps, &inputs, chord, None);
+            if curved && let (Some(ps), Some(sns)) = (pts.get(fi), sample_ns.get(fi)) {
+                *name = vote_with_normals(ps, sns, &inputs, chord, None);
             }
         }
     }
@@ -1373,6 +1406,32 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
         })
         .collect();
     names
+}
+
+/// The faces of a sheet Match Surface kept beside the face it rebuilt, by the match's history: each
+/// has the name it had. The rebuilt face, where it lies on no face of the model before (a curved one
+/// with another end), is `F<match>:face:0`, as it is where the match gives that face alone: a feature
+/// saved on it so still finds it once the match keeps the others, wherever it comes among them.
+/// Without a history that tells the one rebuilt face the names stay as geometry gave them.
+fn name_matched_sheet(b: &ModelBody, o: &NamingOrigin, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>, names: &mut [Option<String>]) {
+    use solidcraft_kernel::history::{Change, FaceOrigin};
+    let (Some(input), Some(history)) = (o.before.body(&b.name), b.body.history()) else { return };
+    let rebuilt = history.faces.iter().filter(|f| f.change == Change::Modified).count();
+    if history.faces.len() != names.len() || rebuilt != 1 {
+        return;
+    }
+    let had = named(input);
+    for (name, face) in names.iter_mut().zip(&history.faces) {
+        match (face.change, face.origins.as_slice()) {
+            (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) => {
+                if let Some(n) = had.get(*face) {
+                    *name = Some(strip_piece(n).to_string());
+                }
+            }
+            (Change::Modified, _) if name.is_none() => *name = Some(format!("F{}:face:0", o.feature.id)),
+            _ => {}
+        }
+    }
 }
 
 /// The input face a face looks back at through the material (along minus its normal): the
@@ -1431,14 +1490,26 @@ pub(crate) fn ray_hit(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64
 /// The input face most of a face's sample points lie on (mapped by `map` first), if it holds
 /// at least half of them.
 fn vote(ps: &[Vec3], inputs: &[(&ModelBody, FaceIndex, Arc<Vec<String>>)], tol: f64, map: Option<&crate::Mat>) -> Option<String> {
+    vote_with_normals(ps, &[], inputs, tol, map)
+}
+
+/// [`vote`] with each sample's unit normal (`sample_ns`, empty when unavailable) used only to break
+/// near-ties between coplanar faces (such as opposite-facing walls of a zero-width tear relief).
+fn vote_with_normals(
+    ps: &[Vec3],
+    sample_ns: &[Option<Vec3>],
+    inputs: &[(&ModelBody, FaceIndex, Arc<Vec<String>>)],
+    tol: f64,
+    map: Option<&crate::Mat>,
+) -> Option<String> {
     let mut votes: Vec<(String, usize)> = Vec::new();
-    for p in ps {
-        let p = match map {
-            Some(m) => crate::apply_point(m, *p),
-            None => *p,
+    for (k, p) in ps.iter().enumerate() {
+        let (p, n) = match map {
+            Some(m) => (crate::apply_point(m, *p), None),
+            None => (*p, sample_ns.get(k).copied().flatten()),
         };
         for (_, idx, nm) in inputs {
-            if let Some(f) = idx.face_at(p, tol)
+            if let Some(f) = idx.face_at_with_normal(p, n, tol)
                 && let Some(n) = nm.get(f)
             {
                 // A later operation may merge several pieces of the same input face.
@@ -2771,6 +2842,41 @@ mod tests {
         let inputs = [(&body, FaceIndex::new(&mesh, 3), distinct)];
         assert_eq!(vote(&points, &inputs, 1e-8, None), None);
         assert_eq!(vote(&points[..2], &inputs, 1e-8, None), None, "equal different-source votes must not pick a lexicographic winner");
+    }
+
+    #[test]
+    fn vote_breaks_coplanar_opposite_normal_ties_and_keeps_sole_opposite_hit() {
+        let body = ModelBody::new("Input".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap(), 1);
+        let mut mesh = Mesh::default();
+        // Face 0 faces +X, face 1 lies in the exact same x = 0 plane facing -X (as across a
+        // zero-width tear relief).
+        mesh.positions.extend([
+            Vec3::new(0., 0., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(0., 0., 1.),
+            Vec3::new(0., 0., 0.),
+            Vec3::new(0., 0., 1.),
+            Vec3::new(0., 1., 0.),
+        ]);
+        mesh.triangles.push([0, 1, 2]);
+        mesh.tri_face.push(0);
+        mesh.triangles.push([3, 4, 5]);
+        mesh.tri_face.push(1);
+        let names = Arc::new(vec!["F7:bend.end0".into(), "F2:far:l2".into()]);
+        let inputs = [(&body, FaceIndex::new(&mesh, 2), names)];
+        let pts = [Vec3::new(0., 0.25, 0.25), Vec3::new(0., 0.2, 0.3)];
+        let neg_x = [Some(Vec3::new(-1., 0., 0.)), Some(Vec3::new(-1., 0., 0.))];
+        let pos_x = [Some(Vec3::new(1., 0., 0.)), Some(Vec3::new(1., 0., 0.))];
+        // Even with +X listed first, -X sample normals match F2:far:l2.
+        assert_eq!(vote_with_normals(&pts, &neg_x, &inputs, 1e-4, None).as_deref(), Some("F2:far:l2"));
+        assert_eq!(vote_with_normals(&pts, &pos_x, &inputs, 1e-4, None).as_deref(), Some("F7:bend.end0"));
+        // A sole opposite-facing hit (such as a cut tool wall) still matches.
+        let mut sole = Mesh::default();
+        sole.positions.extend([Vec3::new(0., 0., 0.), Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)]);
+        sole.triangles.push([0, 1, 2]);
+        sole.tri_face.push(0);
+        let sole_inputs = [(&body, FaceIndex::new(&sole, 1), Arc::new(vec!["F3:tool".into()]))];
+        assert_eq!(vote_with_normals(&pts, &neg_x, &sole_inputs, 1e-4, None).as_deref(), Some("F3:tool"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

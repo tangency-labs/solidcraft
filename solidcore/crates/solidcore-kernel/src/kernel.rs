@@ -466,6 +466,7 @@ pub struct ContactReadings {
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
     grazes: Grazes,
+    meetings: Meetings,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
 }
@@ -517,6 +518,47 @@ impl Grazes {
     #[must_use]
     pub fn kept_apart(&self) -> bool {
         self.kept_apart.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether the march along a crossing curve goes on over a point where another branch of the
+/// crossing meets its own (not upstream, tangency-labs/solidcraft#41868), or takes that point, as it
+/// does by default, for a step onto the branch beside it and comes to it in ever smaller steps
+/// (`TangentTracer::march`). Either can be the way that builds: the many points of the small steps
+/// can bend the curve, and some shells close only with them. So a shell that is refused after some
+/// march turned aside so is made again with the marches going on. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+pub struct Meetings {
+    stepped_over: bool,
+    turned_aside: Arc<AtomicBool>,
+}
+
+impl Meetings {
+    /// The march goes on over such a point.
+    #[must_use]
+    pub fn stepped_over() -> Self {
+        Self {
+            stepped_over: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::stepped_over`].
+    #[must_use]
+    pub const fn are_stepped_over(&self) -> bool {
+        self.stepped_over
+    }
+
+    /// Notes that a march turned aside at such a point.
+    pub fn note_turned_aside(&self) {
+        self.turned_aside.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a march turned aside at such a point.
+    #[must_use]
+    pub fn turned_aside(&self) -> bool {
+        self.turned_aside.load(Ordering::Relaxed)
     }
 }
 
@@ -768,6 +810,19 @@ impl ContactReadings {
     /// How an edge's two crossings of a face it grazes are held.
     pub(crate) const fn grazes(&self) -> &Grazes {
         &self.grazes
+    }
+
+    /// These readings, with the marches over points where two branches meet as `meetings` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_meetings(self, meetings: Meetings) -> Self {
+        Self { meetings, ..self }
+    }
+
+    /// How the marches take points where two branches meet.
+    #[must_use]
+    pub const fn meetings(&self) -> &Meetings {
+        &self.meetings
     }
 
     /// What these do with the crossings a curve's solve left out.

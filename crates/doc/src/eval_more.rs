@@ -4729,7 +4729,11 @@ struct ExtrudeCut {
 /// The sketch plane, regions and text of `f`'s extrude; None for any other feature, a tapered
 /// extrude or a missing sketch.
 fn extrude_cut(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<ExtrudeCut>> {
-    let FeatureKind::Extrude { sketch, profiles, operation, extent, .. } = &f.kind else { return Ok(None) };
+    let FeatureKind::Extrude { sketch, profiles, operation, extent, thin, .. } = &f.kind else { return Ok(None) };
+    // A thin extrude's wall follows open curves, which have no closed profile to read here: the generic path takes it.
+    if thin.is_some() {
+        return Ok(None);
+    }
     if extent.taper.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.is_some_and(|t| t != 0.0)
         || extent.taper2.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.is_some_and(|t| t != 0.0)
     {
@@ -5234,8 +5238,8 @@ pub(super) fn surface_sheet_join(
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
-    let FeatureKind::Extrude { sketch, profiles, extent, .. } = &f.kind else { return Ok(Vec::new()) };
-    if extent.taper.is_some() || extent.taper2.is_some() {
+    let FeatureKind::Extrude { sketch, profiles, extent, thin, .. } = &f.kind else { return Ok(Vec::new()) };
+    if extent.taper.is_some() || extent.taper2.is_some() || thin.is_some() {
         return Ok(Vec::new());
     }
     let Some(c) = constructor else { return Ok(Vec::new()) };
@@ -5460,7 +5464,10 @@ const MAX_LABELS: usize = 1000;
 /// distance from the profile's lines and arcs (other curves are not read here). "Through it" is
 /// within the model's linear resolution, `LINEAR_TOL` (10⁻⁶ mm).
 pub(super) fn surface_corner_graze_refused(f: &Feature, st: &ModelState, targets: &[String], c: &ExtrudeConstructor) -> Result<()> {
-    let FeatureKind::Extrude { sketch, profiles, .. } = &f.kind else { return Ok(()) };
+    let FeatureKind::Extrude { sketch, profiles, thin, .. } = &f.kind else { return Ok(()) };
+    if thin.is_some() {
+        return Ok(());
+    }
     let Some(ss) = st.sketch(sketch.0) else { return Ok(()) };
     if c.plane != ss.plane {
         return Ok(());
