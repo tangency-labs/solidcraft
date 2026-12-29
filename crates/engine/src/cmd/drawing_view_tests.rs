@@ -7723,6 +7723,36 @@ fn a_view_of_a_row_that_sets_a_threads_clearance_draws_symbols() {
     assert!(limits.len() == 1 && roots.len() == 2 && roots.iter().all(|l| (l - 3.0).abs() < 1e-6), "{threads:?}");
 }
 
+/// #30710: names of a cut thread's inputs mean the same input in the copy: a row that sets the
+/// chamfer's depth on a thread with a runout given as a length sets that depth, not the angle. The
+/// 8 mm shaft loses a ring of 0.8 by 0.8 at 45 degrees at its end:
+/// π (4² × 0.8 - 0.8 / 3 × (4² + 4 × 3.2 + 3.2²)).
+#[test]
+fn a_view_with_thread_symbols_takes_the_rows_chamfer_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread = json!({
+        "face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true, "ease_out": 1.5,
+        "tip": "start", "chamfer_angle": "45 deg", "chamfer_depth": 0.5
+    });
+    run(&mut s, "solid.thread", thread);
+    let listed = run(&mut s, "parameters.list", json!({}));
+    let rows = listed["parameters"].as_array().unwrap();
+    let depth = rows.iter().find(|r| r["input"] == "Chamfer depth").unwrap_or_else(|| panic!("{listed}"))["name"].as_str().unwrap().to_string();
+    run(&mut s, "config.configure", json!({"params": [depth]}));
+    let mut values = serde_json::Map::new();
+    values.insert(depth, json!("0.8 mm"));
+    run(&mut s, "config.row", json!({"name": "Deep", "values": values}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": "Deep", "thread_symbols": true}));
+    let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+    let mut sessions = ViewSessions::new(&s);
+    let volume = sessions.of(&resolved).unwrap().model.state().bodies[0].body.volume_at(1e-4).unwrap();
+    let ring = 16.0 * 0.8 - 0.8 / 3.0 * (16.0 + 4.0 * 3.2 + 3.2 * 3.2);
+    let want = std::f64::consts::PI * (16.0 * 20.0 - ring);
+    assert!((volume - want).abs() < 1e-2, "{volume} for {want}");
+}
+
 /// A view's list of failing features is that of the copy it draws: the sphere that fails in its
 /// row, and that its motion study's step puts right, is not listed (#30710).
 #[test]
