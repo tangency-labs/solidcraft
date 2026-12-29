@@ -5790,6 +5790,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         let mut major_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
         // On the face the open sketch lies on, where its palette says so (#6799): depth-tested as a
         // body's edges, which show on the face they lie on, so what stands in front still hides it.
+        // A section leaves it whole, as it does the grid drawn under the bodies.
         let on_faces = grid_on_faces(app);
         let mut grid_color = |sc: &mut GpuScene, col: [u8; 4], major_share: f32, alpha: f32| {
             let rgba = grid_colour(col, alpha);
@@ -5819,7 +5820,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                     let col = grid_color(&mut sc, col, line.major, alpha * line.weight);
                     let (a, b) = (w3(base + along * s0), w3(base + along * s1));
                     if on_faces {
-                        sc.line(a, b, col, wd, false);
+                        sc.guide_line(a, b, col, wd);
                     } else {
                         sc.under_line(a, b, col, wd);
                     }
@@ -31959,7 +31960,7 @@ mod grid_plane_tests {
         app.ui.show_grid = true;
         app.ui.sketch_grid_on_faces = true;
         let ground = build_sketch_scene(&app, &projection(&app, rect));
-        assert!(!ground.under.is_empty() && ground.lines.is_empty(), "no sketch is open");
+        assert!(!ground.under.is_empty() && ground.guide_lines.is_empty(), "no sketch is open");
         app.run("sketch.create", json!({"plane": "XY"})).unwrap();
         app.ui.sketch_grid_on_faces = false;
         let key = sketch_scene_key(&app, &projection(&app, rect));
@@ -31968,7 +31969,9 @@ mod grid_plane_tests {
         assert_ne!(sketch_scene_key(&app, &projection(&app, rect)), key, "the cached grid is drawn again");
         let on_face = build_sketch_scene(&app, &projection(&app, rect));
         assert!(on_face.under.is_empty() && !under.under.is_empty());
-        assert!(on_face.lines.starts_with(&under.under), "the same lines, now depth-tested");
+        assert!(under.guide_lines.is_empty());
+        assert_eq!(on_face.guide_lines, under.under, "the same lines, now depth-tested, and whole under a section");
+        assert_eq!(on_face.lines, under.lines, "nothing in the list a section cuts");
         assert_eq!(on_face.overlay, under.overlay, "the sketch itself is drawn as before");
     }
 

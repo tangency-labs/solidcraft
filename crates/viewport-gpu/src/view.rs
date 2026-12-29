@@ -6580,6 +6580,8 @@ impl Renderer {
         instanced_edges(pass, m, false);
         in_moving(pass, &|pass, mv| instanced_edges(pass, mv, false));
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
+        // The open sketch's grid on the face it lies on (#6799), under the sketch's own lines.
+        lines(pass, &res.guide_line, &sk.guide_lines);
         lines(pass, &res.line, &sk.lines);
         lines(pass, &res.ink, &sk.ink);
         pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
@@ -8783,6 +8785,34 @@ mod glass_tests {
             };
             assert!(shadow[..3].iter().all(|c| (125..=129).contains(c)), "view-dependent={view_dependent} shadow under a section: {shadow:?}");
         }
+    }
+
+    /// The open sketch's grid on the face it lies on (#6799): over that face, behind a body in front
+    /// of it, and whole where a section takes the body away.
+    #[test]
+    fn a_sketchs_guide_line_shows_on_its_face_and_is_not_cut_by_the_section_plane() {
+        let red = [255, 0, 0, 255];
+        let pixel = |face_z: f32, cut: [f32; 4]| {
+            let mut model = GpuScene::default();
+            let grey = model.color([128, 128, 128, 255]);
+            let at = |x: f32, y: f32| [x, y, face_z];
+            for p in [at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0), at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)] {
+                model.tri(p, [0.0, 0.0, 1.0], grey);
+            }
+            let mut sketch = GpuScene::default();
+            let c = sketch.color(red);
+            sketch.guide_line([-9.0, 0.0, 0.0], [9.0, 0.0, 0.0], c, 6.0);
+            middle_pixel_cut(model, sketch, false, 1, cut)
+        };
+        // Hides everything with x > -1, the middle pixel among it.
+        let cut = [1.0, 0.0, 0.0, -1.0];
+        let Some(on_face) = pixel(0.0, [0.0; 4]) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        assert_eq!(on_face, red, "on the face it lies on");
+        assert_ne!(pixel(5.0, [0.0; 4]), Some(red), "a body in front hides it");
+        assert_eq!(pixel(0.0, cut), Some(red), "whole where the section takes the body away");
     }
 
     /// A large import's triangles once went into one buffer past the device's limit (524 MB
