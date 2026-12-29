@@ -180,7 +180,10 @@ pub fn stretches_in_band<'a>(
                 start,
                 sweep,
             } => found.arc(place(center), radius, start - u.y.det_atan2(u.x), sweep),
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+            Seg2::Cubic { .. }
+            | Seg2::Conic { .. }
+            | Seg2::Bezier { .. }
+            | Seg2::Rational { .. } => {
                 // Past the most chords a curve is given, they stray as the square of how many
                 // more it would take.
                 let over = (seg_chords(s, sag) / MOST_CHORDS).max(1.0);
