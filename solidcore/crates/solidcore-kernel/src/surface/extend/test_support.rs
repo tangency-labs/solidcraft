@@ -11,9 +11,9 @@ pub fn round_blend(order: u32, certified: bool) -> (Kernel, ProceduralBlend) {
     round_blend_with(order, certified, 0.5)
 }
 
-/// [`round_blend`] of order 1, not certified, with a net stated to lie within `bound` of it.
+/// [`round_blend`] of order 1 on its own net, stated to lie within `bound` of it.
 pub(crate) fn round_blend_within(bound: f64) -> (Kernel, ProceduralBlend) {
-    round_blend_made(1, false, 0.5, bound)
+    round_blend_made(1, true, 0.5, Some(bound))
 }
 
 /// [`round_blend`] with the G^n section's thumbweight rule `thumbweight`.
@@ -22,14 +22,14 @@ pub(crate) fn round_blend_with(
     certified: bool,
     thumbweight: f64,
 ) -> (Kernel, ProceduralBlend) {
-    round_blend_made(order, certified, thumbweight, 1e-3)
+    round_blend_made(order, certified, thumbweight, None)
 }
 
 fn round_blend_made(
     order: u32,
     certified: bool,
     thumbweight: f64,
-    bound: f64,
+    stated: Option<f64>,
 ) -> (Kernel, ProceduralBlend) {
     use crate::blend::fillet_section::recertify::net_of_definition;
     use crate::blend::fillet_section::section::GnSectionFsg;
@@ -71,7 +71,7 @@ fn round_blend_made(
         thumbweight: if order >= 2 { thumbweight } else { 0.0 },
         leader: &leader,
         seeds: [&seed, &seed],
-        bound,
+        bound: 1e-3,
         chamfer: None,
     };
     let valid = |n: u32, w: f64| GnSectionFsg::is_valid(n as usize, w);
@@ -79,7 +79,8 @@ fn round_blend_made(
     if !certified {
         return (kk, pb);
     }
-    let (net, bound) = net_of_definition(&kk, &pb, 1e-12).unwrap();
+    let (net, proved) = net_of_definition(&kk, &pb, 1e-12).unwrap();
+    let bound = stated.unwrap_or(proved);
     let input = BlendDefinitionInput { bound, ..input };
     let pb = ProceduralBlend::create(&kk, &net, &input, valid).unwrap();
     (kk, pb)

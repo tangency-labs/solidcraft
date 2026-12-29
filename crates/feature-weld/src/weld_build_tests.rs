@@ -2338,10 +2338,11 @@ fn a_fillet_past_two_holes_or_up_to_one_at_its_end_is_built() {
         assert!(!got.notices.iter().any(under), "{:?}", got.notices);
     }
 
-    if let Ok(narrow) = build(6.7, 50.0, 5.14, 11.06, 9.0, &[]) {
-        assert!(narrow.notices.iter().any(|n| !matches!(n, WeldNotice::PathLength { .. })), "{:?}", narrow.notices);
-        assert!(volume_of(&narrow.bodies) < 0.5 * 5.14 * 5.14 * 99.0);
-    }
+    // no hole, but a plate that ends 2.3 from the web: the size that fits, all along the web, and said so
+    let narrow = build(6.7, 50.0, 5.14, 11.06, 9.0, &[]).unwrap();
+    assert!((volume_of(&narrow.bodies) - 0.5 * 2.3 * 2.3 * 100.0).abs() < 0.5, "{}", volume_of(&narrow.bodies));
+    let smaller = |n: &WeldNotice| matches!(n, WeldNotice::SizeReduced { share } if (share - 2.3 / 5.14).abs() < 1e-3);
+    assert!(narrow.notices.iter().any(smaller), "{:?}", narrow.notices);
 }
 
 /// The end of a stretch whose legs lie on their faces from 37.3 on is found to `END_FIT`, 0.05 of it kept

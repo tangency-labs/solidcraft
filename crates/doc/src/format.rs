@@ -4694,7 +4694,8 @@ mod tests {
         let weld = |id: u64, suppressed: bool| serde_json::json!({"id": id, "number": id, "settings": crate::weld::WeldSettings::default(), "symbol": null, "suppressed": suppressed});
         let block = |suppressed: bool| {
             let mut d = Document::default();
-            let kind = serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "1", "width": "1", "height": "1", "operation": "new"});
+            let kind =
+                serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "1", "width": "1", "height": "1", "operation": "new_body"});
             d.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
             let mut v: Value = serde_json::from_str(&d.to_json()).unwrap();
             v["features"][0]["suppressed"] = suppressed.into();

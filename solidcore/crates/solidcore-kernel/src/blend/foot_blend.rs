@@ -9124,7 +9124,8 @@ mod tests {
     /// tolerance it is read, stated within 0.02 mm it is not, at one station and over a span.
     #[test]
     fn a_round_s_turns_are_read_only_on_a_net_near_it() {
-        use super::{leader_of, normal_at, FootBlend, WELD_FIT_TOLERANCE};
+        use super::WELD_FIT_TOLERANCE;
+        use super::{leader_of, normal_at, BoundPiece, FootBlend, ProofSupport};
         use crate::blend::fillet_section::certificate::NurbsCurve;
         use crate::curve::curve::Curve;
         use crate::geom::extent1d::Extent1d;
@@ -9139,16 +9140,17 @@ mod tests {
             let round = Surface::from(round);
             let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
             let (lo, hi) = (domain.min(), domain.max());
-            let u = 0.5 * (lo.x + hi.x);
-            let at = |v: f64| {
+            // (u runs along the round, v across it)
+            let v = 0.5 * (lo.y + hi.y);
+            let at = |u: f64| {
                 let d = round
                     .evaluate(&k, Point2::new(u, v), 1, 1, EvaluateFlags::default())
                     .unwrap();
-                (d[0][0], d[1][0])
+                (d[0][0], d[0][1])
             };
-            let ((from, across), (to, _)) = (at(lo.y), at(hi.y));
+            let ((from, across), (to, _)) = (at(lo.x), at(hi.x));
             let tangent = (to - from).unitize().unwrap();
-            let up = normal_at(&k, &round, Point2::new(u, lo.y))
+            let up = normal_at(&k, &round, Point2::new(lo.x, v))
                 .unwrap()
                 .unwrap();
             let web = Surface::from(Plane::from_normal(from, up.cross(tangent)));
@@ -9183,8 +9185,28 @@ mod tests {
                 panic!("a round and a plane have forms");
             };
             let over = NurbsCurve::of(&blend.leader).unwrap();
-            let unread = blend.turn_pieces(&k, [first, second], &over, legs, &mut []);
-            assert_eq!(unread.unwrap().is_none(), is_read, "net within {bound}");
+            let near = |by: f64| {
+                let t = a + (0.5 + by) * (b - a);
+                blend.station(&k, t, legs, Some(&station)).unwrap()
+            };
+            let (from, to) = (near(-0.01), near(0.01));
+            let path = |i: usize, form: &ProofSupport| {
+                let (leg, feet) = (Ivl::from(legs[i]), [from.feet[i], to.feet[i]]);
+                let proved = FootBlend::prove_piece(
+                    &k, form, &over, from.t, to.t, leg, feet[0], feet[1], &mut None,
+                );
+                let (.., path) = proved.unwrap().expect("the foot is proved over the span");
+                path
+            };
+            let mut pieces = [BoundPiece {
+                from: from.t,
+                to: to.t,
+                paths: [path(0, first), path(1, second)],
+                turns: [[0.0; 2]; 2],
+            }];
+            let unread = blend.turn_pieces(&k, [first, second], &over, legs, &mut pieces);
+            let expected = (!is_read).then_some(0);
+            assert_eq!(unread.unwrap(), expected, "net within {bound}");
         }
     }
 
