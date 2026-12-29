@@ -1,0 +1,68 @@
+{
+  "en": {
+    "cmd.inspect.print_weight": "Estimate Print Weight",
+    "ui.print_weight.density": "Filament density",
+    "ui.print_weight.infill": "Infill",
+    "ui.print_weight.invalid": "Enter 0 to 1000 walls, a line width above 0, an infill from 0 to 100% and a density above 0.",
+    "ui.print_weight.line_width": "Line width",
+    "ui.print_weight.note": "A rough estimate from volume and area. Supports, brim and waste are not counted.",
+    "ui.print_weight.result": "Estimated weight",
+    "ui.print_weight.section": "3D print estimate",
+    "ui.print_weight.walls": "Walls"
+  },
+  "ar": {
+    "cmd.inspect.print_weight": "تقدير وزن الطباعة",
+    "ui.print_weight.density": "كثافة الخيط",
+    "ui.print_weight.infill": "الحشو",
+    "ui.print_weight.invalid": "أدخل من 0 إلى 1000 جدار، وعرض خط أكبر من 0، وحشوًا من 0 إلى 100%، وكثافة أكبر من 0.",
+    "ui.print_weight.line_width": "عرض الخط",
+    "ui.print_weight.note": "تقدير تقريبي من الحجم والمساحة. لا تُحتسب الدعامات والحافة والهدر.",
+    "ui.print_weight.result": "الوزن المقدّر",
+    "ui.print_weight.section": "تقدير الطباعة ثلاثية الأبعاد",
+    "ui.print_weight.walls": "الجدران"
+  },
+  "he": {
+    "cmd.inspect.print_weight": "הערכת משקל ההדפסה",
+    "ui.print_weight.density": "צפיפות הפילמנט",
+    "ui.print_weight.infill": "מילוי",
+    "ui.print_weight.invalid": "יש להזין 0 עד 1000 דפנות, רוחב קו גדול מ-0, מילוי מ-0 עד 100% וצפיפות גדולה מ-0.",
+    "ui.print_weight.line_width": "רוחב קו",
+    "ui.print_weight.note": "הערכה גסה לפי נפח ושטח. תמיכות, שוליים ופסולת אינם נכללים.",
+    "ui.print_weight.result": "משקל משוער",
+    "ui.print_weight.section": "הערכה להדפסת תלת-ממד",
+    "ui.print_weight.walls": "דפנות"
+  },
+  "ja": {
+    "cmd.inspect.print_weight": "印刷重量を見積もる",
+    "ui.print_weight.density": "フィラメントの密度",
+    "ui.print_weight.infill": "インフィル",
+    "ui.print_weight.invalid": "壁は 0～1000、線幅は 0 より大きい値、インフィルは 0～100%、密度は 0 より大きい値を入力してください。",
+    "ui.print_weight.line_width": "線幅",
+    "ui.print_weight.note": "体積と面積からの大まかな見積もりです。サポート、ブリム、廃材は含みません。",
+    "ui.print_weight.result": "推定重量",
+    "ui.print_weight.section": "3D 印刷の見積もり",
+    "ui.print_weight.walls": "壁の数"
+  },
+  "vi": {
+    "cmd.inspect.print_weight": "Ước tính khối lượng in",
+    "ui.print_weight.density": "Khối lượng riêng của sợi nhựa",
+    "ui.print_weight.infill": "Độ đặc",
+    "ui.print_weight.invalid": "Nhập từ 0 đến 1000 lớp thành, bề rộng đường in lớn hơn 0, độ đặc từ 0 đến 100% và khối lượng riêng lớn hơn 0.",
+    "ui.print_weight.line_width": "Bề rộng đường in",
+    "ui.print_weight.note": "Ước tính sơ bộ từ thể tích và diện tích. Không tính giá đỡ, viền bám và phần thừa.",
+    "ui.print_weight.result": "Khối lượng ước tính",
+    "ui.print_weight.section": "Ước tính in 3D",
+    "ui.print_weight.walls": "Số lớp thành"
+  },
+  "zh": {
+    "cmd.inspect.print_weight": "估算打印重量",
+    "ui.print_weight.density": "耗材密度",
+    "ui.print_weight.infill": "填充率",
+    "ui.print_weight.invalid": "请输入 0 到 1000 层壁、大于 0 的线宽、0 到 100% 的填充率以及大于 0 的密度。",
+    "ui.print_weight.line_width": "线宽",
+    "ui.print_weight.note": "根据体积和面积粗略估算，不包括支撑、裙边和废料。",
+    "ui.print_weight.result": "估算重量",
+    "ui.print_weight.section": "3D 打印估算",
+    "ui.print_weight.walls": "壁数"
+  }
+}

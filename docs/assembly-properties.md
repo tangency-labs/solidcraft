@@ -93,6 +93,19 @@ sheet's center of mass.
 Measuring a perforated sheet after scaling or shearing its metadata is not supported and
 returns an error. Rigid and mirrored placements preserve the analytic hole dimensions.
 
+## 3D print estimate
+
+**3D print estimate**, folded at first, gives roughly what the measured bodies weigh printed:
+`walls` × `line width` × a body's exact area is solid, never more than its exact volume, and the
+rest is filled to `infill`. Tops and bottoms count as walls. The filament density is typed there
+(1.24 g/cm³ at first, PLA's); the design's materials are not used, and nothing is saved in the
+design. Supports, brim and waste are not counted, so a slicer's figure differs. Scripts and agents
+get the same figure per body from `inspect.print_weight`:
+
+```json
+{"command":"inspect.print_weight","params":{"walls":3,"line_width":0.45,"infill":15,"density":1.27}}
+```
+
 ## Moment of inertia
 
 Each closed body's entry has `inertia_g_mm2`: its inertia tensor about its own center of mass,
