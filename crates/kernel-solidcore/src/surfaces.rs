@@ -3026,8 +3026,8 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// component and put side by side unsewn (`components_apart`): a block's top and bottom moved
 /// in by half its height land exactly on each other, which the stitch refuses (#34218).
 ///
-/// One face without a seam has no edge to be sewn to. Where its stitch fails, it is stitched at its
-/// own tolerance ([`stitched_unwidened`]).
+/// One face without a seam has no edge to be sewn to. With an edge shorter than `tolerance` it is
+/// stitched at its own tolerance ([`has_a_short_edge`]).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     offset_faces_sewn(body, picked, distance, tolerance, true, true)
 }
@@ -3053,9 +3053,10 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.with_unchecked(&offsets, &unchecked).canonical()?;
     let tol = tolerance.max(c.brep.tolerance);
+    let alone = picked.len() == 1 && !closes_on_itself(r, picked);
+    let tol = if alone && has_a_short_edge(&c.brep, tol) { c.brep.tolerance } else { tol };
     let (result, h) = match imp::stitched_offsets(&c, tol) {
         Ok(stitched) => stitched,
-        Err(e) if apart_on_refusal && picked.len() == 1 && !closes_on_itself(r, picked) => stitched_unwidened(e, &c, tol)?,
         Err(e) if apart_on_refusal => return components_apart(e, body, picked, distance, tolerance),
         Err(e) => return Err(e),
     };
@@ -3088,22 +3089,19 @@ fn closes_on_itself(r: &Brep, picked: &[usize]) -> bool {
     picked.iter().any(|f| r.edges.iter().any(|e| e.uses.iter().filter(|u| u.face as usize == *f).count() > 1))
 }
 
-/// One moved face `c` after its stitch at `tol` failed on `e`: stitched at the tolerance it was
-/// made with. `tol` says how far apart the edges of two faces may lie and still be one edge; an
-/// edge of the face itself that is shorter is no gap to close. The point of a flat cone turned part
-/// of the way opens into a small arc when it moves outward (by 0.1 at a half angle of 89° into one
-/// of radius 0.0017): at a tolerance of 0.01 the stitch made one vertex of the arc's two ends and
-/// its check refused the face. An arc within the face's own tolerance is still a point. A stop is
-/// passed on; where this fails too, `e` is the answer.
-fn stitched_unwidened(e: KernelError, c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
-    let own = c.brep.tolerance;
-    if matches!(e, KernelError::Stopped(_)) || own >= tol {
-        return Err(e);
-    }
-    match imp::stitched_offsets(c, own) {
-        Err(stop @ KernelError::Stopped(_)) => Err(stop),
-        made => made.map_err(|_| e),
-    }
+/// Whether an edge of the moved face `r` has its two ends apart, by more than the tolerance the face
+/// was made with, and by no more than `tol`. `tol` says how far apart the edges of two faces may lie
+/// and still be one edge; within one face such an edge is no gap to close, and a stitch at `tol` would
+/// make one vertex of its ends. The point of a flat cone turned part of the way opens into such an edge
+/// when it moves outward: by 0.1 at a half angle of 89° into an arc of radius 0.0017. An arc within the
+/// face's own tolerance is still a point.
+fn has_a_short_edge(r: &Brep, tol: f64) -> bool {
+    let end = |v: u32| r.vertices.get(v as usize).map(|v| Vec3::from(v.point));
+    r.edges.iter().any(|e| {
+        let [a, b] = e.vertices;
+        let apart = end(a).zip(end(b)).map(|(a, b)| a.dist(b));
+        a != b && apart.is_some_and(|d| d > r.tolerance && d <= tol)
+    })
 }
 
 /// [`offset_faces`] after the stitch of all the moved faces failed on `e`: the picked faces in
