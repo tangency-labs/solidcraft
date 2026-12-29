@@ -1321,7 +1321,11 @@ impl Drawing {
 mod tests {
     use std::f64::consts::PI;
     use std::hint::black_box;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    use solidcraft_kernel::api::{BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldMesh, HeldTopology};
 
     use super::*;
 
@@ -1841,5 +1845,192 @@ mod tests {
                 "bench_drawing_auto_marks_group_candidates_scaling E={edge_count} iters={ITERS} total_ms={total_ms:.3} per_iter_ms={per_iter_ms:.3} groups={last_groups} checksum={checksum:#018x}"
             );
         }
+    }
+
+    /// A body in a kernel that answers for its faces, edges, vertices and mesh, and gives no record. It
+    /// gives no curve for the edge `without`.
+    #[derive(Debug)]
+    struct NoRecord {
+        body: solidcraft_kernel::Body,
+        topology: HeldTopology,
+        without: Option<usize>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    /// An edge's exact curve, as [`NoRecord`] gives it.
+    #[derive(Debug)]
+    struct Exact(EdgeExact);
+
+    impl HeldCurve for Exact {
+        fn interval(&self) -> [f64; 2] {
+            self.0.interval
+        }
+        fn point(&self, _t: f64) -> Option<[f64; 3]> {
+            None
+        }
+        fn tangent(&self, _t: f64) -> Option<[f64; 3]> {
+            None
+        }
+        fn exact(&self) -> Option<EdgeExact> {
+            Some(self.0.clone())
+        }
+    }
+
+    impl HeldBody for NoRecord {
+        fn backend(&self) -> BackendId {
+            BackendId("no record")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Err(BackendError::Failed("this kernel gives no record".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn tolerance(&self) -> Option<f64> {
+            Some(self.body.tolerance())
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+            Some(Ok(self.topology.clone()))
+        }
+        fn face_exact(&self, face: u64) -> Option<std::result::Result<FaceExact, BackendError>> {
+            self.body.face_exact(usize::try_from(face).ok()?).map(Ok)
+        }
+        fn edge_curve(&self, edge: u64) -> Option<std::result::Result<Box<dyn HeldCurve>, BackendError>> {
+            let edge = usize::try_from(edge).ok().filter(|e| Some(*e) != self.without)?;
+            Some(Ok(Box::new(Exact(self.body.edge_exact(edge)?))))
+        }
+        fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], BackendError>> {
+            self.body.vertex_point(usize::try_from(vertex).ok()?).map(|p| Ok(p.into()))
+        }
+        fn tessellate(&self, chord: f64, _angle: Option<f64>) -> Option<std::result::Result<HeldMesh, BackendError>> {
+            let mesh = self.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?;
+            Some(Ok(HeldMesh {
+                positions: mesh.positions.into_iter().map(Into::into).collect(),
+                normals: mesh.normals.into_iter().map(Into::into).collect(),
+                triangles: mesh.triangles,
+                tri_face: mesh.tri_face.into_iter().map(u64::from).collect(),
+                edges: mesh.edges.into_iter().map(|line| line.into_iter().map(Into::into).collect()).collect(),
+                edge_faces: mesh.edge_faces.iter().map(|faces| faces.iter().map(|&f| u64::from(f)).collect()).collect(),
+                edge_ids: self.topology.edges.iter().map(|edge| edge.id).collect(),
+                ..HeldMesh::default()
+            }))
+        }
+    }
+
+    /// `body` held by [`NoRecord`], and how often its record was asked for.
+    fn without_record(body: &solidcraft_kernel::Body, without: Option<usize>) -> (solidcraft_kernel::Body, Arc<AtomicUsize>) {
+        let topology = solidcraft_kernel::api::topology::of_record(body.try_record().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let held = NoRecord { body: body.clone(), topology, without, asked: asked.clone() };
+        (solidcraft_kernel::Body::held(Arc::new(held)), asked)
+    }
+
+    /// The centre lines of `body`, its faces named by their numbers, seen along -Y.
+    fn lines_from_the_front(body: &solidcraft_kernel::Body) -> Result<Vec<LineCandidate>> {
+        let mut b = ModelBody::new("Part".into(), body.clone(), 1);
+        b.names = crate::naming::NameCell::known(Arc::new((0..body.face_count()).map(|i| format!("F1:face:{i}")).collect()));
+        axis_lines(&b, &[], &Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z })
+    }
+
+    /// A shaft of `radius` along Z from `from` to `to`.
+    fn shaft(radius: f64, from: f64, to: f64) -> solidcraft_kernel::Body {
+        solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, from), Vec3::Z, radius, to - from).unwrap()
+    }
+
+    fn made(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, op: solidcraft_kernel::BoolOp) -> solidcraft_kernel::Body {
+        solidcraft_kernel::boolean(a, b, op).unwrap().unwrap()
+    }
+
+    /// Bodies with round features, and for each feature the two ends of its axis, how far past them its
+    /// line may go, and how many rims name it.
+    #[allow(clippy::type_complexity)]
+    fn round_bodies() -> Vec<(&'static str, solidcraft_kernel::Body, Vec<([Vec3; 2], f64, usize)>)> {
+        use solidcraft_kernel::BoolOp::{Cut, Union};
+        let up = |to: f64| [Vec3::ZERO, Vec3::new(0.0, 0.0, to)];
+        let section = cad_values::Loop2::polygon(&[Vec2::ZERO, Vec2::new(4.0, 0.0), Vec2::new(1.0, 6.0), Vec2::new(0.0, 6.0)]);
+        let region = cad_values::Region2 { outer: section, holes: vec![] };
+        let cone = solidcraft_kernel::revolve(&Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, &[region], Vec2::ZERO, Vec2::Y, TAU);
+        let beside = solidcraft_kernel::box_solid(Vec3::new(3.0, -10.0, -1.0), Vec3::new(12.0, 10.0, 9.0)).unwrap();
+        // Everything above the plane z = x + 10.
+        let above = solidcraft_kernel::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 60.0)).unwrap();
+        let above = solidcraft_kernel::transform(&above, Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y, -PI / 4.0).unwrap();
+        let across = solidcraft_kernel::cylinder(Vec3::new(-20.0, 0.0, 20.0), Vec3::X, 4.0, 40.0).unwrap();
+        let hole = [Vec3::new(-10.0, 0.0, 20.0), Vec3::new(10.0, 0.0, 20.0)];
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        vec![
+            ("a cylinder", shaft(5.0, 0.0, 8.0), vec![(up(8.0), 0.0, 2)]),
+            ("a cone", cone.unwrap().pop().unwrap(), vec![(up(6.0), 0.0, 2)]),
+            ("a stepped shaft", made(&shaft(5.0, 0.0, 8.0), &shaft(3.0, 8.0, 20.0), Union), vec![(up(20.0), 0.0, 4)]),
+            // Its two rims are arcs of 254 degrees.
+            ("a shaft with a flat", made(&shaft(5.0, 0.0, 8.0), &beside, Cut), vec![(up(8.0), 0.0, 2)]),
+            // An ellipse from z = 5 to z = 15 ends it, which isn't a rim.
+            ("a shaft cut at a slant", made(&shaft(5.0, 0.0, 20.0), &above, Cut), vec![(up(15.0), 0.0, 1)]),
+            // The hole ends on the shaft's own wall, on free-form curves: a line to the hull of their points.
+            ("a shaft with a cross hole", made(&shaft(10.0, 0.0, 40.0), &across, Cut), vec![(up(40.0), 0.0, 2), (hole, 0.5, 0)]),
+            ("a block", block, vec![]),
+        ]
+    }
+
+    /// `lines` run along `want`, in any order and either way.
+    fn assert_lines(what: &str, lines: &[LineCandidate], want: &[([Vec3; 2], f64, usize)]) {
+        assert_eq!(lines.len(), want.len(), "{what}: {lines:?}");
+        for ([a, b], over, rims) in want {
+            let way = (*b - *a).normalized().unwrap();
+            let runs = |line: &&LineCandidate| {
+                let [p, q] = line.ends;
+                let [p, q] = if (q - p).dot(way) > 0.0 { [p, q] } else { [q, p] };
+                let (before, after) = ((*a - p).dot(way), (q - *b).dot(way));
+                let straight = [(p, a), (q, b)].iter().all(|(end, at)| (*end - **at).cross(way).len() < 1e-9);
+                straight && [before, after].iter().all(|past| (-1e-9..=over + 1e-9).contains(past)) && line.indices.len() == *rims
+            };
+            assert_eq!(lines.iter().filter(runs).count(), 1, "{what}: {a:?} to {b:?} in {lines:?}");
+        }
+    }
+
+    /// Each round feature seen from the side has its centre line, from end to end: a cylinder, a cone, a
+    /// step, a shaft whose rims are arcs, one that ends on an ellipse and a hole that ends on free-form
+    /// curves. A block has none.
+    #[test]
+    fn a_round_feature_has_its_centre_line_from_end_to_end() {
+        for (what, body, want) in round_bodies() {
+            assert_lines(what, &lines_from_the_front(&body).unwrap(), &want);
+        }
+        let mesh = shaft(5.0, 0.0, 8.0).mesh(&solidcraft_kernel::MeshTolerance::chord(0.1)).unwrap();
+        let mesh = solidcraft_kernel::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
+        assert!(mesh.is_mesh());
+        assert!(lines_from_the_front(&mesh).unwrap_err().to_string().contains("mesh body"));
+    }
+
+    /// A body whose kernel gives no record (#42580) has the centre lines the same body has in solidcore:
+    /// the same ends to the last bit, rims, names and order. Its record isn't asked for.
+    #[test]
+    fn a_body_whose_kernel_gives_no_record_has_the_same_centre_lines() {
+        for (what, body, want) in round_bodies() {
+            let (held, asked) = without_record(&body, None);
+            let lines = lines_from_the_front(&held).unwrap();
+            assert_lines(what, &lines, &want);
+            let ours = lines_from_the_front(&body).unwrap();
+            assert_eq!(lines, ours, "{what}");
+            let bits = |lines: &[LineCandidate]| lines.iter().map(|l| l.ends.map(|p| [p.x, p.y, p.z].map(f64::to_bits))).collect::<Vec<_>>();
+            assert_eq!(bits(&lines), bits(&ours), "{what}");
+            assert_eq!(asked.load(Ordering::Relaxed), 0, "{what}: its record was asked for");
+        }
+    }
+
+    /// A round feature with an edge its kernel gives no curve for has no centre line, rather than one that
+    /// may end short of it. The other features keep theirs.
+    #[test]
+    fn a_feature_with_an_edge_its_kernel_does_not_give_has_no_centre_line() {
+        let pin = solidcraft_kernel::cylinder(Vec3::new(3.0, 0.0, 20.0), Vec3::X, 3.0, 12.0).unwrap();
+        let body = made(&shaft(5.0, 0.0, 40.0), &pin, solidcraft_kernel::BoolOp::Union);
+        let shaft_line = ([Vec3::ZERO, Vec3::new(0.0, 0.0, 40.0)], 0.0, 2);
+        // The pin's wall starts on the shaft's: 4 from its axis at y = 3, 5 at y = 0.
+        let pin_line = ([Vec3::new(4.0, 0.0, 20.0), Vec3::new(15.0, 0.0, 20.0)], 0.5, 1);
+        let ours = lines_from_the_front(&body).unwrap();
+        assert_lines("both", &ours, &[shaft_line, pin_line]);
+        let rim = ours.iter().find(|line| line.indices.len() == 1).unwrap().indices[0];
+        let (held, _) = without_record(&body, Some(rim));
+        assert_lines("without the pin's end", &lines_from_the_front(&held).unwrap(), &[shaft_line]);
     }
 }
