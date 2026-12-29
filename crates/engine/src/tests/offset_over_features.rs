@@ -725,6 +725,84 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
     }
 }
 
+/// `plate-side-off-its-disc-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the
+/// 32 x 32 x 6 plate of #39040 with a disc of radius 9 about its corner, in one outline, and its side
+/// y = 32 moved in by 9. The plate would touch the disc along a line only; 0.73.0 left the disc out,
+/// 32 x 23 x 6 without a word. This build refuses the move. Opened, the plate is shown as saved, the
+/// move is said not to build, and the plate is kept; Undo shows it with its disc, not moved.
+#[test]
+fn a_side_moved_off_its_disc_by_0_73_0_is_said_and_kept() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-side-off-its-disc-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 32.0 * 23.0 * 6.0;
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("OffsetFace1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let whole = (32.0 * 32.0 + 0.75 * std::f64::consts::PI * 81.0) * 6.0;
+    let got = volume(&mut s);
+    assert!(rel(got, whole) < 1e-9, "not moved: {got}, by hand {whole}");
+}
+
+/// #41831: a plate's side at a disc of radius 14 about the plate's corner, moved in past the 4 mm bevel at
+/// its other end. By hand: the plate cut off at the moved side, and the disc but for the part on the
+/// plate, `49 π` less the strip from the side as drawn to the moved one. The disc's wall ran on
+/// straight past its arc: 57.332 mm³ too large at 12 mm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_side_moved_past_the_bevel_at_its_end_keeps_its_disc_round() {
+    use std::f64::consts::PI;
+    for d in [3.0_f64, 6.0, 8.0, 10.0, 12.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40], [4, -44], [50, -44], [50, 0]], "closed": true}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 14}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 10, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, -30, 5]], "distance": -d}));
+        let strip = 0.5 * (d * (196.0 - d * d).sqrt() + 196.0 * cad_geom::det::asin(d / 14.0));
+        let bevel = 0.5 * cad_geom::det::powi((4.0 - d).max(0.0), 2);
+        let want = 10.0 * ((50.0 - d) * 44.0 - bevel + 196.0 * PI - (49.0 * PI - strip));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "by {d}: {got} against {want}");
+    }
+}
+
+/// #41816: the flat side of a D-shaped bar with 3 degrees of draft, moved out in several steps, makes the
+/// body one move makes. The bar's cone ran on straight after the first: 1.837 mm³ too large by 0.5
+/// and then 2 mm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_drafted_bars_flat_moved_in_steps_makes_what_one_move_makes() {
+    let (tan, cos) = (cad_geom::det::tan(3f64.to_radians()), cad_geom::det::cos(3f64.to_radians()));
+    let bar = |steps: &[f64]| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[7.794228634059948, 4.5], [-7.794228634059948, 4.5]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-7.794228634059948, 4.5], "through": [0, -9], "end": [7.794228634059948, 4.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S", "profiles": "all", "distance": 6, "operation": "new", "body_name": "B", "taper": "3 deg"}),
+        );
+        let mut at = 4.5 + 3.0 * tan;
+        for d in steps {
+            run(&mut s, "solid.offset_face", json!({"faces": [[0, at, 3]], "distance": d}));
+            at += d / cos;
+        }
+        volume(&mut s)
+    };
+    for steps in [&[1.5, 1.5][..], &[1.0, 1.0, 1.0], &[0.5, 2.0], &[-2.0, -2.0]] {
+        let (got, want) = (bar(steps), bar(&[steps.iter().sum()]));
+        assert!((got - want).abs() < 1e-3, "{steps:?}: {got} against {want}");
+    }
+}
+
 /// #41650: moving a raised pad's top face down level with the plate (`distance: -3` on a 3 mm
 /// pad) must succeed both when a through-hole passes through the pad and when the pad runs along
 /// one edge of the plate. Previously the inward room check bounded the plate's top face by its

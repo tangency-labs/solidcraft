@@ -1,0 +1,1 @@
+offset: a round put back by a face move, as in the fillet: one only just too large for its wall ends on the wall's top edge (#41435)

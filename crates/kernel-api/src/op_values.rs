@@ -9,6 +9,9 @@ use crate::record::brep;
 /// Why a delete grown past the pick (`delete_faces_grown`) deleted faces beyond it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Growth {
+    /// The other pieces of a picked curved face, which the body holds as several faces on one
+    /// surface: a round opened by a later cut and parted along its surface's seam.
+    Continued,
     /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
     Enclosed,
     /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
@@ -284,6 +287,34 @@ pub enum ExtendNote {
     TangentFollowsSurface,
 }
 
+/// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
+/// that can't be the asked width out from its edge all along.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RuledNote {
+    /// The edge bends tighter than the strip is wide, so the strip folds over itself.
+    Folds {
+        /// The point of the edge where it bends the tightest.
+        at: Vec3,
+        /// The widest strip that does not fold there.
+        up_to: f64,
+    },
+    /// The strip is flat and runs into itself further along: across the neck of a horseshoe.
+    CrossesItself {
+        /// The middle of the edge.
+        at: Vec3,
+    },
+}
+
+/// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePart {
+    /// The point of the side's new stretch farthest from that sheet.
+    pub at: Vec3,
+    /// How far it is from it, the shortest way (mm).
+    pub gap: f64,
+}
+
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
 impl<B> Clone for ExtendLimit<'_, B> {
     fn clone(&self) -> Self {
@@ -359,6 +390,12 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// Whether a section loop that is one full circle, after a full circle on a parallel section,
+    /// starts at the angle the circle before starts at (`true`, the default: where a circle was
+    /// drawn from does not twist the walls), or keeps the start it was drawn from (`false`: a
+    /// ruled loft between circles drawn a quarter turn apart is a hyperboloid). Only the plain
+    /// skin moves a circle's start; with connectors or an end angle every start is kept anyway.
+    pub align_circle_seams: bool,
     /// The sections are spaced as before #33625, by the distances between their homogeneous
     /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
     /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
@@ -381,6 +418,7 @@ impl Default for LoftShape {
             leave: [LoftLeave::default(); 2],
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
+            align_circle_seams: true,
             homogeneous_spacing: false,
             control_point_ends: false,
             steady_halves: false,
@@ -729,6 +767,18 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+}
+
+/// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
+/// kernel's body.
+#[derive(Debug)]
+pub enum ClosedLoftSection<'a, B> {
+    /// A closed chain of `body`'s edges, each picked by a point on it.
+    Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
+    /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
+    /// segment before on one drawn curve the sketch gives only as chords (none given: none). A
+    /// path in space says so itself: a polyline is one drawn curve.
+    Curves { section: &'a SpaceLoftSection, chords: &'a [bool] },
 }
 
 /// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:

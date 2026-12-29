@@ -225,6 +225,18 @@ pub(super) fn located(doc: &mut Document, from: Option<&str>) {
     if let Some(changed) = fonts {
         *doc = changed;
     }
+    // So is the drawing or design a Frame Member's section was picked from.
+    let sections = {
+        let mut seen = Cow::Borrowed(&*doc);
+        section_paths_through(&mut seen, |path| absolute(&resolve(from, path)).to_string_lossy().into_owned());
+        match seen {
+            Cow::Owned(changed) => Some(changed),
+            Cow::Borrowed(_) => None,
+        }
+    };
+    if let Some(changed) = sections {
+        *doc = changed;
+    }
 }
 
 /// `design`'s link paths as its file at `to` keeps them, its paths taken against `from`
@@ -233,6 +245,30 @@ pub(super) fn filed(design: &mut Cow<'_, Document>, from: Option<&str>, to: &str
     map_paths(design, |path| rebase(path, from, to));
     let base = base_dir(Some(to));
     font_paths_through(design, |font| kept_font(base.as_deref(), font));
+    section_paths_through(design, |path| rebase(path, from, to));
+}
+
+/// The source file path of every Frame Member section picked from a file put through `map`: kept
+/// as a link's path is, relative to the design's folder in the file, so it moves with the design
+/// and names no more of this computer than it has to. The design is copied only when one changes.
+fn section_paths_through(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> String) {
+    use solidcraft_doc::frame::MemberProfile;
+    let changes = design.features.iter().any(|f| match &f.kind {
+        FeatureKind::FrameMember { profile: MemberProfile::Custom { origin: Some(origin), .. }, .. } => {
+            origin.file_path.as_deref().is_some_and(|path| map(path) != path)
+        }
+        _ => false,
+    });
+    if !changes {
+        return;
+    }
+    for feature in &mut design.to_mut().features {
+        if let FeatureKind::FrameMember { profile: MemberProfile::Custom { origin: Some(origin), .. }, .. } = &mut feature.kind
+            && let Some(path) = &mut origin.file_path
+        {
+            *path = map(path);
+        }
+    }
 }
 
 /// A font file path of a sketch text as the design keeps it in memory: relative to the design's
