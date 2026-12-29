@@ -1328,7 +1328,8 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
 /// [`extract_patch`] cut exactly at the corners of `rect`: no corner is taken to a knot near it,
 /// so no other knot moves. A corner beside a knot leaves a narrow patch there, or none.
 ///
-/// The cut is made at parameters 2^80 times as large, because the span search
+/// The cut is made at parameters 2^80 times as large, or by the largest power of two under that
+/// which leaves every difference of two knots finite, because the span search
 /// ([`KnotVector::find_span`]) takes two knots within 1e-12 of each other at an end for one:
 /// there that reaches 1e-36 of the surface's own parameters. A power of two changes no digit of a
 /// knot or of a ratio of knots' differences, so where no corner lies beside a knot this is
@@ -1347,16 +1348,25 @@ pub fn extract_patch_unsnapped(sur: &Surface, rect: Rectangle) -> Result<Surface
             *knot *= by;
         }
     };
+    let corners = [rect.ul, rect.ur, rect.vb, rect.vt];
+    let largest = [sur.u_knots(), sur.v_knots(), &corners]
+        .into_iter()
+        .flatten()
+        .fold(0.0_f64, |most, knot| most.max(knot.abs()));
+    let mut by = SCALE;
+    while by > 1.0 && !(2.0 * largest * by).is_finite() {
+        by *= 0.5;
+    }
     let mut large = sur.clone();
-    scale(&mut large, SCALE);
+    scale(&mut large, by);
     let rect = Rectangle {
-        ul: rect.ul * SCALE,
-        ur: rect.ur * SCALE,
-        vb: rect.vb * SCALE,
-        vt: rect.vt * SCALE,
+        ul: rect.ul * by,
+        ur: rect.ur * by,
+        vb: rect.vb * by,
+        vt: rect.vt * by,
     };
     let mut patch = patch_over(&large, rect, false)?;
-    scale(&mut patch, 1.0 / SCALE);
+    scale(&mut patch, 1.0 / by);
     Ok(patch)
 }
 
@@ -1731,9 +1741,9 @@ mod tests {
         );
         assert_eq!(one.cpts(), two.cpts());
 
-        // over a domain far below the snap's reach, at any scale, the patch asked for: the square
-        // of side 1 over it, cut to 0.2 to 0.8 each way
-        for size in [1e-39, 1e-30, 1e-10, 1.0] {
+        // at any scale, far below the snap's reach or so large that 2^80 times it is no number, the
+        // patch asked for: the square of side 1 over the domain, cut to 0.2 to 0.8 each way
+        for size in [1e-39, 1e-30, 1e-10, 1.0, 1e285, 1e307] {
             let net = (0..2)
                 .map(|i| {
                     (0..2)

@@ -720,7 +720,8 @@ impl OffsetDefinition {
     fn base_at_net(&self, k: &Kernel, domain: &Extent2d, whole: bool) -> Result<(Surface, f64)> {
         let no_form = || SolidError::invalid_input(OP, "an offset's base has a NURBS form");
         let mut base = if matches!(self.base.kind(), SurfaceKind::BSpline(_)) {
-            self.base.clone()
+            // (bit for bit: a plain copy takes knots close to each other together)
+            self.base.clone_exact_bounded()
         } else {
             Surface::from(
                 as_b_spline(k, &self.base)?
@@ -1619,6 +1620,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Moved back by its own distance, a sheet is its base bit for bit, two knots nearer each other
+    /// than a plain copy leaves them included.
+    #[test]
+    fn a_sheet_moved_back_is_its_base_with_its_close_knots() {
+        let k = Kernel::default();
+        let (u, v) = (
+            [0.0, 0.0, 0.0, 0.5, 0.500_000_001, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        );
+        let net = [0.0, 0.2, 0.5, 0.8, 1.0]
+            .map(|x: f64| [0.0, 1.0].map(|y| CPoint::new(x, y, x * x, NOW)).to_vec())
+            .to_vec();
+        let nurb = Nurb::new(net, 2, 1, u.to_vec(), v.to_vec()).unwrap();
+        let definition = OffsetDefinition {
+            base: Surface::from(BSplineSurface::keeping_knots(&nurb)),
+            distance: 2.0,
+            bound: 0.0,
+            map: OffsetMap::default(),
+            uncertified: false,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let back = definition.offset_by(&k, &domain, -2.0, 1e-6);
+        let back = back.unwrap().unwrap();
+        let SurfaceKind::BSpline(back) = back.kind() else {
+            panic!("the base is a net");
+        };
+        let back = back.gw_nurb().unwrap();
+        assert_eq!((back.u_knots(), back.v_knots()), (&u[..], &v[..]));
+        assert_eq!(back.cpts(), nurb.cpts());
     }
 
     /// solidcore#3307, solidcraft#33512: an offset of a sheet is its base's by the two distances

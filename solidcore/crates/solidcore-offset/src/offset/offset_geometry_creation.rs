@@ -272,7 +272,7 @@ mod thread_corner;
 use thread_corner::ThreadCornerEnd;
 mod thread_separator;
 
-use crate::blend::fillet_section::interval::Ivl;
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_standard_solver::p1::CircularCrossSectionFsg;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::{Curve, CurveKind};
@@ -13618,13 +13618,21 @@ enum PieceInDomain {
 
 /// The steps, to the length of the edge itself, in which [`within_reach`] follows its extension.
 const REACH_STEPS: f64 = 64.0;
+/// The halvings of one of those steps in which it finds where the surface folds: to a millionth of it.
+const FOLD_HALVINGS: u32 = 20;
+/// The part of the last step's normal up to which a normal counts as none, as at a fold: the
+/// evaluation steps off a point without one by some 5e-12 of the parameter and gives the normal there.
+/// Less than what the halvings leave before a fold (2^-20 of a step's).
+const NO_NORMAL: f64 = 1e-7;
 
 /// The part of `whole`, the interval of an edge's extended UV curve `curve` in the domain of
 /// `surface`, that may hold the edge's new ends. A new end is within `reach` of the old corner, an
 /// end of `own` on the face's `old` surface. The extension is followed from there until it is farther
 /// than that, and is never cut inside `own`. It is not followed past where `surface` folds over
 /// itself either: no face runs on over a fold of its surface, and beyond one the extension turns back
-/// towards the corner. It only bounds where the ends are looked for.
+/// towards the corner. It ends just before a fold met there, and where the fold is at the corner itself
+/// there is no extension: one within the knot tolerance of the old end would be a span too short to
+/// keep. It only bounds where the ends are looked for.
 ///
 /// # Errors
 ///
@@ -13649,6 +13657,7 @@ fn within_reach(
         Ok((part(0, 0)?, part(1, 0)?.cross(part(0, 1)?)))
     };
     let step = own.length() / REACH_STEPS;
+    let tiny = EFF_ZERO_PARAM * (1.0 + own.max_dimension());
     let follow = |from: f64, to: f64| -> Result<f64> {
         let ((start, mut normal), count) = (at(from)?, ((to - from) / step).abs());
         let uv = curve.evaluate_point(k, from)?;
@@ -13656,15 +13665,35 @@ fn within_reach(
         // (the old end as moved is itself no farther than what moved it)
         let reach = reach.max(start.distance(corner));
         let step = step.copysign(to - from);
-        let mut steps = 1.0;
+        let (mut steps, mut before) = (1.0, from);
         // (the extension is ten lengths at most, and a NaN count is that many)
         while steps < count.min(10.0 * REACH_STEPS) {
             let t = from + steps * step;
             let (point, next) = at(t)?;
-            if point.distance(corner) > reach || next.dot(normal) < 0.0 {
+            if next.dot(normal) < 0.0 {
+                // it folds between the two: halved down to there, on the side it came from
+                let mut past = t;
+                for _ in 0..FOLD_HALVINGS {
+                    let middle = 0.5 * (before + past);
+                    if at(middle)?.1.dot(normal) > NO_NORMAL * normal.dot(normal) {
+                        before = middle;
+                    } else {
+                        past = middle;
+                    }
+                }
+                return Ok(if (before - from).abs() > tiny {
+                    before
+                } else {
+                    from
+                });
+            }
+            if point.distance(corner) > reach {
                 return Ok(t);
             }
-            normal = next;
+            // (at the fold itself there is no normal: the next one is held against the last)
+            if next.length() > NO_NORMAL * normal.length() {
+                (normal, before) = (next, t);
+            }
             steps += 1.0;
         }
         Ok(to)
@@ -13799,7 +13828,7 @@ fn near_box(
             Some(boxes) => boxes.over(&cell)?,
             None => surface.certified_bounding_box(k, &cell)?,
         };
-        let far = held.is_some_and(|b| edge.iter().all(|e| b.min_distance(e) > reach));
+        let far = held.is_some_and(|b| edge.iter().all(|e| proved_farther(&b, e, reach)));
         if far && !on_trim(&cell) {
             continue;
         }
@@ -13817,6 +13846,23 @@ fn near_box(
     Ok(kept
         .filter(|&kept| kept != [0, NEAR_CELLS, 0, NEAR_CELLS])
         .map(cells))
+}
+
+/// Whether every point of `a` is proved farther than `reach` from every point of `b`: the distance
+/// between the boxes is rounded down at each step. [`Extent3d::min_distance`] rounds to nearest, so
+/// it can be above a reach the exact distance is within. `false` where a side is unbounded.
+fn proved_farther(a: &Extent3d, b: &Extent3d, reach: f64) -> bool {
+    let (gap, other) = (a.min() - b.max(), b.min() - a.max());
+    let squared = |gap: f64, other: f64| {
+        let gap = round_down(gap.max(other)).max(0.0);
+        round_down(gap * gap)
+    };
+    let [x, y, z] = [
+        squared(gap.x, other.x),
+        squared(gap.y, other.y),
+        squared(gap.z, other.z),
+    ];
+    round_down(round_down(x + y) + z) > round_up(reach * reach)
 }
 
 /// The deepest halving of one Bezier segment by [`uv_piece_in_domain`].
@@ -13990,6 +14036,77 @@ mod tests {
     use super::*;
     use crate::kernel::ContactReadings;
     use crate::nurbs::math::CPoint;
+
+    /// [`within_reach`] ends an edge's extension before the surface folds over itself: on
+    /// `(u, v^2, 0)` along `u = 0`, from `v` = 129/128 down, the normal turns over at `v = 0`,
+    /// which the steps of 1/64 pass between two of them, or (from 1) land on. From 2e-8, a fold at
+    /// the corner within the knot tolerance, there is no extension.
+    #[test]
+    fn an_extension_ends_before_its_surface_folds() {
+        let k = Kernel::default();
+        let (a, b) = (-1.0, 257.0 / 128.0);
+        // v^2 over [a, b] as one quadratic patch
+        let net = [-1.0, 1.0].map(|x| {
+            [a * a, a * b, b * b]
+                .map(|y| CPoint::new(x, y, 0.0, NOW))
+                .to_vec()
+        });
+        let surface = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                2,
+                3,
+                5,
+                &net,
+                &[-1.0, -1.0, 1.0, 1.0],
+                &[a, a, a, b, b, b],
+            )
+            .unwrap(),
+        );
+        let whole = Extent1d::from_min_max(a, b);
+        let mut along =
+            BSplineCurve::create_line_segment(2, Vec3::new(0.0, a, 0.0), Vec3::new(0.0, b, 0.0))
+                .unwrap();
+        along.edit_parameterization(&whole).unwrap();
+        let along = Curve::from(along);
+        for own in [
+            Extent1d::from_min_max(129.0 / 128.0, 257.0 / 128.0),
+            Extent1d::from_min_max(1.0, 2.0),
+        ] {
+            let kept = within_reach(&k, &along, [&surface, &surface], &own, &whole, 2.0).unwrap();
+            assert!(kept.min() > 0.0 && kept.min() < 1e-6, "{kept:?}");
+            assert_eq!(kept.max(), whole.max());
+        }
+        let own = Extent1d::from_min_max(2e-8, 1.0);
+        let kept = within_reach(&k, &along, [&surface, &surface], &own, &whole, 2.0).unwrap();
+        assert_eq!(kept.min(), own.min());
+    }
+
+    /// Two points 0.772 and 0.367 apart in two directions are, exactly, no farther apart than the
+    /// reach here, though their distance rounded to nearest is above it: they are not proved
+    /// farther, whichever directions they are and either way round. A reach shorter by 1e-14 is
+    /// proved too short, and boxes that overlap are never apart.
+    #[test]
+    fn a_box_just_within_reach_is_not_proved_farther() {
+        let reach = 0.854_794_127_261_061_6;
+        let at = |x, y, z| Extent3d::from_points(Point3::new(x, y, z), Point3::new(x, y, z));
+        let origin = at(0.0, 0.0, 0.0);
+        for other in [
+            at(0.772, 0.367, 0.0),
+            at(0.0, -0.772, 0.367),
+            at(-0.367, 0.0, -0.772),
+        ] {
+            assert!(other.min_distance(&origin) > reach);
+            for (a, b) in [(&origin, &other), (&other, &origin)] {
+                assert!(!proved_farther(a, b, reach));
+                assert!(proved_farther(a, b, reach - 1.0e-14));
+            }
+        }
+        let wide = Extent3d::from_points(Point3::new(-1.0, -1.0, -1.0), Point3::new(1.0, 1.0, 1.0));
+        assert!(!proved_farther(&wide, &origin, 0.0));
+    }
 
     /// [`near_box`] keeps the whole of a trim, also a lobe that points of it 1/16 apart miss, and
     /// no curve beside the edge leaves the box: the surface along each side of it is farther than

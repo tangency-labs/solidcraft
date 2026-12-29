@@ -1508,7 +1508,7 @@ impl OffsetSurface {
         let mut right_off = Self::new(k, self.offset_distance.get(), sur_right, true, SS_UNKNOWN)?;
         right_off.allow_extension = self.allow_extension;
         // (not upstream) each half is cut from what this one was
-        let mut whole = self.clone();
+        let mut whole = self.clone_exact_bounded();
         whole.remember_uncut(self.surface.natural_uv_domain_with_nurb(k)?);
         left_off.origin = whole.origin.clone();
         right_off.origin = whole.origin;
@@ -9220,18 +9220,22 @@ mod tests {
         let nurb = nurb.unwrap();
         let base = Surface::from(BSplineSurface::keeping_knots(&nurb));
         let made = OffsetSurface::new(&k, 0.1, base, true, SS_UNKNOWN).unwrap();
+        // split across the other direction, and cut
+        let (low, high) = made.split_at(&k, 0.5, SurfParamType::V).unwrap();
         let mut s = Surface::from(made);
         s.trim_with_domain(&k, &mut Extent2d::from_bounds(0.1, 0.0, 0.9, 1.0))
             .unwrap();
-        let SurfaceKind::OffsetSurface(cut) = s.kind() else {
-            panic!("an offset");
-        };
-        let whole = cut.whole_base(&k).unwrap().unwrap();
-        let SurfaceKind::BSpline(whole) = whole.kind() else {
-            panic!("the base is a net");
-        };
-        let whole = whole.gw_nurb().unwrap();
-        assert_eq!(whole.u_knots(), u);
-        assert_eq!(whole.cpts(), nurb.cpts());
+        for part in [s, low, high] {
+            let SurfaceKind::OffsetSurface(cut) = part.kind() else {
+                panic!("an offset");
+            };
+            let whole = cut.whole_base(&k).unwrap().unwrap();
+            let SurfaceKind::BSpline(whole) = whole.kind() else {
+                panic!("the base is a net");
+            };
+            let whole = whole.gw_nurb().unwrap();
+            assert_eq!(whole.u_knots(), u);
+            assert_eq!(whole.cpts(), nurb.cpts());
+        }
     }
 }

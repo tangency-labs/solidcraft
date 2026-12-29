@@ -4856,6 +4856,21 @@ struct LineStart {
     aimed: std::cell::Cell<bool>,
 }
 
+/// The direction of `to` along the plane of normal `raw`, as numbers and enclosed, and how long `to`
+/// is that way. The enclosure holds a direction exactly in the plane, which the rounded one need not
+/// be: a line along the rounded one can leave the plane by more than it can be off where a net it
+/// meets is nearly tangent to the plane. It is the rounded one's own projection, wide by rounding
+/// only: that of `to` is wider by as much as `to` is longer across the plane than along it. `None`
+/// for no direction.
+fn in_plane(to: Vec3, raw: Vec3) -> Option<([Ivl; 3], Vec3, f64)> {
+    let flat = to - raw * (to.dot(raw) / raw.dot(raw));
+    let (u, length) = (flat.unitize().ok()?, flat.length());
+    let [[u0, u1, u2], [n0, n1, n2]] = [u, raw].map(|v| [v.x, v.y, v.z].map(Ivl::from));
+    let across = (u0 * n0 + u1 * n1 + u2 * n2) / (n0 * n0 + n1 * n1 + n2 * n2);
+    let direction = [u0 - n0 * across, u1 - n1 * across, u2 - n2 * across];
+    (length > 0.0 && direction.iter().all(|x| x.is_finite())).then_some((direction, u, length))
+}
+
 /// [`plane_net_piece`] where the normal sections pass the moved net by: in place of the plane's
 /// trace in them, the line in the plane from the edge point's foot `x0(s)` towards where the
 /// point the net carried there goes ([`net::carried_to_plane`]), one direction for the piece. It
@@ -4874,12 +4889,9 @@ fn plane_net_carried(
     let Ok(Some(([a, b], met))) = net::carried_to_plane(net, at, (plane.point, plane.raw)) else {
         return PieceBound::Unknown;
     };
-    let to = met - at;
-    let flat = to - plane.raw * (to.dot(plane.raw) / plane.raw.dot(plane.raw));
-    let (Ok(u), distance) = (flat.unitize(), flat.length()) else {
+    let Some((direction, u, distance)) = in_plane(met - at, plane.raw) else {
         return PieceBound::Unknown;
     };
-    let direction = [u.x, u.y, u.z].map(Ivl::from);
     let zero = Ivl::from(0.0);
     let piece = net::LinePiece {
         x0_mid: [mid.x0.x.v, mid.x0.y.v, mid.x0.z.v],
@@ -8832,6 +8844,28 @@ mod tests {
         start: &LineStart,
     ) -> PieceBound {
         super::plane_net_piece(over, mid, dt, plane, net, start, true)
+    }
+
+    /// [`in_plane`] encloses a direction exactly in the plane beside the numbers it goes with: for
+    /// the normal (1, 1, 1) the direction of (1, 0, 0) is along (2, -1, -1), whose unit parts are no
+    /// numbers a double holds, and the parts' sum, exactly 0, is held. So it is, and as narrow, of a
+    /// vector a million times longer across the plane than along it.
+    #[test]
+    fn a_direction_in_a_plane_is_enclosed_exactly() {
+        let raw = Vec3::new(1.0, 1.0, 1.0);
+        let flat = Vec3::new(2.0, -1.0, -1.0);
+        for to in [Vec3::X, raw * 1_048_576.0 + flat] {
+            let (held, u, length) = in_plane(to, raw).unwrap();
+            let exact = flat.unitize().unwrap();
+            assert!((u - exact).length() < 1e-9 && length > 0.0, "{u:?}");
+            for (x, u) in held.into_iter().zip([u.x, u.y, u.z]) {
+                assert!(x.hi - x.lo < 1e-14 && (x.mid() - u).abs() < 1e-9, "{x:?}");
+            }
+            let [x, y, z] = held;
+            let sum = x + y + z;
+            assert!(sum.lo <= 0.0 && sum.hi >= 0.0, "{sum:?}");
+        }
+        assert!(in_plane(raw, raw).is_none(), "square to the plane");
     }
 
     #[test]
