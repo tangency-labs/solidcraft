@@ -72,7 +72,7 @@ fn matched(sheet: &Body, pick: Vec3, target: &Body, edge: Vec3) -> (Body, f64, O
 /// it may take the rebuilt side's curve for its own, within the sewing distance.
 fn matched_within(sheet: &Body, pick: Vec3, target: &Body, edge: Vec3, slack: f64) -> (Body, f64, Option<String>) {
     let picked = sheet.face_at(pick, 1e-6).expect("the pick is on a face");
-    let (out, warning) = match_surface_with_warning(sheet, &[pick], target, &[edge], Continuity::G1, true).unwrap();
+    let (out, warning) = match_surface_with_warning(sheet, &[pick], target, &[edge], Continuity::G1, true, true).unwrap();
     println!("{} faces, {} edges, {} shared, {} mm², warning {warning:?}", out.face_count(), out.edge_count(), shared_count(&out), area(&out));
     let of = origins(&out).unwrap();
     let mut sorted = of.clone();
@@ -331,13 +331,41 @@ fn picks_across_coplanar_faces_still_build() {
     let first = sheet.face_at(v(5.0, 5.0, 0.0), 1e-6).unwrap();
     assert_eq!(first, 0, "the floor is the first face");
     let picks = [v(5.0, 5.0, 0.0), v(-5.0, 5.0, 0.0)];
-    let (out, _) = match_surface_with_warning(&sheet, &picks, &target_from(15.0), &[v(15.0, 5.0, 0.0)], Continuity::G1, true).unwrap();
+    let (out, _) = match_surface_with_warning(&sheet, &picks, &target_from(15.0), &[v(15.0, 5.0, 0.0)], Continuity::G1, true, true).unwrap();
     assert!((area(&out) - 250.0).abs() < 1e-6, "{}", area(&out));
     // but on faces of two surfaces they name two faces
     let bent = sewn_up(&[&floor(), &face(Vec3::ZERO, Y, Z, 10.0, 10.0)], 1);
-    let refused =
-        match_surface_with_warning(&bent, &[v(5.0, 5.0, 0.0), v(0.0, 5.0, 5.0)], &target_from(15.0), &[v(15.0, 5.0, 0.0)], Continuity::G1, true);
+    let refused = match_surface_with_warning(
+        &bent,
+        &[v(5.0, 5.0, 0.0), v(0.0, 5.0, 5.0)],
+        &target_from(15.0),
+        &[v(15.0, 5.0, 0.0)],
+        Continuity::G1,
+        true,
+        true,
+    );
     assert!(refused.unwrap_err().to_string().contains("different faces"));
+}
+
+/// The floor and its upright on x = 0, matched to a target that Reverse Normal turned over: the
+/// rebuilt floor faces down as the target does (#42459), and the upright is turned with it, which
+/// the warning says. A match saved before `turned_side` leaves both facing as they did, and says
+/// that the floor faces the other way than the target.
+#[test]
+fn a_turned_target_turns_the_joined_faces_too() {
+    let sheet = sewn_up(&[&floor(), &face(Vec3::ZERO, Y, Z, 10.0, 10.0)], 1);
+    let target = crate::reverse_faces(&target_from(15.0), &[]).unwrap();
+    let (on_floor, on_upright) = (v(5.0, 5.0, 0.0), v(0.0, 5.0, 5.0));
+    let facing = |b: &Body, p: Vec3| normal(b, b.face_at(p, 1e-6).expect("a face there"), p);
+    assert!(facing(&sheet, on_floor).z > 0.0 && facing(&target, v(20.0, 5.0, 0.0)).z < 0.0);
+    for (turned_side, side, said) in [(true, -1.0, TURNED), (false, 1.0, AGAINST)] {
+        let (out, warning) =
+            match_surface_with_warning(&sheet, &[on_floor], &target, &[v(15.0, 5.0, 0.0)], Continuity::G1, turned_side, true).unwrap();
+        assert_eq!(warning.as_deref(), Some(said), "turned_side {turned_side}");
+        assert!(facing(&out, on_floor).z * side > 0.0, "turned_side {turned_side}: the floor");
+        assert!(facing(&out, on_upright).dot(facing(&sheet, on_upright)) * side > 0.0, "turned_side {turned_side}: the upright");
+        assert!((area(&out) - 250.0).abs() < 1e-6 && shared_count(&out) == 1, "turned_side {turned_side}");
+    }
 }
 
 /// A sheet the sewing refuses: here the "rebuilt" face is the upright neighbour's own copy, which
@@ -468,7 +496,8 @@ fn a_rebuilt_face_is_as_the_match_alone_makes_it() {
                 for bodies in [[floor, upright], [upright, floor]] {
                     let sheet = sewn_up(&bodies, 1);
                     let f = sheet.face_at(pick, 1e-6).unwrap();
-                    let (single, warning) = match_surface_with_warning(&alone(&sheet, f), &[pick], target, &[edge], Continuity::G1, true).unwrap();
+                    let (single, warning) =
+                        match_surface_with_warning(&alone(&sheet, f), &[pick], target, &[edge], Continuity::G1, true, true).unwrap();
                     assert_eq!(warning, None);
                     let (out, rebuilt, warning) = matched(&sheet, pick, target, edge);
                     let case = format!("floor up {floor_up}, target up {target_up}, upright on the {at} side");
@@ -500,7 +529,7 @@ fn a_rebuilt_face_is_as_the_match_alone_makes_it() {
 #[test]
 fn a_match_saved_before_gives_the_rebuilt_face_alone() {
     let before = |sheet: &Body, pick: Vec3, target: &Body, edge: Vec3| {
-        let (out, warning) = match_surface_with_warning(sheet, &[pick], target, &[edge], Continuity::G1, false).unwrap();
+        let (out, warning) = match_surface_with_warning(sheet, &[pick], target, &[edge], Continuity::G1, true, false).unwrap();
         assert_eq!((out.face_count(), warning), (1, None));
         assert_eq!(out.history().unwrap().faces[0].change, Change::Modified);
         out
@@ -508,7 +537,7 @@ fn a_match_saved_before_gives_the_rebuilt_face_alone() {
     let as_alone = |sheet: &Body, pick: Vec3, target: &Body, edge: Vec3| {
         let out = before(sheet, pick, target, edge);
         let f = sheet.face_at(pick, 1e-6).unwrap();
-        let (single, _) = match_surface_with_warning(&alone(sheet, f), &[pick], target, &[edge], Continuity::G1, true).unwrap();
+        let (single, _) = match_surface_with_warning(&alone(sheet, f), &[pick], target, &[edge], Continuity::G1, true, true).unwrap();
         assert_eq!(out.record().faces[0].parameters(), single.record().faces[0].parameters(), "the surface");
         assert_eq!(face_sides(out.record()), face_sides(single.record()), "the side");
         out
@@ -671,7 +700,8 @@ fn matches_in_a_row_do_not_widen_the_kept_edge() {
     let d = 10.0 * sheet.tolerance();
     for top in [15.0, 20.0, 25.0] {
         let (out, warning) =
-            match_surface_with_warning(&sheet, &[v(-10.0, 0.0, 5.0)], &wall(top, top + 10.0), &[v(-10.0, 0.0, top)], Continuity::G1, true).unwrap();
+            match_surface_with_warning(&sheet, &[v(-10.0, 0.0, 5.0)], &wall(top, top + 10.0), &[v(-10.0, 0.0, top)], Continuity::G1, true, true)
+                .unwrap();
         let widest = out.record().edges.iter().filter(|e| e.uses.len() == 2 && e.uses[0].face != e.uses[1].face).map(|e| e.tolerance);
         let widest = widest.fold(0.0, f64::max);
         println!("top {top}: the shared edge is held within {widest:e}, the sheet within {:e}", out.tolerance());
@@ -747,7 +777,7 @@ fn a_cancelled_match_is_an_error_not_a_warning() {
     // Whether the `limit`-th check stopped the match, its answer looked at.
     let stopped = |limit: u64| {
         let (answer, stopped) = crate::within_polls(limit, || {
-            match_surface_with_warning(&sheet, &[v(5.0, 5.0, 0.0)], &target, &[v(15.0, 5.0, 0.0)], Continuity::G1, true)
+            match_surface_with_warning(&sheet, &[v(5.0, 5.0, 0.0)], &target, &[v(15.0, 5.0, 0.0)], Continuity::G1, true, true)
         });
         match answer {
             Err(e) => assert!(stopped && !matches!(e, KernelError::Invalid(_)), "check {limit}: {e}"),

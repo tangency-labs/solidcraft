@@ -28,7 +28,7 @@ pub(crate) const TURNED: &str = "the faces joined to the rebuilt one were turned
 
 /// What the user should know where the rebuilt face does not face as the target does: the match
 /// closed the sheet, whose faces then all face outwards, or the target was turned over (Reverse
-/// Normal), which a match does not follow.
+/// Normal), which a match saved before `turned_side` does not follow.
 pub(crate) const AGAINST: &str = "the rebuilt face faces the other way than the target (as it does where the match closes the sheet, whose faces then all face outwards, or where the target's normal was reversed): an Offset or a Thicken made on it goes to its other side";
 
 /// Whether failure `e` ends the match: the work was stopped (cancelled, or its allowance spent).

@@ -107,6 +107,7 @@ pub fn match_surface_with_warning(
     target: &Body,
     target_pick: &[Vec3],
     order: Continuity,
+    turned_side: bool,
     keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
@@ -186,7 +187,11 @@ pub fn match_surface_with_warning(
     // The rebuilt face takes the target's own sense at the seam: the two surfaces then meet the
     // same way round, which is what a stitch, a thicken or a display of the result reads. It is
     // turned where its normal at the seam's middle opposes the target's there.
-    let target_normal = Patch::of(target_record, target_face)?.normal_near(mid_near).map(|(t, _)| t);
+    // The sense counts: a target turned over (Reverse Normal) points against its surface's own
+    // normal (#42459).
+    let turned = turned_side && !crate::surfaces::face_sides(target_record).get(target_face).copied().unwrap_or(true);
+    let target_sense = if turned { -1.0 } else { 1.0 };
+    let target_normal = Patch::of(target_record, target_face)?.normal_near(mid_near).map(|(t, _)| t * target_sense);
     let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
     // The seam, whose stations read what the target does there along the direction the match
     // leaves in.
@@ -242,7 +247,8 @@ pub fn match_surface_with_warning(
         }
         // The rebuilt face against the target as the target is used, at the middle of the seam: the
         // sheet may have closed, and a closed shell's faces all face outwards, or the target may be
-        // used against its surface, whose own normal the rebuilt face takes, as in 0.74.0.
+        // used against its surface, whose own normal the rebuilt face takes without `turned_side`,
+        // as in 0.74.0.
         if now.and_then(|now| oppose(mid_near, (o, now), (target_record, target_face))) == Some(true) {
             notes.push(crate::match_sheet::AGAINST.into());
         }
@@ -431,7 +437,8 @@ impl Seam<'_> {
         };
         // The rebuilt face takes the target's own sense at the seam.
         let made_record = made.record();
-        let turn = Patch::of(made_record, 0)?.normal_near(self.mid).is_some_and(|(m, _)| (self.opposes)(m));
+        let sense = if crate::surfaces::face_sides(made_record).first().copied().unwrap_or(true) { 1.0 } else { -1.0 };
+        let turn = Patch::of(made_record, 0)?.normal_near(self.mid).is_some_and(|(m, _)| (self.opposes)(m * sense));
         let kept = crate::surfaces::Parts::of(made_record, &[(0, turn)])?.canonical()?;
         crate::surfaces::surface_body(&kept.brep)
     }
