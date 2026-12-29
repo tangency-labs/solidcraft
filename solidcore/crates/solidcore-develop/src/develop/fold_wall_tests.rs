@@ -429,7 +429,7 @@ fn a_tangent_developable_keeps_lengths() {
     let k = Kernel::default();
     // The point at u = 0.5, l = 1.
     let near = Vec3::new(1.5, 1.25, 7.0 / 12.0);
-    let (_, foot) = Wall::new(&k, &wall, near).unwrap();
+    let foot = fold_wall::foot(&k, &wall, near).unwrap();
     let at = foot.at + near;
     let side = (at, foot.normal);
     let anchor =

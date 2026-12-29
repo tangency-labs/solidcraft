@@ -398,8 +398,7 @@ impl FlatAnchor {
         if !(finite && numbers.into_iter().all(f64::is_finite)) {
             return Err(fail(DevelopFailure::NotFinite));
         }
-        let (wall, foot) = Wall::new(k, surface, near)?;
-        let side = wall.foot(on)?;
+        let (wall, [foot, side]) = Wall::new(k, surface, near, on)?;
         // The normal with the ruling up and the way u grows to the right looks at the reader.
         let (right, up) = sided(foot.ruling, side.normal, (normal, up), flip)?;
         let (sin, cos) = det::sin_cos(angle);
@@ -582,7 +581,7 @@ pub fn ruling_at(k: &Kernel, surface: &Surface, near: Point3) -> Result<(Point3,
     if !near.is_finite() {
         return Err(fail(DevelopFailure::NotFinite));
     }
-    let (_, foot) = Wall::new(k, surface, near)?;
+    let foot = fold_wall::foot(k, surface, near)?;
     let length = foot.ruling.length();
     Ok((near + foot.at, foot.ruling * (1.0 / length)))
 }
@@ -1277,7 +1276,6 @@ impl Follow<'_> {
         if let (Round::Wall(wall), Some(here)) = (&self.anchor.round, &self.here) {
             let flat = |t: f64| read(self.anchor, piece, t).map(|f| f.mid);
             let ask = Ask {
-                k: self.k,
                 piece,
                 t: [t0, t1],
                 ends: [f0, f1],
@@ -1285,7 +1283,7 @@ impl Follow<'_> {
                 lead: self.lead,
                 flat: &flat,
             };
-            let lift = match wall.step(here, &ask)? {
+            let lift = match wall.step(here, &ask) {
                 Ok(lift) => lift,
                 Err(why) => return Ok(Err(why)),
             };
