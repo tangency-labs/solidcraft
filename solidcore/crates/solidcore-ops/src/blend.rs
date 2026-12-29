@@ -150,6 +150,7 @@ mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
 mod flared_mouths;
+mod over_bites;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -168,6 +169,7 @@ pub use carry_on::{
     Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
+pub use over_bites::{bites_ordered, blend_over_bites, Bites, OverBites, PrismOf};
 pub use past_voids::with_voids_kept;
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
