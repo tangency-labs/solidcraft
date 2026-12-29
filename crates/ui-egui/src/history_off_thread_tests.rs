@@ -4399,6 +4399,43 @@ fn paste_new_computes_off_the_window_thread_and_then_selects_the_copies() {
     assert!(h.app.pastes.is_empty());
 }
 
+/// A paste waits for the sketch opened while it computed, and an Auto Constrain of that sketch goes
+/// past it: it lands in the open sketch, and after Finish Sketch the copies are in, once.
+#[test]
+fn auto_constrain_goes_past_a_paste_that_waits_for_the_sketch() {
+    let mut h = two_copied_parts();
+    let (before, features) = (component_names(&h), h.app.session.doc.features.len());
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+    }
+    h.step(&json!({"start": "sketch.auto_constrain"})).unwrap();
+    assert!(h.app.auto_constraining(), "it waits its turn behind the paste that computes");
+    let constraints = |h: &Harness| solidcraft_engine::cmd::family_support::read_sketch(&h.app.session.doc, sketch).unwrap().constraints.len();
+    assert_eq!(constraints(&h), 0);
+    drop(release);
+    for _ in 0..500 {
+        if !h.app.auto_constraining() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(constraints(&h), 12, "{:?}", status(&h));
+    assert_eq!(h.app.session.active_sketch, Some(sketch), "the sketch stays open");
+    assert_eq!(component_names(&h), before, "the paste waits for the sketch to close");
+    h.app.finish_sketch();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(constraints(&h), 12);
+    assert_eq!(component_names(&h).len(), before.len() + 2, "both copies are in, once: {:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), 2 * features + 1, "their histories, and the sketch");
+}
+
 /// Cancel leaves the design as it was and drops the copies still waiting; the same paste can be
 /// asked for again.
 #[test]
