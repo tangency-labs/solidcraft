@@ -7436,6 +7436,37 @@ fn a_body_of_separate_pieces_stays_one_body_when_asked() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #30212: Export Command Script writes `whole_bodies`, so a replay has the same bodies; a link
+/// to a place that is not looked at still says it; and only true or false is taken.
+#[test]
+fn a_whole_body_link_is_exported_listed_and_checked() {
+    let dir = folder("whole-bodies-script");
+    let a = dir.join("a.sc");
+    two_piece_part(&a, 5.0);
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": a, "whole_bodies": true}))["component"].as_u64().unwrap();
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let mut replayed = Session::default();
+    replayed.run_script(&exported["script"]).unwrap();
+    assert!(replayed.doc.links[&comp].whole_bodies);
+    assert_eq!(linked_names(&replayed, comp), ["Part"]);
+
+    for (command, target) in [("component.insert_design", json!({"path": a})), ("component.relink", json!({"component": comp, "path": a}))] {
+        for wrong in [json!("yes"), json!(1)] {
+            let mut p = target.clone();
+            p["whole_bodies"] = wrong;
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains("`whole_bodies` must be true or false"), "{command}: {error}");
+        }
+    }
+
+    for place in [r"\\evil.example\share\part.sc", r"\\.\COM1"] {
+        s.doc_mut().links.get_mut(&comp).unwrap().path = place.into();
+        assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["whole_bodies"], json!(true), "{place}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #30212: `reuse` takes the link that is there however it brings its bodies in, unless it is told
 /// how; one placement relinked on its own keeps its bodies as its link did.
 #[test]

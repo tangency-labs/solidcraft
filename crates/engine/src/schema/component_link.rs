@@ -933,6 +933,10 @@ pub enum LinkInfo {
         file: String,
         /// Always null: it is not looked for.
         found: Option<bool>,
+        /// Whether a body of the design made of several separate pieces is one body here too.
+        /// Left out when each piece is a body of its own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_bodies: bool,
         /// The network location.
         host: String,
         /// Always `not_allowed`.
@@ -954,6 +958,10 @@ pub enum LinkInfo {
         file: String,
         /// Always null: it is not looked for.
         found: Option<bool>,
+        /// Whether a body of the design made of several separate pieces is one body here too.
+        /// Left out when each piece is a body of its own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_bodies: bool,
         /// Always `unreadable`.
         state: LinkState,
         reason: String,

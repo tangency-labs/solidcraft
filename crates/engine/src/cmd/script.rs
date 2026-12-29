@@ -1231,6 +1231,9 @@ fn timeline_steps(
                         // So the replay refuses a file whose row of that id was replaced.
                         o.insert("configuration_identity".into(), json!(link.configuration_identity));
                     }
+                    if link.whole_bodies {
+                        o.insert("whole_bodies".into(), json!(true));
+                    }
                     // One command sets at most 64 parameters; merged edits can leave a link more.
                     let values: Vec<(&String, &String)> = link.parameters.iter().collect();
                     let mut chunks = values.chunks(64).map(|chunk| chunk.iter().copied().collect::<std::collections::BTreeMap<_, _>>());

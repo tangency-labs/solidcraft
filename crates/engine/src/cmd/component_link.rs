@@ -2633,14 +2633,19 @@ fn linked_bodies_read(
     Ok((linked, source, sha))
 }
 
-/// How a command's `structure` and `flexible` say a link keeps its design: `default` for what
-/// is left out. A link that keeps no components has no placements for the design's joints.
-fn keep_param(p: &Value, default: tree::Keep, cmd: &str) -> Result<tree::Keep> {
-    let flag = |key: &str| match p.get(key) {
+/// The yes-or-no parameter `key`; `None` when it is left out.
+fn flag_param(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
+    match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(on)) => Ok(Some(*on)),
         Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
-    };
+    }
+}
+
+/// How a command's `structure` and `flexible` say a link keeps its design: `default` for what
+/// is left out. A link that keeps no components has no placements for the design's joints.
+fn keep_param(p: &Value, default: tree::Keep, cmd: &str) -> Result<tree::Keep> {
+    let flag = |key: &str| flag_param(p, key, cmd);
     let structure = flag("structure")?.unwrap_or(default.structure());
     match (structure, flag("flexible")?) {
         (false, Some(true)) => Err(bad(cmd, "`flexible` needs the design's components (`structure: true`)")),
@@ -5179,7 +5184,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         Some(bytes) => configuration_id(bytes, selection, expected_identity).map_err(|e| bad(cmd, e.to_string()))?,
         None => None,
     };
-    let asked_whole = p.get("whole_bodies").and_then(Value::as_bool);
+    let asked_whole = flag_param(p, "whole_bodies", cmd)?;
     if asked_whole == Some(true) && importer.is_some() {
         return Err(bad(cmd, "`whole_bodies` applies to a design; a file an importer plugin reads has none"));
     }
@@ -8148,7 +8153,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let no_parameters = std::collections::BTreeMap::new();
     let configuration = with_parameters(configuration, &link_parameters(p, if same_source { &link.parameters } else { &no_parameters }, cmd)?);
     // A body of several pieces comes in as the link has it, unless told otherwise.
-    let whole_bodies = p.get("whole_bodies").and_then(Value::as_bool).unwrap_or(link.whole_bodies);
+    let whole_bodies = flag_param(p, "whole_bodies", cmd)?.unwrap_or(link.whole_bodies);
     let configuration = with_whole_bodies(configuration, whole_bodies);
     if same_source && p.get("configuration").is_none() && configuration.and_then(|c| c.identity) != link.configuration_identity {
         return Err(bad(cmd, "the selected configuration was replaced; select a configuration again"));
@@ -9618,6 +9623,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     path,
                     file: shown,
                     found: None,
+                    whole_bodies: whole(c),
                     state: LinkState::NotAllowed,
                     reason: format!("on the network location \\\\{host}, which is not allowed"),
                     host,
@@ -9633,6 +9639,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     path,
                     file: shown,
                     found: None,
+                    whole_bodies: whole(c),
                     state: LinkState::Unreadable,
                     reason: "names a device, not a file".into(),
                 }

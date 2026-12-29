@@ -43,7 +43,18 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "linked_bodies"]);
     assert_keys(
         input_schema_for::<RelinkParams>(),
-        &["component", "configuration", "configuration_identity", "flexible", "names", "occurrence", "parameters", "path", "structure", "whole_bodies"],
+        &[
+            "component",
+            "configuration",
+            "configuration_identity",
+            "flexible",
+            "names",
+            "occurrence",
+            "parameters",
+            "path",
+            "structure",
+            "whole_bodies",
+        ],
     );
     assert_keys(input_schema_for::<LinkModeParams>(), &["component", "flexible", "occurrence", "structure"]);
     assert_keys(input_schema_for::<SetLinkParametersParams>(), &["component", "merge", "parameters"]);
