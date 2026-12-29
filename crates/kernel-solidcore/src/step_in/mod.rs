@@ -1856,7 +1856,7 @@ impl Reader {
                         }
                         for f in &failed {
                             let (kind, faces, f) = match f {
-                                parallel::Note::LeftOut(f) => (IssueKind::FaceLeftOut, 1, f),
+                                parallel::Note::LeftOut(f) | parallel::Note::NotSewn(f) => (IssueKind::FaceLeftOut, 1, f),
                                 parallel::Note::Repaired(f) => (IssueKind::Repaired, 0, f),
                                 parallel::Note::NeedsRepair(f) => (IssueKind::NeedsRepair, 0, f),
                             };
@@ -1957,6 +1957,7 @@ impl Reader {
                         file_faces,
                         source_item: item,
                         face_origin,
+                        face_numbers: part.face_numbers.clone(),
                         refused: part.refused.clone(),
                         hidden: self.invisible.contains(&item),
                         layer: self.layers.get(&item).cloned(),

@@ -220,7 +220,12 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "415c6e6b30885a31"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
-    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "e2b38893d7b1838b"),
+    // Then only that line again, to 4.263145094738702E-5 mm: it is twice the widest edge's proved
+    // distance from its trims. That distance is 2.1315725455e-5 mm (the largest at 20,001
+    // parameters, at the edge's end) and `certified_lift` now proves 2.1315725474e-5 for it. The
+    // widest it proved before, 4.99723e-5, was on an edge 1.3748e-5 off: the value its halving
+    // happened to stop at under the 5e-5 it was asked for.
+    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bf4bf6835be3e886"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "2ab4b20e67da1d6a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "f55e475a97e6fc98"),
@@ -308,7 +313,14 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "755d089ebdf2a70c"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
     ("tests/step-regressions/two_prisms_overlapping_at_an_edge.step", "9f60bd5dca1e7c85"),
-    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "75791aa3e10d3b28"),
+    // Only line #8, the uncertainty, moved, from 0.0009953353737478536 to 0.0009099312474820228 mm:
+    // twice the widest edge's proved distance from its trims. The two wavy edges stand 4.1288e-4 mm
+    // off their trims on the wall (the largest at 20,001 parameters); `certified_lift` now proves
+    // 4.4069e-4 for those where it proved 4.9767e-4, the value its halving stopped at under the
+    // 5e-4 it was asked for. The widest is now the same two edges' trims on the flat end faces:
+    // they lie on those faces to rounding, but the plane's bound, which this change doesn't
+    // touch, still stops at 4.5497e-4.
+    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "fbc55652c1ba260f"),
     ("(assembly)", "86173d4e44182a16"),
 ];
 

@@ -23,9 +23,10 @@ use solidcore::math::det;
 use solidcore::topology::edge;
 use solidcore_ops::affine::{rotation, scaling, then, translation};
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::session::certifying;
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend, Body, BooleanOp,
-    CheckLevel, Corners, Error, FitKind,
+    blend, blend_with, make_box, make_cone, make_cylinder, make_sphere, make_torus, Blend,
+    BlendOptions, Body, BooleanOp, CheckLevel, Corners, Error, FitKind,
 };
 
 /// The pin's seam ruling the subjects are built with (any off the gap's middle), in degrees from
@@ -1815,6 +1816,65 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
     }
 }
 
+/// A disc r 50 and 40 high about +Z, its seam at 35.13 degrees from +X, with both rims rounded 6,
+/// and a pipe r 12 joined that runs 90 along +Y from (35, 0, 20): the pipe's foot crosses the
+/// disc's seam, and the rounds of the rims have their seams on the same meridian. The pipe's own
+/// seam lies at `seam` degrees round its axis from +X, towards the disc's bottom.
+fn pipe_on_a_rounded_disc(seam: f64) -> Body {
+    let disc = seam_at(make_cylinder([0.0; 3], 50.0, 40.0).unwrap(), 35.13);
+    let rims = [
+        edge_near(&disc, [0.0, 50.0, 0.0]),
+        edge_near(&disc, [0.0, 50.0, 40.0]),
+    ];
+    blend(&disc, Blend::Round, &rims, &[6.0], &[], Corners::Filled).unwrap();
+    let pipe = seam_at(make_cylinder([0.0; 3], 12.0, 90.0).unwrap(), seam);
+    let lay = rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap();
+    let onto = translation([35.0, 0.0, 20.0]).unwrap();
+    pipe.transform(&then(&lay, &onto).unwrap()).unwrap();
+    boolean(disc, pipe, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// solidcraft#41240: the round of the pipe's foot rolls over the disc's smooth rims, onto the rims'
+/// rounds, and from 5.4 to 6.3 its contact there crosses the rounds' own seams; it was refused as
+/// leaving its face. Expected: the volume between the ball rolled round the pipe and the two
+/// bodies, integrated along the ball's path (Gauss points, 1e-8 mm3). 5.0 stays off the seams.
+/// The pipe's own seam, where the ball has rolled off the disc's side (-54.87) or just beside
+/// that (15.13), changes nothing: the round was refused at every size there.
+#[test]
+fn a_round_that_rolls_over_a_rim_past_the_rims_seam_builds() {
+    all_fixes();
+    for (r, seam, added) in [
+        (5.0, -144.87, 503.240_741_1),
+        (5.5, -144.87, 595.299_096_6),
+        (6.3, -144.87, 753.052_240_4),
+        (5.5, -54.87, 595.299_096_6),
+        (6.0, 15.13, 692.470_586_2),
+    ] {
+        let b = pipe_on_a_rounded_disc(seam);
+        let whole = volume(&b);
+        let mut foot = Vec::new();
+        for i in 0..12 {
+            let (s, c) = (30.0 * f64::from(i) + 7.0).to_radians().sin_cos();
+            let x = 35.0 + 12.0 * c;
+            let e = edge_within(&b, [x, (2500.0 - x * x).sqrt(), 20.0 + 12.0 * s], 1e-5);
+            if !foot.contains(&e) {
+                foot.push(e);
+            }
+        }
+        // as the app runs a fillet first: the fits measured, not proved
+        certifying(false, || {
+            blend(&b, Blend::Round, &foot, &[r], &[], Corners::Filled)
+        })
+        .unwrap_or_else(|e| panic!("{r} at {seam}: {e:?}"));
+        b.check_solid().unwrap();
+        let made = volume(&b) - whole;
+        assert!(
+            (made - added).abs() < 1e-3,
+            "{r} at {seam}: {made} added, expected {added}"
+        );
+    }
+}
+
 /// A 60 x 40 x 40 block about the X axis with a bore r 8 along it, its seam at `seam` degrees
 /// from +Y toward +Z, and a hole r `hole` along +Z from the bore's axis at x = 30 out through the
 /// block's top.
@@ -2095,6 +2155,61 @@ fn a_round_too_large_beside_a_bore_is_refused_and_leaves_the_body() {
     );
     assert_eq!(b.counts().unwrap(), counts);
     assert_eq!(volume(&b), before);
+}
+
+/// solidcraft#43145: a round that builds only with the bore's seam turned, and that the caller's
+/// own check fails, is refused as it was before the seam was turned, and the part is left as it was.
+/// Taken, it was refused by that check later, when the caller no longer looked for a smaller radius.
+/// Where that check fails the part itself too, the round is kept, for the caller to judge.
+#[test]
+fn a_round_past_a_turned_seam_the_caller_would_not_keep_is_refused() {
+    use solidcore_ops::body::FinishJudge;
+    // the part has 10 faces, and one more with the round
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn fails_the_round(b: Body) -> Option<bool> {
+        Some(b.counts().ok()?[0] == 10)
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn fails_both(_: Body) -> Option<bool> {
+        Some(false)
+    }
+    all_fixes();
+    let round = |seam: f64, judge: Option<FinishJudge>| {
+        let b = bore_beside_a_wall(9.0, seam);
+        let e = edge_near(&b, [20.0, 10.0, 20.0]);
+        let options = BlendOptions {
+            judge,
+            ..BlendOptions::default()
+        };
+        let made = blend_with(
+            &b,
+            Blend::Round,
+            &[e],
+            &[4.0],
+            &[],
+            Corners::Filled,
+            options,
+        );
+        (made.map(|_| ()), volume(&b), b.counts().unwrap()[0])
+    };
+    let plain = volume(&bore_beside_a_wall(9.0, 35.128));
+    let want = bore_beside_a_wall_volume(9.0, &[4.0]);
+
+    let (made, v, faces) = round(35.128, Some(FinishJudge(fails_the_round)));
+    assert!(matches!(made, Err(Error::TooLarge { .. })), "{made:?}");
+    assert_eq!((v, faces), (plain, 10));
+
+    for judge in [None, Some(FinishJudge(fails_both))] {
+        let (made, v, faces) = round(35.128, judge);
+        assert!(made.is_ok(), "{judge:?}: {made:?}");
+        assert_eq!(faces, 11, "{judge:?}");
+        assert!(rel(v, want) < 1e-8, "{judge:?}: volume {v}, not {want}");
+    }
+
+    // with the seam out of the way the first try builds, and its result is taken as before
+    let (made, v, _) = round(270.0, Some(FinishJudge(fails_the_round)));
+    assert!(made.is_ok(), "{made:?}");
+    assert!(rel(v, want) < 1e-8, "volume {v}, not {want}");
 }
 
 /// Part B of solidcraft#41231: a ball r 30 with a pipe r 18 along +X, 70 long, and one r 15, 55
