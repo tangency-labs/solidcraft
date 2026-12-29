@@ -1,0 +1,26 @@
+{
+  "eu": {
+    "delete.canvases_lose_sketch": "Ezabatutako krokis bati jarraitzen dioten irudiek hark ematen zien tamaina eta lekua galtzen dituzte: {names}",
+    "diagnostic.body_tessellation_failed": "Gorputz honen teselazioak huts egin du.",
+    "dialog.taper_hint": "Diametroaren konikotasuna 1:10 edo −1:10 itzultzeko",
+    "prefs.library_merge_dropped": "Bateratutako liburutegi pertsonalek {max} sarreraren muga bete dute; {count} sarrera ez dira gorde.",
+    "recovery.not_deleted": "Ezin izan da berreskuratze-kopia ezabatu: {path}",
+    "sketch.taper_label": "{diameter} konikotasuna {ratio}",
+    "ui.design_properties.active_component": "{name} osagai aktiboak bere pieza-propietateak ditu: egin klik eskuineko botoiarekin nabigatzaileko bere errenkadan eta aukeratu Pieza-propietateak.",
+    "ui.design_properties.whole_design": "Propietate hauek diseinu osoarenak dira.",
+    "ui.extract_component_keep": "Atera fitxategira, osagaiak mantenduz…",
+    "ui.part_properties": "Pieza-propietateak",
+    "ui.part_properties.title": "Pieza-propietateak: {name}",
+    "ui.rib_distance_sign": "Balio positiboek horma mozten dute. Balio negatiboek luzatu egiten dute.",
+    "ui.rib_end_gap": "Amaierako tartea",
+    "ui.rib_end_offset": "Amaierako desplazamendua",
+    "ui.rib_path_automatic": "Automatikoa",
+    "ui.rib_path_endpoint": "Krokisaren muturra",
+    "ui.rib_path_support": "Euskarriraino",
+    "ui.rib_start_gap": "Hasierako tartea",
+    "ui.rib_start_offset": "Hasierako desplazamendua",
+    "ui.sheet_page.left_out": "Ikuspegi honetatik kanpo utzi da: {reason}",
+    "ui.sheet_page.perforation_limit": "Zulatze-zuloak kanpo utzi dira ({count}). Orriaren erregistro-muga gaindituko lukete. Garapen lauaren DXFak zulo guztiak ditu.",
+    "ui.sheet_page.perforations_invalid": "Zulatze-zuloak kanpo utzi dira, haien ukitze-lerroak baliogabeak direlako."
+  }
+}
