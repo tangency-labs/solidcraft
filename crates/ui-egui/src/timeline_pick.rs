@@ -1,6 +1,6 @@
 //! A comparison belongs to the report, never to the viewport selection or the undo stack.
 use crate::{SolveApp, ui_kit};
-use egui::{Rect, Stroke, pos2, vec2};
+use egui::{Rect, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::cmd::pick_history;
 use solidcraft_engine::doc::progress::Progress;
@@ -207,22 +207,25 @@ fn draw(ui: &mut egui::Ui, result: &PickEvidence) {
     let caption = format!("{}   ({x:.3}, {y:.3}, {z:.3}) mm", result.body);
     ui_kit::text(ui, &caption, ui_kit::Text::Cell);
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 6.0), egui::Sense::hover());
+    let (left, right) = area.split_left_right_at_fraction(0.5);
+    let image = |rect: Rect| rect.with_min_y(rect.top() + t.control_height).shrink(t.space_8);
+    let before = image(left);
+    let now = image(right);
+    if !before.is_positive() || !now.is_positive() {
+        return;
+    }
     let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
     for [x, y, z] in result.before.iter().chain(&result.now).flat_map(|line| line.points.iter().copied()).chain([result.point_mm]) {
         bounds.add(cad_values::Vec3::new(x, y, z));
     }
-    let half = area.width() / 2.0;
-    let size = vec2(half - t.space_16, area.height() - t.control_height - t.space_16);
     let mut cam = solidcraft_viewport::Camera::default();
-    let aspect = f64::from(size.x / size.y);
-    if size.x <= 0.0 || size.y <= 0.0 || !cam.fit_aspect(&bounds, aspect) {
+    let aspect = f64::from(before.aspect_ratio());
+    if !cam.fit_aspect(&bounds, aspect) {
         return;
     }
     let vp = cam.view_proj_bounds(aspect, &bounds);
-    let paint = |left: f32, title: &str, lines: &[PickLine], mark: bool| {
-        let rect = Rect::from_min_size(pos2(left, area.top()), vec2(half, area.height()));
+    let paint = |rect: Rect, image: Rect, title: &str, lines: &[PickLine], mark: bool| {
         let painter = ui.painter_at(rect);
-        let image = Rect::from_center_size(rect.center() + vec2(0.0, t.control_height / 2.0), size);
         let projection = crate::viewport::Proj { cam, vp, rect: image, bounds: None };
         painter.text(rect.center_top(), egui::Align2::CENTER_TOP, title, egui::FontId::proportional(t.font_label), t.text);
         for picked in [false, true] {
@@ -240,7 +243,7 @@ fn draw(ui: &mut egui::Ui, result: &PickEvidence) {
         }
     };
     let title = format!("{} #{}", tr!("cmd.edit_checkpoint"), result.checkpoint);
-    paint(area.left(), &title, &result.before, true);
-    paint(area.center().x, tr!("timeline.pick.current"), &result.now, false);
+    paint(left, before, &title, &result.before, true);
+    paint(right, now, tr!("timeline.pick.current"), &result.now, false);
     crate::scenario::publish_target("dialog:pick_history", area);
 }
