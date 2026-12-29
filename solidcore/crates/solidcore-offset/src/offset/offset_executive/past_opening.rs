@@ -364,11 +364,12 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
 }
 
 /// `r` where it is made, `None` where its step is refused for a reason of its own: the
-/// construction declines then. A cancellation, or an unported step, stays an error.
+/// construction declines then. A cancellation, an unported step or a defect of the kernel (#39522
+/// review) stays an error. Pinned by `a_fault_among_the_tries_with_seams_turned_is_kept`.
 pub(super) fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
     match r {
         Ok(made) => Ok(Some(made)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(e) if e.is_unported_or_cancelled() || e.is_defect() => Err(e),
         Err(_) => Ok(None),
     }
 }

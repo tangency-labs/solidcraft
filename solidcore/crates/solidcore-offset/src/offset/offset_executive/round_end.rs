@@ -46,12 +46,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::closing_strips::{self, Section};
 use super::consumed::{plane, Plane};
 use super::eliminated_strip::neighbour;
+use super::p1::ignored_unless_defect;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edge;
-use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::p2 as face;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
@@ -337,8 +338,12 @@ fn corner(
         let Some(u) = u else {
             return Ok(None);
         };
-        let at = eu2::binormal_ignoring_status(k, b, u, t, false)?;
-        // (where the evaluation fails, its values are out of all bounds)
+        // (a defect of the evaluation is no missing corner, #39522 review)
+        let options = eu3::BinormalOptions::default();
+        let read = eu3::evaluate_binormal(k, b, u, t, false, &options);
+        let Some(at) = ignored_unless_defect(read)? else {
+            return Ok(None);
+        };
         let unit = (at.face_normal.length() - 1.0).abs() <= UNIT;
         Ok(unit.then_some((at.point, at.face_normal, at.uv)))
     };

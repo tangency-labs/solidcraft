@@ -6554,7 +6554,9 @@ fn shell_trying_splits(
             Err(e) if !e.is_cancelled() => e,
             r => return r,
         };
-    if options.offset.distance >= 0.0 {
+    // a fault of the kernel is the answer, also one that stands beside the refusal: no shell made
+    // another way may hide it (#35649, #39522 review)
+    if options.offset.distance >= 0.0 || ends_the_tries(&refused) {
         return Err(refused);
     }
     match super::open_splits::any(kernel, original, faces) {
@@ -6787,7 +6789,8 @@ fn shell_with_rim_clearance(
             Ok(made) => return Ok(Ok(made)),
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = last_refusal(refusal, e),
-            Err(e) if e.is_unported_or_cancelled() => {
+            // (nor may a later clearance that builds hide a defect, #35649 review)
+            Err(e) if e.is_unported_or_cancelled() || is_fault(&e) => {
                 refusal = faulted(refusal, e);
                 break;
             }
@@ -11839,6 +11842,10 @@ mod tests {
         assert!(ends_the_tries(&SolidError::cancelled(OP_SHELL)));
         let twice = refused().with_retry("with the seams turned clear", later());
         assert!(!ends_the_tries(&refused()) && !ends_the_tries(&twice));
+        assert!(matches!(
+            super::super::past_opening::declined(Err(refused())),
+            Ok(None)
+        ));
         for fault in [defect.clone(), unported.clone()] {
             let met = faulted(Some(refused()), fault.clone());
             assert_eq!(met, Some(fault.clone()));
@@ -11846,6 +11853,9 @@ mod tests {
             let beside = later().with_retry("with the seams turned clear", fault.clone());
             assert!(!is_fault(&beside), "the refusal's own class hides it");
             assert!(ends_the_tries(&beside) && ends_the_tries(&fault));
+            // a way of its own that meets it does not decline
+            let met = super::super::past_opening::declined(Err(fault.clone()));
+            assert_eq!(met.unwrap_err(), fault);
         }
     }
 

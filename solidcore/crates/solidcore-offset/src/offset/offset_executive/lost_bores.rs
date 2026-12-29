@@ -389,7 +389,7 @@ fn cut_bore(
 ///
 /// # Errors
 ///
-/// A cancellation of any call made.
+/// A cancellation of any call made, or a defect of the kernel met there (#39522 review).
 pub(super) fn cavity(
     k: &mut Kernel,
     source: &Brep,
@@ -409,7 +409,7 @@ pub(super) fn cavity(
         mated,
     ) {
         // what one step cannot answer, the ordinary offset is asked
-        Err(e) if !e.is_cancelled() => Ok(None),
+        Err(e) if !(e.is_cancelled() || e.is_defect()) => Ok(None),
         made => made,
     }
 }
