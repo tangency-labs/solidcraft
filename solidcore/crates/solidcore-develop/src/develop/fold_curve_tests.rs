@@ -515,14 +515,13 @@ fn the_flats_point_lies_on_the_anchor() {
         let made = folded(&anchor, &l, [0.0, 1.0], TARGET).unwrap();
         close(ends(&made)[0], anchor.at().to_array(), 1e-12);
         let radius = det::hypot(anchor.at().x, anchor.at().y);
-        match surface {
-            Surface::Cylinder { .. } => close(anchor.at(), [0.0, 20.0, 4.0], 1e-12),
+        if let Surface::Cylinder { .. } = surface {
+            close(anchor.at(), [0.0, 20.0, 4.0], 1e-12);
+        } else {
             // On the wall, and the way to it square to the ruling.
-            _ => {
-                assert!((radius - 20.0 - anchor.at().z * det::tan(FRAC_PI_6)).abs() < 1e-12);
-                let off = near - anchor.at();
-                assert!((off.y * 0.5 + off.z * det::cos(FRAC_PI_6)).abs() < 1e-12);
-            }
+            assert!((radius - 20.0 - anchor.at().z * det::tan(FRAC_PI_6)).abs() < 1e-12);
+            let off = near - anchor.at();
+            assert!((off.y * 0.5 + off.z * det::cos(FRAC_PI_6)).abs() < 1e-12);
         }
     }
 }
