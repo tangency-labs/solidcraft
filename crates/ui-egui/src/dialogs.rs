@@ -1302,8 +1302,8 @@ impl DialogComputation {
         // With Allow acceptance of failed features on, OK keeps a feature whose build fails, in its
         // failed state (#34504). Only OK's copy: the preview, scripts and agents still refuse it.
         session.set_keep_failed_features(app.preferences.accept_failed_features);
-        // The window's operation check already evaluated this Join (#6901).
-        if let Some(joined) = app.op_check.joined_for(&cmds, app.session.revision) {
+        // The window's check already evaluated this Join (#6901) or Cut (#35111).
+        if let Some(joined) = app.evaluated_beside(d, &cmds) {
             session.prime(&joined);
         }
         // The live preview built these commands: OK takes its build of a round or chamfer and
@@ -1888,7 +1888,7 @@ impl Dialog {
                 Kind::ReplaceFace,
                 vec![SelInput::new("Faces", PLANAR_FACES, true), SelInput::new("Target", PLANES | PLANAR_FACES, false)],
             ),
-            "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true)]),
+            "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true).chains()]),
             "solid.boundary_fill" => Dialog::new(
                 Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
                 vec![SelInput::new("Tools", FILL_TOOLS, true)],
@@ -4339,7 +4339,7 @@ impl Dialog {
             if !inp.chained() || inp.items == inp.chain_written {
                 continue;
             }
-            let (tangent, loops) = (inp.chain == Some(true), inp.open_loops);
+            let (tangent, loops, faces) = (inp.chain == Some(true), inp.open_loops, inp.accept == FACES);
             let listed = selection::ItemSet::of(&inp.items);
             let written = selection::ItemSet::of(&inp.chain_written);
             let gone = selection::ItemSet::of(inp.chain_written.iter().filter(|x| !listed.contains(x)));
@@ -4363,6 +4363,7 @@ impl Dialog {
                         continue;
                     }
                     None if weld => crate::dialogs_weld::tangent_curves(s, &x),
+                    None if tangent && faces => face_chain(s, &x),
                     None => seed_chain(s, &x, tangent, loops, boundary && index == 0),
                 };
                 if old && chain.iter().any(|y| gone.contains(y)) {
@@ -4610,6 +4611,17 @@ fn seed_chain(s: &Session, sel: &Sel, tangent: bool, loops: bool, loop_order: bo
         return open;
     }
     if tangent { input_curve_chain(s, sel, loop_order) } else { vec![sel.clone()] }
+}
+
+/// What a face pick stands for with Tangent Chain on: the faces that continue it smoothly
+/// ([`solidcraft_engine::doc::ModelBody::face_chain`]), the pick first; anything else alone.
+fn face_chain(s: &Session, sel: &Sel) -> Vec<Sel> {
+    if let Sel::Face { body, index, point } = sel
+        && let Some(b) = crate::open_meshing::session_world(s).body(body)
+    {
+        return b.face_chain(*index, *point).into_iter().map(|(index, point)| Sel::Face { body: body.clone(), index, point }).collect();
+    }
+    vec![sel.clone()]
 }
 
 /// The open loop an edge pick lies on (`ModelBody::open_loop`, the record's topology): the pick
@@ -5693,7 +5705,8 @@ fn repeatable(d: &Dialog) -> bool {
         Kind::Extrude { .. } => !press_pull_extrude(d),
         // Paste opens Move/Copy just to place the component it made.
         Kind::Move { .. } => !crate::dialogs_move::pasted(d),
-        Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) => true,
+        // One hole or round of an imported part after another (#36916).
+        Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) | Kind::DeleteFaces { .. } => true,
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
         Kind::Section { add, .. } => *add,
         // A text just placed: Apply keeps it, and the next click places another (#36875).
@@ -7461,6 +7474,29 @@ fn missing_edge_label(s: &Session, p: Vec3) -> String {
     tr!("ui.fillet_missing_edge", point = &at)
 }
 
+/// Says that the window's Cut, or the cuts a Pattern, Mirror or Combine makes, leaves a closed cavity
+/// inside a body, while the cut can still be changed (#35111). A pocket stopped short of the face by
+/// mistake and one made for a magnet look the same here, so the text names both. Its feature keeps
+/// its own warning in the timeline. Under the fold of a long window (a Pattern's), a new note
+/// scrolls into view once, as a refusal does. A window set to another operation says nothing, also
+/// while the preview still shown is that of its Cut.
+fn sealed_cavity_row(app: &SolveApp, d: &Dialog, ui: &mut egui::Ui) {
+    use crate::tool_form::{Field, render_region};
+    let shown_id = egui::Id::unique("sc_dialog_sealed_cavity_shown");
+    let beside = app.cut_check.sealed();
+    let sealed = if beside.is_empty() { &app.preview.sealed } else { beside };
+    if sealed.is_empty() || !crate::op_auto::may_cut(&d.kind) {
+        ui.data_mut(|m| m.remove::<bool>(shown_id));
+        return;
+    }
+    let text = tr!("ui.cut_seals_cavity", bodies = &sealed.join(", "));
+    let note = render_region(ui, [Field::warning("sealed_cavity", &text).target("dialog:sealed_cavity")]);
+    if ui.data(|m| m.get_temp::<bool>(shown_id)).is_none() {
+        ui.scroll_to_rect(note, None);
+        ui.data_mut(|m| m.insert_temp(shown_id, true));
+    }
+}
+
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
     use crate::tool_form::{Accessory, Content, Field, render, render_region};
     if matches!(d.kind, Kind::SketchModify(_))
@@ -7501,6 +7537,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         }
     } else {
         ui.data_mut(|m| m.remove::<&'static str>(note_shown_id));
+    }
+    if d.error.is_none() && app.preview.error.is_none() {
+        sealed_cavity_row(app, d, ui);
     }
     // A Parting Draft that left holes or inside rounds as drawn through their axis builds, and
     // says which features may need a core.
@@ -8753,6 +8792,7 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         }
         app.preview.reset();
         app.op_check.abandon();
+        app.cut_check.abandon();
     }
     let edited = app.dialog.as_ref().and_then(|d| d.editing).and_then(|(id, _)| match &app.session.doc.feature(id)?.kind {
         FeatureKind::Extrude { sketch, .. }
@@ -8962,6 +9002,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(d) = app.dialog.take() else {
         // The window a check was for closed: it stops (#6901).
         app.op_check.abandon();
+        app.cut_check.abandon();
         return;
     };
     // The plugin's tool window owns the form and actions. This dialog only routes viewport picks.
@@ -9005,7 +9046,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     crate::op_auto::update(app, &mut d);
     // A check running beside the window, or waiting for its inputs to stand still, is taken in
     // (and started) on a later frame.
-    if app.op_check.busy() {
+    if app.op_check.busy() || app.cut_check.busy() {
         ctx.request_repaint_after(std::time::Duration::from_millis(30));
     }
     // After the operation is chosen: Target Bodies come and go with it in the same frame, so the
@@ -11283,10 +11324,10 @@ fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
     groups
 }
 
-/// Run the dialog's commands on the window thread, taking the Join its operation check already
-/// evaluated for them (#6901).
+/// Run the dialog's commands on the window thread, taking the Join (#6901) or Cut (#35111) already
+/// evaluated for them beside the window.
 fn run_primed(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
-    let joined = apply_commands(app, d).ok().and_then(|cmds| app.op_check.joined_for(&cmds, app.session.revision));
+    let joined = apply_commands(app, d).ok().and_then(|cmds| app.evaluated_beside(d, &cmds));
     if let Some(joined) = &joined {
         app.session.prime(joined);
     }

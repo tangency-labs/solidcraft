@@ -5903,6 +5903,7 @@ fn regroup_split_region(k: &mut Kernel, b: &mut Brep, r: RegionId) -> Result<()>
     }
     // each shell's outer shell: itself, or the outer shell a void lies directly inside
     let mut outer: Vec<usize> = (0..shells.len()).collect();
+    let mut rays = shell::NestingRays::new(b);
     for (i, &s) in shells.iter().enumerate() {
         if !void.get(i).copied().unwrap_or(false) {
             continue;
@@ -5913,7 +5914,7 @@ fn regroup_split_region(k: &mut Kernel, b: &mut Brep, r: RegionId) -> Result<()>
             if i == j || void.get(j).copied().unwrap_or(true) {
                 continue;
             }
-            let nested = shell::is_inner_shell_of(k, b, s, Some(t))?;
+            let nested = shell::is_inner_shell_of_kept(k, b, s, Some(t), &mut rays)?;
             if nested == TRUE {
                 held_by = Some(j);
                 break;

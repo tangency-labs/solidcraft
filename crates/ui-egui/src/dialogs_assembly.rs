@@ -2423,10 +2423,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 f.animate = false;
             }
             if f.animate {
-                let now = host.time_seconds();
-                // 48 steps over 3 s: each one a preview.
-                f.phase = ((now / 3.0).fract() * 48.0).floor() / 48.0;
-                host.request_frame_after(std::time::Duration::from_millis(30));
+                play_on(app, host, &mut f.phase, 3.0, 48.0);
             }
         }
         Asm::JointOrigin { name, frame, .. } => {
@@ -4427,6 +4424,18 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     })
 }
 
+/// Moves a playing joint on to the step of its motion that is due, one round of `steps` steps
+/// taking `seconds`: each step is a preview. While the preview is refused (a minimum above the
+/// maximum), the motion stands still, so the refusal stays on screen instead of coming and going
+/// with every step. It goes on once another input is accepted.
+pub(crate) fn play_on(app: &SolveApp, host: &impl ToolBody, phase: &mut f64, seconds: f64, steps: f64) {
+    if app.preview.error.is_some() {
+        return;
+    }
+    *phase = ((host.time_seconds() / seconds).fract() * steps).floor() / steps;
+    host.request_frame_after(std::time::Duration::from_millis(30));
+}
+
 /// The preview's commands: OK's, with the joint's values playing its motion while animating.
 pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
     if let Asm::Coupling(f) = k {
@@ -4537,6 +4546,9 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         WorldScene::Feature
     };
     Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
+        // As a preview of the design unplaced says it (#35111): its Combine, Pattern and Mirror run
+        // their cut here instead.
+        built.sealed = preview.model.sealed_by_cut(&preview.doc, preview.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
             let before_frames = s.placed_document().body_frames_with_source(&raw);

@@ -475,29 +475,21 @@ fn checkbox_response(ui: &mut egui::Ui, label: &str, on: bool, help: Option<&str
     (rect, response.backing_on_hover_text(help.unwrap_or(label)))
 }
 
-/// The host's text for [`text_emphasis`]: the two style names, and why Bold is off.
+/// The host's text for [`text_emphasis`]: the two style names.
 pub struct EmphasisLabels<'a> {
     pub bold: &'a str,
     pub italic: &'a str,
-    pub no_bold: &'a str,
 }
 
 /// Compact bold/italic toggles for text. Tokens: scope font/control tokens.
 /// The glyphs keep the familiar B/I treatment; accessible names are the host's style names.
-pub fn text_emphasis(ui: &mut Ui, bold: &mut bool, italic: &mut bool, bold_enabled: bool, labels: &EmphasisLabels<'_>) {
+pub fn text_emphasis(ui: &mut Ui, bold: &mut bool, italic: &mut bool, labels: &EmphasisLabels<'_>) {
     use crate::type_face::RichTextExt as _;
-    for (key, text, value, label, enabled) in [
-        ("Bold", egui::RichText::new("B").semibold(), bold, labels.bold, bold_enabled),
-        ("Italic", egui::RichText::new("I").italics(), italic, labels.italic, true),
-    ] {
-        if !enabled {
-            *value = false;
-        }
-        let mut response = ui.add_enabled_ui(enabled, |ui| ui.toggle_value(value, text).backing_on_hover_text(label)).inner;
-        if !enabled {
-            response = response.backing_on_disabled_hover_text(labels.no_bold);
-        }
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled() && enabled, *value, label));
+    for (key, text, value, label) in
+        [("Bold", egui::RichText::new("B").semibold(), bold, labels.bold), ("Italic", egui::RichText::new("I").italics(), italic, labels.italic)]
+    {
+        let response = ui.toggle_value(value, text).backing_on_hover_text(label);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *value, label));
         solidcraft_ui_registry::publish_target_as(&format!("dialog:{key}"), &format!("dialog:emphasis:{key}"), response.rect);
     }
 }

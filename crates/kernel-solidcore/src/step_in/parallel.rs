@@ -992,7 +992,7 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
             && part.closed
         {
             notes.extend(not_sewn(&pieces, &part));
-            notes.extend(carried_on(&faces, &part.face_origin));
+            notes.extend(repaired_alone(&faces, &part.face_origin));
             return Ok((part, notes));
         }
         if (left_out.is_empty() && !open_shell) || left_out.len() >= faces.len() || rounds >= MAX_LEFT_OUT_ROUNDS {
@@ -1041,7 +1041,7 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         if over_the_limit(&refused.msg) { Failure { msg: format!("the solid is {}", too_large(ex)), ..refused } } else { refused }
     })?;
     notes.extend(not_sewn(&pieces, &part));
-    notes.extend(carried_on(&faces, &part.face_origin));
+    notes.extend(repaired_alone(&faces, &part.face_origin));
     notes.extend(fails);
     Ok((part, notes))
 }
@@ -1055,11 +1055,15 @@ fn not_sewn<'a>(pieces: &'a [(u64, Body)], part: &Part) -> impl Iterator<Item = 
     pieces.iter().filter(move |(face, _)| !sewn.contains(face)).map(move |(face, _)| Note::NotSewn(format!("left out: face #{face}: {without}")))
 }
 
-/// The note for the splines carried on in the faces `returned`, of those read one by one, an edge
-/// two faces share counted once.
-fn carried_on(faces: &[solidcore_step::topology::FaceRead], returned: &[u64]) -> Option<Note> {
-    let carried: Vec<(u64, f64)> = faces.iter().filter(|f| returned.contains(&f.face)).flat_map(|f| f.carried.iter().copied()).collect();
-    solidcore_step::topology::carried_note(&carried).map(Note::Repaired)
+/// The notes for what was repaired in the faces `returned`, of those read one by one: the splines
+/// carried on to their vertices, and the chords read as their arcs. An edge two faces share is
+/// counted once.
+pub(super) fn repaired_alone(faces: &[solidcore_step::topology::FaceRead], returned: &[u64]) -> Vec<Note> {
+    use solidcore_step::topology::{carried_note, chords_note};
+    let returned: Vec<_> = faces.iter().filter(|f| returned.contains(&f.face)).collect();
+    let carried: Vec<(u64, f64)> = returned.iter().flat_map(|f| f.carried.iter().copied()).collect();
+    let chords: Vec<u64> = returned.iter().flat_map(|f| f.chords.iter().copied()).collect();
+    [carried_note(&carried), chords_note(&chords)].into_iter().flatten().map(Note::Repaired).collect()
 }
 
 /// A refusal of SMLib's that names a face of the record it was given by its index there

@@ -101,6 +101,38 @@ fn a_draft_into_a_hole_refused_by_0_70_0_builds_on_undo() {
     assert!(near(rebuilt, 64103.078965), "rebuilt: {rebuilt}");
 }
 
+/// `draft-floor-ribs-0.75.0.sc` was saved by the SolidCraft 0.75.0 release CLI (#13701): a block of
+/// 80 x 79 x 32.5 with a pocket 74 x 73 in it, walls of 3, a floor of 2.5 and four ribs on the
+/// floor, x from 46 to 51, 3 wide and up to z = 10. The floor is drafted 5 degrees about the
+/// pocket's end x = 77. It falls by t = tan 5 = 0.0874886635 per mm, so it is at the underside at
+/// x = 77 - 2.5 / t = 48.4248692 and leaves the block from there to the pocket's other end x = 3,
+/// a slot 45.4248692 long. 0.75.0 left the underside closed there without a message: 26452.896481.
+///
+/// The pocket takes 73 (74 x 30 + t (74^2 - 45.4248692^2) / 2) = 172957.519 of the block's 205400.
+/// A rib stands on the underside up to the slot's end and on the floor past it, so the ribs add
+/// 4 x 3 (10 x 5 - t (51 - 48.4248692)^2 / 2) = 596.519019. Together that is 33038.999701.
+///
+/// Opened now, the rebuild says the part came out differently and keeps it as saved; Undo shows it
+/// rebuilt.
+#[test]
+fn a_floor_drafted_through_the_underside_between_ribs_saved_by_0_75_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-floor-ribs-0.75.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 26_452.896481), "shown as 0.75.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = volume(&opened);
+    assert!(near(kept, 26_452.896481), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 33_038.999701), "rebuilt: {rebuilt}");
+}
+
 /// A session with one tapered extrude of the closed polygon `pts`, or the refusal.
 fn tapered(pts: serde_json::Value, extent: serde_json::Value) -> Result<Session, String> {
     let mut s = Session::default();
