@@ -14,12 +14,15 @@
 
 use cad_values::Vec3;
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
 use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, vec3_of};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
+
+pub(crate) mod sizes;
 
 pub(super) static SPEC: Spec = Spec {
     name: "hole",
@@ -104,13 +107,15 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
 /// tapped hole's tap drill), each as it is cut with the print allowance (#36051).
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let Kind::Hole { diameter, kind, cb_diameter, cs_diameter, opts, .. } = &d.kind else { return Vec::new() };
-    let eval = |e: &str, k| app.session.doc.eval(e, k).ok();
+    let doc = &app.session.doc;
+    let changed = crate::hole_params::values(doc, &d.kind);
+    let read = |text: &str, kind: ValueKind| crate::hole_params::read(doc, changed.as_ref(), text, kind);
     let mouth = match kind {
-        1 => crate::dialogs_hole::recess_diameter(&app.session.doc, opts, 1, cb_diameter, &eval).unwrap_or(0.0),
-        2 => crate::dialogs_hole::recess_diameter(&app.session.doc, opts, 2, cs_diameter, &eval).unwrap_or(0.0),
-        _ => crate::dialogs_hole::bore_diameter(&app.session.doc, diameter, opts, &eval).unwrap_or(0.0),
+        1 => crate::dialogs_hole::recess_diameter(doc, opts, 1, cb_diameter, &read),
+        2 => crate::dialogs_hole::recess_diameter(doc, opts, 2, cs_diameter, &read),
+        _ => crate::dialogs_hole::bore_diameter(doc, diameter, opts, &read),
     };
-    circle(base, n, mouth * 0.5)
+    circle(base, n, mouth.unwrap_or(0.0).abs() * 0.5)
 }
 
 #[cfg(test)]
