@@ -17789,18 +17789,42 @@ mod tests {
 
     /// #38961: a typed tolerance of 0.0000155 mm, about what Stitch picks by itself at this size,
     /// joins one seam and leaves the other open: 3 * 4 - 1 = 11 edges, all but the joined one open.
-    /// The walls Thicken then makes enclose no volume, and it refuses them, naming the seam.
-    /// SolidCraft 0.71.0 kept both.
+    /// SolidCraft 0.71.0 kept walls that enclose no volume, or refused. The two pieces are now
+    /// thickened each to its own side, and the wall holds what they hold.
+    ///
+    /// By hand: the piece on its own is `WB`'s first wall, which faces the other way from the joined
+    /// two. An extruded wall thickened by `t` holds `A t + M t |t|` on one side and `A t - M t |t|`
+    /// on the other, `M` half its length, 10, times its spline's net turn: from the end leg
+    /// (-2, -3) to the end leg (3, -4), whose cross product is 17 and dot product 6, the angle with
+    /// the tangent 17 / 6, 1.231504 rad. `M` = 6.157519, and turning this one wall over changes the
+    /// wall of the closed sheet by `2 M t |t|`. The pieces meet in the seam alone, so nothing is
+    /// counted twice, and each keeps its own side face there: 14 faces and 2.
     #[test]
     fn a_thicken_across_an_open_seam_never_leaves_a_body_without_a_volume() {
-        let mut s = walls_joined_by_a_tangent_surface(1.0, false, Some("0.0000155"));
-        let st = s.world_state().unwrap();
-        let sheet = &st.body("WB").unwrap().body;
-        assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.open_edge_count().unwrap()], [3, 11, 10]);
-        for t in [-1.0, 2.0] {
-            let params = json!({"bodies": ["WB"], "thickness": t, "operation": "new", "body_name": "Wall"});
-            let error = s.execute("surface.thicken", &params).unwrap_err().to_string();
-            assert!(error.contains("the walls do not enclose a volume") && error.contains("a seam may still be open"), "thickness {t}: {error}");
+        let sheet = |tolerance: Option<&str>, open: [usize; 3]| {
+            let s = walls_joined_by_a_tangent_surface(1.0, false, tolerance);
+            let st = s.world_state().unwrap();
+            let sheet = &st.body("WB").unwrap().body;
+            assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.open_edge_count().unwrap()], open);
+            s
+        };
+        let wall = |s: &mut Session, t: f64, faces: usize| {
+            run(s, "surface.thicken", json!({"bodies": ["WB"], "thickness": t, "operation": "new", "body_name": "Wall"}));
+            let st = s.world_state().unwrap();
+            let body = &st.body("Wall").unwrap().body;
+            assert!(!body.is_surface(), "thickness {t}");
+            assert!(matches!(solidcraft_kernel::validity(body).smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "thickness {t}");
+            assert_eq!(body.face_count(), faces, "thickness {t}");
+            let v = volume(s, "Wall");
+            run(s, "edit.undo", json!({}));
+            v
+        };
+        let mut closed = sheet(None, [3, 10, 8]);
+        let mut open = sheet(Some("0.0000155"), [3, 11, 10]);
+        for t in [-1.0_f64, 2.0] {
+            let want = wall(&mut closed, t, 14) + 2.0 * 6.157_519 * t * t.abs();
+            let got = wall(&mut open, t, 16);
+            assert!((got - want).abs() < 1e-5 * want, "thickness {t}: {got} not {want}");
         }
     }
 
