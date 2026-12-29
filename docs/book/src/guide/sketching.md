@@ -811,6 +811,9 @@ nothing picked yet, click it once: its value box opens with the value selected, 
 and the tool stays on for the next dimension. The dimension's text always takes the click; its
 lines take it only away from sketch points and curves, which still start a new dimension.
 
+To move a dimension's text, drag it. To move several together, select them and drag one of them:
+they all move by the same amount, in one undo step. Geometry selected with them stays where it is.
+
 To type values in a small window instead, set **Preferences › Sketch › Dimension values** to
 **In a window**. The Dimension tool then places the text first: click what you want to
 measure, then where the text goes, and the window opens there (double-clicking a dimension

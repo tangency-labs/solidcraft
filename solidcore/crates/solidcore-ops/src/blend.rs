@@ -3468,6 +3468,24 @@ fn mixed_saddle_passes(
     })))
 }
 
+/// Whether `e` is on a tangent chain of `edges` with one of `others` ([`chains_among`]).
+fn chained_to_one_of(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    e: EdgeId,
+    others: &[EdgeId],
+) -> solidcore::Result<bool> {
+    let chains = chains_among(k, b, edges, BAND_CHAIN_TANGENCY)?;
+    let chain_of = |e: EdgeId| edges.iter().zip(&chains).find(|(x, _)| **x == e);
+    let Some((_, own)) = chain_of(e) else {
+        return Ok(false);
+    };
+    Ok(others
+        .iter()
+        .any(|&o| chain_of(o).is_some_and(|(_, chain)| chain == own)))
+}
+
 /// The original overflow split first, then, only if refused, the same construction
 /// with fitting tangent joins coupled too. Both attempts keep mandatory pairs.
 /// A saved untouched input supplies the retry; a successful first result is returned
@@ -3612,17 +3630,18 @@ fn overflow_first(
 /// so the edge at index i of `b` is at index i of `fresh`), the asked edges tagged ([`Picked`]).
 /// A blend whose classification alone fails (not a refusal: the kernel builds no geometry for
 /// it alone) goes as the first call found it, which blended it with the others (#10843). A
-/// blend refused alone is refused.
+/// blend refused alone is refused, but for one that does not overflow and is too large only alone, on
+/// a chain with one that overflows ([`chained_to_one_of`]).
 /// A blend that overflows alone but not with the other asked blends (#22796: a round that
 /// alone runs on past its end into a notch, where with the round of the notch's side edge it
 /// turns the corner) stays with the others: going first, it would be built past its corner
 /// before the round it meets there. Each other asked edge is then what is left of it, the
 /// edges carrying its tag, rounded at its size in a second pass that is handed the faces the
 /// first made, so it meets the first rounds as one blend. An asked edge with nothing left is
-/// `dropped`. Where a first round took one whole that it runs on into, all are first tried in one
-/// pass, which leaves none sharp ([`chain_as_one`]). Two rounds coupled at a mitre or an
-/// overflowing end go first together. Where none goes first, or all do, the edges are rounded
-/// together as before. Every pass turns as `turn`. The result is `fresh`, untagged.
+/// `dropped`. Where a first round took one whole that it runs on into, or is refused beside one,
+/// all are first tried in one pass, which leaves none sharp ([`chain_as_one`]). Two rounds coupled
+/// at a mitre or an overflowing end go first together. Where none goes first, or all do, the edges
+/// are rounded together as before. Every pass turns as `turn`. The result is `fresh`, untagged.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first
 fn overflow_first_split(
     k: &mut Kernel,
@@ -3693,6 +3712,13 @@ fn overflow_first_split(
             {
                 unclassified = true;
             }
+            // too large alone, but one that overflows runs on into it: its round there ends on
+            // that one's, not on the faces it does not fit beside alone
+            Err(Refused::Error(
+                Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. },
+            )) if stopped.overflow.is_none()
+                && !overflowing.contains(&e)
+                && chained_to_one_of(k, b, edges, e, overflowing)? => {}
             Err(Refused::Error(why)) if stopped.overflow.is_none() => return Ok(Err(why)),
             Err(Refused::Corner(_)) => {
                 return Ok(Err(Error::Unsupported(
@@ -3793,6 +3819,28 @@ fn overflow_first_split(
     );
     let first = match pass_or_refuse(k, &mut fresh, lead_pass)? {
         Ok(made) => made.faces,
+        // carried on straight past its end, the round going first can miss the face it is to end
+        // on, where the pick it runs on into turns away: the ball rolled along both does not
+        Err(no_room @ (Error::NoRoom | Error::NoRoomBecause { .. })) => {
+            let Some((whole, log)) = whole else {
+                return Ok(Err(no_room));
+            };
+            let all = (edges, sizes, edge_turns);
+            let mut ended = None;
+            let kept = kept_or_put_back(k, &mut Stopped::default(), trim, |k, _| {
+                k.blend_face_log = log;
+                let one = chain_as_one(k, b, whole, all, section, turn, expect, contract, trim)?;
+                Ok(match one {
+                    Ok(Some(made)) => Ok(made),
+                    Ok(None) => Err(()),
+                    Err(e) => {
+                        ended = Some(e);
+                        Err(())
+                    }
+                })
+            })?;
+            return Ok(kept.ok_or_else(|| ended.unwrap_or(no_room)));
+        }
         Err(e) => return Ok(Err(e)),
     };
     let (mut rest_edges, mut rest_sizes, mut rest_turns) = (Vec::new(), Vec::new(), Vec::new());
@@ -12753,6 +12801,12 @@ pub struct CarriedFace {
     /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
     /// edge's line, and how far back.
     pub other_turns: Option<[f64; 2]>,
+    /// Whether a blend of the edge may add material past the edge's line, over the other face: not
+    /// beside a flat face square to this one or hanging over it.
+    pub fills_past: bool,
+    /// Whether the slab lies along the line of the edge's two planes, not along the edge's chord:
+    /// the same face once more, for where the first way is refused.
+    pub on_planes: bool,
     /// Where the face itself ends in a straight edge along this one, on which it runs on smoothly
     /// into a face that turns back behind its plane: how far from the edge's line, and from where
     /// to where along the edge, as far as the slab lies beside it.
@@ -12949,6 +13003,8 @@ fn carried_face_indices(
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
+            fills_past: c.fills_past,
+            on_planes: c.on_planes,
             turn: c.turn,
         });
     }
@@ -13014,6 +13070,8 @@ fn kernel_carried_face(
         other_side: c.other_side,
         other: None,
         other_turns: None,
+        fills_past: true,
+        on_planes: c.on_planes,
         turn: None,
     }
 }

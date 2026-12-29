@@ -6004,6 +6004,85 @@ fn the_patch_tool_takes_a_3d_spline() {
 }
 
 #[test]
+fn the_patch_tool_takes_a_3d_loop_that_lies_in_no_plane() {
+    // #34059: the saddle of four 3D lines (corners rising and falling 4 mm in turn) is in no
+    // plane, so it is listed after the planar loops, here as index 0. Picking one of its lines
+    // fills the Patch with that loop.
+    let mut app = app_with(json!([
+        {"command": "sketch.create3d", "params": {"name": "A"}},
+        {"command": "sketch.line3d", "params": {"points": [[0, 0, 0], [20, 0, 4], [20, 20, 0], [0, 20, 4], [0, 0, 0]]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let sk = app.session.doc.features.last().unwrap().id;
+    let st = app.session.model.state();
+    let ss = st.sketch(sk).unwrap();
+    assert!(ss.profiles_3d.is_empty(), "no planar loop");
+    let line = ss.sketch.wires[1].id.clone();
+    let mut d = start(&mut app, vec![], "surface.patch");
+    d.inputs[0].items = vec![Sel::SketchCurve { id: line, sketch: Some(sk) }];
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].1, json!({"sketch": sk, "profiles_3d": [0]}), "the loop the line bounds");
+    app.session.execute(&cmds[0].0, &cmds[0].1).unwrap();
+    let st = app.session.model.state();
+    assert!(st.bodies.len() == 1 && st.bodies[0].body.face_count() == 1);
+    // Edited after a flat triangle took index 0, the Patch shows the saddle's four curves, and
+    // keeps the saddle on OK.
+    let patch = app.session.doc.features.last().unwrap().clone();
+    for (cmd, params) in [
+        ("sketch.edit", json!({"sketch": sk})),
+        ("sketch.line3d", json!({"points": [[40, 0, 0], [50, 0, 0], [40, 0, 10], [40, 0, 0]]})),
+        ("sketch.finish", json!({})),
+        ("timeline.rollback", json!({})),
+    ] {
+        app.session.execute(cmd, &params).unwrap();
+    }
+    let d = crate::dialogs::for_feature(&app, patch.id, None).unwrap();
+    assert_eq!(d.inputs[0].items.len(), 4, "{:?}", d.inputs[0].items);
+    let (edit, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p["params"]["profiles_3d"], json!([1]), "{p}");
+    app.session.execute(&edit, &p).unwrap();
+    assert_eq!(app.session.doc.feature(patch.id).unwrap().kind, patch.kind);
+    // Its two high corners moved down, the saddle is a flat square, listed before the triangle or
+    // after it. Shown in the dialog and left as it is, OK keeps the patch as it was saved, and bent
+    // again it is the saddle's patch still (a flat loop saved by its index is refused once bent).
+    let bend = |app: &mut SolveApp, z: f64| {
+        let wires = app.session.model.state().sketch(sk).unwrap().sketch.wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+        for (cmd, params) in [
+            ("sketch.edit", json!({"sketch": sk})),
+            ("sketch.move3d", json!({"wire": wires[0], "index": 1, "to": [20, 0, z]})),
+            ("sketch.move3d", json!({"wire": wires[2], "index": 1, "to": [0, 20, z]})),
+            ("sketch.finish", json!({})),
+            ("timeline.rollback", json!({})),
+        ] {
+            app.session.execute(cmd, &params).unwrap();
+        }
+    };
+    bend(&mut app, 0.0);
+    assert_eq!(app.session.model.state().sketch(sk).unwrap().profiles_3d.len(), 2, "the square and the triangle");
+    let d = crate::dialogs::for_feature(&app, patch.id, None).unwrap();
+    assert_eq!(d.inputs[0].items.len(), 4, "{:?}", d.inputs[0].items);
+    let (edit, p) = apply_commands(&app, &d).unwrap().remove(0);
+    app.session.execute(&edit, &p).unwrap();
+    assert_eq!(app.session.doc.feature(patch.id).unwrap().kind, patch.kind);
+    bend(&mut app, 4.0);
+    let result = app.session.model.result(patch.id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    // A 3D line across the saddle makes two flat triangles of its curves and leaves no loop that is
+    // the patch's own: the dialog shows no boundary to turn into those triangles on OK.
+    for (cmd, params) in [
+        ("sketch.edit", json!({"sketch": sk})),
+        ("sketch.line3d", json!({"points": [[0, 0, 0], [20, 20, 0]]})),
+        ("sketch.finish", json!({})),
+        ("timeline.rollback", json!({})),
+    ] {
+        app.session.execute(cmd, &params).unwrap();
+    }
+    let d = crate::dialogs::for_feature(&app, patch.id, None).unwrap();
+    assert!(d.inputs[0].items.is_empty(), "{:?}", d.inputs[0].items);
+    assert!(apply_commands(&app, &d).is_err(), "the boundary is to be picked again");
+}
+
+#[test]
 fn editing_a_patch_on_3d_loops_keeps_the_order_they_were_picked_in() {
     // #35243: a Patch on two 3D loops, picked second loop first, comes back into the dialog and is
     // confirmed unchanged: it must send the same `profiles_3d`, in the stored order (the bodies'
