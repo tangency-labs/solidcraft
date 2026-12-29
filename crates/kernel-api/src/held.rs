@@ -538,6 +538,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The body's own form, for the kernel's adapter to find its own type again.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// The body in scx's neutral model, for another kernel to take over
+    /// ([`HeldKernel::from_neutral`]): faces and edges by this body's ids
+    /// ([`HeldBody::topology`]), and what the model does not hold of it by name. `None`: the
+    /// kernel does not write the model.
+    #[allow(clippy::wrong_self_convention)]
+    fn to_neutral(&self) -> Option<Result<crate::NeutralBody, BackendError>> {
+        None
+    }
+
     /// The body's tight box, `[min, max]`: the exact box of its faces, edges and vertices, as
     /// an exact measure of the body gives it (a box worked out from control points is not
     /// tight). `None`: the router measures the record's.
@@ -1744,10 +1753,11 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The surface bodies `a` and `b` (bodies this kernel holds) trimmed by each other, `a`
-    /// keeping what `keep_a` says and `b` what `keep_b` says, one that stops short of the other
-    /// extended to meet it first when `extend` is set. Each held by this kernel, with its history
-    /// over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`: the
-    /// router runs solidcore's.
+    /// keeping what `keep_a` says and `b` what `keep_b` says. Each held by this kernel, with its
+    /// history over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`:
+    /// the router runs solidcore's. The router always passes `extend` false: a trim that may extend
+    /// a surface to meet the other is solidcore's, since this can't be told which sides to extend
+    /// ([`crate::ShortSides`]), nor tell what came of them ([`crate::FurtherSide`]).
     fn mutual_trim(
         &self,
         _a: &dyn HeldBody,
@@ -1838,6 +1848,15 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// renumbers an operation's history over the body's record exactly. `None`: this kernel
     /// imports nothing, and an operation on a body it does not hold runs on solidcore, counted.
     fn import(&self, _exported: &Exported) -> Option<Result<Imported, BackendError>> {
+        None
+    }
+
+    /// A body another kernel wrote in scx's neutral model ([`HeldBody::to_neutral`]), held by
+    /// this kernel, with the original's faces and edges against its own, the ones the reading
+    /// split or made, and each definition it could not make again. `None`: the kernel does not
+    /// read the model.
+    #[allow(clippy::wrong_self_convention)]
+    fn from_neutral(&self, _given: &crate::NeutralBody) -> Option<Result<crate::HandedOver, BackendError>> {
         None
     }
 }
