@@ -3341,6 +3341,7 @@ mod chamfer_beside_a_seam_saved;
 mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
 mod chamfer_hair_past_step_saved;
+mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
 mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
@@ -3559,6 +3560,7 @@ mod surface_sweep_corner_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
+mod thickened_bent_tube_end;
 mod thickened_large_disc_saved;
 mod thickened_loft_steps_saved;
 mod thickened_slot_cover_saved;
@@ -3575,6 +3577,7 @@ mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
 mod variable_round_of_cut_rims_saved;
+mod variable_round_on_a_closed_rim;
 mod variable_round_one_face_saved;
 mod varying_round_curved_side_saved;
 mod weaving_blend_saved;
@@ -7738,6 +7741,69 @@ fn section_on_a_split_face_keeps_the_last_cut_until_undo() {
     assert_eq!(s.section[0], original);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc.saved_sections[0].planes[0].resolved_cut().is_some());
+}
+
+/// A face that is one piece of a split face can be followed: its section keeps to that piece when
+/// the part changes size, and is stale, at its last place, once that piece is split too.
+#[test]
+fn section_follows_one_piece_of_a_split_face_until_it_is_split_again() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"tall","expression":"30 mm"}));
+    run(&mut s, "solid.box", json!({"length":60,"width":36,"height":"tall","body_name":"Block"}));
+    let slot = |x: i32, length: i32| json!({"corner":[x,-1,20],"length":length,"width":38,"height":21,"operation":"cut","targets":["Block"]});
+    run(&mut s, "solid.box", slot(25, 10));
+    let faces = run(&mut s, "model.faces", json!({"body":"Block"}))["faces"].as_array().unwrap().clone();
+    let on_top = |f: &&Value| f["plane_normal"][2].as_f64() == Some(1.) && f["point"][2].as_f64() == Some(30.);
+    assert_eq!(faces.iter().filter(on_top).count(), 2, "{faces:?}");
+    let left = faces.iter().filter(on_top).find(|f| f["point"][0].as_f64().unwrap() < 25.).unwrap();
+    run(&mut s, "inspect.section", json!({"save":"Left","offset":"1 mm","follow":{"body":"Block","face":left["index"]}}));
+    run(&mut s, "parameters.change", json!({"name":"tall","expression":"26 mm"}));
+    assert!(s.doc.saved_sections[0].planes[0].resolved_cut().is_some());
+    assert_eq!(s.section[0].origin.z, 25.);
+    let last = s.section[0];
+    run(&mut s, "solid.box", slot(5, 5));
+    assert!(s.doc.saved_sections[0].planes[0].resolved_cut().is_none());
+    assert_eq!(s.section[0], last);
+}
+
+/// Shell, Lip, Snap Fit and Rest leave flat faces without a construction plane. Every one of them
+/// can be followed, facing out of the part, and the cut goes with it, also in a reopened design.
+#[test]
+fn attached_section_follows_flat_faces_that_have_no_construction_plane() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"rise","expression":"3 mm"}));
+    run(&mut s, "solid.box", json!({"length":80,"width":50,"height":30,"body_name":"Enclosure"}));
+    run(&mut s, "solid.shell", json!({"faces":[[40,25,30]],"thickness":2}));
+    run(&mut s, "plastic.lip", json!({"face":[1,25,30],"width":"1 mm","height":"2 mm"}));
+    run(
+        &mut s,
+        "plastic.snap_fit",
+        json!({"position":[40,44,2],"hook":[0,-1,0],"length":"14 mm","thickness":"1.5 mm","width":"6 mm","catch_depth":"1 mm","catch_length":"2 mm"}),
+    );
+    run(&mut s, "plastic.rest", json!({"position":[40,25,2],"width":"16 mm","length":"24 mm","height":"rise"}));
+    let faces = run(&mut s, "model.faces", json!({"body":"Enclosure"}))["faces"].as_array().unwrap().clone();
+    let (mut without_source, mut rest) = (0, None);
+    for face in faces.iter().filter(|f| f["plane_normal"].is_array()) {
+        let index = face["index"].as_u64().unwrap() as usize;
+        let read = |key: &str| serde_json::from_value::<[f64; 3]>(face[key].clone()).map(cad_values::Vec3::from).unwrap();
+        without_source += usize::from(s.model.state().body("Enclosure").unwrap().body.face_plane(index).is_none());
+        run(&mut s, "inspect.section", json!({"save":"Cut","follow":{"body":"Enclosure","face":index}}));
+        let cut = s.section[0];
+        assert!(cut.normal.dist(read("plane_normal")) < 1e-9, "{face}: {cut:?}");
+        assert!((read("point") - cut.origin).dot(cut.normal).abs() < 1e-6, "{face}: {cut:?}");
+        if cut.normal.z > 0.9 && (cut.origin.z - 5.).abs() < 1e-9 {
+            rest = Some(index);
+        }
+    }
+    assert!(without_source > 0, "the part no longer has the faces this test is about");
+    let rest = rest.expect("the top of the rest");
+    run(&mut s, "inspect.section", json!({"save":"Cut","offset":"1 mm","follow":{"body":"Enclosure","face":rest}}));
+    assert!((s.section[0].origin.z - 4.).abs() < 1e-9);
+    let mut s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap());
+    run(&mut s, "inspect.section.show", json!({"section":"Cut"}));
+    run(&mut s, "parameters.change", json!({"name":"rise","expression":"6 mm"}));
+    assert!(s.doc.saved_sections[0].planes[0].resolved_cut().is_some());
+    assert!((s.section[0].origin.z - 7.).abs() < 1e-9, "{:?}", s.section);
 }
 
 #[test]

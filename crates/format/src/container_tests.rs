@@ -47,6 +47,25 @@ fn budgets_are_kept_when_writing() {
     assert!(!writer.room(1, 0, 1 << 20), "no room for an entry past the limit");
 }
 
+/// A part that holds more bytes packed once more counts as those bytes on both sides: the writer
+/// leaves the other parts only the room the reader has for them.
+#[test]
+fn a_part_packed_once_more_counts_unpacked() {
+    let limit = (LIMITS.max_expanded)();
+    let mut writer = Writer::new(LIMITS);
+    writer.part("bodies.big", &[0; 1000], false).unwrap();
+    writer.count_unpacked(1000, 500);
+    assert_eq!(writer.expanded_space(1), limit - 1000, "never less than it is stored");
+    writer.count_unpacked(1000, limit - 24);
+    assert_eq!(writer.expanded_space(1), 24);
+    writer.part("rest.json", &[0; 24], false).unwrap();
+    let bytes = writer.finish().unwrap();
+    let reader = Reader::new(Cursor::new(bytes), LIMITS).unwrap();
+    assert!(reader.has_room_unpacked(1000, limit - 24));
+    assert!(!reader.has_room_unpacked(1000, limit - 23));
+    assert!(!reader.has_room_unpacked(1000, usize::MAX));
+}
+
 /// A name that is not UTF-8 is read as code page 437. Looking up such names, or names the
 /// container lacks, takes no longer for the other parts it holds: with a search through all of
 /// them for each, this took minutes.
@@ -209,6 +228,41 @@ fn a_blob_whose_part_does_not_hold_the_content_is_encoded_not_copied() {
     let mut copy = Writer::new(LIMITS);
     copy.blob_reusing(&payload, "bin", true, Some(&mut reader)).unwrap();
     assert_eq!(copy.finish().unwrap(), expected, "absent: encoded");
+}
+
+#[test]
+fn check_blob_named_validates_entry_and_budget_without_inflating_payload() {
+    let payload = vec![9u8; 512];
+    let mut writer = Writer::new(LIMITS);
+    writer.part("document.json", b"{}", true).unwrap();
+    let name = writer.blob(&payload, "bin", true).unwrap();
+    let name = name.as_str().unwrap().to_owned();
+    let mut bytes = writer.finish().unwrap();
+
+    // Corrupt only the deflated payload bytes while leaving the ZIP directory and local header
+    // intact: `check_blob_named` does not inflate the stream, whereas `blob_named` still fails.
+    let (start, length) = {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let part = zip.by_name(&name).unwrap();
+        (part.data_start().unwrap() as usize, part.compressed_size() as usize)
+    };
+    for byte in &mut bytes[start..start + length] {
+        *byte ^= 0x5a;
+    }
+
+    let mut reader = Reader::new(Cursor::new(&bytes), LIMITS).unwrap();
+    assert_eq!(reader.check_blob_named(&name, "bin").unwrap(), payload.len());
+    assert!(!reader.has_cached_blob(&name));
+    assert_eq!(reader.hydrated, payload.len());
+    assert!(reader.check_blob_named(&name, "other").is_err(), "wrong extension");
+    assert!(reader.check_blob_named("blobs/not-a-hash.bin", "bin").is_err(), "invalid hash name");
+    assert!(reader.check_blob_named(&format!("blobs/{}.bin", "0".repeat(64)), "bin").is_err(), "missing entry");
+
+    reader.hydrated = (LIMITS.max_expanded)();
+    assert!(reader.check_blob_named(&name, "bin").unwrap_err().to_string().contains("resolved payloads too large"));
+
+    let mut full = Reader::new(Cursor::new(&bytes), LIMITS).unwrap();
+    assert!(full.blob_named(&name, "bin").is_err(), "external full read still inflates and rejects corrupt stream");
 }
 
 #[test]
