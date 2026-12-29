@@ -1,7 +1,7 @@
 //! An extrude To Object may save `to_guessed_end: true` in its `extent`: its end on a face that is not
 //! parallel to the sketch has no name of its own, and where that end meets another face of the
 //! result (a mirrored or patterned copy's does), or the extrude has a To offset, every face of the
-//! body is named from geometry. Builds with this change name the end (`F8:end`) and keep the body's
+//! body is named from geometry. Builds with this change name the end as the extrude's cap there (`F8:top`) and keep the body's
 //! history, so its faces have other names than what a design saved before it picked on them. Such a
 //! design gets the field on every extrude To Object as it opens, and its features find their faces.
 //! The last release opens a design that has the field with a newer-format warning, ignores it (it

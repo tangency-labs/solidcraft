@@ -2100,7 +2100,7 @@ fn wall_and_post(s: &mut Session) {
 }
 
 /// An extrude To Object keeps the history of the body it joins (#43436), and its end, on the To
-/// face's surface, has a name of its own. A 10 x 8 lug runs from x 20 To the wall's leaning side, under
+/// face's surface, has the name of the extrude's cap there. A 10 x 8 lug runs from x 20 To the wall's leaning side, under
 /// its whole profile; at z the side is at x = 40 + (z - 10) / 5, so the lug is 21.2 long on average
 /// (1696). Its end lies on the wall and disappears in the join, but the end of a copy, mirrored about x 60
 /// or patterned 40 along x, stands in the post, which takes 10.8 x 10 x 4 of it (432). Stopped 3
@@ -2141,13 +2141,13 @@ fn an_extrude_to_object_keeps_the_face_history_of_the_body_its_end_stays_on() {
         assert_eq!(named.len(), faces, "{case}: {named:?}");
         assert!(named.iter().all(|(_, exact)| *exact), "{case}: {named:?}");
         let lug = id(&s, "Lug");
-        assert_eq!(named.iter().filter(|(name, _)| name.starts_with(&format!("F{lug}:end"))).count(), ends, "{case}: {named:?}");
+        assert_eq!(named.iter().filter(|(name, _)| name.starts_with(&format!("F{lug}:top"))).count(), ends, "{case}: {named:?}");
         for face in [[30.0, 0.0, 5.0], on_end] {
             let made = run(&mut s, "sketch.create", json!({"plane": {"face": face}}));
             assert_eq!(made["attachment"], "exact_face", "{case}, {face:?}: {made}");
             run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "body.print_face", json!({"body": "Block", "point": face}));
         }
-        run(&mut s, "body.print_face", json!({"body": "Block", "point": [30, 0, 5]}));
     }
 }
 
