@@ -4,8 +4,8 @@
 //!
 //! Neither piece is a blend between two faces any more, so none follows the move: the side would
 //! move and its corner stay behind. A round hole is filled for the move and drilled again
-//! (`cut_rounds`, tangency-labs/solidcraft#41611), before this is asked; what is left for it are a slot
-//! or a notch, and a hole that cannot be filled.
+//! (`cut_rounds`, tangency-labs/solidcraft#41611); what is left for this are a slot or a notch, and a
+//! hole that cannot be filled.
 
 use std::collections::BTreeSet;
 
@@ -105,26 +105,28 @@ fn past_walls(
     }
 }
 
-/// Whether a piece of `round` with the faces `beside` it runs into a flat face level with `own`, and
-/// into another at an angle to it: a round no hole has cut through there.
-fn is_whole(
+/// Whether a piece of `round` with the faces `beside` it runs into a flat face level with `own`, into
+/// one that faces the other way, and into one at an angle to it. A piece that runs into the first and
+/// the last is whole.
+fn runs_into(
     b: &Brep,
     beside: &[FaceId],
     round: &Round,
     own: consumed::Plane,
     tol: f64,
-) -> Result<bool> {
-    let (mut level, mut across) = (false, false);
+) -> Result<[bool; 3]> {
+    let mut into = [false; 3];
     for &g in beside {
         if let Some(p) = consumed::plane(b, g)? {
             if round.touches(p, tol) {
                 let cos = p.normal.dot(own.normal);
-                level |= cos >= least_turn();
-                across |= cos.abs() < least_turn();
+                into[0] |= cos >= least_turn();
+                into[1] |= cos <= -least_turn();
+                into[2] |= cos.abs() < least_turn();
             }
         }
     }
-    Ok(level && across)
+    Ok(into)
 }
 
 /// Whether a hole has cut a round between the flat face `moved` and another flat face right
@@ -166,12 +168,25 @@ fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) 
         // those it touches. It may still end at a cut that parts the rest of its corner from the
         // moved face, and that rest is a piece of its own
         let mut cut = Vec::new();
+        let mut parted = false;
         for (piece, past) in &pieces {
             let at = neighbours(b, *piece)?;
-            if !is_whole(b, &at, &round, own, tol)? {
+            let [level, opposite, across] = runs_into(b, &at, &round, own, tol)?;
+            if !(level && across) {
                 cut.push((at.clone(), past));
             }
+            parted |= !level && !opposite;
             beside.push(at);
+        }
+        // (with no piece beside the moved face, the hole's wall ends that face, as a notch ends it
+        // that parts a side: it moves up to there, and leaves no round behind)
+        if !beside.iter().any(|at| at.contains(&moved)) {
+            continue;
+        }
+        // a piece that runs into no face level with the moved one stays where it is, also where
+        // another piece is whole (one that runs into the opposite side is that side's round)
+        if parted {
+            return Ok(true);
         }
         let supports: BTreeSet<FaceId> = (pieces.iter().flat_map(|(_, past)| past))
             .chain(beside.iter().flatten())
@@ -186,15 +201,12 @@ fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) 
             if !round.touches(other, tol) || cos.abs() >= least_turn() {
                 continue;
             }
-            // a piece that runs into both is a whole round; the hole's pieces reach the two at
-            // least past its wall
+            // every piece runs into a side here. One that runs into both faces is a whole round;
+            // the hole's pieces reach the two at least past its wall
             let whole = (beside.iter()).any(|at| at.contains(&moved) && at.contains(&support));
-            // (with no piece beside the moved face, the hole's wall ends that face, as a notch
-            // ends it that parts a side: it moves up to there, and leaves no round behind)
-            let left = beside.iter().any(|at| at.contains(&moved));
             let met =
                 (cut.iter()).any(|(at, past)| at.contains(&support) || past.contains(&support));
-            if !whole && left && met {
+            if !whole && met {
                 return Ok(true);
             }
         }

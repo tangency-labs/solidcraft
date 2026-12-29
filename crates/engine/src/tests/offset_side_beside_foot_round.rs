@@ -1253,3 +1253,59 @@ fn a_corner_whole_at_one_end_and_cut_through_at_the_other_is_not_left_behind() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A slit that ends inside the block: the front stays one face beside the whole round low down and
+/// beside the rest of the round a slot has parted from the side above. The whole piece does not
+/// speak for that rest, so the side takes all of its corner along or stays: V = V0 + d A, with A the
+/// section of what the side ends. Without the top rounds only Offset Face is asked: Transform Face
+/// moves such a side by itself. The block is 42 x 44 x 30 with upright rounds of 8, and top rounds
+/// of 4 in the parts that say so, the slit 4 deep and 2 high, the slot above it to y = 4.
+#[test]
+fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
+    let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.asin());
+    let rims = 2.0 * (4.0 - PI) * 4.0;
+    let slit = ([21.0, -1.0, 9.0], [22.0, 5.0, 2.0]);
+    let slot = |y: f64| ([21.0, y, 9.0], [22.0, 4.0 - y, 22.0]);
+    // (the name, whether the top is rounded, the cuts, a point of the side, the section it ends)
+    let parts = [
+        ("slot from 3", false, vec![slit, slot(3.0)], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 19.0),
+        ("slot from 1", false, vec![slit, slot(1.0)], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 57.0),
+        ("rounded top", true, vec![slit, slot(3.0)], [42.0, 22.0, 15.0], 1320.0 - rims - 8.0 - (19.0 - under_rim)),
+        // a prong between the slot and a notch in the front, which touches neither side
+        ("prong", false, vec![slit, slot(3.0), ([21.0, -1.0, 9.0], [22.0, 2.0, 22.0])], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 38.0),
+        // the side is cut away above the slit, and what is left of the corner there belongs to none
+        ("no side above", false, vec![slit, ([38.0, -1.0, 11.0], [5.0, 46.0, 20.0])], [42.0, 22.0, 5.0], 44.0 * 9.0 + 40.0 * 2.0),
+    ];
+    let mut wrong = Vec::new();
+    for (name, rim, cuts, at, section) in parts {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 42, "width": 44, "height": 30, "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": [[42, 0, 15], [42, 44, 15], [0, 0, 15], [0, 44, 15]]}));
+        if rim {
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 4, "edges": [[21, 0, 30]]}));
+        }
+        for (corner, [length, width, height]) in cuts {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "cut", "targets": ["P"]}),
+            );
+        }
+        let before = volume(&mut s);
+        for d in [2.0, 0.322, -0.4] {
+            let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+            let transform = ("solid.transform_face", json!({"body": "P", "face": at, "translate": [d, 0, 0]}));
+            for (command, params) in [offset, transform].into_iter().take(if rim { 2 } else { 1 }) {
+                let label = format!("{name}: {command} by {d}");
+                if s.execute(command, &params).is_ok() {
+                    let (got, want) = (volume(&mut s), before + d * section);
+                    if rel(got, want) >= 1e-9 {
+                        wrong.push(format!("{label}: {got}, want {want}"));
+                    }
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
