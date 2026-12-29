@@ -3602,7 +3602,7 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
     let lookup = OccurrenceLookup::of(s);
     let ids: Vec<u64> = list.iter().map(|v| lookup.resolve_value(v, cmd)).collect::<Result<_>>()?;
     let first = ids.first().copied().unwrap_or(0);
-    let made = add_group_joints(s, first, ids.get(1..).unwrap_or_default(), cmd)?;
+    let made = add_group_joints(s, first, ids.get(1..).unwrap_or_default())?;
     let name = automatic_group_name(&s.doc);
     let group = s.doc_mut().allocate_id()?;
     s.doc_mut().assembly.joint_groups.push(joints::JointGroup { id: group, name, joints: made.clone() });
@@ -3634,7 +3634,7 @@ fn automatic_group_name(doc: &Document) -> String {
 
 /// Adds a rigid joint, as built, from occurrence `first` to each of `others`, and gives their ids.
 /// Refuses them all before it adds one. The caller solves.
-fn add_group_joints(s: &mut Session, first: u64, others: &[u64], cmd: &str) -> Result<Vec<u64>> {
+fn add_group_joints(s: &mut Session, first: u64, others: &[u64]) -> Result<Vec<u64>> {
     if others.is_empty() {
         return Ok(Vec::new());
     }
@@ -3779,7 +3779,7 @@ fn edit_rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
         keep = held.iter().filter(|(_, a, b)| *a == first && ids.contains(b) && joined.insert(*b)).map(|(joint, ..)| *joint).collect();
         let others: Vec<u64> = ids.iter().copied().filter(|o| joined.insert(*o)).collect();
         let gone: Vec<u64> = held.iter().map(|(joint, ..)| *joint).filter(|joint| !keep.contains(joint)).collect();
-        let made = add_group_joints(s, first, &others, cmd)?;
+        let made = add_group_joints(s, first, &others)?;
         follow_the_group(s, &held, &made, was_suppressed);
         keep.extend(made);
         // The group has its new joints before the old ones go, so it is never empty.
@@ -3849,7 +3849,8 @@ fn joint_group_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result<u64> {
             let named = groups.iter().filter(|g| g.name == *key || g.id.to_string() == *key).map(|g| (g.id, g.id));
             (key.clone(), unique_reference(cmd, "rigid group", key, named)?)
         }
-        _ => return Err(bad(cmd, "`group` must be an id or a name")),
+        None => return Err(bad(cmd, "`group` is required")),
+        Some(_) => return Err(bad(cmd, "`group` must be an id or name")),
     };
     found.ok_or_else(|| bad(cmd, format!("no rigid group `{key}`")))
 }

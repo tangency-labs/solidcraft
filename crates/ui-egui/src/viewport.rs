@@ -16527,9 +16527,7 @@ fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) 
             app.tree.picked_joints.clear();
         }
         crate::dialogs_assembly::pick_joint(app, id, false);
-    } else if allow_toggle {
-        crate::dialogs_assembly::pick_joint(app, id, true);
-    } else if !app.tree.picked_joints.contains(&id) {
+    } else if allow_toggle || !app.tree.picked_joints.contains(&id) {
         crate::dialogs_assembly::pick_joint(app, id, true);
     }
 }

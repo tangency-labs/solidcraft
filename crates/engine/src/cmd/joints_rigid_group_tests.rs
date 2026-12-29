@@ -114,7 +114,8 @@ fn assert_joint_bit_equal(got: &Joint, want: &Joint, idx: usize) {
 }
 
 fn assert_sessions_bit_equal(got: &Session, want: &Session) {
-    assert_eq!(got.doc.next_id, want.doc.next_id, "next_id");
+    // The record of the group takes one id more than its joints.
+    assert_eq!(got.doc.next_id, want.doc.next_id + 1, "next_id");
     assert_eq!(got.doc.assembly.joints.len(), want.doc.assembly.joints.len(), "joint count");
     for (i, (a, b)) in got.doc.assembly.joints.iter().zip(&want.doc.assembly.joints).enumerate() {
         assert_joint_bit_equal(a, b, i);
@@ -192,7 +193,10 @@ fn rigid_group_matches_as_built_bit_for_bit() {
 
     assert_eq!(r_group["joints"], json!(ref_made), "returned joint ids");
     assert_sessions_bit_equal(&s_group, &s_ref);
-    assert_eq!(run(&mut s_group, "joint.list", json!({})), run(&mut s_ref, "joint.list", json!({})));
+    let mut listed = run(&mut s_group, "joint.list", json!({}));
+    assert_eq!(listed["joint_groups"], json!([{"id": r_group["group"], "name": "Rigid Group1", "joints": ref_made, "occurrences": expected_ids}]));
+    listed.as_object_mut().unwrap().remove("joint_groups");
+    assert_eq!(listed, run(&mut s_ref, "joint.list", json!({})));
 
     // Also check a rigid group anchored at root ("root" / 0).
     let mut root_group = Session::default();
@@ -301,7 +305,8 @@ fn a_rigid_group_is_suppressed_renamed_and_deleted_as_one() {
     let group = run(&mut s, "joint.rigid_group", json!({"occurrences": ids[..3]}))["group"].clone();
     let slider = s.doc.assembly.joints[0].id;
     let first: Vec<u64> = held(&s).iter().map(|h| h.0).collect();
-    run(&mut s, "timeline.group", json!({"name": "Fixed", "features": [s.doc.features[0].id], "joints": first}));
+    let feature = s.doc.features[0].id;
+    run(&mut s, "timeline.group", json!({"name": "Fixed", "features": [feature], "joints": first}));
     run(&mut s, "browser.visibility", json!({"joints": first, "visible": false}));
     let r = run(&mut s, "joint.edit_rigid_group", json!({"group": group, "name": "  Frame ", "suppressed": true}));
     assert_eq!(r["name"], json!("Frame"));
