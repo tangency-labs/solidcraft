@@ -2183,27 +2183,33 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
 }
 
 /// A frame on a box's right side and a datum on its underside, seen from the front with their boxes over
-/// the front face, which neither controls: the harness, and the frame's and the datum's id.
-fn annotations_over_the_front_face() -> (Harness, [u64; 2]) {
+/// the front face and its top edge, which neither controls: the harness, and for the frame and the datum
+/// its id and the point on screen where that edge is behind its box.
+fn annotations_over_the_front_face() -> (Harness, [(u64, egui::Pos2); 2]) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
     let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
-    let frame = json!({"plane": plane, "controls": {"face": [80, 20, 15]}, "at": [30, 10], "characteristic": "flatness", "tolerance_mm": 0.1});
-    let datum = json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [12, 10]});
-    let ids = [("annotation.frame.add", frame), ("annotation.datum.add", datum)].map(|(id, p)| h.app.run(id, p).unwrap()["id"].as_u64().unwrap());
+    let frame = json!({"plane": plane, "controls": {"face": [80, 20, 15]}, "at": [30, 25.5], "characteristic": "flatness", "tolerance_mm": 0.1});
+    let datum = json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [12, 25.5]});
+    let ids = [("annotation.frame.add", frame, 35), ("annotation.datum.add", datum, 12)]
+        .map(|(id, p, x)| (h.app.run(id, p).unwrap()["id"].as_u64().unwrap(), x));
     h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
     h.frames(3);
-    for id in ids {
-        let at = crate::model_annotations::drawn_rect(id).expect("its box is drawn").center();
-        h.step(&json!({"move": [at.x, at.y]})).unwrap();
-        assert!(
-            matches!(h.app.viewport.hover, Some(crate::viewport::Hit::Face { point, .. }) if point.y.abs() < 1e-6),
-            "the front face is behind the box: {:?}",
-            h.app.viewport.hover
-        );
-    }
-    (h, ids)
+    let placed = ids.map(|(id, x)| {
+        let rect = crate::model_annotations::drawn_rect(id).expect("its box is drawn");
+        let [x, y] = h.at(&json!({"world": [x, 0, 30]})).unwrap();
+        let edge = pos2(x as f32, y as f32);
+        assert!(rect.contains(edge), "the edge at {edge:?} is behind {rect:?}");
+        let behind = [rect.center(), edge].map(|at| {
+            h.step(&json!({"move": [at.x, at.y]})).unwrap();
+            h.app.viewport.hover.clone()
+        });
+        use crate::viewport::Hit;
+        assert!(matches!(&behind, [Some(Hit::Face { point, .. }), Some(Hit::Edge { .. })] if point.y.abs() < 1e-6), "behind the box: {behind:?}");
+        (id, edge)
+    });
+    (h, placed)
 }
 
 /// What placed frame or datum `id` controls, and its place.
@@ -2218,20 +2224,24 @@ fn feature(h: &Harness) -> &[solidcraft_engine::Sel] {
     h.app.dialog.as_ref().map(|d| &d.inputs[0].items[..]).expect("the window is open")
 }
 
-/// #44085: a double-click on a frame or datum opens it, and its second click does not pick the face behind the
-/// box: after OK it controls what it did. So it is when the second click comes too late for a double-click (after
-/// 0.5 s; egui waits 0.3 s), and when the hand drifts off the box between the two (5 points; egui allows 6).
+/// #44085: a double-click on a frame or datum opens it, and its second click does not pick the face or edge
+/// behind the box: after OK it controls what it did. So it is when the second click comes too late for a
+/// double-click (after 0.5 s; egui waits 0.3 s), and when the hand drifts off the box between the two (5 points;
+/// egui allows 6).
 #[test]
 fn a_double_click_on_a_frame_or_datum_keeps_what_it_controls() {
     let (mut h, ids) = annotations_over_the_front_face();
-    for id in ids {
+    for (id, on_edge) in ids {
         let before = annotation(&h, id);
         let rect = crate::model_annotations::drawn_rect(id).expect("its box is drawn");
-        let edge = rect.left_center() + egui::vec2(1.0, 0.0);
-        let off = edge - egui::vec2(5.0, 0.0);
-        for (how, first, second, wait) in
-            [("a double-click", rect.center(), rect.center(), 0), ("two clicks", rect.center(), rect.center(), 30), ("a drift", edge, off, 0)]
-        {
+        let side = rect.left_center() + egui::vec2(1.0, 0.0);
+        let off = side - egui::vec2(5.0, 0.0);
+        for (how, first, second, wait) in [
+            ("a double-click", rect.center(), rect.center(), 0),
+            ("a double-click over an edge", on_edge, on_edge, 0),
+            ("two clicks", rect.center(), rect.center(), 30),
+            ("a drift", side, off, 0),
+        ] {
             for (pos, wait) in [(first, wait), (second, 30)] {
                 h.app.synthetic.push(egui::Event::PointerMoved(pos));
                 for pressed in [true, false] {
@@ -2259,7 +2269,7 @@ fn a_double_click_on_a_frame_or_datum_keeps_what_it_controls() {
 #[test]
 fn an_open_frame_or_datum_covers_the_model_only_where_its_box_is() {
     let (mut h, ids) = annotations_over_the_front_face();
-    for id in ids {
+    for (id, _) in ids {
         let (before, at) = annotation(&h, id);
         let c = crate::model_annotations::drawn_rect(id).expect("its box is drawn").center();
         h.step(&json!({"click": [c.x, c.y]})).unwrap();
