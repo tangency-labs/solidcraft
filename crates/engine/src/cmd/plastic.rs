@@ -986,7 +986,7 @@ mod tests {
     fn leaning(height: f64) -> Session {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
-        run(&mut s, "sketch.rectangle.two_point", json!({"a": [0, 0], "b": [40, 30]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"distance": height, "taper": -(0.1f64.atan().to_degrees()), "name": "Pad", "body_name": "Part"}));
         s

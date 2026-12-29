@@ -659,6 +659,19 @@ rest
     Draft angle = rest.draft (Angle)
     Wall thickness = rest.thickness (Length)
   expressions: rest.width, rest.height, rest.length, rest.draft, rest.thickness
+core_cavity
+  inputs:
+    Angle = core_cavity.angle (Angle)
+    Offset = core_cavity.offset (Length)
+    Margin = mold.margin (Length)
+    -X margin = mold.m1 (Length)
+    +X margin = mold.m2 (Length)
+    -Y margin = mold.m3 (Length)
+    +Y margin = mold.m4 (Length)
+    -Z margin = mold.m5 (Length)
+    +Z margin = mold.m6 (Length)
+    Shrinkage = mold.shrinkage (Unitless)
+  expressions: core_cavity.angle, core_cavity.offset, mold.margin, mold.m1, mold.m2, mold.m3, mold.m4, mold.m5, mold.m6, mold.shrinkage, 0, 0, 0
 boundary_fill
 remove
 patch

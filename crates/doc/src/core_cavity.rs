@@ -16,7 +16,7 @@ use solidcraft_kernel as kernel;
 use solidcraft_kernel::BoolOp;
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::history::FaceOrigin;
-use solidcraft_kernel::pull_side::{Lie, NormalsPast, Pull};
+use solidcraft_kernel::pull_side::{Lie, NormalsPast, Pull, Shape};
 
 use crate::eval::{body_world, construction_planes_in_frame, half_traced, square_to_axes, unique_body_name, val};
 use crate::expr::{Kind, Value};
@@ -194,8 +194,9 @@ fn held_faces(part: &ModelBody, plane: &Plane, side: bool, away: Vec3) -> Result
     }
     let pull = Pull { origin: plane.origin, direction: away, on_plane };
     let past = kernel::normals_past(&piece, &faces, &pull, FRAC_PI_2 + HELD_SLACK)?;
-    // A proved range of normals can settle a face the search for a point could not.
-    let facts = if past.iter().any(|p| *p == NormalsPast::Unknown) { kernel::pull_side_facts(&piece, &pull)? } else { Vec::new() };
+    // A proved range of normals can settle a face the search for a point could not: a round wall
+    // across the pull faces both ways, and the search answers only for a face that faces one.
+    let facts = if past.contains(&NormalsPast::Unknown) { kernel::pull_side_facts(&piece, &pull)? } else { Vec::new() };
     let names = crate::naming::face_names(part);
     let name = |k: usize| {
         let source = piece.history().and_then(|h| h.faces.get(k)).and_then(|p| {
@@ -213,9 +214,17 @@ fn held_faces(part: &ModelBody, plane: &Plane, side: bool, away: Vec3) -> Result
                 found.held.insert(name(k));
             }
             Some(NormalsPast::Unknown) | None => {
-                let settled = facts.get(k).and_then(|f| f.normals).is_some_and(|[_, most]| most <= FRAC_PI_2 + HELD_SLACK);
-                if !settled {
-                    found.unknown.insert(name(k));
+                let fact = facts.get(k);
+                match fact.and_then(|f| f.normals) {
+                    Some([_, most]) if most <= FRAC_PI_2 + HELD_SLACK => {}
+                    // On a cylinder or a cone the normal turns only with the way round, so the
+                    // face reaches both ends of its range.
+                    Some(_) if fact.is_some_and(|f| matches!(f.shape, Shape::Cylinder | Shape::Cone)) => {
+                        found.held.insert(name(k));
+                    }
+                    _ => {
+                        found.unknown.insert(name(k));
+                    }
                 }
             }
         }

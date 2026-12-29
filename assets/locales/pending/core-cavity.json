@@ -70,5 +70,14 @@
     "ui.core_cavity.body_tip": "החלק המוצק שעבורו נוצרת התבנית. הוא נשאר כפי שהוא.",
     "ui.core_cavity.plane_tip": "המישור שבו התבנית נפתחת: מישור בנייה, מישור ראשית או פאה מישורית.",
     "help.plastic.core_cavity": "יוצר את שני חצאי התבנית סביב חלק: גוש שנחתך במישור החלוקה, וצורת החלק מוסרת משני החצאים. מציין את הפאות שהתבנית תינעל עליהן. מתאים לתבנית פשוטה בת שני חלקים."
+  },
+  "fr": {
+    "CORE AND CAVITY": "NOYAU ET EMPREINTE",
+    "cmd.plastic_core_cavity": "Noyau et empreinte",
+    "Shrinkage": "Retrait",
+    "ui.core_cavity.flip": "Inverser le démoulage",
+    "ui.core_cavity.body_tip": "La pièce solide dont on fait le moule. Elle reste inchangée.",
+    "ui.core_cavity.plane_tip": "Le plan où le moule s'ouvre : un plan de construction, un plan d'origine ou une face plane.",
+    "help.plastic.core_cavity": "Crée les deux moitiés d'un moule autour d'une pièce : un bloc coupé au plan de joint, avec la forme de la pièce retirée des deux moitiés. Les faces qui bloqueraient le moule sont nommées. Pour un moule simple en deux parties."
   }
 }

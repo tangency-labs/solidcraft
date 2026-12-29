@@ -726,6 +726,14 @@ plastic.boss .position Point3
 plastic.boss .rib_length LengthExpr
 plastic.boss .rib_offset LengthExpr
 plastic.boss .rib_thickness LengthExpr
+plastic.core_cavity .corners[] Point3
+plastic.core_cavity .margin LengthExpr
+plastic.core_cavity .margins[] LengthExpr
+plastic.core_cavity .plane<Plane>.origin PointExpr3
+plastic.core_cavity .plane<Plane>.origin<PointExpr3>.x LengthExpr
+plastic.core_cavity .plane<Plane>.origin<PointExpr3>.y LengthExpr
+plastic.core_cavity .plane<Plane>.origin<PointExpr3>.z LengthExpr
+plastic.core_cavity .plane<Plane>.origin<PointExpr3>[] LengthExpr
 plastic.lip .face Point3
 plastic.lip .gap LengthExpr
 plastic.lip .height LengthExpr

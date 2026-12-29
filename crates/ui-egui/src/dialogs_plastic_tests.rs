@@ -349,7 +349,8 @@ fn a_mold_from_the_dialog_and_its_edit() {
     assert_eq!(c[0].0, "timeline.redefine");
     let p = &c[0].1["params"];
     assert_eq!((&p["corners"][1][2], p.get("margin")), (&json!(40.0), None), "{p}");
-    assert_eq!(p["pull"], json!([0.0, 0.6, 0.8]));
+    let pull: Vec<f64> = p["pull"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(pull.len() == 3 && pull[0].abs() < 1e-12 && (pull[1] - 0.6).abs() < 1e-12 && (pull[2] - 0.8).abs() < 1e-12, "{pull:?}");
     run_all(&mut app, c);
     let FeatureKind::CoreCavity { corners: Some(kept), .. } = &app.session.doc.feature(id).unwrap().kind else { panic!("the corners are kept") };
     assert!(kept[0].0.dist(Vec3::new(-10.0, -10.0, -20.0)) < 1e-9, "{:?}", kept[0].0);

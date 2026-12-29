@@ -250,6 +250,8 @@ snap_fit
 rest
   moves: along[0], along[1], along[2], direction[0], direction[2], position[0], position[1], position[2]
   face points: [0, 0, 0]
+core_cavity
+  moves: corners[0][0], corners[0][1], corners[0][2], corners[1][0], corners[1][1], corners[1][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], pull[0], pull[1], pull[2]
 boundary_fill
   moves: cells[0][0], cells[0][1], cells[0][2]
 remove
