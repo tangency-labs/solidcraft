@@ -13946,13 +13946,16 @@ mod tests {
             h.call("ui.resize", json!({"width":1600,"height":1100}));
             h.call("ui.prefs", json!({"language":"en","theme":theme,"open":"Navigation"}));
             let camera = h.app.cam;
-            for (key, value, stored) in [
-                ("Origin", OrbitAround::Origin, "origin"),
-                ("View center", OrbitAround::ModelCentre, "view_centre"),
-                ("Window center", OrbitAround::ViewportCentre, "viewport_centre"),
-                ("Under the cursor", OrbitAround::Cursor, "cursor"),
+            for (key, label, value, stored) in [
+                ("Origin", "Origin", OrbitAround::Origin, "origin"),
+                ("View center", "Model center", OrbitAround::ModelCentre, "view_centre"),
+                ("Window center", "View center", OrbitAround::ViewportCentre, "viewport_centre"),
+                ("Under the cursor", "Under cursor", OrbitAround::Cursor, "cursor"),
             ] {
-                scroll_to_and_click(&mut h, &format!("prefs:orbit_around:{key}"));
+                let handle = format!("prefs:orbit_around:{key}");
+                scroll_to_and_click(&mut h, &handle);
+                let card = crate::scenario::rect_of(&handle).expect("orbit card");
+                assert_eq!(crate::scenario::rect_of(&format!("prefs:option:{label}")), Some(card), "{key} shows {label}");
                 assert_eq!(h.app.preferences.navigation.orbit_around, value);
                 assert_eq!(h.call("ui.prefs", json!({}))["result"]["orbit_around"], stored, "{key}");
                 assert_eq!(h.app.cam, camera, "choosing the pivot does not turn the camera");
@@ -14868,7 +14871,7 @@ mod tests {
         assert_eq!(app.preferences.navigation.nav, "touchpad");
     }
 
-    /// A file saved before Window center was added keeps its choice, and View center is still written
+    /// A file saved before View center was added keeps its choice, and Model center is still written
     /// under the name older versions read.
     #[test]
     fn saved_orbit_centres_keep_their_names() {

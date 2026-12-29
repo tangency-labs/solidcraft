@@ -366,10 +366,11 @@ fn radial_menu(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut U
 
 fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: &Tokens) {
     crate::settings_section(ui, "orbit_pivot", text("ui.orbit_around"), |ui| {
+        // Scripts use the original card keys. Only the captions describe the two pivots.
         let options = [
             crate::PictureChoice { key: "Origin", label: text("ui.origin"), figure: crate::paint_orbit_origin },
-            crate::PictureChoice { key: "View center", label: text("ui.view_centre"), figure: crate::paint_orbit_model_centre },
-            crate::PictureChoice { key: "Window center", label: text("nav.window_centre"), figure: crate::paint_orbit_centre },
+            crate::PictureChoice { key: "View center", label: text("nav.model_centre"), figure: crate::paint_orbit_model_centre },
+            crate::PictureChoice { key: "Window center", label: text("ui.view_centre"), figure: crate::paint_orbit_centre },
             crate::PictureChoice { key: "Under the cursor", label: text("prefs.under_cursor"), figure: crate::paint_orbit_cursor },
         ];
         let selected = match s.orbit_around {
