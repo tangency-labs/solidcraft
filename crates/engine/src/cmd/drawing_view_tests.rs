@@ -3721,6 +3721,80 @@ fn two_views_one_posed_draw_differently_and_both_come_back() {
     assert!((height(&mut opened, posed) - 20.0).abs() < 1e-6);
 }
 
+/// The position of view `id` and its overlays, each as the first joint's saved values: none for the
+/// design's position.
+fn posed(s: &Session, id: u64) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let values = |pose: &Pose| if let Pose::Joints(joints) = pose { joints[0].values.clone() } else { Vec::new() };
+    let set = saved(s, id).settings;
+    (set.pose.as_ref().map(values).unwrap_or_default(), set.overlays.iter().flat_map(|o| o.iter()).map(values).collect())
+}
+
+/// A joint's type changes and the view's position means what it meant: the leaf turned up stays up
+/// on the cylindrical joint and does not become a slide, and the slide goes on as the slider's
+/// (#44105). A turn the slider has not got is named in the reply. Undo gives it back and Redo takes
+/// it again, though a drawing keeps its own history.
+#[test]
+fn a_views_position_follows_its_joints_type() {
+    let (mut s, view, _) = hinge_pair();
+    let (up, half) = (std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_4);
+    let drawing = s.drawing("test").unwrap().name.clone();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
+    assert!((height(&mut s, view) - 20.0).abs() < 1e-6, "the leaf still stands up");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(posed(&s, view).0, [up]);
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
+
+    let overlays = json!(["designed", [{"joint": "Hinge", "values": [45, 10]}]]);
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90, 20]}], "overlays": overlays}));
+    let both = (vec![up, 20.0], vec![vec![], vec![half, 10.0]]);
+    let slid = (vec![20.0], vec![vec![], vec![10.0]]);
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider"}));
+    let lines = ["position", "overlay"]
+        .map(|place| format!("drawing {drawing}, view Top: the angle of Hinge in its {place} is dropped, as the joint is now slider"));
+    assert_eq!(reply["warnings"], json!(lines), "{reply}");
+    assert_eq!(posed(&s, view), slid);
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(posed(&s, view), both, "Undo gives back the turn the slider has not got");
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view), slid);
+}
+
+/// A view whose position has nothing the joint's new type knows draws the design's, and an overlay
+/// goes: the reply says both. A step of the drawing undone after the change gives the position it
+/// had as the joint now reads it.
+#[test]
+fn a_position_with_nothing_left_is_the_designs_and_a_drawings_undo_reads_the_new_type() {
+    let (mut s, view, _) = hinge_pair();
+    let up = std::f64::consts::FRAC_PI_2;
+    let drawing = s.drawing("test").unwrap().name.clone();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}], "overlays": [[{"joint": "Hinge", "values": [0]}]]}));
+    let before = saved(&s, view).settings;
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider"}));
+    let lost = "is dropped, as the joint is now slider";
+    let lines = [
+        format!("drawing {drawing}, view Top: the angle of Hinge in its position {lost}; the view now draws the design's position"),
+        format!("drawing {drawing}, view Top: the angle of Hinge in its overlay {lost}; the overlay is gone"),
+    ];
+    assert_eq!(reply["warnings"], json!(lines), "{reply}");
+    let now = saved(&s, view).settings;
+    assert_eq!((now.pose.clone(), now.overlays.as_deref().map(<[Pose]>::len)), (Some(Pose::Designed), Some(0)));
+    assert!((height(&mut s, view) - 40.0).abs() < 1e-6, "the leaf lies flat, as in the design");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s, view).settings, before);
+
+    edit_view(&mut s, view, json!({"scale": "1:2"}));
+    in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s, view).settings.scale, before.scale, "the drawing's step is undone");
+    assert_eq!(posed(&s, view), (vec![up, 0.0], vec![vec![0.0, 0.0]]), "in the joint's type of now");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
+}
+
 /// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is
 /// 20 mm tall on its sheet, 40 with an overlay of the design's placement. Inspect says what each
 /// overlay draws; a projected view follows its parent's overlays until it sets its own, `[]` too.
