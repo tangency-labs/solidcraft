@@ -591,9 +591,14 @@ fn through_three(
         run.curve
             .evaluate_point(k, ts + (te - ts) * f)
             .ok()
-            .map(|p| to_local(frame, p) - a)
+            .map(|p| to_local(frame, p))
     };
-    let (q, r) = (at(5.0 / 16.0)?, at(11.0 / 16.0)?);
+    circle_through(a, at(5.0 / 16.0)?, at(11.0 / 16.0)?, tol)
+}
+
+/// A circle proposal from three points. Only the span checks can establish incidence.
+pub(super) fn circle_through(a: Point2, b: Point2, c: Point2, tol: f64) -> Option<(Point2, f64)> {
+    let (q, r) = (b - a, c - a);
     let det = 2.0 * cross2(q, r);
     if !det.is_finite() || det.abs() < 1e-300 {
         return None;
@@ -835,6 +840,23 @@ fn is_rational(spans: &[Vec<H2>]) -> bool {
 pub fn arc_before_line(spans: &[Vec<H2>], zone: f64) -> bool {
     let pts: Vec<Point2> = spans.iter().flatten().map(|p| point_of(*p)).collect();
     is_rational(spans) && off_chord(&pts) > zone
+}
+
+/// A run read as a line can still be a shallow arc of a known circle. Require a
+/// rational bend beyond the rounding of both the chord and its controls. A straight
+/// chord could pass the radial bound alone, even when stored with unequal weights.
+pub(super) fn curved_rational_run(
+    run: &Run,
+    frame: &Frame,
+    tol: f64,
+    work: &mut usize,
+) -> Option<bool> {
+    let (spans, error) = controls(spans_of(run, work)?, frame, None, tol)?;
+    Some(
+        spans.iter().all(|span| {
+            span.len() >= 3 && arc_before_line(std::slice::from_ref(span), 2.0 * error)
+        }),
+    )
 }
 
 /// How far the points lie off the chord between the first and the last.
