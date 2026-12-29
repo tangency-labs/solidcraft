@@ -528,14 +528,12 @@ pub fn edge_named(b: &ModelBody, name: &str) -> Option<usize> {
 
 /// How deep the bodies a feature makes on `before` are in the chain of features that named them: what
 /// the evaluation keeps for its state ([`crate::eval`]'s `Along`), worked out from every body.
-#[cfg(test)]
 pub(crate) fn depth_after(before: &ModelState) -> usize {
     before.bodies.iter().filter_map(|b| b.names.depth()).max().unwrap_or(0) + 1
 }
 
 /// Whether the bodies a feature makes on `before` are past [`MAX_DEPTH`]: named from their exact
 /// history alone, or by position.
-#[cfg(test)]
 pub(crate) fn past_limit(before: &ModelState) -> bool {
     depth_after(before) >= MAX_DEPTH
 }

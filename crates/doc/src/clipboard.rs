@@ -763,7 +763,11 @@ impl crate::Document {
     /// feature made here later could get that id too and take over its places. In the design they come
     /// from (`same_design`), a source that is still there keeps its id. Without a source left out, no id
     /// is used.
-    pub fn ids_for_left_out_sources(&mut self, features: &[crate::Feature], same_design: bool) -> crate::Result<BTreeMap<u64, u64>> {
+    pub fn ids_for_left_out_sources<'a>(
+        &mut self,
+        features: impl IntoIterator<Item = &'a crate::Feature>,
+        same_design: bool,
+    ) -> crate::Result<BTreeMap<u64, u64>> {
         let mut known = BTreeSet::from([crate::FeatureId::DANGLING.0]);
         if same_design {
             known.extend(self.features.iter().map(|f| f.id));

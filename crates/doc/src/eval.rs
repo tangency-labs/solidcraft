@@ -3996,7 +3996,7 @@ impl EvalCache {
             return;
         }
         let bodies: Arc<[ModelBody]> = held.bodies.iter().map(|b| ModelBody { key: made_body_key(key, &b.name), ..b.clone() }).collect();
-        let blocked = import_blocked_names(before, &bodies, &import_names_stored(f, &bodies));
+        let blocked = import_blocked_names(before, bodies.iter(), &import_names_stored(f, bodies.iter()));
         let change = Change::Import(ImportChange { bodies, threads: held.threads.clone(), blocked });
         pinned.change = pinned.change.with(change);
         pinned.key = key;
@@ -10800,9 +10800,9 @@ fn split_unique_suffix(name: &str) -> Option<(&str, usize)> {
 /// Names in `before.bodies` that are strict predecessors (`base` or `base (2)`..`base (i-1)`) of
 /// any body name `base (i)` (`i >= 2`) in `made` that did not take its stored name (`stored`, by
 /// index: see [`import_names_stored`]).
-fn import_blocked_names(before: &ModelState, made: &BodySlice, stored: &[bool]) -> Arc<[String]> {
+fn import_blocked_names<'a>(before: &ModelState, made: impl IntoIterator<Item = &'a ModelBody>, stored: &[bool]) -> Arc<[String]> {
     let mut max_suffix: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for (k, b) in made.iter().enumerate() {
+    for (k, b) in made.into_iter().enumerate() {
         if stored.get(k).copied().unwrap_or(false) {
             continue;
         }
@@ -10835,9 +10835,9 @@ fn import_blocked_names(before: &ModelState, made: &BodySlice, stored: &[bool]) 
 /// imports were read stores every name, so deleting a part whose name a later import's names were
 /// numbered after no longer reads that import's file again. A body whose stored name was taken,
 /// and so was numbered, still needs the names numbered before it.
-fn import_names_stored(f: &Feature, made: &BodySlice) -> Vec<bool> {
+fn import_names_stored<'a>(f: &Feature, made: impl IntoIterator<Item = &'a ModelBody>) -> Vec<bool> {
     let FeatureKind::Import { skip, .. } = &f.kind else {
-        return vec![false; made.len()];
+        return made.into_iter().map(|_| false).collect();
     };
     let skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
     (0u64..)
@@ -17221,7 +17221,14 @@ impl Model {
                 && !(f.suppressed || r.skipped || r.stale || r.unkept)
                 && r.error.is_none()
             {
-                let key = parallel::import_reads_key(eval_doc, vals, f, self.shared_context, &self.import_digests, depth_digest(&before));
+                let key = parallel::import_reads_key(
+                    eval_doc,
+                    vals,
+                    f,
+                    self.shared_context,
+                    &self.import_digests,
+                    depth_digest(crate::naming::past_limit(&before)),
+                );
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.rekey_import(f, key, &before, &r.state);
                 }
