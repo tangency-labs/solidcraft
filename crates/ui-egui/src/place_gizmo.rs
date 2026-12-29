@@ -444,6 +444,10 @@ fn marker_ids(ctx: &egui::Context, store: egui::Id, n: usize) -> Vec<u64> {
     ids
 }
 
+pub(crate) fn rest_fallback_style(app: &SolveApp, dialog: &Dialog) -> Option<solidcraft_ui_kit::manipulations::HandleStyle> {
+    rest::enabled(app, dialog).then(placement::handle_style)
+}
+
 /// Draw the handles of the open dialog and take their drags (after the dialog's own arrow, so the
 /// marker wins the pointer near the base). The dialog stays in `app` while the pointer is picked
 /// under, so a drag snaps as a click does (its input's points, the hole's face and rim snaps);
@@ -539,7 +543,14 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
                 footprint(painter, &pts, &t);
             }
         }
-        crosshair(painter, bs, &style, &dirs, &t);
+        if std::ptr::eq(sp, &rest::LEGACY) && !held {
+            let mark = solidcraft_ui_kit::manipulations::Mark::Surface { pivot: bs, style: placement::handle_style() };
+            let mut painter = painter.clone();
+            painter.multiply_opacity(style.alpha);
+            mark.paint(&painter, hovered, dragging.then_some(bs));
+        } else {
+            crosshair(painter, bs, &style, &dirs, &t);
+        }
         if hovered || dragging {
             ui.ctx().set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Move });
         }
@@ -603,7 +614,18 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         alpha: motion::step_back(&ctx, id("ring_dim"), moving, DIM, DIM_S),
         tint: motion::tint(&ctx, id("ring_tint"), axis, look::core(true), DIM_S),
     };
-    ring(painter, &on, angle, &style);
+    let styled_arc = std::ptr::eq(sp, &rest::LEGACY)
+        .then(|| (0..=48).map(|i| at(angle - std::f64::consts::FRAC_PI_2 * f64::from(48 - i) / 48.0)).collect::<Option<Vec<_>>>())
+        .flatten();
+    if let Some(arc) = styled_arc {
+        use solidcraft_ui_kit::manipulations::{HandleInk, Mark};
+        let mark = Mark::Turn { pivot: bs, arc, tangent: None, ink: HandleInk::Neutral, style: placement::handle_style() };
+        let mut painter = painter.clone();
+        painter.multiply_opacity(style.alpha);
+        mark.paint(&painter, hovered, dragging.then_some(gs));
+    } else {
+        ring(painter, &on, angle, &style);
+    }
     // The compass stays put while the feature turns, so you can see how far you have gone.
     if style.active > 0.01 {
         // The tick of the point the grip sits on is left out: the grip, in that axis's colour, is

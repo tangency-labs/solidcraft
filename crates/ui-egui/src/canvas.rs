@@ -1425,6 +1425,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let mut handles = crate::place_gizmo::value_box_obstacles(app, d);
     let placement_grips = crate::place_gizmo::placement::obstacles(app, d);
     handles.extend(placement_grips.iter().copied());
+    let arrow_yield_areas = crate::place_gizmo::placement::arrow_yield_areas(app, d);
     let section = crate::dialogs::section_triad(app, d);
     handles.extend(section.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t)));
     let pivot = section.and_then(|t| proj.to_screen(t.center));
@@ -1901,7 +1902,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                     give_way: second_line,
                     base_dot: base_dot && clear == 0.0 && !dot_under,
                     pivot,
-                    placement_grips: &placement_grips,
+                    placement_grips: &arrow_yield_areas,
+                    placement_style: crate::place_gizmo::rest_fallback_style(app, d),
                 },
                 arrow_id,
                 half_height,
@@ -2490,7 +2492,7 @@ fn value_box_full(
         let rect = egui::Rect::from_min_size(p.clamp(view.min, (view.max - size).max(view.min)), size);
         // Keep the drop point for when the grip moves away.
         let rect = if place.placement_grips.iter().any(|grip| grip.intersects(rect)) {
-            clear_of_dialog(rect, BoxPlace { view: Some(view), handle_obstacles: place.placement_grips, ..Default::default() })
+            clear_of_dialog(rect, BoxPlace { view: Some(view), ..place })
         } else {
             rect
         };
@@ -3049,6 +3051,7 @@ fn extent_arrow(
         base_dot: false,
         pivot: None,
         placement_grips: &[],
+        placement_style: None,
     };
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
@@ -3100,6 +3103,7 @@ fn drag_arrow_looked(
         base_dot: false,
         pivot: None,
         placement_grips: &[],
+        placement_style: None,
     };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
@@ -3129,6 +3133,7 @@ struct ArrowLine<'a> {
     /// The section pivot keeps its grip where the distance arrow crosses it.
     pivot: Option<Pos2>,
     placement_grips: &'a [egui::Rect],
+    placement_style: Option<solidcraft_ui_kit::manipulations::HandleStyle>,
 }
 
 /// Where a drag arrow from `base` along `n` showing `l` stands, as (tail, head) in model space,
@@ -3207,7 +3212,7 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot, pivot, placement_grips } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot, pivot, placement_grips, placement_style } = line;
     let mut stopped = None;
     let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
     // The arrow's tail and head on screen for a value.
@@ -3323,9 +3328,16 @@ fn drag_arrow_to(
         ArrowLook::Active => (hot_ink, 3.5),
         ArrowLook::Dimmed => (rest.gamma_multiply(0.4), 2.0),
     };
-    arrow_wide(painter, start(tail, ts), ts, col, width);
+    let start = start(tail, ts);
+    if let Some(style) = placement_style {
+        style.paint_span_at(painter, start, ts, hot, r.dragged());
+    } else {
+        arrow_wide(painter, start, ts, col, width);
+    }
     if hot {
-        painter.circle_stroke(ts, 8.0, Stroke::new(1.5, col));
+        if placement_style.is_none() {
+            painter.circle_stroke(ts, 8.0, Stroke::new(1.5, col));
+        }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
     Some((ts, stopped, double))

@@ -45,7 +45,7 @@ const HEIGHT: &str = "rest/height";
 const MIN_HEIGHT: f64 = 0.01;
 const STEP_DEG: f64 = 5.0;
 
-fn enabled(app: &SolveApp, dialog: &Dialog) -> bool {
+pub(super) fn enabled(app: &SolveApp, dialog: &Dialog) -> bool {
     super::on(app) && matches!(dialog.kind, Kind::Plastic(Pl::Rest { .. }))
 }
 

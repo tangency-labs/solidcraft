@@ -10,7 +10,7 @@ use solidcraft_ui_intent::{
     Act, HostInstance, InstanceEpoch, Intent, IntentQueue, Node, NodeId, NodeKind, Phase, PointerPrecision, ValueData,
     manipulation::{EditSession, surface},
 };
-use solidcraft_ui_kit::manipulations::{Editor, Label, Overlay};
+use solidcraft_ui_kit::manipulations::{Editor, HandleStyle, Label, LabelLayout, Overlay};
 
 use crate::{
     SolveApp,
@@ -119,7 +119,7 @@ impl State {
         let d = app.dialog.as_ref()?;
         let tool = PROVIDERS.iter().find_map(|provider| (provider.describe)(app, d, revision))?;
         let controls = tool.controls();
-        let index = Self::index(controls, proj, view)?;
+        let index = Self::index(controls, proj, view, handle_style())?;
         let last = d.clone();
         let edit = EditSession::new(controls.instance.clone(), &controls.canvas, last.clone()).ok()?;
         Some(Self {
@@ -141,8 +141,8 @@ impl State {
         self.tool.controls()
     }
 
-    fn index(controls: &Controls, proj: &Proj, view: Id) -> Option<Index> {
-        let mut index = Index::new(view, *proj);
+    pub(super) fn index(controls: &Controls, proj: &Proj, view: Id, style: HandleStyle) -> Option<Index> {
+        let mut index = Index::with_handle_style(view, *proj, style);
         index.add(&controls.instance, &controls.canvas).ok()?;
         index.surface(&controls.key(controls.position)?, Arc::clone(&controls.scene)).ok()?;
         if let Some(turn) = &controls.turn {
@@ -244,7 +244,20 @@ pub(crate) fn replaces_primary(app: &SolveApp, d: &Dialog) -> bool {
     })
 }
 
+pub(super) fn handle_style() -> HandleStyle {
+    HandleStyle::themed(&solidcraft_theme::Tokens::get())
+}
+
 pub(crate) fn obstacles(app: &SolveApp, d: &Dialog) -> Vec<Rect> {
+    app.viewport
+        .surface_placement
+        .as_ref()
+        .filter(|s| s.matches_dialog(app, d))
+        .map_or_else(Vec::new, |s| s.index.obstacles(s.router.drag(), PointerPrecision::Coarse))
+}
+
+/// The fallback arrow keeps its existing press arbitration at shared grips.
+pub(crate) fn arrow_yield_areas(app: &SolveApp, d: &Dialog) -> Vec<Rect> {
     app.viewport
         .surface_placement
         .as_ref()
@@ -282,7 +295,7 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, response: &Response, proj: &Pro
         }
         Some(state) if state.active() || state.router.has_next_press() => state,
         Some(mut state) => {
-            let Some(index) = State::index(state.controls(), proj, response.id) else { return false };
+            let Some(index) = State::index(state.controls(), proj, response.id, handle_style()) else { return false };
             state.index = index;
             state
         }
@@ -431,7 +444,8 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &mut Ui, painter: &Painter, proj: &P
         }
     }
     let turn_points = state.tool.controls().turn.as_ref().and_then(|turn| {
-        let (_, mark) = state.index.marks().find(|(key, _)| key.operation.as_str() == turn.operation)?;
+        let (key, mark) = state.index.marks().find(|(key, _)| key.operation.as_str() == turn.operation)?;
+        let mark = drag.filter(|d| d.active_key() == Some(key)).map_or(mark, |d| d.mark());
         Some((mark.pivot(), mark.grip()?))
     });
     if crate::canvas::boxes_shown(ui.ctx())
@@ -444,8 +458,11 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &mut Ui, painter: &Painter, proj: &P
     {
         let text = format!("{:.1}°", radians.to_degrees());
         let label = Label { field, pivot, anchor, text: &text };
-        let response =
-            state.overlay.show(ui, &state.tool.controls().instance, Some((anchor, PointerPrecision::Fine)), &[label], state.turn_editor.as_mut());
+        let mut layout = LabelLayout::new(ui.clip_rect(), solidcraft_theme::Tokens::get().space_2);
+        for bounds in state.index.obstacles(drag, PointerPrecision::Coarse) {
+            layout.reserve(bounds);
+        }
+        let response = state.overlay.show_with_layout(ui, &state.tool.controls().instance, None, &[label], state.turn_editor.as_mut(), &mut layout);
         if let Some(editor) = state.turn_editor.as_ref() {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 state.turn_editor = None;

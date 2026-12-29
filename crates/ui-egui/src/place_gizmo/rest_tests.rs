@@ -181,6 +181,68 @@ fn a_pinned_value_box_clears_the_marker_and_keeps_its_drop_point() {
     assert!((end[0] - start[0] - dx as f64).abs() < 6.0 && (end[1] - start[1] - dy as f64).abs() < 6.0, "the marker moved: {start:?} -> {end:?}");
 }
 
+#[test]
+fn pinned_rest_height_clears_the_turn_arc_and_keeps_keyboard_focus() {
+    use solidcraft_ui_kit::manipulations::Mark;
+
+    let mut h = plate();
+    let made = h.app.run("plastic.rest", json!({"position": [40, 25, 10], "width": 6, "length": 16, "height": 2})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": made["name"]}})).unwrap();
+    h.settle();
+
+    let state = h.app.viewport.surface_placement.as_ref().unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let index = super::placement::State::index(state.controls(), &proj, state.view, super::placement::handle_style()).unwrap();
+    let arc = index
+        .marks()
+        .find_map(|(_, mark)| match mark {
+            Mark::Turn { arc, .. } => Some(arc),
+            _ => None,
+        })
+        .expect("rectangular Rest has a turn");
+    let point = arc[0];
+    assert!(point.distance(*arc.last().unwrap()) > super::super::REACH);
+
+    let area = egui::Id::unique("sc_canvas_area");
+    let value = egui::Id::unique("sc_canvas_value");
+    let dropped = egui::Id::unique("sc_canvas_box_dropped");
+    let shown = h.ctx.memory(|m| m.area_rect(area)).expect("the Height box");
+    let pinned = point - shown.size() * 0.5;
+    h.ctx.data_mut(|d| d.insert_temp(dropped, Some(pinned)));
+    h.ctx.memory_mut(|m| m.request_focus(value));
+    h.settle();
+
+    let shown = h.ctx.memory(|m| m.area_rect(area)).expect("the Height box");
+    let obstacles = super::placement::obstacles(&h.app, h.app.dialog.as_ref().unwrap());
+    assert!(obstacles.iter().any(|bounds| bounds.contains(point)));
+    assert!(obstacles.iter().all(|bounds| !shown.intersects(*bounds)), "{shown:?}");
+    assert_eq!(h.ctx.data(|d| d.get_temp::<Option<egui::Pos2>>(dropped)), Some(Some(pinned)));
+    assert!(h.ctx.memory(|m| m.has_focus(value)));
+}
+
+#[test]
+fn rest_index_reserves_scaled_surface_bounds_without_losing_touch_reach() {
+    use solidcraft_ui_intent::PointerPrecision;
+    use solidcraft_ui_kit::manipulations::Mark;
+
+    let mut h = plate();
+    h.step(&json!({"start": "plastic.rest"})).unwrap();
+    h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
+    h.settle();
+    let state = h.app.viewport.surface_placement.as_ref().unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let style = super::placement::handle_style();
+    let bounds = |scale| {
+        let index =
+            super::placement::State::index(state.controls(), &proj, state.view, solidcraft_ui_kit::manipulations::HandleStyle { scale, ..style })
+                .unwrap();
+        let (_, mark) = index.marks().find(|(_, mark)| matches!(mark, Mark::Surface { .. })).unwrap();
+        let grip = mark.grip().unwrap();
+        index.obstacles(None, PointerPrecision::Coarse).into_iter().find(|bounds| bounds.center().distance(grip) < 0.001).unwrap()
+    };
+    assert_eq!(bounds(0.5), bounds(1.0));
+    assert!(bounds(2.0).width() > bounds(1.0).width());
+}
 /// A still press on the marker is someone thinking about where to drag: it never opens Select
 /// Other's list, even where the list has things to offer (a sketch point on a face).
 #[test]

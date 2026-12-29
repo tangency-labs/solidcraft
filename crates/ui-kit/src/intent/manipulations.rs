@@ -80,6 +80,22 @@ impl HandleStyle {
         }
     }
 
+    /// Paint a host-owned fallback without relocating its existing grip.
+    pub fn paint_span_at(self, p: &Painter, pivot: Pos2, grip: Pos2, hover: bool, dragging: bool) {
+        let Some(dir) = direction(grip - pivot) else { return };
+        let t = Tokens::get();
+        let state = if dragging {
+            HandleState::Drag
+        } else if hover {
+            HandleState::Hover
+        } else {
+            HandleState::Idle
+        };
+        let short = Mark::short_span(pivot, grip, self, &t);
+        let arrow = self.arrow(grip, dir, ArrowRecipe::span(short, &t), state, &t);
+        arrow.paint(p, &[pivot, grip], None, self.color(HandleInk::Neutral, state, &t));
+    }
+
     fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
         if value.is_finite() { value.clamp(min, max) } else { fallback }
     }
