@@ -629,8 +629,7 @@ fn steps_of(k: &Kernel, flat: &Flat, pc: &NurbsCurve, range: [f64; 2]) -> Result
         };
         let (lo, hi) = (a.max(r0), b.min(r1));
         if a < b && lo < hi {
-            let on = (flat.nurbs(), flat.range(), flat.cells());
-            for part in cells::parts_in(k, pc, kp, lo, hi, on.0, on.1, on.2)? {
+            for part in cells::parts(k, pc, kp, lo, hi, flat.nurbs(), flat.cells())? {
                 parts.push((kp, part));
             }
         }

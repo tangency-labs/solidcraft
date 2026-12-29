@@ -59,9 +59,6 @@ pub const STORED_ROUNDINGS: usize = 7;
 pub struct Flat {
     nurbs: Nurbs,
     cells: Vec<[usize; 2]>,
-    /// The knots a parameter box or curve is placed by, along u and v: the surface's own, or with
-    /// their two ends moved out where its end pieces are read past them ([`Flat::unbounded_in_v`]).
-    range: [Vec<f64>; 2],
 }
 
 impl Flat {
@@ -75,34 +72,6 @@ impl Flat {
     #[must_use]
     pub(crate) fn nurbs(&self) -> &Nurbs {
         &self.nurbs
-    }
-
-    /// The knots a parameter box or curve is placed by, along u and v: its cell, and whether it
-    /// lies on the surface.
-    #[must_use]
-    pub(crate) fn range(&self) -> [&[f64]; 2] {
-        let [u, v] = &self.range;
-        [u, v]
-    }
-
-    /// The same surface with its first and last pieces along v read past their ends without limit,
-    /// each by its own polynomial. The certificate holds there too: it proves that no coefficient
-    /// of the curvature's numerator differs from 0 within its enclosure, which says nothing of
-    /// where the parameters lie. How narrow an enclosure is out there, and that the surface is
-    /// regular, each reader proves for its own box ([`crate::develop::patch`]).
-    #[must_use]
-    pub(crate) fn unbounded_in_v(mut self) -> Flat {
-        let [_, v] = &mut self.range;
-        if let (Some(&first), Some(&last)) = (self.nurbs.v.first(), self.nurbs.v.last()) {
-            for knot in v {
-                if *knot == first {
-                    *knot = f64::NEG_INFINITY;
-                } else if *knot == last {
-                    *knot = f64::INFINITY;
-                }
-            }
-        }
-        self
     }
 
     /// Whether `cell` is one of the certified knot cells.
@@ -734,7 +703,6 @@ fn certify(
     }
 
     let flat = Flat {
-        range: [u.clone(), v.clone()],
         nurbs: Nurbs {
             p,
             q,
