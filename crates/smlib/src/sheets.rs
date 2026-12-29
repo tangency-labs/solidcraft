@@ -45,17 +45,18 @@ impl Brep {
 
     /// [`Brep::stitch_at_requested_tolerance`] for sheets of which more than two may meet along one
     /// edge: two share the edge, each further one keeps an edge of its own there on the same end
-    /// vertices, so they are one shell.
-    pub fn stitch_sharing_ends(&self, tolerance: f64) -> Result<(Brep, bool)> {
-        let r = core::merge::stitch_sharing_ends(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
-        trace::call("stitch_sharing_ends", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+    /// vertices, so they are one shell. With `requested` false the tolerance is no hard limit, as in
+    /// [`Brep::stitch`].
+    pub fn stitch_sharing_ends(&self, tolerance: f64, requested: bool) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_sharing_ends(self.core(), tolerance, requested).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_sharing_ends", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance, "requested": requested}));
         r
     }
 
     /// [`Brep::stitch_sharing_ends`], joining sheets at a seam as [`Brep::stitch_sheets`] does.
-    pub fn stitch_sheets_sharing_ends(&self, tolerance: f64) -> Result<(Brep, bool)> {
-        let r = core::merge::stitch_sheets_sharing_ends(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
-        trace::call("stitch_sheets_sharing_ends", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+    pub fn stitch_sheets_sharing_ends(&self, tolerance: f64, requested: bool) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_sheets_sharing_ends(self.core(), tolerance, requested).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_sheets_sharing_ends", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance, "requested": requested}));
         r
     }
 

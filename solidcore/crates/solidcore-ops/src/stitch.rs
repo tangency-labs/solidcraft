@@ -160,13 +160,14 @@ pub fn stitch_sheets(body: Body, tolerance: f64) -> Result<(Body, bool)> {
 /// of its own there and shares the edge's end vertices, so the sheets are one shell
 /// ([`share_ends_on_shared_edges`]). Which two share the edge is the stitch's choice, not this
 /// call's. Where gluing them all to one edge would close a space, they stay a surface: nothing is
-/// refused for having more than two faces at an edge.
+/// refused for having more than two faces at an edge. With `requested` false the tolerance is no hard
+/// limit: edges that meet within their own tolerances are joined too, as in [`stitch`].
 ///
 /// # Errors
 /// Those of [`stitch`], but for that refusal.
-pub fn stitch_sharing_ends(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+pub fn stitch_sharing_ends(body: Body, tolerance: f64, requested: bool) -> Result<(Body, bool)> {
     let how = How {
-        requested: true,
+        requested,
         beside: Beside::SharingEnds,
         ..How::construction(tolerance)
     };
@@ -178,9 +179,13 @@ pub fn stitch_sharing_ends(body: Body, tolerance: f64) -> Result<(Body, bool)> {
 ///
 /// # Errors
 /// Those of [`stitch_sharing_ends`].
-pub fn stitch_sheets_sharing_ends(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+pub fn stitch_sheets_sharing_ends(
+    body: Body,
+    tolerance: f64,
+    requested: bool,
+) -> Result<(Body, bool)> {
     let how = How {
-        requested: true,
+        requested,
         sheets: true,
         beside: Beside::SharingEnds,
         ..How::construction(tolerance)

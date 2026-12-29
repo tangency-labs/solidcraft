@@ -20148,6 +20148,25 @@ mod tests {
         }
     }
 
+    /// #38961 with `divide_faces`: a tolerance nobody typed is no hard limit there either, so the
+    /// sheets of [`walls_joined_by_a_tangent_surface`] come out as without it: both seams joined, 10
+    /// edges, 8 open, and no face divided. A typed one too small for a seam leaves that seam open.
+    #[test]
+    fn a_stitch_that_divides_faces_joins_tangent_sheets_when_no_tolerance_is_typed() {
+        for (tolerance, want) in [(None, [3, 10, 8]), (Some("0.0000155"), [3, 11, 10])] {
+            let mut s = walls_joined_by_a_tangent_surface(1.0, false, tolerance);
+            run(&mut s, "edit.undo", json!({}));
+            let mut stitch = json!({"bodies": ["WB", "MID", "WA"], "allow_open": true, "divide_faces": true});
+            if let Some(tolerance) = tolerance {
+                stitch["tolerance"] = json!(tolerance);
+            }
+            run(&mut s, "surface.stitch", stitch);
+            let st = s.world_state().unwrap();
+            let sheet = &st.body("WB").unwrap().body;
+            assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.open_edge_count().unwrap()], want, "{tolerance:?}");
+        }
+    }
+
     /// #38961: a typed tolerance of 0.0000155 mm, about what Stitch picks by itself at this size,
     /// joins one seam and leaves the other open: 3 * 4 - 1 = 11 edges, all but the joined one open.
     /// SolidCraft 0.71.0 kept walls that enclose no volume, or refused. The two pieces are now

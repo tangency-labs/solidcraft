@@ -43,14 +43,14 @@ pub(crate) fn stitch_sheets_at_requested_tolerance(body: &Body, tolerance: f64) 
 
 /// [`stitch_at_requested_tolerance`] with the sheets beside an edge two others share joined at its
 /// ends ([`solidcore_ops::stitch::stitch_sharing_ends`]).
-pub(crate) fn stitch_sharing_ends(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sharing_ends)
+pub(crate) fn stitch_sharing_ends(body: &Body, tolerance: f64, requested: bool) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, |b, t| solidcore_ops::stitch::stitch_sharing_ends(b, t, requested))
 }
 
 /// [`stitch_sharing_ends`], joining sheets at a seam as [`stitch_sheets`] does
 /// ([`solidcore_ops::stitch::stitch_sheets_sharing_ends`]).
-pub(crate) fn stitch_sheets_sharing_ends(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets_sharing_ends)
+pub(crate) fn stitch_sheets_sharing_ends(body: &Body, tolerance: f64, requested: bool) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, |b, t| solidcore_ops::stitch::stitch_sheets_sharing_ends(b, t, requested))
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
@@ -65,7 +65,7 @@ pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks the stitches share.
-fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
+fn stitch_by(body: &Body, tolerance: f64, sew: impl Fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
         return Err(Error::Argument);
     }

@@ -553,7 +553,7 @@ fn any_number_of_sheets_on_one_line_share_its_ends() {
             for (share, want) in [(false, apart), (true, sharing)] {
                 let body = gather(refs).unwrap();
                 let (sewn, closed) = if share {
-                    stitch_sharing_ends(body, 1e-6).unwrap()
+                    stitch_sharing_ends(body, 1e-6, true).unwrap()
                 } else {
                     stitch_at_requested_tolerance(body, 1e-6).unwrap()
                 };
@@ -1665,8 +1665,9 @@ fn floors_sewn_sharing_ends_face_one_way_too() {
             sheet
         });
         let picked = given.each_ref();
-        let (plain, _) = stitch_sharing_ends(gather(&picked).unwrap(), 1e-6).unwrap();
-        let (made, closed) = stitch_sheets_sharing_ends(gather(&picked).unwrap(), 1e-6).unwrap();
+        let (plain, _) = stitch_sharing_ends(gather(&picked).unwrap(), 1e-6, true).unwrap();
+        let (made, closed) =
+            stitch_sheets_sharing_ends(gather(&picked).unwrap(), 1e-6, true).unwrap();
         assert!(!closed, "{order:?} {turn}");
         for sewn in [&plain, &made] {
             assert_eq!(sewn.counts().unwrap(), [4, 13, 9], "{order:?} {turn}");

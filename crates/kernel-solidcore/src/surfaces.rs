@@ -2451,7 +2451,7 @@ pub fn stitch_distance(bodies: &[&Body], tol: f64) -> f64 {
 /// The distance a stitch asked for `tol` pairs edges at: `tol`, or for bodies of `size` their
 /// working tolerance where it is not positive.
 fn pairing_distance(size: f64, tol: f64) -> f64 {
-    if tol.is_finite() && tol > 0.0 { tol } else { stitch_reach(size) }
+    if given_limit(tol) { tol } else { stitch_reach(size) }
 }
 
 /// Which of the kernel's sewings a stitch runs.
@@ -2475,6 +2475,8 @@ enum Sew {
     SharingEnds {
         /// Whether sheets are joined at a seam as [`stitch_sheets`] does.
         one_way: bool,
+        /// Whether the tolerance is a limit someone gave, and so a hard one (#38961).
+        given: bool,
     },
 }
 
@@ -2560,6 +2562,7 @@ pub fn stitch_dividing(bodies: &[&Body], tol: f64, stays_surface: bool, one_way:
     for b in bodies {
         b.require_brep("stitch")?;
     }
+    let sew = Sew::SharingEnds { one_way, given: given_limit(tol) };
     let tol = stitch_distance(bodies, tol);
     let (divided, mut said) = divided_along_feet(bodies, tol)?;
     let pieces: Vec<&Body> = divided.iter().zip(bodies).map(|(d, b)| d.as_ref().map_or(*b, |d| &d.body)).collect();
@@ -2571,7 +2574,7 @@ pub fn stitch_dividing(bodies: &[&Body], tol: f64, stays_surface: bool, one_way:
         }
         Ok(sewn)
     };
-    let sewn = stitch_using(&pieces, tol, Sew::SharingEnds { one_way }, stays_surface, None).and_then(checked).map_err(|e| match e {
+    let sewn = stitch_using(&pieces, tol, sew, stays_surface, None).and_then(checked).map_err(|e| match e {
         KernelError::Stopped(_) => e,
         e if divided.iter().any(Option::is_some) => failed(format!(
             "faces were divided along the edges that stand on them, and the surfaces can't be sewn along those lines: {e}. Turn `divide_faces` off to stitch without dividing"
@@ -2883,10 +2886,15 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64, sew: Sew) -> Result<(Canonical,
     Ok((c, offsets, tol))
 }
 
+/// Whether `tol` is a tolerance someone gave a stitch, not left for it to pick.
+fn given_limit(tol: f64) -> bool {
+    tol.is_finite() && tol > 0.0
+}
+
 fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
     let command = matches!(sew, Sew::Requested | Sew::RequestedSheets);
     // Only a limit someone gave is a hard one (#38961).
-    let given = tol.is_finite() && tol > 0.0;
+    let given = given_limit(tol);
     let sew = match sew {
         Sew::Requested if !given => Sew::Construction,
         Sew::RequestedSheets if !given => Sew::Sheets,
@@ -6805,8 +6813,8 @@ mod imp {
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
             Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
             Sew::Imported => tagged.stitch_imported(tol),
-            Sew::SharingEnds { one_way: false } => tagged.stitch_sharing_ends(tol),
-            Sew::SharingEnds { one_way: true } => tagged.stitch_sheets_sharing_ends(tol),
+            Sew::SharingEnds { one_way: false, given } => tagged.stitch_sharing_ends(tol, given),
+            Sew::SharingEnds { one_way: true, given } => tagged.stitch_sheets_sharing_ends(tol, given),
         }
         .map_err(sm("stitch"))?;
         // The record-level history the carried-fault verdict judges per curve is proven before the
