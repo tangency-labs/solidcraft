@@ -126,8 +126,13 @@ pub(super) fn brep(
     }
 
     // Check that the infinite region is actually the correct one.
-    // (not upstream: a flat end the whole body lies behind shows it without a ray)
-    let shown = crate::error::ignored(p9::infinite_region_by_flat_end(k, b))?.flatten();
+    // (not upstream: a flat end the whole of a moved thread's body lies behind shows it without a
+    // ray, which its flanks make slow)
+    let shown = if p9::has_offset_screw_wall(b) {
+        crate::error::ignored(p9::infinite_region_by_flat_end(k, b))?.flatten()
+    } else {
+        None
+    };
     let found = if shown.is_some() {
         Some(shown)
     } else {

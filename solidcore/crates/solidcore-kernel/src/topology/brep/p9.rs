@@ -458,7 +458,7 @@ pub fn find_infinite_region(
 }
 
 /// Use the extra witness only for bodies with an exact offset screw wall.
-fn has_offset_screw_wall(b: &Brep) -> bool {
+pub(crate) fn has_offset_screw_wall(b: &Brep) -> bool {
     b.face_list().iter().any(|&face| {
         b.face(face)
             .ok()
