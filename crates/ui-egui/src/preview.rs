@@ -179,6 +179,9 @@ pub struct Built {
     /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
     /// the Hole window shows it.
     pub hole_past_body: Option<String>,
+    /// The curves Wrap to Face previews run past the edge of the face, as its reply says
+    /// (`past_face`).
+    pub wrap_past_face: bool,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -458,6 +461,8 @@ pub struct PreviewState {
     pub warning: Option<String>,
     /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
+    /// The previewed wrap runs past the edge of its face (see [`Built::wrap_past_face`]).
+    pub wrap_past_face: bool,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -753,6 +758,7 @@ impl PreviewState {
         self.plugin_view = None;
         self.warning = None;
         self.hole_past_body = None;
+        self.wrap_past_face = false;
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -896,6 +902,7 @@ impl PreviewState {
                 self.refused = b.refused;
                 self.warning = b.warning;
                 self.hole_past_body = b.hole_past_body;
+                self.wrap_past_face = b.wrap_past_face;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -952,6 +959,7 @@ impl PreviewState {
                 self.refused = None;
                 self.warning = None;
                 self.hole_past_body = None;
+                self.wrap_past_face = false;
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -1021,6 +1029,7 @@ impl PreviewState {
             self.refused = None;
             self.warning = None;
             self.hole_past_body = None;
+            self.wrap_past_face = false;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -1937,6 +1946,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // Wrap to Face is no feature with a warning: what it says of its curves is in its reply.
     let wrap = cmds.iter().zip(&p.replies).find(|((command, _), _)| command == crate::dialogs_wrap::COMMAND);
     b.warning = b.warning.take().or_else(|| crate::dialogs_wrap::said(wrap?.1));
+    b.wrap_past_face = wrap.is_some_and(|(_, reply)| crate::dialogs_wrap::past_face(reply));
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
@@ -2245,6 +2255,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         refused: None,
         warning: None,
         hole_past_body: None,
+        wrap_past_face: false,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2350,6 +2361,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         refused: None,
         warning: None,
         hole_past_body: None,
+        wrap_past_face: false,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2879,6 +2891,7 @@ fn build_scene(
         refused: None,
         warning: None,
         hole_past_body: None,
+        wrap_past_face: false,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3627,6 +3640,7 @@ mod tests {
             refused: None,
             warning: None,
             hole_past_body: None,
+            wrap_past_face: false,
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),

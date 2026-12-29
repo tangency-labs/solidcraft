@@ -474,6 +474,7 @@ impl MovePreview {
             refused: None,
             warning: None,
             hole_past_body: None,
+            wrap_past_face: false,
             bounds: union(&boxes),
             layer,
             joints: Vec::new(),

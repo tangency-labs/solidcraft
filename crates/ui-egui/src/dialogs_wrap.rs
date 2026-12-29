@@ -3,7 +3,8 @@
 //! cylindrical or conical face, and where on it the wrapped sketch's origin lies (left empty: where
 //! the face was clicked). Values: the whole sketch or only the picked curves, and Flip. A line says
 //! which sketch is wrapped and which gets the 3D curves. They are previewed live; the command's
-//! refusals, and its note on curves that can lie over each other, show in the window.
+//! refusals, and its notes on curves that can lie over each other or run past the edge of the face,
+//! show in the window.
 //!
 //! A wrap is a link of its sketch, not a feature of its own: Edit Wrap to Face (the context menu of
 //! its 3D curves) reopens the window with the link's stored values, and OK changes that link in
@@ -116,11 +117,15 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, o: &mut WrapOpts, i
         Err(_) => tr!("ui.wrap_into", into = &into),
     };
     let turned = o.edited.as_ref().filter(|e| e.angle != 0.0).map(|e| tr!("ui.wrap_turned", angle = &format!("{}", e.angle)));
+    // Nothing is wrapped while the command refuses.
+    let which = app.preview.error.is_none().then_some(which);
+    let past = app.preview.wrap_past_face.then(|| tr!("ui.wrap_past_face"));
     let said = app.preview.warning.as_deref().map(crate::i18n::tr_diagnostic);
     render(host, fields(o));
-    render(host, [Field::hint("wrap_which", &which)]);
+    render(host, which.iter().map(|text| Field::hint("wrap_which", text)));
     render(host, turned.iter().map(|text| Field::hint("wrap_turned", text)));
     render(host, said.iter().map(|text| Field::warning("wrap_said", text)));
+    render(host, past.iter().map(|text| Field::warning("wrap_past_face", text)));
     // One curve names the whole sketch; picked curves can be any number.
     if let Some(curves) = inputs.iter_mut().find(|i| i.label == CURVES) {
         curves.multi = o.picked_only == 1;
@@ -220,8 +225,20 @@ pub fn edit(app: &mut SolveApp, link: &str) -> bool {
     true
 }
 
-/// What a reply of the command says of the curves, for the window and the status line. `None` when
-/// it says nothing.
+/// Whether a reply of the command says that the curves run past the edge of the face.
+pub(crate) fn past_face(reply: &Value) -> bool {
+    reply.get("past_face").and_then(Value::as_bool) == Some(true)
+}
+
+/// What the status line says of the curves after OK: the lines the window showed with the preview.
+pub(crate) fn status(reply: &Value) -> Option<String> {
+    let notes = said(reply).map(|text| crate::i18n::tr_diagnostic(&text));
+    let past = past_face(reply).then(|| tr!("ui.wrap_past_face").to_string());
+    let lines: Vec<String> = notes.into_iter().chain(past).collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// The notes in a reply of the command, as it words them. `None` when it has none.
 pub(crate) fn said(reply: &Value) -> Option<String> {
     let notes: Vec<&str> = reply.get("notes")?.as_array()?.iter().filter_map(Value::as_str).collect();
     (!notes.is_empty()).then(|| notes.join(" "))

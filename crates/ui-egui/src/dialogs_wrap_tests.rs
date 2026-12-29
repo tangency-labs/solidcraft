@@ -1,6 +1,6 @@
 //! The Wrap to Face window: it opens from its command in a sketch, builds exactly the parameters
-//! `sketch.wrap_to_face` takes, shows the command's refusal and its note on curves that can lie over
-//! each other, leaves nothing behind when it is cancelled, and reopens on a wrap with its stored
+//! `sketch.wrap_to_face` takes, shows the command's refusal and its notes on curves that can lie over
+//! each other or run past the face, leaves nothing behind when it is cancelled, and reopens on a wrap with its stored
 //! values, OK changing that link in place and keeping what the window has no row for.
 
 use cad_geom::vec_geom::Vec3Geom;
@@ -158,6 +158,8 @@ fn a_wrong_face_is_refused_and_cancel_leaves_nothing() {
     pick(&mut h, FACE, vec![top]);
     h.settle();
     assert!(h.app.preview.error.as_deref().is_some_and(|e| e.contains("the face is flat")), "{:?}", h.app.preview.error);
+    let wrapped = tr!("ui.wrap_from_into", from = "Flat", into = "Marks");
+    assert!(h.widget(&wrapped).is_none(), "nothing is wrapped while it is refused");
     press(&mut h, "dialog:ok");
     assert!(h.app.dialog.is_some(), "the refusal keeps the window open");
     assert_eq!(h.app.session.doc.to_json(), before);
@@ -165,6 +167,7 @@ fn a_wrong_face_is_refused_and_cancel_leaves_nothing() {
     pick(&mut h, FACE, vec![side]);
     h.settle();
     assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    assert!(h.widget(&wrapped).is_some());
     press(&mut h, "dialog:cancel");
     assert!(h.app.dialog.is_none());
     assert_eq!(h.app.session.doc.to_json(), before);
@@ -194,6 +197,37 @@ fn the_overlap_note_shows_in_the_window() {
     assert_eq!(shown, note);
     let h = filled(12.0);
     assert_eq!(h.app.preview.warning, None);
+}
+
+/// Curves that run past the edge of the face: the window says so with the preview, beside the note on
+/// a whole turn, and the status line after OK. Moved back onto the face, it says nothing.
+#[test]
+fn the_window_says_that_the_curves_run_past_the_face() {
+    // The bar is 40 high; the sketch reaches 8 above its origin.
+    let mut h = filled(12.0);
+    let past = tr!("ui.wrap_past_face");
+    assert!(!h.app.preview.wrap_past_face && h.widget(&past).is_none());
+    let at = |h: &mut Harness, z: f64| {
+        let face = on_bar(h, Vec3::new(10.0, 0.0, z));
+        pick(h, FACE, vec![face]);
+        h.settle();
+    };
+    at(&mut h, 38.0);
+    assert!(h.app.preview.wrap_past_face, "{:?}", h.app.preview.error);
+    assert!(h.widget(&past).is_some());
+    at(&mut h, 20.0);
+    assert!(!h.app.preview.wrap_past_face && h.widget(&past).is_none());
+    at(&mut h, 38.0);
+    press(&mut h, "dialog:ok");
+    assert_eq!(h.app.status.as_ref().map(|(s, ..)| s.clone()), Some(past.to_string()));
+
+    let mut h = filled(70.0);
+    at(&mut h, 38.0);
+    let note = h.app.preview.warning.clone().unwrap_or_default();
+    assert!(note.contains("can lie over each other"), "{note}");
+    assert!(h.widget(&crate::i18n::tr_diagnostic(&note)).is_some() && h.widget(&past).is_some());
+    press(&mut h, "dialog:ok");
+    assert_eq!(h.app.status.as_ref().map(|(s, ..)| s.clone()), Some(format!("{note} {past}")));
 }
 
 /// Edit shows the stored values. What the window has no row for, the turn and the sketch's own point,
