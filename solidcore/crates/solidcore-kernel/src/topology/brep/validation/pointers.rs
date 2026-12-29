@@ -2572,7 +2572,7 @@ fn face_contact(
         if !certify || surface_clears(k, surface, &face.uv_domain, face.tolerance, point, limit)? {
             Ok(FaceContact::Clear)
         } else {
-            Ok(FaceContact::Inconclusive)
+            Ok(FaceContact::Inconclusive(None))
         }
     };
     if drop.gap > limit {
@@ -2599,7 +2599,7 @@ fn face_contact(
             FaceContact::Contact(drop.gap)
         }
         PointClassType::Nothing => return proven(k, b),
-        _ => FaceContact::Inconclusive,
+        _ => FaceContact::Inconclusive(None),
     })
 }
 
@@ -2786,7 +2786,7 @@ fn check_vertex_clearance(
                             adjacent = true;
                             break;
                         }
-                        FaceContact::Inconclusive => uncertain = true,
+                        FaceContact::Inconclusive(_) => uncertain = true,
                         FaceContact::Clear => {}
                     }
                 }
@@ -2795,14 +2795,14 @@ fn check_vertex_clearance(
                 continue;
             }
             let contact = if uncertain {
-                FaceContact::Inconclusive
+                FaceContact::Inconclusive(None)
             } else {
                 face_contact(k, b, f, surface, point, radius, true, &mut caches)?
             };
             let gap = match contact {
                 FaceContact::Clear => continue,
                 FaceContact::Contact(gap) => Some(gap),
-                FaceContact::Inconclusive => None,
+                FaceContact::Inconclusive(_) => None,
             };
             report_vertex_exclusion(b, r, v, EntityRef::Face(f), gap)?;
             excluded.insert(v);
