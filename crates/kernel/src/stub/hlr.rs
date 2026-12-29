@@ -120,6 +120,14 @@ pub fn prepare(b: &Brep, opts: &Options) -> Result<Prepared, HlrError> {
     Err(REFUSED)
 }
 
+/// The body `b` prepared for the silhouettes of `face` alone: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn prepare_face(b: &Brep, face: usize, prior: Option<&Prepared>, opts: &Options) -> Result<Prepared, HlrError> {
+    Err(REFUSED)
+}
+
 /// [`prepare`], polling `cancel`: refused.
 ///
 /// # Errors

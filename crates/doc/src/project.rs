@@ -6045,7 +6045,7 @@ fn closed_by_silhouettes(
     if (open.is_empty() && !whole) || body.body.is_mesh() || body.body.planar_face(face).is_some() {
         return outline(geom, names);
     }
-    let Some(def) = body.body.outline_prepared() else { return outline(geom, names) };
+    let Some(def) = body.body.outline_prepared_for(face) else { return outline(geom, names) };
     // A free-form face's silhouette is contoured, its ends within the trim's chords of the edges.
     let freeform = def.report.freeform_faces.contains(&face);
     let opts =
@@ -6053,7 +6053,7 @@ fn closed_by_silhouettes(
     let reach = if freeform { tol.max(8.0 * def.report.max_trim_chord + size * 1e-7) } else { tol };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
-    let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return outline(geom, names) };
+    let Ok(silhouettes) = hlr::silhouettes(&def, &placed, &view, &opts) else { return outline(geom, names) };
     let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     for s in silhouettes {
@@ -8901,6 +8901,36 @@ mod projection_cache_tests {
         assert_resolved_bit_identical(&first.0, &second.0);
         assert_resolved_bit_identical(&first.1, &second.1);
         assert!(body.body.outline_prepared().is_some());
+    }
+
+    /// The side of a cylinder seen across its axis is closed with its silhouettes, and only that
+    /// face is prepared for them, not the body's other faces (#43737).
+    #[test]
+    fn a_curved_face_projected_alone_leaves_the_bodys_other_faces_unprepared() {
+        let mut doc = Document::new("one curved face");
+        doc.add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::X),
+                radius: "5".into(),
+                height: "20".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = &state.body("Body1").unwrap().body;
+        let side = LinkSource::Face { body: "Body1".into(), at: Vec3::new(10.0, 0.0, 5.0) };
+        let outline = cache_test_hooks::without_cache(|| resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &side).unwrap());
+        assert_eq!(outline.geom.len(), 4, "two rims and two silhouettes: {:?}", outline.geom);
+        let curved: Vec<usize> = (0..body.face_count()).filter(|&f| body.planar_face(f).is_none()).collect();
+        let [face] = curved.as_slice() else { panic!("{curved:?}") };
+        let prepared = body.outline_prepared_for(*face).unwrap();
+        assert_eq!((0..body.face_count()).filter(|&f| prepared.prepared_face(f)).collect::<Vec<_>>(), curved);
     }
 
     /// A body whose outline is left to the mesh for a free-form silhouette the kernel can only

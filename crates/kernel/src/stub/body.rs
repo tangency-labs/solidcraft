@@ -268,6 +268,12 @@ impl Body {
         unanswered("Body::outline_prepared", None)
     }
 
+    /// The record prepared for the silhouettes of one face: only a kernel prepares one.
+    #[must_use]
+    pub fn outline_prepared_for(&self, _face: usize) -> Option<std::sync::Arc<crate::hlr::Prepared>> {
+        unanswered("Body::outline_prepared_for", None)
+    }
+
     /// Whether the body's kernel reads it as it will for measuring and every step after: a body
     /// another kernel holds is that kernel's to read, so there is nothing to read here.
     ///
