@@ -986,7 +986,7 @@ fn mouths_run_on(body: &Body, pick: Vec3, contact: Reaches, made: &Body) -> Resu
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
     let (&[e], Some(after)) = (picked.as_slice(), made.ops_body()) else { return Ok(None) };
     let found = solidcore_ops::carried_faces_ordered(ops, order, e, contact.reach()).map_err(failed)?;
-    let found: Vec<_> = found.iter().filter_map(|c| contact.on(c)).collect();
+    let found: Vec<_> = found.iter().filter(|c| !c.squared).filter_map(|c| contact.on(c)).collect();
     if found.is_empty() {
         return Ok(None);
     }
@@ -5623,6 +5623,60 @@ mod tests {
             Vec3::new(-11.0, leaves, 0.0),
         ] {
             assert!(has_vertex(&rounded, v, 1e-6), "no vertex at {v:?}");
+        }
+    }
+
+    /// A 10 wide tower on a block, its foot chamfered on one side or on both, `c` (#2269): the edge
+    /// of its front foot runs out over the chamfers and ends `c` past the tower's corners, on their
+    /// slopes, which lean in over the tower's front. A blend of that edge wider than `c` was refused
+    /// as larger than its faces, naming a hair under `c`.
+    ///
+    /// It has its whole section along the tower's front, and at each chamfer it ends as that front
+    /// does: on the chamfer's slope up to `c` over the block, then flush with the tower's side. `u`
+    /// over the block its section is `w` wide (a round's `r - sqrt(r^2 - (r - u)^2)`, a chamfer's
+    /// `r - u`), and there it reaches `c - u` past the tower's corner: beside the 10 along the front
+    /// it adds the integral of `(c - u) w(u)`, for u from 0 to the smaller of `c` and `r`. The sides
+    /// it ends on are those of the chamfers and of the tower, so its own face is the only new one.
+    #[test]
+    fn a_foot_s_blend_runs_on_past_a_smaller_chamfer_of_the_next_foot() {
+        let plain = crate::boolean(
+            &crate::build::box_solid(Vec3::ZERO, Vec3::new(30.0, 30.0, 15.0)).unwrap(),
+            &crate::build::box_solid(Vec3::new(10.0, 15.0, 10.0), Vec3::new(20.0, 30.0, 40.0)).unwrap(),
+            crate::BoolOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let feet = [Vec3::new(10.0, 22.5, 15.0), Vec3::new(20.0, 22.5, 15.0)];
+        let pick = Vec3::new(15.0, 15.0, 15.0);
+        for (c, r) in [(1.0, 2.0), (1.0, 5.0), (0.3, 2.0), (1.9, 2.0), (3.0, 2.0)] {
+            for sides in 1..=2 {
+                let body = chamfer(&plain, &feet[..sides], c).unwrap();
+                let before = crate::measure(&body).unwrap();
+                for round in [true, false] {
+                    let what = format!("round {round} {r} beside {sides} chamfered {c}");
+                    let made = if round {
+                        fillet_removing(&body, &[pick], r, FilletTurn::Mitre).map(|b| b.0)
+                    } else {
+                        chamfer_carrying_face(&body, &[pick], r)
+                    };
+                    let made = made.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let width = |u: f64| if round { r - (r * r - (r - u).det_powi(2)).max(0.0).sqrt() } else { r - u };
+                    // over t with u = far * t^2: the round's width has a square root at u = 0
+                    let far = c.min(r);
+                    let past = |t: f64| (c - far * t * t) * width(far * t * t) * 2.0 * far * t;
+                    let n = 2000;
+                    let h = 1.0 / f64::from(n);
+                    let inner: f64 = (1..n).map(|i| f64::from(if i % 2 == 1 { 4 } else { 2 }) * past(h * f64::from(i))).sum();
+                    let past = h / 3.0 * (past(0.0) + inner + past(1.0));
+                    let section = if round { r * r * (1.0 - std::f64::consts::FRAC_PI_4) } else { r * r / 2.0 };
+                    let expected = 10.0 * section + f64::from(u8::try_from(sides).unwrap()) * past;
+                    let m = crate::measure(&made).unwrap();
+                    let added = m.volume - before.volume;
+                    assert!(m.shells == 1 && (added - expected).abs() < 1e-6, "{what}: added {added}, expected {expected}");
+                    assert_eq!(m.faces, before.faces + 1, "{what}");
+                    assert!(made.validity().is_empty(), "{what}: {:?}", made.validity());
+                }
+            }
         }
     }
 

@@ -16,7 +16,8 @@
 //! the edge is such a face for both faces of the edge, and the slab's outline is then a
 //! rectangle; a face that leans (the edge ends on a sloped cut) is one for the face of the
 //! edge whose normal its plane holds, and the outline's end follows its trace
-//! ([`slab_outline`]). The directions are evaluated at the edge's middle ([`outward`]); the
+//! ([`slab_outline`]), or, where the face runs on past a trace that leans in over it, stands
+//! square to the edge ([`squared`]). The directions are evaluated at the edge's middle ([`outward`]); the
 //! squareness is compared at [`SQUARE`].
 
 use crate::blend::chamfer_side::outward;
@@ -104,11 +105,34 @@ pub struct CarriedFace {
     /// Whether the slab lies along the line of the edge's two planes, not along the edge's chord
     /// ([`planes_line`]): the same face once more, for where the first way is refused.
     pub on_planes: bool,
+    /// Whether an end of the slab is square to the edge, though the face that ends the round there
+    /// leans in over the carried face ([`squared`]): the same face once more, for where the slab
+    /// between the leaning ends is refused.
+    pub squared: bool,
     /// Where the carried face itself ends in a straight edge along this one, on which it runs on
     /// smoothly into a face that turns back behind its plane: how far from the edge's line, and from
     /// where to where along the picked edge, from `origin`, as far as the slab lies beside it. A blend
     /// that touches further off rolls on over that face, not over the slab.
     pub turn: Option<[f64; 3]>,
+}
+
+/// The slab's `ends` ([`CarriedFace::ends`]) with each that leans in over the carried face made
+/// square to the edge, or `None` where neither does. The face lies on the side `off` across the
+/// edge (`1.0` or `-1.0` along `across`), and an end leans in where its trace runs in between the
+/// edge's two ends on that side.
+///
+/// A cut or a fill between the edge's end and the end of the face leans in so (a chamfer of the
+/// foot beside this one, round a corner of the wall, tangency-labs/solidcraft#2269). It can stop
+/// nearer than the round reaches, and the face runs on past its trace from there: a slab that
+/// follows the trace lies behind the face already and carries it on nowhere. One square to the
+/// edge at its end holds the whole contact line, and what the blend adds past the face's own
+/// outline is left out as at any other end.
+fn squared([start, end]: [f64; 2], off: f64) -> Option<[f64; 2]> {
+    let (start_in, end_in) = (start * off > 0.0, end * off < 0.0);
+    (start_in || end_in).then_some([
+        if start_in { 0.0 } else { start },
+        if end_in { 0.0 } else { end },
+    ])
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -629,7 +653,8 @@ fn ends_in_turn(
 /// Each slab lies along the line between the edge's two ends. Where that line leaves the planes of
 /// the faces beside it, the same faces follow once more, their slabs along the planes' own line
 /// ([`planes_line`], [`CarriedFace::on_planes`]): of a slab that leans a hair and one that doesn't,
-/// either may be the one that joins the body cleanly.
+/// either may be the one that joins the body cleanly. Where an end leans in over the face, the slab
+/// follows last with that end square to the edge ([`squared`], [`CarriedFace::squared`]).
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a radius that is not finite and positive; the
@@ -690,10 +715,15 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
     let reach = 4.0 * (size + radius);
     let mut out = Vec::new();
     let [first, second] = sides;
-    let ways = lines
+    let ways: Vec<_> = lines
         .into_iter()
-        .flat_map(|line| [(line, first, second), (line, second, first)]);
-    for ((on_planes, origin, along, length), (face, normal), (other_face, other)) in ways {
+        .flat_map(|line| [(line, first, second), (line, second, first)])
+        .collect();
+    let ways = [false, true]
+        .into_iter()
+        .flat_map(|square| ways.iter().map(move |&way| (square, way)));
+    for (square, (line, (face, normal), (other_face, other))) in ways {
+        let (on_planes, origin, along, length) = line;
         let across = normal.cross(along);
         let other_side = if other.dot(across) < 0.0 { 1.0 } else { -1.0 };
         if plane_normal(k, b, face, tol)?.is_none() || normal.dot(along).abs() > SQUARE {
@@ -706,6 +736,14 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             end_trace(k, b, end, own, frame, tol)?,
         ) else {
             continue;
+        };
+        let (at_start, at_end) = if square {
+            let Some([at_start, at_end]) = squared([at_start, at_end], -other_side) else {
+                continue;
+            };
+            (at_start, at_end)
+        } else {
+            (at_start, at_end)
         };
         // the contact line of a round between faces whose normals are an angle apart lies
         // the radius times the tangent of half that angle from the edge. Beside a cylinder it is
@@ -759,6 +797,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             // (the plane holds the edge to its tolerance, however its ends were merged with others)
             fills_past: !plane || other.dot(normal) > SQUARE,
             on_planes,
+            squared: square,
             turn,
         });
     }
@@ -2334,6 +2373,7 @@ mod tests {
             other_turns: None,
             fills_past: false,
             on_planes: false,
+            squared: false,
             turn: None,
         };
         let whole = [(0.0, 0.0), (32.0, 0.0), (32.0, 6.0), (0.0, 6.0)];
@@ -2867,6 +2907,22 @@ mod tests {
             })
             .collect();
         assert_eq!(carried_loop(&k, &mut b, &rim, 2.0).unwrap(), None);
+    }
+
+    /// An end that leans in over the face, on the side it lies, is made square to the edge; one that
+    /// leans out keeps its trace, and with neither leaning in there is nothing to make square. The
+    /// face lies toward `across` with `off` 1 (a start's trace running along the edge there leans
+    /// in, an end's leans out) and away from it with -1, where the two are the other way about.
+    #[test]
+    fn an_end_that_leans_in_over_the_face_is_made_square() {
+        assert_eq!(squared([1.0, 0.0], 1.0), Some([0.0, 0.0]));
+        assert_eq!(squared([0.0, -0.5], 1.0), Some([0.0, 0.0]));
+        assert_eq!(squared([1.0, 0.5], 1.0), Some([0.0, 0.5]));
+        assert_eq!(squared([-1.0, -0.5], 1.0), Some([-1.0, 0.0]));
+        assert_eq!(squared([-1.0, 0.5], 1.0), None);
+        assert_eq!(squared([0.0, 0.0], 1.0), None);
+        assert_eq!(squared([-1.0, 0.5], -1.0), Some([0.0, 0.0]));
+        assert_eq!(squared([1.0, -0.5], -1.0), None);
     }
 
     /// A convex edge of the same L has nothing to carry on, and neither has a concave edge
