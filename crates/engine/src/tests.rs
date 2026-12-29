@@ -8773,6 +8773,44 @@ fn a_pipe_s_section_may_be_a_square_or_a_triangle() {
     assert!(!s.doc.to_json().contains("\"section\""));
 }
 
+/// #3790: each inside wall of a hollow square or triangular pipe has the number of the outside wall
+/// it runs beside, 1 mm off it. And a path of 3D lines stands the section on the sketch's plane as
+/// a flat path does: on the XZ plane the triangle's top points out of that plane, along -y.
+#[test]
+fn a_pipe_s_inside_walls_are_numbered_as_the_outside_and_a_3d_path_keeps_the_sketch_s_plane() {
+    for (section, sides) in [("square", 4), ("triangle", 3)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "diameter": 6, "wall": 1, "section": section, "body_name": "Tube"}));
+        let state = s.world_state().unwrap();
+        let body = state.body("Tube").unwrap();
+        let names = solidcraft_doc::naming::face_names(body);
+        let plane = |wall: &str| {
+            let i = names.iter().position(|n| n.ends_with(wall)).unwrap_or_else(|| panic!("no {wall} in {names:?}"));
+            body.body.planar_face(i).unwrap()
+        };
+        for k in 1..=sides {
+            let (out, inside) = (plane(&format!(":side:{k}")), plane(&format!(":inner:{k}")));
+            // The inside wall faces the bore: the other way.
+            assert!((out.normal() + inside.normal()).len() < 1e-9, "{section} {k}");
+            assert!((out.normal().dot(out.origin - inside.origin) - 1.0).abs() < 1e-9, "{section} {k}");
+        }
+        assert!((plane(":side:1").normal() + Vec3::Z).len() < 1e-9, "{section}: the first is below");
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [30, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "diameter": 6, "section": "triangle", "body_name": "Bar"}));
+    let bb = s.world_state().unwrap().body("Bar").unwrap().mesh().bounds();
+    let inner = 3.0_f64.sqrt() * 6.0 / 6.0; // from the triangle's centre to its sides
+    assert!((bb.min.y + 2.0 * inner).abs() < 1e-6 && (bb.max.y - inner).abs() < 1e-6, "{bb:?}");
+    assert!((bb.min.z + 3.0).abs() < 1e-6 && (bb.max.z - 3.0).abs() < 1e-6, "{bb:?}");
+}
+
 #[test]
 fn pipe_scale_offset_bounding_and_materials() {
     let mut s = Session::default();

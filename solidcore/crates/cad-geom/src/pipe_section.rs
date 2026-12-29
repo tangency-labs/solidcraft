@@ -59,7 +59,18 @@ impl FlatSided {
 #[must_use]
 pub fn start_plane(origin: Vec3, along: Vec3, normal: Option<Vec3>) -> Option<Plane> {
     let along = along.normalized()?;
-    let level = Plane::from_normal(origin, along);
+    // The upright one of the two ways round, where the path climbs or falls steeply too.
+    let level = Plane::from_normal(origin, along).map(|p| {
+        if p.y.z < 0.0 {
+            Plane {
+                x: -p.x,
+                y: -p.y,
+                ..p
+            }
+        } else {
+            p
+        }
+    });
     let Some(up) = normal.and_then(|n| n.normalized()) else {
         return level;
     };
@@ -122,5 +133,18 @@ mod tests {
             assert!((plane.normal() - along).len() < 1e-12, "{along:?}");
         }
         assert!(start_plane(Vec3::ZERO, Vec3::ZERO, None).is_none());
+        // A steep path, up or down, either way about: the upper side is up, and as far up as the
+        // path lets it be, the sine of its slope from the vertical.
+        for along in [
+            Vec3::new(0.0, 0.3, 0.95),
+            Vec3::new(0.0, -0.3, 0.95),
+            Vec3::new(0.0, 0.3, -0.95),
+            Vec3::new(0.0, -0.3, -0.95),
+        ] {
+            let plane = start_plane(Vec3::ZERO, along, None).unwrap();
+            let up = 0.3 / along.len();
+            assert!((plane.y.z - up).abs() < 1e-12, "{along:?}: {:?}", plane.y);
+            assert!((plane.normal() - along * (1.0 / along.len())).len() < 1e-12);
+        }
     }
 }

@@ -28790,7 +28790,7 @@ fn feature_tools_with_constructor(
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
                         let (a, leaving) = start_of_path(&along)?;
                         let t = leaving.normalized().ok_or_else(|| DocError::Invalid("path direction".into()))?;
-                        let plane = start_plane(a, t, None)?;
+                        let plane = start_plane(a, t, Some(ps.plane.normal()))?;
                         let swept = kernel::sweep_point_path_with(&plane, &region, &along, &kernel::SweepOptions::default());
                         return Ok(vec![tool(swept.map_err(|e| pipe_sweep_error(e, bore))?)]);
                     }

@@ -1,9 +1,9 @@
-Run a round, square or triangular tube or rod along a path of sketch curves: bent tubing, a coolant or hydraulic line, a handrail, or a wire. You give the outside diameter and, for a tube, the wall.
+Run a round, square or triangular tube or rod along a path of sketch curves: bent tubing, a coolant or hydraulic line, a handrail, or a wire. You give the outside diameter, or the length of a side for a square or triangular one, and, for a tube, the wall.
 
 #### Before you start
 
 - You need a sketch with the path drawn as connected curves: lines and arcs, end to end. The path is the tube's centerline.
-- Diameter is the outside diameter (OD). Leave Wall empty for a solid rod; type a wall for a tube. The Type row says which one the pipe is, and a thickness typed in the Wall row is the pipe's wall: it is never thrown away, not even when the Type row says Solid.
+- Diameter is the outside diameter (OD) of a round pipe. A square or triangular one asks for Side length, the outside length of one side. Leave Wall empty for a solid rod; type a wall for a tube. The Type row says which one the pipe is, and a thickness typed in the Wall row is the pipe's wall: it is never thrown away, not even when the Type row says Solid.
 - Lines meeting at a sharp corner give a mitred joint, like welded pipe. For bent tubing, draw each bend as an arc at the bender's centerline radius.
 
 #### Options

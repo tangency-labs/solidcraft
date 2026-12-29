@@ -1002,8 +1002,13 @@ pub(crate) fn pipe_tool(body: Body, outer_segments: usize, round: bool) -> Trace
                         FaceOrigin::Cap { end: true } => "end".to_string(),
                         FaceOrigin::Cap { end: false } => "start".to_string(),
                         FaceOrigin::Profile { segment } => {
-                            let (wall, k) = if segment < outer_segments { ("side", segment) } else { ("inner", segment - outer_segments) };
-                            if round { wall.to_string() } else { format!("{wall}:{}", k + 1) }
+                            // The inside outline runs the other way round, from its last side.
+                            let (wall, side) = if segment < outer_segments {
+                                ("side", segment + 1)
+                            } else {
+                                ("inner", (2 * outer_segments).saturating_sub(segment))
+                            };
+                            if round { wall.to_string() } else { format!("{wall}:{side}") }
                         }
                         // One unknown origin leaves the face unknown: never a partial guess.
                         _ => return Vec::new(),
