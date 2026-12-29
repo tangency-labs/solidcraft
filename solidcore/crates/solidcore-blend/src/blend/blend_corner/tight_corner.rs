@@ -1,7 +1,8 @@
 //! Tight-corner bridge (tangency-labs/solidcraft#17346 / solidcore#2546): a constant circular round of
 //! radius `R` passing across a tighter same-convexity vertical corner cylinder of radius `r < R`
-//! (either a concave pocket corner or a convex outer corner) between two planar walls square to
-//! the base plane (pocket floor or outer top/bottom face).
+//! (either a concave pocket corner or a convex outer corner) between walls square to the base
+//! plane (pocket floor or outer top/bottom face). Two planes retain the construction below;
+//! one plane and one cylinder use the exact smooth fan in `tight_smooth`.
 //!
 //! Concave-over-concave and convex-over-convex are exact solid/air geometric duals: in both
 //! cases, when a rolling ball of radius `R` runs along a tangent chain `W1/F -> Cr/F -> W2/F`,
@@ -54,8 +55,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::blend::blend_corner::ball::BallSolvers;
+use crate::blend::blend_corner::proved_trim::{lifted_trim, proved_trim_gap};
+use crate::blend::blend_corner::tight_smooth::circular_flank_length;
 pub use crate::blend::blend_corner::tight_spec::TightCornerSpec;
-use crate::blend::blend_corner::tight_spec::ORTHO_TOL;
+use crate::blend::blend_corner::tight_spec::{
+    CylindricalCornerOffsets, TightCornerSupports, ORTHO_TOL,
+};
 use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent, BlendEnd, BlendTurn};
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
@@ -73,7 +78,6 @@ use crate::geom::global_solver::SolverOperation;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
-#[cfg(test)]
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 #[cfg(test)]
@@ -92,28 +96,32 @@ const OP_BRIDGE: &str = "blend::blend_corner::tight_corner";
 
 /// Active tight-corner corner bridge detected during corner classification: links a tight
 /// same-convexity vertical cylinder solver (`bridge_solver`, radius `r < R`) to its two flanking
-/// planar-wall round solvers (`flank_solvers`, radius `R`) across their shared `base_face`, with
+/// wall round solvers (`flank_solvers`, radius `R`) across their shared `base_face`, with
 /// geometric room proved on `base_face`, both flanking edges, both vertical seam edges, and the
 /// corner cylinder.
 #[derive(Debug, Clone)]
 pub struct TightCornerBridge {
     /// Exact corner geometry (`wall_normals[0]` at `vertices[0]`, `wall_normals[1]` at `vertices[1]`).
     pub spec: TightCornerSpec,
+    /// Actual curved-wall offsets, absent for the unchanged two-plane fan.
+    pub curved: Option<CylindricalCornerOffsets>,
+    /// Distance consumed along each flank, measured on its actual line or circle.
+    pub setbacks: [f64; 2],
     /// Solver on the tight vertical cylinder / base arc edge.
     pub bridge_solver: FilletSolverId,
-    /// Flanking straight-edge solvers `[s_0, s_1]` at `[vertices[0], vertices[1]]`.
+    /// Flanking wall-edge solvers `[s_0, s_1]` at `[vertices[0], vertices[1]]`.
     pub flank_solvers: [FilletSolverId; 2],
     /// Target vertices `[v_start, v_end]` of the tight cylinder arc edge.
     pub vertices: [VertexId; 2],
-    /// Flanking straight edges `[fe_0, fe_1]` in `target`.
+    /// Flanking wall edges `[fe_0, fe_1]` in `target`.
     pub flank_edges: [EdgeId; 2],
-    /// Exact straight lengths of `flank_edges` (for cross-bridge room checks on shared edges).
+    /// Exact line or circular arc lengths of `flank_edges` (for cross-bridge room checks on shared edges).
     pub flank_edge_lengths: [f64; 2],
     /// Shared base plane face in `target`.
     pub base_face: FaceId,
     /// Vertical corner cylinder face in `target`.
     pub cyl_face: FaceId,
-    /// Flanking planar wall faces `[f_wall_0, f_wall_1]` in `target`.
+    /// Flanking wall faces `[f_wall_0, f_wall_1]` in `target`.
     pub wall_faces: [FaceId; 2],
     /// Whether rail 0 of `bridge_solver` rolls on `base_face` (else rail 1).
     pub base_is_rail0: bool,
@@ -438,7 +446,7 @@ pub(crate) fn edge_convexity_readonly(
 }
 
 /// Detects whether `bridge_solver_id` qualifies as a tight-corner bridge (concave-over-concave
-/// or convex-over-convex) flanked at both ends by same-size, same-convexity, same-kind planar-wall
+/// or convex-over-convex) flanked at both ends by same-size, same-convexity, same-kind wall
 /// blends on the shared base plane (constant circular rounds, or equal chamfers, #12127: all
 /// three of one kind), derives its exact corner geometry directly from the four actual faces,
 /// and proves single-corner geometric room (`P` strictly inside `base_face`, `setback` inside
@@ -543,6 +551,7 @@ pub fn detect_bridge_for_solver<'s>(
     let mut flank_base_flags = [false; 2];
     let mut flank_edges_opt: [Option<EdgeId>; 2] = [None, None];
     let mut flank_lengths = [0.0_f64; 2];
+    let mut wall_quadrics = [BlendQuadric::default(), BlendQuadric::default()];
     let mut seam_edges_opt: [Option<EdgeId>; 2] = [None, None];
     let mut seam_lengths = [0.0_f64; 2];
 
@@ -572,9 +581,6 @@ pub fn detect_bridge_for_solver<'s>(
         if e_i == e_m || edge_convexity_readonly(k, target, e_i)? != Some(convexity) {
             return Ok(None);
         }
-        let Some(flank_len) = straight_edge_length(k, target, e_i, 10.0 * tol)? else {
-            return Ok(None);
-        };
         let (Some(ff0), Some(ff1)) = (eu1::face(target, feu0)?, eu1::face(target, feu1)?) else {
             return Ok(None);
         };
@@ -602,10 +608,26 @@ pub fn detect_bridge_for_solver<'s>(
         else {
             return Ok(None);
         };
-        if q_wall.kind != QuadricKind::Plane {
+        let flank_len = match q_wall.kind {
+            QuadricKind::Plane => straight_edge_length(k, target, e_i, 10.0 * tol)?,
+            QuadricKind::Cylinder if !chord => {
+                if q_wall.dir.unitize()?.cross(base_normal_hint).length() > 64.0 * f64::EPSILON {
+                    return Ok(None);
+                }
+                let center = q_wall.point
+                    - base_normal_hint * (q_wall.point - q_base.point).dot(base_normal_hint);
+                circular_flank_length(k, target, e_i, center, q_wall.radius, base_normal_hint, tol)?
+            }
+            _ => return Ok(None),
+        };
+        let Some(flank_len) = flank_len else {
             return Ok(None);
-        }
-        let n_wall = (q_wall.dir * d_wall.signum()).unitize()?;
+        };
+        let n_wall = if q_wall.kind == QuadricKind::Plane {
+            (q_wall.dir * d_wall.signum()).unitize()?
+        } else {
+            (q_wall.normal(v_pt) * d_wall.signum()).unitize()?
+        };
         if n_wall.dot(base_normal_hint).abs() > ORTHO_TOL {
             return Ok(None);
         }
@@ -622,6 +644,9 @@ pub fn detect_bridge_for_solver<'s>(
         }
         if let Some(slot) = wall_normals_arr.get_mut(side) {
             *slot = n_wall;
+        }
+        if let Some(slot) = wall_quadrics.get_mut(side) {
+            *slot = q_wall;
         }
         if let Some(slot) = flank_base_flags.get_mut(side) {
             *slot = flank_base_is_rail0;
@@ -664,7 +689,7 @@ pub fn detect_bridge_for_solver<'s>(
     ) else {
         return Ok(None);
     };
-    let (spec, _v_sharp, p_apex) = match TightCornerSpec::derive_from_supports(
+    let support = match TightCornerSpec::derive_support_geometry(
         k,
         base_surf,
         cyl_surf,
@@ -677,6 +702,25 @@ pub fn detect_bridge_for_solver<'s>(
         Ok(derived) => derived,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(None),
+    };
+
+    let (spec, p_apex, curved) = match support {
+        TightCornerSupports::Planar { spec, apex, .. } => (spec, apex, None),
+        TightCornerSupports::Cylindrical(offsets) if !chord => {
+            // Accept only after all positivity and endpoint certificates of the
+            // smooth fan exist; no clipped tip torus or direct flank seam.
+            match offsets.smooth_patch(false) {
+                Ok(_) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            }
+            (
+                offsets.frame(),
+                offsets.join_at_offset(big_r)?,
+                Some(offsets),
+            )
+        }
+        TightCornerSupports::Cylindrical(_) => return Ok(None),
     };
 
     // Arc must lie on the minor corner side (V_0 side of O_r, never a reflex > 180 deg arc).
@@ -700,13 +744,49 @@ pub fn detect_bridge_for_solver<'s>(
     if chord && setback <= 1000.0 * edge::tolerance(target, e_m)? {
         return Ok(None);
     }
+    let mut setbacks = [setback; 2];
+    if let Some(offsets) = curved {
+        let contacts = offsets.wall_contacts()?;
+        for (side, ((wall, contact), vertex)) in wall_quadrics
+            .into_iter()
+            .zip(contacts)
+            .zip([v_start, v_end])
+            .enumerate()
+        {
+            if !contact_in_face(k, target, if side == 0 { wf0 } else { wf1 }, contact, true)? {
+                return Ok(None);
+            }
+            let start = vertex::point(target, vertex)?;
+            let foot = contact - spec.base_normal * big_r;
+            let demand = if wall.kind == QuadricKind::Plane {
+                start.distance(foot)
+            } else {
+                let center = offsets.cylindrical_wall().0;
+                let a = start - center;
+                let b = foot - center;
+                wall.radius * det::atan2(a.cross(b).length(), a.dot(b))
+            };
+            let Some(direction) =
+                edge_tangent_leaving(k, target, if side == 0 { fe0 } else { fe1 }, vertex)?
+            else {
+                return Ok(None);
+            };
+            if !demand.is_finite() || demand <= EFF_ZERO || (foot - start).dot(direction) <= 0.0 {
+                return Ok(None);
+            }
+            if let Some(slot) = setbacks.get_mut(side) {
+                *slot = demand;
+            }
+        }
+    }
     let [t0, t1] = spec.flanking_wall_tangents()?;
-    for (((e_i, len_i), v_i), t_i) in [(fe0, flank_lengths[0]), (fe1, flank_lengths[1])]
+    for (side, (((e_i, len_i), v_i), t_i)) in [(fe0, flank_lengths[0]), (fe1, flank_lengths[1])]
         .into_iter()
         .zip([v_start, v_end])
         .zip([t0, t1])
+        .enumerate()
     {
-        if setback >= len_i - tol {
+        if setbacks.get(side).copied().unwrap_or(f64::INFINITY) >= len_i - tol {
             return Ok(None);
         }
         let Some(dir) = edge_tangent_leaving(k, target, e_i, v_i)? else {
@@ -754,6 +834,8 @@ pub fn detect_bridge_for_solver<'s>(
 
     Ok(Some(TightCornerBridge {
         spec,
+        curved,
+        setbacks,
         bridge_solver: bridge_solver_id,
         flank_solvers: [fs0, fs1],
         vertices: [v_start, v_end],
@@ -848,8 +930,12 @@ pub fn classify_tight_corners<'s>(
     // of their base-apex setbacks must stay strictly below that edge's length.
     let mut edge_demand: BTreeMap<EdgeId, (f64, f64, f64)> = BTreeMap::new();
     for bridge in &found {
-        let setback = bridge.spec.base_setback_from_tangent()?;
-        for (&fe, &len) in bridge.flank_edges.iter().zip(&bridge.flank_edge_lengths) {
+        for ((&fe, &len), &setback) in bridge
+            .flank_edges
+            .iter()
+            .zip(&bridge.flank_edge_lengths)
+            .zip(&bridge.setbacks)
+        {
             let entry = edge_demand.entry(fe).or_insert((0.0, len, bridge.tol));
             entry.0 += setback;
             entry.1 = entry.1.min(len);
@@ -972,7 +1058,11 @@ pub fn set_bridge_join_vertices(
         1 => (u1, q1, flank_floor1),
         _ => return Ok(false),
     };
-    let p_apex = bridge.spec.base_apex()?;
+    let p_apex = if let Some(offsets) = bridge.curved {
+        offsets.join_at_offset(bridge.spec.round_radius)?
+    } else {
+        bridge.spec.base_apex()?
+    };
 
     // 1. Wall vertex U_i on vertical tangent side edge.
     let side_edge = eu1::edge(target, side_eu)?
@@ -1136,6 +1226,7 @@ pub fn place_tight_corner_vertices(
 /// support faces (`base`, `cylinder`, `walls`) and stores them into `bridge_solver`'s first
 /// fillet geometry. A round's corner is the exact `3 x 3` rational biquadratic, carrying
 /// [`crate::surface::procedural_blend::corner::CornerDefinition::TightCorner`] (bound `0`); a
+/// cylindrical-wall fan is rational degree `(2, 10)`, with the same corner definition. A
 /// chamfer's (`bridge.chord`, #12127) is the exact rational degree-`(2, 1)` cone of
 /// [`TightCornerSpec::build_chord_geom_parts`], which carries no procedural definition.
 ///
@@ -1161,7 +1252,21 @@ pub fn build_bridge_solver_geom(
     let w1_surf = face2::surface(target, wf1)?
         .ok_or_else(|| SolidError::invalid_input(OP_BRIDGE, "wall 1 face without surface"))?;
 
-    let parts = if bridge.chord {
+    let parts = if let Some(offsets) = bridge.curved {
+        let offsets = if u_reversed {
+            offsets.reversed_walls()
+        } else {
+            offsets
+        };
+        offsets.build_smooth_geom_parts(
+            k,
+            base_surf,
+            cyl_surf,
+            [w0_surf, w1_surf],
+            bridge.base_is_rail0,
+            bridge.tol,
+        )?
+    } else if bridge.chord {
         oriented.build_chord_geom_parts(
             k,
             base_surf,
@@ -1217,7 +1322,9 @@ pub fn tight_corner_edge_geom(
 /// Stage 15 helper: sets the exact 3D seam curve and exact 2D UV trim curves on the Join
 /// corner's `CrossSection` edge, and marks it `Precomputed`. For a round: the rational
 /// quadratic elliptical seam, a linear iso-`u` trim on the tight-corner patch and a rational
-/// cubic on the flanking `R`-cylinder. For a chamfer (`bridge.chord`, #12127): the straight
+/// cubic on the flanking `R`-cylinder. A cylindrical-wall fan takes its rational
+/// sides from its own net and certifies their full lifted images on both flanks.
+/// For a chamfer (`bridge.chord`, #12127): the straight
 /// seam `U_i -> P`, a linear iso-`u` trim on the cone and a straight UV line on the flanking
 /// chamfer's plane ([`TightCornerSpec::line_seam_uv_curve`]).
 ///
@@ -1265,7 +1372,9 @@ pub fn build_bridge_join_edge(
             continue;
         };
 
-        let curve_3d = Curve::from(if bridge.chord {
+        let curve_3d = Curve::from(if let Some(offsets) = bridge.curved {
+            offsets.seam_curve(side, from_wall_to_floor)?
+        } else if bridge.chord {
             bridge.spec.chord_seam_curve(side, from_wall_to_floor)?
         } else {
             bridge.spec.seam_curve(side, from_wall_to_floor)?
@@ -1286,22 +1395,54 @@ pub fn build_bridge_join_edge(
                 SolidError::invalid_input(OP_BRIDGE, "flanking solver missing fillet surface")
             })?
             .clone();
-        let uv_flank = if bridge.chord {
-            TightCornerSpec::line_seam_uv_curve(k, &flank_surface, &curve_3d, bridge.tol)?
+        let uv_flank = if bridge.curved.is_some() {
+            let patch = pseudo
+                .geom(bridge_geom)?
+                .fillet_surface(None)?
                 .ok_or_else(|| {
-                    SolidError::invalid_input(
-                        OP_BRIDGE,
-                        "failed to lift the straight seam's UV line onto the flanking chamfer",
-                    )
-                })?
+                    SolidError::invalid_input(OP_BRIDGE, "smooth corner surface missing")
+                })?;
+            if proved_trim_gap(
+                k,
+                patch,
+                &uv_bridge,
+                &curve_3d,
+                curve_3d.natural_interval(),
+                bridge.tol,
+            )?
+            .is_none()
+            {
+                return Err(SolidError::invalid_input(
+                    OP_BRIDGE,
+                    "smooth corner seam has no certified patch trim",
+                ));
+            }
+            lifted_trim(k, &flank_surface, &curve_3d, bridge.tol)?.ok_or_else(|| {
+                SolidError::invalid_input(
+                    OP_BRIDGE,
+                    "smooth corner seam has no certified flank trim",
+                )
+            })?
+        } else if bridge.chord {
+            Curve::from(
+                TightCornerSpec::line_seam_uv_curve(k, &flank_surface, &curve_3d, bridge.tol)?
+                    .ok_or_else(|| {
+                        SolidError::invalid_input(
+                            OP_BRIDGE,
+                            "failed to lift the straight seam's UV line onto the flanking chamfer",
+                        )
+                    })?,
+            )
         } else {
-            TightCornerSpec::cylinder_seam_uv_curve(k, &flank_surface, &curve_3d, bridge.tol)?
-                .ok_or_else(|| {
-                    SolidError::invalid_input(
-                        OP_BRIDGE,
-                        "failed to lift exact rational cubic seam UV curve onto flanking cylinder",
-                    )
-                })?
+            Curve::from(
+                TightCornerSpec::cylinder_seam_uv_curve(k, &flank_surface, &curve_3d, bridge.tol)?
+                    .ok_or_else(|| {
+                        SolidError::invalid_input(
+                            OP_BRIDGE,
+                            "failed to lift exact rational cubic seam UV curve onto flanking cylinder",
+                        )
+                    })?,
+            )
         };
 
         set_edge_curve(pseudo.brep_mut(), section, Some(curve_3d))?;
@@ -1309,7 +1450,7 @@ pub fn build_bridge_join_edge(
         pseudo
             .geom_mut(bridge_geom)?
             .add_side_fillet_edgeuse(eu_bridge);
-        pseudo.set_edgeuse_uv_curve(eu_flank, Some(Curve::from(uv_flank)), true, true)?;
+        pseudo.set_edgeuse_uv_curve(eu_flank, Some(uv_flank), true, true)?;
         pseudo
             .geom_mut(flank_geom)?
             .add_side_fillet_edgeuse(eu_flank);
@@ -1341,6 +1482,444 @@ mod tests {
             big_r,
         )
         .unwrap()
+    }
+
+    /// The supplied block, built from the exact four support surfaces. No triangle
+    /// mesh or tangent-plane replacement participates in the offset construction.
+    fn hollow_corner_supports(k: &Kernel, r: f64) -> ([Surface; 4], Point3, [Vec3; 2]) {
+        let o = Point3::new(r, 55.0 - (225.0 + 90.0 * r).sqrt(), 0.0);
+        let c = Point3::new(20.0, 55.0, 0.0);
+        cylindrical_corner_supports(k, r, o, c, 25.0)
+    }
+
+    fn cylindrical_corner_supports(
+        k: &Kernel,
+        r: f64,
+        o: Point3,
+        c: Point3,
+        wall_radius: f64,
+    ) -> ([Surface; 4], Point3, [Vec3; 2]) {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::vector2d::Vec2;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+
+        let normals = [Vec3::new(1.0, 0.0, 0.0), (o - c).unitize().unwrap()];
+        let dom = Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0);
+        let base = Surface::from(Plane::new(
+            Point3::default(),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        let plane = Surface::from(Plane::new(
+            Point3::default(),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        let cylinder = |origin, radius| {
+            let frame = Axis2Placement::from_stored(
+                origin,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            );
+            Surface::from(
+                Cone::create_canonical(k, &frame, radius, radius, 10.0, false, false).unwrap(),
+            )
+        };
+        (
+            [base, cylinder(o, r), plane, cylinder(c, wall_radius)],
+            o,
+            normals,
+        )
+    }
+
+    #[test]
+    fn hollow_wall_smooth_fan_keeps_real_contacts_and_rebuilds() {
+        use crate::blend::blend_corner::tight_spec::TightCornerSupports;
+        let k = Kernel::default();
+        for (r, big_r) in [(3.0, 3.1), (3.0, 4.0), (3.0, 6.0), (1.0, 2.0), (1.0, 4.0)] {
+            let ([base, cylinder, plane, hollow], o, hints) = hollow_corner_supports(&k, r);
+            for reversed in [false, true] {
+                let (walls, normals) = if reversed {
+                    ([&hollow, &plane], [hints[1], hints[0]])
+                } else {
+                    ([&plane, &hollow], hints)
+                };
+                let nf = Vec3::new(0.0, 0.0, 1.0);
+                let geometry = TightCornerSpec::derive_support_geometry(
+                    &k, &base, &cylinder, walls, big_r, nf, normals, 1e-6,
+                )
+                .unwrap();
+                let TightCornerSupports::Cylindrical(offsets) = geometry else {
+                    panic!("a hollow wall must not be treated as its tangent plane");
+                };
+                // x=R, |P-(20,55)|=25+R gives y=55-sqrt(225+90R).
+                // In particular, R=4 gives 30.8132267551, not the tangent-plane
+                // construction's 30.7288049513 (an error far above any tolerance).
+                let p = Point3::new(big_r, 55.0 - (225.0 + 90.0 * big_r).sqrt(), 0.0);
+                let center = offsets.ball_center().unwrap();
+                assert!(center.distance(p + nf * big_r) < 1e-11);
+                assert!(offsets.join_at_offset(r).unwrap().distance(o) < 1e-11);
+                let mut feet = offsets.wall_contacts().unwrap();
+                if reversed {
+                    feet.swap(0, 1);
+                }
+                assert!(feet[0].x.abs() < 1e-11);
+                let c = Point3::new(20.0, 55.0, big_r);
+                assert!(((feet[1] - c).length() - 25.0).abs() < 1e-11);
+                for foot in feet {
+                    assert!((center.distance(foot) - big_r).abs() < 1e-11);
+                }
+                check_smooth_corner(&k, &offsets, [&base, &cylinder, walls[0], walls[1]]);
+                assert!(offsets.join_at_offset(f64::NAN).is_err());
+                assert!(offsets.join_at_offset(-1.0).is_err());
+                assert!(offsets.join_at_offset(big_r + 1.0).is_err());
+                assert!(offsets.seam_curve(2, true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn hollow_wall_smooth_fan_turns_translates_and_scales_with_supports() {
+        use crate::blend::blend_corner::tight_spec::TightCornerSupports;
+        use crate::geom::axis2_placement::Axis2Placement;
+        let k = Kernel::default();
+        let (mut supports, _, hints) = hollow_corner_supports(&k, 3.0);
+        let nf = Vec3::new(0.0, 0.0, 1.0);
+        let [base, tip, plane, hollow] = &supports;
+        let geometry = TightCornerSpec::derive_support_geometry(
+            &k,
+            base,
+            tip,
+            [plane, hollow],
+            4.0,
+            nf,
+            hints,
+            1e-6,
+        )
+        .unwrap();
+        let TightCornerSupports::Cylindrical(original) = geometry else {
+            panic!("expected cylindrical-wall offsets")
+        };
+        let original = Surface::from(original.smooth_patch(false).unwrap());
+        let mut placement = Axis2Placement::default();
+        placement
+            .set_canonical(
+                Point3::new(15.0, -7.0, 3.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            )
+            .unwrap();
+        for surface in &mut supports {
+            surface
+                .transform(&k, &placement, Some(Vec3::new(2.0, 2.0, 2.0)))
+                .unwrap();
+        }
+        // Placement sends (x,y,z) to (z,x,y); all directions must follow it.
+        let turn = |p: Point3| Point3::new(p.z, p.x, p.y);
+        let [base, cylinder, plane, hollow] = supports;
+        let TightCornerSupports::Cylindrical(offsets) = TightCornerSpec::derive_support_geometry(
+            &k,
+            &base,
+            &cylinder,
+            [&plane, &hollow],
+            8.0,
+            turn(nf),
+            [turn(hints[0]), turn(hints[1])],
+            1e-6,
+        )
+        .unwrap() else {
+            panic!("expected cylindrical offsets")
+        };
+        let center = Point3::new(4.0, 55.0 - 585.0_f64.sqrt(), 4.0);
+        let moved = turn(center) * 2.0 + Vec3::new(15.0, -7.0, 3.0);
+        assert!(offsets.ball_center().unwrap().distance(moved) < 1e-10);
+        let surface = offsets
+            .build_smooth_geom_parts(&k, &base, &cylinder, [&plane, &hollow], false, 1e-6)
+            .unwrap()
+            .surface;
+        assert_eq!(
+            surface.procedural_blend().unwrap().recertify(&k).unwrap(),
+            0.0
+        );
+        for iu in 0..=8 {
+            for iv in 0..=8 {
+                let uv = Point2::new(f64::from(iu) / 8.0, f64::from(iv) / 8.0);
+                let expected = turn(original.evaluate_point(&k, uv).unwrap()) * 2.0
+                    + Vec3::new(15.0, -7.0, 3.0);
+                assert!(surface.evaluate_point(&k, uv).unwrap().distance(expected) < 1e-9);
+            }
+        }
+    }
+
+    fn check_smooth_corner(
+        k: &Kernel,
+        offsets: &CylindricalCornerOffsets,
+        supports: [&Surface; 4],
+    ) {
+        use crate::surface::procedural_blend::convert::{corner_rebuild, corner_to_record};
+        use crate::surface::procedural_blend::record::CornerRecord;
+        let [base, tip, w0, w1] = supports;
+        let frame = offsets.frame();
+        let big_r = frame.round_radius;
+        let flags = EvaluateFlags {
+            non_zero_tangents: false,
+            ..EvaluateFlags::default()
+        };
+        for base_is_rail0 in [false, true] {
+            let surface = offsets
+                .build_smooth_geom_parts(k, base, tip, [w0, w1], base_is_rail0, 1e-6)
+                .unwrap()
+                .surface;
+            assert_eq!(
+                surface.procedural_blend().unwrap().recertify(k).unwrap(),
+                0.0
+            );
+            let record = corner_to_record(k, &surface).unwrap();
+            let json = serde_json::to_string(&record).unwrap();
+            let rebuilt = corner_rebuild(k, &serde_json::from_str(&json).unwrap()).unwrap();
+            assert_eq!(corner_to_record(k, &rebuilt).unwrap(), record);
+            let CornerRecord::TightCorner(mut changed) = record else {
+                panic!("expected the retained tight-corner record")
+            };
+            changed.net.points[0][0] += 0.01;
+            assert!(corner_rebuild(k, &CornerRecord::TightCorner(changed)).is_err());
+            for side in 0..2 {
+                let u = f64::from(u8::try_from(side).unwrap());
+                let seam = offsets.seam_curve(side, true).unwrap();
+                let reversed = offsets.seam_curve(side, false).unwrap();
+                for step in 0..=20 {
+                    let v = f64::from(step) / 20.0;
+                    let pv = if base_is_rail0 { 1.0 - v } else { v };
+                    let jet = surface
+                        .evaluate(k, Point2::new(u, pv), 1, 1, flags)
+                        .unwrap();
+                    let point = jet[0][0];
+                    assert!(point.distance(seam.evaluate_point(v).unwrap()) < 1e-10);
+                    assert!(point.distance(reversed.evaluate_point(1.0 - v).unwrap()) < 1e-10);
+                    let den =
+                        (1.0 - v) * (1.0 - v) + std::f64::consts::SQRT_2 * v * (1.0 - v) + v * v;
+                    let gamma = v * v / den;
+                    let alpha = (1.0 - v) * (1.0 - v) / den;
+                    assert!((point.z - big_r * alpha).abs() < 1e-10);
+                    let normal = if side == offsets.plane_side() {
+                        assert!((point.x - big_r * gamma).abs() < 1e-10);
+                        Vec3::new(1.0, 0.0, 0.0)
+                    } else {
+                        let radial =
+                            point - frame.base_normal * point.z - Point3::new(20.0, 55.0, 0.0);
+                        assert!((radial.length() - (25.0 + big_r * gamma)).abs() < 1e-10);
+                        radial.unitize().unwrap()
+                    };
+                    if step < 20 {
+                        // The exact flank normals are ((q-R)n+(h-R)nF)/R.
+                        // Agreement rules out a crease between round faces.
+                        let expected = (normal * (gamma - 1.0) + frame.base_normal * (alpha - 1.0))
+                            .unitize()
+                            .unwrap();
+                        let mut actual = jet[1][0].cross(jet[0][1]).unitize().unwrap();
+                        if (offsets.plane_side() == 1) ^ base_is_rail0 {
+                            actual = -actual;
+                        }
+                        assert!(
+                            (actual - expected).length() < 1e-9,
+                            "R={big_r} side={side} v={v} rail0={base_is_rail0}"
+                        );
+                    }
+                }
+            }
+            for step in 0..=10 {
+                let u = f64::from(step) / 10.0;
+                let top_v = if base_is_rail0 { 1.0 } else { 0.0 };
+                let top = surface
+                    .evaluate(k, Point2::new(u, top_v), 1, 1, flags)
+                    .unwrap();
+                let radial = top[0][0] - frame.axis_origin - frame.base_normal * big_r;
+                assert!((radial.length() - frame.corner_radius).abs() < 1e-10);
+                assert!(
+                    top[0][1]
+                        .unitize()
+                        .unwrap()
+                        .cross(frame.base_normal)
+                        .length()
+                        < 1e-9
+                );
+                let normal = top[1][0].cross(top[0][1]).unitize().unwrap();
+                assert!(normal.cross(radial.unitize().unwrap()).length() < 1e-9);
+                let floor = surface
+                    .evaluate(k, Point2::new(u, 1.0 - top_v), 1, 1, flags)
+                    .unwrap();
+                assert!(floor[0][0].distance(offsets.join_at_offset(big_r).unwrap()) < 1e-10);
+                assert!(floor[1][0].length() < 1e-10);
+                assert!(floor[0][1].unitize().unwrap().dot(frame.base_normal).abs() < 1e-9);
+                // Su vanishes at P; Suv is its first nonzero term and gives the limit.
+                let normal = floor[1][1].cross(floor[0][1]).unitize().unwrap();
+                assert!(normal.cross(frame.base_normal).length() < 1e-9);
+            }
+            let mut sign = None;
+            for iu in 1..10 {
+                for iv in 1..10 {
+                    let uv = Point2::new(f64::from(iu) / 10.0, f64::from(iv) / 10.0);
+                    let jet = surface.evaluate(k, uv, 1, 1, flags).unwrap();
+                    let normal = jet[1][0].cross(jet[0][1]);
+                    assert!(normal.length() > 1e-8);
+                    assert_ne!(normal.z, 0.0);
+                    if let Some(previous) = sign {
+                        assert_eq!(normal.z.signum(), previous);
+                    } else {
+                        sign = Some(normal.z.signum());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_cylinder_smooth_fan_converges_to_the_existing_planar_fan() {
+        use crate::blend::blend_corner::tight_spec::TightCornerSupports;
+        let k = Kernel::default();
+        let radius = 1_000_000.0;
+        let r = 3.0;
+        let o = Point3::new(r, 30.0 - r, 0.0);
+        let c = Point3::new(r, radius + 30.0, 0.0);
+        let ([base, tip, plane, hollow], _, normals) =
+            cylindrical_corner_supports(&k, r, o, c, radius);
+        let nf = Vec3::new(0.0, 0.0, 1.0);
+        let flags = EvaluateFlags {
+            non_zero_tangents: false,
+            ..EvaluateFlags::default()
+        };
+        for big_r in [4.0, 6.0] {
+            let geometry = TightCornerSpec::derive_support_geometry(
+                &k,
+                &base,
+                &tip,
+                [&plane, &hollow],
+                big_r,
+                nf,
+                normals,
+                1e-6,
+            )
+            .unwrap();
+            let TightCornerSupports::Cylindrical(offsets) = geometry else {
+                panic!("expected cylindrical-wall offsets")
+            };
+            let curved = Surface::from(offsets.smooth_patch(false).unwrap());
+            let planar = Surface::from(
+                TightCornerSpec::new(o, nf, normals, r, big_r)
+                    .unwrap()
+                    .patch()
+                    .unwrap(),
+            );
+            let delta = big_r - r;
+            // b=B+r, e=d-r, e0=delta*gamma. The weighted angular law gives
+            // 0<=e0-e<=3delta²/(8b). The circle/line offset contributes
+            // eta=e²/(b+e+sqrt(b²+2be))<=delta²/(2b), hence |M-M0|<=delta²/b.
+            // Radius error is <=3delta²/(8b); radial-normal displacement contributes
+            // <=r*delta/(2b). This slightly larger bound encloses their sum.
+            let bound = delta * (3.0 * delta + r) / (2.0 * (radius + r));
+            let normal_bound = delta / (2.0 * (radius + r));
+            let cosine = std::f64::consts::FRAC_1_SQRT_2;
+            for iu in 0..=20 {
+                let u = f64::from(iu) / 20.0;
+                // Convert stereographic u to the old rational quadratic parameter.
+                let old_u = u / (cosine + (1.0 - cosine) * u);
+                for iv in 0..=20 {
+                    let v = f64::from(iv) / 20.0;
+                    let actual = curved.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                    let expected = planar.evaluate_point(&k, Point2::new(old_u, v)).unwrap();
+                    assert!(
+                        actual.distance(expected) <= bound,
+                        "R={big_r} u={u} v={v}: distance={}",
+                        actual.distance(expected)
+                    );
+                    if (iu == 0 || iu == 20) && iv < 20 {
+                        let a = curved.evaluate(&k, Point2::new(u, v), 1, 1, flags).unwrap();
+                        let b = planar
+                            .evaluate(&k, Point2::new(old_u, v), 1, 1, flags)
+                            .unwrap();
+                        let na = a[1][0].cross(a[0][1]).unitize().unwrap();
+                        let nb = b[1][0].cross(b[0][1]).unitize().unwrap();
+                        // Exact seam normals differ by (1-gamma)*(nB-n0), whose
+                        // norm is <=delta/(2(B+r)); v<=.95 avoids the pole.
+                        assert!(
+                            na.cross(nb).length() <= normal_bound,
+                            "R={big_r} u={u} v={v}: normal error={}",
+                            na.cross(nb).length()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cylindrical_wall_offsets_refuse_collapsed_or_nonintersecting_offsets() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let ([base, mut cylinder, plane, hollow], old_o, _) = hollow_corner_supports(&k, 3.0);
+        let c = Point3::new(20.0, 55.0, 0.0);
+        // The ball now rolls inside the B=25 wall. The original corner centre is
+        // |O-C|=B-r=22 from its axis, not B+r=28. At q=23 its offset cylinder
+        // still has radius 2, but the plane x=23 misses it (distance 3 from C).
+        // At q=26 the cylinder's offset radius has itself become negative.
+        let o = Point3::new(3.0, 55.0 - 195.0_f64.sqrt(), 0.0);
+        let shift = Axis2Placement::from_stored(
+            o - old_o,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        cylinder.transform(&k, &shift, None).unwrap();
+        let hints = [Vec3::new(1.0, 0.0, 0.0), (c - o).unitize().unwrap()];
+        let nf = Vec3::new(0.0, 0.0, 1.0);
+        assert!(TightCornerSpec::derive_support_geometry(
+            &k,
+            &base,
+            &cylinder,
+            [&plane, &hollow],
+            4.0,
+            nf,
+            hints,
+            1e-6,
+        )
+        .is_ok());
+        for radius in [23.0, 26.0, f64::NAN, f64::INFINITY] {
+            assert!(TightCornerSpec::derive_support_geometry(
+                &k,
+                &base,
+                &cylinder,
+                [&plane, &hollow],
+                radius,
+                nf,
+                hints,
+                1e-6,
+            )
+            .is_err());
+        }
+        // A cone is not a cylindrical wall. Its tangent plane must not let it enter
+        // this construction, even if a section at one height looks like the cylinder.
+        let frame =
+            Axis2Placement::from_stored(c, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let cone = Surface::from(
+            Cone::create_canonical(&k, &frame, 25.0, 24.0, 10.0, false, false).unwrap(),
+        );
+        assert!(TightCornerSpec::derive_support_geometry(
+            &k,
+            &base,
+            &cylinder,
+            [&plane, &cone],
+            4.0,
+            nf,
+            hints,
+            1e-6,
+        )
+        .is_err());
     }
 
     /// #12127: the chamfer's corner, the chord surface of the round's patch, on the #17346
