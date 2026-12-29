@@ -441,6 +441,12 @@ slider along the direction picked on it, such as its end face or a long edge, an
 Pinion link ties them. The rack goes the way the teeth push it on the side of the pinion it lies;
 **Reverse** turns that round. Both can start turned or moved, and each can have limits.
 
+**Threaded Joint** (`joint.threaded {part, pitch}`) screws a part on in one step: a nut on a bolt, a
+cap, a lead screw. Pick the round face or the bore of the part that turns, and what it **Screws
+into**; it gets a cylindrical joint where it stands and a Screw link of that pitch, so 720° of a
+1.5 mm thread move it 3 mm. **Left-hand thread** turns the travel round, and the turn and the travel
+can each have limits, such as 0 to 12 mm for a bottle's cap.
+
 A radius or pitch may be an expression of the design's parameters, and a picked face is found
 again whenever the design changes. Change the parameter or the gear's diameter, and the ratio
 follows. The new link leaves the driven joint where it is, so teeth modelled in mesh stay in mesh.

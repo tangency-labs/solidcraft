@@ -3050,7 +3050,9 @@ impl SolveApp {
                 // A joint that can't move its parts (both in one import that is still locked), or that
                 // moved one to a limit, says so (#40329). One that doesn't hold says why below, as an
                 // error (`joint_conflict_status`), so its reason isn't given twice.
-                "joint.create" | "joint.as_built" | "joint.gear_pair" | "joint.rack_pinion_joint" if joint_conflict(v).is_none() => {
+                "joint.create" | "joint.as_built" | "joint.gear_pair" | "joint.rack_pinion_joint" | "joint.threaded"
+                    if joint_conflict(v).is_none() =>
+                {
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
                     }

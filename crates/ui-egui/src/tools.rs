@@ -41,6 +41,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     crate::dialogs_mechanism::gear_pair_definition,
     crate::dialogs_mechanism::rack_and_pinion_definition,
+    crate::dialogs_mechanism::threaded_definition,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",

@@ -157,6 +157,7 @@ pub const DOCUMENTED: &[&str] = &[
     "joint.reach",
     "joint.rigid_group",
     "joint.screw",
+    "joint.threaded",
     "layout.apply",
     "layout.delete",
     "layout.get",

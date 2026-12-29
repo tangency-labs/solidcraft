@@ -1,6 +1,7 @@
 //! The dialogs that make a whole mechanism in one step: Gear Pair (`joint.gear_pair`), two parts
 //! that turn where they stand and the link between them, and Rack and Pinion Joint
-//! (`joint.rack_pinion_joint`), one that turns and one that slides. What it makes are ordinary joints and an
+//! (`joint.rack_pinion_joint`), one that turns and one that slides; and Threaded Joint
+//! (`joint.threaded`), one part that does both. What it makes are ordinary joints and an
 //! ordinary motion link, edited in their own dialogs afterwards. Play turns the first part so
 //! the mechanism shows its motion before OK.
 
@@ -23,19 +24,19 @@ const NO_TURN: &str = "0 deg";
 
 #[derive(Clone, Debug)]
 pub struct MechanismForm {
-    /// `joint.gear_pair` or `joint.rack_pinion_joint`.
+    /// `joint.gear_pair`, `joint.rack_pinion_joint` or `joint.threaded`.
     pub command: &'static str,
-    /// The two gears' pitch radii, or the pinion's alone.
+    /// The two gears' pitch radii, the pinion's alone, or a thread's pitch.
     pub sizes: [String; 2],
     /// The faces the sizes were last taken from, so a pick fills its size once.
     pub picked: [Option<Sel>; 2],
     pub internal: bool,
     pub reverse: bool,
-    /// The angle gear 2, or the pinion, starts turned by.
+    /// The angle gear 2, the pinion or the threaded part starts turned by.
     pub phase: String,
-    /// The distance the rack starts moved by.
+    /// The distance the rack or the threaded part starts moved by.
     pub position: String,
-    /// Limits of the first part's turn, and of the rack's travel: whether there are any, the least
+    /// Limits of the first part's turn, and of the travel: whether there are any, the least
     /// and the most.
     pub limits: [(bool, String, String); 2],
     pub animate: bool,
@@ -61,16 +62,29 @@ impl MechanismForm {
     }
 
     pub fn title(&self) -> &'static str {
-        if self.is_rack() { "cmd.joint_rack_pinion_joint" } else { "cmd.joint_gear_pair" }
+        match self.command {
+            "joint.rack_pinion_joint" => "cmd.joint_rack_pinion_joint",
+            "joint.threaded" => "cmd.joint_threaded",
+            _ => "cmd.joint_gear_pair",
+        }
     }
 
     fn is_rack(&self) -> bool {
         self.command == "joint.rack_pinion_joint"
     }
 
+    fn is_thread(&self) -> bool {
+        self.command == "joint.threaded"
+    }
+
+    /// Whether something in it slides: the rack, or the threaded part.
+    fn slides(&self) -> bool {
+        self.is_rack() || self.is_thread()
+    }
+
     /// The fields that hold a length.
     pub fn lengths(&mut self) -> Vec<&mut String> {
-        if !self.is_rack() {
+        if !self.slides() {
             return self.sizes.iter_mut().collect();
         }
         let [radius, _] = &mut self.sizes;
@@ -90,11 +104,15 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Asm, Vec<SelInput>)> {
         "joint.rack_pinion_joint" => {
             ("joint.rack_pinion_joint", ["coupling.pinion", "coupling.rack", "mechanism.frame_moves"], [length("10"), String::new()])
         }
+        "joint.threaded" => ("joint.threaded", ["mechanism.threaded_part", "", "mechanism.frame_thread"], [length("1.5"), String::new()]),
         _ => return None,
     };
     let f = MechanismForm::new(command, sizes, length);
     let [one, two, frame] = picks;
-    let inputs = vec![SelInput::new(one, SNAPS, false), SelInput::new(two, SNAPS, false), SelInput::new(frame, BODIES, false)];
+    let mut inputs = vec![SelInput::new(one, SNAPS, false), SelInput::new(two, SNAPS, false), SelInput::new(frame, BODIES, false)];
+    if f.is_thread() {
+        inputs.remove(1);
+    }
     Some((Asm::Mechanism(Box::new(f)), inputs))
 }
 
@@ -117,8 +135,15 @@ fn size(s: &Session, f: &MechanismForm, i: usize) -> Option<f64> {
 /// The dialog's rows; true when Enter was pressed in a value.
 pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut MechanismForm, inputs: &[SelInput]) -> bool {
     // A round face picked on a gear gives its radius as a start, once; what is typed after stays.
-    let rack = f.is_rack();
-    for i in 0..if rack { 1 } else { f.sizes.len() } {
+    let (rack, thread) = (f.is_rack(), f.is_thread());
+    let radii = if thread {
+        0
+    } else if rack {
+        1
+    } else {
+        f.sizes.len()
+    };
+    for i in 0..radii {
         let pick = first(inputs, i).cloned();
         if f.picked.get(i) == Some(&pick) {
             continue;
@@ -131,7 +156,9 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut MechanismForm
         }
     }
     let sign = |neg: bool| if neg { -1.0 } else { 1.0 };
-    let ratio = if rack {
+    let ratio = if thread {
+        size(&app.session, f, 0).map(|pitch| format!("{} mm / deg", trim(pitch / 360.0)))
+    } else if rack {
         size(&app.session, f, 0).map(|r| format!("{} mm / deg", trim(1f64.to_radians() * r)))
     } else {
         size(&app.session, f, 0)
@@ -151,9 +178,15 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut MechanismForm
 
 /// The form's own fields, with the `ratio` they give; `toggled` when Play or Stop was pressed.
 fn fields<H: ToolBody>(host: &mut H, f: &mut MechanismForm, ratio: &str, toggled: &mut bool) -> bool {
-    let rack = f.is_rack();
+    let (rack, thread) = (f.is_rack(), f.is_thread());
     let [ra, rb] = &mut f.sizes;
-    let mut enter = if rack {
+    let mut enter = if thread {
+        host.show([
+            Field::expr("radius_1", tr!("coupling.pitch"), ra, ""),
+            Field::expr("phase", tr!("mechanism.turn_part"), &mut f.phase, ""),
+            Field::expr("position", tr!("mechanism.move_part"), &mut f.position, ""),
+        ])
+    } else if rack {
         host.show([
             Field::expr("radius_1", tr!("ui.radius"), ra, ""),
             Field::expr("phase", tr!("mechanism.angle"), &mut f.phase, ""),
@@ -166,16 +199,22 @@ fn fields<H: ToolBody>(host: &mut H, f: &mut MechanismForm, ratio: &str, toggled
             Field::expr("phase", tr!("mechanism.phase"), &mut f.phase, ""),
         ])
     };
-    let mut options = vec![Field::toggle("reverse", tr!("ui.dome_reverse"), &mut f.reverse)];
-    if !rack {
+    let mut options = vec![Field::toggle("reverse", if thread { tr!("mechanism.left_hand") } else { tr!("ui.dome_reverse") }, &mut f.reverse)];
+    if !rack && !thread {
         options.insert(0, Field::toggle("internal", tr!("coupling.internal"), &mut f.internal));
     }
     enter |= host.show([Field::section("coupling_options", tr!("ui.options"), true, options)]);
     let [turn, travel] = &mut f.limits;
-    enter |=
-        limit_rows(host, ["limits_1", "limits_min", "limits_max"], if rack { tr!("mechanism.limits_pinion") } else { tr!("mechanism.limits") }, turn);
-    if rack {
-        enter |= limit_rows(host, ["limits_2", "travel_min", "travel_max"], tr!("mechanism.limits_rack"), travel);
+    let (turns, travels) = if thread {
+        (tr!("mechanism.limits_turn"), tr!("mechanism.limits_travel"))
+    } else if rack {
+        (tr!("mechanism.limits_pinion"), tr!("mechanism.limits_rack"))
+    } else {
+        (tr!("mechanism.limits"), "")
+    };
+    enter |= limit_rows(host, ["limits_1", "limits_min", "limits_max"], turns, turn);
+    if rack || thread {
+        enter |= limit_rows(host, ["limits_2", "travel_min", "travel_max"], travels, travel);
     }
     host.show([Field::value("ratio", "Ratio", ratio)]);
     let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
@@ -250,6 +289,25 @@ pub(crate) fn rack_and_pinion_definition() -> Result<Registration, String> {
             ("limits[][1]", "limits_max", STARTS),
             ("rack_limits[][0]", "travel_min", STARTS),
             ("rack_limits[][1]", "travel_max", STARTS),
+        ],
+        &[("reverse", "coupling_options/reverse"), ("", "limits_1"), ("", "limits_2")],
+    )
+}
+
+/// The definition of Threaded Joint, as [`gear_pair_definition`]. One list in the command holds the
+/// limits of the turn and of the travel.
+pub(crate) fn threaded_definition() -> Result<Registration, String> {
+    definition(
+        "joint.threaded",
+        &["part"],
+        &[
+            ("pitch", "radius_1", RATIO),
+            ("angle", "phase", STARTS),
+            ("position", "position", STARTS),
+            ("limits[][0]", "limits_min", STARTS),
+            ("limits[][1]", "limits_max", STARTS),
+            ("", "travel_min", STARTS),
+            ("", "travel_max", STARTS),
         ],
         &[("reverse", "coupling_options/reverse"), ("", "limits_1"), ("", "limits_2")],
     )
@@ -340,34 +398,51 @@ fn limit_rows<H: ToolBody>(host: &mut H, ids: [&'static str; 3], label: &str, (l
 /// The command OK runs.
 pub fn commands(app: &SolveApp, f: &MechanismForm, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let rack = f.is_rack();
-    let ask = || if rack { tr!("mechanism.pick_rack") } else { tr!("mechanism.pick_gears") }.to_string();
+    let ask = || {
+        match f.command {
+            "joint.threaded" => tr!("mechanism.pick_threaded"),
+            "joint.rack_pinion_joint" => tr!("mechanism.pick_rack"),
+            _ => tr!("mechanism.pick_gears"),
+        }
+        .to_string()
+    };
     let origin = |i: usize| -> Result<Value, String> {
         let input = inputs.get(i).ok_or_else(ask)?;
         input.items.first().and_then(|x| snap_in(app, input, x)).map(|x| x.param).ok_or_else(ask)
     };
     let [ra, rb] = &f.sizes;
-    let mut p = if rack {
+    let mut p = if f.is_thread() {
+        json!({"part": origin(0)?, "pitch": ra.trim(), "reverse": f.reverse})
+    } else if rack {
         json!({"pinion": origin(0)?, "rack": origin(1)?, "radius": ra.trim(), "reverse": f.reverse})
     } else {
         json!({"gear1": origin(0)?, "gear2": origin(1)?, "ra": ra.trim(), "rb": rb.trim(), "internal": f.internal, "reverse": f.reverse})
     };
-    if let Some(Sel::Body { name, .. }) = first(inputs, 2)
+    if let Some(Sel::Body { name, .. }) = inputs.last().and_then(|input| input.items.first())
         && let Some(frame) = occurrence_of_body(&app.session, name).filter(|o| *o != 0)
     {
         p["frame"] = json!(frame);
     }
     if !f.phase.trim().is_empty() && f.phase.trim() != NO_TURN {
-        p[if rack { "angle" } else { "phase" }] = json!(f.phase.trim());
+        p[if f.slides() { "angle" } else { "phase" }] = json!(f.phase.trim());
     }
-    if rack && !f.position.trim().is_empty() && f.position != crate::dialogs::length_default(&app.session, "0") {
+    if f.slides() && !f.position.trim().is_empty() && f.position != crate::dialogs::length_default(&app.session, "0") {
         p["position"] = json!(f.position.trim());
     }
     let [turn, travel] = &f.limits;
-    if let (true, least, most) = turn {
-        p["limits"] = json!([[least.trim(), most.trim()]]);
-    }
-    if let (true, true, least, most) = (rack, travel.0, &travel.1, &travel.2) {
-        p["rack_limits"] = json!([[least.trim(), most.trim()]]);
+    let pair = |(on, least, most): &(bool, String, String)| on.then(|| json!([least.trim(), most.trim()]));
+    let (turn, travel) = (pair(turn), pair(travel));
+    if f.is_thread() {
+        if turn.is_some() || travel.is_some() {
+            p["limits"] = json!([turn, travel]);
+        }
+    } else {
+        if let Some(turn) = turn {
+            p["limits"] = json!([turn]);
+        }
+        if let Some(travel) = travel.filter(|_| rack) {
+            p["rack_limits"] = json!([travel]);
+        }
     }
     Ok(vec![(f.command.to_string(), p)])
 }
@@ -378,11 +453,11 @@ pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) 
         return;
     }
     let Some((_, p)) = cmds.first_mut() else { return };
-    let (name, first) = if f.is_rack() {
-        (solidcraft_engine::cmd::automatic_rack_and_pinion_name(&s.doc), "pinion")
-    } else {
-        (solidcraft_engine::cmd::automatic_gear_pair_name(&s.doc), "gear 1")
+    let (name, first) = match f.command {
+        "joint.threaded" => (solidcraft_engine::cmd::automatic_threaded_name(&s.doc), ""),
+        "joint.rack_pinion_joint" => (solidcraft_engine::cmd::automatic_rack_and_pinion_name(&s.doc), " pinion"),
+        _ => (solidcraft_engine::cmd::automatic_gear_pair_name(&s.doc), " gear 1"),
     };
     p["name"] = json!(name);
-    cmds.push(("joint.drive".into(), json!({"joint": format!("{name} {first}"), "value": f.played * 360.0})));
+    cmds.push(("joint.drive".into(), json!({"joint": format!("{name}{first}"), "value": f.played * 360.0})));
 }

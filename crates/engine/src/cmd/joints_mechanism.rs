@@ -1,13 +1,14 @@
 //! Mechanisms made in one step: the joints two parts move on and the motion link between them
-//! (Gear Pair, `joint.gear_pair`; Rack and Pinion Joint, `joint.rack_pinion_joint`). Nothing of
-//! its own is saved: a mechanism is ordinary joints and an ordinary motion link, which the commands
-//! for those list, edit and delete.
+//! (Gear Pair, `joint.gear_pair`; Rack and Pinion Joint, `joint.rack_pinion_joint`; Threaded Joint,
+//! `joint.threaded`). Nothing of its own is saved: a mechanism is ordinary joints and an ordinary
+//! motion link, which the commands for those list, edit and delete.
 
 use super::*;
-use crate::schema::joints::{GearPairParams, MechanismResult, RackAndPinionParams};
+use crate::schema::joints::{GearPairParams, MechanismResult, RackAndPinionParams, ThreadedParams};
 
 pub(super) const GEAR_PAIR_CONTRACT: TypedContract<GearPairParams> = TypedContract::new();
 pub(super) const RACK_AND_PINION_CONTRACT: TypedContract<RackAndPinionParams> = TypedContract::new();
+pub(super) const THREADED_CONTRACT: TypedContract<ThreadedParams> = TypedContract::new();
 
 /// A part of a mechanism on the joint made for it.
 struct Moving {
@@ -87,7 +88,7 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "both gears are on the same component: pick two different ones"));
     }
     // Gear 2 starts turned by the phase; the link then keeps it there.
-    start_at(s, p, "phase", &two, true, cmd)?;
+    start_at(s, p, "phase", &two, (0, true), cmd)?;
     // Two axes picked from opposite ends point against each other, and a turn about one is then
     // the other way round about the other: gears still turn as gears do.
     let against = cad_geom::facing::opposed(one.axis, two.axis);
@@ -97,31 +98,26 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Ties the second part's motion to the first's, and the reply.
 fn linked(s: &mut Session, p: &Value, cmd: &str, name: String, [one, two]: [Moving; 2], coupling: Coupling) -> Result<Value> {
-    let link = MotionLink {
-        a: one.joint,
-        ia: 0,
-        b: two.joint,
-        ib: 0,
-        ratio: 1.0,
-        offset: 0.0,
-        coupling: Some(coupling),
-        lift: Vec::new(),
-        carried_cam: false,
-        offset_expr: None,
-    };
+    let ends = [(one.joint, 0), (two.joint, 0)];
+    tied(s, p, cmd, name, ends, coupling, vec![one.joint, two.joint], [one.warnings, two.warnings].concat())
+}
+
+/// [`linked`], between two values given as (joint, index).
+#[allow(clippy::too_many_arguments)] // the reply's parts, named where it is called
+fn tied(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    name: String,
+    [(a, ia), (b, ib)]: [(u64, usize); 2],
+    coupling: Coupling,
+    joints: Vec<u64>,
+    warnings: Vec<String>,
+) -> Result<Value> {
+    let link =
+        MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(coupling), lift: Vec::new(), carried_cam: false, offset_expr: None };
     let made = couple(s, p, cmd, link)?;
-    reply(
-        cmd,
-        MechanismResult {
-            solved: made.solved,
-            name,
-            joints: vec![one.joint, two.joint],
-            link: made.link,
-            ratio: made.ratio,
-            warnings: [one.warnings, two.warnings].concat(),
-            param_warnings: Vec::new(),
-        },
-    )
+    reply(cmd, MechanismResult { solved: made.solved, name, joints, link: made.link, ratio: made.ratio, warnings, param_warnings: Vec::new() })
 }
 
 /// The name in `name`, or the one `automatic` gives.
@@ -130,11 +126,12 @@ fn given_name(s: &Session, p: &Value, automatic: fn(&Document) -> String) -> Str
     given.map_or_else(|| automatic(&s.doc), str::to_string)
 }
 
-/// Moves a part from where it stands by the starting value in `key`, if there is one.
-fn start_at(s: &mut Session, p: &Value, key: &str, part: &Moving, angle: bool, cmd: &str) -> Result<()> {
+/// Moves a part from where it stands by the starting value of its joint in `key`, if there is one:
+/// value `index`, an angle or a distance.
+fn start_at(s: &mut Session, p: &Value, key: &str, part: &Moving, (index, angle): (usize, bool), cmd: &str) -> Result<()> {
     let start = p.get(key).filter(|v| !v.is_null()).map(|v| value(s, v, angle, cmd)).transpose()?;
     if let Some(v) = start.filter(|v| *v != 0.0) {
-        solve_drive(s, &json!({"joint": part.joint, "value": if angle { v.to_degrees() } else { v }, "quiet": true}))?;
+        solve_drive(s, &json!({"joint": part.joint, "index": index, "value": if angle { v.to_degrees() } else { v }, "quiet": true}))?;
     }
     Ok(())
 }
@@ -156,12 +153,34 @@ pub(super) fn rack_and_pinion(s: &mut Session, p: &Value) -> Result<Value> {
     if pinion.part == rack.part {
         return Err(bad(cmd, "the pinion and the rack are on the same component: pick two different ones"));
     }
-    start_at(s, p, "angle", &pinion, true, cmd)?;
-    start_at(s, p, "position", &rack, false, cmd)?;
+    start_at(s, p, "angle", &pinion, (0, true), cmd)?;
+    start_at(s, p, "position", &rack, (0, false), cmd)?;
     // The rack goes the way the pinion's teeth push it on the side it lies, whichever ends the two
     // axes were picked from.
     let (axis, out, along) = (pinion.axis, rack.at - pinion.at, rack.axis);
     let against = cad_geom::vector::triple_product([axis.x, axis.y, axis.z], [out.x, out.y, out.z], [along.x, along.y, along.z]) < -1e-9;
     let coupling = Coupling::RackPinion { radius, reverse: reverse(p) != against };
     linked(s, p, cmd, name, [pinion, rack], coupling)
+}
+
+/// The name a threaded joint gets when none is given.
+pub fn automatic_threaded_name(doc: &Document) -> String {
+    automatic_name(doc, "Threaded Joint")
+}
+
+/// `joint.threaded`: a part that turns and slides along one axis in `frame`, where it stands, and
+/// goes `pitch` along it for each turn, as a nut on a bolt does.
+pub(super) fn threaded(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "joint.threaded";
+    let frame = frame_param(s, p, cmd)?;
+    let pitch = size_param(s, p, "pitch", cmd)?;
+    let name = given_name(s, p, automatic_threaded_name);
+    let part = moving_part(s, p, ("part", "limits"), frame, "cylindrical", &name, cmd)?;
+    let (Some(turn), Some(travel)) = (value_index(s, part.joint, true), value_index(s, part.joint, false)) else {
+        return Err(EngineError::Other("a cylindrical joint turns and slides".into()));
+    };
+    start_at(s, p, "angle", &part, (turn, true), cmd)?;
+    start_at(s, p, "position", &part, (travel, false), cmd)?;
+    let coupling = Coupling::Screw { pitch, reverse: reverse(p) };
+    tied(s, p, cmd, name, [(part.joint, turn), (part.joint, travel)], coupling, vec![part.joint], part.warnings)
 }

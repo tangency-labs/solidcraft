@@ -6833,6 +6833,7 @@ fn changes_or_writes(what: &str) -> bool {
                 | "joint.gear"
                 | "joint.gear_pair"
                 | "joint.rack_pinion_joint"
+                | "joint.threaded"
                 | "joint.screw"
                 | "joint.rack_pinion"
                 | "motion.study"

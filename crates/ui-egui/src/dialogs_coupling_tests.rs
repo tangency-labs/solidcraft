@@ -336,3 +336,37 @@ fn a_rack_and_pinion_is_made_from_two_picked_parts() {
     let moved = solidcraft_engine::doc::joints::joint_values(&app.session.doc.assembly).get(&rack).cloned().unwrap_or_default();
     assert!((moved.first().copied().unwrap_or(f64::NAN).abs() - 20.0 * 10f64.to_radians()).abs() < 1e-9, "{moved:?}");
 }
+
+/// Threaded Joint takes the part that turns and what it screws into, and its two limits go to the
+/// turn and the travel (#15853).
+#[test]
+fn a_threaded_joint_is_made_from_the_part_that_turns() {
+    let mut app = discs();
+    let nut = app.session.doc.occurrences.iter().find(|o| o.name.starts_with("G1")).map(|o| o.id).unwrap_or(0);
+    app.run("joint.delete", json!({"joint": "G1"})).unwrap();
+    app.start("joint.threaded");
+    let mut d = app.dialog.take().unwrap();
+    assert_eq!(d.inputs.len(), 2);
+    assert!(apply_commands(&app, &d).is_err(), "nothing is picked yet");
+    let pick = wall(&app, Vec3::new(-10.0, 0.0, 2.5));
+    d.pick(&app.session, pick);
+    if let Kind::Assembly(Asm::Mechanism(f)) = &mut d.kind {
+        f.limits[1] = (true, "0 mm".into(), "12 mm".into());
+        (f.animate, f.played) = (true, 0.5);
+    }
+    let cmds = preview_commands(&app, &d).unwrap();
+    assert_eq!(cmds.get(1).map(|c| c.1.clone()), Some(json!({"joint": "Threaded Joint1", "value": 180.0})), "{cmds:?}");
+    let c = apply_commands(&app, &d).unwrap();
+    let p = &c[0].1;
+    assert_eq!(
+        (p["pitch"].clone(), p["limits"].clone(), p["reverse"].clone()),
+        (json!("1.5 mm"), json!([null, ["0 mm", "12 mm"]]), json!(false)),
+        "{p}"
+    );
+    app.run(&c[0].0, p.clone()).unwrap();
+    app.run("joint.drive", json!({"joint": "Threaded Joint1", "value": 720})).unwrap();
+    let j = app.session.doc.assembly.joints.last().cloned().unwrap();
+    assert_eq!(j.b.occurrence, nut);
+    let at = solidcraft_engine::doc::joints::joint_values(&app.session.doc.assembly).get(&j.id).cloned().unwrap_or_default();
+    assert!((at.get(1).copied().unwrap_or(f64::NAN) - 3.0).abs() < 1e-9, "{at:?}");
+}

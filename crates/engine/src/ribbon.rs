@@ -214,6 +214,7 @@ pub const SECTIONS: &[Section] = &[
             "joint.rack_pinion",
             "joint.rack_pinion_joint",
             "joint.screw",
+            "joint.threaded",
             "joint.cam",
             "joint.reach",
         ],

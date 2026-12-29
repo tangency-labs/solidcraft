@@ -286,6 +286,7 @@ fn the_commands_publish_their_schemas() {
         "joint.rack_pinion",
         "joint.rack_pinion_joint",
         "joint.screw",
+        "joint.threaded",
         "joint.cam",
     ] {
         let spec = crate::cmd::find_command(id).unwrap_or_else(|| panic!("{id}"));
@@ -2089,4 +2090,20 @@ fn a_rack_and_pinion_joint_matches_its_schema() {
     matches(output_schema_for::<MechanismResult>(), "joint.rack_pinion_joint", &r);
     assert_eq!((r["name"].clone(), r["joints"].as_array().map(Vec::len)), (json!("Feed"), Some(2)), "{r}");
     assert!(r["ratio"].as_f64().is_some_and(|x| (x - 20f64.to_radians()).abs() < 1e-9), "{r}");
+}
+
+/// Threaded Joint reads the parameters its schema describes and replies as its schema says, under
+/// strict parameter checks too.
+#[test]
+fn a_threaded_joint_matches_its_schema() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    put(&mut s, "component.create", json!({"name": "Nut", "grounded": false}));
+    put(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 8, "height": 5}));
+    put(&mut s, "component.activate", json!({"component": "root"}));
+    let p = json!({"part": {"occurrence": "Nut", "circle": [8, 0, 2.5]}, "pitch": "1.5 mm", "frame": 0, "reverse": true, "angle": "5 deg",
+        "position": "1 mm", "limits": [null, [0, "12 mm"]], "name": "Thread", "quiet": true});
+    let r = put(&mut s, "joint.threaded", p);
+    matches(output_schema_for::<MechanismResult>(), "joint.threaded", &r);
+    assert_eq!((r["name"].clone(), r["joints"].as_array().map(Vec::len)), (json!("Thread"), Some(1)), "{r}");
+    assert!(r["ratio"].as_f64().is_some_and(|x| (x + 1.5 / 360.0).abs() < 1e-9), "{r}");
 }

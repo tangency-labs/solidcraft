@@ -57,7 +57,7 @@ mod filter;
 mod inspect;
 #[path = "joints_mechanism.rs"]
 mod mechanism;
-pub use mechanism::{automatic_gear_pair_name, automatic_rack_and_pinion_name};
+pub use mechanism::{automatic_gear_pair_name, automatic_rack_and_pinion_name, automatic_threaded_name};
 
 #[path = "assembly_constraint.rs"]
 pub(crate) mod constraint;
@@ -202,6 +202,20 @@ pub static COMMANDS: &[CommandSpec] = &[
          travel per turn (mm or an expression); reverse?: bool (a left-hand thread); link?: index (replace that motion link; the pitch left out then keeps the old screw's) → link, \
          ratio (mm per degree, or degrees per mm); b keeps where it is, also when the link replaces another (at the current \
          pose)",
+    ),
+    CommandSpec::new("joint.threaded", "Threaded Joint", crate::checked!("joint.threaded", mechanism::threaded)).begins_edit()
+        .at("SOLID", "ASSEMBLE")
+        .icon("screw")
+        .contract(&mechanism::THREADED_CONTRACT)
+        .output(output_schema_for::<MechanismResult>)
+        .params(
+        "a nut, a cap or a lead screw in one step: a cylindrical joint for the part, where it stands, whose turn carries it along by the pitch. \
+         part: a joint origin on the part that moves, as joint.create takes one, whose z is the thread's axis: {occurrence?, circle: [x,y,z]} is its \
+         round face or bore; pitch: travel per turn (mm or an expression); frame?: the occurrence it screws into or onto (default: the design \
+         itself); reverse?: bool (a left-hand thread); angle?: it starts turned by (deg or an expression); position?: it starts moved by along the \
+         axis (mm or an expression); limits?: [[min, max] of the turn, [min, max] of the travel], null for none; name? (default Threaded Joint1, \
+         the joint's name) → name, joints: [the joint], link, ratio (mm per degree). It is an ordinary cylindrical joint and an ordinary joint.screw \
+         link: joint.edit, joint.limits and joint.screw with `link` change them",
     ),
     CommandSpec::new("joint.cam", "Cam", crate::checked!("joint.cam", cam_cmd)).begins_edit()
         .at("SOLID", "ASSEMBLE")

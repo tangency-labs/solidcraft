@@ -923,3 +923,53 @@ fn a_rack_and_pinion_that_cannot_be_made_leaves_nothing() {
         assert!(s.doc.assembly.joints.is_empty() && s.doc.assembly.links.is_empty(), "{p}");
     }
 }
+
+/// Threaded Joint is one cylindrical joint whose turn carries the part along: 720° of a 1.5 mm
+/// thread move it 3 mm along its axis, or back for a left-hand thread, whichever end the axis was
+/// picked from (#15853).
+#[test]
+fn a_threaded_part_goes_its_pitch_for_each_turn() {
+    for (up, left, want) in [(true, false, 3.0), (true, true, -3.0), (false, false, -3.0)] {
+        let mut s = Session::default();
+        base(&mut s);
+        loose_disc(&mut s, "Nut", 0.0, "8 mm");
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let r = run(&mut s, "joint.threaded", json!({"part": axle("Nut", 0.0, up), "pitch": "1.5 mm", "frame": "Base", "reverse": left}));
+        assert_eq!(
+            (r["name"].clone(), r["joints"].as_array().map(Vec::len), r["link"].clone()),
+            (json!("Threaded Joint1"), Some(1), json!(0)),
+            "{r}"
+        );
+        assert!(near(place(&s, "Nut", Vec3::ZERO), Vec3::ZERO), "making it moves nothing");
+        run(&mut s, "joint.drive", json!({"joint": "Threaded Joint1", "value": 720}));
+        assert!(near(place(&s, "Nut", Vec3::ZERO), Vec3::new(0.0, 0.0, want)), "{up} {left}: {:?}", place(&s, "Nut", Vec3::ZERO));
+    }
+}
+
+/// A bottle's cap of 3 mm pitch starts 2 mm up and a quarter turned, and four turns take it 12 mm;
+/// its pitch follows an expression, and its limits are kept.
+#[test]
+fn a_threaded_part_starts_where_it_is_told_and_keeps_its_limits() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "lead", "expression": "3 mm"}));
+    base(&mut s);
+    loose_disc(&mut s, "Cap", 0.0, "15 mm");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.threaded",
+        json!({"name": "Cap thread", "part": axle("Cap", 0.0, true), "pitch": "lead", "angle": "90 deg", "position": 2, "limits": [null, [0, 14]]}),
+    );
+    assert!(near(rim(&s, "Cap", 0.0, 15.0), Vec3::new(0.0, 15.0, 4.5)), "{:?}", rim(&s, "Cap", 0.0, 15.0));
+    run(&mut s, "joint.drive", json!({"joint": "Cap thread", "value": 90 + 4 * 360}));
+    assert!(near(rim(&s, "Cap", 0.0, 15.0), Vec3::new(0.0, 15.0, 16.5)), "{:?}", rim(&s, "Cap", 0.0, 15.0));
+    assert_eq!(s.doc.assembly.joints[0].limits, [None, Some((0.0, 14.0))]);
+    run(&mut s, "joint.drive", json!({"joint": "Cap thread", "value": 90}));
+    run(&mut s, "parameters.change", json!({"name": "lead", "expression": "1 mm"}));
+    let l = run(&mut s, "joint.list", json!({}));
+    assert!(close_to(l["links"][0]["ratio"].as_f64().unwrap_or(f64::NAN) * 360.0, 1.0), "{l}");
+    for p in [json!({"pitch": 3}), json!({"part": axle("Cap", 0.0, true), "pitch": 0}), json!({"part": axle("Cap", 0.0, true)})] {
+        assert!(s.execute("joint.threaded", &p).is_err(), "{p}");
+        assert_eq!(s.doc.assembly.joints.len(), 1, "{p}");
+    }
+}

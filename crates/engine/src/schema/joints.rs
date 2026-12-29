@@ -3867,6 +3867,71 @@ impl<'de> Deserialize<'de> for ScrewParams {
     }
 }
 
+/// Screw a part into or onto another in one step: a cylindrical joint, where the part stands, about
+/// the axis picked on it, whose turn carries it along by the pitch. One undo step.
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = threaded_required)]
+pub struct ThreadedParams {
+    // `part` and `pitch` are optional in the type and required in the schema: left out, the handler
+    // refuses them with its own message.
+    /// A joint origin on the part that moves, as joint.create takes it: its z is the thread's axis.
+    /// Its round face or bore: {"circle": [x, y, z]}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PartAxisArg")]
+    pub part: Option<PartAxisArg>,
+    /// The travel for each turn: mm, or an expression, or the round face (its radius).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CouplingSize")]
+    pub pitch: Option<CouplingSize>,
+    /// The occurrence it screws into or onto, by id or name. Default: the design itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceKey")]
+    pub frame: Option<OccurrenceKey>,
+    /// A left-hand thread. Default: false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+    /// The angle the part starts turned by: degrees or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub angle: Option<JointValue>,
+    /// The distance the part starts moved by along the axis: mm or an expression. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub position: Option<JointValue>,
+    /// The limits of the turn, then of the travel: a [min, max] pair for each, or null for none.
+    #[serde(default)]
+    pub limits: Option<JointLimits>,
+    /// The joint's name. Default: Threaded Joint and a number.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Leave out `dof` and `fixed` in the reply. Default: false.
+    #[serde(default)]
+    pub quiet: Option<bool>,
+}
+
+fn threaded_required(schema: &mut Schema) {
+    for key in ["part", "pitch"] {
+        require(schema, key);
+    }
+}
+
+impl<'de> Deserialize<'de> for ThreadedParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let m = keys(d)?;
+        Ok(ThreadedParams {
+            part: given(&m, "part", PartAxisArg::read)?,
+            pitch: size(&m, "pitch")?,
+            frame: given(&m, "frame", OccurrenceKey::read)?,
+            reverse: flag(&m, "reverse")?,
+            angle: given(&m, "angle", JointValue::read)?,
+            position: given(&m, "position", JointValue::read)?,
+            limits: listed(&m, "limits", JointLimits::read)?,
+            name: text(&m, "name")?,
+            quiet: flag(&m, "quiet")?,
+        })
+    }
+}
+
 /// Drive a follower from a cam: the cam's turn sets the follower's travel (a slider, a translating
 /// follower) or turn (a revolute, an oscillating one) from the cam's outline, and the follower
 /// keeps where it is. The link is read again whenever the design changes.
