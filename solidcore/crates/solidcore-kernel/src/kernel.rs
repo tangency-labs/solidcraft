@@ -418,6 +418,8 @@ pub struct ContactReadings {
     grazes: Grazes,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
+    /// ([`Self::isolating_crossings`])
+    isolates_crossings: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -1035,6 +1037,25 @@ impl ContactReadings {
     #[must_use]
     pub fn left_a_loose_edge(&self) -> bool {
         self.loose_edges.left.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether the crossings of a line and a spline are isolated before the search for them starts
+/// (not upstream, tangency-labs/solidcraft#43334). That search starts from a few places on the
+/// spline, and of two crossings beside a shallow dip it can miss one.
+impl ContactReadings {
+    /// These readings with such crossings isolated. They note into the same record.
+    #[must_use]
+    pub fn isolating_crossings(&self) -> Self {
+        Self {
+            isolates_crossings: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such crossings are isolated ([`Self::isolating_crossings`]).
+    pub(crate) const fn isolates_crossings(&self) -> bool {
+        self.isolates_crossings
     }
 }
 

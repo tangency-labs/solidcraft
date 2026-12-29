@@ -362,6 +362,13 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     with_readings(readings, f)
 }
 
+/// Runs `f` with the crossings of a line and a spline isolated before the search for them
+/// ([`ContactReadings::isolating_crossings`], tangency-labs/solidcraft#43334).
+pub(crate) fn isolating_crossings<R>(f: impl FnOnce() -> R) -> R {
+    let readings = CONTACTS.with(|c| c.borrow().clone());
+    with_readings(readings.isolating_crossings(), f)
+}
+
 /// Runs `f` with this thread's calls reading points near a surface's poles by `poles`, and
 /// contacts as before, putting back the thread's own after it, also when `f` panics.
 fn reading_poles<R>(poles: PoleReadings, f: impl FnOnce() -> R) -> R {

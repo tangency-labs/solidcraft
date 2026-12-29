@@ -51,7 +51,8 @@
 //!   its optional vectors into `SolveIt` (`SolveRequest::opt_vectors`) instead of passing
 //!   `NULL` (`&[]`), keeping `SmGlobalSolver::m_cpOptVectors` (`base.opt_vectors`)
 //!   populated throughout the solve.
-//! - **Line/spline crossings.** Where multiple crossings are possible, Bernstein
+//! - **Line/spline crossings.** Where multiple crossings are possible and the
+//!   operation asks for it (`ContactReadings::isolating_crossings`), Bernstein
 //!   sign variation isolates crossings before the contact search. Isolation is
 //!   bounded by 48 halvings and 4096 pieces per Bezier span; cancellation is checked
 //!   per span and crossing. Unresolved tangencies retain the contact search.
@@ -1011,10 +1012,11 @@ impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
         }
 
         // A finite set of Newton starts cannot enumerate multiple crossings in a
-        // leaf. Supply the isolated polynomial crossings before searching for
-        // tolerance contacts, using the same boundary filter and deduplication.
+        // leaf. An operation that asks for it gets the isolated polynomial crossings
+        // before the search for tolerance contacts, with the same boundary filter and
+        // deduplication (`ContactReadings::isolating_crossings`).
         let mut added_solution = false;
-        if !only_one_intersection_possible {
+        if !only_one_intersection_possible && k.contact_readings().isolates_crossings() {
             for (parameters, deviation) in
                 line_span_crossings(k, [curve1, curve2], [ivl1, ivl2], tol)?
             {
@@ -1661,7 +1663,8 @@ mod tests {
             BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
         };
 
-        let k = Kernel::default();
+        let mut k = Kernel::default();
+        k.set_contact_readings(crate::kernel::ContactReadings::default().isolating_crossings());
         let interval = Extent1d::from_min_max(0.0, 1.0);
         for mirror in [1.0, -1.0] {
             let points = [

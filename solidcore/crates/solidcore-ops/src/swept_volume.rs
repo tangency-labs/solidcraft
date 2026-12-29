@@ -5,7 +5,7 @@
 //!
 //! The workflow, as kernel calls:
 //! 1. each face is cut where the motion's characteristic crosses it (the kernel's tools, by
-//!    [`split_faces`]), so every face then moves out of the solid, into it, or along itself;
+//!    [`crate::split::split_faces`]), so every face then moves out of the solid, into it, or along itself;
 //! 2. each face is sorted by the kernel's [`Side`] at an interior point and its outward normal;
 //! 3. the envelope shell is put together: the faces that are not front faces as they are, the
 //!    front faces from a copy of the cut body moved to the motion's end (the body's own
@@ -29,7 +29,7 @@ use solidcore_record::brep::{
 use crate::body::Body;
 use crate::edge_convexity::{convex_at_middle, face_sides};
 use crate::face_surface::{Exact, FaceSurface};
-use crate::split::{split_faces, Tool};
+use crate::split::{split_faces_as_found, Tool};
 use crate::{Error, Result};
 
 pub use solidcore::sweep::swept_volume::moves::Moves;
@@ -102,7 +102,7 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 ///   the tolerance ([`kernel::traced::traced`]), a vertex on a turn's axis, a face whose prism the
 ///   motion may carry across itself, parts that do not join;
 /// - [`Error::Record`] for geometry the record refuses;
-/// - those of [`split_faces`], [`Body::to_record`], [`Body::from_record_bare`], the body's
+/// - those of [`crate::split::split_faces`], [`Body::to_record`], [`Body::from_record_bare`], the body's
 ///   transform and [`crate::boolean::union_all`].
 pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     let (checked, whole) = match (motion.checked(), motion.whole_turn()) {
@@ -1147,7 +1147,7 @@ fn cut_at_characteristics(body: &Body, motion: &Motion) -> Result<(Body, Option<
                 v
             });
         done.push(next.surface.clone());
-        if let Some((split, _)) = split_faces(&current, &order, &faces, &[next])? {
+        if let Some((split, _)) = split_faces_as_found(&current, &order, &faces, &[next])? {
             current = split;
         }
     }

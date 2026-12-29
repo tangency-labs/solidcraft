@@ -57,7 +57,7 @@ use solidcore_record::brep::Surface as RecordSurface;
 
 use crate::body::Body;
 use crate::error::status;
-use crate::session::{run_on, with_body};
+use crate::session::{isolating_crossings, run_on, with_body};
 use crate::{Error, Result};
 
 /// The most faces one call splits.
@@ -290,12 +290,40 @@ fn cut_face(
 /// unchanged. A plane tool reaching over a face sections it exactly; one the kernel cannot decide
 /// reaches over it is intersected over its own domain, as any other tool is.
 ///
+/// Where a straight cut crosses a spline side more than once, each crossing is isolated first
+/// (`ContactReadings::isolating_crossings`): beside a shallow dip the usual search can miss one, and the strip
+/// between that crossing and the side's end stayed on (tangency-labs/solidcraft#43334). A split
+/// that is refused so is made by the usual search alone.
+///
 /// # Errors
 /// - [`Error::Argument`]: no face or tool, too many ([`MAX_FACES`], [`MAX_TOOLS`]), a face
 ///   twice or past the record's list;
 /// - [`Error::ToolStopsShort`]: no face split, but a tool ran into a face and ended inside it;
 /// - the kernel's errors (a tool it refuses is its status).
 pub fn split_faces(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    tools: &[Tool],
+) -> Result<Option<(Body, Vec<usize>)>> {
+    match isolating_crossings(|| split_faces_as_found(body, order, faces, tools)) {
+        Err(e)
+            if !matches!(
+                e,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::Argument
+            ) =>
+        {
+            split_faces_as_found(body, order, faces, tools)
+        }
+        made => made,
+    }
+}
+
+/// [`split_faces`] with the crossings the usual search finds.
+///
+/// # Errors
+/// Those of [`split_faces`].
+pub(crate) fn split_faces_as_found(
     body: &Body,
     order: &Order,
     faces: &[usize],

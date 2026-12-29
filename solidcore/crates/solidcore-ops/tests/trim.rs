@@ -1889,3 +1889,66 @@ fn a_ball_that_just_crosses_a_long_sheets_edge_cuts_off_its_corners() {
         assert_ball_cuts_disc(r, near, below, above);
     }
 }
+
+/// A sheet 27 wide and 7 high whose lower side is the cubic y = (t - a)(t - b)(t - d), x = 27 t,
+/// with a = 0.31, d = 0.74 and b close to a. Between a and b the side lies above y = 0 by a hair, so
+/// the sheet has two pieces below y = 0. Their areas are 27 times the integral of -y over 0..a and
+/// over b..d.
+#[test]
+fn a_split_keeps_both_pieces_beside_two_close_crossings() {
+    let (a, d) = (0.31, 0.74);
+    for b in [0.313, 0.323, 0.37] {
+        let (s1, s2, s3) = (a + b + d, a * b + a * d + b * d, a * b * d);
+        let heights = [
+            -s3,
+            s2 / 3.0 - s3,
+            2.0 * s2 / 3.0 - s1 / 3.0 - s3,
+            1.0 - s1 + s2 - s3,
+        ];
+        let points = [0.0, 9.0, 18.0, 27.0]
+            .iter()
+            .zip(&heights)
+            .map(|(&x, &y)| [x, y, 0.0, 1.0])
+            .collect();
+        let integral = |t: f64| (((t / 4.0 - s1 / 3.0) * t + s2 / 2.0) * t - s3) * t;
+        let mut want = [-27.0 * integral(a), -27.0 * (integral(d) - integral(b))];
+        want.sort_by(f64::total_cmp);
+        let outline = vec![
+            Curve::Nurbs {
+                degree: 3,
+                points,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            line([27.0, heights[3], 0.0], [27.0, 7.0, 0.0]),
+            line([27.0, 7.0, 0.0], [0.0, 7.0, 0.0]),
+            line([0.0, 7.0, 0.0], [0.0, heights[0], 0.0]),
+        ];
+        let sheet = planar_faces(&outline).unwrap_or_else(|e| panic!("b {b}: {e:?}"));
+        let level = Tool {
+            surface: Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-61.0, 61.0], [-9.0, 9.0]],
+        };
+        let (cut, _) = split_faces(&sheet, &sheet.own_order(), &[0], &[level])
+            .unwrap_or_else(|e| panic!("b {b}: {e:?}"))
+            .unwrap_or_else(|| panic!("b {b}: the plane did not cut"));
+        let order = cut.own_order();
+        let points = cut.face_internal_points(&order).unwrap();
+        assert_eq!(points.len(), 3, "b {b}: {points:?}");
+        let mut got = Vec::new();
+        for keep in (0..points.len()).filter(|&i| points[i][1] < 0.0) {
+            let others: Vec<usize> = (0..points.len()).filter(|&i| i != keep).collect();
+            let piece =
+                remove_faces(&cut, &order, &others).unwrap_or_else(|e| panic!("b {b}: {e:?}"));
+            got.push(piece.area(1e-10).unwrap());
+        }
+        got.sort_by(f64::total_cmp);
+        assert_eq!(got.len(), 2, "b {b}: {points:?}");
+        for (got, want) in got.iter().zip(&want) {
+            assert!((got - want).abs() < 1e-6, "b {b}: {got} vs {want}");
+        }
+    }
+}
