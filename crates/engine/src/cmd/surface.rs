@@ -11959,7 +11959,7 @@ mod tests {
     /// end, and `Down`, an upright sheet 15 × 16 whose end stands 5 past the flat sheet below it
     /// (moved there by `X`), which was refused. The rebuild on open makes both again: the square is as
     /// it was (600) and now said to end 0.5 from the wall; the upright sheet reaches the flat
-    /// one's plane (15 · 20 = 300), so it is kept as saved (240), said, and shown rebuilt by Undo.
+    /// one's plane (15 · 20 = 300), so it is shown as rebuilt, said, and Undo shows it as saved (240).
     #[test]
     fn extensions_past_a_body_saved_by_0_72_0_are_made_again_on_open() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-past-a-body-0.72.0.sc");
@@ -11972,11 +11972,13 @@ mod tests {
         assert_eq!(warned(&s, slotted), "", "as saved");
         assert!(s.model.result(down).unwrap().error.as_ref().is_some_and(|e| e.contains("never meets the body")));
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("Upright came out differently") && !said.contains("Square"), "{said}");
-        assert!((area(&s, "Square") - 600.0).abs() < 1e-6 && (area(&s, "Upright") - 240.0).abs() < 1e-6, "kept as saved");
+        assert!(!said.contains("Square"), "{said}");
+        crate::tests::rebuilt_then_undone(&mut s, &said, "Upright");
+        assert!((area(&s, "Square") - 600.0).abs() < 1e-6 && (area(&s, "Upright") - 240.0).abs() < 1e-6, "as saved");
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "Square") - 600.0).abs() < 1e-6, "{}", area(&s, "Square"));
         let w = warned(&s, slotted);
         assert!(w.contains("ends past `Wall` near [30, 20, 0] mm") && w.contains("at least 0.5 mm from the body"), "{w}");
-        run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.model.result(down).unwrap().error, None);
         let w = warned(&s, down);
         assert!(w.contains("ends past `Flat` near [130, 17.5, 0] mm") && w.contains("at least 5 mm from the body"), "{w}");
