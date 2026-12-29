@@ -241,7 +241,7 @@ pub(super) fn corner(
     let Section { through, along } = section;
     let [side_a, side_b] = sides;
     let [mut uv_a, mut uv_b] = from;
-    let mut last: Option<Point3> = None;
+    let mut last: Option<(Point3, Point3, Point3)> = None;
     for step in 0..STEPS {
         let (Some((s_a, d_a, n_a)), Some((s_b, d_b, n_b))) =
             (side_a.at(k, uv_a)?, side_b.at(k, uv_b)?)
@@ -260,10 +260,15 @@ pub(super) fn corner(
         if ![p.x, p.y, p.z].iter().all(|x| x.is_finite()) {
             return Ok(None);
         }
-        if last.is_some_and(|q| q.distance(p) <= tol * SETTLED) {
+        // (feet that step to and fro can give one point again and again, which is over neither: they
+        // have to stay as well, #40645 review; pinned by `feet_that_step_to_and_fro_are_no_corner`)
+        let stays = |(q, a, b): (Point3, Point3, Point3)| {
+            q.distance(p) <= tol * SETTLED && a.distance(s_a) <= tol && b.distance(s_b) <= tol
+        };
+        if last.is_some_and(stays) {
             return Ok(Some(p));
         }
-        last = Some(p);
+        last = Some((p, s_a, s_b));
         let [bend_a, bend_b] = if step < TANGENT_STEPS {
             [[0.0; 3]; 2]
         } else {
@@ -1513,6 +1518,51 @@ pub(super) mod tests {
     pub(in crate::offset) const GAIN: f64 = 0.05;
     /// The angle, in degrees, up to which an edge is smooth (the shell's own default).
     const SMOOTH: f64 = 0.5;
+
+    /// (#40645 review) The corner of the offsets by 1.25 of the wall `x = -1.25` and of the parabola
+    /// `y = x^2 / 2` on its outer side is `(0, -1.25)`. From the foot `x = 0.75` a step along the tangent
+    /// plane leads to `x = -0.75` and the next one back, and the two tangent planes give one point,
+    /// `(0, -1.84375)`, 0.59 away: that was taken for the corner.
+    #[test]
+    fn feet_that_step_to_and_fro_are_no_corner() {
+        use super::{corner, Side};
+        use crate::math::{Extent2d, Point2};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::surface::Surface;
+        let k = Kernel::default();
+        let side = |outline: &[[f64; 2]], degree: usize, knots: &[f64]| {
+            let row = |&[x, y]: &[f64; 2]| {
+                let at = |z: f64| CPoint::new(x, y, z, 1.0);
+                vec![at(0.0), at(1.0)]
+            };
+            let net = outline.iter().map(row).collect();
+            let net = crate::nurbs::srf_basic::Surface::new(
+                net,
+                degree,
+                1,
+                knots.to_vec(),
+                vec![0.0, 0.0, 1.0, 1.0],
+            );
+            Side {
+                surface: Surface::from(BSplineSurface::from_nurb(net.unwrap(), false)),
+                domain: Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                inward: 1.0,
+            }
+        };
+        let bent = [[-2.0, 2.0], [0.0, -2.0], [2.0, 2.0]];
+        let bent = side(&bent, 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let flat = [[-1.25, -5.0], [-1.25, 5.0]];
+        let flat = side(&flat, 1, &[0.0, 0.0, 1.0, 1.0]);
+        let from = [Point2::new(0.6875, 0.5), Point2::new(0.5, 0.5)];
+        let section = Section {
+            through: Point3::new(0.0, 0.0, 0.5),
+            along: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let p = corner(&k, [&bent, &flat], from, section, 1.25, 1e-5).unwrap();
+        let p = p.expect("the two offsets meet");
+        assert!(p.distance(Point3::new(0.0, -1.25, 0.5)) < 1e-6, "{p:?}");
+    }
 
     /// A 40 x 30 x 30 block whose edge along `x` is cut off by the plane `y + z = 2 + x / 20`:
     /// a flat strip between the faces `y = 0` and `z = 0` that widens from `x = 0` to `x = 40`.

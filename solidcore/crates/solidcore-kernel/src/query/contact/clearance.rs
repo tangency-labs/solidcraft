@@ -1764,6 +1764,38 @@ mod tests {
         assert!(turn < 1e-4, "{turn}");
     }
 
+    /// (#40645 review) How far the sides of a piece may be off counts against it, over the same rectangle
+    /// as the other piece's and over a part of it: a plane 10 wide, its sides good to 0.0001 of their
+    /// length, is not told to be another net to 1e-6.
+    #[test]
+    fn a_piece_whose_sides_may_be_off_is_not_told_the_same() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let of = |to_u: f64, off: f64| {
+            let row = |x: f64| [0.0, 10.0].map(|y| CPoint::new(x, y, 5.0, NOW)).to_vec();
+            let line = vec![0.0, 0.0, 1.0, 1.0];
+            let net = vec![row(0.0), row(10.0)];
+            let net = crate::nurbs::srf_basic::Surface::new(net, 1, 1, line.clone(), line).unwrap();
+            let net = Surface::from(BSplineSurface::from_nurb(net, false));
+            let patches = BezierPatches::of(&k, &net).unwrap().weights_apart();
+            let within = Extent2d::from_bounds(0.0, 0.0, to_u, 1.0);
+            let (mut pieces, _) = patches.pieces_about(Some(&within), Point3::ZERO).unwrap();
+            for piece in &mut pieces {
+                piece.off = [off, 0.0];
+            }
+            Part::of(&k, &pieces, patches.weight_err())
+                .unwrap()
+                .unwrap()
+        };
+        let whole = of(1.0, 0.0);
+        let same = |b: &Part| apart_at_most(&k, &whole, b, &Binomials::new(), MAX_PAIRS).unwrap();
+        for to_u in [1.0, 0.5] {
+            assert!(same(&of(to_u, 0.0)).is_some_and(|by| by < 1e-9), "{to_u}");
+            assert_eq!(same(&of(to_u, 1e-4)), None, "{to_u}");
+        }
+    }
+
     /// #39522: a net and the same one cut down along `u` alone count as one surface over a strip
     /// `5e-6` of `v` narrow too, 182 from the origin: nothing was cut along `v` there, and how far the
     /// net lies from the origin says nothing of how far the cut moves it. A net 0.00001 higher is

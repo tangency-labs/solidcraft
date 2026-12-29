@@ -410,10 +410,13 @@ fn apart(a: &Leaf, b: &Leaf, binomials: &Binomials) -> Result<f64> {
     let both = [a0.max(b0), a1.min(b1), a2.max(b2), a3.min(b3)];
     let part = |of: &Leaf| -> [Bounded; 4] {
         let form = of.bounded();
-        if of.piece.uv == both {
+        let ([u0, u1, v0, v1], [from_u, to_u, from_v, to_v]) = (of.piece.uv, both);
+        // how far the sides of the piece itself may be off, against its length (#40645 review)
+        let [own_u, own_v] = of.piece.off;
+        let (own_u, own_v) = (own_u / (u1 - u0), own_v / (v1 - v0));
+        if of.piece.uv == both && own_u == 0.0 && own_v == 0.0 {
             return form;
         }
-        let ([u0, u1, v0, v1], [from_u, to_u, from_v, to_v]) = (of.piece.uv, both);
         let within = |t: f64| if t > 0.0 { t.min(1.0) } else { 0.0 };
         let (at_u, at_v) = (
             |t: f64| within((t - u0) / (u1 - u0)),
@@ -429,7 +432,10 @@ fn apart(a: &Leaf, b: &Leaf, binomials: &Binomials) -> Result<f64> {
                 8.0 * f64::EPSILON * (1.0 + (from.abs() + to.abs()) / (to - from))
             }
         };
-        let (off_u, off_v) = (off([u0, u1], [from_u, to_u]), off([v0, v1], [from_v, to_v]));
+        let (off_u, off_v) = (
+            own_u + off([u0, u1], [from_u, to_u]),
+            own_v + off([v0, v1], [from_v, to_v]),
+        );
         form.map(|f| {
             let slope = |f: &Bounded| f.f.max_abs_coefficient();
             let moved = 2.0 * (slope(&f.deriv_u()) * off_u + slope(&f.deriv_v()) * off_v);
