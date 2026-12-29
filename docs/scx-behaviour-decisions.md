@@ -2007,3 +2007,24 @@ these ends only, where Run on was refused.
 
 - **To come:** 1e-5 where the rails touch the sections that closely, 1e-4 where they don't.
 - **Decided:** the port coordinator, 2026-12-29.
+
+### 246. Two solids that scx can't compare to the end are not taken as the same, and it is said
+- **SolidCraft's main:** Extract to File, Replace with Link, Find Identical Copies and Break Link take two solids as the same when they measure the same and their faces lie in the same places (#42417, #42460). It has no words for a comparison that can't decide.
+- **Before (the port):** equal measures were enough: volume, area, centre and box. So a beam with its two holes nearer the middle, or a plate and its mirror image, counted as a copy.
+- **Now:** the faces are compared as on an open (decision 97). Where scx can't decide, the two are not taken as the same:
+
+| command | what happens | what it says |
+|---|---|---|
+| Find Identical Copies, and the copies Extract to File offers | the component is left out | "1 component could not be compared exactly and was left out: C" |
+| Replace with Link | refused, nothing changed | "C measures the same as A, but the two could not be compared exactly" |
+| Extract to File | refused, nothing changed | the body measures the same as here, but the two could not be compared exactly |
+| Break Link | the link goes and the component keeps its bodies, without history | the same reason, in the warning that the history couldn't be brought in |
+
+- **Why:** a wrong replacement loses the component's history and may put another part in its place; a refusal loses nothing. Saying "it is not the same" or "something outside it changes it" would send the user after a fault that isn't there.
+- **What a user can do instead:**
+  - *Replace with Link:* insert the linked design as a component of its own, place it where the old one is, and delete the old one. Its joints have to be made again.
+  - *Extract to File:* copy the component, paste it into a new design (Paste from Another Design keeps the history), save that, and insert it here as a link.
+  - *Break Link:* Undo, and keep the link. Where the linked design holds the part in a component, that component can be copied there and pasted here with its history.
+- **Known gap:** for a linked design whose part lies directly in the design, not in a component, there is no other way to bring the history in: its bodies paste without one. A choice to bring it in all the same, with a warning, is to come if this turns up in real designs.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** engine `a_copy_that_could_not_be_compared_is_said`, `a_beam_with_its_holes_elsewhere_is_no_copy`, `solids_that_measure_the_same_are_compared_by_their_faces`.
