@@ -37,9 +37,8 @@ pub const DEFAULT_LEGS: usize = 4;
 pub const MAX_BASIS: usize = 200;
 
 /// The frame a waypoint is given in.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum WaypointFrame {
-    #[default]
     World,
     /// An occurrence, by its id or name.
     Occurrence(Value),
@@ -48,7 +47,6 @@ pub enum WaypointFrame {
 impl<'de> Deserialize<'de> for WaypointFrame {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::Null => Ok(WaypointFrame::World),
             Value::String(s) if s == "world" => Ok(WaypointFrame::World),
             v @ (Value::String(_) | Value::Number(_)) => Ok(WaypointFrame::Occurrence(v)),
             _ => Err(D::Error::custom("must be `world`, or an occurrence's id or name")),
@@ -61,7 +59,7 @@ impl JsonSchema for WaypointFrame {
         "WaypointFrame".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "`world`, or an occurrence's id (a number) or name.", "type": ["number", "string", "null"]})
+        json_schema!({"description": "`world`, or an occurrence's id (a number) or name.", "type": ["number", "string"]})
     }
 }
 
@@ -78,7 +76,7 @@ fn turn<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
 }
 
 fn turn_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type": ["number", "null"], "minimum": -MAX_TURN, "maximum": MAX_TURN, "not": {"const": 0}})
+    json_schema!({"type": ["number", "null"], "minimum": -MAX_TURN, "maximum": MAX_TURN, "not": {"enum": [0]}})
 }
 
 /// One leg of a route: a straight move (`move`), or a turn (`turn`) about the line through `pivot`
@@ -88,25 +86,25 @@ fn turn_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct Waypoint {
     /// A straight move from where the leg before it ends, `[x, y, z]` in mm along the axes of
     /// `frame`. Not zero.
-    #[serde(default, rename = "move")]
+    #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
     pub slide: Option<Move3>,
     /// A turn from where the leg before it ends, in degrees, right-handed about `axis`: 90 about
     /// `[0, 0, 1]` takes X to Y, -90 takes Y to X. Not 0, and at most 360 either way.
-    #[serde(default, deserialize_with = "turn")]
+    #[serde(default, deserialize_with = "turn", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "turn_schema")]
     pub turn: Option<f64>,
     /// With `turn`, and required then: the direction of the axis, in the axes of `frame`. Any
     /// length but 0.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axis: Option<Direction3>,
     /// With `turn`: a point on the axis, in mm in `frame`. Default: the origin of `frame`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pivot: Option<Point3>,
     /// The frame `move`, `axis` and `pivot` are given in: `world`, or an occurrence, whose frame is
     /// taken where the occurrence is when the leg starts, so that of a part that moves goes with
     /// it. Default: `world`.
-    #[serde(default)]
-    pub frame: WaypointFrame,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<WaypointFrame>,
 }
 
 /// `route`: 1 to [`MAX_WAYPOINTS`] waypoints.

@@ -24,7 +24,7 @@ fn schemas_and_the_key_check_agree() {
 fn a_check_replies_as_its_output_schema_says() {
     let schema = output_schema_for::<RemovalPath>();
     let schema = schema.as_value();
-    let moved = json!({"position": [0, 0, 1], "axis": [0, 0, 1], "angle_deg": 0, "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1]});
+    let moved = json!({"position": [0, 0, 1], "axis": [0, 0, 1], "angle_deg": 0, "matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 1]]});
     let full = json!({
         "result": "blocked", "occurrences": [{"id": 2, "name": "Rod"}], "reversed": false,
         "blocked_by": {"leg": 2, "at": 4.0, "clear_to": 3.99, "travelled": 3.99, "unit": "mm", "a": "Bar", "b": "Left", "exact": true, "reason": "Bar runs into Left"},

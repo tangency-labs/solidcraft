@@ -56,6 +56,13 @@ fn gate(gap: f64) -> Session {
     s
 }
 
+/// Joins two occurrences where they stand.
+fn joined(s: &mut Session, kind: &str, name: &str, [a, b]: [u64; 2], at: Value) {
+    let before = placements(s);
+    run(s, "joint.as_built", json!({"type": kind, "a": a, "b": b, "at": at, "name": name}));
+    assert_eq!(before, placements(s), "{name} moves nothing");
+}
+
 /// Turned a quarter about the Z axis, down through the gate, and turned back.
 fn turned_route() -> Value {
     json!([{"turn": 90, "axis": [0, 0, 1]}, {"move": [0, 0, -16]}, {"turn": -90, "axis": [0, 0, 1]}])
@@ -126,16 +133,21 @@ fn a_gate_too_narrow_for_the_rod_stops_it_after_the_turn_too() {
     assert!(f(&block["at"]) < f(&block["clear_to"]), "{r}");
 }
 
+/// The angle in degrees at which the rod, turning about the Z axis, meets a post at x and y from 9 to 11:
+/// its side, 4 mm from the axis, reaches the post's corner (11, 9), √202 mm from it, once the corner is
+/// asin(4 / √202) from the rod's middle line, that is at atan(9 / 11) - asin(4 / √202) = 22.94.
+fn post_met_at() -> f64 {
+    (cad_geom::det::atan(9.0 / 11.0) - cad_geom::det::asin(4.0 / 202.0_f64.sqrt())).to_degrees()
+}
+
 /// A post at x and y from 9 to 11 stands clear of the rod at both ends of a quarter turn: 5 mm from
-/// its long side (y from -4 to 4 before, x from -4 to 4 after). On the way the rod runs into it: its
-/// side, 4 mm from the axis, reaches the post's corner (11, 9), √202 mm from it, once the corner is
-/// asin(4 / √202) from the rod's middle line, that is at atan(9 / 11) - asin(4 / √202) = 22.94
-/// degrees. The way back it is the corner (9, 11), by the same angle.
+/// its long side (y from -4 to 4 before, x from -4 to 4 after). On the way the rod runs into it
+/// ([`post_met_at`]). The way back it is the corner (9, 11), by the same angle.
 #[test]
 fn a_post_met_only_during_the_turn_stops_the_rod() {
     let mut s = gate(12.0);
     part(&mut s, "Post", "Pin", [2.0, 2.0, 4.0], [9.0, 9.0, 7.0]);
-    let hit = ((9.0_f64 / 11.0).atan() - (4.0 / 202.0_f64.sqrt()).asin()).to_degrees();
+    let hit = post_met_at();
     // What is known to 0.01 mm at the rod's far corner, √(15² + 4²) mm from the axis, in degrees.
     let by = (TOLERANCE / 241.0_f64.sqrt()).to_degrees() * 2.0;
     for (reverse, at) in [(false, hit), (true, 90.0 - hit)] {
@@ -152,6 +164,19 @@ fn a_post_met_only_during_the_turn_stops_the_rod() {
     let r = run(&mut s, PATH, json!({"occurrences": ["Rod"], "route": [{"turn": -180, "axis": [0, 0, 1]}]}));
     let block = &r["blocked_by"];
     assert!(near(&block["at"], -(90.0 + hit), by) && near(&block["travelled"], 90.0 + hit, by), "{r}");
+}
+
+/// A part may slide along another that it rests on, and turn on it: a touch is no overlap. Pushed into
+/// it, it is stopped at once.
+#[test]
+fn a_part_may_slide_along_what_it_rests_on() {
+    let mut s = gate(12.0);
+    part(&mut s, "Table", "Top", [200.0, 200.0, 2.0], [-100.0, -100.0, 6.0]);
+    let route = json!([{"move": [5, 0, 0]}, {"turn": 10, "axis": [0, 0, 1]}]);
+    let r = run(&mut s, PATH, json!({"occurrences": ["Rod"], "route": route, "gap_tolerance": 0.1}));
+    assert_eq!((&r["result"], f(&r["min_clearance"]["distance"]), &r["min_clearance"]["b"]), (&json!("free"), 0.0, &json!("Top")), "{r}");
+    let r = run(&mut s, PATH, json!({"occurrences": ["Rod"], "route": [{"move": [5, 0, -0.5]}], "gap_tolerance": 0.1}));
+    assert!(r["result"] == "blocked" && near(&r["blocked_by"]["travelled"], 0.0, 0.1), "{r}");
 }
 
 /// A turn that ends where it starts is followed all the same.
@@ -185,7 +210,13 @@ fn a_turn_is_about_its_pivot_in_its_frame() {
     let mut s = gate(12.0);
     let moved = |s: &mut Session, route: Value| {
         let r = run(s, PATH, json!({"occurrences": ["Rod"], "route": route}));
-        let m: Vec<f64> = r["legs"].as_array().unwrap().last().unwrap()["moved"]["matrix"].as_array().unwrap().iter().map(f).collect();
+        let m: Vec<f64> = r["legs"].as_array().unwrap().last().unwrap()["moved"]["matrix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap())
+            .map(f)
+            .collect();
         move |p: [f64; 3]| [0, 1, 2].map(|i| m[4 * i] * p[0] + m[4 * i + 1] * p[1] + m[4 * i + 2] * p[2] + m[4 * i + 3])
     };
     let is = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{got:?} is not {want:?}");
@@ -239,8 +270,7 @@ fn fixed_parts_stay_and_joints_are_kept() {
 fn a_kept_slider_lets_the_part_go_along_it_to_its_limit() {
     let mut s = gate(12.0);
     let (gate, rod) = (occurrence(&s, "Gate"), occurrence(&s, "Rod"));
-    let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 6], "z": [1, 0, 0]});
-    run(&mut s, "joint.create", json!({"type": "slider", "a": at(gate), "b": at(rod), "name": "Rail"}));
+    joined(&mut s, "slider", "Rail", [gate, rod], json!({"point": [0, 0, 6], "z": [1, 0, 0]}));
     let go = |s: &mut Session, by: Value| run(s, PATH, json!({"occurrences": ["Rod"], "route": [{"move": by}]}));
     assert_eq!(go(&mut s, json!([20, 0, 0]))["result"], "free");
     let r = go(&mut s, json!([0, 20, 0]));
@@ -264,8 +294,7 @@ fn a_kept_slider_lets_the_part_go_along_it_to_its_limit() {
 fn a_kept_hinge_lets_the_part_turn_about_it_to_its_limit() {
     let mut s = gate(12.0);
     let (gate, rod) = (occurrence(&s, "Gate"), occurrence(&s, "Rod"));
-    let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 6], "z": [0, 0, 1]});
-    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(gate), "b": at(rod), "name": "Hinge"}));
+    joined(&mut s, "revolute", "Hinge", [gate, rod], json!({"point": [0, 0, 6], "z": [0, 0, 1]}));
     let go = |s: &mut Session, point: Value| run(s, PATH, json!({"occurrences": ["Rod"], "route": [point]}));
     assert_eq!(go(&mut s, json!({"turn": 360, "axis": [0, 0, 1]}))["result"], "free", "without limits");
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": 0, "max": 60}));
@@ -289,9 +318,8 @@ fn a_linked_joint_has_to_be_released() {
     let mut s = gate(12.0);
     part(&mut s, "Far", "FarBox", [5.0, 5.0, 5.0], [200.0, 0.0, 0.0]);
     let (gate, rod, far) = (occurrence(&s, "Gate"), occurrence(&s, "Rod"), occurrence(&s, "Far"));
-    let at = |o: u64, x: f64| json!({"occurrence": o, "point": [x, 0, 0], "z": [0, 0, 1]});
-    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(gate, 0.0), "b": at(rod, 0.0), "name": "One"}));
-    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(gate, 200.0), "b": at(far, 200.0), "name": "Two"}));
+    joined(&mut s, "revolute", "One", [gate, rod], json!({"point": [0, 0, 0], "z": [0, 0, 1]}));
+    joined(&mut s, "revolute", "Two", [gate, far], json!({"point": [200, 0, 0], "z": [0, 0, 1]}));
     run(&mut s, "joint.motion_link", json!({"a": "One", "b": "Two", "ratio": 2}));
     let mut call = json!({"occurrences": ["Rod"], "route": [{"turn": 20, "axis": [0, 0, 1]}]});
     let e = refused(&mut s, &call);
@@ -359,7 +387,7 @@ fn a_reply_holds_after_a_reload_and_not_after_a_change() {
     let bytes = crate::io::write_design_container(&s.doc).unwrap();
     let mut again = crate::session_new(crate::io::read_design(&bytes).unwrap());
     let r = asked(&mut again, &basis);
-    assert_eq!((&r["result"], &r["occurrences"]), (&json!("unchanged"), &json!([{"id": rod, "name": "Rod"}])), "{r}");
+    assert_eq!((&r["result"], &r["occurrences"]), (&json!("unchanged"), &json!([{"id": rod, "name": "Rod:1"}])), "{r}");
     assert_eq!(run(&mut again, PATH, call.clone())["result"], "free");
     // A post where the rod goes round.
     part(&mut again, "Post", "Pin", [2.0, 2.0, 4.0], [9.0, 9.0, 7.0]);
@@ -432,7 +460,7 @@ fn a_mesh_in_the_way_is_never_passed() {
     let r = run(&mut s, PATH, json!({"occurrences": ["Rod"], "route": turned_route()}));
     let block = &r["blocked_by"];
     assert_eq!((&r["result"], &block["b"], &block["exact"]), (&json!("blocked"), &json!(mesh), &json!(false)), "{r}");
-    let hit = ((9.0_f64 / 11.0).atan() - (4.0 / 202.0_f64.sqrt()).asin()).to_degrees();
+    let hit = post_met_at();
     assert!(near(&block["at"], hit, 0.1), "{hit}: {r}");
 }
 
@@ -497,7 +525,7 @@ fn a_part_takes_what_is_in_it_along() {
         let r = run(&mut s, PATH, json!({"occurrences": occurrences, "route": turned_route()}));
         assert_eq!(
             (&r["result"], &r["blocked_by"]["a"], &r["occurrences"]),
-            (&json!("blocked"), &json!("Ball"), &json!([{"id": rod, "name": "Rod"}])),
+            (&json!("blocked"), &json!("Ball"), &json!([{"id": rod, "name": "Rod:1"}])),
             "{r}"
         );
         assert!(near(&r["blocked_by"]["travelled"], 4.0, TOLERANCE), "{r}");
@@ -585,8 +613,7 @@ fn a_search_moves_no_fixed_part_and_refuses_bad_calls() {
     }
     s.param_check = ParamCheck::Off;
     let (gate, rod) = (occurrence(&s, "Gate"), occurrence(&s, "Rod"));
-    let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 6], "z": [0, 0, 1]});
-    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(gate), "b": at(rod), "name": "Hinge"}));
+    joined(&mut s, "revolute", "Hinge", [gate, rod], json!({"point": [0, 0, 6], "z": [0, 0, 1]}));
     let r = run(&mut s, FIND, sought());
     assert_eq!((&r["result"], &r["kept_joints"][0]["name"]), (&json!("undecided"), &json!("Hinge")), "the hinge keeps the rod up: {r}");
     assert_eq!(run(&mut s, FIND, with("release", json!(["Hinge"])))["result"], "found");

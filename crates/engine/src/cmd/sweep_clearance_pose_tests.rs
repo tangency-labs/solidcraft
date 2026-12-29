@@ -1908,7 +1908,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 swept.insert(b.name.clone(), reach);
             }
         }
-        Motion::Joint { .. } => {
+        Motion::Joint { .. } | Motion::Leg(_) => {
             for &x in &positions {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));

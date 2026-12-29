@@ -34,7 +34,7 @@ use super::super::clearance::PairCache;
 use super::super::component::properties::pose as placement_pose;
 use super::super::component::refuse_held;
 use super::super::joints::{joint_id, occurrence_id};
-use super::between::{Passage, TOO_MANY_UNKNOWN, tried};
+use super::between::{NEAREST_NOT_MEASURED, Passage, TOO_MANY_UNKNOWN, tried};
 use super::{Ignore, Motion, Scene, Sweep};
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::MAX_CLEARANCE;
@@ -320,8 +320,8 @@ impl Check {
         let mut waypoints = Vec::with_capacity(route.len());
         for point in route {
             let id = match &point.frame {
-                WaypointFrame::World => 0,
-                WaypointFrame::Occurrence(named) => occurrence_id(s, Some(named), CMD)?,
+                None | Some(WaypointFrame::World) => 0,
+                Some(WaypointFrame::Occurrence(named)) => occurrence_id(s, Some(named), CMD)?,
             };
             let (frame, goes) = if id == 0 { (IDENTITY, false) } else { (solidcraft_doc::joints::occurrence_world(&doc, id), is_carried(id)) };
             waypoints.push(Placed { point, frame, goes });
@@ -842,7 +842,10 @@ fn play_leg(s: &Session, sweep: &mut Sweep, check: &Check, planned: &Planned, nu
         let least = pairs()
             .filter_map(|(pair, gap)| Some((pair, gap, gap.least?)))
             .min_by(|(p, _, (d, ..)), (q, _, (e, ..))| d.total_cmp(e).then_with(|| (&p.a, &p.b).cmp(&(&q.a, &q.b))));
-        let at_least = gaps.pairs.iter().filter_map(|gap| gap.at_least).fold(f64::INFINITY, f64::min);
+        // A pair left out by its boxes is farther apart than the clearance, and more is known of it only
+        // where the nearest pairs were measured.
+        let left_out = if gaps.left_out.contains(&NEAREST_NOT_MEASURED) { check.threshold } else { f64::INFINITY };
+        let at_least = gaps.pairs.iter().filter_map(|gap| gap.at_least).fold(left_out, f64::min);
         out.nearest = least.map(|(pair, gap, (distance, at, near))| {
             // The points are kept in the order of the two names.
             let near = near.map(|[p, q]| if pair.a <= pair.b { [p, q] } else { [q, p] }).map(|two| two.map(|p| [p.x, p.y, p.z]));

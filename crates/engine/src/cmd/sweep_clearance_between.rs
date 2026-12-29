@@ -142,7 +142,7 @@ pub(super) struct Gaps {
 }
 
 /// Why a pair that the boxes left out could be the nearest: no gap was measured that rules it out.
-const NEAREST_NOT_MEASURED: &str = "None of the nearest pairs could be measured: one left out by its box may be nearer than every gap measured.";
+pub(super) const NEAREST_NOT_MEASURED: &str = "None of the nearest pairs could be measured: one left out by its box may be nearer than every gap measured.";
 /// Why not every pair that no box may leave out is followed.
 pub(super) const TOO_MANY_UNKNOWN: &str =
     "A body that no box is known to hold between the positions measured has too many pairs to follow them all: some were left out.";
