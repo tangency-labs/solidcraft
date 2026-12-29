@@ -7424,14 +7424,14 @@ mod tests {
     #[test]
     fn a_faces_edges_are_read_loop_by_loop_in_the_records_order() {
         use solidcraft_kernel::api::record::brep::Loop;
-        // A plate with two round holes, a tube, and a cone whose tip is a loop of one vertex.
+        // A plate, the plate with two round holes, a tube and a cone.
         let plate = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 2.0]);
         let drill = |x: f64| solidcraft_kernel::cylinder(Vec3::new(x, 15.0, -1.0), Vec3::Z, 3.0, 4.0).unwrap();
         let cut = |b: &Body, t: &Body| solidcraft_kernel::boolean(b, t, BoolOp::Cut).unwrap().unwrap();
         let drilled = cut(&cut(&plate, &drill(10.0)), &drill(30.0));
         let half = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(0.0, 10.0)]), holes: vec![] };
         let cone = solidcraft_kernel::revolve(&Plane::XZ, &[half], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
-        let (mut most_loops, mut tips) = (0, 0);
+        let mut most_loops = 0;
         for body in [&plate, &drilled, &tube(8.0, 10.0, 0.0, 50.0), &cone] {
             let q = Query::of(body);
             let faces = &body.try_record().unwrap().faces;
@@ -7441,7 +7441,7 @@ mod tests {
                 for l in &face.loops {
                     match l {
                         Loop::Edges { edges } => want.extend(edges.iter().map(|u| u.edge as usize)),
-                        Loop::Vertex { .. } => tips += 1,
+                        Loop::Vertex { .. } => {}
                     }
                 }
                 most_loops = most_loops.max(face.loops.len());
@@ -7449,9 +7449,13 @@ mod tests {
             }
             assert!(face_edges(&q, faces.len()).is_empty(), "no face past the last");
         }
-        // The drilled plate's top has its outline and two holes. A loop of one vertex was among them.
+        // The drilled plate's top has its outline and two holes.
         assert_eq!(most_loops, 3);
-        assert!(tips > 0);
+        // A loop of one vertex, put first in a face of the plate, has no edge and is passed over.
+        let mut record = plate.try_record().unwrap().clone();
+        let edges = face_edges(&Query::new(&record), 0);
+        record.faces[0].loops.insert(0, Loop::Vertex { vertex: 0 });
+        assert_eq!((edges.len(), face_edges(&Query::new(&record), 0)), (4, edges));
     }
 
     // The stub build has no solidcore to answer the held bodies' queries, nor the helper that holds them.
