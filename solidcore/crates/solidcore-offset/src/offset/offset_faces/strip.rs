@@ -248,9 +248,17 @@ fn found_or_none(found: Result<Option<Found>>) -> Result<Option<Found>> {
     }
 }
 
+/// How [`move_by_strip`] leaves the body.
+pub enum Moved {
+    /// Moved by its strip.
+    Strip,
+    /// As it was. The caller's own move stands, and this is the body it made: the caller may still
+    /// take fillets along.
+    Caller(Box<Brep>),
+}
+
 /// [`offset_by_strip`] for a face moved straight by `by`: only the part along its normal moves it.
-/// `None`, with `b` as it was, also where the caller's own move stands: the caller may take fillets
-/// along.
+/// Where the caller's own move stands, `b` is left as it was ([`Moved::Caller`]).
 ///
 /// # Errors
 ///
@@ -261,12 +269,15 @@ pub fn move_by_strip(
     f: FaceId,
     by: Vec3,
     general: impl FnOnce(&mut Kernel, &mut Brep) -> Result<()>,
-) -> Result<Option<()>> {
+) -> Result<Option<Moved>> {
     let Some(wall) = consumed::plane(b, f)? else {
         return Ok(None);
     };
     let found = found_or_none(strip_move(k, b, f, wall.normal.dot(by), general))?;
-    Ok(matches!(found, Some(Found::Strip)).then_some(()))
+    Ok(found.map(|found| match found {
+        Found::Strip => Moved::Strip,
+        Found::Caller(made) => Moved::Caller(made),
+    }))
 }
 
 /// [`offset_by_strip`], with every failure.

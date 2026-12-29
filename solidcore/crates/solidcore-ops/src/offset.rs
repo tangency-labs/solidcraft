@@ -51,7 +51,7 @@ use solidcore::offset::offset_executive::p2::{
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
-use solidcore::offset::offset_faces::strip::{move_by_strip, offset_by_strip, MovedBy};
+use solidcore::offset::offset_faces::strip::{move_by_strip, offset_by_strip, Moved, MovedBy};
 use solidcore::offset::offset_faces::{
     may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
     slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
@@ -1496,6 +1496,7 @@ fn transform_face_once(
         // corners along: left where they were, they stood in a pit as deep as the move, which
         // nobody modelled. A fillet that cannot be taken along leaves the move as without this,
         // and so does any other move, whose result designs already hold.
+        let mut made = None;
         if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
             // (solidcraft#42393) a wall that ends at a corner with a fold, moved past it
@@ -1504,7 +1505,9 @@ fn transform_face_once(
             };
             match move_by_strip(k, b, picked, by, general) {
                 Ok(None) => {}
-                Ok(Some(())) => {
+                // (the general move, made already: it is taken below where no fillet goes along)
+                Ok(Some(Moved::Caller(moved))) => made = Some(*moved),
+                Ok(Some(Moved::Strip)) => {
                     let moved = std::mem::take(b);
                     return Ok(match contract {
                         Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
@@ -1529,7 +1532,9 @@ fn transform_face_once(
                 Err(_) => {}
             }
         }
-        if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
+        if let Some(made) = made {
+            *b = made;
+        } else if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
             return Ok(Err(status(e, &in_order(order))));
         }
         let moved = std::mem::take(b);
