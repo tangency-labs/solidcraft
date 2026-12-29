@@ -37,6 +37,7 @@
 pub mod affine;
 pub mod axial_section;
 pub mod bead;
+pub mod beside;
 pub mod blend;
 pub mod blend_definition;
 pub mod blend_surface;
@@ -242,6 +243,7 @@ pub use blend::run_on_turns_ordered;
 pub use blend::square_wall_refusals;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
+pub use blend::tangent_chains_with;
 pub use blend::then_at_end_rims;
 pub use blend::with_bores_unread;
 pub use blend::with_searched_sizes;
