@@ -52,7 +52,7 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "`link` must be the id of an offset curve's link"))?.to_string()),
     };
-    let src = LinkSource::FaceOffset { body, at, from: Box::new(from), distance, tolerance, flip, side: None };
+    let src = LinkSource::FaceOffset { body, at, from: Box::new(from), distance, tolerance, flip, side: None, meets_knots: true };
     let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| solidcraft_doc::project::face_offset(st, src).map(|r| r.2);
     let (made, report) = match link {
         None => {
@@ -77,7 +77,7 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // An offset curve already in the sketch takes the new values (the dialog's Edit), read in
         // the model that link reads, with the frames its source sketch was captured in. With the
-        // face point it has, it keeps its side too.
+        // face point it has, it keeps its side too, and always the rules it was made by.
         Some(link) => relink(
             s,
             cmd,

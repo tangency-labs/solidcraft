@@ -7350,6 +7350,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         network_face_history,
         sheet_walls,
         closed_surface_models,
+        rules,
         kind,
     } = a;
     let (
@@ -7400,6 +7401,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *network_face_history == b.network_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *rules == b.rules
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -26743,6 +26745,12 @@ fn feature_tools_with_constructor(
     warning: &mut Option<String>,
     pack_disjoint: bool,
 ) -> Result<Vec<Traced>> {
+    // The feature's own result rules, held here as well as around the whole feature: a pattern's or
+    // a mirror's copy, a pattern of that one and a question about where its copies are build the
+    // source's tools again, by the source's rules.
+    let _rules = kernel::result_rules::hold(crate::saved_rules::built_by(f));
+    #[cfg(test)]
+    crate::saved_rules::built::note(f, crate::saved_rules::built::What::Tools);
     to_body.clear();
     let unnamed = |bodies: Vec<Body>| -> Vec<Traced> { bodies.into_iter().map(Traced::unnamed).collect() };
     match &f.kind {
@@ -41850,6 +41858,62 @@ fn eval_feature(
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
 ) -> Result<()> {
+    use kernel::result_rules::{Rule, Rules};
+    let mut by = |rules: Rules, st: &mut ModelState, warning: &mut Option<String>| {
+        eval_feature_by(
+            rules,
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+        )
+    };
+    let own = crate::saved_rules::built_by(f);
+    if own.has(Rule::ExtendAlongLines) || !crate::saved_rules::measures_along_faces(&f.kind) {
+        return by(own, st, warning);
+    }
+    // One that extends or insets a sheet as releases to 0.75.0 did is built all that way: where a step in it was
+    // refused, those went on with a shorter length or without that side, and what they built is kept.
+    // One that is refused as a whole has no result to keep, so it is built once more as a new one is. As a
+    // whole: a Surface Fillet refused at every short side is made at the nearest alone, all those releases
+    // extended, before any side is extended as they could not.
+    let before = (st.clone(), warning.clone());
+    match by(own, st, warning) {
+        Err(e) if !surface::halted(&e) => {}
+        done => return done,
+    }
+    (*st, *warning) = before;
+    kernel::failure::clear();
+    by(own.with(Rule::ExtendAlongLines).with(Rule::ExtendFollowsEdges), st, warning)
+}
+
+/// [`eval_feature`] by `rules`.
+#[allow(clippy::too_many_arguments)]
+fn eval_feature_by(
+    rules: kernel::result_rules::Rules,
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    import_report: &mut Option<Arc<kernel::ImportReport>>,
+    repair: &mut Option<Arc<kernel::RepairReport>>,
+    heal: bool,
+    prepared_meshes: Option<&PreparedMeshImport>,
+    prepared_import: Option<&parallel::PreparedImport>,
+    previous_import: Option<(&ImportLayout, &FeatureResult)>,
+    history: &ReplayHistory<'_>,
+    sources: Option<&SourceStates>,
+) -> Result<()> {
     // The operations asked of a registered kernel while this feature builds are reported with it
     // (an op sink a composition root set; nothing without one).
     let _reported = kernel::held_kernel::feature_scope(&f.name);
@@ -41908,6 +41972,10 @@ fn eval_feature(
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     let _old = crate::old_cap_names::reading(&f.old_cap_names);
+    // Inside the feature's own evaluation, so that one built ahead on another thread has its own.
+    let _rules = kernel::result_rules::hold(rules);
+    #[cfg(test)]
+    crate::saved_rules::built::note(f, crate::saved_rules::built::What::Feature);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.

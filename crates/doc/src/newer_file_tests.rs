@@ -83,6 +83,32 @@ fn an_unknown_change_opens_with_a_warning_and_stays_on_the_file() {
     assert_eq!(Document::from_json(&opened.to_json()).unwrap(), opened);
 }
 
+/// An extension 0.76.0 saved follows its edges, also where the file names a change this build doesn't know and
+/// is read whole, or around a feature it can't read; one of the format before is made as it was. Saved and read
+/// again, it names what it named.
+#[test]
+fn a_file_with_an_unknown_change_still_says_its_extensions_followed_their_edges() {
+    let extension = json!({"id": 901, "name": "Grow", "type": "surface_extend", "body": "Pad", "edges": [[10, 0, 0]], "distance": "1"});
+    for (format, names) in [(105, vec!["extend_follows_edges"]), (104, vec![])] {
+        for (mut file, unread) in [(saved(&design()), 0), (with_unknown_feature(), 1)] {
+            file["format"] = json!(format_string(format));
+            file["format_pending"] = json!(["a-later-change"]);
+            file["features"].as_array_mut().unwrap().push(extension.clone());
+            let opened = Document::from_json(&file.to_string()).unwrap();
+            assert_eq!(opened.newer_file.as_ref().unwrap().unknown_changes, ["a-later-change"]);
+            let kept = opened.features.iter().filter(|f| matches!(f.kind, FeatureKind::NewerFileFeature { .. })).count();
+            assert_eq!(kept, unread, "{format}");
+            let rules =
+                |d: &Document| d.features.iter().map(|f| (f.name.clone(), f.rules.clone())).filter(|(_, r)| !r.is_empty()).collect::<Vec<_>>();
+            let grow = opened.features.iter().find(|f| f.name == "Grow").unwrap();
+            assert!(matches!(grow.kind, FeatureKind::SurfaceExtend { .. }), "{:?}", grow.kind);
+            assert_eq!(grow.rules, names, "{format}, {unread} left unread");
+            let again = Document::from_json(&opened.to_json()).unwrap();
+            assert_eq!(rules(&again), rules(&opened), "{format}, {unread} left unread");
+        }
+    }
+}
+
 /// A file that names a change this build doesn't know, but not the one that made tangents exact,
 /// is marked as saved before that one (#39671); one that names both is not. The file is of the
 /// format that change became part of: a later one has it without naming it.

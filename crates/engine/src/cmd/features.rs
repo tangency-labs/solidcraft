@@ -1883,8 +1883,13 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let comp = s.active_component;
+    // An edit's trial is built, and refused, by the rules of the feature it edits, not a new one's.
+    let rules = s.redefining.and_then(|old| s.doc.feature(old)).map(|old| solidcraft_doc::saved_rules::after_edit(old, &kind));
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
+        if let Some(rules) = rules {
+            f.rules = rules;
+        }
         f.section_face_order = section_face_order;
         f.section_whole_sides = section_whole_sides;
         f.continuous_pipe_seat = continuous_pipe_seat;

@@ -12,7 +12,9 @@
 )]
 
 use solidcore::math::det;
-use solidcore_ops::curve::{circle, offset_on_surface, offset_on_surface_over, OffsetSide};
+use solidcore_ops::curve::{
+    circle, offset_on_surface, offset_on_surface_over, KnotLines, OffsetSide,
+};
 use solidcore_ops::sweep::{loft, Curve as Sweep};
 use solidcore_ops::Error;
 use solidcore_record::brep::{Brep, Curve, Natural};
@@ -124,8 +126,16 @@ fn a_part_past_a_bounded_curves_domain_is_refused() {
     let poly = Curve::Polyline {
         points: vec![[2.0, 5.0, 0.0], [10.0, 5.0, 0.0], [18.0, 5.0, 0.0]],
     };
-    let o =
-        offset_on_surface_over(&poly, [0.25, 1.75], &flat, 3.0, OffsetSide::Left, 1e-6).unwrap();
+    let o = offset_on_surface_over(
+        &poly,
+        [0.25, 1.75],
+        &flat,
+        3.0,
+        OffsetSide::Left,
+        1e-6,
+        KnotLines::Met,
+    )
+    .unwrap();
     let pts = points_of(&o.curve, 8);
     // Parameter 0.25 is x = 4, 1.75 is x = 16; the offset is 3 across the sheet.
     for p in &pts {
@@ -141,7 +151,16 @@ fn a_part_past_a_bounded_curves_domain_is_refused() {
     );
     for range in [[1.0, 2.5], [-0.5, 1.0], [1.0, 1.0], [f64::NAN, 1.0]] {
         assert_eq!(
-            offset_on_surface_over(&poly, range, &flat, 3.0, OffsetSide::Left, 1e-6).err(),
+            offset_on_surface_over(
+                &poly,
+                range,
+                &flat,
+                3.0,
+                OffsetSide::Left,
+                1e-6,
+                KnotLines::Met
+            )
+            .err(),
             Some(Error::Argument),
             "{range:?}"
         );

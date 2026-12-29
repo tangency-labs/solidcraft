@@ -4561,6 +4561,426 @@ fn a_torus_extended_ruled_turns_round_its_axis_and_runs_straight_along_its_tube(
     }
 }
 
+/// A torus of radii 20 and 10 over 227.5 degrees of its tube leaves 132.5 open. Extended 24 along the
+/// tube (137.5 degrees) with its ends apart, each side runs on for 0.4999 of that, 66.23675 degrees or
+/// 11.560494, and says so; asked 5, for all of the 5. An offset surface of it is extended as its base
+/// is. The sides round the axis turn as far as takes 24 on the smallest circle, at 118.75 degrees of
+/// the tube: 24 / (20 + 10 cos 118.75) = 90.5 degrees, past a quarter of the 270 open, which measure
+/// that times 20 + 10 cos 5 at the middle of the tube. For 5 a quarter is enough: 5 long as asked.
+#[test]
+fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_tube() {
+    use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let torus = Surface::from(
+        Torus::create_canonical(
+            &kk,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            20.0,
+            10.0,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, -108.75, 90.0, 118.75)),
+        )
+        .unwrap(),
+    );
+    let offset = OffsetSurface::new(&kk, 1.0, torus.clone(), true, SS_UNKNOWN).unwrap();
+    for s in [torus, Surface::from(offset)] {
+        for (asked, along) in [(24.0, 11.560_493_733_203_5), (5.0, 5.0)] {
+            let e = s
+                .extended_sides_apart(
+                    &kk,
+                    None,
+                    &BoxSide::ALL,
+                    Continuity::Natural,
+                    asked,
+                    NotExact::Named,
+                )
+                .unwrap();
+            for (side, done) in BoxSide::ALL.iter().zip(e.sides) {
+                let round = side.is_u();
+                let (a, capped) = match done {
+                    SideExtension::Extended(a) => (a, false),
+                    SideExtension::UpToLimit(a) => (a, true),
+                    other => panic!("{side:?}: {other:?}"),
+                };
+                let circle = |tube: f64| 20.0 + 10.0 * det::cos(tube.to_radians());
+                let want = match round {
+                    true if asked > 20.0 => asked / circle(118.75) * circle(5.0),
+                    true => asked,
+                    false => along,
+                };
+                assert!((a.enclosure.mid() - want).abs() < 1e-9, "{side:?}: {a:?}");
+                assert_eq!(capped, want < asked, "{side:?} {asked}");
+            }
+        }
+    }
+}
+
+/// A quarter cylinder of radius 2 asked 3 round its axis (86 degrees) with its ends apart, past the
+/// 67.5 degrees that are a quarter of the 270 open: 3 long continued `Natural` or `Curvature`, on
+/// the cylinder. A straight run-off (`Tangent`, `Ruled`) goes no farther round than
+/// [`Surface::extended_sides`] turns it, `0.75 PI` long.
+#[test]
+fn a_straight_run_off_with_its_ends_apart_turns_no_farther_round_the_axis() {
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::Z, Vec3::X);
+    let mut c = Cone::create_canonical(&kk, &pl, 2.0, 2.0, 1.0, false, false).unwrap();
+    c.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 90.0, 1.0))
+        .unwrap();
+    let c = Surface::from(c);
+    let round = [BoxSide::UMin, BoxSide::UMax];
+    for (how, want) in [
+        (Continuity::Natural, 3.0),
+        (Continuity::Curvature, 3.0),
+        (Continuity::Tangent, 0.75 * PI),
+        (Continuity::Ruled, 0.75 * PI),
+    ] {
+        let e = c
+            .extended_sides_apart(&kk, None, &round, how, 3.0, NotExact::Named)
+            .unwrap();
+        for side in &e.sides[..2] {
+            let (SideExtension::Extended(a) | SideExtension::UpToLimit(a)) = side else {
+                panic!("{how:?}: {:?}", e.sides);
+            };
+            let got = a.enclosure.mid();
+            assert!((got - want).abs() <= 1e-9 * want, "{how:?}: {got}");
+        }
+        if matches!(how, Continuity::Tangent | Continuity::Ruled) {
+            let plain = c.extended_sides(&kk, &round, how, 3.0).unwrap();
+            assert_eq!(e.sides, plain.sides, "{how:?}");
+        }
+    }
+}
+
+/// A torus of radii 20 and 10 over a quarter turn round its axis and from 141 to 221 degrees of its tube,
+/// one arc, over the inner equator, which is no step of an even division of it. Asked 20 round the axis
+/// with its ends apart it turns 20 on that circle, of radius 10: 2 radians, short of 0.4999 of the 270
+/// degrees open. An arc over the outer side instead (-39 to 41 degrees) has its least circle at its end, at
+/// 41 degrees: asked 50 it turns 50 / (20 + 10 cos 41), 104 degrees.
+#[test]
+fn a_torus_over_its_inner_equator_turns_as_far_as_takes_the_distance_there() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let round = [BoxSide::UMin, BoxSide::UMax];
+    let outer = 50.0 / (20.0 + 10.0 * det::cos(41.0_f64.to_radians()));
+    for (tube, distance, turn) in [([141.0, 221.0], 20.0, 2.0), ([-39.0, 41.0], 50.0, outer)] {
+        let s = Surface::from(
+            Torus::create_canonical(
+                &kk,
+                &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+                20.0,
+                10.0,
+                TorusOptions::default(),
+                Some(&Extent2d::from_bounds(0.0, tube[0], 90.0, tube[1])),
+            )
+            .unwrap(),
+        );
+        let e = s
+            .extended_sides_apart(
+                &kk,
+                None,
+                &round,
+                Continuity::Natural,
+                distance,
+                NotExact::Named,
+            )
+            .unwrap();
+        let box_uv = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+        for (side, end) in round.into_iter().zip([-turn, 0.5 * PI + turn]) {
+            for t in [0.0, 0.3, 1.0] {
+                let p = e
+                    .surface
+                    .evaluate_point(&kk, side.point(&box_uv, t))
+                    .unwrap();
+                let rho = det::hypot(p.x, p.y);
+                let away = p - Vec3::new(rho * det::cos(end), rho * det::sin(end), p.z);
+                assert!(away.length() < 1e-8, "{tube:?} {side:?} {t}: {p:?}");
+            }
+        }
+    }
+}
+
+/// A quarter of the cone of radius 25 at z = 0 and 15 at z = 40 asked 30 round its axis with its ends
+/// apart: 2 radians on the small rim, past the 67.5 degrees that are a quarter of the 270 open. Over
+/// the first of it the surface is the source's own continued, point for point at the same
+/// parameters as [`Surface::extended_sides`] continues it for a turn within that quarter: the old
+/// side is no joint its second derivatives jump at. The far ends are at 2 radians.
+#[test]
+fn a_cone_turned_far_with_its_ends_apart_runs_on_across_its_side_as_itself() {
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(&kk, &pl, 25.0, 15.0, 40.0, false, false).unwrap();
+    c.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 90.0, 40.0))
+        .unwrap();
+    let c = Surface::from(c);
+    let round = [BoxSide::UMin, BoxSide::UMax];
+    let how = Continuity::Natural;
+    let far = c
+        .extended_sides_apart(&kk, None, &round, how, 30.0, NotExact::Named)
+        .unwrap();
+    let near = c.extended_sides(&kk, &round, how, 10.0).unwrap();
+    let own = c.natural_uv_domain_with_nurb(&kk).unwrap();
+    let within = near.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    let whole = far.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    for (side, end) in round.into_iter().zip([-2.0, 0.5 * PI + 2.0]) {
+        for t in [0.0, 0.4, 1.0] {
+            let (from, to) = (side.point(&own, t), side.point(&within, t));
+            for part in [0.1, 0.5, 1.0] {
+                let at = Point2::new(from.x + part * (to.x - from.x), from.y);
+                let p = far.surface.evaluate_point(&kk, at).unwrap();
+                let q = near.surface.evaluate_point(&kk, at).unwrap();
+                assert!((p - q).length() < 1e-11, "{side:?} {t} {part}: {p:?} {q:?}");
+            }
+            let p = far
+                .surface
+                .evaluate_point(&kk, side.point(&whole, t))
+                .unwrap();
+            let r = det::hypot(p.x, p.y);
+            let away = p - Vec3::new(r * det::cos(end), r * det::sin(end), p.z);
+            assert!(away.length() < 1e-9, "{side:?} {t}: {p:?}");
+        }
+    }
+}
+
+/// A torus of radii 20 and 10 over a quarter turn round its axis and from -40 to 50 degrees of its
+/// tube, carried on 14 round the tube both ways, is a B-spline without its label, whose smallest
+/// circle is 20 + 10 cos 130.2 = 13.5. Asked 42 round the axis with its ends apart (177 degrees
+/// there) each side turns 0.4999 of the 270 open, 134.973 degrees, and stays on the torus.
+#[test]
+fn a_torus_carried_on_before_turns_round_its_axis_as_one_with_its_label() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let torus = Surface::from(
+        Torus::create_canonical(
+            &kk,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            20.0,
+            10.0,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, -40.0, 90.0, 50.0)),
+        )
+        .unwrap(),
+    );
+    let tube = [BoxSide::VMin, BoxSide::VMax];
+    let once = torus
+        .extended_sides_apart(&kk, None, &tube, Continuity::Natural, 14.0, NotExact::Named)
+        .unwrap()
+        .surface;
+    let round = [BoxSide::UMin, BoxSide::UMax];
+    let e = once
+        .extended_sides_apart(
+            &kk,
+            None,
+            &round,
+            Continuity::Natural,
+            42.0,
+            NotExact::Named,
+        )
+        .unwrap();
+    let box_uv = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    let turn = (0.4999 * 270.0_f64).to_radians();
+    for (side, end) in round.into_iter().zip([-turn, 0.5 * PI + turn]) {
+        for t in [0.0, 0.3, 1.0] {
+            let p = e
+                .surface
+                .evaluate_point(&kk, side.point(&box_uv, t))
+                .unwrap();
+            let rho = det::hypot(p.x, p.y);
+            let off = det::hypot(rho - 20.0, p.z) - 10.0;
+            assert!(off.abs() < 1e-9, "{side:?} {t}: {off} off the torus");
+            let away = p - Vec3::new(rho * det::cos(end), rho * det::sin(end), p.z);
+            assert!(away.length() < 1e-8, "{side:?} {t}: {p:?}");
+        }
+    }
+}
+
+/// The torus of radii 20 and 10 over a quarter turn round its axis and from -40 to 50 degrees of its
+/// tube, one arc about 5 degrees.
+fn torus_of_one_arc(kk: &Kernel) -> Surface {
+    use crate::surface::torus::{Torus, TorusOptions};
+    Surface::from(
+        Torus::create_canonical(
+            kk,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            20.0,
+            10.0,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, -40.0, 90.0, 50.0)),
+        )
+        .unwrap(),
+    )
+}
+
+/// How far a side of a torus carried on round its tube before still goes with its ends apart. The one
+/// arc of [`torus_of_one_arc`] runs to infinity opposite its middle, at 185 (or -175) degrees, also
+/// once it was carried on.
+/// - The high side carried on 12 (68.7549 degrees, to 118.7549) leaves 201.2451 open. Asked 36 again
+///   (206 degrees) it has 66.2451 left on its arc, and goes nine tenths of that, 59.6206 degrees or
+///   10.405755; the low side goes 0.4999 of what is open, 100.6024 degrees or 17.558431.
+/// - The low side asked 36 goes nine tenths of 135 degrees at first, 121.5 or 21.205750, and then of
+///   the 13.5 left: 12.15 degrees or 2.120575. The high side goes 0.4999 of the 148.5 open, 74.2352
+///   degrees or 12.956478.
+#[test]
+fn a_torus_carried_on_again_stops_short_of_where_its_first_arc_ends() {
+    let kk = k();
+    let on = |s: &Surface, sides: &[BoxSide], by: f64| {
+        s.extended_sides_apart(&kk, None, sides, Continuity::Natural, by, NotExact::Named)
+            .unwrap()
+    };
+    let along = |e: &ExtendedSides, i: usize| match e.sides[i] {
+        SideExtension::Extended(a) | SideExtension::UpToLimit(a) => a.enclosure.mid(),
+        other => panic!("{i}: {other:?}"),
+    };
+    let (low, high) = (BoxSide::VMin, BoxSide::VMax);
+    let s = torus_of_one_arc(&kk);
+    let left = 0.75 * PI - 1.2;
+    let once = on(&s, &[high], 12.0);
+    let again = on(&once.surface, &[low, high], 36.0);
+    let wide = 0.4999 * (1.5 * PI - 1.2);
+    for (i, want) in [(2, 10.0 * wide), (3, 9.0 * left)] {
+        assert!((along(&again, i) - want).abs() < 1e-8, "{i}: {want}");
+    }
+    let once = on(&s, &[low], 36.0);
+    assert!((along(&once, 2) - 9.0 * 0.75 * PI).abs() < 1e-8);
+    let again = on(&once.surface, &[low, high], 36.0);
+    for (i, want) in [(2, 0.9 * 0.75 * PI), (3, 4.999 * 0.825 * PI)] {
+        assert!((along(&again, i) - want).abs() < 1e-8, "{i}: {want}");
+    }
+}
+
+/// A side round the tube of a torus an earlier step carried on, moved by just the distance: the high
+/// side of [`torus_of_one_arc`] was carried on 2 (0.2 of a radian), which leaves `3 PI / 2 - 0.2` open.
+/// Moved 6, and 25, which is 143.2 degrees and past where the one arc of the source ends (135 degrees
+/// past the low side, 123.5 past the high one), every point of the new side is on the torus that much
+/// farther round the tube, the surface's first derivatives go on across the old side, and it can be
+/// carried on again. All of what is open is refused, named.
+#[test]
+fn a_side_round_the_tube_moves_farther_than_its_arc_goes() {
+    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    let kk = k();
+    let s = torus_of_one_arc(&kk)
+        .extended_sides_apart(
+            &kk,
+            None,
+            &[BoxSide::VMax],
+            Continuity::Natural,
+            2.0,
+            NotExact::Named,
+        )
+        .unwrap()
+        .surface;
+    let form = TorusForm::read(&kk, &s).unwrap().expect("a torus");
+    let open = 1.5 * PI - 0.2;
+    assert!((form.tube_open_length() - 10.0 * open).abs() < 1e-8);
+    let was = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    let ends = [
+        (BoxSide::VMin, (-40.0_f64).to_radians(), -1.0),
+        (BoxSide::VMax, 50.0_f64.to_radians() + 0.2, 1.0),
+    ];
+    for (side, from, way) in ends {
+        for by in [6.0, 25.0] {
+            let what = format!("{side:?} {by}");
+            let moved = form
+                .moved_round_the_tube(&kk, &s, side, by)
+                .unwrap()
+                .expect("moved");
+            let now = moved.natural_uv_domain_with_nurb(&kk).unwrap();
+            let (sin, cos) = det::sin_cos(from + way * by / 10.0);
+            for t in [0.0, 0.3, 0.5, 1.0] {
+                let p = moved.evaluate_point(&kk, side.point(&now, t)).unwrap();
+                let rho = det::hypot(p.x, p.y);
+                assert!((rho - 20.0 - 10.0 * cos).abs() < 1e-8, "{what} {t}: {p:?}");
+                assert!((p.z - 10.0 * sin).abs() < 1e-8, "{what} {t}: {p:?}");
+            }
+            for i in 0..=20 {
+                let p = moved
+                    .evaluate_point(&kk, now.evaluate(0.4, f64::from(i) / 20.0))
+                    .unwrap();
+                let off = det::hypot(det::hypot(p.x, p.y) - 20.0, p.z) - 10.0;
+                assert!(off.abs() < 1e-9, "{what}: {off} off the torus");
+            }
+            let at = side.point(&was, 0.4);
+            let across = |v: f64| {
+                let d = moved
+                    .evaluate(&kk, Point2::new(at.x, v), 0, 1, EvaluateFlags::default())
+                    .unwrap();
+                d[0][1]
+            };
+            let (a, b) = (across(at.y - 1e-7), across(at.y + 1e-7));
+            assert!((a - b).length() < 1e-4 * a.length(), "{what}: {a:?} {b:?}");
+            let again = TorusForm::read(&kk, &moved).unwrap().expect("a torus");
+            let left = 10.0 * open - by;
+            assert!((again.tube_open_length() - left).abs() < 1e-8, "{what}");
+        }
+        let refused = form.moved_round_the_tube(&kk, &s, side, 10.0 * open + 0.1);
+        let Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::OverATurn,
+            distance: Some(named),
+            ..
+        }) = refused
+        else {
+            panic!("{side:?}: moved over all that is open");
+        };
+        assert!((named - 10.0 * open).abs() < 1e-8, "{side:?}: {named}");
+    }
+}
+
+/// A torus of radii 20 and 10 over 10 degrees of its tube, one arc, leaves 350 open. The arc's
+/// parameters run to infinity opposite its middle, 175 degrees past either end, which is half of what
+/// is open too. Asked 40 along the tube (229.2 degrees) with its ends apart, each side runs on for nine
+/// tenths of that, 157.5 degrees or 27.488936, and says so: from -162.5 to 162.5 degrees. Asked 24
+/// (137.5 degrees), for all of the 24.
+#[test]
+fn a_torus_with_a_short_tube_runs_on_well_short_of_where_its_parameters_end() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let torus = Surface::from(
+        Torus::create_canonical(
+            &kk,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            20.0,
+            10.0,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, -5.0, 90.0, 5.0)),
+        )
+        .unwrap(),
+    );
+    for (asked, along) in [(40.0, 27.488_935_718_910_7), (24.0, 24.0)] {
+        let sides = [BoxSide::VMin, BoxSide::VMax];
+        let e = torus
+            .extended_sides_apart(
+                &kk,
+                None,
+                &sides,
+                Continuity::Natural,
+                asked,
+                NotExact::Named,
+            )
+            .unwrap();
+        for done in [e.sides[2], e.sides[3]] {
+            let (a, capped) = match done {
+                SideExtension::Extended(a) => (a, false),
+                SideExtension::UpToLimit(a) => (a, true),
+                other => panic!("{other:?}"),
+            };
+            assert!((a.enclosure.mid() - along).abs() < 1e-9, "{asked}: {a:?}");
+            assert_eq!(capped, along < asked, "{asked}");
+        }
+        let whole = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+        let end = 5.0_f64.to_radians() + along / 10.0;
+        for (v, tube) in [(0.0, -end), (1.0, end)] {
+            let p = e
+                .surface
+                .evaluate_point(&kk, whole.evaluate(0.3, v))
+                .unwrap();
+            let (sin, cos) = det::sin_cos(tube);
+            let out = (p.x * p.x + p.y * p.y).sqrt() - 20.0 - 10.0 * cos;
+            assert!(out.abs() < 1e-9, "{asked}: {p:?}");
+            assert!((p.z - 10.0 * sin).abs() < 1e-9, "{asked}: {p:?}");
+        }
+    }
+}
+
 /// A quarter-round torus extended `Continuity::Natural` past its single quadratic arc's
 /// 3*pi/4 asymptote refuses cleanly with `ExtendRefusal::NotExact` naming a reachable length,
 /// never merging source knots or triggering a port invariant (#32441).

@@ -3250,6 +3250,24 @@ fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
     }
 }
 
+/// An extension saved by 0.75.0 with a pick at a corner: the window shows the picks where 0.75.0 took them,
+/// so OK without a change keeps the area it saved. (0.76.0's picks, at the edges' middles, are refused.)
+#[test]
+fn surface_extend_editor_keeps_the_picks_0_75_0_saved() {
+    let mut h = Harness::new();
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/surface-extend-picks-0.75.0.sc");
+    h.app.run("doc.open", json!({"path": file})).unwrap();
+    let id = h.app.session.doc.find_feature("Grow Trap").unwrap().id;
+    h.app.edit_feature(id);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("edit extend: {e}"));
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (name, sent) in commands {
+        h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+    }
+    let shown = h.app.run("inspect.measure", json!({"bodies": ["Trap"]})).unwrap()["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!((shown - 400.171_371_719_619).abs() < 1e-6, "{shown}");
+}
+
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world
 /// frame as its fixed neutral plane, so OK without a change keeps the faces and areas.
 #[test]

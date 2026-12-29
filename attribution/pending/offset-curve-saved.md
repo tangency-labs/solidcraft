@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/offset-curve-knot-line-0.75.0.sc` | SolidCraft | made for the test, not from anyone's model: a lofted wall with a curve offset along it and an inset, saved with SolidCraft 0.75.0 | MIT OR Apache-2.0 |

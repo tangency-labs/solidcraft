@@ -112,9 +112,11 @@ use crate::offset::construction::bernstein::{Bernstein2, Binomials, MAX_DEGREE};
 use crate::query::distance_bound::{BezierPatches, Piece};
 use crate::surface::surface::Surface;
 
+mod along;
 mod bends;
 
-pub use bends::{leaves, turns_within, Beside};
+pub use along::runs_along;
+pub use bends::{keeps_off, leaves, turns_within, Beside};
 
 const OP: &str = "nurbs::certificate";
 

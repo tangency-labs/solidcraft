@@ -366,6 +366,27 @@ mod tests {
         );
     }
 
+    /// An extension made as releases to 0.75.0 made it says so, for a replay to make it so too; any other
+    /// has nothing of it.
+    #[test]
+    fn an_extension_records_the_rule_it_was_made_by() {
+        use crate::trim::{Continuation, Keeping, Measure};
+        let at = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let lines: Vec<_> = (0..4).map(|i| Curve::Line { start: at[i], end: at[(i + 1) % 4] }).collect();
+        let sheet = Brep::planar_faces(&lines).unwrap();
+        for only in [false, true] {
+            let keep = Keeping { geodesics_only: only, ..Keeping::default() };
+            let run = Run::new();
+            run.within(|| sheet.extend_sheet_keeping([10.0, 5.0, 0.0], keep, 1e-3, 2.0, Continuation::Natural, Measure::AllAlong)).unwrap();
+            let events = run.take();
+            let params = events.iter().find_map(|e| match e {
+                Event::Call { op: "extend_sheet", params, .. } => Some(params),
+                _ => None,
+            });
+            assert_eq!(params.unwrap().get("geodesics_only"), only.then_some(&json!(true)));
+        }
+    }
+
     /// Two runs traced side by side on two threads keep their own events: each has its own
     /// fillet, never the other's, and a thread with no run over it traces nothing.
     #[test]

@@ -64,10 +64,7 @@ pub(super) fn bspline(curve: &Curve) -> Option<BSplineCurve> {
 /// # Errors
 ///
 /// [`SolidError::Unported`] from `MakeNurb`.
-pub(in crate::primitive::primitive_creation) fn bspline_with_nurb(
-    kernel: &Kernel,
-    curve: &Curve,
-) -> Result<Option<BSplineCurve>> {
+pub(crate) fn bspline_with_nurb(kernel: &Kernel, curve: &Curve) -> Result<Option<BSplineCurve>> {
     let Some(base) = bspline(curve) else {
         return Ok(None);
     };

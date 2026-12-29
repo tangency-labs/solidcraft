@@ -2,7 +2,9 @@
 //! cylinder (the circles above and below it), the equator of a sphere (the latitudes `d / R`
 //! from it); the parameter box left; the inputs refused. One geodesic from a point (a helix, a ruling
 //! stopped at the box, one along its side) and one station's end with its carried tangent; an
-//! offset whose ends lie on the box's sides.
+//! offset whose ends lie on the box's sides. Geodesics from a knot line and from a rounding
+//! either side of one, on a flat sheet with an uneven parametrisation (a straight line) and round
+//! a cylinder's joints (a helix).
 
 use super::*;
 use crate::math::det;
@@ -71,6 +73,7 @@ fn a_line_on_a_plane_offsets_to_the_parallel_line() {
             3.0,
             side,
             1e-6,
+            KnotLines::Met,
         )
         .unwrap();
         assert!(o.worst <= 1e-6, "{o:?}");
@@ -117,6 +120,7 @@ fn a_circle_round_a_cylinder_offsets_to_the_circles_above_and_below() {
             2.0,
             side,
             1e-5,
+            KnotLines::Met,
         )
         .unwrap();
         for p in along(&k, &o.curve) {
@@ -154,6 +158,7 @@ fn the_equator_of_a_sphere_offsets_to_the_latitudes_d_over_r_from_it() {
             3.0,
             side,
             1e-5,
+            KnotLines::Met,
         )
         .unwrap();
         for p in along(&k, &o.curve) {
@@ -182,14 +187,36 @@ fn an_offset_past_the_curves_radius_folds_and_is_refused() {
     let inward = [Side::Left, Side::Right]
         .into_iter()
         .find(|side| {
-            geodesic_offset(&k, &s, &dom, &circle, &ivl, 3.0, *side, 1e-5).is_ok_and(|o| {
+            geodesic_offset(
+                &k,
+                &s,
+                &dom,
+                &circle,
+                &ivl,
+                3.0,
+                *side,
+                1e-5,
+                KnotLines::Met,
+            )
+            .is_ok_and(|o| {
                 along(&k, &o.curve)
                     .iter()
                     .all(|p| (det::hypot(p.x - 10.0, p.y - 5.0) - 1.0).abs() < 1e-4)
             })
         })
         .expect("one side runs inward");
-    let e = geodesic_offset(&k, &s, &dom, &circle, &ivl, 6.0, inward, 1e-5).unwrap_err();
+    let e = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &circle,
+        &ivl,
+        6.0,
+        inward,
+        1e-5,
+        KnotLines::Met,
+    )
+    .unwrap_err();
     assert!(e.to_string().contains("folds over itself"), "{e}");
     // told by its kind, for an extension that names it too long
     assert!(matches!(e, GeodesicError::Overrun(Overrun::Folds)), "{e:?}");
@@ -224,7 +251,7 @@ fn a_helix_round_a_cylinder_offsets_to_the_far_side_without_folding() {
     // The side going down leaves the wall below z = 0; the side going up is the closed form.
     let both: Vec<_> = [Side::Left, Side::Right]
         .into_iter()
-        .map(|side| geodesic_offset(&k, &s, &dom, &helix, &ivl, d, side, 1e-5))
+        .map(|side| geodesic_offset(&k, &s, &dom, &helix, &ivl, d, side, 1e-5, KnotLines::Met))
         .collect();
     let up: Vec<&GeodesicOffset> = both.iter().filter_map(|r| r.as_ref().ok()).collect();
     assert_eq!(up.len(), 1, "{both:?}");
@@ -277,7 +304,19 @@ fn a_geodesic_from_the_seam_reads_the_spans_across_it() {
     };
     let offsets: Vec<GeodesicOffset> = [Side::Left, Side::Right]
         .into_iter()
-        .map(|side| geodesic_offset(&k, &s, &dom, &helix, &ivl, 0.2 * 5f64.sqrt(), side, 1e-5))
+        .map(|side| {
+            geodesic_offset(
+                &k,
+                &s,
+                &dom,
+                &helix,
+                &ivl,
+                0.2 * 5f64.sqrt(),
+                side,
+                1e-5,
+                KnotLines::Met,
+            )
+        })
         .collect::<Result<_>>()
         .unwrap();
     let back = offsets.iter().filter(|o| fits(o, tau - 0.7, -1.5)).count();
@@ -288,6 +327,19 @@ fn a_geodesic_from_the_seam_reads_the_spans_across_it() {
     for o in &offsets {
         assert!(o.stations == 17 && o.worst <= 1e-5, "{o:?}");
     }
+}
+
+/// Where a step's way first meets a knot line ([`knot_ahead`]) that is not the one it starts on:
+/// every line but those within [`rounding`] of `x0`, however small a part of the way off.
+fn knot_on_way(
+    x0: f64,
+    x1: f64,
+    reach: f64,
+    knots: &[f64],
+    period: f64,
+) -> Result<Option<(f64, f64)>> {
+    let apart = (0.0, rounding(x0, knots, period));
+    knot_ahead(x0, x1, reach, apart, knots, period)
 }
 
 /// A knot's periodic copies are taken from `x0` on in the direction of travel: from 0 toward
@@ -351,7 +403,18 @@ fn an_offset_winding_too_often_round_a_cylinder_is_refused() {
     });
     let up = through(5, |t| Vec3::new(0.0, 5.0, 2.0 + 6.0 * t));
     let ivl = up.natural_interval();
-    let o = geodesic_offset(&k, &s, &dom, &up, &ivl, 2.0, Side::Left, 1e-5).unwrap();
+    let o = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &up,
+        &ivl,
+        2.0,
+        Side::Left,
+        1e-5,
+        KnotLines::Met,
+    )
+    .unwrap();
     for p in along(&k, &o.curve) {
         let turn = (det::atan2(p.y, p.x) - std::f64::consts::FRAC_PI_2).abs();
         assert!(
@@ -359,7 +422,18 @@ fn an_offset_winding_too_often_round_a_cylinder_is_refused() {
             "{p:?}"
         );
     }
-    let e = geodesic_offset(&k, &s, &dom, &up, &ivl, 1e20, Side::Left, 1e-5).unwrap_err();
+    let e = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &up,
+        &ivl,
+        1e20,
+        Side::Left,
+        1e-5,
+        KnotLines::Met,
+    )
+    .unwrap_err();
     assert!(
         e.to_string().contains("winding more than 2^20 times"),
         "{e}"
@@ -382,6 +456,7 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         3.0,
         Side::Left,
         1e-6,
+        KnotLines::Met,
     );
     let right = geodesic_offset(
         &k,
@@ -392,6 +467,7 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         3.0,
         Side::Right,
         1e-6,
+        KnotLines::Met,
     );
     assert!(
         matches!(
@@ -419,14 +495,25 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
                 &line.natural_interval(),
                 d,
                 Side::Left,
-                tol
+                tol,
+                KnotLines::Met
             ),
             Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
         ));
     }
     let point = Extent1d::from_value(0.5);
     assert!(matches!(
-        geodesic_offset(&k, &s, &dom, &line, &point, 1.0, Side::Left, 1e-6),
+        geodesic_offset(
+            &k,
+            &s,
+            &dom,
+            &line,
+            &point,
+            1.0,
+            Side::Left,
+            1e-6,
+            KnotLines::Met
+        ),
         Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
     ));
     let refused = geodesic_offset(
@@ -438,6 +525,7 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         -1.0,
         Side::Left,
         1e-6,
+        KnotLines::Met,
     )
     .unwrap_err();
     assert!(
@@ -516,6 +604,7 @@ fn a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box() {
         Vec3::new(0.0, ca, sa),
         8.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     assert!(g.worst <= 1e-7, "{}", g.worst);
@@ -539,6 +628,7 @@ fn a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box() {
         Vec3::new(0.0, 0.0, 1.0),
         20.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = up.curve.natural_interval();
@@ -565,7 +655,8 @@ fn a_geodesic_end_is_the_ruling_end_and_carries_the_tangent() {
             let t = ivl.evaluate(f);
             let on = round.evaluate_point(&k, t).unwrap();
             let th = det::atan2(on.y, on.x);
-            let (p, carried) = geodesic_end(&k, &s, &dom, &round, t, 2.0, side, 1e-7).unwrap();
+            let (p, carried) =
+                geodesic_end(&k, &s, &dom, &round, t, 2.0, side, 1e-7, KnotLines::Met).unwrap();
             assert!((det::hypot(p.x - on.x, p.y - on.y)) <= 1e-7, "{p:?}");
             assert!(((p.z - 5.0).abs() - 2.0).abs() <= 1e-7, "{p:?}");
             let want = Vec3::new(-det::sin(th), det::cos(th), 0.0);
@@ -591,6 +682,7 @@ fn a_geodesic_shorter_than_its_settling_runs_its_length() {
         Vec3::new(0.0, 0.0, 1.0),
         0.001,
         0.02,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -614,6 +706,7 @@ fn a_geodesic_a_sliver_from_the_box_stops_at_its_side() {
         Vec3::new(0.0, 0.0, 1.0),
         100_000.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -642,6 +735,7 @@ fn a_side_within_the_margin_comes_before_a_knot_beyond_it() {
         Vec3::new(-sn, c, 1.0),
         100_000.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -672,6 +766,7 @@ fn the_march_polls_cancellation_and_fuel() {
             Vec3::new(0.0, det::cos(a), det::sin(a)),
             8.0,
             1e-7,
+            KnotLines::Met,
         )
     };
     let count = CancelToken::after_polls(u64::MAX);
@@ -708,6 +803,7 @@ fn a_sliver_of_a_huge_length_still_stops_at_the_side() {
         Vec3::new(0.0, 0.0, 1.0),
         1e12,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -738,6 +834,7 @@ fn an_offset_whose_ends_lie_on_the_box_sides_is_not_stopped_there() {
             3.0,
             side,
             1e-6,
+            KnotLines::Met,
         )
         .unwrap_or_else(|e| panic!("{side:?}: {e:?}"));
         let pts = along(&k, &o.curve);
@@ -766,6 +863,7 @@ fn a_geodesic_along_a_side_of_the_box_runs_its_length() {
         Vec3::new(0.0, 1.0, -1e-10),
         8.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let ivl = g.curve.natural_interval();
@@ -791,8 +889,17 @@ fn a_geodesic_drifting_off_a_side_within_the_settling_is_held_on_it() {
     let b = create_plane(&mut k, Point3::ZERO, 10.0, 10.0).unwrap();
     let (s, dom) = face_of(&b, |_, _| true);
     let from = Vec3::new(5.0, 0.0, 0.0);
-    let g = geodesic_from(&k, &s, &dom, from, Vec3::new(1.0, -0.01, 0.0), 1.0, 0.2)
-        .unwrap_or_else(|e| panic!("{e:?}"));
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        from,
+        Vec3::new(1.0, -0.01, 0.0),
+        1.0,
+        0.2,
+        KnotLines::Met,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
     let ivl = g.curve.natural_interval();
     assert!((ivl.max() - 1.0).abs() <= 1e-12, "{ivl:?}");
     let speed = 1.0 / 1.0001f64.sqrt();
@@ -802,7 +909,16 @@ fn a_geodesic_drifting_off_a_side_within_the_settling_is_held_on_it() {
         let want = Vec3::new(5.0 + speed * at, 0.0, 0.0);
         assert!(p.distance(want) <= 1e-9, "{at}: {p:?} vs {want:?}");
     }
-    let out = geodesic_from(&k, &s, &dom, from, Vec3::new(1.0, -1.0, 0.0), 1.0, 0.2);
+    let out = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        from,
+        Vec3::new(1.0, -1.0, 0.0),
+        1.0,
+        0.2,
+        KnotLines::Met,
+    );
     assert!(
         matches!(&out, Err(GeodesicError::Kernel(e @ SolidError::InvalidInput { .. })) if format!("{e:?}").contains("at its start")),
         "{out:?}"
@@ -843,6 +959,409 @@ fn the_quarter_points_read_a_bulge_the_middles_miss() {
     assert!((gap - 0.01).abs() <= 1e-12, "{gap}");
 }
 
+/// A bicubic sheet lying in the plane z = 0, about 40 by 20, whose parametrisation is not flat:
+/// one parameter over [0, 1] along it, the other over [0, 2] across it with a knot line at 1,
+/// `times` over (1 to 3: at 2 the second derivatives jump there, at 1 the third; at 3 the net
+/// is even beside the line, so the first derivatives still agree and the second jump). The
+/// point at `(i, j)` along and across is `(x_i + s_j, y_j)`: `x` uneven, and `s` skews the lines
+/// across, so the geodesic equation's two rows mix. With `weighted`, weights apart along and
+/// across. `turned` swaps u and v. Every geodesic of a flat sheet is a straight line, whatever
+/// its parametrisation.
+fn flat_sheet(times: usize, weighted: bool, turned: bool) -> Surface {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let mut across = vec![0.0; 4];
+    across.extend(vec![1.0; times]);
+    across.extend([2.0; 4]);
+    let along = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let last = across.len() - 5;
+    // the points across, off their even places next to either end only
+    let off = |j: usize, second: f64, next_to_last: f64| {
+        if j == 1 {
+            second
+        } else if j == last - 1 {
+            next_to_last
+        } else {
+            0.0
+        }
+    };
+    let xs = [(0.0, 1.0), (8.0, 1.3), (30.0, 0.8), (40.0, 1.0)];
+    let point = |i: usize, j: usize| {
+        let g = (across[j + 1] + across[j + 2] + across[j + 3]) / 3.0;
+        let (x, wx) = xs[i];
+        let w = if weighted {
+            wx * (1.0 + off(j, 0.4, 0.4))
+        } else {
+            1.0
+        };
+        let (x, y) = (x + 3.0 * g + off(j, 1.0, 2.0), 10.0 * g + off(j, 1.5, -1.0));
+        CPoint::new(w * x, w * y, 0.0, w)
+    };
+    let (n, m) = (xs.len() - 1, last);
+    let s = if turned {
+        let pw: Vec<Vec<CPoint>> = (0..=m)
+            .map(|j| (0..=n).map(|i| point(i, j)).collect())
+            .collect();
+        BSplineSurface::from_data(m, n, 3, 3, across.len() - 1, 7, &pw, &across, &along)
+    } else {
+        let pw: Vec<Vec<CPoint>> = (0..=n)
+            .map(|i| (0..=m).map(|j| point(i, j)).collect())
+            .collect();
+        BSplineSurface::from_data(n, m, 3, 3, 7, across.len() - 1, &pw, &along, &across)
+    };
+    Surface::from(s.unwrap())
+}
+
+/// #37096: a geodesic that starts on a knot line, or a few roundings either side of it, and runs
+/// along it, or leaves it or crosses it at a shallow angle. On a flat sheet it is the straight
+/// line from its start along its direction ([`flat_sheet`]), 12 long, for a knot of each
+/// multiplicity, plain and weighted, the line across u and across v, both ways along it. The
+/// rule at 64 steps lies within 1e-8 of it (its fourth-order error there is 5e-9). Before, a
+/// start the wrong side of the line by a rounding crossed it at a rate of a rounding too, and
+/// Newton's correction (gap over rate) took all that was left of the 12 in one step.
+#[test]
+fn a_geodesic_along_a_knot_line_from_a_rounding_off_it_is_straight() {
+    let k = Kernel::default();
+    let e = f64::EPSILON;
+    let offs = [
+        0.0,
+        e,
+        2.0 * e,
+        -0.5 * e,
+        -3.0 * e,
+        20.0 * e,
+        1e-12,
+        -1e-12,
+        1e-10,
+    ];
+    let tilts = [0.0, 1e-15, 1e-9, 1e-6, 0.1, -1e-15, -1e-9, -1e-6, -0.1];
+    for times in 1..=3 {
+        for (weighted, turned) in [(false, false), (false, true), (true, false), (true, true)] {
+            let s = flat_sheet(times, weighted, turned);
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let shoot = Shoot::new(&k, &s, &dom, None, 12.0, Side::Left, 1e-7).unwrap();
+            for off in offs {
+                for tilt in tilts {
+                    for way in [1.0, -1.0] {
+                        let (along, across) = (0.5 - 0.25 * way, 1.0 + off);
+                        let uv = if turned {
+                            Point2::new(across, along)
+                        } else {
+                            Point2::new(along, across)
+                        };
+                        let d = shoot.derivs(uv, (0.0, 0.0)).unwrap();
+                        let w = Vec3::new(way * det::cos(tilt), det::sin(tilt), 0.0);
+                        let (a, b) = Shoot::parameter_direction(&d, w).unwrap();
+                        let (end, _, stopped) =
+                            shoot.integrate_over([uv.x, uv.y, a, b], 64, 12.0).unwrap();
+                        let p = shoot.derivs(end, (0.0, 0.0)).unwrap().p;
+                        let gap = p.distance(d.p + w * 12.0);
+                        assert!(
+                            gap <= 1e-8 && stopped.is_none(),
+                            "{times} times, weighted {weighted}, turned {turned}, {off:e} off, tilt {tilt:e}, way {way}: {gap:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #37079: a geodesic that starts a rounding before a joint of a rational circle and crosses it.
+/// Round the cylinder of radius 5, from every joint of its circle, the seam's two ends included,
+/// and up to 1e-12 either side, at 30 degrees up and both ways round: 4 long it is the helix
+/// turning `4 cos 30 / 5` and rising `4 sin 30`. The rule at 64 steps lies within 1e-8 of it, as
+/// from the joint itself. Before, the first step read the arc behind the joint, whose second
+/// derivatives differ, and the end moved in proportion to that step only.
+#[test]
+fn a_geodesic_from_a_rounding_before_a_joint_reads_the_arc_it_runs_into() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let shoot = Shoot::new(&k, &s, &dom, None, 4.0, Side::Left, 1e-7).unwrap();
+    let round = dom.u_interval();
+    let middle = dom.v_interval().evaluate(0.5);
+    let rounds = f64::EPSILON * round.max().abs().max(round.min().abs());
+    let slope = std::f64::consts::FRAC_PI_6;
+    let (turn, rise) = (4.0 * det::cos(slope) / 5.0, 4.0 * det::sin(slope));
+    let mut from = 0;
+    for &joint in &shoot.knots.0 {
+        for off in [
+            0.0,
+            0.5 * rounds,
+            rounds,
+            3.0 * rounds,
+            1e-12 * round.length(),
+        ] {
+            for u in [joint - off, joint + off] {
+                if u < round.min() || u > round.max() {
+                    continue;
+                }
+                let uv = Point2::new(u, middle);
+                let d = shoot.derivs(uv, (0.0, 0.0)).unwrap();
+                let (c, sn) = (d.p.x / 5.0, d.p.y / 5.0);
+                for way in [1.0, -1.0] {
+                    let w = Vec3::new(
+                        -way * det::cos(slope) * sn,
+                        way * det::cos(slope) * c,
+                        det::sin(slope),
+                    );
+                    let (a, b) = Shoot::parameter_direction(&d, w).unwrap();
+                    let (end, _, stopped) =
+                        shoot.integrate_over([u, middle, a, b], 64, 4.0).unwrap();
+                    let p = shoot.derivs(end, (0.0, 0.0)).unwrap().p;
+                    let (tc, ts) = (det::cos(turn), way * det::sin(turn));
+                    let want = Vec3::new(
+                        5.0 * (c * tc - sn * ts),
+                        5.0 * (sn * tc + c * ts),
+                        d.p.z + rise,
+                    );
+                    let gap = p.distance(want);
+                    assert!(
+                        gap <= 1e-8 && stopped.is_none(),
+                        "joint {joint}, u {u:e}, way {way}: {gap:e}"
+                    );
+                    from += 1;
+                }
+            }
+        }
+    }
+    // a full circle has at least two arcs: the seam's two ends (6 starts each, both ways), and a
+    // joint inside (10)
+    assert!(from >= 44, "{from}");
+}
+
+/// A parameter within its own rounding of a knot line it moves towards is put on the line, and
+/// only then: not one moving away, nor one resting, nor one 16 roundings off. Beside the knot at
+/// 0, where numbers lie closer, the rounding is still that of the largest knot, 2. On a periodic
+/// parameter the line is the knot's nearest copy, and where the seam's two ends name one line a
+/// rounding apart, the farther on of the two.
+#[test]
+fn a_parameter_a_rounding_before_a_knot_is_on_it() {
+    let e = f64::EPSILON;
+    let knots = [0.0, 1.0, 2.0];
+    for (x, rate, want) in [
+        (1.0 + e, -1.0, 1.0),
+        (1.0 + 8.0 * e, -1e-18, 1.0),
+        (1.0 - 0.5 * e, 1e-18, 1.0),
+        (1.0 + e, 1.0, 1.0 + e),
+        (1.0 + e, 0.0, 1.0 + e),
+        (1.0 + 16.0 * e, -1.0, 1.0 + 16.0 * e),
+        (1e-17, -1.0, 0.0),
+        (1.0, 1.0, 1.0),
+        (0.5, 1.0, 0.5),
+    ] {
+        assert_eq!(onto_line(x, rate, &knots, 0.0), want, "{x:e} at {rate:e}");
+    }
+    assert!(onto_line(f64::NEG_INFINITY, 1.0, &knots, 0.0).is_infinite());
+    let ring = [0.0, 0.25, 1.0];
+    assert_eq!(onto_line(1.0 - 0.5 * e, 1.0, &ring, 1.0), 1.0);
+    assert_eq!(onto_line(3.25 + 2.0 * e, -1.0, &ring, 1.0), 3.25);
+    assert_eq!(onto_line(-e, 1.0, &ring, 1.0), 0.0);
+}
+
+/// A knot far off does not make the spans near a parameter a rounding wide. Four roundings of
+/// 1e16 are 8.9: by them 0.5 would be on the line at 2, and no line between would be met. It is on
+/// neither line beside it and meets the one at 1, half its way on; a rounding before that line it is
+/// on it as ever.
+#[test]
+fn a_distant_knot_does_not_put_a_parameter_on_a_line_a_span_away() {
+    let e = f64::EPSILON;
+    let knots = [0.0, 1.0, 2.0, 1e16];
+    for (x, rate, want) in [
+        (0.5, 1.0, 0.5),
+        (0.5, -1.0, 0.5),
+        (1.0 - 0.5 * e, 1.0, 1.0),
+        (1.0 + 2.0 * e, -1.0, 1.0),
+    ] {
+        assert_eq!(onto_line(x, rate, &knots, 0.0), want, "{x:e} at {rate:e}");
+    }
+    let (f, at) = knot_on_way(0.5, 1.5, 1.0, &knots, 0.0).unwrap().unwrap();
+    assert!(at == 1.0 && (f - 0.5).abs() <= 1e-9, "{f} {at}");
+}
+
+/// Nor where the parameter is on a line itself, beside the long span: at 2, or a hair past it, it
+/// stays there moving back, and meets the line at 1 half its way back to 0. So at an end of the
+/// knots, 0 or 1e16 the other way round, moving in.
+#[test]
+fn a_distant_knot_does_not_move_a_parameter_off_the_line_it_is_on() {
+    let e = f64::EPSILON;
+    let up = [0.0, 1.0, 2.0, 1e16];
+    let down = [-1e16, -2.0, -1.0, 0.0];
+    for (knots, sign) in [(&up, 1.0), (&down, -1.0)] {
+        for (x, rate, want) in [
+            (2.0, -1.0, 2.0),
+            (2.0, 1.0, 2.0),
+            (2.0 + 2.0 * e, -1.0, 2.0),
+            (2.5, -1.0, 2.5),
+            (1.0, -1.0, 1.0),
+            (1.0, 1.0, 1.0),
+            (0.0, 1.0, 0.0),
+        ] {
+            let got = onto_line(sign * x, sign * rate, knots, 0.0);
+            assert_eq!(got, sign * want, "{x:e} at {rate:e}, {sign}");
+        }
+        for (from, to, line) in [(2.0, 0.0, 1.0), (0.0, 2.0, 1.0)] {
+            let (f, at) = knot_on_way(sign * from, sign * to, 1.0, knots, 0.0)
+                .unwrap()
+                .unwrap();
+            assert!(at == sign * line && f == 0.5, "{from} to {to}: {f} {at}");
+        }
+    }
+}
+
+/// The line a step starts on, or a rounding off, is not on its way, so a step along it is not
+/// cut there: from 2 roundings past 1 to 2 before it, the way's middle was a crossing. A line
+/// more than a rounding off is met however small a part of the way off it lies: 1e-12 of a step.
+#[test]
+fn a_line_a_step_starts_on_is_not_on_its_way() {
+    let e = f64::EPSILON;
+    let knots = [0.0, 1.0, 2.0];
+    let way = |x0: f64, x1: f64| knot_on_way(x0, x1, 1.0, &knots, 0.0).unwrap();
+    assert_eq!(way(1.0 + 2.0 * e, 1.0 - 2.0 * e), None);
+    assert_eq!(way(1.0, 1.5), None);
+    assert_eq!(way(1.0 + 2.0 * e, -1.0).map(|(_, at)| at), Some(0.0));
+    let (f, at) = way(0.5 - 1e-12, 1.5).unwrap();
+    assert!(at == 1.0 && (f - 0.5).abs() <= 1e-9, "{f}");
+    let (f, at) = way(1.0 - 1e-12, 2.0).unwrap();
+    assert!(at == 1.0 && f > 0.0 && f <= 2e-12, "{f:e}");
+}
+
+/// Where a step meets a line is looked for within the length given, whatever the state says of
+/// its rate. A state 1 short of the line at 0 closing on it evenly, there at 0.3, that reports a
+/// rate of 1e-18 (or none, or away) is found there, no length past the step's 0.5 tried; one that
+/// reports its true rate in one correction. One that comes within 0.1 of a line past the step's
+/// end and turns back does not meet it.
+#[test]
+fn a_step_meets_a_line_within_its_own_length() {
+    let line = Line {
+        axis: 1,
+        from: -1.0,
+        at: 0.0,
+        same: 1e-15,
+    };
+    for rate in [1.0 / 0.3, 1e-18, 0.0, -1.0, f64::NAN] {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let step = |cut: f64| -> Result<Option<[f64; 4]>> {
+            tried.borrow_mut().push(cut);
+            Ok(Some([7.0, cut / 0.3 - 1.0, 0.0, rate]))
+        };
+        let (cut, end) = meets(step, line, 0.1, 0.5, false).unwrap().unwrap();
+        assert!((cut - 0.3).abs() <= 1e-15, "{rate}: {cut}");
+        assert!(end[1].abs() <= 1e-15, "{rate}: {end:?}");
+        let tried = tried.into_inner();
+        assert!(tried.iter().all(|c| (0.0..=0.5).contains(c)), "{tried:?}");
+        if rate > 1.0 {
+            assert!(tried.len() <= 3, "{tried:?}");
+        }
+    }
+    // -0.1 - (cut - 1.2)^2: nearest at 1.2, still 0.1 short
+    let turns = |cut: f64| -> Result<Option<[f64; 4]>> {
+        let to = cut - 1.2;
+        Ok(Some([7.0, -0.1 - to * to, 0.0, -2.0 * to]))
+    };
+    assert!(meets(turns, line, 1.1, 1.5, true).unwrap().is_none());
+    // a stage out of the box on the way: not met either
+    assert!(meets(|_| Ok(None), line, 1.1, 1.5, true).unwrap().is_none());
+}
+
+/// A fit whose middles agree with the truth is not done while its quarter points do not: the truth
+/// `(t, 0.001 sin 32 pi t, 0)` on [0, 1]. Through 17 stations (every 1/16) the fit is the straight
+/// line, and the middles (odd 32nds) lie on it too, as the sine is zero at every 32nd; the quarter
+/// points (odd 64ths) are 0.001 off it, 100 tolerances. Read at the middles it is done; read at the
+/// quarter points too it gets stations until both are within the tolerance, and so is every point
+/// between.
+#[test]
+fn a_fit_right_only_at_its_middles_gets_more_stations() {
+    let k = Kernel::default();
+    let unit = Extent1d::from_raw(0.0, 1.0);
+    let at = |t: f64| Point3::new(t, 0.001 * det::sin(32.0 * std::f64::consts::PI * t), 0.0);
+    let stations = |count: usize| -> Result<(Vec<f64>, Vec<Point3>)> {
+        let params = station_params(&unit, count);
+        let points = params.iter().map(|&t| at(t)).collect();
+        Ok((params, points))
+    };
+    let first = station_params(&unit, FIRST_STATIONS);
+    let quarter = first[0] + 0.25 * (first[1] - first[0]);
+    assert!((at(quarter).y - 0.001).abs() <= 1e-12);
+    assert!(at(0.5 * (first[0] + first[1])).y.abs() <= 1e-12);
+    let out = fitted(&k, stations, |t| Ok(at(t)), Read::Middles, 1e-5).unwrap();
+    assert!(
+        out.stations == FIRST_STATIONS && out.worst <= 1e-12,
+        "{out:?}"
+    );
+    let out = fitted(&k, stations, |t| Ok(at(t)), Read::Quarters, 1e-5).unwrap();
+    assert!(out.stations > FIRST_STATIONS && out.stations < MAX_STATIONS);
+    assert!(out.worst <= 1e-5, "{out:?}");
+    for i in 0..=1000 {
+        let t = f64::from(i) / 1000.0;
+        let off = out.curve.evaluate_point(&k, t).unwrap().distance(at(t));
+        assert!(off <= 2e-5, "{t}: {off}");
+    }
+}
+
+/// Stations put only where a fit is off hold an offset that is smooth but at one point, where 129
+/// even stations do not: `y = 10 (t - 1/3)²` past t = 1/3 and 0 before it (its second derivative
+/// jumps), and `y = 0.01 (t - 1/3)` past it (it turns by a hundredth), x = t. No even station falls
+/// on 1/3. The spline is off there by a part of the jump times the spacing squared, or of the turn
+/// times the spacing: 2.6e-5 and 7.9e-6 against 1e-6. Each halving of the span or two still off quarters the
+/// one and halves the other, so ten more stations or so do for both; even ones would take 1025.
+#[test]
+fn stations_where_a_fit_is_off_hold_a_bend_that_even_ones_miss() {
+    let k = Kernel::default();
+    let even = station_params(&Extent1d::from_raw(0.0, 1.0), 129);
+    let past = |t: f64| (t - 1.0 / 3.0).max(0.0);
+    let bends = |t: f64| (10.0 * past(t) * past(t), 20.0 * past(t));
+    let turns = |t: f64| (0.01 * past(t), if past(t) > 0.0 { 0.01 } else { 0.0 });
+    let shapes: [&dyn Fn(f64) -> (f64, f64); 2] = [&bends, &turns];
+    for (i, y) in shapes.into_iter().enumerate() {
+        let at = |t: f64| -> Result<Station> {
+            let (end, along) = (Point3::new(t, y(t).0, 0.0), Vec3::new(1.0, y(t).1, 0.0));
+            Ok(Station { t, end, along })
+        };
+        let out = closer_where_off(&k, &even, at, 1e-6).unwrap();
+        assert!(out.worst <= 1e-6, "{i}: {out:?}");
+        assert!((130..=150).contains(&out.stations), "{i}: {}", out.stations);
+        for j in 0..=10_000 {
+            let t = f64::from(j) / 10_000.0;
+            let p = out.curve.evaluate_point(&k, t).unwrap();
+            let off = p.distance(at(t).unwrap().end);
+            assert!(off <= 2e-6, "{i} at {t}: {off}");
+        }
+    }
+}
+
+/// They do not get an offset through that jumps, by 0.001 at t = 1/3: the halving ends, the worst
+/// is still far past the tolerance and says so, for the caller to refuse. Nor one that folds
+/// between two even stations: `x = t - 0.006 s / (1 + s²)`, `s = (t - 1/3) / 0.002`, runs back
+/// within 0.0013 of 1/3 (`dx/dt = -2` there), a sixth of the spacing, 1/128. The even stations
+/// go forward all the way (each step at least 0.0029); those put between them show the fold.
+#[test]
+fn stations_where_a_fit_is_off_do_not_hide_a_jump_or_a_fold() {
+    let k = Kernel::default();
+    let even = station_params(&Extent1d::from_raw(0.0, 1.0), 129);
+    let along = Vec3::new(1.0, 0.0, 0.0);
+    let jumps = |t: f64| -> Result<Station> {
+        let y = if t > 1.0 / 3.0 { 0.001 } else { 0.0 };
+        let end = Point3::new(t, y, 0.0);
+        Ok(Station { t, end, along })
+    };
+    let out = closer_where_off(&k, &even, jumps, 1e-6).unwrap();
+    assert!(out.worst > 1e-4, "{}", out.worst);
+    assert!(out.stations < MOST_STATIONS, "{}", out.stations);
+    let folds = |t: f64| -> Result<Station> {
+        let s = (t - 1.0 / 3.0) / 0.002;
+        let end = Point3::new(t - 0.006 * s / (1.0 + s * s), 0.0, 0.0);
+        Ok(Station { t, end, along })
+    };
+    let ends: Vec<f64> = even.iter().map(|&t| folds(t).unwrap().end.x).collect();
+    assert!(ends.windows(2).all(|w| w[1] - w[0] > 0.0029), "{ends:?}");
+    let out = closer_where_off(&k, &even, folds, 1e-6);
+    assert!(
+        matches!(out, Err(GeodesicError::Overrun(Overrun::Folds))),
+        "{out:?}"
+    );
+}
+
 /// On the cylinder of radius 5 the arc of radius 2 about (5, 0, 5) from straight down to round
 /// the cylinder (+y) is the quarter of the unrolled circle: at the angle `t` turned, 2 sin t
 /// round the wall and 2 cos t down, so `(5 cos(2 sin t / 5), 5 sin(2 sin t / 5), 5 - 2 cos t)`.
@@ -859,6 +1378,7 @@ fn an_arc_about_a_point_on_a_cylinder_is_the_unrolled_circle() {
         Vec3::new(0.0, 1.0, 0.0),
         2.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     assert!(g.worst <= 1e-7, "{}", g.worst);
@@ -898,6 +1418,7 @@ fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
         Vec3::new(0.0, 1.0, 0.0),
         3.0,
         1e-7,
+        KnotLines::Met,
     )
     .unwrap();
     let x = 10.0 * det::cos(0.3_f64);
@@ -927,6 +1448,131 @@ fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
     );
 }
 
+/// Round the cylinder of radius 5 the curve that keeps 30 degrees to the circles round it from
+/// (5, 0, 1) up to z = 9 is the helix its geodesic is, on the length run, 8 / sin 30 = 16, across the seam: 8 / tan
+/// 30 round, 2.771 rad. One that runs down, or along the circle, does not come to z = 9, and one up past
+/// the wall's top (z = 10) leaves it.
+#[test]
+fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
+    use crate::kernel::CancelToken;
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let at = |z: f64| {
+        let foot = s
+            .drop_point::<NoObject>(
+                &k,
+                Vec3::new(0.0, 5.0, z),
+                &dom,
+                &DropPointOptions::default(),
+            )
+            .unwrap();
+        assert!(foot.success);
+        foot.result_uv
+    };
+    let (low, high) = (at(1.0), at(9.0));
+    let on_u = (high.x - low.x).abs() > (high.y - low.y).abs();
+    let (across, low, high) = if on_u {
+        (SurfParamType::U, low.x, high.x)
+    } else {
+        (SurfParamType::V, low.y, high.y)
+    };
+    let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+    let from = Vec3::new(5.0, 0.0, 1.0);
+    let run =
+        |direction: Vec3, to: f64| at_constant_angle(&shoot, from, direction, across, to, 1e-7);
+    let a = std::f64::consts::FRAC_PI_6;
+    let (ca, sa) = (det::cos(a), det::sin(a));
+    let g = run(Vec3::new(0.0, ca, sa), high).unwrap();
+    assert!(g.worst <= 1e-7, "{}", g.worst);
+    let long = g.curve.natural_interval().length();
+    assert!((long - 16.0).abs() <= 1e-7, "{long}");
+    for (i, p) in along(&k, &g.curve).into_iter().enumerate() {
+        let up = 8.0 * i as f64 / 200.0;
+        let th = up * ca / sa / 5.0;
+        let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + up);
+        assert!(p.distance(want) <= 1e-6, "{up}: {p:?} vs {want:?}");
+    }
+    assert!(run(Vec3::new(0.0, ca, -sa), high).is_err());
+    assert!(run(Vec3::new(0.0, 1.0, 0.0), high).is_err());
+    // it is asked at every step whether to stop: the first two marches alone take one step and two to
+    // each station
+    let mut asked = Kernel::default();
+    let count = CancelToken::after_polls(u64::MAX);
+    asked.set_cancel_token(count.clone());
+    let up = Vec3::new(0.0, ca, sa);
+    let on = |k: &Kernel| {
+        let shoot = Shoot::new(k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+        at_constant_angle(&shoot, from, up, across, high, 1e-7)
+    };
+    on(&asked).unwrap();
+    let polls = count.polls().unwrap();
+    assert!(polls >= 3 * FIRST_STATIONS as u64, "{polls}");
+    asked.set_cancel_token(CancelToken::with_fuel(polls - 1));
+    assert!(matches!(
+        on(&asked),
+        Err(GeodesicError::Kernel(SolidError::OutOfFuel { .. }))
+    ));
+    // one cancelled half way through says so
+    asked.set_cancel_token(CancelToken::after_polls(polls / 2));
+    assert!(matches!(
+        on(&asked),
+        Err(GeodesicError::Kernel(SolidError::Cancelled { .. }))
+    ));
+    let past = high + 0.5 * (high - low);
+    assert!(matches!(
+        run(Vec3::new(0.0, ca, sa), past),
+        Err(GeodesicError::Overrun(Overrun::Leaves))
+    ));
+}
+
+/// On a flat sheet whose lines along one parameter are parallel and straight ([`flat_sheet`]) the
+/// curve that keeps its angle to them is the straight line, across a knot line of the other parameter
+/// of each multiplicity, plain and weighted, that parameter across u and across v, up and down. It
+/// runs at an even speed however uneven the parameters are, so the first stations are enough.
+#[test]
+fn a_curve_at_a_constant_angle_crosses_a_knot_line_straight() {
+    let k = Kernel::default();
+    for times in 1..=3 {
+        for (weighted, turned) in [(false, false), (false, true), (true, false), (true, true)] {
+            let s = flat_sheet(times, weighted, turned);
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+            for up in [1.0, -1.0] {
+                let on = |along: f64, other: f64| {
+                    if turned {
+                        Point2::new(other, along)
+                    } else {
+                        Point2::new(along, other)
+                    }
+                };
+                let from = shoot.derivs(on(0.1, 1.0 - 0.2 * up), (0.0, 0.0)).unwrap().p;
+                let w = Vec3::new(det::cos(0.3_f64), up * det::sin(0.3_f64), 0.0);
+                let across = if turned {
+                    SurfParamType::V
+                } else {
+                    SurfParamType::U
+                };
+                let g = at_constant_angle(&shoot, from, w, across, 0.6, 1e-7).unwrap();
+                let what = format!("{times} times, weighted {weighted}, turned {turned}, up {up}");
+                assert!(g.worst <= 1e-7, "{what}: {}", g.worst);
+                assert_eq!(g.stations, FIRST_STATIONS, "{what}");
+                let long = g.curve.natural_interval().length();
+                let points = along(&k, &g.curve);
+                for (i, p) in points.iter().enumerate() {
+                    let off = p.distance(from + w * (long * i as f64 / 200.0));
+                    assert!(off <= 1e-6, "{what}: {off:e} off at {p:?}");
+                }
+                let knot = shoot.derivs(on(0.6, 1.0), (0.0, 0.0)).unwrap().p;
+                let end = points[points.len() - 1];
+                assert!(
+                    (end.y - knot.y) * up > 1.0,
+                    "{what}: ends at {end:?}, short of {knot:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Directions the same or opposite have no short way round; a radius or tolerance that is not
 /// positive is refused.
 #[test]
@@ -936,10 +1582,21 @@ fn an_arc_with_no_short_way_round_or_bad_inputs_is_refused() {
     let c = Vec3::new(5.0, 0.0, 5.0);
     let (down, up) = (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0));
     let round = Vec3::new(0.0, 1.0, 0.0);
-    assert!(geodesic_arc(&k, &s, &dom, c, down, down, 2.0, 1e-7).is_err());
-    assert!(geodesic_arc(&k, &s, &dom, c, down, up, 2.0, 1e-7).is_err());
-    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 0.0, 1e-7).is_err());
-    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 2.0, f64::NAN).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, down, 2.0, 1e-7, KnotLines::Met).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, up, 2.0, 1e-7, KnotLines::Met).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 0.0, 1e-7, KnotLines::Met).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 2.0, f64::NAN, KnotLines::Met).is_err());
     // the normal: no part along the surface
-    assert!(geodesic_arc(&k, &s, &dom, c, Vec3::new(1.0, 0.0, 0.0), round, 2.0, 1e-7).is_err());
+    assert!(geodesic_arc(
+        &k,
+        &s,
+        &dom,
+        c,
+        Vec3::new(1.0, 0.0, 0.0),
+        round,
+        2.0,
+        1e-7,
+        KnotLines::Met
+    )
+    .is_err());
 }

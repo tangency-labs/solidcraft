@@ -13,6 +13,8 @@ pub use solidcore_ops::form_subdivision;
 pub use solidcore_ops::form_symmetry;
 pub use solidcore_ops::forms_view_queries;
 pub use solidcore_ops::ordered_solve;
+/// The result rules this thread builds by, for the adapters below the kernel interface.
+pub use solidcraft_kernel_api::result_rules;
 
 /// The record's geometry evaluated (moved from solidcraft-geom, docs/design/kernel-layer.md §12 step 6).
 pub mod brep;

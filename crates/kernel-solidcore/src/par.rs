@@ -2,6 +2,8 @@
 //! desktop, the browser build's worker pool, else the calling thread). Each item runs under [`crate::guard`], so a panic in
 //! one item is that item's error and never reaches the pool.
 
+use solidcraft_kernel_api::result_rules;
+
 use crate::{Result, guard};
 
 /// The stack of a thread that runs kernel work: solidcore's algorithms recurse (subdivision,
@@ -49,6 +51,7 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
             let pool = cell.get().ok_or_else(|| crate::KernelError::Failed("missing mesh worker".into()))?;
             let scope = crate::validation::current();
             let stop = solidcraft_smlib::stop::current();
+            let rules = result_rules::current();
             let traced = solidcraft_smlib::trace::current();
             let watch = crate::watch::current();
             let held_heal = crate::tolerance_heal::held_current();
@@ -58,7 +61,10 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
                     crate::tolerance_heal::within_held(held_heal, || {
                         crate::watch::scoped(watch, || {
                             solidcraft_smlib::trace::scoped(traced, || {
-                                solidcraft_smlib::stop::scoped(stop, || crate::validation::within(scope, || guard("mesh worker", || f(item))))
+                                solidcraft_smlib::stop::scoped(stop, || {
+                                    let _rules = result_rules::hold(rules);
+                                    crate::validation::within(scope, || guard("mesh worker", || f(item)))
+                                })
                             })
                         })
                     })
@@ -78,13 +84,14 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
 /// item panicked).
 pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
     // The threads run under the caller's validation mode (`crate::validation`), rigor
-    // (`crate::rigor`), stop token, watch (`crate::watch`), test heal preference and
-    // traced run (`solidcraft_smlib::trace`), as a second try where it is one
+    // (`crate::rigor`), stop token, watch (`crate::watch`), test heal preference, traced run
+    // (`solidcraft_smlib::trace`) and result rules (`result_rules`), as a second try where it is one
     // (`crate::rigor::second_try`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
     // caller's thread once all items are done.
     let scope = crate::validation::current();
     let stop = solidcraft_smlib::stop::current();
+    let rules = result_rules::current();
     let traced = solidcraft_smlib::trace::current();
     let watch = crate::watch::current();
     let held_heal = crate::tolerance_heal::held_current();
@@ -99,6 +106,7 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
                     crate::watch::scoped(watch.clone(), || {
                         solidcraft_smlib::trace::scoped(traced.clone(), || {
                             solidcraft_smlib::stop::scoped(stop.clone(), || {
+                                let _rules = result_rules::hold(rules);
                                 crate::validation::within(scope.clone(), || {
                                     crate::rigor::second_try(second, || guard("parallel item", || Ok(f(item))).ok())
                                 })
@@ -138,6 +146,7 @@ pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
     {
         let scope = crate::validation::current();
         let stop = solidcraft_smlib::stop::current();
+        let rules = result_rules::current();
         let traced = solidcraft_smlib::trace::current();
         let watch = crate::watch::current();
         let held_heal = crate::tolerance_heal::held_current();
@@ -150,7 +159,10 @@ pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
                     crate::tolerance_heal::within_held(held_heal, || {
                         crate::watch::scoped(watch, || {
                             solidcraft_smlib::trace::scoped(traced, || {
-                                solidcraft_smlib::stop::scoped(stop, || crate::validation::within(scope, there))
+                                solidcraft_smlib::stop::scoped(stop, || {
+                                    let _rules = result_rules::hold(rules);
+                                    crate::validation::within(scope, there)
+                                })
                             })
                         })
                     })
@@ -297,6 +309,28 @@ mod tests {
         assert!(active.iter().all(|r| *r == Some(false)));
         let cancelled = crate::watch::watching(std::sync::Arc::new(Flag(true)), || map_on_threads(&items, 4, |_| crate::watch::cancelled()));
         assert!(cancelled.iter().all(|r| *r == Some(true)));
+    }
+
+    /// The threads a feature's work is spread over build by the feature's rules, and keep nothing of
+    /// them.
+    #[test]
+    fn worker_threads_carry_the_result_rules() {
+        use result_rules::{Rule, Rules, current, hold};
+        let items: Vec<u32> = (0..64).collect();
+        let seen = || {
+            let mut seen = map_on_threads(&items, 4, |_| current());
+            seen.extend(map_with_local_pools(&items, 4, |_| Ok(current())).into_iter().map(|r| r.ok()));
+            let beside = std::sync::Mutex::new(None);
+            join_beside(|| (), || *beside.lock().unwrap() = Some(current()));
+            seen.push(beside.into_inner().unwrap());
+            seen
+        };
+        for rule in Rule::ALL {
+            let one: Rules = [rule].into_iter().collect();
+            let _held = hold(one);
+            assert!(seen().iter().all(|r| *r == Some(one)));
+        }
+        assert!(seen().iter().all(|r| *r == Some(Rules::ALL)));
     }
 
     /// Work tried again because the check refused its first result hands that to its worker threads,
