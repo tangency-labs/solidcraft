@@ -2172,7 +2172,9 @@ impl SurfaceSheet {
     /// through material (its chords, ending at the outline or at a cut-out) that the drawn line
     /// touches, and as few more as it takes for each to part the panel; on the side that moves,
     /// each piece they free folds on its own bend, and a piece that still reaches across the line
-    /// (a tab beside them on the same line, the plate round a tongue's slot) stays. A fold that
+    /// (a tab beside them on the same line, the plate round a tongue's slot) stays. Where that
+    /// leaves the side that stays in pieces, a piece that hangs only from the bend goes with it
+    /// however far back past the line's ends it reaches (a lip's wings, #20001). A fold that
     /// would leave the side that stays in pieces, or free nothing on the side that moves, is
     /// refused: the side was chosen when the fold was made ([`SurfaceSheet::fold_side`]) so that
     /// it does not, and it is never chosen again. Returns the fold's joint.
@@ -2180,7 +2182,7 @@ impl SurfaceSheet {
     pub fn add_fold(&mut self, a: Vec3, b: Vec3, angle: f64, radius: f64, position: &str, flip: bool, stays: FoldSide) -> Result<usize> {
         let f = self.fold_setup(a, b, angle, radius, flip)?;
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
-        match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
+        match self.plan_fold_kept(&f, n, position)? {
             Ok(plan) => Ok(self.apply_fold(&f, plan)),
             Err(why) => err(why),
         }
@@ -2212,9 +2214,20 @@ impl SurfaceSheet {
         f.bend.toward_material = qb.z > qm.z;
         let stays = if (qn.x - qm.x) * f.across.x + (qn.y - qm.y) * f.across.y > 0.0 { FoldSide::Left } else { FoldSide::Right };
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
-        match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
+        match self.plan_fold_kept(&f, n, position)? {
             Ok(plan) => Ok(self.apply_fold(&f, plan)),
             Err(why) => err(why),
+        }
+    }
+
+    /// The plan of the fold `f` whose moving side, along `n`, is already chosen
+    /// ([`Self::fold_side`]): the pieces past the line where they can be the ones that move,
+    /// else those that reach back past its ends too.
+    fn plan_fold_kept(&self, f: &FoldSetup, n: Vec2, position: &str) -> Result<std::result::Result<FoldPlan, &'static str>> {
+        let plan = |frees: Frees| self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position, frees);
+        match plan(Frees::PastLine)? {
+            Ok(plan) => Ok(Ok(plan)),
+            Err(why) => Ok(plan(Frees::ReachingBack)?.map_err(|_| why)),
         }
     }
 
@@ -2225,9 +2238,11 @@ impl SurfaceSheet {
     /// panel, the larger side), a tie keeping the line's left. Where that side would fall apart
     /// (a tab on an inside edge of an L, the fixed point on the far leg), the other side's pieces
     /// the line frees fold instead: the other side is the one that stays, so long as the fixed
-    /// point's material does (#639). Where
-    /// only the fixed point's side frees anything (the fixed point on a tongue the line frees),
-    /// the fold is refused.
+    /// point's material does (#639). Where neither side can move so without the fixed point's
+    /// material, the side that moves may hold material that reaches back past the ends of the
+    /// line (a lip whose wings hang down beside the strip that bends, the fixed point on the
+    /// plate: #20001). Where the fixed point's material would move all the same (the fixed point
+    /// on a tongue the line frees from the plate round it), the fold is refused.
     /// `as_before` (a fold saved before folds kept their side, with no fixed point: see
     /// `FeatureKind::SheetFold::side_as_before`) weighs the sides as the builds that saved such
     /// folds did ([`Self::held_before`]).
@@ -2258,7 +2273,8 @@ impl SurfaceSheet {
             }
         };
         let n = if moves_across { f.across } else { -f.across };
-        let at = (&f.place, f.places.as_slice());
+        let plan =
+            |n: Vec2, frees: Frees| self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position, frees);
         // Whether a plan turns the material at `q`: a piece that moves holds it, or the zone of
         // that piece's bend does.
         let turns = |plan: &FoldPlan, q: Vec2| {
@@ -2268,18 +2284,34 @@ impl SurfaceSheet {
                 crate::sheet_surface_cuts::region_holds(&m.region, q) || (s > -1e-9 && s < plan.ba + 1e-9 && t > -1e-9 && t < m.bend.length + 1e-9)
             })
         };
-        let n = match self.plan_fold(f.i, at, (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
+        let n = match plan(n, Frees::PastLine)? {
             Ok(_) => n,
-            Err(why) => match self.plan_fold(f.i, at, (&f.region, &f.cuts), f.line, -n, &f.bend, position) {
-                Ok(Ok(plan)) if fixed.is_none_or(|q| !turns(&plan, q)) => -n,
-                // Only the side the fixed point lies on frees anything (it lies on a tongue the
-                // line frees): the fold can't keep it still.
-                Ok(Ok(_)) => return err(FOLD_FIXED_ON_FREED),
-                // The other side would free a piece but can't fold it (a slit's end in its zone,
-                // #11903's collar tabs): its own reason says what to change, the first side's
-                // only that it can't be the one that moves.
-                Err(e) => return Err(e),
-                Ok(Err(_)) => return err(why),
+            Err(why) => match plan(-n, Frees::PastLine) {
+                Ok(Ok(other)) if fixed.is_none_or(|q| !turns(&other, q)) => -n,
+                other => {
+                    // The side that moves may reach back past the line's ends, so long as the
+                    // material of the fixed point, if any, stays.
+                    let holds_still =
+                        |n: Vec2| -> Result<bool> { Ok(plan(n, Frees::ReachingBack)?.is_ok_and(|p| fixed.is_none_or(|q| !turns(&p, q)))) };
+                    let back = holds_still(n);
+                    if matches!(back, Ok(true)) {
+                        n
+                    } else if matches!(holds_still(-n), Ok(true)) {
+                        -n
+                    } else {
+                        return match other {
+                            // The fixed point's own side is the one that frees a piece: the other
+                            // can't fold for a reason of its own, or the fold can't keep the
+                            // fixed point still (it lies on a tongue the line frees).
+                            Ok(Ok(_)) => back.and_then(|_| err(FOLD_FIXED_ON_FREED)),
+                            // The other side would free a piece but can't fold it (a slit's end in
+                            // its zone, #11903's collar tabs): its own reason says what to change,
+                            // the first side's only that it can't be the one that moves.
+                            Err(e) => Err(e),
+                            Ok(Err(_)) => err(why),
+                        };
+                    }
+                }
             },
         };
         // The side that stays lies against `n`; the line's left, seen from the surface (against
@@ -2466,7 +2498,8 @@ impl SurfaceSheet {
     /// chart), the side along `n` moving: worked out before
     /// anything of the sheet changes (see [`SurfaceSheet::add_fold`]). `Ok(Err(why))` where that
     /// side can't be the one that moves, the other side perhaps can: the side that stays falls
-    /// apart, or nothing on the moving side is freed (it all runs back across the line).
+    /// apart, or nothing on the moving side is freed (it all runs back across the line). `frees`:
+    /// which pieces the line frees on the side that moves.
     #[allow(clippy::too_many_arguments)]
     fn plan_fold(
         &self,
@@ -2477,8 +2510,9 @@ impl SurfaceSheet {
         n: Vec2,
         bend: &Bend,
         position: &str,
+        frees: Frees,
     ) -> Result<std::result::Result<FoldPlan, &'static str>> {
-        let planned = self.plan_fold_drawn(i, (here, places), (region, sheet_cuts), line, n, bend, position);
+        let planned = self.plan_fold_drawn(i, (here, places), (region, sheet_cuts), line, n, bend, position, frees);
         // A round-ended notch can connect the zone while separating the material beyond it
         // (#18560). Close its mouth for the panel/joint recipe, then keep the original notch
         // as a cross-joint cut: the rebuilt surface model cuts it from panels and bends alike.
@@ -2504,7 +2538,7 @@ impl SurfaceSheet {
             return planned;
         }
         let closed = Region2 { outer, holes: region.holes.clone() };
-        match self.plan_fold_outline(i, (here, places), (&closed, sheet_cuts), origins, line, n, bend, position)? {
+        match self.plan_fold_outline(i, (here, places), (&closed, sheet_cuts), origins, line, n, bend, position, frees)? {
             Ok(mut plan) => {
                 plan.cuts.extend(notches.into_iter().map(|outer| Region2 { outer, holes: Vec::new() }));
                 Ok(Ok(plan))
@@ -2528,8 +2562,9 @@ impl SurfaceSheet {
         n: Vec2,
         bend: &Bend,
         position: &str,
+        frees: Frees,
     ) -> Result<std::result::Result<FoldPlan, &'static str>> {
-        let planned = self.plan_fold_outline(i, (here, places), (region, sheet_cuts), self.panel_origins(i), line, n, bend, position);
+        let planned = self.plan_fold_outline(i, (here, places), (region, sheet_cuts), self.panel_origins(i), line, n, bend, position, frees);
         if matches!(planned, Ok(Ok(_))) {
             return planned;
         }
@@ -2538,7 +2573,9 @@ impl SurfaceSheet {
         if length > 4.0 * hair {
             let d = (line[1] - line[0]) * (hair / length);
             let inner = [line[0] + d, line[1] - d];
-            if let Ok(Ok(plan)) = self.plan_fold_outline(i, (here, places), (region, sheet_cuts), self.panel_origins(i), inner, n, bend, position) {
+            if let Ok(Ok(plan)) =
+                self.plan_fold_outline(i, (here, places), (region, sheet_cuts), self.panel_origins(i), inner, n, bend, position, frees)
+            {
                 return Ok(Ok(plan));
             }
         }
@@ -2556,6 +2593,7 @@ impl SurfaceSheet {
         n: Vec2,
         bend: &Bend,
         position: &str,
+        frees: Frees,
     ) -> Result<std::result::Result<FoldPlan, &'static str>> {
         let t = self.sheet.thickness;
         let ba = bend.allowance(t, self.sheet.k_factor);
@@ -2962,13 +3000,27 @@ impl SurfaceSheet {
         // so it turns with the rest of the piece.
         let held_below: Vec<bool> = (0..pieces.len()).map(|k| sides.iter().any(|(below, _)| below.contains(&k))).collect();
         let hung_beyond: Vec<bool> = (0..pieces.len()).map(|k| sides.iter().any(|(_, beyond)| beyond.contains(&k))).collect();
+        // Where the fold may free material that reaches back past the line's ends (a lip's wings,
+        // hanging down beside the strip that bends), so is a piece that hangs only from the far
+        // side of the chords, however far back it reaches. The bend is then only as long as the
+        // line was drawn: where the two sides also join round its end, so that it took more
+        // chords to part them, none is. Nor is a ring round another piece (the plate round a
+        // tongue's slot).
+        let rings = |k: usize, g: &Region2| {
+            g.holes.iter().any(|h| {
+                let inside = Region2 { outer: h.ccw(), holes: Vec::new() };
+                let within = |o: &Region2| o.outer.segs.iter().any(|s| crate::sheet_surface_cuts::region_holds(&inside, s.point_at(0.5)));
+                pieces.iter().enumerate().any(|(j, o)| j != k && within(o))
+            })
+        };
+        let reaching = frees == Frees::ReachingBack && taken == picked;
+        let hangs_only = |k: usize| hung_beyond.get(k).copied().unwrap_or(false) && !held_below.get(k).copied().unwrap_or(true);
         let freed: Vec<bool> = pieces
             .iter()
             .enumerate()
             .map(|(k, g)| {
                 let from = extent(g, n).0;
-                from >= s0 + ba - tol
-                    || (from > s0 + tol && hung_beyond.get(k).copied().unwrap_or(false) && !held_below.get(k).copied().unwrap_or(true))
+                from >= s0 + ba - tol || (hangs_only(k) && (from > s0 + tol || (reaching && !rings(k, g))))
             })
             .collect();
         let mut hangs: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
@@ -3206,6 +3258,21 @@ impl SurfaceSheet {
                 _ => None,
             }
         };
+        // What lies on the material of a piece that reaches back past the line goes with it, on
+        // either side of the zone or beside it (a flange or a hole on a lip's wing).
+        let back: Vec<&FoldPiece> = moves.iter().filter(|m| frees == Frees::ReachingBack && extent(&m.region, n).0 < s0 + ba - tol).collect();
+        let on_back = |pts: &[Vec2]| -> Option<usize> {
+            let nudge = (tol * 10.0).max(1e-6);
+            let near = [-1.0, 0.0, 1.0].map(|a| [-1.0, 0.0, 1.0].map(|b| (n * a + u * b) * nudge)).concat();
+            let touches = |r: &Region2| pts.iter().any(|q| near.iter().any(|d| crate::sheet_surface_cuts::region_holds(r, *q + *d)));
+            if touches(&stays) {
+                return None;
+            }
+            // A piece a cut left loose touches nothing: it goes with the piece it was cut out of.
+            let round = |r: &Region2| Region2 { outer: r.outer.clone(), holes: Vec::new() };
+            let holder = back.iter().find(|m| touches(&m.region)).or_else(|| back.iter().find(|m| touches(&round(&m.region))));
+            holder.map(|m| m.panel)
+        };
         // A joint wholly past the zone goes with the piece whose outline it runs along, never the one
         // its ends lie across from along the line: a rim on a flared wall runs past the wall's root
         // at the bend, and goes up with the wall all the same (#15655). A joint whose anchor lies
@@ -3230,11 +3297,12 @@ impl SurfaceSheet {
                             continue;
                         }
                         let s: Vec<f64> = edge.iter().map(|q| side(*q)).collect();
+                        let through = !s.iter().all(|x| *x <= tol) && edge.windows(2).any(|w| matches!(w, [a, b] if on_bend(*a, *b)));
                         if s.iter().all(|x| *x >= ba - tol) {
                             if let Some(p) = edge.first().and_then(|q| piece_at(*q)) {
                                 anchors.push((k, on_a, p));
                             }
-                        } else if !s.iter().all(|x| *x <= tol) && edge.windows(2).any(|w| matches!(w, [a, b] if on_bend(*a, *b))) {
+                        } else if through {
                             let folds = edge.iter().find(|q| side(**q) >= ba - tol).and_then(|q| piece_at(*q));
                             let parted =
                                 folds.filter(|_| joint.a.panel != joint.b.panel).and_then(|p| part_rip(joint, rip, on_a, p, (n, s0, ba), t, tol));
@@ -3242,6 +3310,8 @@ impl SurfaceSheet {
                             rips.push((k, kept, moved));
                             cuts.extend(lap);
                             beside.push((p, if on_a { joint.b.panel } else { joint.a.panel }, cut_edge));
+                        } else if let Some(p) = on_back(edge) {
+                            anchors.push((k, on_a, p));
                         }
                     }
                 }
@@ -3269,6 +3339,8 @@ impl SurfaceSheet {
                             }
                         } else if s.max(e) > tol && on_bend(an.origin, an.origin + an.dir * length) {
                             return err(if matches!(kind, JointKind::Bend(_)) { FOLD_THROUGH_BEND } else { ZONE_ON_JOINT });
+                        } else if let Some(p) = on_back(&left.iter().map(|&(a, b)| an.origin + an.dir * f64::midpoint(a, b)).collect::<Vec<_>>()) {
+                            anchors.push((k, on_a, p));
                         }
                     }
                 }
@@ -3331,8 +3403,8 @@ impl SurfaceSheet {
             }
         }
         // Each outline of `of` (its points, where it is the panel's) that lies past the zone, by
-        // its index: on the piece it goes with. One across the zone stays, or is refused as
-        // `across` says.
+        // its index: on the piece it goes with. So is one on a piece's material beside the zone
+        // or before it. One across the zone stays, or is refused as `across` says.
         let beyond = |of: Vec<Option<(Vec<Vec2>, (f64, f64))>>, across: Option<&str>| -> Result<Vec<(usize, usize)>> {
             let mut out = Vec::new();
             for (k, pts) in of.into_iter().enumerate() {
@@ -3342,8 +3414,12 @@ impl SurfaceSheet {
                     if let Some(p) = pts.first().and_then(|q| piece_at(*q)) {
                         out.push((k, p));
                     }
-                } else if let Some(what) = across.filter(|_| !s.iter().all(|x| *x <= tol) && on_bend(u * lo, u * hi)) {
-                    return err(format!("the fold's bend zone runs through {what}: not supported yet"));
+                } else if !s.iter().all(|x| *x <= tol) && on_bend(u * lo, u * hi) {
+                    if let Some(what) = across {
+                        return err(format!("the fold's bend zone runs through {what}: not supported yet"));
+                    }
+                } else if let Some(p) = on_back(&pts) {
+                    out.push((k, p));
                 }
             }
             Ok(out)
@@ -5196,6 +5272,15 @@ pub struct SquareSides {
     joint: usize,
     slants: (f64, f64),
     sides: [[Vec2; 2]; 2],
+}
+
+/// Which pieces on the side that moves a fold's line frees (see [`SurfaceSheet::plan_fold`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Frees {
+    /// Those that lie past the start of the bend's zone.
+    PastLine,
+    /// Those that reach back past the line's ends too, beside the strip that bends (#20001).
+    ReachingBack,
 }
 
 /// A fold worked out before anything of the sheet changes (see [`SurfaceSheet::add_fold`]).
