@@ -486,7 +486,7 @@ fn length_turns_a_picked_point_along_its_arc_and_edit_shows_it_again() {
     h.step(&json!({"click":{"handle":"dialog:Type:Length"}})).unwrap();
     let label = crate::dialogs::REVOLVE_LENGTH_POINT;
     let no_point = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
-    assert_eq!(no_point, solidcraft_ui_text::tr("ui.revolve_length_point_needed"));
+    assert_eq!(no_point, crate::tr!("ui.revolve_length_point_needed"));
     let mut d = h.app.dialog.take().unwrap();
     assert_eq!(d.inputs[d.active].label, label, "the point is picked next");
     let hit = crate::viewport::Hit::SketchPoint { sketch, id: id.clone(), at: cad_values::Vec2::new(10.0, 0.0) };
