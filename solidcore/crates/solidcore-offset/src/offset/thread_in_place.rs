@@ -271,7 +271,7 @@ impl Round {
         let Some(support) = AnalyticSupport::of(surface) else {
             return Ok(None);
         };
-        let mut net = extended_by_margin(k, surface, margin)?;
+        let mut net = extended_by_margin(k, surface, margin, &[])?;
         let _ = net.set_owner(None);
         let surface = match net.kind() {
             SurfaceKind::BSpline(form) => support.build(k, form.copy())?,
