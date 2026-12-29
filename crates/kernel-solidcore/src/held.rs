@@ -48,12 +48,13 @@ impl std::fmt::Debug for HeldCell {
 }
 
 /// What `ask` gives of a held body, for a cell every later user of the body reads: run so that no
-/// stop reaches it, neither the work's own nor its watch. A kernel that says it was stopped all the
+/// stop reaches it: not the work's own, not the one over its direct calls of solidcore-ops
+/// ([`crate::watch::under_stop`]), and not its watch. A kernel that says it was stopped all the
 /// same is asked once more, since that says nothing of the body. The answer is final then, and not
 /// left open for the next work: what this work reads of the body meanwhile (its bounds, its edges) is
 /// kept with it, and would be of an empty record.
 fn unstopped<T>(what: &str, ask: impl Fn() -> crate::Result<T>) -> crate::Result<T> {
-    let run = || solidcraft_smlib::stop::unstoppable(|| crate::watch::scoped(None, &ask));
+    let run = || solidcraft_smlib::stop::unstoppable(|| solidcore_ops::cancel::without(|| crate::watch::scoped(None, &ask)));
     match run() {
         Err(crate::KernelError::Stopped(why)) => {
             log::warn!("{what}: the kernel says it was stopped ({why}), and nothing stops it here; it is asked again");

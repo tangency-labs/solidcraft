@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use cad_geom::vec_geom::Vec3Geom;
 use solidcraft_kernel_api::history::FaceOrigin;
+use solidcraft_kernel_api::nets::ConvertRefused;
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::record::brep::Surface;
 use solidcraft_kernel_api::{
@@ -444,6 +445,21 @@ fn a_body_whose_kernel_says_it_was_stopped_is_asked_for_again() {
     }
     let refused = body(0, u32::MAX).require_brep("a fillet").expect_err("stopped each time").to_string();
     assert!(refused.contains("gives no record") && refused.contains("writing it cancelled"), "{refused}");
+}
+
+/// Cancelled work may be the first to read a body's record. The work stops, and the body has its
+/// record for whoever asks next.
+#[test]
+fn a_body_first_read_by_cancelled_work_has_its_record_for_the_next() {
+    let (got, _, written) = without_record(no_records(), |_| ());
+    let stop = crate::Stop::new();
+    stop.stop();
+    let converted = stop.within(|| crate::nets::convert_to_nurbs(&got, &[0]));
+    assert_eq!(written.load(Ordering::Relaxed), 1, "the cancelled work read the record");
+    assert!(matches!(converted, Err(ConvertRefused::Stopped(_))), "{:?}", converted.err());
+    got.require_brep("a fillet").unwrap_or_else(|e| panic!("after the cancelled work: {e}"));
+    is_the_round(&got);
+    assert_eq!(written.load(Ordering::Relaxed), 1, "and it is not made again");
 }
 
 /// A kernel that takes a body from its record, and is stopped each time it is to give the first one's topology.
