@@ -217,6 +217,33 @@ pub fn circle_round_torus(net: &Surface) -> Result<Option<(Point3, Vec3, f64, f6
     })
 }
 
+/// Not upstream (#43909): where the line through `origin` along unit `direction` crosses the torus
+/// `net` is when it is a round of the circle class ([`circle_round_torus`]), as distances along
+/// it, nearest first, on the whole torus whatever part of it `net` holds: none when it passes
+/// farther than `reach` from the torus. `None` (decide by a solve) for any other surface, and for
+/// a line that comes within about `reach` of touching the torus without crossing it clearly.
+///
+/// # Errors
+///
+/// Those of [`circle_round_torus`].
+pub fn circle_round_crossings(
+    net: &Surface,
+    origin: Point3,
+    direction: Vec3,
+    reach: f64,
+) -> Result<Option<Vec<f64>>> {
+    Ok(
+        circle_round_torus(net)?.and_then(|(centre, axis, major, minor)| {
+            crate::surface::torus::torus_line_crossings(
+                (centre, axis),
+                (major, minor),
+                (origin, direction),
+                reach,
+            )
+        }),
+    )
+}
+
 /// Not upstream (#10876): the torus a surface of revolution of a circular arc (or a torus) is,
 /// read off its generating arc's control polygon as the circle class's own check reads it,
 /// as its centre, unit axis, and major and minor radii; `None` for any other surface. A

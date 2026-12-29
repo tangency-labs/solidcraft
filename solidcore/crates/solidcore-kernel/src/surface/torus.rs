@@ -919,20 +919,7 @@ impl Torus {
         self.minor_radius
     }
 
-    /// Not upstream: where the line through `origin` along unit `direction` crosses this torus, as
-    /// distances along it, nearest first, on the whole torus whatever its domain: `Some(vec![])`
-    /// when the line passes farther than `reach` from it, otherwise its two or four crossings.
-    /// `None` (decide by a solve) for a line that comes within about `reach` of touching it
-    /// without crossing it clearly, a torus whose hole is closed or nearly so, and anything not
-    /// finite. As [`Sphere::line_crossings`](crate::surface::sphere::Sphere::line_crossings).
-    ///
-    /// The distance from the tube, `|(ρ - R, h)| - r` at height `h` along the axis and distance
-    /// `ρ` from it, changes along the line by no more than the way gone, so a step of that
-    /// distance less `reach` passes no point within `reach` of the tube. Its second derivative
-    /// along the line is at most the larger of `1/ρ` and `1/|(ρ - R, h)|`. So with `m` the
-    /// smaller of those two lengths and `s` the slope at a point, over the next `0.4 |s| m` the
-    /// slope keeps its sign and the distance changes by `s² m / 4` at least: a tube nearer than
-    /// that, ahead, is crossed there exactly once.
+    /// Not upstream: [`torus_line_crossings`] of this torus, whatever its domain.
     #[must_use]
     pub(crate) fn line_crossings(
         &self,
@@ -940,73 +927,13 @@ impl Torus {
         direction: Vec3,
         reach: f64,
     ) -> Option<Vec<f64>> {
-        /// Far above what a line that is not nearly touching needs.
-        const STEPS: usize = 200;
-        let (major, minor) = (self.major_radius, self.minor_radius);
-        let axis = self.base.position().z_axis();
-        // distances from the line's point nearest the centre, so that a far origin costs no digits
-        let away = origin - self.base.position().origin();
-        let middle = -away.dot(direction);
-        let from = away + direction * middle;
-        let known = [major, minor, reach, from.length(), direction.length()];
-        if !known.iter().all(|x| x.is_finite())
-            || minor <= 2.0 * reach
-            || major - minor <= 2.0 * reach
-            || (axis.length() - 1.0).abs() > 1.0e-9
-        {
-            return None;
-        }
-        // at `t` along the line: the distance from the tube (negative inside it), its slope, and
-        // the length `m`
-        let tube = |t: f64| {
-            let p = from + direction * t;
-            let height = p.dot(axis);
-            let out = p - axis * height;
-            let rho = out.length();
-            let q = det::hypot(rho - major, height);
-            let slope = if rho > 0.0 && q > 0.0 {
-                let outward = out.dot(direction) / rho;
-                ((rho - major) * outward + height * axis.dot(direction)) / q
-            } else {
-                0.0
-            };
-            (q - minor, slope, rho.min(q))
-        };
-        // the stretch of the line inside the ball that holds every point within `reach`
-        let ball = major + minor + reach;
-        let nearest = from.length();
-        if nearest > ball {
-            return Some(Vec::new());
-        }
-        let end = det::sqrt(ball * ball - nearest * nearest);
-        let mut t = -end;
-        let mut crossings = Vec::new();
-        for _ in 0..STEPS {
-            if t >= end {
-                return Some(crossings);
-            }
-            let (distance, slope, m) = tube(t);
-            let clear = distance.abs() - reach;
-            let steady = 0.4 * slope.abs() * m;
-            let change = 0.25 * slope * slope * m;
-            if distance * slope > 0.0 {
-                // going away from the tube
-                t += clear.max(steady);
-            } else if distance.abs() + reach < change {
-                // crossed once in the steady stretch, and left by more than `reach` at its end
-                let at = crossing_within(t, t + steady, |t| {
-                    let (distance, slope, _) = tube(t);
-                    (distance, slope)
-                });
-                crossings.push(middle + at);
-                t += steady;
-            } else if clear > 0.0 {
-                t += clear;
-            } else {
-                return None;
-            }
-        }
-        None
+        let position = self.base.position();
+        torus_line_crossings(
+            (position.origin(), position.z_axis()),
+            (self.major_radius, self.minor_radius),
+            (origin, direction),
+            reach,
+        )
     }
 
     /// Whether the generator's NURB runs against the minor angle (`GetInsideOut`).
@@ -2064,6 +1991,94 @@ impl Revolved for Torus {
             self.convert_uv_from_nurbs_to_step(k, uv)
         })
     }
+}
+
+/// Not upstream: where the line through `origin` along unit `direction` crosses the torus of ring
+/// radius `major` and tube radius `minor` about `axis` (unit) through `centre`, as distances
+/// along it, nearest first, on the whole torus: `Some(vec![])` when the line passes farther than
+/// `reach` from it, otherwise its two or four crossings. `None` (decide by a solve) for a line
+/// that comes within about `reach` of touching it without crossing it clearly, a torus whose hole
+/// is closed or nearly so, and anything not finite. As [`Sphere::line_crossings`](crate::surface::sphere::Sphere::line_crossings).
+///
+/// The distance from the tube, `|(ρ - R, h)| - r` at height `h` along the axis and distance
+/// `ρ` from it, changes along the line by no more than the way gone, so a step of that
+/// distance less `reach` passes no point within `reach` of the tube. Its second derivative
+/// along the line is at most the larger of `1/ρ` and `1/|(ρ - R, h)|`. So with `m` the
+/// smaller of those two lengths and `s` the slope at a point, over the next `0.4 |s| m` the
+/// slope keeps its sign and the distance changes by `s² m / 4` at least: a tube nearer than
+/// that, ahead, is crossed there exactly once.
+#[must_use]
+pub(crate) fn torus_line_crossings(
+    (centre, axis): (Point3, Vec3),
+    (major, minor): (f64, f64),
+    (origin, direction): (Point3, Vec3),
+    reach: f64,
+) -> Option<Vec<f64>> {
+    /// Far above what a line that is not nearly touching needs.
+    const STEPS: usize = 200;
+    // distances from the line's point nearest the centre, so that a far origin costs no digits
+    let away = origin - centre;
+    let middle = -away.dot(direction);
+    let from = away + direction * middle;
+    let known = [major, minor, reach, from.length(), direction.length()];
+    if !known.iter().all(|x| x.is_finite())
+        || minor <= 2.0 * reach
+        || major - minor <= 2.0 * reach
+        || (axis.length() - 1.0).abs() > 1.0e-9
+    {
+        return None;
+    }
+    // at `t` along the line: the distance from the tube (negative inside it), its slope, and
+    // the length `m`
+    let tube = |t: f64| {
+        let p = from + direction * t;
+        let height = p.dot(axis);
+        let out = p - axis * height;
+        let rho = out.length();
+        let q = det::hypot(rho - major, height);
+        let slope = if rho > 0.0 && q > 0.0 {
+            let outward = out.dot(direction) / rho;
+            ((rho - major) * outward + height * axis.dot(direction)) / q
+        } else {
+            0.0
+        };
+        (q - minor, slope, rho.min(q))
+    };
+    // the stretch of the line inside the ball that holds every point within `reach`
+    let ball = major + minor + reach;
+    let nearest = from.length();
+    if nearest > ball {
+        return Some(Vec::new());
+    }
+    let end = det::sqrt(ball * ball - nearest * nearest);
+    let mut t = -end;
+    let mut crossings = Vec::new();
+    for _ in 0..STEPS {
+        if t >= end {
+            return Some(crossings);
+        }
+        let (distance, slope, m) = tube(t);
+        let clear = distance.abs() - reach;
+        let steady = 0.4 * slope.abs() * m;
+        let change = 0.25 * slope * slope * m;
+        if distance * slope > 0.0 {
+            // going away from the tube
+            t += clear.max(steady);
+        } else if distance.abs() + reach < change {
+            // crossed once in the steady stretch, and left by more than `reach` at its end
+            let at = crossing_within(t, t + steady, |t| {
+                let (distance, slope, _) = tube(t);
+                (distance, slope)
+            });
+            crossings.push(middle + at);
+            t += steady;
+        } else if clear > 0.0 {
+            t += clear;
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 /// The one zero between `from` and `to` of a function that keeps the sign of its slope there,

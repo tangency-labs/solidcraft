@@ -132,6 +132,7 @@ use crate::query::api_queries::surface_closest_point;
 use crate::query::edge as qe;
 use crate::query::face::{p1 as qf1, p3 as qf3};
 use crate::query::faces_continue::void_side_orientation;
+use crate::surface::procedural_blend::exact::circle_round_crossings;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::brep_cache::{
@@ -1603,8 +1604,9 @@ fn round_crossing(
 }
 
 /// Where `ray`, over `0..far`, crosses the surface face `f` lies on, without a solve, for a
-/// plane, a cylinder, a cone, a sphere or a torus: [`PlaneCrossing::Clear`] when it does not
-/// come within `reach` of it there, [`PlaneCrossing::At`] the crossings.
+/// plane, a cylinder, a cone, a sphere, a torus or the round of a circular edge
+/// ([`circle_round_crossings`]): [`PlaneCrossing::Clear`] when it does not come within `reach`
+/// of it there, [`PlaneCrossing::At`] the crossings.
 /// [`PlaneCrossing::Solve`] (the solves decide) for a face on any other surface; a ray lying
 /// within about 3° of a plane (`|n·d| < 0.05`), of a cylinder's axis or of a cone's side, or
 /// passing within `reach` of a round side without crossing it clearly, where the solves find
@@ -1633,7 +1635,17 @@ fn plane_crossing(b: &Brep, f: FaceId, ray: Ray, far: f64, reach: f64) -> Result
             let at = torus.line_crossings(ray.origin, ray.direction, reach);
             return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::At));
         }
-        _ => return Ok(PlaneCrossing::Solve),
+        // a fillet round a circular edge is the revolved arc it was made as, with its torus
+        _ => {
+            let at = qf1::probe(circle_round_crossings(
+                surface,
+                ray.origin,
+                ray.direction,
+                reach,
+            ))?
+            .flatten();
+            return Ok(round_crossing(at, ray, far, reach, PlaneCrossing::At));
+        }
     };
     let (origin, normal, _) = plane.is_planar();
     let across = normal.dot(ray.direction);
