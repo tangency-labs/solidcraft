@@ -5102,6 +5102,7 @@ mod tests {
         h.app.space_mouse.device = Some(device.into());
 
         // Two new menus, the second with a name and two tools.
+        h.call("ui.prefs", json!({"open":"Navigation"}));
         h.app.menu.radial_editor = true;
         h.settle();
         for handle in ["radial:own:new", "radial:own:new", "radial:own:name"] {
@@ -5114,7 +5115,8 @@ mod tests {
         let rings = h.app.preferences.space_mouse_rings.clone();
         assert_eq!(rings.iter().map(|ring| (ring.id, ring.name.as_str(), ring.tools.len())).collect::<Vec<_>>(), [(1, "", 0), (2, "Checking", 2)]);
         assert!(h.app.preferences.radial_tools == Default::default(), "the model's and the sketch's own menus stay");
-        h.app.menu.radial_editor = false;
+        h.call("ui.prefs", json!({"button":"ok"}));
+        h.frames(2);
         h.app.preferences.space_mouse_rings[1].tools = vec!["view.perspective".into(), "a tool of a newer version".into(), "edit.undo".into()];
         assert_eq!(crate::prefs::button_job_label(&h.app, false, Some(&ButtonJob::Ring(2))), "Radial menu: Checking");
         assert_eq!(items(&h.app, &Target::Ring { id: 2 }).iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["view.perspective", "edit.undo"]);
@@ -5147,6 +5149,7 @@ mod tests {
         press(&mut h, device);
         assert!(h.app.viewport.context_menu.is_none());
         assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some("No tools selected"));
+        h.call("ui.prefs", json!({"open":"Navigation"}));
         h.app.menu.radial_editor = true;
         h.settle();
         for handle in ["radial:own:1", "radial:own:delete"] {
