@@ -1,0 +1,42 @@
+{
+  "en": {
+    "home.pin": "Pin to Top",
+    "home.pinned": "Pinned",
+    "home.unpin": "Unpin"
+  },
+  "ar": {
+    "home.pin": "تثبيت في الأعلى",
+    "home.pinned": "مثبّت",
+    "home.unpin": "إلغاء التثبيت"
+  },
+  "de": {
+    "home.pin": "Oben anheften",
+    "home.pinned": "Angeheftet",
+    "home.unpin": "Lösen"
+  },
+  "he": {
+    "home.pin": "הצמדה למעלה",
+    "home.pinned": "מוצמד",
+    "home.unpin": "ביטול הצמדה"
+  },
+  "ja": {
+    "home.pin": "先頭に固定",
+    "home.pinned": "固定済み",
+    "home.unpin": "固定を解除"
+  },
+  "ko": {
+    "home.pin": "맨 위에 고정",
+    "home.pinned": "고정됨",
+    "home.unpin": "고정 해제"
+  },
+  "vi": {
+    "home.pin": "Ghim lên đầu",
+    "home.pinned": "Đã ghim",
+    "home.unpin": "Bỏ ghim"
+  },
+  "zh": {
+    "home.pin": "固定到顶部",
+    "home.pinned": "已固定",
+    "home.unpin": "取消固定"
+  }
+}

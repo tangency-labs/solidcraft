@@ -922,6 +922,9 @@ mod web {
                         *r = new.clone();
                     }
                 }
+                if self.app.home.pinned.remove(&old) {
+                    self.app.home.pinned.insert(new.clone());
+                }
                 if let Some(at) = self.app.home.opened_at.remove(&old) {
                     self.app.home.opened_at.insert(new.clone(), at);
                 }
@@ -1254,7 +1257,8 @@ mod web {
                     recent.push(p);
                 }
             }
-            recent.truncate(solidcraft_ui_egui::home::MAX_RECENT);
+            self.app.home.arrange_recent();
+            let recent = &self.app.home.recent;
             // Remembered files that no recent design or autosave names are forgotten in time.
             let recovered = self.files.recovery.borrow().as_ref().and_then(|(_, p)| p.clone());
             let keep = recent.iter().chain(recovered.as_ref()).filter_map(|p| disk::parse(p)).map(|(id, _)| id.to_string()).collect();

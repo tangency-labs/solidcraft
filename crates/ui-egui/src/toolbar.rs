@@ -666,7 +666,7 @@ impl FileAction {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
             Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
             Self::Redo => !app.session.redo.is_empty(),
-            Self::ClearRecent => !app.home.recent.is_empty(),
+            Self::ClearRecent => app.home.recent.len() > app.home.pinned_count(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
             Self::Revert => app.session.path.is_some(),
             Self::AgentChat => crate::agent_chat::app_bar_button_shown(app),
@@ -719,9 +719,10 @@ impl FileAction {
                 // `HomeState::forget`: that also drops each design's security-scoped bookmark, and
                 // Clear Recent has never touched those (a design open now, or a linked file, keeps
                 // its access).
-                let cleared = std::mem::take(&mut app.home.recent);
+                // The pinned ones stay (#35520).
+                let cleared = app.home.recent.split_off(app.home.pinned_count());
+                app.home.opened_at.retain(|path, _| !cleared.contains(path));
                 app.home.forgotten.extend(cleared);
-                app.home.opened_at.clear();
             }
             Self::Settings => crate::prefs::open_at(app, 0),
             Self::Shortcuts => {
@@ -795,6 +796,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
     rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
+    let pinned = app.home.pinned_count();
     let mut recent: Vec<Item> = app
         .home
         .recent
@@ -803,11 +805,19 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         .map(|(i, path)| {
             let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
             let (label, full) = recent_row_text(path, missing);
-            button(&format!("recent:{i}"), &label, "open", Some(&full))
+            let mut pin = crate::home::pin_item(app, &format!("recent_pin:{i}"), i < pinned).checked(i < pinned).keep_open(true);
+            pin.tip = Some(pin.label.clone());
+            button(&format!("recent:{i}"), &label, "open", Some(&full)).secondary(pin)
         })
         .collect();
+    if pinned > 0 {
+        if recent.len() > pinned {
+            recent.insert(pinned, Item::sep());
+        }
+        recent.insert(0, Item::heading(tr!(app, "home.pinned")));
+    }
     recent.push(Item::sep());
-    recent.push(button("clear_recent", tr!(app, "ui.clear_recent"), "delete", None));
+    recent.push(button("clear_recent", tr!(app, "ui.clear_recent"), "delete", None).on_if(FileAction::ClearRecent.enabled(app)));
     rows.push(Item::submenu("file.open_recent", tr!(app, "ui.open_recent"), "open", recent));
     if app.services.browser_files.is_some() {
         rows.push(row("browser_files", tr!(app, "file_menu.browser_files"), "", "open", true));
@@ -996,6 +1006,13 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
     if let Some(i) = id.strip_prefix("recent:").and_then(|i| i.parse::<usize>().ok()) {
         if let Some(path) = app.home.recent.get(i).cloned() {
             FileAction::OpenRecent(path).run(app);
+        }
+        return;
+    }
+    if let Some(i) = id.strip_prefix("recent_pin:").and_then(|i| i.parse::<usize>().ok()) {
+        if let Some(path) = app.home.recent.get(i).cloned() {
+            let pin = i >= app.home.pinned_count();
+            app.home.set_pinned(&path, pin);
         }
         return;
     }
@@ -5483,6 +5500,35 @@ mod header_report_tests {
         assert!(h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"), "{:?}", h.app.home.forgotten);
         h.app.home.add_recent("/opfs/a.sc");
         assert!(!h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"));
+    }
+
+    /// #35520: the pin at a row's end keeps the design on top, under Pinned, and the menu open.
+    /// Clear Recent leaves the pinned ones, and is off when there are no others.
+    #[test]
+    fn open_recent_pins_designs_that_clear_recent_keeps() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.recent = vec!["/opfs/a.sc".into(), "/opfs/b.sc".into()];
+        let ids = |app: &SolveApp| {
+            let rows = file_rows(app);
+            let recent = rows.into_iter().find(|row| row.id == "file.open_recent").unwrap().children;
+            recent.into_iter().map(|row| if row.enabled { row.id } else { format!("({})", row.id) }).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&h.app), ["recent:0", "recent:1", "(-)", "clear_recent"]);
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appbar:folder"}})).unwrap();
+        h.step(&json!({"widget":"Open Recent"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"menu:recent_pin:1"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.home.recent, ["/opfs/b.sc", "/opfs/a.sc"]);
+        assert_eq!(ids(&h.app), ["(#Pinned)", "recent:0", "(-)", "recent:1", "(-)", "clear_recent"]);
+        h.step(&json!({"widget":"Clear Recent"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.home.recent, ["/opfs/b.sc"]);
+        assert!(h.app.home.forgotten.contains("/opfs/a.sc") && !h.app.home.forgotten.contains("/opfs/b.sc"));
+        assert_eq!(ids(&h.app), ["(#Pinned)", "recent:0", "(-)", "(clear_recent)"]);
+        run_file_row(&mut h.app, "recent_pin:0");
+        assert_eq!(ids(&h.app), ["recent:0", "(-)", "clear_recent"]);
     }
 
     #[test]

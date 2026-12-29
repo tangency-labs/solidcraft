@@ -2274,6 +2274,7 @@ impl SolveApp {
             "recent": self.home.recent,
             "recent_opened_at": self.home.opened_at,
             "recent_forgotten": self.home.forgotten,
+            "recent_pinned": self.home.pinned,
             "shortcut_box": self.sbox.prefs(),
             "shortcuts": self.keymap.prefs(),
             "toolbar": self.toolbar_custom.prefs(),
@@ -2373,6 +2374,7 @@ impl SolveApp {
                 .unwrap_or_default()
         };
         history_folds::load_prefs(self, &v);
+        self.home.pinned = keys("recent_pinned");
         self.home.recent = v
             .get("recent")
             .and_then(Value::as_array)
@@ -2381,13 +2383,15 @@ impl SolveApp {
                 // shown once (#23033), also when it is spelt two ways (#27583).
                 let mut recent: Vec<String> = Vec::new();
                 for p in a.iter().filter_map(Value::as_str) {
-                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| solidcraft_engine::io::vfs::same_path_text(r, p)) {
+                    if recent.len() < home::MAX_RECENT + home::MAX_PINNED && !recent.iter().any(|r| solidcraft_engine::io::vfs::same_path_text(r, p))
+                    {
                         recent.push(p.to_string());
                     }
                 }
                 recent
             })
             .unwrap_or_default();
+        self.home.arrange_recent();
         self.home.forgotten = keys("recent_forgotten");
         // The Mac App Store build starts access to the recent files through their bookmarks
         // before anything reads them (thumbnails, Open Recent, reopening). A no-op elsewhere.
