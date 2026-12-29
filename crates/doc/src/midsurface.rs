@@ -7473,6 +7473,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cavity_is_found_in_a_tubes_wall_when_its_edges_come_after_many_others() {
+        // The tube of radii 8 and 10, 50 long, standing on a plate with 12 sides, 20 thick, and the
+        // same void inside its wall. The body has far more edges than faces, and the void's are its
+        // last: a search that stops at the number of faces reads none of them.
+        let corner = |k: u32| {
+            let angle = f64::from(k) * PI / 6.0;
+            Vec2::new(30.0 * angle.det_cos(), 30.0 * angle.det_sin())
+        };
+        let twelve = Region2 { outer: Loop2::polygon(&(0..12).map(corner).collect::<Vec<_>>()), holes: vec![] };
+        let plate = extrude(&Plane::XY, &[twelve], -20.0, 0.0).unwrap().pop().unwrap();
+        let clear = union(&plate, &tube(8.0, 10.0, 0.0, 50.0));
+        let part = solidcraft_kernel::boolean(&clear, &cuboid([-0.4, 8.6, 20.0], [0.4, 9.4, 30.0]), BoolOp::Cut).unwrap().unwrap();
+        // The void adds 6 faces and 12 edges; every edge read inside its box is one of those 12.
+        assert_eq!((part.face_count(), part.edge_count()), (clear.face_count() + 6, clear.edge_count() + 12));
+        let q = Query::of(&part);
+        let of_void: Vec<usize> = (0..part.edge_count())
+            .filter(|e| {
+                let [t0, t1] = q.edge_interval(*e).unwrap();
+                let (p, _) = q.edge_at(*e, 0.5 * (t0 + t1)).unwrap();
+                p.x.abs() < 0.5 && (8.5..9.5).contains(&p.y) && (19.5..30.5).contains(&p.z)
+            })
+            .collect();
+        assert_eq!(of_void.len(), 12, "{of_void:?}");
+        assert!(of_void[0] >= part.face_count(), "edges {of_void:?} of {} faces", part.face_count());
+        let blocked = |body: &Body| {
+            let a = analyze(body, &opts(5.0)).unwrap();
+            let round: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round()).collect();
+            assert_eq!(round.len(), 1, "{:?}", a.pairs);
+            round[0].notes.iter().any(|n| n.starts_with("blocked: an edge of the body runs inside the round wall"))
+        };
+        assert!(blocked(&part));
+        assert!(!blocked(&clear));
+    }
+
+    #[test]
     fn a_short_small_ring_on_a_long_plate_is_still_paired() {
         // A plate 10,000 x 20 x 2 with a ring of radii 3 and 5, 2 tall (z = 2 to 4), standing on
         // it at the origin. A thousandth of the body is about 10: a probe that far from the
