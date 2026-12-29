@@ -18036,8 +18036,11 @@ mod tests {
     /// passes once they are past the bound found ([`NoUse`]). The trims leave a sphere's
     /// parallel in their middle, by more and by less than the cutoff, on the edge's parameter
     /// and on one of their own, beside the origin and far from it, with and without a budget of
-    /// pieces and a finite `over`, bounded as fitted trims and at equal parameters. Past the
-    /// cutoff they make at most two thirds of the pieces.
+    /// pieces and a finite `over`, bounded as fitted trims and at equal parameters.
+    ///
+    /// Where the pair is moved onto the grid and is past the cutoff, none of the moved pair's
+    /// pieces is made, and no more of the pair's own than before. (Far from the origin the
+    /// coordinates round by more than the grid's step allows, so there is no moved pair.)
     #[test]
     fn a_trims_bound_is_that_of_the_whole_bisections() {
         use crate::geom::axis2_placement::Axis2Placement;
@@ -18046,7 +18049,7 @@ mod tests {
         use crate::surface::sphere::Sphere;
 
         let (mut past, mut within) = (0, 0);
-        let mut made = [0_u64; 2];
+        let mut spared = 0;
         for (at, budgets) in [
             (Point3::new(0.0, 0.0, 0.0), &[None, Some(512)][..]),
             (Point3::new(540_010.0, 6_580_005.0, 10.0), &[None][..]),
@@ -18085,29 +18088,41 @@ mod tests {
                                     .unwrap()
                                     .unwrap();
                                 pair.to_the_end = to_the_end;
-                                let outcome = bound_trim_pair(
-                                    &k,
-                                    &surface,
-                                    &curve,
-                                    &uv,
-                                    [0.0, 1.0],
-                                    1e-8,
-                                    limits,
-                                    budget,
-                                    correspondence,
-                                    false,
-                                    true,
-                                    false,
-                                    false,
-                                    false,
-                                    None,
-                                    &pair,
-                                )
-                                .unwrap();
-                                (outcome, k.work_counters.trim_bisection_pieces())
+                                let window = nurbs_uv_box(&pair.wn);
+                                let off = bisection_residual(&k, &surface, &pair.net, window)
+                                    .unwrap()
+                                    .unwrap();
+                                let bound = |pair: &TrimPair| {
+                                    let before = k.work_counters.trim_bisection_pieces();
+                                    let outcome = bound_trim_pair(
+                                        &k,
+                                        &surface,
+                                        &curve,
+                                        &uv,
+                                        [0.0, 1.0],
+                                        1e-8,
+                                        limits,
+                                        budget,
+                                        correspondence,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        None,
+                                        pair,
+                                    )
+                                    .unwrap();
+                                    let made = k.work_counters.trim_bisection_pieces() - before;
+                                    (outcome, made)
+                                };
+                                let (outcome, made) = bound(&pair);
+                                // (the pieces of the moved pair among them, bounded on its own)
+                                let moved = pair.on_grid(limits[0], off).map(|m| bound(&m).1);
+                                (outcome, made, moved)
                             };
-                            let (whole, all) = run(true);
-                            let (got, pieces) = run(false);
+                            let (whole, all, all_moved) = run(true);
+                            let (got, pieces, moved) = run(false);
                             assert_eq!(
                                 got.to_certificate().to_bits(),
                                 whole.to_certificate().to_bits(),
@@ -18116,12 +18131,19 @@ mod tests {
                                 correspondence == Correspondence::Fitted
                             );
                             assert!(pieces <= all, "{pieces} pieces, {all} before");
-                            match whole {
-                                TrimBoundOutcome::Proved(g) if g <= limits[0] => within += 1,
-                                _ => past += 1,
+                            if matches!(whole, TrimBoundOutcome::Proved(g) if g <= limits[0]) {
+                                within += 1;
+                                continue;
                             }
-                            if matches!(whole, TrimBoundOutcome::Proved(g) if g > limits[0]) {
-                                made = [made[0] + pieces, made[1] + all];
+                            past += 1;
+                            if let (Some(all_moved), Some(moved)) = (all_moved, moved) {
+                                spared += 1;
+                                assert!(all_moved > 0);
+                                assert_eq!(moved, 0, "of {all_moved}");
+                                assert!(
+                                    pieces + all_moved <= all,
+                                    "{pieces} pieces, {all} before, {all_moved} of them moved"
+                                );
                             }
                         }
                     }
@@ -18129,7 +18151,7 @@ mod tests {
             }
         }
         assert!(past > 10 && within > 10, "{past} past, {within} within");
-        assert!(3 * made[0] < 2 * made[1], "{made:?}");
+        assert!(spared > 10, "{spared} spared of {past}");
     }
 
     /// Even with `budget == None`, [`bisect`] stops immediately with `Some(INFINITY)` as soon
@@ -18555,9 +18577,9 @@ mod tests {
         assert!(bound <= 1e-5, "far sphere iso trim bound {bound:e}");
     }
 
-    /// A same-parameter gap costs as many pieces at site coordinates as at the origin: a
-    /// cylinder's circle against a trim of 48 chords that leaves it by more than `enough`, so
-    /// the bisection has to bound the gap itself. Uncentred, the pieces of the far pair stop
+    /// A same-parameter gap costs about as many pieces a pass at site coordinates as at the
+    /// origin: a cylinder's circle against a trim of 48 chords that leaves it by more than
+    /// `enough`, so the bisection has to bound the gap itself. Uncentred, the pieces of the far pair stop
     /// closing with their length and the bisection runs to [`MAX_PIECES`].
     #[test]
     fn a_same_parameter_gap_far_from_the_origin_takes_the_pieces_it_takes_beside_it() {
@@ -18611,8 +18633,12 @@ mod tests {
             "the gap is past `enough`: {near_sampled:e}"
         );
         assert!(near_pieces > 0, "bisected");
+        // (beside the origin the pair takes one pass; the one moved onto the grid, seen past
+        // `enough` at its first pieces' ends, takes none. Far from it the pair takes two, its
+        // own and the recentred one, and is not moved onto the grid, whose step is finer than
+        // the coordinates' rounding. A far pass may take twice the pieces of the near one.)
         assert!(
-            far_pieces <= 2 * near_pieces,
+            far_pieces <= 2 * (2 * near_pieces),
             "{far_pieces} pieces far from the origin, {near_pieces} beside it",
         );
         assert!(near >= near_sampled, "{near:e} under {near_sampled:e}");
