@@ -1289,30 +1289,49 @@ impl Context {
     /// made for: the user's or the system's (`of_sys`), `before`, which a setter has just replaced. The
     /// other one is left its own calls. Where there was none before, nobody is told them in its place,
     /// the new one neither.
+    ///
+    /// The two are told each event as they are where none was replaced: the user's observer before the
+    /// system's, one event after another, so each event stands on its own here (#40645 review). Pinned
+    /// by `a_replaced_observer_keeps_its_place_in_the_order_of_the_calls`.
     fn keep_told(&mut self, before: BoxedCallback, of_sys: bool) {
         let here = Arc::downgrade(&self.identities.observers);
         let tag = Arc::new(());
-        let mut left = Vec::new();
+        let mut left = false;
+        let mut late = Vec::new();
         let stand = kept_calls(&mut self.late_notifications, HeldEdit::standing);
-        for (held, kept) in self.late_notifications.iter_mut().zip(stand) {
+        for (held, kept) in core::mem::take(&mut self.late_notifications)
+            .into_iter()
+            .zip(stand)
+        {
             if !(kept && held.observers.ptr_eq(&here)) {
+                late.push(held);
                 continue;
             }
-            let all = held.events.len();
-            let [by_user, by_sys] = &mut held.told;
-            let told = core::mem::replace(if of_sys { by_sys } else { by_user }, all);
-            if before.is_some() && told < all {
-                left.push(HeldCalls {
+            let [by_user, by_sys] = held.told;
+            for (at, event) in held.events.into_iter().enumerate() {
+                let [user, sys] = [by_user, by_sys].map(|told| usize::from(told > at));
+                let (its, others) = if of_sys {
+                    ([1, sys], [user, 1])
+                } else {
+                    ([user, 1], [1, sys])
+                };
+                let calls = |observers, event, told| HeldCalls {
                     edits: held.edits.clone(),
                     since: held.since,
-                    observers: Arc::downgrade(&tag),
-                    events: held.events.clone(),
-                    told: if of_sys { [all, told] } else { [told, all] },
-                });
+                    observers,
+                    events: vec![event],
+                    told,
+                };
+                let its = (before.is_some() && its != [1; 2])
+                    .then(|| calls(Arc::downgrade(&tag), event.clone(), its));
+                left |= its.is_some();
+                let others = (others != [1; 2]).then(|| calls(here.clone(), event, others));
+                let [first, second] = if of_sys { [others, its] } else { [its, others] };
+                late.extend(first.into_iter().chain(second));
             }
         }
-        if !left.is_empty() {
-            self.late_notifications.append(&mut left);
+        self.late_notifications = late;
+        if left {
             let (user, sys) = if of_sys {
                 (None, before)
             } else {
@@ -3440,6 +3459,72 @@ mod tests {
                 [2, 3].map(ObjectKey),
                 "{of_user} {alone}"
             );
+            assert!(context.late_notifications.is_empty() && context.replaced_observers.is_empty());
+        }
+    }
+
+    /// (solidcraft#40645 review) Two events are held as a panic unwinds, and one of the two observers is
+    /// replaced then. Each event is told to the user's observer first and to the system's next, as with
+    /// neither replaced: the replaced one keeps its place.
+    #[test]
+    fn a_replaced_observer_keeps_its_place_in_the_order_of_the_calls() {
+        #[derive(Debug)]
+        struct Told(&'static str, Arc<Mutex<Vec<(&'static str, u64)>>>);
+        impl NotifyCallback for Told {
+            fn execute(
+                &mut self,
+                _operation: object::NotifyOperation,
+                caller: object::ObjectRef,
+                _first: Option<object::ObjectRef>,
+                _second: Option<object::ObjectRef>,
+                _third: Option<object::ObjectRef>,
+            ) -> Result<()> {
+                self.1.lock().unwrap().push((self.0, caller.key.0));
+                Ok(())
+            }
+        }
+        struct Replaces<'a>(&'a mut Context, Option<CandidateScope>, bool, BoxedCallback);
+        impl Drop for Replaces<'_> {
+            fn drop(&mut self) {
+                self.0.close_candidate(self.1.take().unwrap(), true);
+                if self.2 {
+                    self.0.set_user_notify_callback(self.3.take());
+                } else {
+                    self.0.set_sys_notify_callback(self.3.take());
+                }
+            }
+        }
+        for of_user in [true, false] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let told = |name| -> BoxedCallback { Some(Box::new(Told(name, log.clone()))) };
+            let mut context = Context::default();
+            context.set_user_notify_callback(told("user"));
+            context.set_sys_notify_callback(told("system"));
+            let trial = context.open_candidate();
+            relay_event(&mut context, 1);
+            relay_event(&mut context, 2);
+            let new = told("new");
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _replaces = Replaces(&mut context, Some(trial), of_user, new);
+                panic!("an edit panics");
+            }));
+            assert!(run.is_err());
+            assert!(log.lock().unwrap().is_empty(), "told in the unwinding");
+            relay_event(&mut context, 3);
+            let last = if of_user {
+                ["new", "system"]
+            } else {
+                ["user", "new"]
+            };
+            let want = [
+                ("user", 1),
+                ("system", 1),
+                ("user", 2),
+                ("system", 2),
+                (last[0], 3),
+                (last[1], 3),
+            ];
+            assert_eq!(*log.lock().unwrap(), want, "{of_user}");
             assert!(context.late_notifications.is_empty() && context.replaced_observers.is_empty());
         }
     }
