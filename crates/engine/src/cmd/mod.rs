@@ -1061,6 +1061,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
+    v.extend(sweep_clearance::removal_path::COMMANDS.iter());
     v.extend(terminals::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());

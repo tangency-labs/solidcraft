@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect.find_removal_path": "Find Removal Path",
+    "cmd.inspect.removal_path": "Check Removal Path"
+  },
+  "ar": {
+    "cmd.inspect.find_removal_path": "البحث عن مسار الإزالة",
+    "cmd.inspect.removal_path": "التحقق من مسار الإزالة"
+  },
+  "he": {
+    "cmd.inspect.find_removal_path": "חיפוש מסלול הוצאה",
+    "cmd.inspect.removal_path": "בדיקת מסלול הוצאה"
+  },
+  "ja": {
+    "cmd.inspect.find_removal_path": "取り外し経路を検索",
+    "cmd.inspect.removal_path": "取り外し経路をチェック"
+  },
+  "vi": {
+    "cmd.inspect.find_removal_path": "Tìm đường tháo",
+    "cmd.inspect.removal_path": "Kiểm tra đường tháo"
+  },
+  "zh": {
+    "cmd.inspect.find_removal_path": "查找拆卸路径",
+    "cmd.inspect.removal_path": "检查拆卸路径"
+  }
+}

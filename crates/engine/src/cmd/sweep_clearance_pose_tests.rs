@@ -372,6 +372,30 @@ fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
     assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (0, 2), "{r}");
 }
 
+/// A leg of a route that cannot be worked out, here for want of pairs, is told with its reason, and the
+/// others are played all the same: the route is not free, and the call is not refused.
+#[test]
+fn a_leg_that_cannot_be_worked_out_is_told_and_the_others_are_played() {
+    let mut s = three_blocks();
+    // Up to 5 mm before `BA`, on through `BC`'s place, and up from there.
+    let call = json!({"occurrences": ["B"], "route": [{"move": [-5, 0, 0]}, {"move": [0, 0, 50]}, {"move": [0, 0, 5]}], "clearance": 1});
+    let whole = run(&mut s, "inspect.removal_path", call.clone());
+    assert_eq!(whole["result"], "free", "{whole}");
+    let limit = pose_counts::SizeLimitGuard::set(None, Some(0));
+    let r = run(&mut s, "inspect.removal_path", call);
+    drop(limit);
+    assert_eq!((&r["result"], r["legs"].as_array().unwrap().len()), (&json!("undecided"), 3), "{r}");
+    let open = r["unsettled"].as_array().unwrap();
+    assert!(!open.is_empty(), "{r}");
+    for stretch in open {
+        let reason = stretch["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("could not be worked out: more than 0 pairs to test") && !reason.contains("bodies`") && !reason.contains("step"),
+            "{r}"
+        );
+    }
+}
+
 /// Three cubes (z 5 to 15) slide over the scan of a floor (z 0) and pass 5 mm above it. With no room for
 /// more than the triangles of the pair at hand, the others are let go and made again, and the answer is
 /// the same. A pair whose own triangles there is no room for, by one byte, is not measured, and neither

@@ -158,7 +158,7 @@ fn placement_rows<'a>(doc: &Document, properties: &PhysicalProperties, paths: im
 
 /// One pose, in the form `occurrence.move` takes: position in mm, the rotation's axis and
 /// angle, and the row-major 3×4 matrix (translation in the last column).
-fn pose(m: &Mat) -> PlacementPose {
+pub(in crate::cmd) fn pose(m: &Mat) -> PlacementPose {
     let (axis, angle) = super::matrix::axis_angle(m);
     PlacementPose {
         position: [m[3][0], m[3][1], m[3][2]],

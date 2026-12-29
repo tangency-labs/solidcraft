@@ -1,0 +1,855 @@
+//! `inspect.removal_path` (#44138): whether parts can be taken out of the design, or put in, along
+//! a route of straight moves and turns.
+//!
+//! The parts are carried along the route as one, on copies of the design: each copy has them where
+//! the route has them ([`Leg::pose`]) and everything else where the design has it. No joint is
+//! solved for that, so nothing follows the parts that `occurrences` does not name. What the joints
+//! say is asked apart ([`Kept`]): one between a part that moves and one that does not stops the
+//! route where it does not allow it.
+//!
+//! Each leg is one sweep of [`super::between`], from its start to its end: a stretch counts as clear
+//! only where the gaps at its two ends and the way between them leave no room for a contact, so a
+//! body that is met only halfway through a turn is found however the leg is given. What that search
+//! does not come to is told as open, and a route with an open stretch is never `free`. A leg that
+//! cannot be worked out is told so and the others are still played: only a cancel ends the command.
+//!
+//! [`Check`] is the route as it is asked for, read and placed. It is played by [`Check::play`]; the
+//! waypoints themselves are [`Waypoint`], apart from it, for whatever else gives or takes a route.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cad_geom::rigid_way::Way;
+use serde_json::Value;
+use solidcraft_doc::joints::{Joint, SOLVED_PLACEMENT_MM, SOLVED_PLACEMENT_RAD, values_reaching_poses_at};
+use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, apply_vector, mat_inverse, mat_mul};
+use solidcraft_geom::Vec3Geom as _;
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::watch::cancelled;
+
+use super::super::CommandSpec;
+use super::super::clearance::PairCache;
+use super::super::component::properties::pose as placement_pose;
+use super::super::component::refuse_held;
+use super::super::joints::{joint_id, occurrence_id};
+use super::between::{Passage, TOO_MANY_UNKNOWN, tried};
+use super::{Ignore, Motion, Scene, Sweep};
+use crate::params::{bad, num, string_list};
+use crate::schema::clearance::MAX_CLEARANCE;
+use crate::schema::motion_analysis::DeclaredPair;
+use crate::schema::removal_path::{
+    Block, DEFAULT_GAP_TOLERANCE, LegResult, LegUnit, MAX_BASIS, MAX_BUDGET_S, MAX_LISTED, MAX_MOVED, MovedPart, NamedJoint, Nearest, Outcome,
+    RemovalPath, RemovalPathParams, Route, Unsettled, Waypoint, WaypointFrame,
+};
+use crate::schema::sweep_clearance::{MAX_GAP_TOLERANCE, MIN_GAP_TOLERANCE, UncheckedPair};
+use crate::schema::{TypedContract, output_schema_for};
+use crate::{EngineError, Result, Session};
+
+#[path = "removal_path_search.rs"]
+mod search;
+
+const CMD: &str = "inspect.removal_path";
+const CONTRACT: TypedContract<RemovalPathParams> = TypedContract::new();
+
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Check Removal Path", crate::checked!("inspect.removal_path", removal_path))
+    .icon("interference")
+    .noundo()
+    .read_only()
+    .contract(&CONTRACT)
+    .output(output_schema_for::<RemovalPath>)
+    .params(
+        "occurrences: [id|name] (the parts that move, held together as one; a grounded one is refused); route: [{move: [x,y,z] mm} or {turn: degrees (signed, right-handed), axis: [x,y,z], pivot?: [x,y,z] mm (default the origin of the frame)}, each with frame?: \"world\" (default) or id|name of an occurrence (its axes where it is when the leg starts)] (1 to 100 legs, one after the other from where the parts are); \
+         reverse?: bool (play it from its end back to where the parts are: the way in); against?: [bodies or occurrences] (default: every other body); exclude_pairs?: [[a, b]] (not checked); release?: [joint id|name] (taken apart first; every other joint is kept); clearance?: mm (default 0: only an overlap stops them, a part may slide along another); \
+         gap_tolerance?: mm, at least 0.00001 (default 0.01); budget_s?: seconds (default 60, 10 in a browser; at most 3600); basis?: string (of an earlier reply: only says whether it still holds) \
+         → result: free (nothing stops them, between the ends of the legs too) | blocked | undecided (not all of it is settled: this is not a free way) | unchanged | outdated (with basis); occurrences: [{id, name}]; reversed; \
+         blocked_by: {leg (1 for the first), at (the first position they cannot take), clear_to, travelled, unit: mm | degrees, a?, b? (the bodies), joint?: {id, name}, reason} or null (the first in the order played); unsettled: [{leg, from, to, unit, a?, b?, joint?, reason}]; unsettled_more?; unchecked?: [{a, b, reason}] (pairs the way can bring together that could not be measured, such as with an open surface: never counted as clear); \
+         min_clearance: {distance, at_least, a, b, leg, at, unit, from?, to?, exact} or null (over the legs they get through); legs: [{leg, length, unit, result (or not_played), min_clearance?, moved: {position, axis, angle_deg, matrix} (how they have been moved in the world at its end)}]; kept_joints?; released_joints?; intended?; checked; basis; measurements; elapsed_ms. \
+         The route is played on a copy: neither the design nor its undo steps change",
+    ), search::COMMAND];
+
+/// How long a check may take without `budget_s` (s). The browser's one thread has less.
+const BUDGET_S: f64 = if cfg!(target_arch = "wasm32") { 10.0 } else { 60.0 };
+/// Most stretches the reply lists as unsettled.
+const MAX_UNSETTLED: usize = 100;
+/// How many steps a leg is taken in to follow the joints along it: a turn goes 15 degrees in one
+/// at most, near enough for the values of one to lead to those of the next.
+const JOINT_STEPS: usize = 24;
+/// How closely the place where a joint reaches a limit is looked for, as halvings of a step.
+const LIMIT_HALVINGS: usize = 40;
+/// How far a joint may be from holding two parts and still hold them (mm, radians): twice what a
+/// solve's own rounding leaves.
+const HELD: (f64, f64) = (2.0 * SOLVED_PLACEMENT_MM, 2.0 * SOLVED_PLACEMENT_RAD);
+/// What the `basis` of a reply starts with. It is raised with a change to what a check finds, so
+/// that no reply of an earlier version passes for one of this.
+const BASIS_VERSION: &str = "rp1";
+
+/// A part that is carried along.
+struct Carried {
+    occurrence: u64,
+    /// Where the design has it, in its parent.
+    own: Mat,
+    /// Where its parent is in the world, and the way back from there.
+    parent: Mat,
+    back: Mat,
+}
+
+/// One leg of a route: parts carried as one, from where the legs before it leave them.
+pub(super) struct Leg {
+    parts: Arc<[Carried]>,
+    /// What the legs before it have moved the parts by, in the world.
+    before: Mat,
+    /// What they are moved by for each unit of the leg: a mm of a slide, a degree of a turn.
+    pub(super) way: Way,
+}
+
+impl Leg {
+    /// What the parts have been moved by at position `x` of the leg, in the world.
+    fn moved(&self, x: f64) -> Result<Mat> {
+        let m = self.way.placement(x).ok_or_else(|| bad(CMD, "a waypoint leads nowhere"))?;
+        Ok(mat_mul(&m, &self.before))
+    }
+
+    /// Puts the parts of `t`, a copy of the design, where the leg has them at `x`. Nothing else is
+    /// moved: no joint is solved and no feature is made anew.
+    pub(super) fn pose(&self, t: &mut Session, x: f64) -> Result<()> {
+        let moved = self.moved(x)?;
+        let to: HashMap<u64, Mat> =
+            self.parts.iter().map(|part| (part.occurrence, mat_mul(&part.back, &mat_mul(&moved, &mat_mul(&part.parent, &part.own))))).collect();
+        t.pending_moves.retain(|id, _| !to.contains_key(id));
+        for o in &mut t.doc_mut().occurrences {
+            if let Some(transform) = to.get(&o.id) {
+                o.transform = *transform;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A leg of the route asked for.
+struct Planned {
+    before: Mat,
+    way: Way,
+    /// mm of a slide, or the degrees of a turn, below 0 for one that is.
+    length: f64,
+    unit: LegUnit,
+    /// What the parts have been moved by at its end, in the world.
+    after: Mat,
+}
+
+/// A joint between a part that moves and one that does not.
+struct Kept {
+    joint: Joint,
+    named: NamedJoint,
+}
+
+/// How far a joint lets a leg go.
+enum Allows {
+    All,
+    /// Up to this position, and why no farther.
+    UpTo(f64, String),
+    /// It is not known.
+    Unknown(String),
+}
+
+/// A check as it was asked for, with the parts and the legs where the design has them.
+struct Check {
+    parts: Arc<[Carried]>,
+    moved: Vec<MovedPart>,
+    waypoints: Vec<Placed>,
+    legs: Vec<Planned>,
+    reverse: bool,
+    threshold: f64,
+    tolerance: f64,
+    budget: Duration,
+    /// The design as it is shown, and as the joints are read.
+    doc: Document,
+    model: Arc<ModelState>,
+    kept: Vec<Kept>,
+    released: Vec<NamedJoint>,
+    scene: Scene,
+    moving: Vec<String>,
+    candidates: Vec<String>,
+    excluded: Ignore,
+}
+
+fn removal_path(s: &mut Session, p: &Value) -> Result<Value> {
+    let started = web_time::Instant::now();
+    let earlier = match p.get("basis") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(basis)) if basis.len() <= MAX_BASIS => Some(basis.as_str()),
+        Some(_) => return Err(bad(CMD, "`basis` must be the `basis` of an earlier reply")),
+    };
+    let check = Check::read(s, p, "route")?;
+    let basis = check.basis(s);
+    let mut reply = match earlier {
+        Some(earlier) => {
+            let same = basis.as_deref() == Some(earlier);
+            let checked = if same {
+                "Nothing was checked: the design still has everything the earlier reply depends on as it was."
+            } else {
+                "Nothing was checked: something the earlier reply depends on has changed, so it no longer holds. Check the route again."
+            };
+            check.reply(if same { Outcome::Unchanged } else { Outcome::Outdated }, checked.to_string())
+        }
+        None => check.play(s, started)?,
+    };
+    reply.basis = basis;
+    reply.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
+}
+
+/// `x` to five places, for a text.
+fn short(x: f64) -> f64 {
+    (x * 1e5).round() / 1e5
+}
+
+/// A way along a leg, in words.
+fn in_unit(x: f64, unit: LegUnit) -> String {
+    match unit {
+        LegUnit::Mm => format!("{} mm", short(x)),
+        LegUnit::Degrees => format!("{} degrees", short(x)),
+    }
+}
+
+/// Why something could not be worked out, without the command's name in front.
+fn why(e: EngineError) -> String {
+    match e {
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    }
+}
+
+/// A waypoint, with where the design has its frame, and whether that is carried along.
+struct Placed {
+    point: Waypoint,
+    frame: Mat,
+    goes: bool,
+}
+
+impl Placed {
+    /// The leg to this waypoint, from where the legs before it leave the parts. `wrong` words a
+    /// refusal.
+    fn leg(&self, before: Mat, wrong: &dyn Fn(&str) -> EngineError) -> Result<Planned> {
+        let frame = if self.goes { mat_mul(&before, &self.frame) } else { self.frame };
+        let (way, length, unit) = match (&self.point.slide, self.point.turn) {
+            (Some(by), _) => {
+                let by = apply_vector(&frame, by.0);
+                let along = by.normalized().ok_or_else(|| wrong("`move` must not be zero"))?;
+                (Way::Slide(along), by.len(), LegUnit::Mm)
+            }
+            (None, Some(turn)) => {
+                let axis = apply_vector(&frame, self.point.axis.ok_or_else(|| wrong("`turn` needs an `axis`"))?.0);
+                let axis = axis.normalized().ok_or_else(|| wrong("`axis` must not be zero"))?;
+                let on_axis = apply_point(&frame, self.point.pivot.map_or(Vec3::ZERO, |pivot| pivot.0));
+                (Way::Turn { on_axis, axis, angle: 1.0_f64.to_radians() }, turn, LegUnit::Degrees)
+            }
+            (None, None) => return Err(wrong("give one of `move` and `turn`")),
+        };
+        let end = way.placement(length).ok_or_else(|| wrong("it leads nowhere"))?;
+        Ok(Planned { before, way, length, unit, after: mat_mul(&end, &before) })
+    }
+}
+
+/// The refusal of waypoint `k`, counted from 0.
+fn wrong_waypoint(k: usize) -> impl Fn(&str) -> EngineError {
+    move |message| bad(CMD, format!("waypoint {}: {message}", k + 1))
+}
+
+/// The legs of `route`, each from where the one before leaves the parts.
+fn planned(route: &[Placed]) -> Result<Vec<Planned>> {
+    let mut before = IDENTITY;
+    let mut legs = Vec::with_capacity(route.len());
+    for (k, point) in route.iter().enumerate() {
+        let leg = point.leg(before, &wrong_waypoint(k))?;
+        before = leg.after;
+        legs.push(leg);
+    }
+    Ok(legs)
+}
+
+impl Nearest {
+    /// The nearer of the two, for the legs of both.
+    fn and(self, other: Nearest) -> Nearest {
+        let at_least = self.at_least.min(other.at_least);
+        Nearest { at_least, ..if other.distance < self.distance { other } else { self } }
+    }
+}
+
+/// The occurrences that carry `id`: itself and those it is in.
+fn above(doc: &Document, id: u64) -> Vec<u64> {
+    doc.occurrence_path(id).unwrap_or_else(|| vec![id])
+}
+
+impl Check {
+    /// The check `p` asks for, with the legs to the waypoints in `p[key]` one after the other.
+    fn read(s: &Session, p: &Value, key: &str) -> Result<Check> {
+        let number = |k: &str, min: f64, max: f64| match p.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => match num(p, k) {
+                Some(v) if (min..=max).contains(&v) => Ok(Some(v)),
+                _ => Err(bad(CMD, format!("`{k}` must be a number from {min} to {max}"))),
+            },
+        };
+        let flag = |k: &str| match p.get(k) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(on)) => Ok(*on),
+            Some(_) => Err(bad(CMD, format!("`{k}` must be true or false"))),
+        };
+        let list = |k: &str, most: usize| match p.get(k) {
+            None | Some(Value::Null) => Ok([].as_slice()),
+            Some(Value::Array(list)) if list.len() <= most => Ok(list.as_slice()),
+            Some(Value::Array(_)) => Err(bad(CMD, format!("`{k}` must list at most {most}"))),
+            Some(_) => Err(bad(CMD, format!("`{k}` must be a list"))),
+        };
+        let threshold = number("clearance", 0.0, MAX_CLEARANCE)?.unwrap_or(0.0);
+        let tolerance = number("gap_tolerance", MIN_GAP_TOLERANCE, MAX_GAP_TOLERANCE)?.unwrap_or(DEFAULT_GAP_TOLERANCE);
+        let budget = number("budget_s", 0.0, MAX_BUDGET_S)?.unwrap_or(BUDGET_S);
+        if budget <= 0.0 {
+            return Err(bad(CMD, format!("`budget_s` must be above 0 and at most {MAX_BUDGET_S}")));
+        }
+        let reverse = flag("reverse")?;
+        let route = p.get(key).cloned().ok_or_else(|| bad(CMD, format!("`{key}` must list the waypoints")))?;
+        let Route(route) = serde_json::from_value(route).map_err(|e| bad(CMD, format!("`{key}`: {e}")))?;
+
+        let doc = s.placed_document().active_assembly().into_owned();
+        let parts = carried(s, &doc, list("occurrences", MAX_MOVED)?)?;
+        let ids: HashSet<u64> = parts.iter().map(|part| part.occurrence).collect();
+        let is_carried = |id: u64| above(&doc, id).iter().any(|o| ids.contains(o));
+        let mut waypoints = Vec::with_capacity(route.len());
+        for point in route {
+            let id = match &point.frame {
+                WaypointFrame::World => 0,
+                WaypointFrame::Occurrence(named) => occurrence_id(s, Some(named), CMD)?,
+            };
+            let (frame, goes) = if id == 0 { (IDENTITY, false) } else { (solidcraft_doc::joints::occurrence_world(&doc, id), is_carried(id)) };
+            waypoints.push(Placed { point, frame, goes });
+        }
+        let legs = planned(&waypoints)?;
+
+        let mut release: HashSet<u64> = HashSet::new();
+        for joint in list("release", MAX_LISTED)? {
+            release.insert(joint_id(s, Some(joint), CMD)?);
+        }
+        let between = |j: &&Joint| !j.suppressed && is_carried(j.a.occurrence) != is_carried(j.b.occurrence);
+        let (released, kept): (Vec<&Joint>, Vec<&Joint>) = doc.assembly.joints.iter().filter(between).partition(|j| release.contains(&j.id));
+        let named = |j: &Joint| NamedJoint { id: j.id, name: j.name.clone() };
+        for j in &kept {
+            let linked = |l: &&solidcraft_doc::joints::MotionLink| l.a == j.id || l.b == j.id;
+            if doc.assembly.links.iter().any(|l| linked(&l)) {
+                return Err(bad(
+                    CMD,
+                    format!("a motion link ties the joint {} to another one, so other parts would move with it: name it in `release`", j.name),
+                ));
+            }
+        }
+        let released = released.into_iter().map(named).collect();
+        let kept = kept.into_iter().map(|j| Kept { joint: j.clone(), named: named(j) }).collect();
+
+        let scene = Scene::of(s, CMD, true)?;
+        let mut moving: Vec<String> = Vec::new();
+        for part in parts.iter() {
+            moving.extend(scene.under(part.occurrence));
+        }
+        if moving.is_empty() {
+            return Err(bad(CMD, "the parts that move hold no body to check"));
+        }
+        let against = if p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(CMD, p, "against")?) };
+        let candidates = scene.against(s, against, &moving.iter().map(String::as_str).collect(), CMD)?;
+        let mut excluded = Ignore::default();
+        for pair in list("exclude_pairs", MAX_LISTED)? {
+            let side = |v: &Value| match v {
+                Value::String(name) => scene.resolve(s, name, CMD),
+                Value::Number(id) => scene.resolve(s, &id.to_string(), CMD),
+                _ => Err(bad(CMD, "`exclude_pairs` must list [a, b] pairs of bodies or occurrences")),
+            };
+            let Some([a, b]) = pair.as_array().map(Vec::as_slice) else {
+                return Err(bad(CMD, "`exclude_pairs` must list [a, b] pairs of bodies or occurrences"));
+            };
+            excluded.pairs.push((side(a)?, side(b)?));
+        }
+        let moved = parts
+            .iter()
+            .filter_map(|part| doc.occurrences.iter().find(|o| o.id == part.occurrence))
+            .map(|o| MovedPart { id: o.id, name: o.name.clone() })
+            .collect();
+        let budget = Duration::from_secs_f64(budget);
+        let model = s.model.state();
+        Ok(Check {
+            parts,
+            moved,
+            waypoints,
+            legs,
+            reverse,
+            threshold,
+            tolerance,
+            budget,
+            doc,
+            model,
+            kept,
+            released,
+            scene,
+            moving,
+            candidates,
+            excluded,
+        })
+    }
+
+    /// What a reply to this check depends on. `None` where a body's shape has nothing to tell it by.
+    fn basis(&self, s: &Session) -> Option<String> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let numbers = |h: &mut std::collections::hash_map::DefaultHasher, m: &Mat| m.iter().flatten().for_each(|v| v.to_bits().hash(h));
+        for part in self.parts.iter() {
+            part.occurrence.hash(&mut h);
+            numbers(&mut h, &mat_mul(&part.parent, &part.own));
+        }
+        for leg in &self.legs {
+            numbers(&mut h, &leg.before);
+            numbers(&mut h, &leg.after);
+            // Two turns the other way round end in the same place.
+            leg.length.to_bits().hash(&mut h);
+            format!("{:?}", leg.way).hash(&mut h);
+        }
+        (self.reverse, self.threshold.to_bits(), self.tolerance.to_bits()).hash(&mut h);
+        let bodies: HashMap<&str, _> = self.scene.world.bodies.iter().rev().map(|b| (b.name.as_str(), b)).collect();
+        for names in [&self.moving, &self.candidates] {
+            names.len().hash(&mut h);
+            for name in names {
+                name.hash(&mut h);
+                bodies.get(name.as_str())?.geometry_key()?.hash(&mut h);
+            }
+        }
+        for (a, b) in &self.excluded.pairs {
+            for side in [a, b] {
+                let mut names: Vec<&String> = side.iter().collect();
+                names.sort();
+                names.hash(&mut h);
+            }
+        }
+        for kept in &self.kept {
+            let j = &kept.joint;
+            format!("{:?}", (j.id, j.kind, &j.values, &j.limits, &j.exprs, j.flip, j.offset, j.offset_xy, j.angle)).hash(&mut h);
+            for side in [&j.a, &j.b] {
+                side.occurrence.hash(&mut h);
+                numbers(&mut h, &solidcraft_doc::joints::resolve_origin(&self.doc, &self.model, side).ok()?);
+                if side.occurrence != 0 {
+                    numbers(&mut h, &solidcraft_doc::joints::occurrence_world(&self.doc, side.occurrence));
+                }
+            }
+        }
+        for joint in &self.released {
+            joint.id.hash(&mut h);
+        }
+        format!("{:?}", (&s.declared_overlaps, &s.doc.assembly.intended_contacts)).hash(&mut h);
+        Some(format!("{BASIS_VERSION}-{:016x}", h.finish()))
+    }
+
+    /// A reply without a check in it.
+    fn reply(&self, result: Outcome, checked: String) -> RemovalPath {
+        RemovalPath {
+            result,
+            occurrences: self.moved.clone(),
+            reversed: self.reverse,
+            blocked_by: None,
+            unsettled: Vec::new(),
+            unsettled_more: None,
+            unchecked: Vec::new(),
+            min_clearance: None,
+            legs: Vec::new(),
+            kept_joints: self.kept.iter().map(|kept| kept.named.clone()).collect(),
+            released_joints: self.released.clone(),
+            intended: Vec::new(),
+            checked,
+            basis: None,
+            measurements: 0,
+            elapsed_ms: 0.0,
+            param_warnings: Vec::new(),
+        }
+    }
+
+    /// The sweep whose motion and positions each leg sets anew: the pairs measured are kept from one
+    /// to the next. It takes the bodies' names and the pairs left out from the check.
+    fn sweep(&mut self, until: web_time::Instant) -> Sweep {
+        let scene = Scene { world: self.scene.world.clone(), paths: HashMap::new(), meshes: true };
+        Sweep {
+            cmd: CMD,
+            motion: Motion::Leg(Leg { parts: self.parts.clone(), before: IDENTITY, way: Way::STILL }),
+            positions: Vec::new(),
+            step: 0.0,
+            threshold: self.threshold,
+            contact_tolerance: None,
+            unfollowed: false,
+            cache: Arc::new(Mutex::new(PairCache::keeping_sets())),
+            scene,
+            whole: Vec::new(),
+            moving: std::mem::take(&mut self.moving),
+            candidates: std::mem::take(&mut self.candidates),
+            ignore: Ignore::default(),
+            excluded: std::mem::take(&mut self.excluded),
+            until: Some(until),
+        }
+    }
+
+    /// Plays the route, leg by leg, up to where the parts are stopped.
+    fn play(mut self, s: &Session, started: web_time::Instant) -> Result<RemovalPath> {
+        let until = started + self.budget;
+        let mut reply = self.reply(Outcome::Free, String::new());
+        for (k, leg) in self.legs.iter().enumerate() {
+            reply.legs.push(LegResult {
+                leg: k + 1,
+                length: leg.length,
+                unit: leg.unit,
+                result: Outcome::NotPlayed,
+                min_clearance: None,
+                moved: placement_pose(&leg.after),
+            });
+        }
+        let mut sweep = self.sweep(until);
+        let mut told: HashSet<(String, String)> = HashSet::new();
+        let order: Vec<usize> = if self.reverse { (0..self.legs.len()).rev().collect() } else { (0..self.legs.len()).collect() };
+        for k in order {
+            let Some(leg) = self.legs.get(k) else { continue };
+            let played = match play_leg(s, &mut sweep, &self, leg, k + 1, until) {
+                Ok(played) => played,
+                Err(_) if cancelled() => return Err(bad(CMD, "cancelled")),
+                Err(e) => Played { unsettled: vec![self.not_worked_out(leg, k + 1, e)], ..Played::default() },
+            };
+            reply.measurements += played.measurements;
+            reply.intended.extend(played.intended.into_iter().filter(|pair| told.insert((pair.a.clone(), pair.b.clone()))));
+            let blocked = played.blocked.is_some();
+            let result = match (&played.blocked, played.unsettled.is_empty()) {
+                (Some(_), _) => Outcome::Blocked,
+                (None, true) => Outcome::Free,
+                (None, false) => Outcome::Undecided,
+            };
+            if let Some(row) = reply.legs.get_mut(k) {
+                row.result = result;
+                row.min_clearance = played.nearest.as_ref().map(|n| n.distance);
+            }
+            reply.unsettled.extend(played.unsettled);
+            for pair in played.unchecked {
+                if !reply.unchecked.iter().any(|p| p.a == pair.a && p.b == pair.b) {
+                    reply.unchecked.push(pair);
+                }
+            }
+            reply.min_clearance = match (reply.min_clearance.take(), played.nearest) {
+                (Some(least), Some(here)) => Some(least.and(here)),
+                (least, here) => least.or(here),
+            };
+            if blocked {
+                reply.blocked_by = played.blocked;
+                break;
+            }
+        }
+        reply.result = match (&reply.blocked_by, reply.unsettled.is_empty()) {
+            (Some(_), _) => Outcome::Blocked,
+            (None, true) => Outcome::Free,
+            (None, false) => Outcome::Undecided,
+        };
+        let more = reply.unsettled.len().saturating_sub(MAX_UNSETTLED);
+        reply.unsettled.truncate(MAX_UNSETTLED);
+        reply.unsettled_more = (more > 0).then_some(more);
+        reply.checked = self.checked(&sweep, &reply);
+        Ok(reply)
+    }
+
+    /// The whole of `leg` as unsettled, because of `e`.
+    fn not_worked_out(&self, leg: &Planned, number: usize, e: EngineError) -> Unsettled {
+        let [from, to] = self.ends(leg);
+        let reason = format!("this leg could not be worked out: {}", why(e));
+        Unsettled { leg: number, from, to, unit: leg.unit, a: None, b: None, joint: None, reason }
+    }
+
+    /// The first and last position of `leg` as it is played.
+    fn ends(&self, leg: &Planned) -> [f64; 2] {
+        if self.reverse { [leg.length, 0.0] } else { [0.0, leg.length] }
+    }
+
+    /// What the reply rests on, in words.
+    fn checked(&self, sweep: &Sweep, reply: &RemovalPath) -> String {
+        let mut out = format!(
+            "Followed between the ends of each leg too, to {} mm: a pass that goes below the clearance by less than half of that, on a stretch no longer than it, may be missing.",
+            self.tolerance
+        );
+        if reply.result == Outcome::Undecided {
+            out.push_str(" Not all of the way is settled, so it is not shown to be free: see `unsettled`.");
+        }
+        if !sweep.excluded.pairs.is_empty() {
+            out.push_str(" The pairs in `exclude_pairs` were not checked.");
+        }
+        if !reply.intended.is_empty() {
+            out.push_str(" The pairs in `intended` were not checked.");
+        }
+        out
+    }
+
+    /// How far the joint `kept` lets the parts go on `leg` from `from` towards `to`.
+    ///
+    /// What a joint asks of two parts, its limits aside, is that points and directions of one lie
+    /// at fixed heights over planes and directions of the other. On a slide such a height changes by
+    /// the same for each mm, and on a turn it is `a + b cos x + c sin x`; one that is met at three
+    /// places less than a full turn apart is met all along. So a joint that holds at every step of a
+    /// leg holds between them too, and one that does not holds at single places at most: the parts
+    /// are stopped where the leg starts.
+    fn allows(&self, kept: &Kept, leg: &Leg, [from, to]: [f64; 2], unit: LegUnit) -> Result<Allows> {
+        let mut joint = kept.joint.clone();
+        let ids: HashSet<u64> = self.parts.iter().map(|part| part.occurrence).collect();
+        let place = |o: u64| solidcraft_doc::joints::occurrence_world(&self.doc, o);
+        let sides = [&kept.joint.a, &kept.joint.b].map(|side| side.occurrence);
+        let first = sides.map(|o| if o == 0 { IDENTITY } else { place(o) });
+        let goes = sides.map(|o| above(&self.doc, o).iter().any(|o| ids.contains(o)));
+        // The joint's values with the parts at `x`, from the ones it has, and how far from holding they
+        // leave it (mm, radians): `None` where it holds.
+        type Found = (Vec<f64>, Option<(f64, f64)>);
+        let values_at = |joint: &Joint, x: f64| -> Result<Option<Found>> {
+            let moved = leg.moved(x)?;
+            let at = |o: u64| {
+                let side = usize::from(sides[0] != o);
+                if goes[side] { mat_mul(&moved, &first[side]) } else { first[side] }
+            };
+            let found = values_reaching_poses_at(&self.doc, &self.model, joint, &at);
+            Ok(found.map(|(values, off)| (values, Some(off).filter(|(mm, turn)| !(*mm <= HELD.0 && *turn <= HELD.1)))))
+        };
+        let name = &kept.named.name;
+        let angles = (0..joint.kind.dofs().len()).filter(|&i| joint.kind.is_angle(i)).count();
+        let mut rows: Vec<(f64, Vec<f64>)> = Vec::with_capacity(JOINT_STEPS + 1);
+        for step in 0..=JOINT_STEPS {
+            if cancelled() {
+                return Err(bad(CMD, "cancelled"));
+            }
+            let x = from + (to - from) * step as f64 / JOINT_STEPS as f64;
+            match values_at(&joint, x)? {
+                None | Some((_, Some((f64::INFINITY, _)))) => {
+                    return Ok(Allows::Unknown(format!("where the joint {name} is on one of its parts cannot be told")));
+                }
+                Some((values, None)) => {
+                    joint.values.clone_from(&values);
+                    rows.push((x, values));
+                }
+                // With more than one angle the values may not have been found though there are some.
+                Some((_, Some(_))) if angles > 1 => {
+                    return Ok(Allows::Unknown(format!(
+                        "no values of the joint {name} were found that hold the parts all the way: release it to go on"
+                    )));
+                }
+                Some((_, Some(_))) if step == 0 => {
+                    return Ok(Allows::UpTo(from, format!("the joint {name} does not hold the parts where the leg starts")));
+                }
+                Some((_, Some((mm, turn)))) => {
+                    let x = in_unit((x - from).abs(), unit);
+                    let off = format!("after {x} the parts are {} mm and {} degrees off it", short(mm), short(turn.to_degrees()));
+                    return Ok(Allows::UpTo(from, format!("the joint {name} does not allow this motion ({off})")));
+                }
+            }
+        }
+        // A value stays between those at two steps, or leaves them by no more than it changes by in a
+        // step, where it is a height or the one angle of a turn as above.
+        let mut stop: Option<(f64, String)> = None;
+        for (i, limit) in kept.joint.limits.iter().enumerate() {
+            let Some((lo, hi)) = limit.map(|(a, b)| (a.min(b), a.max(b))) else { continue };
+            let slack = if joint.kind.is_angle(i) { HELD.1 } else { HELD.0 };
+            let outside = |values: &[f64]| values.get(i).is_some_and(|v| *v < lo - slack || *v > hi + slack);
+            let value = |row: &(f64, Vec<f64>)| row.1.get(i).copied().unwrap_or(0.0);
+            let past = format!("the joint {name} is at its limit");
+            if let Some(k) = rows.iter().position(|(_, values)| outside(values)) {
+                let Some((mut clear, seed)) = k.checked_sub(1).and_then(|k| rows.get(k)).cloned() else {
+                    return Ok(Allows::UpTo(from, format!("the joint {name} is past its limit where the leg starts")));
+                };
+                let mut beyond = rows.get(k).map_or(clear, |row| row.0);
+                joint.values = seed;
+                for _ in 0..LIMIT_HALVINGS {
+                    let mid = (clear + beyond) / 2.0;
+                    match values_at(&joint, mid)? {
+                        Some((values, None)) if !outside(&values) => clear = mid,
+                        _ => beyond = mid,
+                    }
+                }
+                if stop.as_ref().is_none_or(|(at, _)| (clear - from).abs() < (at - from).abs()) {
+                    stop = Some((clear, past));
+                }
+                continue;
+            }
+            let step = rows.windows(2).map(|two| two.first().zip(two.last()).map_or(0.0, |(p, q)| (value(p) - value(q)).abs())).fold(0.0, f64::max);
+            let (first, last) = (rows.first().map_or(0.0, value), rows.last().map_or(0.0, value));
+            let bent = rows.iter().enumerate().any(|(k, row)| {
+                let straight = first + (last - first) * k as f64 / JOINT_STEPS as f64;
+                (value(row) - straight).abs() > slack
+            });
+            let near = rows.iter().any(|row| value(row) - lo < step || hi - value(row) < step);
+            if bent && (near || angles > 1) {
+                return Ok(Allows::Unknown(format!("whether the joint {name} stays within its limits all the way is not known")));
+            }
+        }
+        Ok(stop.map_or(Allows::All, |(at, why)| Allows::UpTo(at, why)))
+    }
+}
+
+/// The occurrences `named`, to be carried as one, each with where it is. One inside another of them
+/// is carried by that one.
+fn carried(s: &Session, doc: &Document, named: &[Value]) -> Result<Arc<[Carried]>> {
+    let mut ids: Vec<u64> = Vec::new();
+    for v in named {
+        let id = occurrence_id(s, Some(v), CMD)?;
+        if id == 0 {
+            return Err(bad(CMD, "`occurrences` must name occurrences: the root does not move"));
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err(bad(CMD, "`occurrences` must name at least one occurrence"));
+    }
+    let mut parts = Vec::new();
+    for &id in &ids {
+        let o = doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(CMD, "no such occurrence"))?;
+        refuse_held(s, o, false, CMD)?;
+        if above(doc, id).iter().any(|up| *up != id && ids.contains(up)) {
+            continue;
+        }
+        if s.occurrence_id_scope_count(id)? > 1 {
+            return Err(bad(
+                CMD,
+                format!("{} is inside a component that is placed more than once, and would move in each of them: move one of those instead", o.name),
+            ));
+        }
+        let world = solidcraft_doc::joints::occurrence_world(doc, id);
+        // The parent's place from the part's own: the one is where the other is without its transform.
+        let parent = mat_inverse(&o.transform).map(|back| mat_mul(&world, &back));
+        let placed = parent.and_then(|parent| Some((parent, mat_inverse(&parent)?)));
+        let (parent, back) = placed.ok_or_else(|| bad(CMD, format!("where {} is cannot be told", o.name)))?;
+        parts.push(Carried { occurrence: id, own: o.transform, parent, back });
+    }
+    Ok(parts.into())
+}
+
+/// What one leg came to.
+#[derive(Default)]
+struct Played {
+    blocked: Option<Block>,
+    unsettled: Vec<Unsettled>,
+    nearest: Option<Nearest>,
+    intended: Vec<DeclaredPair>,
+    unchecked: Vec<UncheckedPair>,
+    measurements: usize,
+}
+
+/// Plays leg `number` of `check`, up to where the parts are stopped on it.
+fn play_leg(s: &Session, sweep: &mut Sweep, check: &Check, planned: &Planned, number: usize, until: web_time::Instant) -> Result<Played> {
+    let unit = planned.unit;
+    let [from, to] = check.ends(planned);
+    let mut out = Played::default();
+    let open = |from: f64, to: f64, pair: Option<(&str, &str)>, joint: Option<&NamedJoint>, reason: String| Unsettled {
+        leg: number,
+        from,
+        to,
+        unit,
+        a: pair.map(|(a, _)| a.to_string()),
+        b: pair.map(|(_, b)| b.to_string()),
+        joint: joint.cloned(),
+        reason,
+    };
+    let leg = Leg { parts: check.parts.clone(), before: planned.before, way: planned.way };
+    // How far the joints let the parts go.
+    let mut end = to;
+    let mut held: Option<(&NamedJoint, String)> = None;
+    for kept in &check.kept {
+        match check.allows(kept, &leg, [from, to], unit)? {
+            Allows::All => {}
+            Allows::UpTo(at, why) => {
+                if held.is_none() || (at - from).abs() < (end - from).abs() {
+                    (end, held) = (at, Some((&kept.named, why)));
+                }
+            }
+            Allows::Unknown(why) => out.unsettled.push(open(from, to, None, Some(&kept.named), why)),
+        }
+    }
+    let stopped = held.map(|(joint, why)| Block {
+        leg: number,
+        at: end,
+        clear_to: end,
+        travelled: (end - from).abs(),
+        unit,
+        a: None,
+        b: None,
+        joint: Some(joint.clone()),
+        exact: None,
+        reason: format!("{why}. Name it in `release` to take it apart first."),
+    });
+    if end == from {
+        out.blocked = stopped;
+        return Ok(out);
+    }
+    if web_time::Instant::now() >= until {
+        out.unsettled.push(open(from, end, None, None, "the time ran out before this leg was looked at".to_string()));
+        out.blocked = stopped;
+        return Ok(out);
+    }
+    sweep.motion = Motion::Leg(leg);
+    sweep.positions = vec![from, end];
+    sweep.step = (end - from).abs();
+    let tried = match tried(s, sweep, check.tolerance) {
+        Ok(tried) => tried,
+        Err(e) if cancelled() => return Err(e),
+        Err(e) => {
+            out.unsettled.push(Unsettled { to: end, ..check.not_worked_out(planned, number, e) });
+            out.blocked = stopped;
+            return Ok(out);
+        }
+    };
+    out.measurements = tried.measurements;
+    out.intended = tried.intended;
+    let Some(gaps) = tried.gaps else { return Err(bad(CMD, "the leg was not followed")) };
+    let way = |x: f64| (x - from).abs();
+    let pairs = || tried.states.iter().zip(&gaps.pairs);
+    // The pair that stops the parts first.
+    let first = pairs()
+        .filter_map(|(pair, gap)| Some((pair, gap.exact, gap.passage.blocked?)))
+        .min_by(|(p, _, [_, x]), (q, _, [_, y])| way(*x).total_cmp(&way(*y)).then_with(|| (&p.a, &p.b).cmp(&(&q.a, &q.b))));
+    out.blocked = first.map(|(pair, exact, [clear_to, at])| {
+        let closer = if check.threshold > 0.0 {
+            format!("{} comes closer than {} mm to {}", pair.a, check.threshold, pair.b)
+        } else {
+            format!("{} runs into {}", pair.a, pair.b)
+        };
+        let reason = if at == from { format!("{closer} where the leg starts") } else { format!("{closer} after {}", in_unit(way(clear_to), unit)) };
+        let (a, b) = (Some(pair.a.clone()), Some(pair.b.clone()));
+        Block { leg: number, at, clear_to, travelled: way(clear_to), unit, a, b, joint: None, exact: Some(exact), reason }
+    });
+    let stop = out.blocked.as_ref().map(|block| block.at);
+    out.blocked = out.blocked.take().or(stopped);
+    if gaps.left_out.contains(&TOO_MANY_UNKNOWN) {
+        out.unsettled.push(open(from, end, None, None, TOO_MANY_UNKNOWN.to_string()));
+    }
+    for (pair, gap) in pairs() {
+        let Passage { open: stretches, .. } = &gap.passage;
+        let reason = gap.uncertain.unwrap_or("what was measured does not tell whether the pair is too close");
+        for &[x, y] in stretches {
+            // Only what comes before the parts are stopped matters.
+            if stop.is_some_and(|stop| way(x) >= way(stop)) {
+                continue;
+            }
+            let y = stop.filter(|stop| way(*stop) < way(y)).unwrap_or(y);
+            out.unsettled.push(open(x, y, Some((&pair.a, &pair.b)), None, reason.to_string()));
+        }
+    }
+    // A pair that could not be measured where its boxes show it clear all the same is no matter.
+    let is_open = |a: &str, b: &str| out.unsettled.iter().any(|u| u.a.as_deref() == Some(a) && u.b.as_deref() == Some(b));
+    out.unchecked = gaps.unchecked.into_iter().filter(|pair| is_open(&pair.a, &pair.b)).collect();
+    out.unsettled.sort_by(|p, q| way(p.from).total_cmp(&way(q.from)).then_with(|| (&p.a, &p.b).cmp(&(&q.a, &q.b))));
+    if stop.is_none() {
+        let least = pairs()
+            .filter_map(|(pair, gap)| Some((pair, gap, gap.least?)))
+            .min_by(|(p, _, (d, ..)), (q, _, (e, ..))| d.total_cmp(e).then_with(|| (&p.a, &p.b).cmp(&(&q.a, &q.b))));
+        let at_least = gaps.pairs.iter().filter_map(|gap| gap.at_least).fold(f64::INFINITY, f64::min);
+        out.nearest = least.map(|(pair, gap, (distance, at, near))| {
+            // The points are kept in the order of the two names.
+            let near = near.map(|[p, q]| if pair.a <= pair.b { [p, q] } else { [q, p] }).map(|two| two.map(|p| [p.x, p.y, p.z]));
+            let (a, b) = (pair.a.clone(), pair.b.clone());
+            let at_least = at_least.min(distance);
+            Nearest { distance, at_least, a, b, leg: number, at, unit, from: near.map(|[p, _]| p), to: near.map(|[_, q]| q), exact: gap.exact }
+        });
+    }
+    Ok(out)
+}

@@ -5586,23 +5586,36 @@ pub fn values_holding_poses(doc: &Document, st: &ModelState, j: &Joint) -> Optio
 /// [`values_holding_poses`] with `placed` giving where an occurrence is, as [`occurrence_world`]
 /// does: for many joints, from lookups made once rather than a search of the design for each.
 pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, placed: &dyn Fn(u64) -> Mat) -> Option<Vec<f64>> {
+    (!j.kind.dofs().is_empty()).then(|| nearest_values(doc, st, j, placed, true))?.map(|(x, _)| x)
+}
+
+/// The values of joint `j` that come nearest to its parts where `placed` has them, looked for from
+/// the ones it has and past its limits, and how far they leave B from there (mm, radians): nothing
+/// but rounding where the joint, its limits aside, lets the parts stand so. Values that follow an
+/// expression keep theirs. None when a side can't be placed.
+pub fn values_reaching_poses_at(doc: &Document, st: &ModelState, j: &Joint, placed: &dyn Fn(u64) -> Mat) -> Option<(Vec<f64>, (f64, f64))> {
+    nearest_values(doc, st, j, placed, false)
+}
+
+/// The values of `j` nearest to holding its parts where `placed` has them, `limited` to its limits
+/// or not, and what they leave ([`transform_mismatch`]).
+fn nearest_values(doc: &Document, st: &ModelState, j: &Joint, placed: &dyn Fn(u64) -> Mat, limited: bool) -> Option<(Vec<f64>, (f64, f64))> {
     let n = j.kind.dofs().len();
-    if n == 0 {
-        return None;
-    }
     let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
     let fb = resolve_origin(doc, st, &j.b).ok()?;
     let world = |occ: u64| if occ == 0 { IDENTITY } else { placed(occ) };
     let (ta, tb) = (world(j.a.occurrence), world(j.b.occurrence));
     let mut x = j.values.clone();
     x.resize(n, 0.0);
-    clamp(j, &mut x);
+    if limited {
+        clamp(j, &mut x);
+    }
     let bounds: Vec<(f64, f64)> = x
         .iter()
         .enumerate()
         .map(|(i, v)| match j.limits.get(i) {
             _ if j.exprs.value(i).is_some() => (*v, *v),
-            Some(Some((lo, hi))) => (lo.min(*hi), hi.max(*lo)),
+            Some(Some((lo, hi))) if limited => (lo.min(*hi), hi.max(*lo)),
             _ => (f64::NEG_INFINITY, f64::INFINITY),
         })
         .collect();
@@ -5620,7 +5633,8 @@ pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, place
     };
     // The fit need not close: what is left over is what the joint does not allow.
     least_squares(&mut gaps, &mut x, &bounds, 1e-9);
-    x.iter().all(|v| v.is_finite()).then_some(x)
+    let left = through(j, &(fa, fb), &x, true, &ta).map_or((f64::INFINITY, f64::INFINITY), |m| mismatch(&m, &tb));
+    x.iter().all(|v| v.is_finite()).then_some((x, left))
 }
 
 /// The frame matrix for an explicit origin / z / x (public for commands).

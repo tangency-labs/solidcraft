@@ -174,6 +174,7 @@ pub mod point_cloud;
 pub mod point_cloud_deviation;
 pub mod print_face;
 pub mod pulleys;
+pub mod removal_path;
 pub mod render;
 pub mod render_bindings;
 pub mod render_camera;

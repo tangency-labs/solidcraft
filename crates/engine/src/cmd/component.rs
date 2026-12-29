@@ -1486,21 +1486,16 @@ fn raw_point_exprs(p: &Value, key: &str, fallback: Vec3) -> [Expr; 3] {
     }
 }
 
-/// `occurrence.move`: moves one occurrence by a translation, a rotation or a matrix, or to an
-/// absolute placement (`to`, `to_matrix`), in its parent's frame or the world's. Refused, with
-/// what to do instead, for a grounded occurrence (unless `move_grounded`) and for one that a
-/// rigid group or a linked subassembly holds in place.
-fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "occurrence.move";
-    let id = occurrence(s, p, cmd)?;
-    let o = s.doc.occurrences.iter().find(|o| o.id == id).cloned().ok_or_else(|| bad(cmd, "occurrence"))?;
-    if o.grounded && bool_(p, "move_grounded") != Some(true) {
+/// Refuses to move occurrence `o` on its own where something holds it: it is grounded, unless
+/// `move_grounded` lets it be moved, or a rigid group or a linked subassembly places it.
+pub(super) fn refuse_held(s: &Session, o: &solidcraft_doc::Occurrence, move_grounded: bool, cmd: &str) -> Result<()> {
+    if o.grounded && !move_grounded {
         return Err(bad(
             cmd,
             format!("{} is grounded: unground it first (occurrence.ground; a design's first part is grounded when it is made)", o.name),
         ));
     }
-    if let Some(mut group) = s.held_by_rigid_group(id) {
+    if let Some(mut group) = s.held_by_rigid_group(o.id) {
         // The outermost component the group holds it in moves it.
         for _ in 0..64 {
             match s.doc.occurrence_of(group).and_then(|o| s.held_by_rigid_group(o.id)) {
@@ -1510,7 +1505,7 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let name = s.doc.components.iter().find(|c| c.id == group).map(|c| c.name.clone()).unwrap_or_default();
         // Inside a linked subassembly there is nothing to unlock: the linked design places it.
-        if s.doc.link_keeping_occurrence(id).is_some() {
+        if s.doc.link_keeping_occurrence(o.id).is_some() {
             return Err(bad(
                 cmd,
                 format!(
@@ -1521,6 +1516,18 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Err(bad(cmd, format!("{} is held in {name} by a rigid group: move {name}, or Unlock Contents (component.unlock) first", o.name)));
     }
+    Ok(())
+}
+
+/// `occurrence.move`: moves one occurrence by a translation, a rotation or a matrix, or to an
+/// absolute placement (`to`, `to_matrix`), in its parent's frame or the world's. Refused, with
+/// what to do instead, for a grounded occurrence (unless `move_grounded`) and for one that a
+/// rigid group or a linked subassembly holds in place.
+fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "occurrence.move";
+    let id = occurrence(s, p, cmd)?;
+    let o = s.doc.occurrences.iter().find(|o| o.id == id).cloned().ok_or_else(|| bad(cmd, "occurrence"))?;
+    refuse_held(s, &o, bool_(p, "move_grounded") == Some(true), cmd)?;
     mirror::placed_by_mirror(s, id, cmd)?;
     if p.get("until_contact").is_some_and(|u| !u.is_null()) {
         return move_until_contact(s, p, id, cmd);

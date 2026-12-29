@@ -195,6 +195,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // Rebuilds the design once per value, 200 at most.
     "inspect.parameter_sweep",
     "inspect.parameter_variants",
+    "inspect.find_removal_path",
+    "inspect.removal_path",
     "inspect.sweep_clearance",
     // Every face against every other, on each body.
     "inspect.machinability",

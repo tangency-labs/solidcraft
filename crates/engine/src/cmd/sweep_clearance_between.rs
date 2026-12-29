@@ -19,8 +19,9 @@
 //! of a part that moves, has no known way between two positions. A sweep whose joints could move the
 //! parts in another way in between (a closed loop, a motion link) is never certain.
 //!
-//! Only a slide is followed so far, by a direction or a joint that slides. A joint that turns is
-//! measured at the positions tried alone, and its reply is not certain.
+//! A slide is followed, by a direction or a joint that slides, and each leg of a route, slide or
+//! turn ([`super::removal_path`]). A joint that turns is measured at the positions tried alone, and
+//! its reply is not certain.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -29,10 +30,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use cad_geom::rigid_way::Way;
 use cad_geom::shared_part::{SharedPart, SharedPiece, shared_part};
-use cad_geom::travel_bound::{
-    box_over_slide, gap_ceiling, gap_error, gap_floor, gap_range, off_the_slide, slide_apart, slide_per_unit, travel_between,
-};
+use cad_geom::travel_bound::{gap_ceiling, gap_error, gap_floor, gap_range, slide_per_unit, travel_between};
 use cad_geom::triangle_crossing::{TriangleCrossing, triangle_crossing};
 use cad_geom::triangle_parts::{TrianglePart, triangle_parts};
 use serde_json::Value;
@@ -114,6 +114,19 @@ pub(super) struct Between {
     pub exact: bool,
     /// A position could not be measured: the pair is in [`Gaps::unchecked`].
     pub missed: bool,
+    /// How far the pair gets.
+    pub passage: Passage,
+}
+
+/// How far a pair gets from the first position on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Passage {
+    /// The stretches before `blocked` where it is not known whether the pair is too close, in
+    /// sweep order.
+    pub open: Vec<[f64; 2]>,
+    /// The first position where the pair is too close for certain, after the one measured before
+    /// it. The two are one where the sweep starts too close, or where the one before is open.
+    pub blocked: Option<[f64; 2]>,
 }
 
 /// Every pair's gap over the sweep, in the order of the pairs.
@@ -131,7 +144,7 @@ pub(super) struct Gaps {
 /// Why a pair that the boxes left out could be the nearest: no gap was measured that rules it out.
 const NEAREST_NOT_MEASURED: &str = "None of the nearest pairs could be measured: one left out by its box may be nearer than every gap measured.";
 /// Why not every pair that no box may leave out is followed.
-const TOO_MANY_UNKNOWN: &str =
+pub(super) const TOO_MANY_UNKNOWN: &str =
     "A body that no box is known to hold between the positions measured has too many pairs to follow them all: some were left out.";
 
 /// Why a pair with a position that could not be measured is not certain.
@@ -188,7 +201,7 @@ struct Course {
     /// The first position, where the bodies' boxes were taken.
     from: f64,
     /// What a body that goes along is moved by for each unit of the sweep.
-    along: Vec3,
+    along: Way,
     bodies: HashMap<String, Traveller>,
 }
 
@@ -239,7 +252,7 @@ impl Course {
             kept.push((x, pose(s, &sweep.motion, x, &sweep.cache)?));
         }
         let placed: Vec<(f64, HashMap<String, Placed>)> = kept.iter().map(|(x, t)| (*x, places(t))).collect();
-        let mut course = Course { from, along: Vec3::ZERO, bodies: HashMap::new() };
+        let mut course = Course { from, along: Way::STILL, bodies: HashMap::new() };
         if let (Some((_, first)), Some((_, placed))) = (kept.first(), placed.first()) {
             let world = first.world_state()?;
             let wanted: HashSet<&str> = sweep.moving.iter().chain(&sweep.candidates).map(String::as_str).collect();
@@ -256,8 +269,9 @@ impl Course {
             }
         }
         course.along = match &sweep.motion {
-            Motion::Slide { direction, .. } => *direction,
-            Motion::Joint { .. } => course.slid_by(sweep, &placed).unwrap_or(Vec3::ZERO),
+            Motion::Slide { direction, .. } => Way::Slide(*direction),
+            Motion::Joint { .. } => course.slid_by(sweep, &placed).map_or(Way::STILL, Way::Slide),
+            Motion::Leg(leg) => leg.way,
         };
         for name in course.bodies.keys().cloned().collect::<Vec<_>>() {
             let goes = if placed.iter().all(|(_, at)| course.keeps_shape(&name, at)) {
@@ -280,9 +294,9 @@ impl Course {
     }
 
     /// What a body that `goes` so is moved by for each unit of the sweep. `None`: not known.
-    fn slide(&self, goes: Goes) -> Option<Vec3> {
+    fn way(&self, goes: Goes) -> Option<Way> {
         match goes {
-            Goes::Still => Some(Vec3::ZERO),
+            Goes::Still => Some(Way::STILL),
             Goes::Along => Some(self.along),
             Goes::Astray => None,
         }
@@ -290,8 +304,8 @@ impl Course {
 
     /// Whether body `name` is, at position `x`, where it is when it `goes` so.
     fn stands(&self, name: &str, goes: Goes, x: f64, placed: &HashMap<String, Placed>) -> bool {
-        let (Some(body), Some(now), Some(slide)) = (self.bodies.get(name), placed.get(name), self.slide(goes)) else { return false };
-        off_the_slide(&body.bounds.unwrap_or(ANYWHERE), &body.back, &now.frame, slide, x - self.from) <= SLACK
+        let (Some(body), Some(now), Some(way)) = (self.bodies.get(name), placed.get(name), self.way(goes)) else { return false };
+        way.off(&body.bounds.unwrap_or(ANYWHERE), &body.back, &now.frame, x - self.from) <= SLACK
     }
 
     /// Whether body `name` is `placed` in the shape it has where the sweep starts. A feature that
@@ -322,14 +336,14 @@ impl Course {
     /// The farthest any point of one body of the pair moves against the other for each unit of the
     /// sweep. `None`: not known.
     fn rate(&self, a: &str, b: &str) -> Option<f64> {
-        let slide = |name: &str| self.slide(self.bodies.get(name)?.goes);
-        Some(slide_apart(slide(a)?, slide(b)?))
+        let (a, b) = (self.bodies.get(a)?, self.bodies.get(b)?);
+        Way::rate_apart(&self.way(a.goes)?, a.bounds.as_ref(), &self.way(b.goes)?, b.bounds.as_ref())
     }
 
     /// The box that holds body `name` everywhere from position `x` to `y`.
     fn bounds_over(&self, name: &str, x: f64, y: f64) -> Option<Aabb3> {
         let body = self.bodies.get(name)?;
-        Some(box_over_slide(&body.bounds?, self.slide(body.goes)?, x - self.from, y - self.from))
+        Some(self.way(body.goes)?.box_over(&body.bounds?, x - self.from, y - self.from))
     }
 
     /// How far apart the pair is at least from position `x` to `y`, by its boxes alone: 0 where
@@ -381,6 +395,10 @@ fn stop_if_cancelled() -> Result<()> {
 /// they are on at both: their joints close a loop, or a motion link ties a joint of theirs to
 /// another. The parts are those joined to `sweep`'s own through joints, up to what is grounded.
 fn may_leave_the_course(s: &Session, sweep: &Sweep) -> bool {
+    // The parts of a leg are put where it has them, whatever their joints would make of it.
+    if matches!(sweep.motion, Motion::Leg(_)) {
+        return false;
+    }
     let doc = s.doc.active_assembly();
     let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
     // A slide moves its occurrence even when it is grounded.
@@ -411,6 +429,7 @@ fn may_leave_the_course(s: &Session, sweep: &Sweep) -> bool {
     let mut parts: HashSet<u64> = match &sweep.motion {
         Motion::Slide { occurrence, .. } => [root(&mut held, *occurrence)].into(),
         Motion::Joint { id } => moving.iter().filter(|(j, _)| j == id).flat_map(|(_, ends)| *ends).collect(),
+        Motion::Leg(_) => HashSet::new(),
     };
     parts.remove(&0);
     let mut joined: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
@@ -434,6 +453,7 @@ fn may_leave_the_course(s: &Session, sweep: &Sweep) -> bool {
     let linked = doc.assembly.links.iter().any(|l| match &sweep.motion {
         Motion::Slide { .. } => own.contains(&l.a) || own.contains(&l.b),
         Motion::Joint { id } => l.a == *id || l.b == *id,
+        Motion::Leg(_) => false,
     });
     (looped && !own.is_empty()) || linked
 }
@@ -506,6 +526,11 @@ impl Point {
             _ => false,
         }
     }
+
+    /// Whether the pair is too close, where that is certain.
+    fn known_close(&self, threshold: f64) -> Option<bool> {
+        self.close(threshold).filter(|_| !self.undecided(threshold))
+    }
 }
 
 /// Why a stretch between two positions is halved, the most pressing first.
@@ -535,7 +560,10 @@ enum Stretch {
 struct Track {
     a: String,
     b: String,
+    /// Not followed past its first contact.
     ignored: bool,
+    /// Not followed past the first position where it is too close for certain.
+    first_only: bool,
     /// The farthest one body moves against the other for each unit of the sweep.
     rate: Option<f64>,
     /// In sweep order.
@@ -555,14 +583,17 @@ impl Track {
         self.points.iter().filter_map(Point::distance).min_by(f64::total_cmp)
     }
 
+    /// Whether the pair is not followed past the position `p`.
+    fn ends_at(&self, p: &Point, threshold: f64) -> bool {
+        (self.ignored && p.close(threshold) == Some(true)) || (self.first_only && p.known_close(threshold) == Some(true))
+    }
+
     /// Adds a position in its place. A pair not followed past its first contact ends there.
     fn add(&mut self, point: Point, forward: bool, threshold: f64) {
         let before = |p: &Point| if forward { p.at < point.at } else { p.at > point.at };
         let at = self.points.partition_point(before);
         self.points.insert(at, point);
-        if self.ignored
-            && let Some(first) = self.points.iter().position(|p| p.close(threshold) == Some(true))
-        {
+        if let Some(first) = self.points.iter().position(|p| self.ends_at(p, threshold)) {
             self.points.truncate(first + 1);
         }
     }
@@ -650,6 +681,50 @@ impl Track {
         })
     }
 
+    /// How far the pair gets. A stretch between two clear positions is open where the pair could
+    /// come too close in it, unless it is no longer than the tolerance.
+    fn passage(&self, course: &Course, aim: Aim) -> Passage {
+        let mut out = Passage::default();
+        let open = |out: &mut Passage, from: f64, to: f64| match out.open.last_mut() {
+            Some(last) if last[1] == from => last[1] = to,
+            _ => out.open.push([from, to]),
+        };
+        let passes = |p: &Point, q: &Point| self.floor(course, p, q) >= aim.threshold - 2.0 * SLACK;
+        let (mut before, mut last_clear): (Option<&Point>, Option<&Point>) = (None, None);
+        for p in &self.points {
+            let clear = before.filter(|q| q.known_close(aim.threshold) == Some(false));
+            let known = p.known_close(aim.threshold);
+            if known == Some(true) {
+                out.blocked = Some([clear.unwrap_or(p).at, p.at]);
+                if let (Some(q), None) = (before, clear) {
+                    open(&mut out, q.at, p.at);
+                    // Left open for a short way only, as it comes too close: that is where it does.
+                    let short = |c: &&Point| self.travel(c, p).is_some_and(|travel| travel <= SHORT_FREE * aim.tolerance);
+                    if let Some(c) = last_clear.filter(short)
+                        && out.open.pop_if(|run| run[0] == c.at).is_some()
+                    {
+                        out.blocked = Some([c.at, p.at]);
+                    }
+                }
+                return out;
+            }
+            match before {
+                // The boxes may show the pair clear where it could not be measured.
+                None if known.is_none() && !passes(p, p) => open(&mut out, p.at, p.at),
+                None => {}
+                Some(q) => {
+                    let short = || self.travel(q, p).is_some_and(|travel| travel <= aim.tolerance);
+                    if !(passes(q, p) || (clear.is_some() && known.is_some() && short())) {
+                        open(&mut out, q.at, p.at);
+                    }
+                }
+            }
+            before = Some(p);
+            last_clear = before.filter(|_| known == Some(false)).or(last_clear);
+        }
+        out
+    }
+
     /// What the search came to for this pair.
     fn result(&self, course: &Course, aim: Aim) -> Between {
         let least = self.least();
@@ -716,6 +791,7 @@ impl Track {
             uncertain,
             exact,
             missed: self.points.iter().any(|p| matches!(p.seen, Some(Seen::Unchecked))),
+            passage: self.passage(course, aim),
         }
     }
 }
@@ -854,6 +930,10 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
     let aim = Aim { threshold: sweep.threshold, tolerance };
     let (course, kept) = Course::of(s, sweep)?;
     let mut search = Search { s, sweep, course, kept, meshes: MeshSides::new(aim), measurements: 0, left: false };
+    if let Some(until) = sweep.until {
+        let left = until.saturating_duration_since(web_time::Instant::now());
+        search.meshes.named = search.meshes.named.map(|named| named.min(left));
+    }
     let (from, to) = (search.course.from, sweep.positions.last().copied().unwrap_or(search.course.from));
 
     // The least gap may be of a pair farther apart than the clearance, so the pairs tested are
@@ -892,16 +972,21 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
     // One occurrence declared intended against another is a pair of each two of their bodies, so those
     // are limited too, each list by itself. The few that gave no gap do not count.
     let most = most_pairs();
+    // Only what the command that asks has is named.
+    let (coarser, narrow) = match sweep.motion {
+        Motion::Leg(_) => ("", "narrow `against`"),
+        Motion::Slide { .. } | Motion::Joint { .. } => ("raise `step` or ", "narrow `against` or `bodies`"),
+    };
     let counted = |tested: &[(String, String)]| tested.len() - unmeasured.len();
     each_near(sweep, &search.course, [from, to], reach, |a, b, known| {
         match declared.reason(a, b) {
             _ if !known || unmeasured.contains(&(a, b)) => {}
             Some(_) if intended.len() == most => {
-                return Err(bad(CMD, format!("more than {most} pairs declared intended: narrow `against` or `bodies`")));
+                return Err(bad(sweep.cmd, format!("more than {most} pairs declared intended: {narrow}")));
             }
             Some(reason) => intended.push(DeclaredPair { a: a.to_string(), b: b.to_string(), reason: reason.to_string() }),
             None if counted(&tested) == most => {
-                return Err(bad(CMD, format!("more than {most} pairs to test: narrow `against` or `bodies`")));
+                return Err(bad(sweep.cmd, format!("more than {most} pairs to test: {narrow}")));
             }
             None => tested.push(owned(&(a, b))),
         }
@@ -909,9 +994,9 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
     })?;
     if counted(&tested).saturating_mul(sweep.positions.len()) > MAX_MEASUREMENTS {
         return Err(bad(
-            CMD,
+            sweep.cmd,
             format!(
-                "{} pairs at {} positions is more than {MAX_MEASUREMENTS} measurements: raise `step` or narrow `against` or `bodies`",
+                "{} pairs at {} positions is more than {MAX_MEASUREMENTS} measurements: {coarser}{narrow}",
                 counted(&tested),
                 sweep.positions.len()
             ),
@@ -939,19 +1024,18 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
         .into_iter()
         .map(|(a, b)| {
             let (ignored, rate) = (sweep.ignore.matches(&a, &b), search.course.rate(&a, &b));
-            Track { a, b, ignored, rate, points: Vec::new(), windows: 0 }
+            Track { a, b, ignored, first_only: matches!(sweep.motion, Motion::Leg(_)), rate, points: Vec::new(), windows: 0 }
         })
         .collect();
     for &x in &sweep.positions {
         let threshold = sweep.threshold;
-        let live: Vec<usize> = (0..tracks.len())
-            .filter(|&i| tracks.get(i).is_some_and(|t| !t.ignored || t.points.last().is_none_or(|p| p.close(threshold) != Some(true))))
-            .collect();
+        let live: Vec<usize> =
+            (0..tracks.len()).filter(|&i| tracks.get(i).is_some_and(|t| t.points.last().is_none_or(|p| !t.ends_at(p, threshold)))).collect();
         search.follow(&mut tracks, &live, x)?;
     }
 
     // Halve what is open, the most pressing first, all the pairs with the same middle on one pose.
-    let deadline = web_time::Instant::now() + std::time::Duration::from_secs_f64(SEARCH_S);
+    let deadline = sweep.until.unwrap_or_else(|| web_time::Instant::now() + Duration::from_secs_f64(SEARCH_S));
     (search.meshes.deadline, search.meshes.named) = (Some(deadline), None);
     'search: loop {
         stop_if_cancelled()?;
@@ -1058,7 +1142,8 @@ fn each_near<'a>(
     for a in &sweep.moving {
         stop_if_cancelled()?;
         let bounds = course.bounds_over(a, from, to);
-        for (b, other) in candidates.iter().filter(|(_, other)| apart(bounds, *other) <= reach + 2.0 * SLACK) {
+        let near = |b: &str, other: Option<Aabb3>| apart(bounds, other) <= reach + 2.0 * SLACK && !sweep.excluded.matches(a, b);
+        for (b, other) in candidates.iter().filter(|(b, other)| near(b, *other)) {
             f(a, b, bounds.is_some() && other.is_some())?;
         }
     }
@@ -1081,7 +1166,8 @@ fn nearest<'a>(declared: &Declared<'_>, sweep: &'a Sweep, course: &Course, [from
             }
             let gap = apart(bounds, *other);
             let full = out.len() == NEAREST_TRIED;
-            if (full && out.last().is_some_and(|(last, ..)| gap >= *last)) || declared.reason(a, b).is_some() {
+            let left_out = || sweep.excluded.matches(a, b) || declared.reason(a, b).is_some();
+            if (full && out.last().is_some_and(|(last, ..)| gap >= *last)) || left_out() {
                 continue;
             }
             out.truncate(NEAREST_TRIED - 1);

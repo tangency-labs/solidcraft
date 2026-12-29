@@ -418,6 +418,13 @@ pub(crate) mod point_cloud {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod removal_path {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::removal_path::*;
+    #[path = "removal_path_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod render_bindings {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::render_bindings::*;

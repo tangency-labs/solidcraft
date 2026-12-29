@@ -29,6 +29,8 @@ use crate::{Result, Session};
 
 #[path = "sweep_clearance_between.rs"]
 mod between;
+#[path = "removal_path.rs"]
+pub(super) mod removal_path;
 
 const CMD: &str = "inspect.sweep_clearance";
 const CONTRACT: TypedContract<SweepClearanceParams> = TypedContract::new();
@@ -115,6 +117,8 @@ enum Motion {
     Slide { occurrence: u64, direction: Vec3 },
     /// By driving a joint.
     Joint { id: u64 },
+    /// Along one leg of a route: parts carried as one, their joints not asked.
+    Leg(removal_path::Leg),
 }
 
 impl Motion {
@@ -158,6 +162,7 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
                 return Err(bad(CMD, format!("the joint cannot be driven to {x}: a closed loop stops it")));
             }
         }
+        Motion::Leg(leg) => leg.pose(&mut t, x)?,
     }
     Ok(t)
 }
@@ -370,7 +375,7 @@ impl PairState {
     }
 }
 
-/// Bodies, and pairs of bodies, that are not reported after their first contact.
+/// Bodies, and pairs of bodies, that are not reported after their first contact, or not at all.
 #[derive(Default)]
 struct Ignore {
     names: HashSet<String>,
@@ -592,6 +597,8 @@ impl Scene {
 /// One sweep as it was asked for: how the occurrence moves, the positions tried, and what is
 /// checked against what.
 struct Sweep {
+    /// The command that asks, for what it refuses.
+    cmd: &'static str,
     motion: Motion,
     positions: Vec<f64>,
     step: f64,
@@ -608,6 +615,10 @@ struct Sweep {
     /// The bodies they are checked against.
     candidates: Vec<String>,
     ignore: Ignore,
+    /// The pairs that are not checked at all.
+    excluded: Ignore,
+    /// When the search between the positions is to end. `None`: it has its own time.
+    until: Option<web_time::Instant>,
 }
 
 impl Sweep {
@@ -761,7 +772,23 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
 
     // The sweep's own pair cache, which keeps the bodies' triangle sets too until the sweep ends.
     let cache = Arc::new(Mutex::new(PairCache::keeping_sets()));
-    let sweep = Sweep { motion, positions, step, threshold, contact_tolerance, unfollowed, cache, scene, whole, moving, candidates, ignore };
+    let sweep = Sweep {
+        cmd: CMD,
+        motion,
+        positions,
+        step,
+        threshold,
+        contact_tolerance,
+        unfollowed,
+        cache,
+        scene,
+        whole,
+        moving,
+        candidates,
+        ignore,
+        excluded: Ignore::default(),
+        until: None,
+    };
     let tried = match gap_tolerance {
         Some(tolerance) => between::tried(s, &sweep, tolerance)?,
         None => sampled(s, &sweep)?,
@@ -836,7 +863,7 @@ fn sampled(s: &Session, sweep: &Sweep) -> Result<Tried> {
             }
             Vec::new()
         }
-        Motion::Joint { .. } => {
+        Motion::Joint { .. } | Motion::Leg(_) => {
             let keep_designs = kept_design_limit(s);
             let mut rows: Vec<Vec<Aabb3>> = Vec::with_capacity(positions.len().min(box_limit.checked_div(body_count).unwrap_or(0)));
             for (idx, &x) in positions.iter().enumerate() {
@@ -909,7 +936,7 @@ fn sampled(s: &Session, sweep: &Sweep) -> Result<Tried> {
                     swept.insert(b.name.clone(), slide_reach(&b.name, &bx, *direction));
                 }
             }
-            Motion::Joint { .. } => {
+            Motion::Joint { .. } | Motion::Leg(_) => {
                 let mut accumulate = |idx: usize, at: &solidcraft_doc::ModelState| -> Result<()> {
                     for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && refine.contains(&b.name)) {
                         if cancelled() {

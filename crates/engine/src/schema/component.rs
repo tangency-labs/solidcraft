@@ -2438,7 +2438,7 @@ pub struct PlacementRow {
 }
 
 /// Where an occurrence sits in one frame, in the forms `occurrence.move` takes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct PlacementPose {
     /// Its origin, in mm.
     pub position: [f64; 3],
