@@ -8,10 +8,16 @@
 //! Only after the move refuses, and only for a wall on one cylinder, at any angle, that meets the
 //! faces around it across no tangent edge and one of them curved. Each face it opens on is run on
 //! across the opening, on its own surface: the patch is bounded by the wall's edges there and,
-//! where the wall cut an edge between two of the faces in two, by the straight line that joins the
-//! pieces. The filled body drilled again where it stands must be the body as it was, in volume and
-//! number of faces, or the move stays refused.
+//! where the wall cut an edge between two of the faces in two, by the straight line or the arc that
+//! joins the pieces. Where the hole took the whole line on which a round touches a flat face, that
+//! line is laid again, and the edges beside it run on to its ends (tangency-labs/solidcraft#41611).
+//! The filled body drilled again where it stands must be the body as it was, in volume and number of
+//! faces, or the move stays refused.
+//!
+//! [`close_openings`] closes the openings of picked faces the same way, for good, by straight lines
+//! only.
 
+use super::cut_rounds::{facing, touches};
 use super::holes::{cylinder_of, same_cylinder, Cylinder};
 use super::{
     edge, face_across, face_edges, keep, marked_moved, on_target, put, FollowedBlendMark, Move,
@@ -29,7 +35,8 @@ use crate::geom::tol::USE_DEFAULT;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::brep_volume_default;
-use crate::math::{Point2, Point3};
+use crate::math::{det, Point2, Point3};
+use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as Limit;
@@ -42,6 +49,7 @@ use crate::surface::surface::Surface;
 
 use crate::topology::brep::p1::faces as all_faces;
 use crate::topology::brep::p2::ArenaNotifyState;
+use crate::topology::brep::p5::remove_topological_joins_between_curves;
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::trimming_tools::{trim_surface_with_model_space_curves, TrimInput};
 use crate::topology::{Brep, EdgeId, FaceId, VertexId};
@@ -56,11 +64,20 @@ const SAME_VOLUME: f64 = 1e-4;
 /// The accuracy the two volumes are measured with.
 const VOLUME_ACCURACY: f64 = 1e-9;
 
-/// A piece of a patch's boundary, from one vertex to the other.
+/// Where a piece of a patch's boundary ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Corner {
+    /// At a vertex of the hole's wall.
+    Wall(VertexId),
+    /// At a corner of the body that the hole took off, the n-th found.
+    Lost(usize),
+}
+
+/// A piece of a patch's boundary, from one corner to the other.
 struct Side {
     curve: Curve,
-    from: VertexId,
-    to: VertexId,
+    from: Corner,
+    to: Corner,
 }
 
 /// The drill of a filled hole.
@@ -76,10 +93,19 @@ struct Drill {
 struct ThroughHole {
     wall: Vec<FaceId>,
     drill: Drill,
-    /// The faces it opens on, those of one surface together.
+    closing: Closing,
+}
+
+/// What closes the openings of faces taken off a body.
+struct Closing {
+    /// The faces they open on, those of one surface together.
     around: Vec<Vec<FaceId>>,
-    /// The patches that close it: a surface and its closed boundary, in the surface's sense.
+    /// The patches: a surface and its closed boundary, in the surface's sense.
     patches: Vec<(Surface, Vec<Curve>)>,
+    /// One of the faces is curved.
+    curved: bool,
+    /// The ends on the wall of the edges that an arc or a contact line laid again runs on.
+    run_on_at: Vec<Point3>,
 }
 
 /// The points of edge `e` at equal steps from its start to its end.
@@ -258,6 +284,29 @@ fn curved_surfaces(k: &Kernel, b: &Brep, around: &[Vec<FaceId>]) -> Result<Vec<S
     Ok(own)
 }
 
+/// Joins the pieces of each edge that was run on across the hole at the points `at`, where nothing
+/// else ends there: a round whose contact edges or ends are in pieces does not come off.
+fn join_run_on(k: &mut Kernel, b: &mut Brep, at: &[Point3]) -> Result<()> {
+    if at.is_empty() {
+        return Ok(());
+    }
+    let mut joins = Vec::new();
+    for v in crate::topology::brep::p1::vertices(b, None)? {
+        let (point, tol) = (
+            b.vertex(v)?.point,
+            crate::topology::vertex::tolerance(b, v)?,
+        );
+        if at.iter().any(|p| p.distance(point) <= tol)
+            && crate::topology::vertex::edges(b, v, None)?.len() == 2
+        {
+            joins.push(v);
+        }
+    }
+    remove_topological_joins_between_curves(k, b, &joins)?;
+    b.refresh_cached_topology();
+    Ok(())
+}
+
 /// Gives the filled face `f` the surface among `own` that it lies on, as it was before the hole was
 /// filled, where another face of the body still has that surface. Running a patch into a face
 /// lengthens the face's surface past it. The two halves of a round that the seam of its cylinder
@@ -338,7 +387,7 @@ struct Cut {
 fn bridge(
     k: &Kernel,
     b: &Brep,
-    cylinder: &Cylinder,
+    cylinder: Option<&Cylinder>,
     one: &Cut,
     other: &Cut,
     tol: f64,
@@ -368,14 +417,264 @@ fn bridge(
     }
     let (from, to) = (b.vertex(one.at)?.point, b.vertex(other.at)?.point);
     let middle = from + (to - from) * 0.5;
-    if place(to) <= place(from) + tol || cylinder.off_axis(middle) >= cylinder.radius() {
+    if place(to) <= place(from) + tol || cylinder.is_some_and(|c| c.off_axis(middle) >= c.radius())
+    {
         return Ok(None);
     }
     Ok(Some(Curve::from(Line::from_points(from, to, 3))))
 }
 
+/// The arc that joins the two pieces of a cut edge across the hole, or `None` where the pieces are
+/// not of one circle that the hole cut.
+fn arc_bridge(
+    k: &Kernel,
+    b: &Brep,
+    cylinder: &Cylinder,
+    one: &Cut,
+    other: &Cut,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let (from, to) = (b.vertex(one.at)?.point, b.vertex(other.at)?.point);
+    if run_on(k, b, cylinder, other, from, tol)?.is_none() {
+        return Ok(None);
+    }
+    run_on(k, b, cylinder, one, to, tol)
+}
+
+/// The cut edge `cut`, a line or a circle, run on from its end on the wall to the point `to`, inside
+/// the hole all the way; `None` where it does not lead there.
+fn run_on(
+    k: &Kernel,
+    b: &Brep,
+    cylinder: &Cylinder,
+    cut: &Cut,
+    to: Point3,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let mut before = points(k, b, cut.piece)?;
+    let at = b.vertex(cut.at)?.point;
+    if before.first().is_some_and(|p| p.distance(at) <= tol) {
+        before.reverse();
+    }
+    let (Some(&far), Some(&near)) = (before.first(), before.last()) else {
+        return Ok(None);
+    };
+    if near.distance(at) > tol || far.distance(at) <= tol || to.distance(at) <= tol {
+        return Ok(None);
+    }
+    let along = (at - far).unitize()?;
+    let off_line = |p: Point3| {
+        let off = p - far;
+        (off - along * off.dot(along)).length()
+    };
+    let on = if before.iter().all(|&p| off_line(p) <= tol) {
+        if off_line(to) > tol || (to - at).dot(along) <= tol {
+            return Ok(None);
+        }
+        Curve::from(Line::from_points(at, to, 3))
+    } else {
+        let Some(curve) = edge::curve(b, cut.piece)? else {
+            return Ok(None);
+        };
+        let Some((circle, radius, _, _)) = curve.is_arc(k, 10, tol)? else {
+            return Ok(None);
+        };
+        match arc_on(&circle, radius, &before, at, to, tol)? {
+            Some(arc) => arc,
+            None => return Ok(None),
+        }
+    };
+    let span = on.natural_interval();
+    for i in 1..STEPS {
+        let p = on.evaluate_point(k, span.evaluate(f64::from(i) / f64::from(STEPS)))?;
+        if cylinder.off_axis(p) >= cylinder.radius() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(on))
+}
+
+/// The arc of the circle of `radius` in `circle` from `at` on to `to`, the way the points `before`
+/// run up to `at`; `None` where they or `to` are off the circle, or the arc would meet them again.
+fn arc_on(
+    circle: &Axis2Placement,
+    radius: f64,
+    before: &[Point3],
+    at: Point3,
+    to: Point3,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let centre = circle.origin();
+    let up = circle.z_axis();
+    let off = |p: Point3| {
+        let from = p - centre;
+        let high = from.dot(up);
+        ((from - up * high).length() - radius).abs().max(high.abs())
+    };
+    if before.iter().any(|&p| off(p) > tol) || off(to) > tol {
+        return Ok(None);
+    }
+    let Ok(x) = (at - centre - up * (at - centre).dot(up)).unitize() else {
+        return Ok(None);
+    };
+    // the way round, and how far the points before have come
+    let angle = |p: Point3, y: Vec3| det::atan2((p - centre).dot(y), (p - centre).dot(x));
+    let mut turned = 0.0;
+    for (&p, &q) in before.iter().zip(before.iter().skip(1)) {
+        let (p, q) = (p - centre, q - centre);
+        turned += det::atan2(p.cross(q).dot(up), p.dot(q));
+    }
+    let y = if turned < 0.0 {
+        x.cross(up)
+    } else {
+        up.cross(x)
+    };
+    let mut on = angle(to, y);
+    if on < 0.0 {
+        on += 2.0 * crate::math::PI;
+    }
+    if on + turned.abs() > 2.0 * crate::math::PI {
+        return Ok(None);
+    }
+    let mut frame = Axis2Placement::default();
+    if frame.set_canonical(centre, x, y).is_err() {
+        return Ok(None);
+    }
+    let arc = BSplineCurve::create_circle_segment(
+        3,
+        &frame,
+        radius,
+        0.0,
+        on.to_degrees(),
+        NurbCircleParam::Quadratic,
+    )?;
+    Ok(Some(Curve::from(arc)))
+}
+
+/// The point where the line through `on` along `axis` crosses the plane of face `f`.
+fn crossing(b: &Brep, f: FaceId, on: Point3, axis: Vec3) -> Result<Option<Point3>> {
+    let Some(plane) = consumed::plane(b, f)? else {
+        return Ok(None);
+    };
+    let slope = plane.normal.dot(axis);
+    if slope.abs() <= det::sin(TANGENCY_TOL_DEG * (crate::math::PI / 180.0)) {
+        return Ok(None);
+    }
+    Ok(Some(
+        on + axis * (plane.normal.dot(plane.origin - on) / slope),
+    ))
+}
+
+/// (not in the fork, tangency-labs/solidcraft#41611) The sides that lay the contact lines of rounds
+/// again that the hole took, each with the face around the hole (its place in `around`) whose patch
+/// it bounds. A round beside a flat face touches it along a line of its cylinder. Where the hole
+/// took that line's end, the edge of each of the two with the face across that end (`cuts`, those
+/// that no other piece joins) stops at the wall, and runs on to where the line crosses that face.
+/// `None` where that does not take every one of `cuts`.
+fn lost_contacts(
+    k: &Kernel,
+    b: &Brep,
+    cylinder: &Cylinder,
+    around: &[Vec<FaceId>],
+    cuts: Vec<Cut>,
+    tol: f64,
+) -> Result<Option<Vec<(usize, Side)>>> {
+    let mut cuts: Vec<Option<Cut>> = cuts.into_iter().map(Some).collect();
+    let mut sides = Vec::new();
+    let mut lost = 0;
+    for (flat, same) in around.iter().enumerate() {
+        let Some(&face) = same.first() else {
+            continue;
+        };
+        let Some(plane) = consumed::plane(b, face)? else {
+            continue;
+        };
+        for (round, same) in around.iter().enumerate() {
+            let Some(&face) = same.first() else {
+                continue;
+            };
+            let Some((of_round, way)) = facing(k, b, face, tol)? else {
+                continue;
+            };
+            let Some(to) = touches(&plane, &of_round, way, tol) else {
+                continue;
+            };
+            let on = of_round.origin + to * of_round.radius();
+            let mut ends: Vec<(Corner, Point3)> = Vec::new();
+            for (end, same) in around.iter().enumerate() {
+                if end == flat || end == round {
+                    continue;
+                }
+                let cut_with = |g: usize| {
+                    let beside = [g.min(end), g.max(end)];
+                    cuts.iter()
+                        .position(|c| c.as_ref().is_some_and(|c| c.beside == beside))
+                };
+                let (Some(i), Some(j)) = (cut_with(flat), cut_with(round)) else {
+                    continue;
+                };
+                let at = match same.first() {
+                    Some(&f) => crossing(b, f, on, of_round.axis)?,
+                    None => None,
+                };
+                let Some(at) = at else {
+                    return Ok(None);
+                };
+                let corner = Corner::Lost(lost);
+                lost += 1;
+                for (i, g) in [(i, flat), (j, round)] {
+                    let Some(cut) = cuts.get_mut(i).and_then(Option::take) else {
+                        return Ok(None);
+                    };
+                    let Some(curve) = run_on(k, b, cylinder, &cut, at, tol)? else {
+                        return Ok(None);
+                    };
+                    let from = Corner::Wall(cut.at);
+                    for g in [g, end] {
+                        let curve = curve.copy(k)?;
+                        sides.push((
+                            g,
+                            Side {
+                                curve,
+                                from,
+                                to: corner,
+                            },
+                        ));
+                    }
+                }
+                ends.push((corner, at));
+            }
+            // (a contact line that the hole took one end of stops at the wall too)
+            let beside = [flat.min(round), flat.max(round)];
+            if !ends.is_empty() {
+                for cut in &mut cuts {
+                    if let Some(cut) = cut.take_if(|c| c.beside == beside) {
+                        ends.push((Corner::Wall(cut.at), b.vertex(cut.at)?.point));
+                    }
+                }
+            }
+            match ends.as_slice() {
+                [] => {}
+                [(from, p), (to, q)] if p.distance(*q) > tol => {
+                    for g in [flat, round] {
+                        sides.push((
+                            g,
+                            Side {
+                                curve: Curve::from(Line::from_points(*p, *q, 3)),
+                                from: *from,
+                                to: *to,
+                            },
+                        ));
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+    Ok(cuts.iter().all(Option::is_none).then_some(sides))
+}
+
 /// The hole through a round whose wall holds `start`, or `None` for anything else.
-#[allow(clippy::too_many_lines)] // one walk: the wall, its edges, the cut edges, the patches
 fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Option<ThroughHole>> {
     let Some(cylinder) = cylinder_of(k, b, start, tol)? else {
         return Ok(None);
@@ -408,10 +707,60 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
             mouth.push((e, g));
         }
     }
+    let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
+    for &(e, _) in &mouth {
+        for p in points(k, b, e)? {
+            let at = cylinder.along(p);
+            reach = [reach[0].min(at), reach[1].max(at)];
+        }
+    }
+    if reach.iter().any(|x| !x.is_finite()) {
+        return Ok(None);
+    }
+    let Some(closing) = closing(k, b, &wall, &mouth, Some(&cylinder), tol)? else {
+        return Ok(None);
+    };
+    if !closing.curved {
+        return Ok(None);
+    }
+    let marked =
+        |b: &Brep, f: FaceId| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED);
+    if closing
+        .around
+        .iter()
+        .any(|same| same.iter().any(|&f| marked(b, f)) && !same.iter().all(|&f| marked(b, f)))
+    {
+        return Ok(None);
+    }
+    let attributes = keep(b, EntityRef::Face(start));
+    Ok(Some(ThroughHole {
+        wall,
+        drill: Drill {
+            cylinder,
+            reach,
+            attributes,
+        },
+        closing,
+    }))
+}
+
+/// The patches that close the openings of the faces `wall` on the faces across the edges `mouth`,
+/// each on the surface of the face it lies in, or `None` where an edge that ends at an opening
+/// does not go on in one straight line past it. A line lies inside `cylinder` where one is given;
+/// there an edge may go on in an arc too, or to the end of a contact line that the hole took.
+#[allow(clippy::too_many_lines)] // one walk: the wall's edges, the cut edges, the patches
+fn closing(
+    k: &Kernel,
+    b: &Brep,
+    wall: &[FaceId],
+    mouth: &[(EdgeId, FaceId)],
+    cylinder: Option<&Cylinder>,
+    tol: f64,
+) -> Result<Option<Closing>> {
     // the faces it opens on, the pieces the hole cut one face into together
     let mut around: Vec<Vec<FaceId>> = Vec::new();
     let mut curved = false;
-    for &(_, g) in &mouth {
+    for &(_, g) in mouth {
         if around.iter().any(|same| same.contains(&g)) {
             continue;
         }
@@ -434,28 +783,12 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
             None => around.push(vec![g]),
         }
     }
-    if !curved {
-        return Ok(None);
-    }
-    let marked =
-        |b: &Brep, f: FaceId| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED);
-    if around
-        .iter()
-        .any(|same| same.iter().any(|&f| marked(b, f)) && !same.iter().all(|&f| marked(b, f)))
-    {
-        return Ok(None);
-    }
     let place_of = |f: FaceId| around.iter().position(|same| same.contains(&f));
 
-    // the wall's edges as sides of the patches, and its extent along the axis
+    // the wall's edges as sides of the patches
     let mut sides: Vec<Vec<Side>> = around.iter().map(|_| Vec::new()).collect();
-    let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
     let mut corners: Vec<VertexId> = Vec::new();
-    for &(e, g) in &mouth {
-        for p in points(k, b, e)? {
-            let at = cylinder.along(p);
-            reach = [reach[0].min(at), reach[1].max(at)];
-        }
+    for &(e, g) in mouth {
         let (Some(from), Some(to)) = edge::start_end_vertices(b, e)? else {
             return Ok(None);
         };
@@ -469,15 +802,16 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
         let Some(patch) = place_of(g).and_then(|i| sides.get_mut(i)) else {
             return Ok(None);
         };
-        patch.push(Side { curve, from, to });
-    }
-    if reach.iter().any(|x| !x.is_finite()) {
-        return Ok(None);
+        patch.push(Side {
+            curve,
+            from: Corner::Wall(from),
+            to: Corner::Wall(to),
+        });
     }
     corners.sort_unstable();
     corners.dedup();
 
-    // the edges the wall cut in two, and the lines across the hole that join them
+    // the edges the wall cut in two, and the lines and arcs across the hole that join them
     let mut cuts: Vec<Cut> = Vec::new();
     for &v in &corners {
         for piece in crate::topology::vertex::edges(b, v, None)? {
@@ -501,11 +835,22 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
             });
         }
     }
+    let mut alone: Vec<Cut> = Vec::new();
+    let mut run_on_at = Vec::new();
     while let Some(one) = cuts.pop() {
         let mut found = None;
         for (i, other) in cuts.iter().enumerate() {
             if other.beside == one.beside {
-                if let Some(line) = bridge(k, b, &cylinder, &one, other, tol)? {
+                let mut line = bridge(k, b, cylinder, &one, other, tol)?;
+                if let (None, Some(cylinder)) = (&line, cylinder) {
+                    line = arc_bridge(k, b, cylinder, &one, other, tol)?;
+                    if line.is_some() {
+                        for v in [one.at, other.at] {
+                            run_on_at.push(b.vertex(v)?.point);
+                        }
+                    }
+                }
+                if let Some(line) = line {
                     if found.is_some() {
                         return Ok(None);
                     }
@@ -514,7 +859,8 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
             }
         }
         let Some((i, line)) = found else {
-            return Ok(None);
+            alone.push(one);
+            continue;
         };
         let Some(other) = take_at(&mut cuts, i) else {
             return Ok(None);
@@ -525,10 +871,26 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
             };
             patch.push(Side {
                 curve: line.copy(k)?,
-                from: one.at,
-                to: other.at,
+                from: Corner::Wall(one.at),
+                to: Corner::Wall(other.at),
             });
         }
+    }
+    for cut in &alone {
+        run_on_at.push(b.vertex(cut.at)?.point);
+    }
+    let laid = match cylinder {
+        Some(cylinder) => lost_contacts(k, b, cylinder, &around, alone, tol)?,
+        None => alone.is_empty().then(Vec::new),
+    };
+    let Some(laid) = laid else {
+        return Ok(None);
+    };
+    for (g, side) in laid {
+        let Some(patch) = sides.get_mut(g) else {
+            return Ok(None);
+        };
+        patch.push(side);
     }
 
     let mut patches = Vec::new();
@@ -549,16 +911,11 @@ fn through_hole(k: &Kernel, b: &mut Brep, start: FaceId, tol: f64) -> Result<Opt
             patches.push((surface, boundary));
         }
     }
-    let attributes = keep(b, EntityRef::Face(start));
-    Ok(Some(ThroughHole {
-        wall,
-        drill: Drill {
-            cylinder,
-            reach,
-            attributes,
-        },
+    Ok(Some(Closing {
         around,
         patches,
+        curved,
+        run_on_at,
     }))
 }
 
@@ -572,6 +929,86 @@ fn first_through_hole(k: &Kernel, b: &mut Brep, tol: f64) -> Result<Option<Throu
         }
     }
     Ok(None)
+}
+
+/// Takes the faces `wall` off `b` and closes their openings with the patches of `closing`, each run
+/// into the face it lies beside. Returns whether that gives a solid of the faces there were but
+/// `wall`, the pieces of a face joined, no looser and in no more lumps than it was.
+fn fill(k: &mut Kernel, b: &mut Brep, wall: &[FaceId], closing: Closing) -> Result<bool> {
+    let supports: Vec<FaceId> = closing.around.iter().flatten().copied().collect();
+    let left =
+        (all_faces(b, None)?.len() + closing.around.len()).checked_sub(wall.len() + supports.len());
+    let (tolerance, regions) = (b.tolerance(), b.regions().len());
+    let own = curved_surfaces(k, b, &closing.around)?;
+    let editing = b.editing_enabled();
+    crate::topology::brep::p5::remove_faces(k, b, editing, wall)?;
+    let mut laid = Vec::new();
+    for (surface, boundary) in closing.patches {
+        let mut patch = sheet(k, surface, boundary, tolerance)?;
+        let faces = all_faces(&patch, None)?;
+        let copies = crate::topology::brep::p7::copy_faces_carrying_checked(
+            k,
+            &mut patch,
+            &faces,
+            b,
+            |_, cause| cause,
+        )?;
+        if copies.is_empty() {
+            return Ok(false);
+        }
+        laid.extend(copies.into_iter().map(|(_, made)| made));
+    }
+    super::stitch_and_orient(k, b, &super::StitchAndOrientOptions::default())?;
+    b.refresh_cached_topology();
+    remove_patch_rims(k, b, &supports, &laid)?;
+    b.refresh_cached_topology();
+    join_run_on(k, b, &closing.run_on_at)?;
+    for f in supports.into_iter().chain(laid) {
+        if b.face(f).is_ok() {
+            give_back(k, b, f, &own, tolerance)?;
+        }
+    }
+    b.refresh_cached_topology();
+    Ok(b.tolerance() <= tolerance
+        && b.regions().len() <= regions
+        && left == Some(all_faces(b, None)?.len())
+        && crate::topology::brep::p2::is_manifold_solid(b)?)
+}
+
+/// (not in the fork) Takes the faces `picked` off the solid `b` and runs each face they open on
+/// across its opening, on its own surface. A line between two of those faces that the picked ones
+/// cut in two goes on through the gap, also one where they touch and no extension of the two
+/// would find it: where a round meets the wall that a hole goes through beside it
+/// (tangency-labs/solidcraft#41749). Returns whether that closes the solid; where it does not, and
+/// with an error, `b` is left part way.
+///
+/// # Errors
+///
+/// Those of reading the faces and of closing the openings.
+pub fn close_openings(k: &mut Kernel, b: &mut Brep, picked: &[FaceId]) -> Result<bool> {
+    let tol = b.tolerance();
+    let mut mouth: Vec<(EdgeId, FaceId)> = Vec::new();
+    for &f in picked {
+        for e in face_edges(b, f)? {
+            let beside = edge::faces(b, e, None)?;
+            let mut kept = beside.iter().filter(|g| !picked.contains(g));
+            match (kept.next(), kept.next(), beside.len()) {
+                (None, ..) => {}
+                (Some(&g), None, 2) => mouth.push((e, g)),
+                _ => return Ok(false),
+            }
+        }
+    }
+    match closing(k, b, picked, &mouth, None, tol)? {
+        Some(closing) if !closing.patches.is_empty() => {
+            let editing = b.editing_enabled();
+            b.set_editing_enabled(true);
+            let filled = fill(k, b, picked, closing);
+            b.set_editing_enabled(editing);
+            filled
+        }
+        _ => Ok(false),
+    }
 }
 
 impl Drill {
@@ -640,16 +1077,8 @@ impl OffsetFacesExecutive {
             let past = distance.abs() + hole.drill.cylinder.radius();
             let mut before = b.clone_standing_for_self()?;
             let faces = all_faces(b, None)?;
-            let left = faces.len() + hole.around.len()
-                - hole.wall.len()
-                - hole.around.iter().map(Vec::len).sum::<usize>();
-            let Some(drill) = Self::fill(k, b, hole)? else {
-                return Ok(None);
-            };
-            if b.tolerance() > before.tolerance()
-                || all_faces(b, None)?.len() != left
-                || !crate::topology::brep::p2::is_manifold_solid(b)?
-            {
+            let drill = hole.drill;
+            if !fill(k, b, &hole.wall, hole.closing)? {
                 return Ok(None);
             }
             // drilled again where it stands, it is the body as it was
@@ -688,43 +1117,6 @@ impl OffsetFacesExecutive {
         let keys =
             |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
         Ok(assert_valid(k, b, None, 2, true, &keys)?.then_some(()))
-    }
-
-    /// Takes the wall of `hole` off `b` and closes its openings with its patches, each run into
-    /// the face it lies beside.
-    fn fill(k: &mut Kernel, b: &mut Brep, hole: ThroughHole) -> Result<Option<Drill>> {
-        let supports: Vec<FaceId> = hole.around.iter().flatten().copied().collect();
-        let tolerance = b.tolerance();
-        let own = curved_surfaces(k, b, &hole.around)?;
-        let editing = b.editing_enabled();
-        crate::topology::brep::p5::remove_faces(k, b, editing, &hole.wall)?;
-        let mut laid = Vec::new();
-        for (surface, boundary) in hole.patches {
-            let mut patch = sheet(k, surface, boundary, tolerance)?;
-            let faces = all_faces(&patch, None)?;
-            let copies = crate::topology::brep::p7::copy_faces_carrying_checked(
-                k,
-                &mut patch,
-                &faces,
-                b,
-                |_, cause| cause,
-            )?;
-            if copies.is_empty() {
-                return Ok(None);
-            }
-            laid.extend(copies.into_iter().map(|(_, made)| made));
-        }
-        super::stitch_and_orient(k, b, &super::StitchAndOrientOptions::default())?;
-        b.refresh_cached_topology();
-        remove_patch_rims(k, b, &supports, &laid)?;
-        b.refresh_cached_topology();
-        for f in supports.into_iter().chain(laid) {
-            if b.face(f).is_ok() {
-                give_back(k, b, f, &own, tolerance)?;
-            }
-        }
-        b.refresh_cached_topology();
-        Ok(Some(hole.drill))
     }
 
     /// (not in the fork) `first`, the refusal of the move of the faces marked moved, unless the

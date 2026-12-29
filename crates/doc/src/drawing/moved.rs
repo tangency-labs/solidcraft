@@ -75,12 +75,14 @@ fn same_place(a: &Mat, b: &Mat) -> bool {
 impl Moved<'_> {
     /// The new path of a placement, or of body `body` placed by it, when it moved: `None` when it
     /// did not, is gone, or can't be told from another placement of the same part. An empty path to a
-    /// body of a part is that part's first placement, and stays so.
-    fn path(&self, body: Option<&str>, path: &[u64]) -> Option<Vec<u64>> {
+    /// body of a part is that part's first placement, and stays so. `made_by` is the feature the reference
+    /// says made the body: a body another feature makes there was remade, not moved, and its references
+    /// follow it by [`super::remade`], path included.
+    fn path(&self, body: Option<&str>, made_by: Option<u64>, path: &[u64]) -> Option<Vec<u64>> {
         #[cfg(test)]
         tests::LOOKED_AT.with(|n| n.set(n.get() + 1));
         let (component, frame) = self.from.stored_path_placement(path)?;
-        if let Some(body) = body {
+        if let Some(body) = body.filter(|_| made_by.is_none_or(|id| self.to.feature(id).is_some())) {
             let (was, now) = (self.were.get(body).copied(), self.are.get((self.named)(body).as_str()).copied());
             // Where it was before its first move, for the design that has none of them.
             let start = was.or(now).map(|(first, ..)| (first, first, IDENTITY));
@@ -116,8 +118,10 @@ impl Moved<'_> {
     fn paths(&self, paths: &mut Option<OccurrencePaths>) {
         let Some(saved) = paths.as_ref() else { return };
         // `[]` is the design's own bodies, which no placement moves.
-        let next: Vec<Vec<u64>> =
-            saved.iter().map(|path| Some(path).filter(|p| !p.is_empty()).and_then(|p| self.path(None, p)).unwrap_or_else(|| path.clone())).collect();
+        let next: Vec<Vec<u64>> = saved
+            .iter()
+            .map(|path| Some(path).filter(|p| !p.is_empty()).and_then(|p| self.path(None, None, p)).unwrap_or_else(|| path.clone()))
+            .collect();
         if next[..] != saved[..] {
             *paths = Some(next.into());
         }
@@ -136,9 +140,9 @@ impl Document {
         }
         let moved = Moved { from: self, to: other, named, were: moved_bodies(self), are: moved_bodies(other) };
         let mut out = drawing.clone();
-        out.each_body(&mut |body, path| {
-            if let Some(path) = path
-                && let Some(new) = moved.path(Some(body), path)
+        out.each_reference_mut(&mut |r| {
+            if let Some(path) = r.path
+                && let Some(new) = moved.path(Some(r.body), r.feature.as_deref().copied(), path)
             {
                 *path = new;
             }
@@ -156,7 +160,7 @@ impl Document {
             if let Some(hidden) = &settings.hide_bodies {
                 let next: Vec<HiddenBody> = hidden
                     .iter()
-                    .map(|b| HiddenBody { path: moved.path(Some(&b.body), &b.path).unwrap_or_else(|| b.path.clone()), body: b.body.clone() })
+                    .map(|b| HiddenBody { path: moved.path(Some(&b.body), None, &b.path).unwrap_or_else(|| b.path.clone()), body: b.body.clone() })
                     .collect();
                 if next[..] != hidden[..] {
                     settings.hide_bodies = Some(next.into());

@@ -107,9 +107,9 @@ fn references(v: &Value, out: &mut Vec<Value>) {
     }
 }
 
-/// [`Drawing::each_body`] reaches every reference of every kind of record, for a rename of its body
+/// [`Drawing::each_reference_mut`] reaches every reference of every kind of record, for a rename of its body
 /// and a move of its part alike: what it leaves out is found in the drawing as it is saved. A new field
-/// of a drawing doesn't build until `each_body` names it, and a new kind of dimension until it reads it.
+/// of a drawing doesn't build until `each_reference_mut` names it, and a new kind of dimension until it reads it.
 #[test]
 fn every_kind_of_reference_gives_its_body_and_its_path() {
     let (mut d, view) = drawing();
@@ -168,11 +168,11 @@ fn every_kind_of_reference_gives_its_body_and_its_path() {
     }
 
     let mut reached = 0;
-    d.each_body(&mut |body, path| {
+    d.each_reference_mut(&mut |r| {
         reached += 1;
-        assert_eq!((body.as_str(), path.as_ref().map(|p| p.as_slice())), ("Part", Some(&[2][..])));
-        *body = "Renamed".into();
-        if let Some(path) = path {
+        assert_eq!((r.body.as_str(), r.path.as_ref().map(|p| p.as_slice())), ("Part", Some(&[2][..])));
+        *r.body = "Renamed".into();
+        if let Some(path) = r.path {
             *path = vec![9, 2];
         }
     });

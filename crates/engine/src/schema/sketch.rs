@@ -105,6 +105,12 @@ pub struct FinishResult {
     /// Features that worked when the sketch was opened and fail after finishing the edit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<super::edit::FailingFeature>,
+    /// The features whose warning the edit gave, changed or ended since the sketch was opened,
+    /// such as a joined wall left floating. The entries that are a text are about the design: a
+    /// body kept as it was saved, or the pieces of a body to check. Absent when there is nothing
+    /// to say, and for a sketch just created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<super::edit::ReplyWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -294,7 +300,7 @@ impl JsonSchema for ParallelOperand {
         let model = model_pick_schema(generator);
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A sketch line by its id, or a model edge {\"edge\": [x, y, z], \"body\"?} or vertex {\"vertex\": [x, y, z], \"body\"?}, projected into the sketch first. In a 3D sketch also a plane: xy, yz or xz, a construction plane's name, or a planar model face {\"face\": [x, y, z], \"body\"?}.",
+            "description": "A sketch line by its id, or a model edge {\"edge\": [x, y, z], \"body\"?} or vertex {\"vertex\": [x, y, z], \"body\"?}, projected into the sketch first. In a 3D sketch also an origin axis {\"axis\": \"X\"}, or a plane: xy, yz or xz, a construction plane's name, or a planar model face {\"face\": [x, y, z], \"body\"?}.",
             "anyOf": [
                 {"type": "string"},
                 model,

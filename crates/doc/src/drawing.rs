@@ -102,6 +102,7 @@ mod moved;
 mod newer;
 pub mod note;
 pub mod projection_symbol;
+pub mod remade;
 pub mod sheet_set;
 mod sketch;
 pub mod symbol;
@@ -130,7 +131,7 @@ use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
-use view::{HatchedSection, View, ViewLetters};
+use view::{CutOnly, HatchedSection, View, ViewLetters};
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -272,6 +273,10 @@ pub struct Drawing {
     /// older readers draw every section and preserve the choice as a single unknown field.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub thin_section_hatches: BTreeSet<HatchedSection>,
+    /// Section views that show their cut faces alone, and where each puts them ([`CutOnly`]). Kept
+    /// outside the view records as the thin faces are: an older reader draws the whole section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cut_only_sections: BTreeMap<HatchedSection, CutOnly>,
     /// By id ([`Drawing::add_dimensions`]), each behind its own `Arc`, as the views are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<Arc<Dimension>>,
@@ -367,6 +372,7 @@ const RECORD_FIELDS: &[&str] = &[
     "sheets",
     "views",
     "thin_section_hatches",
+    "cut_only_sections",
     "dimensions",
     "balloons",
     "images",
@@ -696,6 +702,7 @@ impl Drawing {
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
             thin_section_hatches: BTreeSet::new(),
+            cut_only_sections: BTreeMap::new(),
             dimensions: Vec::new(),
             balloons: ById::default(),
             images: ById::default(),
@@ -1138,6 +1145,7 @@ impl Drawing {
     pub fn remove_objects(&mut self, objects: &OnSheet) {
         self.views.retain(|v| objects.views.binary_search(&v.id).is_err());
         self.thin_section_hatches.retain(|v| objects.views.binary_search(&v.0).is_err());
+        self.cut_only_sections.retain(|v, _| objects.views.binary_search(&v.0).is_err());
         self.dimensions.retain(|d| objects.dimensions.binary_search(&d.id).is_err());
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
@@ -1684,6 +1692,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     thin_section_hatches: BTreeSet<HatchedSection>,
     #[serde(default)]
+    cut_only_sections: BTreeMap<HatchedSection, CutOnly>,
+    #[serde(default)]
     dimensions: Vec<Arc<Dimension>>,
     #[serde(default)]
     balloons: ById<Balloon>,
@@ -1759,6 +1769,7 @@ impl DrawingWire<'_> {
             sheets: self.sheets,
             views: self.views,
             thin_section_hatches: self.thin_section_hatches,
+            cut_only_sections: self.cut_only_sections,
             dimensions: self.dimensions,
             balloons: self.balloons,
             images: ById::default(),
@@ -1829,62 +1840,85 @@ impl Drawing {
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
     pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
-        self.each_body(&mut |body, _| {
-            if let Some(&new) = renames.get(body.as_str()) {
-                *body = new.to_string();
+        self.each_reference_mut(&mut |r| {
+            if let Some(&new) = renames.get(r.body.as_str()) {
+                *r.body = new.to_string();
             }
         });
     }
 
-    /// Calls `f` with the body of every saved model reference, and the path of placements it is read
-    /// through, where the reference has one: a flat pattern's body has none.
-    fn each_body(&mut self, f: &mut dyn FnMut(&mut String, Option<&mut Vec<u64>>)) {
-        use dimension::{AngleLine, CentreEnd, DimensionKind as K, ModelLine, ModelPoint};
+    /// Call `f` with each saved reference to a body of the model, to change in place: those of
+    /// the dimensions, balloons, centre annotations, notes, placed symbols, frames, datum features
+    /// and weld symbols, and the edges a view's centre marks leave out. A centre annotation used as
+    /// a point names no body itself. A view's hidden bodies and a flat view's body are not given.
+    pub(crate) fn each_reference_mut(&mut self, f: &mut dyn FnMut(BodyReference<'_>)) {
+        use dimension::{AngleLine, CentreEnd, DimensionKind as K, ModelEdge, ModelFace, ModelLine, ModelPoint};
         use note::{Anchor, Branch};
-        fn point(p: &mut ModelPoint, f: &mut dyn FnMut(&mut String, Option<&mut Vec<u64>>)) {
-            match p {
-                ModelPoint::Body(p) => f(&mut p.body, Some(&mut p.path)),
-                ModelPoint::Intersection(p) => {
-                    for line in [&mut p.intersection.a, &mut p.intersection.b] {
-                        match line {
-                            ModelLine::Edge(e) => f(&mut e.body, Some(&mut e.path)),
-                            ModelLine::Axis(face) => f(&mut face.body, Some(&mut face.path)),
-                        }
-                    }
-                }
-                // A centre annotation names no body: its own references are renamed with it.
-                ModelPoint::Centre(_) => {}
-                ModelPoint::Crossing(p) => f(&mut p.crossing.edge.body, Some(&mut p.crossing.edge.path)),
+        type Visit<'v> = dyn FnMut(BodyReference<'_>) + 'v;
+        fn edge(e: &mut ModelEdge, f: &mut Visit<'_>) {
+            f(BodyReference { body: &mut e.body, feature: Some(&mut e.origin_feature), path: Some(&mut e.path), names: vec![&mut e.name] });
+        }
+        fn face(e: &mut ModelFace, f: &mut Visit<'_>) {
+            f(BodyReference { body: &mut e.body, feature: Some(&mut e.origin_feature), path: Some(&mut e.path), names: vec![&mut e.name] });
+        }
+        fn line(l: &mut ModelLine, f: &mut Visit<'_>) {
+            match l {
+                ModelLine::Edge(e) => edge(e, f),
+                ModelLine::Axis(a) => face(a, f),
             }
         }
-        fn anchor(a: &mut Anchor, f: &mut dyn FnMut(&mut String, Option<&mut Vec<u64>>)) {
+        fn point(p: &mut ModelPoint, f: &mut Visit<'_>) {
+            match p {
+                ModelPoint::Body(p) => f(BodyReference {
+                    body: &mut p.body,
+                    feature: Some(&mut p.origin_feature),
+                    path: Some(&mut p.path),
+                    names: p.edges.iter_mut().collect(),
+                }),
+                ModelPoint::Intersection(p) => {
+                    line(&mut p.intersection.a, f);
+                    line(&mut p.intersection.b, f);
+                }
+                // A centre annotation names no body: its own references are given with it.
+                ModelPoint::Centre(_) => {}
+                ModelPoint::Crossing(p) => edge(&mut p.crossing.edge, f),
+            }
+        }
+        fn arm(a: &mut dimension::AngleArm, f: &mut Visit<'_>) {
             match a {
-                Anchor::Edge { edge, .. } => f(&mut edge.body, Some(&mut edge.path)),
+                dimension::AngleArm::Edge(e) => edge(e, f),
+                dimension::AngleArm::Axis(l) => face(&mut l.axis, f),
+            }
+        }
+        fn anchor(a: &mut Anchor, f: &mut Visit<'_>) {
+            match a {
+                Anchor::Edge { edge: e, .. } => edge(e, f),
                 Anchor::Corner { point: p, .. } => point(p, f),
-                // A centre annotation follows the rename with the annotation.
+                // A centre annotation is given with the annotation.
                 Anchor::Sheet(_) | Anchor::View(_) | Anchor::Centre { .. } => {}
             }
         }
-        fn controls(c: &mut gdt::Controls, f: &mut dyn FnMut(&mut String, Option<&mut Vec<u64>>)) {
+        fn controls(c: &mut gdt::Controls, f: &mut Visit<'_>) {
             match c {
-                gdt::Controls::Edge { edge, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge, .. }) => f(&mut edge.body, Some(&mut edge.path)),
-                gdt::Controls::Face { face, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face, .. }) => f(&mut face.body, Some(&mut face.path)),
+                gdt::Controls::Edge { edge: e, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge: e, .. }) => edge(e, f),
+                gdt::Controls::Face { face: e, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face: e, .. }) => face(e, f),
                 gdt::Controls::Dimension(_) => {}
             }
         }
-        // Every field by name, so one added later has to say here whether it refers to the model.
+        // Every field by name, so one added later does not build until it says here whether it refers to
+        // the model. The first eleven are the ones gone through below.
         let Drawing {
-            views,
-            dimensions,
-            balloons,
-            centre_marks,
-            centre_lines,
-            centre_circles,
-            notes,
-            placed_symbols,
-            feature_frames,
-            datum_features,
-            weld_annotations,
+            views: _,
+            dimensions: _,
+            balloons: _,
+            centre_marks: _,
+            centre_lines: _,
+            centre_circles: _,
+            notes: _,
+            placed_symbols: _,
+            feature_frames: _,
+            datum_features: _,
+            weld_annotations: _,
             format: _,
             format_pending: _,
             id: _,
@@ -1911,6 +1945,7 @@ impl Drawing {
             view_letters: _,
             sheets: _,
             thin_section_hatches: _,
+            cut_only_sections: _,
             images: _,
             sheet_images: _,
             tables: _,
@@ -1922,27 +1957,25 @@ impl Drawing {
             patterns: _,
             newer_file: _,
             load_warnings: _,
-        } = self;
-        for view in views {
+        } = &*self;
+        for view in &mut self.views {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {
                 for e in &mut marks.exclude {
-                    f(&mut e.body, Some(&mut e.path));
+                    edge(e, f);
                 }
             }
         }
-        for d in dimensions {
+        for d in &mut self.dimensions {
             match &mut Arc::make_mut(d).kind {
                 K::Linear { a, b, .. } => {
                     point(a, f);
                     point(b, f);
                 }
-                K::Length { edge, .. } | K::Radial { edge, .. } => f(&mut edge.body, Some(&mut edge.path)),
+                K::Length { edge: e, .. } | K::Radial { edge: e, .. } => edge(e, f),
                 K::Angle { a, b, .. } => {
-                    for arm in [a, b] {
-                        let (body, path) = arm.body_and_path_mut();
-                        f(body, Some(path));
-                    }
+                    arm(a, f);
+                    arm(b, f);
                 }
                 K::Chain { points, .. } => {
                     for p in points {
@@ -1955,89 +1988,103 @@ impl Drawing {
                         point(p, f);
                     }
                 }
-                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => f(&mut face.body, Some(&mut face.path)),
+                K::Cylinder { face: e } | K::Sphere { face: e } | K::Cone { face: e } | K::Torus { face: e } => face(e, f),
                 K::Faces { a, b, .. } => {
-                    f(&mut a.body, Some(&mut a.path));
-                    f(&mut b.body, Some(&mut b.path));
+                    face(a, f);
+                    face(b, f);
                 }
                 K::Silhouettes { a, b, .. } => {
-                    f(&mut a.face.body, Some(&mut a.face.path));
-                    f(&mut b.face.body, Some(&mut b.face.path));
+                    face(&mut a.face, f);
+                    face(&mut b.face, f);
                 }
-                // Its circle's holes follow the rename with the circle.
+                // Its circle's holes are given with the circle.
                 K::Pitch { .. } => {}
-                // A centre annotation end follows the rename with the annotation.
+                // A centre annotation end is given with the annotation.
                 K::Centres { a, b, .. } => {
                     for end in [a, b] {
                         match end {
                             CentreEnd::Point(p) => point(p, f),
-                            CentreEnd::Edge(edge) => f(&mut edge.body, Some(&mut edge.path)),
-                            CentreEnd::Mark(_) | CentreEnd::LineEnd { .. } | CentreEnd::Line(_) | CentreEnd::Circle(_) => {}
+                            CentreEnd::Edge(e) => edge(e, f),
+                            _ => {}
                         }
                     }
                 }
                 K::CentreAngle { a, b, .. } => {
-                    for line in [a, b] {
-                        if let AngleLine::Edge(edge) | AngleLine::Radius { hole: edge, .. } = line {
-                            f(&mut edge.body, Some(&mut edge.path));
+                    for l in [a, b] {
+                        if let AngleLine::Edge(e) | AngleLine::Radius { hole: e, .. } = l {
+                            edge(e, f);
                         }
                     }
                 }
-                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => f(body, None),
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => {
+                    f(BodyReference { body, feature: None, path: None, names: Vec::new() });
+                }
             }
         }
-        for b in balloons.iter_mut() {
-            let edge = &mut Arc::make_mut(b).edge;
-            f(&mut edge.body, Some(&mut edge.path));
+        for b in self.balloons.iter_mut() {
+            edge(&mut Arc::make_mut(b).edge, f);
         }
-        for m in centre_marks.iter_mut() {
+        for m in self.centre_marks.iter_mut() {
             let m = Arc::make_mut(m);
-            f(&mut m.edge.body, Some(&mut m.edge.path));
+            edge(&mut m.edge, f);
             if let Some(along) = &mut m.along {
-                f(&mut along.body, Some(&mut along.path));
+                edge(along, f);
             }
         }
-        for c in centre_circles.iter_mut() {
+        for c in self.centre_circles.iter_mut() {
             for hole in &mut Arc::make_mut(c).holes {
-                f(&mut hole.body, Some(&mut hole.path));
+                edge(hole, f);
             }
         }
-        for l in centre_lines.iter_mut() {
+        for l in self.centre_lines.iter_mut() {
             match &mut Arc::make_mut(l).runs {
                 centre_line::LineEnds::Points { a, b } => {
                     point(a, f);
                     point(b, f);
                 }
                 centre_line::LineEnds::Between { a, b } => {
-                    f(&mut a.body, Some(&mut a.path));
-                    f(&mut b.body, Some(&mut b.path));
+                    edge(a, f);
+                    edge(b, f);
                 }
             }
         }
-        for n in notes.iter_mut() {
+        for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
             anchor(&mut n.anchor, f);
             for b in &mut n.branches {
                 match b {
-                    Branch::Edge(e) => f(&mut e.body, Some(&mut e.path)),
+                    Branch::Edge(e) => edge(e, f),
                     Branch::Corner(p) => point(p, f),
                     Branch::Centre(_) => {}
                 }
             }
         }
-        for s in placed_symbols.iter_mut() {
+        for s in self.placed_symbols.iter_mut() {
             anchor(&mut Arc::make_mut(s).anchor, f);
         }
-        for frame in feature_frames.iter_mut() {
-            controls(&mut Arc::make_mut(frame).controls, f);
+        for fr in self.feature_frames.iter_mut() {
+            controls(&mut Arc::make_mut(fr).controls, f);
         }
-        for d in datum_features.iter_mut() {
+        for d in self.datum_features.iter_mut() {
             controls(&mut Arc::make_mut(d).controls, f);
         }
-        for w in weld_annotations.iter_mut() {
+        for w in self.weld_annotations.iter_mut() {
             controls(&mut Arc::make_mut(w).controls, f);
         }
     }
+}
+
+/// One saved reference of a drawing to a body of the model ([`Drawing::each_reference_mut`]), to
+/// change in place.
+pub(crate) struct BodyReference<'a> {
+    /// The body's name.
+    pub body: &'a mut String,
+    /// The feature that made the body; `None` for a flat view's dimension, which names the body only.
+    pub feature: Option<&'a mut u64>,
+    /// The occurrences the body is placed through, from the top; `None` as for `feature`.
+    pub path: Option<&'a mut Vec<u64>>,
+    /// The persistent names of its faces or edges it names.
+    pub names: Vec<&'a mut String>,
 }
 
 /// `drawing` with the bodies of `renames` (name to new name) renamed in its model references, all
@@ -2050,6 +2097,40 @@ pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -
     let mut out = drawing.clone();
     out.rename_bodies(&map);
     (out != *drawing).then_some(out)
+}
+
+/// `drawing` with the parameters its sheet sketches use renamed by `rename`, which rewrites one
+/// expression, and how many expressions changed. `None` when none does.
+pub(crate) fn with_params_renamed(drawing: &Drawing, old: &str, new: &str, rename: &dyn Fn(&str) -> String) -> Result<Option<(Drawing, usize)>> {
+    let mut changed = Vec::new();
+    for (at, record) in drawing.sketches.iter().enumerate() {
+        if let Some((next, count)) = record.with_params_renamed(old, new, rename)? {
+            changed.push((at, next, count));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let mut out = drawing.clone();
+    let mut n = 0;
+    for (at, next, count) in changed {
+        if let Some(slot) = out.sketches.get_mut(at) {
+            *slot = Arc::new(next);
+            n += count;
+        }
+    }
+    Ok(Some((out, n)))
+}
+
+/// `drawing`, taken from another step of the design's history, with the parameters named as they
+/// are now: `renames` (name to new name), all at once.
+pub fn with_params_as_named(drawing: &Drawing, renames: &std::collections::BTreeMap<String, String>) -> Option<Drawing> {
+    let rename = |e: &str| crate::expr::rename_references(e, &|name| renames.get(name).map(String::as_str));
+    if renames.is_empty() {
+        return None;
+    }
+    // The names were taken by a rename that checked the lengths.
+    with_params_renamed(drawing, "", "", &rename).ok().flatten().map(|(drawing, _)| drawing)
 }
 
 #[cfg(test)]
