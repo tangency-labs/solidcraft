@@ -52,3 +52,30 @@ fn the_dependents_button_with_a_feature_selected_asks_the_engine() {
     assert!(!log.contains("must be an id or name"), "the engine refused the feature: {log}");
     assert!(log.contains("Feature Dependents done"), "the engine never answered: {log}");
 }
+
+/// The answer is shown (#6549): the features that use the selected one, in timeline order, without
+/// the ones selected with it, and a plain sentence when there is none.
+#[test]
+fn the_dependents_button_names_what_uses_the_selected_features() {
+    let mut h = design();
+    let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap_or_else(|| panic!("no {name}")).id;
+    let extrude = h.app.session.doc.features.last().expect("the extrude").name.clone();
+    let ask = |h: &mut Harness, names: &[&str]| {
+        let items: Vec<_> = names.iter().map(|n| json!({"type": "feature", "id": id(h, n)})).collect();
+        h.app.run("select.set", json!({ "items": items })).unwrap();
+        h.app.start("timeline.dependents");
+        h.frames(2);
+        let (text, _, error) = h.app.status.clone().expect("the button answers");
+        assert!(!error, "{text}");
+        text
+    };
+    assert_eq!(ask(&mut h, &["S1"]), format!("S1 is used by: {extrude}"));
+    assert_eq!(ask(&mut h, &[&extrude]), format!("No other feature uses {extrude}"));
+    assert_eq!(ask(&mut h, &["S1", &extrude]), format!("No other feature uses S1, {extrude}"));
+    // Ten more on the same sketch: eight names, and how many are left.
+    for _ in 0..10 {
+        h.app.run("solid.extrude", json!({"sketch": "S1", "distance": 5, "operation": "new"})).unwrap();
+    }
+    let text = ask(&mut h, &["S1"]);
+    assert!(text.starts_with(&format!("S1 is used by: {extrude}, ")) && text.ends_with("and 3 more"), "{text}");
+}

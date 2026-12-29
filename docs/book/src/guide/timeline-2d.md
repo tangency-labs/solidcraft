@@ -147,6 +147,8 @@ relations:
   have an amber outline. The feature cannot move before the last of them.
 - **Dependents**: The steps that depend on the selected feature have a blue outline. The feature
   cannot move after the first of them.
+  With either timeline, the **Dependents** button (Inspect tab, History) names these steps in the
+  status line.
 - **Movable corridor (`[ ... ]`)**: Green brackets in the group row and across the grid show the
   steps the selected feature can move to without breaking the design.
 - **Checking the corridor**: A move can also break a feature through its shape alone, for example
