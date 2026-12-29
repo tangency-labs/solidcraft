@@ -709,6 +709,30 @@ fn pulling_the_wall_of_a_hole_changes_its_diameter_by_twice_the_way() {
     assert!((volume(&mut h) - 15_717.3).abs() < 0.05, "{}", volume(&mut h));
 }
 
+/// A hole drilled with a print allowance has its wall that much further out: the arrow stands on
+/// it, and the pull changes the diameter typed and leaves the allowance.
+#[test]
+fn pulling_the_wall_of_a_hole_with_a_print_allowance_leaves_the_allowance() {
+    let mut plain = holed(|_| ());
+    let mut h = holed(|k| {
+        let Kind::Hole { opts, .. } = k else { return };
+        opts.allowance = "2 mm".into();
+    });
+    let tip = |h: &mut Harness| h.at(&json!({"handle": "size:diameter"})).unwrap();
+    let (near, far) = (tip(&mut plain), tip(&mut h));
+    let (from, to) = (screen(&mut h, MIDDLE), {
+        let out = right(&h);
+        screen(&mut h, MIDDLE + out)
+    });
+    assert!(((far[0] - near[0]) - (to[0] - from[0])).abs() < 1.0, "1 mm further out: {near:?} {far:?}");
+    let out = right(&h) * 1.0;
+    pull(&mut h, "diameter", out);
+    assert_eq!(size(&mut h, "diameter"), "8 mm");
+    ok(&mut h);
+    // The hole is 10 mm wide.
+    assert!((volume(&mut h) - 15_214.6).abs() < 0.05, "{}", volume(&mut h));
+}
+
 /// Inwards it stops one step above zero, and beside a wider or an equal top at that.
 #[test]
 fn the_wall_of_a_hole_stops_above_zero_and_at_its_recess() {
