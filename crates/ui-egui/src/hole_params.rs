@@ -16,8 +16,8 @@ use solidcraft_engine::{Sel, Session, Snapshot, StepId};
 use crate::dialogs::{Dialog, HoleOpts, Kind};
 use crate::place_gizmo::hole::sizes::{self as hole, CS_ANGLE, KEYS};
 
-/// What pulls in a plastic feature's window have changed.
-#[derive(Clone, Debug, Default)]
+/// What pulls in a hole's or a plastic feature's window have changed.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParamPulls {
     /// The parameters whose value a pull has changed.
     names: BTreeSet<String>,
@@ -49,7 +49,7 @@ pub(crate) fn label(k: &Kind, key: &str) -> &'static str {
 /// The names of the parameters pulls have changed in the window.
 fn pulled(k: &Kind) -> Option<&BTreeSet<String>> {
     match k {
-        Kind::Hole { opts, .. } => Some(&opts.pulled),
+        Kind::Hole { opts, .. } => Some(&opts.pulls.names),
         Kind::Plastic(pl) => pl.pulls().map(|pulls| &pulls.names),
         _ => None,
     }
@@ -57,7 +57,7 @@ fn pulled(k: &Kind) -> Option<&BTreeSet<String>> {
 
 fn pulled_mut(k: &mut Kind) -> Option<&mut BTreeSet<String>> {
     match k {
-        Kind::Hole { opts, .. } => Some(&mut opts.pulled),
+        Kind::Hole { opts, .. } => Some(&mut opts.pulls.names),
         Kind::Plastic(pl) => pl.pulls_mut().map(|pulls| &mut pulls.names),
         _ => None,
     }
@@ -167,7 +167,7 @@ pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Vec<(String, Value)>,
     let mut then = d.clone();
     settle(&mut then.kind);
     match &mut then.kind {
-        Kind::Hole { opts, .. } => opts.picks_by_name = true,
+        Kind::Hole { opts, .. } => opts.pulls.picks_by_name = true,
         Kind::Plastic(pl) => {
             if let Some(pulls) = pl.pulls_mut() {
                 pulls.picks_by_name = true;
@@ -182,7 +182,7 @@ pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Vec<(String, Value)>,
 /// or vertex it lies on when the command runs after a parameter has changed, which can move it. A
 /// pick whose name does not lead back to it stays the place alone.
 pub(crate) fn picked(s: &Session, opts: &HoleOpts, pick: &Sel, at: Value) -> Value {
-    if opts.picks_by_name { by_name(s, pick, at) } else { at }
+    if opts.pulls.picks_by_name { by_name(s, pick, at) } else { at }
 }
 
 /// The place `at` of `pick` with the name of what it lies on, or alone, as [`picked`] says.
@@ -195,7 +195,7 @@ pub(crate) fn by_name(s: &Session, pick: &Sel, at: Value) -> Value {
 
 /// The hole's reference edges `given`, each as [`picked`].
 pub(crate) fn references(s: &Session, opts: &HoleOpts, d: &Dialog, mut given: Vec<Value>) -> Vec<Value> {
-    if !opts.picks_by_name {
+    if !opts.pulls.picks_by_name {
         return given;
     }
     let picks = crate::hole_refs::REFERENCES.iter().filter_map(|label| d.inputs.iter().find(|i| i.label == *label)?.items.first());

@@ -968,11 +968,8 @@ pub struct HoleOpts {
     /// A print allowance on the diameter, as typed (the command's `allowance`, #36051; empty:
     /// none).
     pub allowance: String,
-    /// The parameters whose value a pull in the model has changed (`hole_params`, #41261).
-    pub(crate) pulled: std::collections::BTreeSet<String>,
-    /// The commands made from the window run after those parameters have changed: its picks go by
-    /// name, as the parameters can move what they lie on.
-    pub(crate) picks_by_name: bool,
+    /// The parameters that pulls in the model have changed (#41261). Boxed, for the size of [`Kind`].
+    pub(crate) pulls: Box<crate::hole_params::ParamPulls>,
 }
 
 /// The Hole window's choices for the seat on the far side (#17908).
@@ -1016,8 +1013,7 @@ impl Default for HoleOpts {
             far_depth: "3 mm".into(),
             far_angle: "90 deg".into(),
             allowance: String::new(),
-            pulled: Default::default(),
-            picks_by_name: false,
+            pulls: Default::default(),
         }
     }
 }

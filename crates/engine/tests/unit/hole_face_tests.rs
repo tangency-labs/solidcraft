@@ -4058,3 +4058,58 @@ fn a_hole_made_after_a_change_follows_a_round_wall_and_what_it_is_drilled_to() {
         run(&mut s, "edit.undo", json!({}));
     }
 }
+
+/// A place picked before a change of the design goes by the name of its face (#41267): the
+/// feature stands on the face as it is then, straight across from the place, new and in an edit.
+#[test]
+fn a_plastic_feature_made_after_its_face_moved_finds_it_by_name() {
+    let near = |s: &mut Session, want: f64, cmd: &str| {
+        let volume = volume(s);
+        assert!((volume - want).abs() < 1e-6 * want, "{cmd}: {volume} for {want}");
+    };
+    let named = |s: &Session, at: [f64; 3]| {
+        let face = naming::face_name_at_body(s.model.state().body("Case").unwrap(), Vec3::new(at[0], at[1], at[2])).unwrap();
+        json!({"point": at, "face": face, "body": "Case"})
+    };
+    let features = [
+        ("plastic.boss", "position", json!({"diameter": 8, "height": 10}), std::f64::consts::PI * 160.0),
+        ("plastic.rest", "position", json!({"width": 10, "length": 20, "height": 5}), 1000.0),
+        (
+            "plastic.snap_fit",
+            "position",
+            json!({"hook": [1, 0, 0], "length": 12, "thickness": 2, "width": 6, "catch_depth": 1, "catch_length": 3}),
+            153.0,
+        ),
+        ("plastic.lip", "face", json!({"width": 1, "height": 2}), 496.0),
+    ];
+    for (cmd, key, mut p, adds) in features {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "high", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": "high", "body_name": "Case"}));
+        let lip = cmd == "plastic.lip";
+        if lip {
+            run(&mut s, "solid.shell", json!({"faces": [[40, 25, 10]], "thickness": 2}));
+        }
+        let place = named(&s, if lip { [1.0, 25.0, 10.0] } else { [40.0, 25.0, 10.0] });
+        p[key] = place.clone();
+        p["name"] = json!("Added");
+        let case = |high: f64| if lip { 4000.0 * high - 3496.0 * (high - 2.0) } else { 4000.0 * high };
+        change(&mut s, "high", "14 mm");
+        run(&mut s, cmd, p.clone());
+        near(&mut s, case(14.0) + adds, cmd);
+        change(&mut s, "high", "20 mm");
+        run(&mut s, "timeline.redefine", json!({"feature": "Added", "command": cmd, "params": p.clone()}));
+        near(&mut s, case(20.0) + adds, cmd);
+        // A place that is not on a face is refused with the reason.
+        for (bad, why) in [
+            (json!({"point": place["point"], "edge": "E1", "body": "Case"}), "on a face"),
+            (json!({"point": place["point"], "face": place["face"]}), "it needs `body`"),
+            (json!({"point": place["point"], "face": "F99:top", "body": "Case"}), "has no face `F99:top` now"),
+        ] {
+            let mut p = p.clone();
+            p[key] = bad;
+            let refused = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(refused.contains(why), "{cmd}: {refused}");
+        }
+    }
+}
