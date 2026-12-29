@@ -1,6 +1,13 @@
-//! Open plane cuts of a mesh body's own indexed triangles. A point on the cut is
-//! identified by a vertex or the two ends of a crossed edge. Never apply this to
+//! Plane cuts of a mesh body's own indexed triangles, open or filled ([`cap`]). A point on
+//! the cut is identified by a vertex or the two ends of a crossed edge. Never apply this to
 //! a solid's display tessellation.
+//!
+//! A vertex nearer the plane than single precision tells apart lies on it ([`on_plane`]), so
+//! a plane through the corners of a face cuts along that face and leaves no sliver. A
+//! triangle in the plane goes with the material behind it: to the negative side where it
+//! faces along the normal, else to the positive side.
+
+pub mod cap;
 
 use crate::mesh_reduce::{difference, grow, orient2, product, LEAST_EXACT_PRODUCT};
 use crate::{Result, SolidError, Vec3};
@@ -8,8 +15,10 @@ use std::collections::HashMap;
 
 const OPERATION: &str = "mesh.cut";
 const MEMORY: &str = "not enough memory for the mesh cut";
-const AMBIGUOUS: &str = "the cut branches at a mesh edge or vertex; move the plane slightly";
+const AMBIGUOUS: &str = "the plane crosses doubled triangles; repair the mesh first";
 const COLLAPSED: &str = "the cut would produce a collapsed triangle; move the plane slightly";
+const NO_AREA: &str = "a triangle without area crosses the plane; move the plane slightly";
+const MISSING: &str = "mesh triangle refers to a missing vertex";
 const UNCERTAIN: &str = "uncertain mesh vertex relative to the cutting plane";
 
 fn invalid(reason: &'static str) -> SolidError {
@@ -34,6 +43,24 @@ pub struct Contours {
     pub loops: usize,
     /// Unclosed contours, e.g. where the plane meets an open boundary.
     pub chains: usize,
+    /// Points where more than two contour ends meet. The contours end there as chains.
+    pub branches: usize,
+}
+
+/// One contour of the cut, in the direction the positive piece's triangles run along it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rim {
+    /// Its points in order. A closed one does not repeat the first.
+    pub points: Vec<[f64; 3]>,
+    /// The contour is a loop.
+    pub closed: bool,
+    /// An end of it is a point where more than two contour ends meet.
+    pub branched: bool,
+    // The triangles along it are wound alike, so it has one direction.
+    oriented: bool,
+    // Its points in the pieces, empty for a piece that is not kept.
+    positive: Vec<u32>,
+    negative: Vec<u32>,
 }
 
 /// Which sides of the oriented plane to return.
@@ -56,6 +83,8 @@ pub struct Cut {
     pub negative: Option<Piece>,
     /// The new cut alone, excluding pre-existing open boundaries.
     pub contours: Contours,
+    /// Its contours: the loops and chains [`Contours`] counts.
+    pub rims: Vec<Rim>,
 }
 
 // [i, i] is an original vertex, [i, j] with i < j a crossing.
@@ -123,17 +152,10 @@ impl Winding {
     fn of(corners: [Corner; 3]) -> Result<Self> {
         let [p, q, r] = corners.map(|v| v.point);
         let [a, b, c] = [p, q, r].map(Vec3::to_array);
-        let [x, y, z] = (q - p).cross(r - p).to_array().map(f64::abs);
-        let axis = if x >= y && x >= z {
-            0
-        } else if y >= z {
-            1
-        } else {
-            2
-        };
+        let axis = dominant((q - p).cross(r - p));
         let sign = orient2(a, b, c, axis)
             .filter(|s| *s != 0)
-            .ok_or_else(|| invalid("degenerate or numerically uncertain source triangle"))?;
+            .ok_or_else(|| invalid(NO_AREA))?;
         Ok(Self { axis, sign })
     }
 
@@ -187,42 +209,214 @@ impl Builder {
     }
 }
 
-// One open path per pair of endpoints. An interior vertex is marked with None:
-// a third incident segment makes the continuation ambiguous. No traversal or
-// recursion, even for one long cut through a scan.
-#[derive(Default)]
-struct Paths {
-    // The flag records a one-segment path. Repeating it is a doubled
-    // triangle edge, not a closed loop.
-    ends: HashMap<Key, Option<(Key, bool)>>,
-    loops: usize,
+// A point of the contours, with the segments that end at it. The first two are named: a
+// contour passes only where there are no more.
+struct Node {
+    key: Key,
+    point: [f64; 3],
+    links: [usize; 2],
+    ends: usize,
 }
 
-impl Paths {
-    fn join(&mut self, a: Key, b: Key) -> Result<()> {
-        self.ends.try_reserve(2).map_err(|_| invalid(MEMORY))?;
-        let (left, short) = self
-            .ends
-            .insert(a, None)
-            .unwrap_or(Some((a, false)))
-            .ok_or_else(|| invalid(AMBIGUOUS))?;
-        let (right, _) = self
-            .ends
-            .insert(b, None)
-            .unwrap_or(Some((b, false)))
-            .ok_or_else(|| invalid(AMBIGUOUS))?;
-        if left == b {
-            if short {
-                return Err(invalid(AMBIGUOUS));
-            }
-            self.loops += 1;
-        } else {
-            let single = left == a && right == b;
-            self.ends.insert(left, Some((right, single)));
-            self.ends.insert(right, Some((left, single)));
+struct Segment {
+    ends: [usize; 2],
+    // Its two triangles are wound against each other.
+    mixed: bool,
+    used: bool,
+}
+
+// The segments the plane cuts, each in the direction the positive piece runs along it.
+#[derive(Default)]
+struct Section {
+    at: HashMap<Key, usize>,
+    nodes: Vec<Node>,
+    segments: Vec<Segment>,
+}
+
+impl Section {
+    fn node(&mut self, key: Key, point: [f64; 3]) -> Result<usize> {
+        if let Some(&at) = self.at.get(&key) {
+            return Ok(at);
         }
+        self.at.try_reserve(1).map_err(|_| invalid(MEMORY))?;
+        self.nodes.try_reserve(1).map_err(|_| invalid(MEMORY))?;
+        let at = self.nodes.len();
+        self.at.insert(key, at);
+        self.nodes.push(Node {
+            key,
+            point,
+            links: [usize::MAX; 2],
+            ends: 0,
+        });
+        Ok(at)
+    }
+
+    // `sheets` is how many surfaces the mesh has along the segment: one, unless more than two
+    // triangles share the edge, and then no contour passes its ends.
+    fn add(
+        &mut self,
+        from: (Key, Vec3),
+        to: (Key, Vec3),
+        mixed: bool,
+        sheets: usize,
+    ) -> Result<()> {
+        let ends = [
+            self.node(from.0, from.1.to_array())?,
+            self.node(to.0, to.1.to_array())?,
+        ];
+        self.segments.try_reserve(1).map_err(|_| invalid(MEMORY))?;
+        let id = self.segments.len();
+        for end in ends {
+            if let Some(node) = self.nodes.get_mut(end) {
+                if let Some(link) = node.links.get_mut(node.ends) {
+                    *link = id;
+                }
+                node.ends += if sheets > 1 { 3 } else { 1 };
+            }
+        }
+        self.segments.push(Segment {
+            ends,
+            mixed,
+            used: false,
+        });
         Ok(())
     }
+
+    fn ends_at(&self, node: usize) -> usize {
+        self.nodes.get(node).map_or(0, |n| n.ends)
+    }
+
+    // Follow the contour from `start` along `segment` to its end, or back round to `start`.
+    fn walk(&mut self, mut segment: usize, start: usize) -> Result<(Vec<usize>, Rim)> {
+        let mut path = vec![start];
+        let mut here = start;
+        let mut rim = Rim::default();
+        let (mut along, mut against) = (false, false);
+        while let Some(step) = self.segments.get_mut(segment).filter(|s| !s.used) {
+            step.used = true;
+            let [from, to] = step.ends;
+            let next = if from == here { to } else { from };
+            *(if from == here {
+                &mut along
+            } else {
+                &mut against
+            }) = true;
+            if step.mixed {
+                (along, against) = (true, true);
+            }
+            if next == start && self.ends_at(next) == 2 {
+                rim.closed = true;
+                break;
+            }
+            path.try_reserve(1).map_err(|_| invalid(MEMORY))?;
+            path.push(next);
+            if self.ends_at(next) != 2 {
+                break;
+            }
+            here = next;
+            let links = self.nodes.get(next).map_or([usize::MAX; 2], |n| n.links);
+            segment = if links[0] == segment {
+                links[1]
+            } else {
+                links[0]
+            };
+        }
+        // There and back again: the same two triangles twice.
+        if rim.closed && path.len() < 3 {
+            return Err(invalid(AMBIGUOUS));
+        }
+        rim.oriented = !(along && against);
+        if against && !along {
+            path.reverse();
+        }
+        rim.branched = [path.first(), path.last()]
+            .into_iter()
+            .flatten()
+            .any(|&n| self.ends_at(n) > 2);
+        Ok((path, rim))
+    }
+
+    // The contours in the order their first segments were cut: the chains, then the loops.
+    fn rims(
+        mut self,
+        positive: Option<&Builder>,
+        negative: Option<&Builder>,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(Contours, Vec<Rim>)> {
+        let mut contours = Contours {
+            branches: self.nodes.iter().filter(|n| n.ends > 2).count(),
+            ..Contours::default()
+        };
+        let mut rims = Vec::new();
+        for chains in [true, false] {
+            for id in 0..self.segments.len() {
+                if id % 1024 == 0 && cancelled() {
+                    return Err(SolidError::cancelled(OPERATION));
+                }
+                let Some(step) = self.segments.get(id).filter(|s| !s.used) else {
+                    continue;
+                };
+                let end = step.ends.into_iter().find(|&n| self.ends_at(n) != 2);
+                let start = match end {
+                    Some(end) => end,
+                    None if chains => continue,
+                    None => step.ends[0],
+                };
+                let (path, mut rim) = self.walk(id, start)?;
+                let nodes = || path.iter().filter_map(|&n| self.nodes.get(n));
+                rim.points = nodes().map(|n| n.point).collect();
+                for (piece, ids) in [(positive, &mut rim.positive), (negative, &mut rim.negative)] {
+                    if let Some(piece) = piece {
+                        *ids = nodes()
+                            .filter_map(|n| piece.vertices.get(&n.key).copied())
+                            .collect();
+                    }
+                }
+                *(if rim.closed {
+                    &mut contours.loops
+                } else {
+                    &mut contours.chains
+                }) += 1;
+                rims.try_reserve(1).map_err(|_| invalid(MEMORY))?;
+                rims.push(rim);
+            }
+        }
+        Ok((contours, rims))
+    }
+}
+
+// A mesh edge in the plane, from one of its triangles.
+struct Along {
+    key: Key,
+    // The triangle runs from the edge's lower vertex index to the higher.
+    up: bool,
+    above: bool,
+}
+
+// The edges the plane runs along: those with triangles on both sides are cut.
+fn cut_along(mut edges: Vec<Along>, positions: &[[f64; 3]], section: &mut Section) -> Result<()> {
+    edges.sort_by_key(|e| e.key);
+    for edge in edges.chunk_by(|a, b| a.key == b.key) {
+        let above = edge.iter().find(|e| e.above);
+        let below = edge.iter().find(|e| !e.above);
+        let (Some(above), Some(below)) = (above, below) else {
+            continue;
+        };
+        let [i, j] = above.key;
+        let end = |id: u32| {
+            positions
+                .get(id as usize)
+                .map(|&p| ([id, id], Vec3::from(p)))
+                .ok_or_else(|| invalid(MISSING))
+        };
+        let (from, to) = if above.up {
+            (end(i)?, end(j)?)
+        } else {
+            (end(j)?, end(i)?)
+        };
+        section.add(from, to, above.up == below.up, edge.len().div_ceil(2))?;
+    }
+    Ok(())
 }
 
 /// Authored mesh with optional, independent per-triangle corner normals.
@@ -288,12 +482,75 @@ fn signed_distance(point: Vec3, origin: Vec3, normal: Vec3) -> Option<f64> {
     }
 }
 
+/// How near the plane a vertex lies on it, for a mesh with coordinates up to `extent`. Mesh
+/// files hold single-precision coordinates, and a placed plane is rounded too: a corner meant
+/// to be on the plane is off by up to this. Never more than a tenth of a micrometre.
+pub fn on_plane(extent: f64) -> f64 {
+    (extent * f64::from(f32::EPSILON) * 0.5).min(1e-4)
+}
+
+// The signed distance of every vertex, zero for one on the plane. NaN where its side cannot be
+// told, which only a triangle that uses it refuses.
+fn distances(
+    positions: &[[f64; 3]],
+    origin: Vec3,
+    normal: Vec3,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<f64>> {
+    let extent = positions
+        .iter()
+        .flatten()
+        .filter(|x| x.is_finite())
+        .fold(0.0, |most: f64, x| most.max(x.abs()));
+    let band = on_plane(extent) * normal.length();
+    let mut out = Vec::new();
+    out.try_reserve_exact(positions.len())
+        .map_err(|_| invalid(MEMORY))?;
+    for (id, &point) in positions.iter().enumerate() {
+        if id % 1024 == 0 && cancelled() {
+            return Err(SolidError::cancelled(OPERATION));
+        }
+        let distance = signed_distance(point.into(), origin, normal).unwrap_or(f64::NAN);
+        out.push(if distance.abs() <= band {
+            0.0
+        } else {
+            distance
+        });
+    }
+    Ok(out)
+}
+
+// Whether a triangle in the plane faces along the normal. One without area does by default:
+// both sides are the same for it, as its corners are in the cut either way.
+fn faces_along(tri: [Corner; 3], normal: Vec3) -> bool {
+    let axis = dominant(normal);
+    let [a, b, c] = tri.map(|c| c.point.to_array());
+    let along = normal.to_array().get(axis).is_some_and(|x| *x > 0.0);
+    match orient2(a, b, c, axis) {
+        Some(sign) if sign != 0 => (sign > 0) == along,
+        _ => true,
+    }
+}
+
+// The largest coordinate of a direction: the one to leave out to look along it.
+fn dominant(v: Vec3) -> usize {
+    let [x, y, z] = v.to_array().map(f64::abs);
+    if x >= y && x >= z {
+        0
+    } else if y >= z {
+        1
+    } else {
+        2
+    }
+}
+
 /// Split an indexed mesh in its own coordinates at a plane through the given origin.
 /// A shared point has one index, even where adjacent triangles use different
 /// corner normals. The triangle limit applies to the source and each output.
-/// Returns an error on a miss, ambiguous topology, cancellation, or oversized
-/// input/output. Edges shared by opposite sides form part of the cut. Edges
-/// touched from only one side do not. No old opening is filled.
+/// Returns an error on a miss, doubled triangles in the cut, a crossed triangle without area,
+/// cancellation, or oversized input/output. Triangles the plane does not cross are kept as
+/// they are. Edges shared by opposite sides form part of the cut. Edges touched from only one
+/// side do not. No old opening is filled.
 pub fn cut(
     source: Source<'_>,
     origin: [f64; 3],
@@ -319,21 +576,22 @@ pub fn cut(
             "mesh exceeds the triangle limit or has mismatched shading normals",
         ));
     }
+    let distances = distances(positions, origin, normal, &mut cancelled)?;
     let mut positive = (!matches!(keep, Keep::Negative)).then(Builder::default);
     let mut negative = (!matches!(keep, Keep::Positive)).then(Builder::default);
-    let mut paths = Paths::default();
-    let mut along = HashMap::<Key, u8>::new();
+    let mut section = Section::default();
+    let mut along = Vec::<Along>::new();
     for (index, &[i, j, k]) in triangles.iter().enumerate() {
         if index % 1024 == 0 && cancelled() {
             return Err(SolidError::cancelled(OPERATION));
         }
         let corner = |id: u32, at: usize| {
-            let &point = positions
-                .get(id as usize)
-                .ok_or_else(|| invalid("mesh triangle refers to a missing vertex"))?;
+            let (Some(&point), Some(&distance)) =
+                (positions.get(id as usize), distances.get(id as usize))
+            else {
+                return Err(invalid(MISSING));
+            };
             let point = Vec3::from(point);
-            let distance =
-                signed_distance(point, origin, normal).ok_or_else(|| invalid(UNCERTAIN))?;
             let shading = normals
                 .get(index)
                 .and_then(|n| n.get(at))
@@ -341,6 +599,9 @@ pub fn cut(
                 .map(Vec3::from);
             if point.is_undef() || shading.is_some_and(|n| n.is_undef() || n == Vec3::ZERO) {
                 return Err(invalid("invalid mesh corner"));
+            }
+            if distance.is_nan() {
+                return Err(invalid(UNCERTAIN));
             }
             Ok(Corner {
                 key: [id, id],
@@ -350,35 +611,24 @@ pub fn cut(
             })
         };
         let tri = [corner(i, 0)?, corner(j, 1)?, corner(k, 2)?];
-        let winding = Winding::of(tri)?;
-        let above = tri.iter().any(|c| c.distance > 0.0);
+        let mut above = tri.iter().any(|c| c.distance > 0.0);
         let below = tri.iter().any(|c| c.distance < 0.0);
         if !above && !below {
-            return Err(invalid(
-                "a triangle lies in the cutting plane; move the plane slightly",
-            ));
+            above = !faces_along(tri, normal);
         }
         let [a, b, c] = tri;
         if !above || !below {
-            // An entire edge may already be on the plane. Count it once, only
-            // when triangles on both sides share that same edge.
+            // An entire edge may already be on the plane. It is cut only when triangles on
+            // both sides share it, which is known once every triangle is read.
             for (p, q) in [(a, b), (b, c), (c, a)] {
-                if p.distance == 0.0 && q.distance == 0.0 {
-                    let x = p.key[0];
-                    let y = q.key[0];
+                let (x, y) = (p.key[0], q.key[0]);
+                if p.distance == 0.0 && q.distance == 0.0 && x != y {
                     along.try_reserve(1).map_err(|_| invalid(MEMORY))?;
-                    let sides = along.entry([x.min(y), x.max(y)]).or_default();
-                    let side = if above { 1 } else { 2 };
-                    match *sides {
-                        0 => *sides = side,
-                        1 | 2 => {
-                            if *sides != side {
-                                paths.join(p.key, q.key)?;
-                            }
-                            *sides = 3;
-                        }
-                        _ => return Err(invalid(AMBIGUOUS)),
-                    }
+                    along.push(Along {
+                        key: [x.min(y), x.max(y)],
+                        up: x < y,
+                        above,
+                    });
                 }
             }
             if let Some(builder) = if above { &mut positive } else { &mut negative } {
@@ -386,6 +636,7 @@ pub fn cut(
             }
             continue;
         }
+        let winding = Winding::of(tri)?;
         // Insert crossings in winding order, retaining the on-plane corners
         // once. Filtering this ring gives a triangle or quad on either side.
         let mut ring = [a; 5];
@@ -402,11 +653,15 @@ pub fn cut(
             }
         }
         let ring = ring.get(..count).ok_or_else(|| invalid(AMBIGUOUS))?;
-        let mut section = ring.iter().filter(|v| v.distance == 0.0);
-        paths.join(
-            section.next().ok_or_else(|| invalid(AMBIGUOUS))?.key,
-            section.next().ok_or_else(|| invalid(AMBIGUOUS))?.key,
-        )?;
+        // The positive piece runs back from where the ring leaves its side to where it enters.
+        let on = |at: usize| ring.get(at % count).filter(|v| v.distance == 0.0);
+        let rises = |at: usize| ring.get((at + 1) % count).is_some_and(|v| v.distance > 0.0);
+        let enter = (0..count).filter(|&at| rises(at)).find_map(on);
+        let leave = (0..count).filter(|&at| !rises(at)).find_map(on);
+        let (Some(enter), Some(leave)) = (enter, leave) else {
+            return Err(invalid(COLLAPSED));
+        };
+        section.add((leave.key, leave.point), (enter.key, enter.point), false, 1)?;
         for (builder, sign) in [(&mut positive, 1.0), (&mut negative, -1.0)] {
             let Some(builder) = builder else { continue };
             let mut fan = ring.iter().copied().filter(|v| v.distance * sign >= 0.0);
@@ -422,20 +677,19 @@ pub fn cut(
             }
         }
     }
+    cut_along(along, positions, &mut section)?;
     if cancelled() {
         return Err(SolidError::cancelled(OPERATION));
     }
-    if paths.ends.is_empty() {
+    if section.segments.is_empty() {
         return Err(invalid("the plane does not cut through the mesh"));
     }
-    let contours = Contours {
-        loops: paths.loops,
-        chains: paths.ends.values().filter(|end| end.is_some()).count() / 2,
-    };
+    let (contours, rims) = section.rims(positive.as_ref(), negative.as_ref(), &mut cancelled)?;
     Ok(Cut {
         positive: positive.map(|b| b.piece),
         negative: negative.map(|b| b.piece),
         contours,
+        rims,
     })
 }
 
@@ -656,5 +910,144 @@ mod tests {
         assert!(cut(source, [0.; 3], Z, Keep::Both, 10, || true)
             .unwrap_err()
             .is_cancelled());
+    }
+
+    // A closed block with a corner at the origin, two triangles a side.
+    fn block(size: [f64; 3]) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let [x, y, z] = size;
+        let positions = [0., z]
+            .into_iter()
+            .flat_map(|z| [[0., 0., z], [x, 0., z], [x, y, z], [0., y, z]])
+            .collect();
+        let quads = [
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        let triangles = quads
+            .into_iter()
+            .flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]])
+            .collect();
+        (positions, triangles)
+    }
+
+    fn cut_both(
+        positions: &[[f64; 3]],
+        triangles: &[[u32; 3]],
+        at: [f64; 3],
+        normal: [f64; 3],
+    ) -> Result<Cut> {
+        let source = Source {
+            positions,
+            triangles,
+            normals: &[],
+        };
+        cut(source, at, normal, Keep::Both, 1000, || false)
+    }
+
+    #[test]
+    fn a_triangle_without_area_away_from_the_plane_is_kept_as_it_is() {
+        // Three corners in a line, on the floor, on the roof and across the plane.
+        let (mut positions, mut triangles) = block([4., 4., 2.]);
+        positions.extend([[1., 1., 0.], [2., 2., 0.], [3., 3., 0.]]);
+        positions.extend([[1., 1., 2.], [2., 2., 2.], [3., 3., 2.]]);
+        let clean = cut_both(&positions, &triangles, [0., 0., 1.], Z).unwrap();
+        triangles.extend([[8, 9, 10], [11, 12, 13]]);
+        let result = cut_both(&positions, &triangles, [0., 0., 1.], Z).unwrap();
+        for (piece, before) in [
+            (result.positive.unwrap(), clean.positive.unwrap()),
+            (result.negative.unwrap(), clean.negative.unwrap()),
+        ] {
+            assert_eq!(piece.triangles.len(), before.triangles.len() + 1);
+            assert_eq!(piece.triangles[..before.triangles.len()], before.triangles);
+        }
+        positions.push([2., 2., 0.5]);
+        positions.push([2., 2., 1.5]);
+        triangles.push([14, 15, 15]);
+        assert!(cut_both(&positions, &triangles, [0., 0., 1.], Z).is_err());
+    }
+
+    #[test]
+    fn a_face_in_the_plane_goes_with_the_material_behind_it() {
+        // A 4 x 4 x 1 base with a 2 x 2 x 1 boss on it, cut at the base's top.
+        let mut positions = Vec::new();
+        for (low, high, z) in [(0., 4., 0.), (0., 4., 1.), (1., 3., 1.), (1., 3., 2.)] {
+            positions.extend([
+                [low, low, z],
+                [high, low, z],
+                [high, high, z],
+                [low, high, z],
+            ]);
+        }
+        let mut triangles: Vec<[u32; 3]> = vec![[0, 3, 2], [0, 2, 1], [12, 13, 14], [12, 14, 15]];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            for k in [0, 4, 8] {
+                triangles.extend([[k + i, k + j, k + j + 4], [k + i, k + j + 4, k + i + 4]]);
+            }
+        }
+        // A corner off the plane by what single precision loses lies on it too.
+        for off in [0., 1e-8, -1e-8] {
+            let mut positions = positions.clone();
+            positions[5][2] += off;
+            for normal in [Z, [0., 0., -1.]] {
+                let result = cut_both(&positions, &triangles, [0., 0., 1.], normal).unwrap();
+                assert_eq!((result.contours.loops, result.contours.chains), (1, 0));
+                assert_eq!(result.rims[0].points.len(), 4);
+                let (mut base, mut boss) = (result.negative.unwrap(), result.positive.unwrap());
+                if normal != Z {
+                    std::mem::swap(&mut base, &mut boss);
+                }
+                // The base keeps its floor, walls and the ring round the boss.
+                assert_eq!((base.triangles.len(), boss.triangles.len()), (18, 10));
+                assert!(boss.positions.iter().all(|p| p[2] >= 1.));
+            }
+        }
+        // Along the floor or the roof there is nothing on the other side.
+        for z in [0., 2.] {
+            assert!(cut_both(&positions, &triangles, [0., 0., z], Z).is_err());
+        }
+    }
+
+    #[test]
+    fn a_contour_ends_where_the_cut_branches() {
+        // Three walls that meet in one upright edge, and a fourth sharing nothing with them.
+        let positions = [
+            [0., 0., -1.],
+            [0., 0., 1.],
+            [1., 0., 0.5],
+            [-1., 1., 0.5],
+            [-1., -1., 0.5],
+            [5., 0., -1.],
+            [6., 0., 1.],
+            [5., 1., 1.],
+        ];
+        let result = cut_both(
+            &positions,
+            &[[0, 1, 2], [0, 1, 3], [0, 1, 4], [5, 6, 7]],
+            [0.; 3],
+            Z,
+        );
+        let result = result.unwrap();
+        let contours = result.contours;
+        assert_eq!(
+            (contours.loops, contours.chains, contours.branches),
+            (0, 4, 1)
+        );
+        let branched: Vec<bool> = result.rims.iter().map(|r| r.branched).collect();
+        assert_eq!(branched, [true, true, true, false]);
+        // The same edge in the plane.
+        let flat = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 1.],
+            [0., -1., 1.],
+            [0., 0., -1.],
+        ];
+        let result = cut_both(&flat, &[[0, 1, 2], [1, 0, 3], [0, 1, 4]], [0.; 3], Z).unwrap();
+        assert_eq!((result.contours.chains, result.contours.branches), (1, 2));
     }
 }
