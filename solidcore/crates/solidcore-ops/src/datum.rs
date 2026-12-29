@@ -880,28 +880,29 @@ pub fn place_on_curves(chain: &[(Curve, [f64; 2], bool)], p: Point) -> Result<Pl
     let tol = run("datum::place_on_curves", |k| {
         Ok(kd::Tolerances::of_model(k).linear)
     })?;
-    let mut length = 0.0;
-    let mut best: Option<(f64, f64)> = None;
-    for (curve, [lo, hi], reversed) in chain {
-        let (lo, hi) = (*lo, *hi);
-        let whole = crate::curve::arc_length(curve, Some([lo, hi]))?;
-        if let Some(near) = crate::curve::closest_point_over(curve, [lo, hi], p, tol)? {
-            // The longer side is the one measured: a place at an end leaves the other no length.
-            let at = near.parameter.max(lo).min(hi);
-            let from_lo = if at - lo < hi - at {
-                whole - crate::curve::arc_length(curve, Some([at, hi]))?
-            } else {
-                crate::curve::arc_length(curve, Some([lo, at]))?
-            };
-            let along = if *reversed { whole - from_lo } else { from_lo };
-            if best.is_none_or(|(_, distance)| near.distance < distance - tol) {
-                best = Some((length + along, near.distance));
+    let mut pieces = Vec::with_capacity(chain.len());
+    for (curve, range, reversed) in chain {
+        let length = crate::curve::arc_length(curve, Some(*range))?;
+        let near = match crate::curve::closest_point_over(curve, *range, p, tol)? {
+            Some(near) => {
+                let (side, before) = cad_geom::chain::longer_side(*range, near.parameter);
+                Some(cad_geom::chain::NearOnPiece {
+                    distance: near.distance,
+                    side: crate::curve::arc_length(curve, Some(side))?,
+                    before,
+                })
             }
-        }
-        length += whole;
+            None => None,
+        };
+        pieces.push(cad_geom::chain::Piece {
+            length,
+            reversed: *reversed,
+            near,
+        });
     }
-    let (at, distance) = best.ok_or(Error::Argument)?;
-    let fraction = cad_geom::chain::fraction_at(length, at).ok_or(Error::Argument)?;
+    let (length, along, distance) =
+        cad_geom::chain::nearest_along(&pieces, tol).ok_or(Error::Argument)?;
+    let fraction = cad_geom::chain::fraction_at(length, along).ok_or(Error::Argument)?;
     Ok(PlaceOnCurves {
         fraction,
         distance,

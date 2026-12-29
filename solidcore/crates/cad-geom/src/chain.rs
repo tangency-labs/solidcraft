@@ -201,6 +201,45 @@ mod tests {
         }
     }
 
+    /// A place 3 along a piece of 10 leaves the 7 after it to measure, and one past an end is
+    /// that end, with the whole piece on its other side.
+    #[test]
+    fn a_place_leaves_its_longer_side_to_measure() {
+        assert_eq!(longer_side([0.0, 10.0], 3.0), ([3.0, 10.0], false));
+        assert_eq!(longer_side([0.0, 10.0], 7.0), ([0.0, 7.0], true));
+        assert_eq!(longer_side([0.0, 10.0], 11.0), ([0.0, 10.0], true));
+        assert_eq!(longer_side([0.0, 10.0], -1.0), ([0.0, 10.0], false));
+    }
+
+    /// Pieces of 10 and 20, the second walked from its end. A place with 15 of the second's own
+    /// length before it has 5 behind the walk, so it is 15 along the chain of 30; the same place
+    /// told by the 5 after it is the same. Where both pieces are as near, the first is taken.
+    #[test]
+    fn the_nearest_place_of_a_chain_counts_the_pieces_before_it() {
+        let piece = |length, reversed, near: Option<(f64, f64, bool)>| Piece {
+            length,
+            reversed,
+            near: near.map(|(distance, side, before)| NearOnPiece {
+                distance,
+                side,
+                before,
+            }),
+        };
+        let first = piece(10.0, false, Some((2.0, 6.0, true)));
+        for near in [(1.0, 15.0, true), (1.0, 5.0, false)] {
+            let chain = [first, piece(20.0, true, Some(near))];
+            assert_eq!(nearest_along(&chain, 1e-6), Some((30.0, 15.0, 1.0)));
+        }
+        let even = [first, piece(20.0, true, Some((2.0, 15.0, true)))];
+        assert_eq!(nearest_along(&even, 1e-6), Some((30.0, 6.0, 2.0)));
+        let ahead = [
+            piece(10.0, false, None),
+            piece(20.0, false, Some((0.0, 15.0, false))),
+        ];
+        assert_eq!(nearest_along(&ahead, 1e-6), Some((30.0, 15.0, 0.0)));
+        assert_eq!(nearest_along(&[piece(10.0, false, None)], 1e-6), None);
+    }
+
     /// Two lines meeting end to end are one stretch, a third apart is another, and a ring of
     /// three arcs' ends (each meeting the next) is one; the lengths add up whatever the count.
     #[test]
@@ -544,4 +583,62 @@ pub fn fraction_at(length: f64, distance: f64) -> Option<f64> {
     let slack = 1e-9 * length.max(1.0);
     let on = length > 0.0 && length.is_finite() && distance >= -slack && distance <= length + slack;
     on.then(|| (distance / length).clamp(0.0, 1.0))
+}
+
+/// The longer of the two parts `at` cuts the parameters `range` into, and whether it is the one
+/// before `at`. An `at` past an end is that end, so the part is never empty unless `range` is.
+pub fn longer_side(range: [f64; 2], at: f64) -> ([f64; 2], bool) {
+    let [lo, hi] = range;
+    let at = at.max(lo).min(hi);
+    if at - lo < hi - at {
+        ([at, hi], false)
+    } else {
+        ([lo, at], true)
+    }
+}
+
+/// One curve of a chain walked end to end, for [`nearest_along`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    /// How long the piece is.
+    pub length: f64,
+    /// Whether the chain walks it from its end.
+    pub reversed: bool,
+    /// Its place nearest the point asked about, where it has one.
+    pub near: Option<NearOnPiece>,
+}
+
+/// The place of a curve nearest a point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NearOnPiece {
+    /// How far the point is from it.
+    pub distance: f64,
+    /// The length of the curve on one side of it ([`longer_side`]).
+    pub side: f64,
+    /// Whether that is the side from the curve's own start.
+    pub before: bool,
+}
+
+/// The length of the chain `pieces` make in their order, how far along it its place nearest the
+/// point asked about is, and how far the point is from that place. Of two places as near to within
+/// `tolerance` the first is taken. `None` where no piece has a place.
+pub fn nearest_along(pieces: &[Piece], tolerance: f64) -> Option<(f64, f64, f64)> {
+    let mut length = 0.0;
+    let mut best: Option<(f64, f64)> = None;
+    for piece in pieces {
+        if let Some(near) = piece.near {
+            // The side the walk has behind it is the one from the curve's start, or the other
+            // where the curve is walked from its end.
+            let behind = if near.before == piece.reversed {
+                piece.length - near.side
+            } else {
+                near.side
+            };
+            if best.is_none_or(|(_, distance)| near.distance < distance - tolerance) {
+                best = Some((length + behind, near.distance));
+            }
+        }
+        length += piece.length;
+    }
+    best.map(|(along, distance)| (length, along, distance))
 }
