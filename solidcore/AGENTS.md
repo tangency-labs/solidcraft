@@ -10,7 +10,8 @@ agents work here at once: read this whole file before your first change. What so
 design wherever that is more correct than upstream's (§4b). People: [CONTRIBUTING.md](CONTRIBUTING.md) has the same principles in short.
 
 ```
-crates/solidcore       the kernel (pure Rust, no unsafe, wasm-ok)
+crates/solidcore       public kernel facade (re-exports only, no code; wasm-ok)
+crates/solidcore-*     layered kernel crates (solidcore-kernel + cut-out crates; pure Rust, no unsafe)
 crates/goldens         every unit's cases, run nightly against the night before's results
 ```
 
@@ -193,10 +194,13 @@ pull request waiting only on a rebase, a tidy-up or a review ask: finish it. Whe
 the draft and say where the WIP is.
 
 **Verify** (under `nice -n 10`): `cargo fmt --all --check`; `cargo clippy --workspace
---all-targets -- -D warnings`; `cargo test -p solidcore`; `cargo check -p solidcore --target
-wasm32-unknown-unknown`; and, for kernel changes, every unit you touched against
-main's results (`crates/goldens/README.md`, "The nightly results check"). Every case your change
-moves is fixed, or declared with the justification §1 asks for.
+--all-targets -- -D warnings`; `cargo xtask layers`; `cargo test -p solidcore` (plus
+`cargo test -p <crate> --lib` for any cut-out crate you edited, or
+`cargo test -p solidcore --test <area> <module>::` / `cargo test -p solidcore-ops --test ops <module>::`
+for focused runs); `cargo check -p solidcore --target wasm32-unknown-unknown`; and, for kernel
+changes, every unit you touched against main's results (`crates/goldens/README.md`, "The nightly
+results check"). Every case your change moves is fixed, or declared with the justification §1
+asks for.
 
 **Finish:** bring the branch up to date with the latest `origin/main` (merging `main` in or rebasing are both fine; merging costs less CI, see the root `CONTRIBUTING.md`; never force-push over someone else's history), re-verify, put the
 results comparison's summary in the description, and mark the PR ready. CI is the merge gate.
@@ -306,7 +310,8 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 
 ## 5. Where things go
 
-- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes on bodies, their curves and surfaces; ops decides and sequences, and never computes a geometric quantity of a body itself; an application's feature maths lives in its feature crates. Two implementations of one job are a bug. Only kernel operations belong here: a job one application's feature needs and no other CAD app would (a cam profile, a flat pattern, shaft spline teeth) stays in that application (layers.md, "Kernel operations, not features").
+- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, open maths, record, ops, tess, or the applications. The kernel computes on bodies, their curves and surfaces; the open maths crates compute on plain numbers and `cad-values` types; ops decides and sequences, and never computes a geometric quantity of a body itself; an application's feature crates keep only choices (parameters, tables, defaults, entity picks, call order), while geometry maths computed from coordinates goes in `solidcore` (layers.md, "Kernel operations, not features"). Two implementations of one job are a bug.
+- **Splitting implementation and test modules:** [docs/agent-style.md](docs/agent-style.md#splitting-implementation-and-test-modules). Split an implementation inside its owning crate (`<parent>.rs` + `<parent>/<child>.rs`, sorted `mod` lines, stable public re-exports; never in the `solidcore` facade, and keep new files in `solidcore-kernel` free of ratcheted upward references in `scripts/ci/layer-violations.tsv`). Keep small unit tests inline in `#[cfg(test)] mod tests`, or split larger unit tests into `tests.rs` / `*_tests.rs` under `#[cfg(test)]`. For integration tests in `crates/solidcore/tests/` or `crates/solidcore-ops/tests/` (`autotests = false`), prefer an existing area file for a small regression; when a focused test module merits its own source file, register `#[path = "../<file>.rs"] mod <file>;` in the existing area binary (`tests/<area>/main.rs` or `tests/ops/main.rs`) rather than adding a new `[[test]]` Cargo target (`every_test_file_is_built` checks registration). Reserve new `[[test]]` targets for process-isolated tests (such as `panic_fuzz` or `session::set_fixes`) or dedicated runners (`kernel_cases`).
 - `crates/solidcore/tests/kernel_cases/<area>/<case>.json`: a kernel-operation case (an entry, its operand records and exact expected values), one file per case; new ones come here, not to SolidCraft's rig (its README, "Adding a case").
 - The port's records (unit plans, findings, upstream issues): not in the tree. Git keeps them at
   the tag `port-history` (`git show port-history:solidcore/plan/upstream-issues/`); a code comment

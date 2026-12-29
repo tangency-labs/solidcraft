@@ -61,6 +61,48 @@ not show that those pass.
 | Kill mid-save | `apps/solidcraft-cli/tests/kill_mid_save.rs` | a save killed at any moment leaves a readable file |
 | Reference tests | `cargo xtask oracle` → [docs/oracle.md](oracle.md) | parts rebuilt from `tests/oracle/*/recipe.json`, compared with analytic or FreeCAD expected values |
 
+## Area test binaries and module splits
+
+Large crates set `autotests = false` (`crates/engine`, `crates/ui-egui`, `apps/solidcraft-cli`,
+`solidcore/crates/solidcore`, and `solidcore/crates/solidcore-ops`) so Cargo links one binary per
+area instead of one binary per file:
+
+- **Small regression tests** belong in the area's existing test file rather than a new per-bug file.
+- **A new test source file in `tests/`** is not a new Cargo test target: register it with a sorted
+  two-line declaration (`#[path = "..."]` on its own line, followed by `mod <name>;` on the next
+  line) in the existing area binary (`tests/integration.rs`,
+  `solidcore/crates/solidcore/tests/<area>/main.rs`, or `solidcore/crates/solidcore-ops/tests/ops/main.rs`):
+
+  ```rust
+  #[path = "my_topic.rs"]
+  mod my_topic;
+  ```
+
+  Inside `tests/<area>/main.rs` (such as `solidcore/crates/solidcore/tests/blend/main.rs` or
+  `solidcore/crates/solidcore-ops/tests/ops/main.rs`), use `#[path = "../my_topic.rs"]` with no
+  trailing comment on the attribute line. Because `autotests = false` skips unregistered files, each
+  of those five crates defines an `every_test_file_is_built` test (`crates/engine/tests/integration.rs`,
+  `crates/ui-egui/tests/integration.rs`, `apps/solidcraft-cli/tests/integration.rs`,
+  `solidcore/crates/solidcore/tests/topology/main.rs`, and
+  `solidcore/crates/solidcore-ops/tests/ops/main.rs`) that fails until each `tests/*.rs` file is
+  mounted in an area binary (with the exact two-line form required by the three SolidCraft crates) or
+  listed as a `[[test]]` target.
+- **A new `[[test]]` target in `Cargo.toml`** creates a separate compiled and linked test binary.
+  Reserve it for tests that need process-level isolation (such as a process-wide panic hook in
+  `panic_fuzz` or process-wide `session::set_fixes` in `solidcore-ops`, checked by
+  `no_module_sets_the_process_fixes`) or a dedicated runner (`kernel_cases`).
+- **Focused discovery and execution:** each `#[path]` file prefixes its test names with `<module>::`,
+  so `cargo test -p solidcore --test blend -- --list` discovers all registered modules and
+  `cargo test -p solidcore --test blend <module>::` (or `cargo test -p solidcore-ops --test ops <module>::`)
+  runs tests matching that substring without rebuilding a separate binary. Because libtest matches
+  the filter as a substring rather than a module prefix (for example, `face::` also matches
+  `surface::`), check `-- --list` when narrowing, use `-- --exact` for a single full test name, or
+  anchor with `cargo nextest` (`-E 'test(/^<module>::/)'`).
+- **Unit test and implementation splits in `src/`:** keep small unit tests inline in
+  `#[cfg(test)] mod tests`, or split larger unit tests into sibling `tests.rs` / `<name>_tests.rs`
+  files under `#[cfg(test)]`. For SolidCore's layer rules when splitting implementation or unit-test
+  modules inside a crate, see `solidcore/docs/agent-style.md` and `solidcore/docs/layers.md`.
+
 ## Dependency advisories
 
 Scheduled and manually dispatched CI runs have a separate **Dependency advisories** job that

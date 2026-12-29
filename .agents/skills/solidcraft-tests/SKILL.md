@@ -8,21 +8,21 @@ description: "Use when writing, placing or running tests in SolidCraft: a regres
 The long form is `docs/book/src/dev/testing.md`.
 
 ## Placement
-- A regression test goes into its area's existing test file (booleans, blends, shell, STEP, naming, ...), never a new file named after the bug (#3226).
+- Put a regression test in its area's existing test file (booleans, blends, shell, STEP, naming, ...), never a per-bug file (#3226). In `autotests = false` crates, register focused files via `#[path]` in `<crate>/tests/integration.rs` (`crates/engine`, `crates/ui-egui`, `apps/solidcraft-cli`) or `tests/<area>/main.rs` (`solidcore`, `solidcore-ops`), unless process isolation or a runner needs `[[test]]` (`solidcore/docs/agent-style.md`).
 - Engine tests sit next to the code or in `*_tests.rs` files, measured against a value you can derive.
 - UI scenarios are JSON in `crates/ui-egui/tests/scenarios/*.json`. Put `{"pending": "why"}` in a scenario that records a bug before it is fixed, and remove it in the fixing PR.
-- Reference tests are `tests/oracle/<case>/recipe.json` with an `expected.json` beside it, run by `cargo xtask oracle`, expected values in closed form (`tools/oracle-analytic/`) or from FreeCAD as a separate program (`tools/freecad-oracle/`). A known failure names its issue (`"known_failure": "#123"`). Never change an expected value to match SolidCraft's output, and never take one from a commercial CAD product.
+- Reference tests live in `tests/oracle/<case>/recipe.json` with `expected.json`, run by `cargo xtask oracle`, expected values in closed form (`tools/oracle-analytic/`) or from FreeCAD run separately (`tools/freecad-oracle/`). Known failures name `"known_failure": "#123"`. Never change expected values to match SolidCraft or take them from commercial CAD.
 - Crash fixes: a regression test from the report's `design.sc` and `replay.json` (`.agents/skills/solidcraft-crash-safety/SKILL.md`).
 
 ## Unit test or rig case
-- Unit tests assert the code's logic: which edges a chain picks, name resolution, history labels, refusal wording, hostile input, parsing and saving (`a_corner_round_wider_than_its_faces_overflows_and_takes_the_corners_other_edges`: per-edge radii, which no command takes).
+- Unit tests check logic: chain picks, name resolution, history labels, refusal wording, hostile input, parsing and saving.
 - The rig asserts geometry (exact volumes, shapes, seams, refusals) with a hand-derived answer. A test doing both keeps only its logic. `tests/kernel-cases/` only shrinks: kernel cases go to solidcore (CONTRIBUTING.md "Tests"); command, UI and product-rule cases stay here.
 
 ## A failing test needs its fix
 A failing test cannot merge without its fix (it turns `main` red): include it, or list the test and cause in `tests/KNOWN_FAILING_TESTS` (`cargo xtask known-failing`); the fix drops the line.
 
 ## Running
-- `cargo xtask test` builds with the `ci` profile and runs every test binary at once; arguments after `--` go to each binary (`cargo xtask test -- shell`). It builds several times faster than `--release`; a test failing only in a debug build: say so in the PR.
+- `cargo xtask test` builds with `--profile ci` and runs every test binary at once; args after `--` filter each binary (`cargo xtask test -- shell`). Note debug-only failures in the PR.
 - `SOLIDCRAFT_TEST_JOBS=N` bounds concurrent commands. `cargo xtask fast` before a commit (kernel: `--units <id,...>`); CI runs `cargo xtask ci`.
 - Tests run in their own processes: no shared state, no wall-clock timing.
 

@@ -25,7 +25,8 @@ Short form of `solidcore/docs/layers.md`. Every job lives in one layer; two impl
 - `solidcore/scripts/ci/panic-sites.tsv`: panic-prone calls in solidcore (SolidCore checks in CI).
 
 ## Working in solidcore/
-- Follow `solidcore/AGENTS.md` and the reference doc for the area (`solidcore/docs/`). A change there needs a code owner's review (`.github/CODEOWNERS`) and runs SolidCore checks (its tests, kernel rig, clippy, fmt, panic sites) in `.github/workflows/ci.yml`; its goldens run nightly (`.github/workflows/solidcore-nightly.yml`).
+- Follow `solidcore/AGENTS.md` and `solidcore/docs/`. Changes need `.github/CODEOWNERS` review and run SolidCore checks in `.github/workflows/ci.yml`; goldens run nightly (`.github/workflows/solidcore-nightly.yml`).
+- Split modules inside their owning crate (sorted `mod`, stable re-exports; never code in the `solidcore` facade or upward refs moved into new `solidcore-kernel` files): `solidcore/docs/agent-style.md`.
 - New kernel cases go in `solidcore/crates/solidcore/tests/kernel_cases/`, never in SolidCraft (`cargo xtask lists`).
-- Kernel work goes here, feature math does not (CONTRIBUTING.md). Big multi-step work goes as stacked PRs into `main`.
-- Issues and claims for solidcore are in this repository, like any other change (`.agents/skills/solidcraft-contributing/SKILL.md`): the vendored tree is mirrored to tangency-labs/solidcore by `.github/workflows/solidcore-mirror.yml`, so pull requests are not opened there.
+- Kernel work and geometry maths go here, a feature's choices do not (CONTRIBUTING.md). Big multi-step work goes as stacked PRs into `main`.
+- Track issues and claims here (`.agents/skills/solidcraft-contributing/SKILL.md`): `.github/workflows/solidcore-mirror.yml` mirrors `solidcore/` to tangency-labs/solidcore, so open no PRs there.

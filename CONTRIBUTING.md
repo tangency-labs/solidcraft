@@ -25,35 +25,39 @@ kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
 `.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel`, `crates/smlib` and
 `crates/geom` only shrink toward the seam (ops, tess, record); please don't grow them.
 
-solidcore is a general kernel, usable by any CAD application the way OCCT is. Only kernel operations
-go in it. The test: **would any CAD app need this operation, or is it one SolidCraft feature?**
+solidcore is a general kernel, usable by any CAD application the way OCCT is. All geometry maths
+computed from coordinates lives in `solidcore/`, following
+[`solidcore/docs/layers.md`](solidcore/docs/layers.md) ("Kernel operations, not features"):
 
-- **Kernel operations go in solidcore:** B-rep, curves and surfaces, evaluation and measurement,
-  intersections, booleans, blends, shells and offsets, sweeps and lofts, sewing and healing,
-  tessellation, import and export. B-spline and NURBS curves and surfaces are kernel too, including
-  the fitting and evaluation of sketch splines: they stay in solidcore.
-- **Feature and product math goes in SolidCraft crates:** a cam profile, dogbone reliefs, weld
-  symbol marks, shaft spline teeth, a sheet-metal flat pattern, gear and thread tables, and the like.
-  It lives in a SolidCraft crate named for the feature, `crates/feature-<name>` (sheet metal in
-  `crates/feature-sheet-metal`, for example). A feature crate takes its plain values from
-  `cad-values`, its maths from the shared `crates/math` (it keeps no maths module of its own), and
-  reaches the kernel only through `kernel-api`, which `solidcore-ops` implements. It depends on no
-  `solidcore*` crate, so another kernel behind that interface never has to implement a feature or
-  bring our maths. Neither solidcore nor `kernel-api` grows a feature's own operation.
+- **Kernel operations and geometry maths go in solidcore:** B-rep, curves and surfaces, evaluation
+  and measurement, intersections, booleans, blends, shells and offsets, sweeps and lofts, sewing and
+  healing, tessellation, import and export, B-spline and NURBS curves and surfaces (including sketch
+  splines), and geometry computed from coordinates for features (cam profiles, dogbone reliefs,
+  shaft spline teeth, sheet-metal flat patterns, tube copes, and the like). Plain maths on numbers
+  and `cad-values` types goes in the open maths crates (`solidcore-numerics`, `cad-geom` (planned
+  `solidcore-geom`), and `solidcore-nurbs`).
+- **Feature choices stay in SolidCraft crates:** what serves one SolidCraft feature without
+  computing geometry from coordinates — its parameters, tables (gear and thread tables, bend
+  allowances), defaults, weld symbol marks as annotation data, which faces or edges it works on, and
+  the order of its calls — lives in a SolidCraft crate named for the feature, `crates/feature-<name>`
+  (for example `crates/feature-sheet-metal`). A feature crate takes its plain values from
+  `cad-values`, calls the open maths crates directly for plain maths, and reaches the kernel only
+  through `kernel-api`, which the adapter implements.
 
 The split:
 
-- **SolidCraft** is the application: commands, the timeline, sketches, the UI, file handling, and the
-  feature crates that hold each feature's math. A new feature builds on the operations the kernel
-  offers through `kernel-api`.
-- **solidcore** holds the kernel: evaluators, intersections, booleans, blends, shells, sweeps,
-  tessellation and the rest of the general geometry. If a feature needs an operation any CAD app
-  would need and solidcore does not have it yet, add it in `solidcore/` first, with its entry in
-  `kernel-api` and its implementation in `solidcore-ops`, then use it from the feature. Tell a
-  maintainer before adding an entry to the interface.
+- **SolidCraft** is the application: commands, the timeline, sketches, the UI, file handling, and
+  the feature crates that hold each feature's choices and call order. A new feature builds on the
+  open maths crates and the operations the kernel offers through `kernel-api`.
+- **solidcore** holds the kernel and open maths crates: evaluators, intersections, booleans, blends,
+  shells, sweeps, tessellation, and all geometry maths computed from coordinates. If a feature needs
+  a kernel operation solidcore does not have yet, add it in `solidcore/` first, with its entry in
+  `kernel-api` and its implementation in the adapter / `solidcore-ops`, then use it from the
+  feature. Tell a maintainer before adding an entry to the interface.
 
-Feature math that landed in `solidcore/` before this rule moves out with `git mv`, one area per
-pull request: a pure-move commit, then a commit with the glue, so every line keeps its history.
+Remaining geometry maths in SolidCraft crates (`xtask/app-geometry.txt`) moves into `solidcore/` one
+job per pull request, deleting the old copy and its ledger lines in the same PR
+([`solidcore/docs/layers.md`](solidcore/docs/layers.md) §5).
 
 Work started before 0.40 was written against the earlier kernel. It is still welcome: port it onto
 today's code, calling solidcore for the geometry, before it can land. Expect a substantial rework
@@ -176,11 +180,13 @@ The [architecture page](docs/architecture.md) has the layer table. The short ver
 
 Whether a change belongs in SolidCraft or in SolidCore is decided by
 [`solidcore/docs/layers.md`](solidcore/docs/layers.md). Its tests: the **kernel** (`solidcore`)
-computes geometry any client could use; **ops** (`solidcore-ops`) is a recipe of kernel calls for a
-workflow any CAD app has, with no geometric quantity of its own; a **feature crate** (SolidCraft)
-holds one feature's math on plain values, uses `crates/math`, and calls the kernel through
-`kernel-api` only; the **app** (SolidCraft's
-document, engine and UI) holds state and maps input to commands, with no geometry math.
+computes geometry on bodies, curves and surfaces; the **open maths crates** (`solidcore-numerics`,
+`cad-geom`, planned `solidcore-geom`, and `solidcore-nurbs`) compute geometry maths on plain numbers and `cad-values` types;
+**ops** (`solidcore-ops`) is a recipe of kernel calls for a workflow any CAD app has, with no
+geometric quantity of its own; a **feature crate** (SolidCraft) holds one feature's choices (no
+geometry maths of its own), uses the open maths crates for plain maths, and calls the kernel through
+`kernel-api` only; the **app** (SolidCraft's document, engine and UI) holds state and maps input to
+commands, with no geometry maths.
 
 ## Rules that aren't negotiable
 
@@ -269,6 +275,23 @@ an edge, and two builds name its faces and edges alike
 (`cargo test --profile ci -p solidcraft-cli --test naming_corpus`).
 [docs/mutation-testing.md](docs/mutation-testing.md) shows how to find kernel behaviour these
 black-box suites miss.
+
+**Area test binaries vs. Cargo test targets.** Several large crates set `autotests = false`
+(`crates/engine`, `crates/ui-egui`, `apps/solidcraft-cli`, `solidcore/crates/solidcore`, and
+`solidcore/crates/solidcore-ops`) so their integration tests link once per area binary instead of
+once per file. Put a small regression test in its area's existing test file rather than adding a
+per-bug file. When a focused test suite merits its own source file under `tests/`, register it with
+a sorted two-line declaration (`#[path = "..."]` followed by `mod <name>;` on the next line) in the
+existing area binary (`tests/integration.rs`, `solidcore/crates/solidcore/tests/<area>/main.rs`, or
+`solidcore/crates/solidcore-ops/tests/ops/main.rs`) instead of adding a new `[[test]]` Cargo target
+(each of those five crates runs an `every_test_file_is_built` test — in `tests/integration.rs`,
+`solidcore/crates/solidcore/tests/topology/main.rs`, and
+`solidcore/crates/solidcore-ops/tests/ops/main.rs` — that fails if a `tests/*.rs` file is left
+unregistered or uses a single-line declaration in the three SolidCraft crates). Reserve new `[[test]]` targets for process-isolated tests (such as
+`panic_fuzz` or `session::set_fixes` tests) or dedicated runners (`kernel_cases`), and filter a
+module with `--test <area> <module>::` (libtest matches substrings; confirm with `-- --list`).
+For splitting SolidCore implementation and unit-test modules within their layer, see
+[solidcore/docs/agent-style.md](solidcore/docs/agent-style.md#splitting-implementation-and-test-modules).
 
 **UI scenarios** drive the real app headless: start a tool, click a plane or a sketch point,
 press keys, then assert on the result.
