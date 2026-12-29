@@ -2218,6 +2218,8 @@ pub enum RefusedAt {
 pub enum RoomReason {
     /// The rolling ball does not fit a face it rolls on.
     BallDoesNotFit,
+    /// The requested chamfer has both feet but cannot be expressed by the two offsets.
+    ChamferOffsetsUnavailable,
     /// A contact line leaves the face it rolls on.
     RailLeavesFace,
     /// The blends take the whole of a face they roll on.
@@ -2291,6 +2293,7 @@ impl RoomReason {
     pub const fn words(self) -> &'static str {
         match self {
             RoomReason::BallDoesNotFit => "the rolling ball does not fit a face it rolls on",
+            RoomReason::ChamferOffsetsUnavailable => "the offsets cannot hold the requested chamfer",
             RoomReason::RailLeavesFace => "a contact line leaves the face it rolls on",
             RoomReason::FaceConsumed => "the blends take the whole of a face they roll on",
             RoomReason::BandsOverlap => {
