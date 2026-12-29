@@ -199,7 +199,8 @@ fn process(s: &Session, comp: u64, k: &WeldKind, had: Option<&str>) -> Option<St
 }
 
 /// What the weld saves of the part it holds (`WeldSettings::on_part`): what it is, its name in the tail, "M8 ISO
-/// 21670", or "M8 typed" for one of typed sizes, and how its weld by `process` looks.
+/// 21670", with its length where it has one, "M6x30 ISO 13918 PT" (ISO 13918:2017, 11), or "M8 typed" for one of typed
+/// sizes, and how its weld by `process` looks.
 fn on_part(s: &Session, comp: u64, k: &WeldKind, m: &Made, process: &str) -> OnPart {
     let what = match k.what {
         What::Stud => OnPartWhat::Stud,
@@ -212,7 +213,8 @@ fn on_part(s: &Session, comp: u64, k: &WeldKind, m: &Made, process: &str) -> OnP
     let typed = s.doc.weld_parts.get(&comp).is_some_and(|part| part.typed.iter().any(|(key, v)| key != "under" || *v != 0.0));
     let size = s.doc.parts.get(&comp).map(|part| part.size.as_str()).filter(|size| !size.is_empty() && *size != "typed");
     let by = if typed { "typed" } else { k.standard };
-    let name: Vec<&str> = size.into_iter().chain([by]).filter(|word| !word.is_empty()).collect();
+    let size = size.map(|size| crate::cmd::parts::weld_on_size(size, m.len, &BTreeMap::new()));
+    let name: Vec<&str> = size.as_deref().into_iter().chain([by]).filter(|word| !word.is_empty()).collect();
     let (outside, under) = look(k.what, m, process);
     // (of a kind with no standard and one size without a name)
     let name = if name.is_empty() { k.name.to_owned() } else { name.join(" ") };

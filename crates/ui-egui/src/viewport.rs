@@ -1426,7 +1426,8 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     doc.hash(&mut h);
     app.session.colored_components.hash(&mut h);
     app.session.surface_types.hash(&mut h);
-    app.session.weld_check().hash(&mut h);
+    // (the grades too: the vent holes are read while neither the design nor its model changes)
+    crate::weld_check_view::colouring(&app.session).hash(&mut h);
     world.hash(&mut h);
     view.hash(&mut h);
     h.finish()
@@ -20000,6 +20001,40 @@ mod tests {
         assert_ne!(off, on);
         app.run("inspect.surface_types", json!({"enabled": false})).unwrap();
         assert_eq!(scene_key_base(&app), off);
+    }
+
+    /// The Weld Check view draws a bead red once the vent holes are read, though the design is as it was (W70).
+    #[test]
+    fn vent_holes_read_rebuild_the_scene_w70() {
+        let mut s = solidcraft_engine_app::session();
+        for (name, corner, [l, w, h]) in [("Base", [0, 0, 0], [100, 100, 8]), ("Tube", [20, 20, 8], [60, 60, 60]), ("Top", [0, 0, 68], [100, 100, 8])]
+        {
+            s.execute("solid.box", &json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "new_body", "body_name": name}))
+                .unwrap();
+        }
+        s.execute("solid.box", &json!({"corner": [25, 25, 8], "length": 50, "width": 50, "height": 60, "operation": "cut", "targets": ["Tube"]}))
+            .unwrap();
+        for z in [8, 68] {
+            let weld = |s: &mut solidcraft_engine::Session, index: usize| {
+                let pick = json!({"body": "Tube", "index": index, "edge": [50, 20, z]});
+                s.execute("weld.create", &json!({"weld_type": "fillet", "size": {"a": 3.5}, "all_around": true, "picks": {"line": [pick]}})).is_ok()
+            };
+            assert!((0..24).any(|index| weld(&mut s, index)), "a weld at {z}");
+        }
+        s.execute("document.metadata.set", &json!({"values": {"finish": "Hot dip galvanised"}})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.run("inspect.weld_check", json!({"enabled": true})).unwrap();
+        let before = scene_key_base(&app);
+        app.run("inspect.weld_check", json!({"enabled": true, "vents": true})).unwrap();
+        for _ in 0..12_000 {
+            if !app.session.weld_vents_reading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let read = app.run("inspect.weld_check", json!({"enabled": true})).unwrap();
+        assert_eq!(read["fault"], json!(1), "{read}");
+        assert_ne!(scene_key_base(&app), before);
     }
 
     /// A hovered face of a see-through body is lit in the colour the model draws it in: when

@@ -1528,7 +1528,7 @@ fn typed_of(s: &Session, comp: u64) -> Dims {
 }
 
 /// A weld-on part's size with its length and, when dimensions were typed, the word `typed`.
-fn weld_on_size(size: &str, len: Option<f64>, typed: &Dims) -> String {
+pub(super) fn weld_on_size(size: &str, len: Option<f64>, typed: &Dims) -> String {
     let mut text = size.to_string();
     if let Some(l) = len
         && !size.split_whitespace().any(|word| word.ends_with(&format!("x{l}")))
@@ -1544,7 +1544,16 @@ fn weld_on_size(size: &str, len: Option<f64>, typed: &Dims) -> String {
 /// [`part_name`], for a part that may have typed dimensions.
 fn name_typed(family: &str, size: &str, sh: &Shape, typed: &Dims) -> String {
     match (sh, weld_on::kind(family)) {
-        (Shape::WeldOn(m), Some(k)) => format!("{} {}", k.name, weld_on_size(size, m.len, typed)),
+        (Shape::WeldOn(m), Some(k)) => {
+            let text = weld_on_size(size, m.len, typed);
+            if !typed.is_empty() || k.standard.is_empty() {
+                return format!("{} {text}", k.name);
+            }
+            // (the standard ends in the type a stud's name ends in: "Weld Stud PT", "ISO 13918 PT")
+            let kind = k.standard.rsplit(' ').next().unwrap_or_default();
+            let name = k.name.strip_suffix(kind).unwrap_or(k.name).trim_end();
+            format!("{name} {} {text}", k.standard)
+        }
         _ => part_name(family, size, sh),
     }
 }
@@ -3972,8 +3981,9 @@ mod tests {
         // The stud stands 19.7 high and is still called 20 long.
         assert_eq!(
             named("stud_pt", "M8", Some(20.0), &[]),
-            text("Weld Stud PT M8x20", "ISO 13918 PT M8x20", "Weld stud, threaded with flange, tip ignition M8x20", Some(20.0))
+            text("Weld Stud ISO 13918 PT M8x20", "ISO 13918 PT M8x20", "Weld stud, threaded with flange, tip ignition M8x20", Some(20.0))
         );
+        assert_eq!(named("nut_hexagon", "M8", None, &[]).0, "Hexagon Weld Nut DIN 929 M8");
         // Its length is in the size's name already, and a tab has no standard.
         assert_eq!(named("earth_flange", "M6x19 disc 13", None, &[]).0, "Large Flange Stud M6x19 disc 13");
         assert_eq!(named("earth_tab", "6.3", None, &[]).1, "Earth Tab 6.3");

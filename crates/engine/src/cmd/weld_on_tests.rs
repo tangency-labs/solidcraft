@@ -904,7 +904,7 @@ fn weld_on_several_parts_are_counted_in_their_symbol() {
         (symbol.tail.unwrap(), symbol.arrow_side.unwrap().intermittent.is_some())
     };
     let (text, row) = tail(json!([[-40, 0, 0], [0, 0, 0], [50, 0, 0]]));
-    assert!(text.contains("3\u{d7} M8 ISO 13918 PT") && !row, "{text}");
+    assert!(text.contains("3\u{d7} M8x20 ISO 13918 PT") && !row, "{text}");
     let (text, row) = tail(json!([[-40, 0, 0], [0, 0, 0], [40, 0, 0]]));
     assert!(!text.contains('\u{d7}') && row, "{text}");
     assert!(!tail(json!([[0, 0, 0]])).0.contains('\u{d7}'));
