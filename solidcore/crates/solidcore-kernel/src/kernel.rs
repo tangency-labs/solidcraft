@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 20`: a new note takes `1 << 21` or above.
+/// Changes under way have taken numbers up to `1 << 25`: a new note takes `1 << 26` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -270,11 +270,24 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
+    /// An offset's edge was kept whole ([`ContactReadings::keeping_edges_whole`], #37302).
+    EdgeKeptWhole = 1 << 21,
+    /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
+    /// the other's surface all over ([`ContactReadings::along_all_over`]).
+    AlongInPart = 1 << 22,
+    /// Two flat faces could be one patch ([`ContactReadings::one_patch`], #40612).
+    ThinStrip = 1 << 23,
+    /// A line of two faces beside an edge both bodies share was kept
+    /// ([`ContactReadings::without_lines_beside`]).
+    LineBeside = 1 << 24,
+    /// The section of a wall turned off level was taken as the wall's own curve
+    /// ([`ContactReadings::tracing_turned_walls`]).
+    WallsOwnCurve = 1 << 25,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 26] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -296,6 +309,11 @@ impl Note {
         Self::ThinDip,
         Self::KeptApart,
         Self::SteppedThrough,
+        Self::EdgeKeptWhole,
+        Self::AlongInPart,
+        Self::ThinStrip,
+        Self::LineBeside,
+        Self::WallsOwnCurve,
     ];
 }
 
@@ -326,6 +344,51 @@ impl TraceEnds {
     /// Notes that a trace was left short of the end point it could be closed onto.
     pub(crate) fn note_left_short(&self) {
         self.left_short.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How an intersection leaves the pieces a domain side, such as a seam, cuts the crossing of two
+/// nearly touching surfaces into (not upstream, tangency-labs/solidcraft#39711): as they were
+/// traced, or joined where they meet at the side. A boolean asks for the second only after the
+/// first gave a result in doubt ([`Kernel::with_side_pieces`]). A clone notes into the same
+/// record, as [`TraceEnds`]'s does.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SidePieces {
+    joined: bool,
+    /// Whether pieces were left as traced that would be joined; `None` where nobody asks.
+    left: Option<Arc<AtomicBool>>,
+    /// Points along the crossings that the surfaces last intersected are proved to have, and that
+    /// could not be followed. Only the faces tell whether one runs in them.
+    lost: RefCell<Vec<crate::math::Point3>>,
+}
+
+impl SidePieces {
+    /// Whether anything is to be looked for: they are joined, or somebody asks.
+    pub(crate) fn wanted(&self) -> bool {
+        self.joined || self.left.is_some()
+    }
+
+    /// Whether they are joined.
+    pub(crate) const fn are_joined(&self) -> bool {
+        self.joined
+    }
+
+    /// Notes points along a crossing that could not be followed.
+    pub(crate) fn lose(&self, points: Vec<crate::math::Point3>) {
+        self.lost.borrow_mut().extend(points);
+    }
+
+    /// The points noted since the last call.
+    pub(crate) fn take_lost(&self) -> Vec<crate::math::Point3> {
+        self.lost.take()
+    }
+
+    /// Whether pieces that `differ` once joined are joined. Notes them where they are not.
+    pub(crate) fn join(&self, differ: bool) -> bool {
+        if let (false, true, Some(left)) = (self.joined, differ, &self.left) {
+            left.store(true, Ordering::Relaxed);
+        }
+        self.joined
     }
 }
 
@@ -376,6 +439,7 @@ pub enum CornerEnds {
 /// differed. A clone notes into the same record, so what an operation's worker threads read is
 /// known to the caller that made it.
 #[derive(Clone, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent readings, not exclusive states
 pub struct ContactReadings {
     reading: ContactReading,
     /// ([`Self::crossing_short_lines`])
@@ -387,6 +451,11 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Whether an offset keeps its edges whole where two faces touch
+    /// ([`Self::keeping_edges_whole`]).
+    edges_whole: bool,
+    /// Whether two flat faces that touch along a thin strip are one patch ([`Self::one_patch`]).
+    one_patch: bool,
     crossings: AddedCrossings,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
@@ -397,7 +466,15 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    /// Whether a plane and a cylinder coincide only where one of the two faces lies along the
+    /// other's surface all over ([`Self::along_all_over`]).
+    all_over: bool,
     grazes: Grazes,
+    meetings: Meetings,
+    /// ([`Self::without_lines_beside`])
+    drops_lines_beside: bool,
+    /// ([`Self::tracing_turned_walls`])
+    traces_turned_walls: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -450,6 +527,47 @@ impl Grazes {
     }
 }
 
+/// Whether the march along a crossing curve goes on over a point where another branch of the
+/// crossing meets its own (not upstream, tangency-labs/solidcraft#41868), or takes that point, as it
+/// does by default, for a step onto the branch beside it and comes to it in ever smaller steps
+/// (`TangentTracer::march`). Either can be the way that builds: the many points of the small steps
+/// can bend the curve, and some shells close only with them. So a shell that is refused after some
+/// march turned aside so is made again with the marches going on. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+pub struct Meetings {
+    stepped_over: bool,
+    turned_aside: Arc<AtomicBool>,
+}
+
+impl Meetings {
+    /// The march goes on over such a point.
+    #[must_use]
+    pub fn stepped_over() -> Self {
+        Self {
+            stepped_over: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::stepped_over`].
+    #[must_use]
+    pub const fn are_stepped_over(&self) -> bool {
+        self.stepped_over
+    }
+
+    /// Notes that a march turned aside at such a point.
+    pub fn note_turned_aside(&self) {
+        self.turned_aside.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a march turned aside at such a point.
+    #[must_use]
+    pub fn turned_aside(&self) -> bool {
+        self.turned_aside.load(Ordering::Relaxed)
+    }
+}
+
 /// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
 /// in ([`crate::surface::sphere::Sphere::set_poles_in`]) grows the face up to it. That is the one
 /// place such a sphere is read otherwise: an operation that never came there does the same again
@@ -493,9 +611,25 @@ struct LooseEdges {
 pub struct AddedCrossings {
     left_out: bool,
     every_dip: bool,
+    shallow: Shallow,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
+    withheld: Arc<Mutex<Vec<Dip>>>,
     walls: Arc<AtomicBool>,
+}
+
+/// How a curve that runs close to a plane is solved against it
+/// (tangency-labs/solidcraft#41551), each taking more of it than the one before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Shallow {
+    /// As before: without its lost crossings where one of them is thin, and as on the plane all
+    /// along where it only touches it at places. Both are noted ([`AddedCrossings::withheld`]).
+    #[default]
+    Noted,
+    /// With its thin crossings ([`AddedCrossings::with_thin`]).
+    Crossings,
+    /// With those, and with its touches in place of the whole ([`AddedCrossings::with_touches`]).
+    Touches,
 }
 
 /// A place where a curve of one body that goes through a plane of the other, by a crossing that was
@@ -533,6 +667,60 @@ impl AddedCrossings {
         }
     }
 
+    /// Such crossings are added, thin ones too: those with the curve close to the plane on both
+    /// sides, and those the solve misses even close by, which are else left out
+    /// ([`AddedCrossings::withheld`]).
+    #[must_use]
+    pub fn with_thin() -> Self {
+        Self {
+            shallow: Shallow::Crossings,
+            ..Self::default()
+        }
+    }
+
+    /// Whether thin crossings are added too ([`AddedCrossings::with_thin`]).
+    pub(crate) fn takes_thin(&self) -> bool {
+        self.shallow != Shallow::Noted
+    }
+
+    /// Such crossings are added, thin ones too, and a curve that only touches a plane at places, with
+    /// no whole span of it on the plane, is solved for those places. It is else taken for on the
+    /// plane all along, waves between two touches too ([`AddedCrossings::withheld`]).
+    #[must_use]
+    pub fn with_touches() -> Self {
+        Self {
+            shallow: Shallow::Touches,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a curve that only touches a plane at places is solved for those
+    /// ([`AddedCrossings::with_touches`]).
+    pub(crate) fn takes_touches(&self) -> bool {
+        self.shallow == Shallow::Touches
+    }
+
+    /// Notes where a curve whose crossings were left out for a thin one among them, or that was
+    /// taken for on the plane all along, is farthest from the plane.
+    pub fn note_withheld(&self, dips: &[Dip]) {
+        self.withheld
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(dips);
+    }
+
+    /// Where the curves whose crossings were left out for a thin one among them, or that were taken
+    /// for on the plane all along where they only touch it at places
+    /// (tangency-labs/solidcraft#41551), are farthest from the plane, between each two of their
+    /// crossings: none where there is no such curve.
+    #[must_use]
+    pub fn withheld(&self) -> Vec<Dip> {
+        self.withheld
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Whether the dips of every curve are noted ([`AddedCrossings::noting_every_dip`]).
     pub(crate) const fn notes_every_dip(&self) -> bool {
         self.every_dip
@@ -544,6 +732,7 @@ impl AddedCrossings {
         Self {
             left_out: self.left_out,
             every_dip: self.every_dip,
+            shallow: self.shallow,
             ..Self::default()
         }
     }
@@ -627,6 +816,19 @@ impl ContactReadings {
     /// How an edge's two crossings of a face it grazes are held.
     pub(crate) const fn grazes(&self) -> &Grazes {
         &self.grazes
+    }
+
+    /// These readings, with the marches over points where two branches meet as `meetings` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_meetings(self, meetings: Meetings) -> Self {
+        Self { meetings, ..self }
+    }
+
+    /// How the marches take points where two branches meet.
+    #[must_use]
+    pub const fn meetings(&self) -> &Meetings {
+        &self.meetings
     }
 
     /// What these do with the crossings a curve's solve left out.
@@ -812,6 +1014,39 @@ impl ContactReadings {
     }
 }
 
+/// Whether an offset keeps an edge whole through a point where its two faces' offsets touch (not
+/// upstream, tangency-labs/solidcraft#37302), and whether that made a difference.
+impl ContactReadings {
+    /// These readings with an edge kept whole there: a half of it that was traced twice is taken
+    /// once, so its halves are joined, and a neighbour that crosses it more than once ends where
+    /// it does. For an operation that is done again without where its result is refused. They
+    /// note into the same record.
+    #[must_use]
+    pub fn keeping_edges_whole(self) -> Self {
+        Self {
+            edges_whole: true,
+            ..self
+        }
+    }
+
+    /// Whether edges are kept whole there ([`Self::keeping_edges_whole`]).
+    #[must_use]
+    pub const fn keeps_edges_whole(&self) -> bool {
+        self.edges_whole
+    }
+
+    /// Notes that [`Self::keeping_edges_whole`] made a difference.
+    pub fn note_edge_kept_whole(&self) {
+        self.keep(Note::EdgeKeptWhole);
+    }
+
+    /// Whether it did, so an operation that failed with these may succeed without.
+    #[must_use]
+    pub fn kept_an_edge_whole(&self) -> bool {
+        self.has(Note::EdgeKeptWhole)
+    }
+}
+
 /// Whether a line no longer than twice an edge's reach that leaves the edge crosses it, though the
 /// whole of it lies within that reach, and so counts as running along it (not upstream,
 /// tangency-labs/solidcraft#29806), and whether there was such a line.
@@ -884,6 +1119,37 @@ impl ContactReadings {
     }
 }
 
+/// Whether two flat faces that touch along a thin strip are one patch (not upstream,
+/// tangency-labs/solidcraft#40612), and whether two did.
+impl ContactReadings {
+    /// These readings with two flat faces as one patch where they have the same edges and no point
+    /// of either is farther than the intersection tolerance from the other's plane
+    /// (`boolean::wall_strips::touching_strip`). Otherwise the angles at its edges give each face's
+    /// side. They note into the same record.
+    #[must_use]
+    pub fn one_patch(&self) -> Self {
+        Self {
+            one_patch: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether two such faces are one patch ([`Self::one_patch`]). Notes that there were two, where
+    /// they are not.
+    pub(crate) fn takes_one_patch(&self) -> bool {
+        if !self.one_patch {
+            self.keep(Note::ThinStrip);
+        }
+        self.one_patch
+    }
+
+    /// Whether there were two such faces that [`Self::one_patch`] would have taken as one patch.
+    #[must_use]
+    pub fn touched_along_a_strip(&self) -> bool {
+        self.has(Note::ThinStrip)
+    }
+}
+
 impl ContactReadings {
     /// These readings with the vertex that splits an edge beside a seam of the other body not
     /// moved to the seam in two cases: where the edge's own tolerance covers the seam's point it
@@ -914,6 +1180,110 @@ impl ContactReadings {
     }
 }
 
+/// Whether the crossing of two faces that runs beside an edge the two bodies share, within the
+/// tolerance taken twice, is left out as saying the same as the edge (not upstream,
+/// tangency-labs/solidcraft#41733), and whether there was such a line.
+impl ContactReadings {
+    /// These readings with such a line left out. They note into the same record.
+    #[must_use]
+    pub fn without_lines_beside(&self) -> Self {
+        Self {
+            drops_lines_beside: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a line is left out ([`Self::without_lines_beside`]).
+    pub(crate) const fn drops_lines_beside(&self) -> bool {
+        self.drops_lines_beside
+    }
+
+    /// Notes that such a line was kept.
+    pub(crate) fn note_line_beside(&self) {
+        self.keep(Note::LineBeside);
+    }
+
+    /// Whether such a line was kept, so an operation that failed may succeed without it.
+    #[must_use]
+    pub fn had_line_beside(&self) -> bool {
+        self.has(Note::LineBeside)
+    }
+}
+
+/// Whether the section of a spline wall turned off level, whose net is one curve and its translates
+/// but for rounding, is traced as any other or taken as the wall's own curve (not upstream,
+/// tangency-labs/solidcraft#41915), and whether one was so taken. Where another face runs along the
+/// wall, which of the two an operation comes out with hangs on the rounding.
+impl ContactReadings {
+    /// These readings with such a section traced. They note into the same record.
+    #[must_use]
+    pub fn tracing_turned_walls(&self) -> Self {
+        Self {
+            traces_turned_walls: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a section is traced ([`Self::tracing_turned_walls`]).
+    pub(crate) const fn traces_turned_walls(&self) -> bool {
+        self.traces_turned_walls
+    }
+
+    /// Notes that such a section was taken as the wall's own curve.
+    pub(crate) fn note_walls_own_curve(&self) {
+        self.keep(Note::WallsOwnCurve);
+    }
+
+    /// Whether one was, so an operation that failed may succeed with it traced.
+    #[must_use]
+    pub fn took_a_walls_own_curve(&self) -> bool {
+        self.has(Note::WallsOwnCurve)
+    }
+}
+
+/// Whether a flat face and a cylinder's face that run together along a narrow strip coincide (not
+/// upstream, tangency-labs/solidcraft#41541), and whether some pair was in doubt.
+impl ContactReadings {
+    /// These readings with such a pair coincident only where one of the two faces lies within the
+    /// tolerance of the other's surface all over. They note into the same record.
+    #[must_use]
+    pub fn along_all_over(&self) -> Self {
+        Self {
+            all_over: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a pair, of which neither face lies along the other's surface all over,
+    /// coincides. Notes that it was in doubt.
+    pub(crate) fn coincides_in_part(&self) -> bool {
+        self.keep(Note::AlongInPart);
+        !self.all_over
+    }
+
+    /// `ask`, a question whose answer places no face: that such a pair was in doubt in it is not
+    /// noted, as the operation comes out the same with [`Self::along_all_over`] (#42255).
+    pub(crate) fn only_asking<R>(&self, ask: impl FnOnce() -> R) -> R {
+        let noted = self.along_in_part();
+        let answer = ask();
+        if !noted {
+            self.given
+                .fetch_and(!(Note::AlongInPart as u32), Ordering::Relaxed);
+        }
+        answer
+    }
+
+    /// Whether some such pair was in doubt, so an operation that failed with these may succeed
+    /// with [`Self::along_all_over`].
+    #[must_use]
+    pub fn along_in_part(&self) -> bool {
+        self.has(Note::AlongInPart)
+    }
+}
+
+/// A memo a higher layer keeps through the kernel, typed by that layer: this one cannot name it.
+type LayerMemo = Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>;
+
 /// Memoisation caches owned by a [`Kernel`] (upstream `SmCacheMgr*`).
 ///
 /// Clearing must never change results, only speed.
@@ -943,6 +1313,18 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: content-keyed memo of the stations a blend's definition was solved at
+    /// (`blend::fillet_section::station_memo`), so a boolean made again on a copy of its operands
+    /// solves none twice. Shared as [`Self::face_box_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
+    /// Typed by that layer, as [`Self::layer_memo`].
+    pub(crate) station_memo: LayerMemo,
+    /// Not upstream (tangency-labs/solidcraft#42712): what the search for two faces of one body
+    /// that cross found, by the exact content of the body
+    /// (`query::self_intersection::CrossingMemo`), so the tries of a refused boolean ask it once.
+    /// Shared as [`Self::face_box_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false;
+    /// clearing it changes no result, only speed. Typed by that layer, as [`Self::layer_memo`].
+    pub(crate) crossing_memo: LayerMemo,
     /// Not upstream: the outlines of faces with many edges, kept while their B-rep is not
     /// written to (`query::face::outline_memo`). Off when [`Kernel::memoize_curve_caches`] is
     /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
@@ -951,7 +1333,7 @@ pub struct Caches {
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
-    pub(crate) layer_memo: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
+    pub(crate) layer_memo: LayerMemo,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -1038,6 +1420,12 @@ pub struct Caches {
     /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
     /// kernel option.
     pub(crate) loose_vertex_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#36787): whether two round walls that lean apart by
+    /// a hair stay two walls (`query::face::p1::faces_share_one_wall` answers `false`). Set
+    /// only for a boolean's second try, after the first was refused with such walls taken as
+    /// one ([`Kernel::with_leaning_walls_apart`]). A [`Cell`] as [`Self::refit_raising_trims`].
+    /// Crate-private: not a kernel option.
+    pub(crate) leaning_walls_apart: Cell<bool>,
     /// Not upstream (tangency-labs/solidcore#3776): whether an offset takes its rules for a
     /// curved wall that touches its neighbours at a corner of four faces: how the corner opens
     /// (`curved_corner_split`), what closes the gap it leaves (`close_loop_gap`), and which way
@@ -1062,6 +1450,9 @@ pub struct Caches {
     /// end point it stops just short of, and whether one was left short
     /// ([`Kernel::with_trace_ends_closed`]). Crate-private: not a kernel option.
     pub(crate) trace_ends: TraceEnds,
+    /// Not upstream (tangency-labs/solidcraft#39711): whether the pieces a seam cuts a crossing
+    /// into are joined ([`Kernel::with_side_pieces`]). Crate-private: not a kernel option.
+    pub(crate) side_pieces: SidePieces,
     /// Not upstream (tangency-labs/solidcraft#40953): whether a hair of an offset that closes to a
     /// point is carried on, and whether one was left ([`Kernel::with_closing_hairs`]).
     /// Crate-private: not a kernel option.
@@ -1079,6 +1470,8 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            station_memo: Arc::default(),
+            crossing_memo: Arc::default(),
             face_outline_memo: RefCell::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
@@ -1093,12 +1486,14 @@ impl Default for Caches {
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
+            leaning_walls_apart: Cell::new(false),
             touching_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             loft_walls_remade: Cell::new(false),
             loft_walls: Cell::default(),
             trace_ends: TraceEnds::default(),
+            side_pieces: SidePieces::default(),
             closing_hairs: ClosingHairs::default(),
             contacts: ContactReadings::default(),
         }
@@ -1124,9 +1519,11 @@ impl Caches {
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
+            leaning_walls_apart: Cell::new(self.leaning_walls_apart.get()),
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
+            side_pieces: self.side_pieces.clone(),
             closing_hairs: self.closing_hairs.clone(),
             contacts: self.contacts.clone(),
             ..Self::default()
@@ -1200,6 +1597,153 @@ impl ShortWalls {
     /// called.
     pub fn leave_alone(&self, leave: bool) -> bool {
         self.left_alone.set(leave);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#33240): whether an inset takes out the corner patch of a
+/// boss's foot round whose tube passes its axis, its two foot cylinders mated across it. The caller
+/// that asks for it puts the part of the patch short of the axis back into the result; nobody else
+/// may ask, as the wall under a corner without it is thinner than asked.
+#[derive(Debug, Default)]
+pub struct FootCorners {
+    mitred: Cell<bool>,
+}
+
+impl FootCorners {
+    /// Whether such patches are taken out.
+    #[must_use]
+    pub fn mitred(&self) -> bool {
+        self.mitred.get()
+    }
+
+    /// Takes them out from here on, or not. What it was before.
+    pub fn set_mitred(&self, mitred: bool) -> bool {
+        self.mitred.replace(mitred)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#40879): whether an inset leaves out the parts of a flat
+/// that close to no width between an open face and a side that moves up to it, and whether it met
+/// any that it left in. Only a shell asks for it: one that was refused with such a part left in is
+/// made again without it.
+#[derive(Debug, Default)]
+pub struct ClosedLedges {
+    left_out: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl ClosedLedges {
+    /// Whether such parts are left out.
+    #[must_use]
+    pub fn left_out(&self) -> bool {
+        self.left_out.get()
+    }
+
+    /// Notes that one was left in.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Leaves them out from here on, or not. Whether one was left in since this was last called.
+    pub fn leave_out(&self, leave: bool) -> bool {
+        self.left_out.set(leave);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#43041): whether the merge of a closed shell's inset left
+/// it open: a face at an edge of more than two faces with an edge of its own that no other face
+/// has. A shell made of such an inset can still close, and be refused by the body check only.
+#[derive(Debug, Default)]
+pub struct OpenInsets {
+    met: Cell<bool>,
+}
+
+impl OpenInsets {
+    /// Notes that one was left open.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether one was left open since this was last called.
+    pub fn take(&self) -> bool {
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#37182): when a shell refused because a merged vertex
+/// reaches another one closes the narrow gaps in its offset faces' loops.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GapClosing {
+    /// At once, by a second offset.
+    #[default]
+    AfterRefusal,
+    /// Not at all: the caller has other ways to make the shell, and closes them after those.
+    Never,
+    /// In the first offset already, the only one: the shell was refused with them left open.
+    First,
+}
+
+/// Not upstream (tangency-labs/solidcraft#37182): how a shell takes the narrow gaps in its offset
+/// faces' loops, and whether one was refused with them left open where closing them may build it.
+#[derive(Debug, Default)]
+pub struct NarrowGaps {
+    closing: Cell<GapClosing>,
+    met: Cell<bool>,
+}
+
+impl NarrowGaps {
+    /// When they are closed.
+    #[must_use]
+    pub fn closing(&self) -> GapClosing {
+        self.closing.get()
+    }
+
+    /// Closes them so from here on, with no refusal noted yet.
+    pub fn close(&self, closing: GapClosing) {
+        self.closing.set(closing);
+        self.met.set(false);
+    }
+
+    /// Notes that a shell was refused with them left open.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether one was refused so.
+    #[must_use]
+    pub fn met(&self) -> bool {
+        self.met.get()
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#39735): whether an inset closes an inside edge whose two
+/// faces' insets part (no longer cross, or only touch) with the round a ball of the wall's radius
+/// leaves there, and whether it met such an edge. Only a shell asks for it: one refused after
+/// such an edge was met is made again with those edges round.
+#[derive(Debug, Default)]
+pub struct PartedEdges {
+    rounded: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl PartedEdges {
+    /// Whether such edges are closed with a round.
+    #[must_use]
+    pub fn rounded(&self) -> bool {
+        self.rounded.get()
+    }
+
+    /// Notes that one was met.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Closes them with a round from here on, or not. Whether one was met since this was last
+    /// called.
+    pub fn set_rounded(&self, rounded: bool) -> bool {
+        self.rounded.set(rounded);
         self.met.replace(false)
     }
 }
@@ -1279,6 +1823,8 @@ pub struct WorkCounters {
     blends_recertified: Cell<u64>,
     vertex_drops: Cell<u64>,
     seam_tests: Cell<u64>,
+    boundary_vertices_classified: Cell<u64>,
+    face_boundary_searches: Cell<u64>,
     line_scratch_boxes: Cell<u64>,
     line_roots_added: Cell<u64>,
     line_leaves_not_run: Cell<u64>,
@@ -1325,6 +1871,7 @@ pub struct WorkCounters {
     meeting_target_reads: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
+    crossings_outside_a_face: Cell<u64>,
     cylinder_rings: Cell<u64>,
     mates_worked_ahead: Cell<u64>,
     apart_unions: Cell<u64>,
@@ -1335,6 +1882,7 @@ pub struct WorkCounters {
     intersection_trims_carried: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    edge_face_gap_samples: Cell<u64>,
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
     blend_knot_line_checks: Cell<u64>,
@@ -1347,6 +1895,7 @@ pub struct WorkCounters {
     heal_candidate_snapshots: Cell<u64>,
     heal_undo_records: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
+    trim_pole_cut_plans: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
     cap_enclosure_collapsed: Cell<u64>,
     cap_enclosure_proved_crossing: Cell<u64>,
@@ -1778,6 +2327,22 @@ impl WorkCounters {
         self.seam_tests.get()
     }
 
+    /// Vertices of a face that a curve classified on it is tried against: every one of the
+    /// face's, or those near the curve where a search of the face's boundary is kept from one
+    /// curve to the next ([`crate::query::face::p2::FaceClassifyCaches`]). Not the fork's
+    /// (#36542).
+    #[must_use]
+    pub fn boundary_vertices_classified(&self) -> u64 {
+        self.boundary_vertices_classified.get()
+    }
+
+    /// Searches built over the vertices and edges of a face with many of them, for the curves
+    /// classified on it (`query::face::p2::FaceBoundaryIndex`). Not the fork's (#36542).
+    #[must_use]
+    pub fn face_boundary_searches(&self) -> u64 {
+        self.face_boundary_searches.get()
+    }
+
     /// Stretches a curve intersection certified to keep its two curves within the
     /// tolerance, from a point solution to an end of either curve, to learn whether the
     /// solution moves to that end (`move_contacts_to_curve_ends`): each certificate
@@ -2004,6 +2569,15 @@ impl WorkCounters {
         self.booleans.get()
     }
 
+    /// Stretches of a crossing a face's classification left out because they run outside the
+    /// face, though one end read as inside
+    /// (`intersect::curve_class::p7`'s `classify_face_interval`, #37969). A difference or an
+    /// intersection that left one out is asked for slivers. Not the fork's.
+    #[must_use]
+    pub fn crossings_outside_a_face(&self) -> u64 {
+        self.crossings_outside_a_face.get()
+    }
+
     /// Whole cylinder walls moved by a ring and committed
     /// (`topology::brep::local_operation::offset_complete_cylinder`, #27064): the ring's
     /// Boolean ran and its result passed the local operation's final gate; a call that is then
@@ -2102,6 +2676,14 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Largest edge/face gap samples taken anew (not read from the kernel's fit-gap memo), by
+    /// the walk of a check or tolerance update or by its prewarm beside it, so a test can check
+    /// that each is taken once.
+    #[must_use]
+    pub fn edge_face_gap_samples(&self) -> u64 {
+        self.edge_face_gap_samples.get()
+    }
+
     /// Ball sections solved square to a blended edge
     /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
     /// check how many the refusals before a blend's construction solve per edge. Not the
@@ -2193,6 +2775,14 @@ impl WorkCounters {
         self.heal_candidate_checks.get()
     }
 
+    /// UV trims the partial-coincidence heal went to plan a cut of degenerate spans for. The
+    /// plan of a trim of a single span ends at once; one that finds a span to cut costs its
+    /// certified bounds. Not the fork's.
+    #[must_use]
+    pub fn trim_pole_cut_plans(&self) -> u64 {
+        self.trim_pole_cut_plans.get()
+    }
+
     /// Lines intersected with a face to tell which side of a shell is its inside
     /// ([`is_inner_shell`](crate::topology::topology_traverser::is_inner_shell),
     /// SolidCraft#36481). Not the fork's.
@@ -2278,6 +2868,8 @@ impl WorkCounters {
         self.blends_recertified.set(0);
         self.vertex_drops.set(0);
         self.seam_tests.set(0);
+        self.boundary_vertices_classified.set(0);
+        self.face_boundary_searches.set(0);
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
         self.moved_edges_unproved.set(0);
@@ -2305,6 +2897,7 @@ impl WorkCounters {
         self.meeting_target_reads.set(0);
         self.shells.set(0);
         self.booleans.set(0);
+        self.crossings_outside_a_face.set(0);
         self.cylinder_rings.set(0);
         self.mates_worked_ahead.set(0);
         self.apart_unions.set(0);
@@ -2315,6 +2908,7 @@ impl WorkCounters {
         self.intersection_trims_carried.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.edge_face_gap_samples.set(0);
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
         self.blend_knot_line_checks.set(0);
@@ -2327,6 +2921,7 @@ impl WorkCounters {
         self.heal_candidate_snapshots.set(0);
         self.heal_undo_records.set(0);
         self.heal_candidate_checks.set(0);
+        self.trim_pole_cut_plans.set(0);
         self.inner_shell_ray_solves.set(0);
         self.cap_enclosure_collapsed.set(0);
         self.cap_enclosure_proved_crossing.set(0);
@@ -2392,6 +2987,12 @@ impl WorkCounters {
     pub(crate) fn add_fit_gap_calc(&self) {
         self.fit_gap_calcs
             .set(self.fit_gap_calcs.get().saturating_add(1));
+    }
+
+    /// Counts one largest edge/face gap sample taken anew.
+    pub(crate) fn add_edge_face_gap_sample(&self) {
+        self.edge_face_gap_samples
+            .set(self.edge_face_gap_samples.get().saturating_add(1));
     }
 
     /// Counts one intersection of a blend's section with a face.
@@ -2471,6 +3072,13 @@ impl WorkCounters {
     /// Counts one boolean of two B-reps.
     pub(crate) fn add_boolean(&self) {
         self.booleans.set(self.booleans.get().saturating_add(1));
+    }
+
+    /// Counts one stretch of a crossing left out for running outside a face
+    /// ([`WorkCounters::crossings_outside_a_face`]).
+    pub(crate) fn add_crossing_outside_a_face(&self) {
+        self.crossings_outside_a_face
+            .set(self.crossings_outside_a_face.get().saturating_add(1));
     }
 
     /// Counts one cylinder wall moved by a ring and committed.
@@ -2595,6 +3203,19 @@ impl WorkCounters {
     /// Counts one edge or vertex asked whether it is a seam or a pole of a face.
     pub(crate) fn add_seam_test(&self) {
         self.seam_tests.set(self.seam_tests.get().saturating_add(1));
+    }
+
+    /// Counts the `n` vertices of a face that a curve is classified against.
+    pub(crate) fn add_boundary_vertices_classified(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        let sum = self.boundary_vertices_classified.get().saturating_add(n);
+        self.boundary_vertices_classified.set(sum);
+    }
+
+    /// Counts one search built over the vertices and edges of a face.
+    pub(crate) fn add_face_boundary_search(&self) {
+        self.face_boundary_searches
+            .set(self.face_boundary_searches.get().saturating_add(1));
     }
 
     /// Counts one stretch certified for a contact's move to a curve end.
@@ -2763,6 +3384,12 @@ impl WorkCounters {
             .set(self.heal_candidate_checks.get().saturating_add(1));
     }
 
+    /// Counts one plan to cut degenerate spans out of a UV trim.
+    pub(crate) fn add_trim_pole_cut_plan(&self) {
+        self.trim_pole_cut_plans
+            .set(self.trim_pole_cut_plans.get().saturating_add(1));
+    }
+
     /// Counts one line intersected with a face to tell which side of a shell is its inside.
     pub(crate) fn add_inner_shell_ray_solve(&self) {
         self.inner_shell_ray_solves
@@ -2831,6 +3458,8 @@ impl WorkCounters {
             blends_recertified,
             vertex_drops,
             seam_tests,
+            boundary_vertices_classified,
+            face_boundary_searches,
             line_scratch_boxes,
             line_roots_added,
             line_leaves_not_run,
@@ -2877,6 +3506,7 @@ impl WorkCounters {
             meeting_target_reads,
             shells,
             booleans,
+            crossings_outside_a_face,
             cylinder_rings,
             mates_worked_ahead,
             apart_unions,
@@ -2887,6 +3517,7 @@ impl WorkCounters {
             intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -2899,6 +3530,7 @@ impl WorkCounters {
             heal_candidate_snapshots,
             heal_undo_records,
             heal_candidate_checks,
+            trim_pole_cut_plans,
             inner_shell_ray_solves,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
@@ -2939,6 +3571,8 @@ impl WorkCounters {
             blends_recertified,
             vertex_drops,
             seam_tests,
+            boundary_vertices_classified,
+            face_boundary_searches,
             line_scratch_boxes,
             line_roots_added,
             line_leaves_not_run,
@@ -2985,6 +3619,7 @@ impl WorkCounters {
             meeting_target_reads,
             shells,
             booleans,
+            crossings_outside_a_face,
             cylinder_rings,
             mates_worked_ahead,
             apart_unions,
@@ -2995,6 +3630,7 @@ impl WorkCounters {
             intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -3007,6 +3643,7 @@ impl WorkCounters {
             heal_candidate_snapshots,
             heal_undo_records,
             heal_candidate_checks,
+            trim_pole_cut_plans,
             inner_shell_ray_solves,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
@@ -3790,9 +4427,23 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#33240): how an inset takes the corner patches of a
+    /// boss's foot round whose tube passes its axis.
+    pub foot_corners: FootCorners,
+    /// Not upstream (tangency-labs/solidcraft#37182): how a shell takes the narrow gaps in its
+    /// offset faces' loops.
+    pub narrow_gaps: NarrowGaps,
+    /// Whether an inset closes the inside edges its faces' insets part along with a round.
+    pub parted_edges: PartedEdges,
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
+    /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
+    /// that is as wide as its wall is thick.
+    pub closed_ledges: ClosedLedges,
+    /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
+    /// open.
+    pub open_insets: OpenInsets,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3885,6 +4536,8 @@ pub struct SharedMemos {
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    station_memo: LayerMemo,
+    crossing_memo: LayerMemo,
 }
 
 impl Clone for SharedMemos {
@@ -3898,6 +4551,8 @@ impl Clone for SharedMemos {
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
+            station_memo: Arc::clone(&self.station_memo),
+            crossing_memo: Arc::clone(&self.crossing_memo),
         }
     }
 }
@@ -3915,6 +4570,8 @@ impl Kernel {
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
+            station_memo: Arc::clone(&self.caches.station_memo),
+            crossing_memo: Arc::clone(&self.caches.crossing_memo),
         }
     }
 
@@ -3928,6 +4585,8 @@ impl Kernel {
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+        self.caches.station_memo = Arc::clone(&memos.station_memo);
+        self.caches.crossing_memo = Arc::clone(&memos.crossing_memo);
     }
 
     /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
@@ -3955,6 +4614,8 @@ impl Kernel {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
                 uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
+                station_memo: Arc::clone(&k.caches.station_memo),
+                crossing_memo: Arc::clone(&k.caches.crossing_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
@@ -3969,11 +4630,14 @@ impl Kernel {
                 ),
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
+                leaning_walls_apart: Cell::new(k.caches.leaning_walls_apart.get()),
                 // (an offset's workers offset as the offset does)
                 touching_wall_rules: Cell::new(k.caches.touching_wall_rules.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (its workers' traces end as its own do, and note into its record)
                 trace_ends: k.caches.trace_ends.clone(),
+                // (and so do the pieces a seam cuts a crossing into)
+                side_pieces: k.caches.side_pieces.clone(),
                 closing_hairs: k.caches.closing_hairs.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
@@ -4017,7 +4681,12 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            foot_corners: FootCorners::default(),
+            narrow_gaps: NarrowGaps::default(),
+            parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            closed_ledges: ClosedLedges::default(),
+            open_insets: OpenInsets::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -4051,6 +4720,61 @@ impl Kernel {
         view.cancel = cancel;
         view.context.set_proof_work(Some(work.clone()));
         Some(view)
+    }
+
+    /// This kernel for a question about one body alone, asked to word a refusal
+    /// (`query::self_intersection::find_non_adjacent_crossing`), with the
+    /// settings the answer may depend on: the origin shift, and those that are on or off. It reads contacts the same way whichever try of an
+    /// operation asks ([`ContactReading::Exact`], an operation's first), and notes what was in
+    /// doubt into records of its own: the operation's say which tries may help it, and a doubt
+    /// about how two faces of one operand meet is none of the operation's
+    /// (tangency-labs/solidcraft#42712).
+    pub(crate) fn asking_of_one_body(&self) -> (Self, f64, [bool; 17]) {
+        let mut view = self.metadata_view(&self.context);
+        let own = &self.caches;
+        view.caches.contacts = ContactReadings::by(ContactReading::Exact);
+        view.caches.trace_ends = TraceEnds {
+            closed: own.trace_ends.closed,
+            ..TraceEnds::default()
+        };
+        view.caches.closing_hairs = ClosingHairs {
+            carried_on: own.closing_hairs.carried_on,
+            ..ClosingHairs::default()
+        };
+        // (what a view for a worker leaves at its default)
+        let shift = own.origin_shift_scale.get();
+        view.caches.origin_shift_scale.set(shift);
+        for (to, from) in [
+            (&view.caches.hold_trim_raise, &own.hold_trim_raise),
+            (&view.caches.refit_raising_trims, &own.refit_raising_trims),
+            (&view.caches.cover_across_sweeps, &own.cover_across_sweeps),
+            (
+                &view.caches.cover_spline_by_analytic,
+                &own.cover_spline_by_analytic,
+            ),
+        ] {
+            to.set(from.get());
+        }
+        let on = [
+            own.hold_trim_raise.get(),
+            own.refit_raising_trims.get(),
+            own.cover_across_sweeps.get(),
+            own.cover_spline_by_analytic.get(),
+            own.prove_lazy_trim_raise,
+            own.sample_long_trim_raise,
+            own.refit_loose_trims.get(),
+            own.trims_meet_at_vertex,
+            own.exact_plane_lift.get(),
+            own.close_trim_proofs_at_largest_gap.get(),
+            own.loose_vertex_reach.get(),
+            own.touching_wall_rules.get(),
+            own.no_rim_reach.get(),
+            own.trace_ends.closed,
+            own.closing_hairs.carried_on,
+            self.certify_geometry,
+            self.trying_size,
+        ];
+        (view, shift, on)
     }
 
     /// Runs a bounded diagnostic query with the caller's cancellation signals and spent
@@ -4165,7 +4889,12 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            foot_corners: FootCorners::default(),
+            narrow_gaps: NarrowGaps::default(),
+            parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            closed_ledges: ClosedLedges::default(),
+            open_insets: OpenInsets::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
@@ -4257,6 +4986,16 @@ impl Kernel {
         out
     }
 
+    /// Runs `f` with round walls that lean apart by a hair kept as two walls
+    /// ([`Caches::leaning_walls_apart`]), then restores the previous mode, whether `f` returns
+    /// a value or an error (tangency-labs/solidcraft#36787).
+    pub fn with_leaning_walls_apart<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.leaning_walls_apart.replace(true);
+        let out = f(self);
+        self.caches.leaning_walls_apart.set(held);
+        out
+    }
+
     /// Runs `f` with the offsets' rules for a curved wall that touches its neighbours at a corner
     /// of four faces ([`Caches::touching_wall_rules`]), then restores the previous mode, whether
     /// `f` returns a result or an error.
@@ -4334,6 +5073,26 @@ impl Kernel {
         let out = f(self);
         self.caches.trace_ends = held;
         (out, left_short.load(Ordering::Relaxed))
+    }
+
+    /// Runs `f` with the pieces a seam cuts the crossing of two nearly touching surfaces into
+    /// `joined`, or left as they were traced, and gives with its result whether any were left that
+    /// would be joined; then restores the previous mode (tangency-labs/solidcraft#39711).
+    pub fn with_side_pieces<T>(
+        &mut self,
+        joined: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let left = Arc::default();
+        let pieces = SidePieces {
+            joined,
+            left: Some(Arc::clone(&left)),
+            lost: RefCell::default(),
+        };
+        let held = std::mem::replace(&mut self.caches.side_pieces, pieces);
+        let out = f(self);
+        self.caches.side_pieces = held;
+        (out, left.load(Ordering::Relaxed))
     }
 
     /// Runs `f` with every hair of a trimmed offset that closes to a point carried on until it does
@@ -4563,10 +5322,14 @@ mod tests {
                     readings.turned_a_pair(),
                     readings.hook_in_doubt(),
                     readings.split_at_tolerance(),
+                    readings.touched_along_a_strip(),
+                    readings.along_in_part(),
+                    readings.had_line_beside(),
+                    readings.took_a_walls_own_curve(),
                 ],
             )
         };
-        let none = [false; 4];
+        let none = [false; 8];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -4576,17 +5339,37 @@ mod tests {
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
         );
-        let taken: [Take; 4] = [
+        let one_patch = ContactReadings::default().one_patch();
+        assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
+        let taken: [Take; 8] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
             ContactReadings::note_split_at_tolerance,
+            |r| assert!(!r.takes_one_patch()),
+            |r| {
+                assert!(r.coincides_in_part());
+                assert!(!r.along_all_over().coincides_in_part());
+            },
+            ContactReadings::note_line_beside,
+            ContactReadings::note_walls_own_curve,
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// #42255: a doubt met while only asking is no doubt of the operation; one met before stays.
+    #[test]
+    fn a_doubt_met_while_only_asking_is_not_noted() {
+        let readings = ContactReadings::default();
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(!readings.along_in_part());
+        assert!(readings.coincides_in_part());
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(readings.along_in_part());
     }
 
     #[test]

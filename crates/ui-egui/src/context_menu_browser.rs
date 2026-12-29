@@ -52,6 +52,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::linked_source::extract(app, component);
             }
         }
+        "ui.extractComponentKeep" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::linked_source::extract_with(app, component, true);
+            }
+        }
         "ui.savePartFile" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::save_part(app, component);
@@ -183,6 +188,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let params = if command == "inspect.measure" { json!({ "bodies": bodies }) } else { p.clone() };
             let fallback = if bodies.len() == 1 { bodies.join("") } else { format!("{} bodies", bodies.len()) };
             crate::design_properties::open_object(app, command, &params, fallback);
+        }
+        "ui.partProperties" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::design_properties::open_component(app, component);
+            }
         }
         "ui.designProperties" => app.start("document.metadata"),
         "ui.export" => {
@@ -392,6 +402,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             if let Some(id) = id_of(p, "sketch") {
                 let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
                 app.pick_save_command(&format!("{name}.svg"), &["svg"], "sketch.export_svg", json!({"sketch": id}));
+            }
+        }
+        "ui.exportSketchCurves" => {
+            if let Some(id) = id_of(p, "sketch") {
+                crate::toolbar::export_sketch(app, id);
             }
         }
         "ui.extrudeSketch" | "ui.revolveSketch" => {

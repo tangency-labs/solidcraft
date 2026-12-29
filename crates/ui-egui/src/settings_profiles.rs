@@ -68,6 +68,7 @@ const PROFILE_KEYS: &[&str] = &[
     "free_orbit",
     "free_orbit_key",
     "free_orbit_upright",
+    "freecad_edge_roll",
     "hidden_toolbar_tabs",
     "hide_constraint_glyphs_zoomed_out",
     "history_in_browser",
@@ -496,7 +497,7 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
         app.keymap.load(s);
     }
     if let Some(f) = doc.get("favourites").and_then(Value::as_array) {
-        app.sbox.pinned = f.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        app.sbox.pinned = crate::shortcut_box::entries(f.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
     }
     if let Some(t) = doc.get("toolbar") {
         app.toolbar_custom.load(t);
