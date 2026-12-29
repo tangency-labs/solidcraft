@@ -14,7 +14,8 @@
 //! in: the round sheet's end is carried along its axis to the plane and the flat sheet ends on the
 //! circle ([`JointKind::Circle`]). A straight bore through a flat wall at a slant is carried as
 //! the exact ellipse it cuts the halfway plane in. A drafted wall's round holes and rounded corners
-//! are likewise the exact curves its halfway plane cuts their cylinders in ([`RoundEdges`]). Not joined yet, and said so
+//! are likewise the exact curves its halfway plane cuts their cylinders and cones in, and its
+//! straight-sided holes are as wide as they are on that plane ([`ClosingFaces`]). Not joined yet, and said so
 //! ([`JointKind::Open`]): a flat wall along a round wall's axis (a rib on a tube) or across it at
 //! a slant, a flat wall square to a round wall that does not go all the way round its axis (half
 //! a tube: the joint is an arc), and round walls meeting round walls. Flat walls are joined on the
@@ -230,17 +231,17 @@ pub struct Pair {
     /// in it is the kernel's reading of its two faces ([`Body::offset_wall_holds`]).
     free: Option<Free>,
     /// Whether a face's curved edges were read as chords into `shared` (a drafted wall's are,
-    /// except where [`RoundEdges`] gives their exact curve), so a comparison of it is on chords even
+    /// except where [`ClosingFaces`] gives their exact curve), so a comparison of it is on chords even
     /// where `shared` has no curve of its own.
     chords: bool,
-    /// For a drafted wall whose faces have a curved edge: what its sheet's round edges are taken
-    /// from. `None` for any other wall.
-    rounds: Option<RoundEdges>,
+    /// For a drafted wall whose faces have a curved edge, or openings that meet: what its sheet's
+    /// round edges and holes are taken from. `None` for any other wall.
+    rounds: Option<ClosingFaces>,
 }
 
 impl Pair {
     /// What the sheet covers, as its joints are made on: `shared`, with a drafted wall's round
-    /// outline still the polygon it was read as ([`RoundEdges`]).
+    /// outline still the polygon it was read as ([`ClosingFaces`]).
     fn to_join(&self) -> &[Region2] {
         self.rounds.as_ref().map_or(&self.shared, |r| &r.polygons)
     }
@@ -261,13 +262,13 @@ impl Pair {
     }
 }
 
-/// Where a drafted wall's round edges come from. Its two faces lean from the halfway plane, so
+/// Where a drafted wall's round edges and its holes come from. Its two faces lean from the halfway plane, so
 /// their outlines are read there as polygons: enough to say which of the faces closing the wall
 /// each side of the sheet comes from. The sheet's own edge is then the exact curve the halfway
 /// plane cuts that face in, which the kernel gives ([`ms::exact_outline`]).
 #[derive(Clone, Debug, PartialEq)]
-struct RoundEdges {
-    /// The faces that close the wall, planes and cylinders bordering both of its faces.
+struct ClosingFaces {
+    /// The faces that close the wall: planes, cylinders, and cones bordering both of its faces.
     walls: Vec<ms::ClosingWall>,
     /// The straight edges two of them share.
     edges: Vec<ms::SharedEdge>,
@@ -284,18 +285,20 @@ struct RoundEdges {
     polygons: Vec<Region2>,
 }
 
-impl RoundEdges {
+impl ClosingFaces {
+    /// Whether a face closing the wall is round.
+    fn any_round(&self) -> bool {
+        self.walls.iter().any(|w| !matches!(w, ms::ClosingWall::Flat))
+    }
+
     /// The wall each side of the polygon `corners` comes from; `None` when the kernel cannot read
     /// it.
     fn sides_of(&self, corners: &[[f64; 2]], what: &str) -> Result<Option<Vec<Option<usize>>>> {
-        if !self.walls.iter().any(|w| matches!(w, ms::ClosingWall::Round { .. })) {
-            return Ok(None);
-        }
         or_stopped(ms::sides_of(corners, &self.rims, self.slack), what)
     }
 
     /// The exact loop of the polygon `lp`, read in `frame`, before any joint has moved it; `None`
-    /// when no part of it is known to be round.
+    /// when nothing better than the polygon is known.
     fn exact(&self, frame: &Frame, lp: &Loop2, what: &str) -> Result<Option<Loop2>> {
         let Some(corners) = polygon_corners(lp) else { return Ok(None) };
         let Some(sides) = self.sides_of(&corners, what)? else { return Ok(None) };
@@ -303,13 +306,14 @@ impl RoundEdges {
         Ok(or_stopped(ms::exact_outline(frame, &self.walls, &self.edges, &outline), what)?.flatten())
     }
 
-    /// Whether a straight side of `lp` stands for a part of a curved edge.
+    /// Whether a straight side of `lp` stands for a part of a curved edge, or may: a loop the
+    /// kernel cannot read is not known to have none.
     fn has_chord(&self, lp: &Loop2, what: &str) -> Result<bool> {
-        if lp.segs.len() < 3 || !lp.segs.iter().any(|s| matches!(s, Seg2::Line { .. })) {
+        if self.curved.is_empty() || lp.segs.len() < 3 || !lp.segs.iter().any(|s| matches!(s, Seg2::Line { .. })) {
             return Ok(false);
         }
         let corners: Vec<[f64; 2]> = lp.segs.iter().map(Seg2::start).map(|p| [p.x, p.y]).collect();
-        let on = or_stopped(ms::sides_of(&corners, &self.curved, self.slack), what)?.unwrap_or_default();
+        let Some(on) = or_stopped(ms::sides_of(&corners, &self.curved, self.slack), what)? else { return Ok(true) };
         Ok(lp.segs.iter().zip(&on).any(|(s, on)| on.is_some() && matches!(s, Seg2::Line { .. })))
     }
 }
@@ -3043,8 +3047,8 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // not the sheet's own (each face shows it a little to its side), so each face is read as
     // polygons through its edges' exact points (a straight edge's two ends: exact), at the sag
     // face outlines are read at. They say which closing face each side of the sheet comes from;
-    // where that is a cylinder, the sheet's edge is the exact curve the bisector cuts it in
-    // ([`RoundEdges`]). Any other curved edge stays its points, a sample: an S-bend in a spline edge
+    // where that is a cylinder or a cone, the sheet's edge is the exact curve the bisector cuts it in
+    // ([`ClosingFaces`]). Any other curved edge stays its points, a sample: an S-bend in a spline edge
     // can stand off them by more than the sag, and the region, and the thickness the wall's
     // corners give, by as much (times the draft's tangent for the thickness).
     // A face that cannot be read so (an edge the kernel cannot read, a loop too small for three
@@ -3193,23 +3197,26 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         ));
     }
     let inner = [Wall::Drafted { first: ia, second: ib }];
-    // A plane or a cylinder that borders both faces spans the wall: an opening through it (a
-    // straight bore, a slot) or one of its ends, never material inside it, and never narrowing
-    // between the faces. Its edges are passed over: a bore square to one face is not square to
+    // A plane, a cylinder, or a cone that borders both faces spans the wall: an opening through it
+    // (a straight or a tapered bore, a slot) or one of its ends, never material inside it, and
+    // never narrower between the faces than at one of them. Its edges are passed over: a bore square to one face is not square to
     // the bisector, so seen along the bisector's normal its two mouths stand apart by the wall's
     // thickness times sin(draft / 2), and its own edges (a seam along it) would read as an edge
-    // inside the wall. Any other face that borders both (a cone, a sphere: an opening that may
+    // inside the wall. Any other face that borders both (a sphere, a torus: an opening that may
     // narrow between the faces) keeps its edges in the test.
     let borders = |f: usize| -> Vec<usize> { face_edges(q, f).into_iter().flat_map(|e| q.edge_faces(e)).filter(|g| *g != f).collect() };
     let near_b = borders(faces[1]);
-    let straight_through = |g: usize| matches!(face_surface(body, g), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
+    let straight_through =
+        |g: usize| matches!(face_surface(body, g), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
     let spanning: Vec<usize> = borders(faces[0]).into_iter().filter(|g| near_b.contains(g) && !faces.contains(g) && straight_through(*g)).collect();
     // The edges of the spanning faces (a bore's seam, its mouths' rims, an end face's edges), by
     // the body's topology, not by nearness: an edge of a void beside an end face is still looked
     // at. Read once for the candidate.
     let spanning_edges: std::collections::BTreeSet<usize> = spanning.iter().flat_map(|g| face_edges(q, *g)).collect();
     let on_spanning = |e: usize| spanning_edges.contains(&e);
-    let mut rounds = closing_walls(look, faces, &spanning, &spanning_edges, [rims_a, rims_b], slack * 2.0);
+    // Nothing to take from the closing faces where all is straight and no opening goes through.
+    let plain = mouths.is_empty() && straight_edged(q, faces[0]) && straight_edged(q, faces[1]);
+    let mut rounds = (!plain).then(|| closing_walls(look, &spanning, &spanning_edges, [rims_a, rims_b], slack * 2.0));
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
     let mut through = Vec::new();
@@ -3307,7 +3314,9 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         }
     }
     // The sheet with its outline still a polygon, and as it is: its round sides on the curves the
-    // bisector cuts the faces closing the wall in.
+    // bisector cuts the faces closing the wall in. An outline of straight sides alone stays the
+    // part both faces share: its sheet's sides are moved onto the faces closing it as the joints
+    // are made.
     let polygons = if through.is_empty() { outline } else { boolean(&outline, &through, BoolOp::Cut)? };
     let polygon_area: f64 = polygons.iter().map(Region2::area).sum();
     if polygon_area <= tol * tol {
@@ -3317,7 +3326,8 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         Some(x) => {
             let mut exact = Vec::new();
             for r in &polygons {
-                let outer = x.exact(&frame, &r.outer, &what)?.unwrap_or_else(|| r.outer.clone());
+                let round = x.exact(&frame, &r.outer, &what)?.filter(|l| l.segs.iter().any(|s| !matches!(s, Seg2::Line { .. })));
+                let outer = round.unwrap_or_else(|| r.outer.clone());
                 exact.push(Region2 { outer, holes: r.holes.clone() });
             }
             exact
@@ -3444,22 +3454,17 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     })))
 }
 
-/// What the round edges of the sheet between drafted faces `faces` are taken from ([`RoundEdges`],
-/// its polygons not made yet): the faces `spanning` it, the straight ones among their edges that
-/// two of them share, and the sides `rims` of the two faces' polygons. `None` when neither face
-/// has a curved edge.
+/// What the round edges and the holes of the sheet between two drafted faces are taken from
+/// ([`ClosingFaces`], its polygons not made yet): the faces `spanning` it, the straight ones among their
+/// edges that two of them share, and the sides `rims` of the two faces' polygons.
 fn closing_walls(
     look: &Look,
-    faces: [usize; 2],
     spanning: &[usize],
     spanning_edges: &std::collections::BTreeSet<usize>,
     rims: [Vec<RimOn>; 2],
     slack: f64,
-) -> Option<RoundEdges> {
+) -> ClosingFaces {
     let Look { body, q, .. } = *look;
-    if faces.iter().all(|f| straight_edged(q, *f)) {
-        return None;
-    }
     let mut closing = spanning.to_vec();
     closing.sort_unstable();
     closing.dedup();
@@ -3470,8 +3475,8 @@ fn closing_walls(
         let mut lines: HashMap<usize, bool> = HashMap::new();
         rims.into_iter().flatten().map(|s| (s, *lines.entry(s.0).or_insert_with(|| q.edge_is_line(s.0)))).collect()
     };
-    // A cylinder the faces run along (a wall's end rounded over, whose edges are straight) shows
-    // no round edge: the bisector cuts it along its axis.
+    // A cylinder or a cone the faces run along (a wall's end rounded over, whose edges are
+    // straight) shows no round edge: the bisector cuts it along its axis.
     let mut along = vec![false; closing.len()];
     let mut walls_on: HashMap<usize, Option<usize>> = HashMap::new();
     let (mut on_walls, mut curved) = (Vec::new(), Vec::new());
@@ -3494,6 +3499,9 @@ fn closing_walls(
             Some(FaceSurface::Cylinder { origin, axis, radius }) if !along => {
                 ms::ClosingWall::Round { axis_point: array(origin), axis: array(*axis), radius }
             }
+            Some(FaceSurface::Cone { apex, axis, half_angle }) if !along => {
+                ms::ClosingWall::Cone { apex: array(apex), axis: array(*axis), half_angle }
+            }
             _ => ms::ClosingWall::Flat,
         })
         .collect();
@@ -3511,7 +3519,7 @@ fn closing_walls(
             Some(ms::SharedEdge { walls: [*i, *j], ends: [array(q.edge_at(*e, t0)?.0), array(q.edge_at(*e, t1)?.0)] })
         })
         .collect();
-    Some(RoundEdges { walls, edges, rims: on_walls, curved, slack, polygons: Vec::new() })
+    ClosingFaces { walls, edges, rims: on_walls, curved, slack, polygons: Vec::new() }
 }
 
 /// A mid-sheet: the part of the plane halfway between a pair of faces that the pair shares, as a
@@ -4117,7 +4125,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                 ));
             }
             from_walls.push(match (&p.rounds, polygon_corners(&region.outer), run) {
-                (Some(x), Some(at), Run::Build(_)) => x.sides_of(&at, "a drafted sheet's round edges")?,
+                (Some(x), Some(at), Run::Build(_)) if x.any_round() => x.sides_of(&at, "a drafted sheet's round edges")?,
                 _ => None,
             });
             built.push((
@@ -4241,11 +4249,11 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
 
 /// Drafted `sheet`, its joints made, with the round sides of its outline on the exact curves of
 /// the closing walls they come from (`sides`, by the outline's corners), up to its straight sides
-/// where the joints left them. Never silent: a curved edge no exact curve is known for (a cone's,
-/// a ball's, a spline's) stays a row of short straight sides, and the sheet says so. So does the
+/// where the joints left them. Never silent: a curved edge no exact curve is known for (a ball's,
+/// a spline's) stays a row of short straight sides, and the sheet says so. So does the
 /// outline of a sheet that runs on under a wall that starts at its edge ([`surface_bodies`]),
 /// whose slit is taken out of a polygon only.
-fn exact_rounds(sheet: &mut Sheet, rounds: &RoundEdges, sides: Option<&[Option<usize>]>) -> Result<()> {
+fn exact_rounds(sheet: &mut Sheet, rounds: &ClosingFaces, sides: Option<&[Option<usize>]>) -> Result<()> {
     let what = "a drafted sheet's round edges";
     let frame = frame_of(&sheet.frame);
     let mut corners = Vec::new();
@@ -9125,6 +9133,46 @@ mod tests {
             let want = seen / l.to_radians().det_cos();
             assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{lean:?}: {} against {want}", sheet_area(&built));
             assert!(built[0].rounded && built[0].outline.segs.iter().any(|s| !matches!(s, Seg2::Line { .. })), "{built:?}");
+        }
+    }
+
+    #[test]
+    fn a_tapered_hole_through_a_drafted_wall_is_as_wide_as_on_the_halfway_plane() {
+        // The wall drafted 1.5 degrees on both sides (its halfway plane x = 0), with a hole about
+        // the x axis at z = 40 widening 1 in 20, of radius 10 at x = 0: its narrower opening, about
+        // 9.9 in radius, was the sheet's hole, and the cone's own edges read as edges inside the
+        // wall. The sheet's is the circle of radius 10.
+        let profile = Loop2::polygon(&[Vec2::new(-20.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 11.0), Vec2::new(-20.0, 9.0)]);
+        let at = Plane { origin: Vec3::new(0.0, 0.0, 40.0), ..Plane::XY };
+        let profile = Region2 { outer: profile, holes: vec![] };
+        let cone = solidcraft_kernel::revolve(&at, &[profile], Vec2::ZERO, Vec2::new(1.0, 0.0), 2.0 * PI).unwrap().pop().unwrap();
+        let (pair, built) = drafted_sheet(&cut(&leaning_wall([1.5; 2]), &cone));
+        let want = 8000.0 - 100.0 * PI;
+        assert!((pair.overlap_area - want).abs() < want * 1e-7, "{} against {want}", pair.overlap_area);
+        assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{} against {want}", sheet_area(&built));
+        assert_eq!(surface_body(&built).unwrap().edge_count(), 6, "{built:?}");
+    }
+
+    #[test]
+    fn a_straight_sided_hole_through_a_drafted_wall_is_as_wide_as_on_the_halfway_plane() {
+        // A window z 30 to 50 through the wall drafted alike on both sides (halfway plane x = 0),
+        // its sides y = -(10 + x / 20) and 10 + x / 20: 20 x 20 at x = 0, where its narrower
+        // opening is about 19.8 wide.
+        let tapered = Loop2::polygon(&[Vec2::new(-20.0, -9.0), Vec2::new(20.0, -11.0), Vec2::new(20.0, 11.0), Vec2::new(-20.0, 9.0)]);
+        let window = extrude(&Plane::XY, &[Region2 { outer: tapered, holes: vec![] }], 30.0, 50.0).unwrap().pop().unwrap();
+        // And a straight one, 20 x 20, through the wall drafted 3 degrees on one side: every side
+        // runs along x, so on the halfway plane, leaning 1.5 degrees, all areas are those seen
+        // along x over cos 1.5 degrees. What both faces show open is less by the window's shift
+        // between them.
+        let straight = cuboid([-20.0, -10.0, 30.0], [20.0, 10.0, 50.0]);
+        for (lean, tool, l) in [([1.5, 1.5], window, 0.0_f64), ([3.0, 0.0], straight, 1.5)] {
+            let (pair, built) = drafted_sheet(&cut(&leaning_wall(lean), &tool));
+            let cos = l.to_radians().det_cos();
+            let want = 7600.0 / cos;
+            assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{lean:?}: {} against {want}", sheet_area(&built));
+            let hole: f64 = built[0].holes.iter().map(|h| h.signed_area().abs()).sum();
+            assert!(built[0].holes.len() == 1 && (hole - 400.0 / cos).abs() < 1e-6, "{lean:?}: {hole}");
+            assert!(pair.notes.is_empty(), "{pair:?}");
         }
     }
 

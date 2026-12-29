@@ -6835,8 +6835,9 @@ fn knot_multiplicities_are_checked_before_they_are_expanded() {
 #[test]
 fn faces_with_too_many_bounds_are_refused() {
     let good = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap()], "t").unwrap();
-    // One extra face on the cube's shell, listing its outer bound 100,000 times.
-    let bounds = std::iter::repeat_n("#900001", 100_000).collect::<Vec<_>>().join(",");
+    // One extra face on the cube's shell, listing its outer bound 100,001 times: one more than a
+    // face may have.
+    let bounds = std::iter::repeat_n("#900001", 100_001).collect::<Vec<_>>().join(",");
     let mut extra = format!("#900000=ADVANCED_FACE('',({bounds}),#900010,.T.);\n");
     extra += "#900001=FACE_OUTER_BOUND('',#900002,.T.);\n#900002=EDGE_LOOP('',(#900003));\n";
     extra += "#900003=ORIENTED_EDGE('',*,*,#900004,.T.);\n#900004=EDGE_CURVE('',#900005,#900005,#900007,.T.);\n";
@@ -6848,8 +6849,55 @@ fn faces_with_too_many_bounds_are_refused() {
 
     let start = std::time::Instant::now();
     let imp = step_import(&text).unwrap();
-    assert!(imp.warnings.iter().any(|w| w.contains("face #900000 with 100000 bounds")), "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("face #900000 with 100001 bounds")), "{:?}", imp.warnings);
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
+}
+
+/// A solid over the size limit comes in without its faces of more than 10,000 loops (the top and
+/// bottom of a plate with many thousands of holes), each named with why, as before such faces were
+/// read; a face with 10,000 loops is not left out for them (#8873).
+#[test]
+fn a_solid_over_the_size_limit_leaves_out_its_faces_of_very_many_holes() {
+    let cube = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap()], "t").unwrap();
+    let too_large = "portable B-rep: the file is valid but too large: 4000001 items, cap 4000000";
+    // The cube's shell with one more face: a disc of radius 200 at z = 50 with holes of diameter 1.
+    let with_disc = |loops: usize| {
+        let mut extra = String::from("#900000=DIRECTION('',(0.,0.,1.));\n#900001=DIRECTION('',(1.,0.,0.));\n");
+        let mut bounds = Vec::new();
+        for i in 0..loops {
+            let [at, frame, circle, start, vertex, edge, used, ring, bound] = std::array::from_fn(|k| 900_010 + 10 * i + k);
+            // The outline first, then the holes on a 2 mm grid.
+            let (x, y, r, name, sense) = match i.checked_sub(1) {
+                None => (0.0, 0.0, 200.0, "FACE_OUTER_BOUND", ".T."),
+                Some(k) => (2.0 * (k % 100) as f64 - 99.0, 2.0 * (k / 100) as f64 - 99.0, 0.5, "FACE_BOUND", ".F."),
+            };
+            extra += &format!("#{at}=CARTESIAN_POINT('',({x:?},{y:?},50.));\n#{frame}=AXIS2_PLACEMENT_3D('',#{at},#900000,#900001);\n");
+            extra += &format!("#{circle}=CIRCLE('',#{frame},{r:?});\n#{start}=CARTESIAN_POINT('',({:?},{y:?},50.));\n", x + r);
+            extra += &format!("#{vertex}=VERTEX_POINT('',#{start});\n#{edge}=EDGE_CURVE('',#{vertex},#{vertex},#{circle},.T.);\n");
+            extra += &format!("#{used}=ORIENTED_EDGE('',*,*,#{edge},{sense});\n#{ring}=EDGE_LOOP('',(#{used}));\n#{bound}={name}('',#{ring},.T.);\n");
+            bounds.push(format!("#{bound}"));
+        }
+        extra += &format!("#900003=PLANE('',#900011);\n#900002=ADVANCED_FACE('',({}),#900003,.T.);\nENDSEC;\nEND-ISO", bounds.join(","));
+        cube.replacen("CLOSED_SHELL('',(", "CLOSED_SHELL('',(#900002,", 1).replacen("ENDSEC;\nEND-ISO", &extra, 1)
+    };
+    let left_out = |text: &str| {
+        let ex = solidcore_step::p21::parse(text).unwrap();
+        let item = ex.entities.iter().find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).unwrap();
+        parallel::refused_part(&ex, item, too_large)
+    };
+    let (faces, why) = left_out(&with_disc(10_001)).unwrap();
+    assert_eq!(faces, 6);
+    assert!(matches!(why.as_slice(), [w] if w.contains("face #900002 with 10001 loops") && w.contains("more than the 4000000 points")), "{why:?}");
+    // Beside it a face that can't be read is left out too, with its own reason.
+    let bad = with_disc(10_001).replacen("CLOSED_SHELL('',(", "CLOSED_SHELL('',(#900004,", 1);
+    let bad = bad.replacen("ENDSEC;\nEND-ISO", "#900004=ADVANCED_FACE('',(#900018),$,.T.);\nENDSEC;\nEND-ISO", 1);
+    let (faces, why) = left_out(&bad).unwrap();
+    assert_eq!(faces, 6);
+    assert!(why.len() == 2 && why[0].contains("face #900004") && why[1].contains("face #900002 with 10001 loops"), "{why:?}");
+    // Of the cube alone, or with one loop fewer, no face is left out for its loops.
+    assert_eq!(left_out(&cube), Ok((6, Vec::new())));
+    let fewer = left_out(&with_disc(10_000));
+    assert!(!format!("{fewer:?}").contains("10000 loops"), "{fewer:?}");
 }
 
 /// Independent boxes as one STEP file (about 3 KB a box).
