@@ -6399,6 +6399,11 @@ fn with_chain_seams<T>(state: ChainSeams, run: impl FnOnce() -> T) -> (T, ChainS
     (made, left)
 }
 
+/// The work, in steps of the kernel ([`crate::fuel`]), the tries of [`or_with_chain_seams_turned`]
+/// may spend on one blend. The blades of random size, shape and place that such a try builds
+/// spent 8,000 to 173,000.
+const TURNED_TRIES_WORK: u64 = 400_000;
+
 /// (solidcraft#40918) What `run`, a whole blend, makes, and where it fails without a reason of
 /// its own ([`unexplained`]) beside a cylinder whose seam no edge at the chain meets, what it
 /// makes with that seam turned out of the way first. Where that does not build either, the first
@@ -6418,8 +6423,15 @@ fn with_chain_seams<T>(state: ChainSeams, run: impl FnOnce() -> T) -> (T, ChainS
 /// with the seam straight opposite the chain ([`seam_turns_opposite_chain`]). Where it is refused
 /// there too, and no size at all stays on the face, a round rolls past a face's end, as one does
 /// that is larger than its blade is long: only then is the blend run once more, with the trim.
+///
+/// All those tries together have [`TURNED_TRIES_WORK`] to spend, counted in the kernel's own steps
+/// ([`crate::fuel`]) and never in time, so a blend comes out the same on every machine: one that
+/// goes nowhere is stopped, and the first refusal stands. They are for the size asked. A search for
+/// the largest size that fits ([`with_estimated_sizes`]) blends some twenty sizes, and where the
+/// size asked is refused for another reason than its size so are they, each with its own try: that
+/// nearly doubled the time of such a refusal. The search goes by the first tries alone.
 fn or_with_chain_seams_turned<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    if chain_seams() != ChainSeams::Off || trimming_at_end_rims() {
+    if chain_seams() != ChainSeams::Off || trimming_at_end_rims() || estimated_sizes() {
         return run();
     }
     let refused = match with_chain_seams(ChainSeams::Watching(false), &run) {
@@ -6433,15 +6445,19 @@ fn or_with_chain_seams_turned<T>(run: impl Fn() -> Result<T>) -> Result<T> {
         })
         .0
     };
-    let made = match turned(ChainSeams::Turned) {
+    let work = crate::cancel::CancelToken::with_fuel(TURNED_TRIES_WORK);
+    let made = crate::cancel::within(&work, || match turned(ChainSeams::Turned) {
         Err(e) if off_the_face(&e) => match turned(ChainSeams::Opposite) {
             Err(e) if off_the_face_at_any_size(&e) => turned(ChainSeams::OppositeAndTrimmed),
             made => made,
         },
         made => made,
-    };
+    });
+    // The tries spent their own work, and nobody stopped the blend they are part of.
+    let spent = work.out_of_fuel().is_some() && !crate::cancel::is_cancelled();
     match made {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(e @ Error::ChangedMeanwhile) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) if !spent => Err(e),
         Err(_) => {
             crate::session::note_back(note);
             crate::session::failure_back(failed);

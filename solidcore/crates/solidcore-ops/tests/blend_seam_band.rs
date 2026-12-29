@@ -1982,6 +1982,25 @@ fn a_seam_turned_off_a_chain_keeps_its_quarter_lines_off_the_chain_s_knots() {
     );
 }
 
+/// solidcraft#40918: the try with the hub's seam turned is for the size asked. A search for the
+/// largest size that fits goes by the first try of each of its sizes: a try more for every one of
+/// them nearly doubled the time of a blade that stays refused.
+#[test]
+fn a_size_search_makes_no_try_with_the_hub_s_seam_turned() {
+    all_fixes();
+    let b = blade_on_hub(16.0, HUB_SEAM, 1.0);
+    let foot = edge_within(&b, [16.0, 0.0, 2.5], 1e-5);
+    let bare = volume(&b);
+    let round = || blended_edge(&b, Blend::Round, 1.0, foot);
+    let (searched, spent) =
+        solidcore_ops::fuel::counting(|| solidcore_ops::with_estimated_sizes(round));
+    assert!(searched.is_err(), "the first try is refused: {searched:?}");
+    assert_eq!(volume(&b), bare, "and leaves the body as it was");
+    let (asked, more) = solidcore_ops::fuel::counting(round);
+    assert!(asked.is_ok(), "the size asked builds: {asked:?}");
+    assert!(more > spent, "the try more: {more} steps, not {spent}");
+}
+
 /// solidcraft#40918: a round so wide that its ball rolls past the blade's outer end, its rail on
 /// the hub across the seam: it needs the seam turned and its overflow trimmed at that end. The
 /// twin has the hub's seam on the far side.
