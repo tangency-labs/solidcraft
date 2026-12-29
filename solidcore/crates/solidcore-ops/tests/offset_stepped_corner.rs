@@ -8,6 +8,7 @@
 )]
 
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::offset::transform_face;
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::{draft, offset_faces, Body, BooleanOp, CheckLevel};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -317,6 +318,17 @@ fn with_face_moved(b: &Body, at: [f64; 3], d: f64) -> Body {
     b
 }
 
+/// `b` with the face at `at` moved by `d` has the volume `want`, or the move is refused and `b` is as
+/// it was: a corner that can be read in two ways, where the general move fails and so does not tell.
+fn is_right_or_refused(b: &Body, at: [f64; 3], d: f64, want: f64) {
+    let before = b.volume(1e-10).unwrap();
+    let b = b.copy().unwrap();
+    let order = b.to_record().unwrap().1;
+    let face = b.face_at(&order, at, 1e-3).unwrap().expect("a face");
+    let refused = offset_faces(&b, &order, &[face], d).is_err();
+    is_right(&b, if refused { before } else { want });
+}
+
 /// A wall that ends at a corner where the floor folds, moved past the fold: into the block, and the
 /// same wall of a pocket of that shape moved into the pocket. The corner was closed on the wrong
 /// half of the fold, up to 0.8 too much or too little with no message
@@ -344,14 +356,15 @@ fn a_wall_that_ends_at_a_fold_moves_in_past_it() {
 
 /// Moved the other way, out of the block or away from the pocket's middle. The fold carried on meets
 /// the moved wall, so the new strip is folded too. The corner was closed 0.002 to 3.5 too small, or
-/// refused (tangency-labs/solidcraft#42393).
+/// refused (tangency-labs/solidcraft#42393). At the last fold the corner can be read in two ways and
+/// the general move fails: refused, as before.
 #[test]
 fn a_wall_that_ends_at_a_fold_moves_out_with_it() {
     let at = [25.0, -12.5, 30.0];
-    for (turn, slopes) in [
-        (-60.0, [0.3, -0.3]),
-        (-20.0, [0.6, 0.1]),
-        (10.0, [0.3, -0.3]),
+    for (turn, slopes, told) in [
+        (-60.0, [0.3, -0.3], true),
+        (-20.0, [0.6, 0.1], true),
+        (10.0, [0.3, -0.3], false),
     ] {
         let (b, volume) = over_a_fold(&plan_moved(0.0), turn, slopes);
         let whole = block([-20.0, 60.0], [-60.0, 45.0], [-100.0, 200.0]);
@@ -360,8 +373,13 @@ fn a_wall_that_ends_at_a_fold_moves_out_with_it() {
         is_right(&pocket, around - volume);
         for d in [0.4, 1.5, 3.0] {
             let (_, more) = over_a_fold(&plan_moved(d), turn, slopes);
-            is_right(&with_face_moved(&b, at, d), more);
-            is_right(&with_face_moved(&pocket, at, -d), around - more);
+            if told {
+                is_right(&with_face_moved(&b, at, d), more);
+                is_right(&with_face_moved(&pocket, at, -d), around - more);
+            } else {
+                is_right_or_refused(&b, at, d, more);
+                is_right_or_refused(&pocket, at, -d, around - more);
+            }
         }
     }
 }
@@ -524,7 +542,8 @@ fn a_pocket_s_wall_moved_past_a_steep_fold_leaves_the_far_wall() {
 
 /// The same wall with a round hole moved out and with a round post moved in: the strip goes round
 /// both, so the hole reaches the new wall and the post the wall behind it. Radius 2, 5 long each; the
-/// strip gave up there, and the corner was closed on the wrong half of the fold as before.
+/// strip gave up there, and the corner was closed on the wrong half of the fold as before. Moved out
+/// at the second fold, the corner can be read in two ways and the general move fails: refused.
 #[test]
 fn a_wall_that_ends_at_a_fold_moves_out_round_a_hole_and_in_round_a_post() {
     let length = 725.0_f64.sqrt();
@@ -551,10 +570,12 @@ fn a_wall_that_ends_at_a_fold_moves_out_round_a_hole_and_in_round_a_post() {
             for d in [0.4, 1.5, 3.0] {
                 // out: the hole is longer by `d`; in: so is the post
                 let (_, bare) = over_a_fold(&plan_moved(side * d), turn, slopes);
-                is_right(
-                    &with_face_moved(&b, [25.0, -12.5, 10.0], side * d),
-                    bare - side * (5.0 + d) * circle,
-                );
+                let (at, want) = ([25.0, -12.5, 10.0], bare - side * (5.0 + d) * circle);
+                if turn > 0.0 && side > 0.0 {
+                    is_right_or_refused(&b, at, d, want);
+                } else {
+                    is_right(&with_face_moved(&b, at, side * d), want);
+                }
             }
         }
     }
@@ -744,6 +765,109 @@ fn a_corner_that_stops_just_past_a_fold_lies_on_the_floor() {
         corners(&moved).iter().any(|&p| apart(p, low) < 1e-6),
         "no corner at {low:?}"
     );
+}
+
+/// Two blocks whose floor and top both fold steeply at the inside corner (20, 0), so steeply that the
+/// corner can be read as two blocks that meet there as well. The move the general way fails, and the
+/// strip of the reading that looked better was cut off, or added, unseen: 10 mm3 too much off the
+/// first block, 5,238 too little on the second (tangency-labs/solidcraft#42393). Such a move is
+/// refused, or right.
+///
+/// By hand, over any plan: the volume from the floor up to z = 60, less the one from the top up to
+/// z = 60.
+#[test]
+fn a_corner_read_in_two_ways_is_not_guessed() {
+    // the slope of the slanted wall, the turn of the fold, the height at it, the slopes of floor and
+    // top, the wall and its move, and the volume before and after
+    let cases = [
+        (
+            (-1.595, -32.84, 11.641),
+            ([0.011, -2.524], [-1.49, 2.292]),
+            (false, -2.264),
+            [85_419.950_675_226, 84_301.725_160_413],
+        ),
+        (
+            (-2.517, -8.398, 18.491),
+            ([3.603, -2.479], [0.0, -2.619]),
+            (true, 13.369),
+            [74_741.592_161, 94_532.097_498_779],
+        ),
+    ];
+    for ((slant, turn, height), (floor, top), (slanted, d), [before, after]) in cases {
+        let turn = f64::to_radians(turn);
+        let across = [turn.cos(), turn.sin()];
+        let plan = |front: f64, side: f64| {
+            let side = side * f64::hypot(1.0, slant);
+            [
+                [0.0, -front],
+                [20.0 + (side - front) / slant, -front],
+                [40.0, slant * 20.0 - side],
+                [40.0, 40.0],
+                [0.0, 40.0],
+            ]
+        };
+        let by_hand = |plan: &[[f64; 2]]| {
+            let above = |slopes| over_a_folded_floor(plan, [20.0, 0.0], across, slopes);
+            let area = above([0.0, 0.0]) / 60.0;
+            above(floor) - (above(top) - height * area)
+        };
+        let old = plan(0.0, 0.0);
+        let want = by_hand(&if slanted { plan(0.0, d) } else { plan(d, 0.0) });
+        assert!((by_hand(&old) - before).abs() < 1e-5, "{}", by_hand(&old));
+        assert!((want - after).abs() < 1e-5, "{want}");
+
+        let side = Plane {
+            origin: Vec3::new(20.0, 0.0, 0.0),
+            x: Vec3::new(across[0], across[1], 0.0),
+            y: Vec3::Z,
+        };
+        let ends = [
+            [-68.0, -68.0 * floor[0]],
+            [0.0, 0.0],
+            [68.0, 68.0 * floor[1]],
+            [68.0, height + 68.0 * top[1]],
+            [0.0, height],
+            [-68.0, height - 68.0 * top[0]],
+        ];
+        let b = combine(
+            prism(&Plane::XY, &old, -800.0, 800.0),
+            prism(&side, &ends, -450.0, 450.0),
+            BooleanOp::Intersect,
+        );
+        is_right(&b, before);
+        let at: [f64; 2] = if slanted {
+            [30.0, slant * 10.0]
+        } else {
+            [10.0, 0.0]
+        };
+        let past = (at[0] - 20.0) * across[0] + at[1] * across[1];
+        let half = usize::from(past > 0.0);
+        let middle = (height + past * (floor[half] + top[half])) / 2.0;
+        is_right_or_refused(&b, [at[0], at[1], middle], d, want);
+    }
+}
+
+/// A wall beside a fold, moved straight by Move Face, gives the body that Offset Face gives, whether
+/// the strip or the general move makes it (tangency-labs/solidcraft#42393).
+#[test]
+fn move_face_and_offset_face_move_a_wall_beside_a_fold_alike() {
+    for (turn, slopes) in [
+        (20.801_409_486_351_812, [0.0, -0.25]),
+        (-20.0, [-0.1, -0.7]),
+        (10.0, [-0.3, 0.3]),
+    ] {
+        for d in [-3.0, 3.0] {
+            let (b, _) = over_a_fold(&plan_with_front_moved(0.0), turn, slopes);
+            let at = [10.0, 0.0, 30.0];
+            let offset = with_face_moved(&b, at, d);
+            let order = b.to_record().unwrap().1;
+            let face = b.face_at(&order, at, 1e-3).unwrap().expect("the wall");
+            let (none, up) = ([0.0; 3], [0.0, 0.0, 1.0]);
+            transform_face(&b, &order, face, [0.0, -d, 0.0], none, up, 0.0).unwrap();
+            is_right(&b, offset.volume(1e-10).unwrap());
+            has_the_corners_of(&b, &offset);
+        }
+    }
 }
 
 /// Where each corner of `b` lies.

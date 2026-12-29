@@ -1919,3 +1919,35 @@ fn unmark(b: &mut Brep) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// Two strips are one only where they lie in the same place: as large is not enough.
+    #[test]
+    fn strips_as_large_in_different_places_are_two() {
+        let k = &mut Kernel::default();
+        let mut cube = |x: f64, size: f64| {
+            let (at, up) = (Point3::new(x, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+            let mut made = block_on(k, at, up, size, NEW_PLACE).unwrap();
+            let volume = brep_volume_default(k, &mut made, VOLUME_ACCURACY).unwrap();
+            (made, volume)
+        };
+        let (mut one, volume) = cube(20.0, 2.0);
+        assert!((volume - 8.0).abs() < 1e-8, "{volume}");
+        let others = [
+            (cube(20.0, 2.0), true),
+            (cube(-20.0, 2.0), false),
+            (cube(20.000_001, 2.0), false),
+            (cube(20.0, 2.000_001), false),
+        ];
+        let k = &Kernel::default();
+        for (i, ((mut other, its), same)) in others.into_iter().enumerate() {
+            let found = is_the_same_strip(k, (&mut one, volume), (&mut other, its)).unwrap();
+            assert_eq!(found, same, "{i}");
+        }
+    }
+}
