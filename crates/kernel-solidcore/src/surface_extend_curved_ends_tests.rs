@@ -184,7 +184,7 @@ fn a_side_at_an_inside_corner_of_a_loft_extends() {
 fn assert_corner(out: &Body, at: Vec3) {
     let gap = |[x, y, z]: [f64; 3]| {
         let d = Vec3::new(x, y, z) - at;
-        d.dot(d).sqrt()
+        (d.x * d.x + d.y * d.y + d.z * d.z).sqrt()
     };
     let least = out.record().vertices.iter().map(|v| gap(v.point)).fold(f64::INFINITY, f64::min);
     assert!(least < 1e-4, "no corner at {at:?}: the nearest is {least} away");
