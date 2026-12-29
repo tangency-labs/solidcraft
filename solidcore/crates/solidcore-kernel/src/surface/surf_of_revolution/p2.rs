@@ -70,7 +70,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::LocationType;
 use crate::nurbs::b_spline_surface::{BSplineSurface, IsoCurveOptions, SurfParamType};
 use crate::surface::plane::p2::PlaneOwner;
-use crate::surface::surface::p1::SurfaceIntersectContext;
+use crate::surface::surface::p1::GeneralSearch;
 use crate::surface::surface::p2::{
     base_global_surface_intersect_into, Surface, SurfaceIntersection, SurfaceKind,
     B_SPLINE_SURFACE_TYPE,
@@ -1103,7 +1103,10 @@ impl SurfOfRevolution {
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            None,
+            GeneralSearch {
+                context: None,
+                runs: true,
+            },
         )
     }
 
@@ -1118,7 +1121,7 @@ impl SurfOfRevolution {
         use_surface_edges: [bool; 2],
         approx_tol_3d: Option<f64>,
         ang_tol_rad: Option<f64>,
-        context: Option<SurfaceIntersectContext<'_, O>>,
+        general: GeneralSearch<'_, O>,
     ) -> Result<SurfaceIntersection> {
         let mut out = SurfaceIntersection::default();
         self.global_surface_intersect_into(
@@ -1130,7 +1133,7 @@ impl SurfOfRevolution {
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            context,
+            general,
             &mut out,
         )?;
         Ok(out)
@@ -1151,7 +1154,7 @@ impl SurfOfRevolution {
         use_surface_edges: [bool; 2],
         approx_tol_3d: Option<f64>,
         ang_tol_rad: Option<f64>,
-        context: Option<SurfaceIntersectContext<'_, O>>,
+        general: GeneralSearch<'_, O>,
         out: &mut SurfaceIntersection,
     ) -> Result<()> {
         let mut need_nurb_intersection = true;
@@ -1227,7 +1230,7 @@ impl SurfOfRevolution {
                 use_surface_edges,
                 approx_tol_3d,
                 ang_tol_rad,
-                context,
+                general,
                 out,
             )?;
         }

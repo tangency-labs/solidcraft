@@ -117,7 +117,7 @@ use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BoundingBoxRequest};
 use crate::nurbs::knots::Side;
 use crate::surface::surf_of_revolution::SurfOfRevolution;
-use crate::surface::surface::p1::{evaluate_1st_derivatives, SurfaceIntersectContext};
+use crate::surface::surface::p1::{evaluate_1st_derivatives, GeneralSearch};
 use crate::surface::surface::p2::{
     base_global_surface_intersect_into, SurfaceIntersection, TsectCurveType,
 };
@@ -2060,7 +2060,7 @@ pub(crate) fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq
     use_surface_edges: [bool; 2],
     approx_tol_3d: Option<f64>,
     ang_tol_rad: Option<f64>,
-    context: Option<SurfaceIntersectContext<'_, O>>,
+    general: GeneralSearch<'_, O>,
     out: &mut SurfaceIntersection,
 ) -> Result<()> {
     // assume special case intersections will be complete
@@ -2189,7 +2189,7 @@ pub(crate) fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            context,
+            general,
             out,
         )?;
     }

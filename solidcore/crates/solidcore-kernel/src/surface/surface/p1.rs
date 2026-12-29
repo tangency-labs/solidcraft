@@ -1370,6 +1370,15 @@ pub struct SurfaceIntersectContext<'a, O: Copy + PartialEq> {
     pub handles: [Option<O>; 2],
 }
 
+/// The general intersector of a surface/surface intersection.
+pub(crate) struct GeneralSearch<'a, O: Copy + PartialEq> {
+    /// The caller's caches it runs through, where it has some.
+    pub(crate) context: Option<SurfaceIntersectContext<'a, O>>,
+    /// Whether it runs where no closed form gives the whole answer; otherwise the answer is empty
+    /// there ([`crate::surface::Surface::closed_form_intersect`]).
+    pub(crate) runs: bool,
+}
+
 // ---- bounding boxes -------------------------------------------------------------------
 
 /// The boxes [`Surface::calculate_bounding_box`] computes (those asked for).

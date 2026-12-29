@@ -309,7 +309,9 @@ use crate::surface::srf_in_volume::SrfInVolume;
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
 use crate::surface::surf_of_revolution::p3::intersect_revolved_into;
 use crate::surface::surf_of_revolution::{Revolved, SurfOfRevolution};
-use crate::surface::surface::p1::{StepSurface, SurfaceIntersectContext, SurfaceSolveContext};
+use crate::surface::surface::p1::{
+    GeneralSearch, StepSurface, SurfaceIntersectContext, SurfaceSolveContext,
+};
 use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
@@ -4887,7 +4889,81 @@ impl Surface {
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            None,
+            GeneralSearch {
+                context: None,
+                runs: true,
+            },
+        )
+    }
+
+    /// [`Surface::global_surface_intersect`] by the closed forms alone, for a caller that can use
+    /// only their curves (lines and conics). Where no closed form gives the whole answer the
+    /// general intersector would follow it in splines; here the answer is empty instead.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::global_surface_intersect`] outside the general intersector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn closed_form_intersect(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        other: &Self,
+        other_uv_domain: &Extent2d,
+        use_surface_edges: [bool; 2],
+        approx_tol_3d: Option<f64>,
+        ang_tol_rad: Option<f64>,
+    ) -> Result<SurfaceIntersection> {
+        self.global_surface_intersect_in::<crate::surface::surface::p4::NoObject>(
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            use_surface_edges,
+            approx_tol_3d,
+            ang_tol_rad,
+            GeneralSearch {
+                context: None,
+                runs: false,
+            },
+        )
+    }
+
+    /// [`Surface::closed_form_intersect`] through the caller's face-aware cache context, as
+    /// [`Surface::global_surface_intersect_with_context`]: two tori's circles are put in the
+    /// general intersection's order.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::closed_form_intersect`] and of the context's cache preparation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn closed_form_intersect_with_context<O: SolutionObject + Copy + PartialEq>(
+        &self,
+        k: &Kernel,
+        handles: [Option<O>; 2],
+        context: &mut dyn SurfaceSolveContext<O>,
+        uv_domain: &Extent2d,
+        other: &Self,
+        other_uv_domain: &Extent2d,
+        use_surface_edges: [bool; 2],
+        approx_tol_3d: Option<f64>,
+        ang_tol_rad: Option<f64>,
+    ) -> Result<SurfaceIntersection> {
+        self.global_surface_intersect_in(
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            use_surface_edges,
+            approx_tol_3d,
+            ang_tol_rad,
+            GeneralSearch {
+                context: Some(SurfaceIntersectContext {
+                    solver: context,
+                    handles,
+                }),
+                runs: false,
+            },
         )
     }
 
@@ -4921,10 +4997,13 @@ impl Surface {
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            Some(SurfaceIntersectContext {
-                solver: context,
-                handles,
-            }),
+            GeneralSearch {
+                context: Some(SurfaceIntersectContext {
+                    solver: context,
+                    handles,
+                }),
+                runs: true,
+            },
         )
     }
 
@@ -4938,7 +5017,7 @@ impl Surface {
         use_surface_edges: [bool; 2],
         approx_tol_3d: Option<f64>,
         ang_tol_rad: Option<f64>,
-        context: Option<SurfaceIntersectContext<'_, O>>,
+        general: GeneralSearch<'_, O>,
     ) -> Result<SurfaceIntersection> {
         let mut out = SurfaceIntersection::default();
         self.global_surface_intersect_into(
@@ -4949,7 +5028,7 @@ impl Surface {
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            context,
+            general,
             &mut out,
         )?;
         Ok(out)
@@ -4980,7 +5059,10 @@ impl Surface {
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            None::<SurfaceIntersectContext<'_, crate::surface::surface::p4::NoObject>>,
+            GeneralSearch::<crate::surface::surface::p4::NoObject> {
+                context: None,
+                runs: true,
+            },
             &mut out,
         );
         (out, status)
@@ -5011,10 +5093,13 @@ impl Surface {
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            Some(SurfaceIntersectContext {
-                solver: context,
-                handles,
-            }),
+            GeneralSearch {
+                context: Some(SurfaceIntersectContext {
+                    solver: context,
+                    handles,
+                }),
+                runs: true,
+            },
             &mut out,
         );
         (out, status)
@@ -5033,7 +5118,7 @@ impl Surface {
         use_surface_edges: [bool; 2],
         approx_tol_3d: Option<f64>,
         ang_tol_rad: Option<f64>,
-        context: Option<SurfaceIntersectContext<'_, O>>,
+        general: GeneralSearch<'_, O>,
         out: &mut SurfaceIntersection,
     ) -> Result<()> {
         use crate::surface::plane::spline_section::add_lost_crossings;
@@ -5045,7 +5130,7 @@ impl Surface {
             use_surface_edges,
             approx_tol_3d,
             ang_tol_rad,
-            context,
+            general,
             out,
         )?;
         // A spline wall that runs along a plane meets it in rulings. A crossing of the two that
@@ -5074,7 +5159,7 @@ impl Surface {
         use_surface_edges: [bool; 2],
         approx_tol_3d: Option<f64>,
         ang_tol_rad: Option<f64>,
-        context: Option<SurfaceIntersectContext<'_, O>>,
+        general: GeneralSearch<'_, O>,
         out: &mut SurfaceIntersection,
     ) -> Result<()> {
         // A two-row spline loft can have a plane section at a single parameter.
@@ -5190,7 +5275,7 @@ impl Surface {
                         use_surface_edges,
                         approx_tol_3d,
                         ang_tol_rad,
-                        context,
+                        general,
                         out,
                     )?;
                 }
@@ -5216,7 +5301,7 @@ impl Surface {
                 use_surface_edges,
                 approx_tol_3d,
                 ang_tol_rad,
-                context,
+                general,
                 out,
             ),
             // SmCone::GlobalSurfaceIntersect: its special cases, else the base
@@ -5240,7 +5325,7 @@ impl Surface {
                         req.use_surface_edges,
                         req.approx_tol_3d,
                         req.ang_tol_rad,
-                        context,
+                        general,
                         out,
                     )
                 },
@@ -5267,7 +5352,7 @@ impl Surface {
                         use_surface_edges,
                         approx_tol_3d,
                         ang_tol_rad,
-                        context,
+                        general,
                         out,
                     )
                 },
@@ -5297,6 +5382,11 @@ impl Surface {
                     && (out.curves_3d.len() > 1
                         || out.curve_types.contains(&TsectCurveType::Crossing))
                 {
+                    // (for the closed forms alone too: it settles which circles stay, in which order)
+                    let search = GeneralSearch {
+                        runs: true,
+                        ..general
+                    };
                     let mut general = SurfaceIntersection::default();
                     let found = base_global_surface_intersect_into(
                         k,
@@ -5307,7 +5397,7 @@ impl Surface {
                         use_surface_edges,
                         approx_tol_3d,
                         ang_tol_rad,
-                        context,
+                        search,
                         &mut general,
                     );
                     if native_failure(found)?.is_some() {
@@ -5333,7 +5423,7 @@ impl Surface {
                         use_surface_edges,
                         approx_tol_3d,
                         ang_tol_rad,
-                        context,
+                        general,
                         out,
                     )?;
                 }
@@ -5348,7 +5438,7 @@ impl Surface {
                 use_surface_edges,
                 approx_tol_3d,
                 ang_tol_rad,
-                context,
+                general,
                 out,
             ),
             // (its special cases append nothing before an error: the result replaces
@@ -5364,7 +5454,7 @@ impl Surface {
                     use_surface_edges,
                     approx_tol_3d,
                     ang_tol_rad,
-                    context,
+                    general,
                 )?;
                 Ok(())
             }
@@ -5383,7 +5473,7 @@ impl Surface {
                 use_surface_edges,
                 approx_tol_3d,
                 ang_tol_rad,
-                context,
+                general,
                 out,
             ),
         }
@@ -6838,7 +6928,8 @@ fn torus_special_cases_into(
 /// [`base_global_surface_intersect_in`] into `out`: `SmSurfaceIntersector::DoIntersection`
 /// resets the output arrays first, then sets them. Its only append before a later error
 /// (`GrazingBoxProcess`'s touching point, whose UV degenerate curves cannot fail for a
-/// corner inside the domains) is not reached, so on an error `out` is empty.
+/// corner inside the domains) is not reached, so on an error `out` is empty, as it is where
+/// `general` skips the search.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn base_global_surface_intersect_into<O: SolutionObject + Copy + PartialEq>(
     k: &Kernel,
@@ -6849,10 +6940,14 @@ pub(crate) fn base_global_surface_intersect_into<O: SolutionObject + Copy + Part
     use_surface_edges: [bool; 2],
     approx_tol_3d: Option<f64>,
     ang_tol_rad: Option<f64>,
-    context: Option<SurfaceIntersectContext<'_, O>>,
+    general: GeneralSearch<'_, O>,
     out: &mut SurfaceIntersection,
 ) -> Result<()> {
     *out = SurfaceIntersection::default();
+    if !general.runs {
+        return Ok(());
+    }
+    let context = general.context;
     *out = base_global_surface_intersect_in(
         k,
         this,
@@ -12311,6 +12406,96 @@ mod order_dependence_tests {
                 assert_eq!(got.curve_types, general.curve_types, "{what}");
             }
         }
+    }
+
+    /// Asked for the closed forms alone, two surfaces meet in the same curves as otherwise, or in
+    /// none where no closed form gives the whole answer: there the general intersector follows
+    /// them in splines, neither lines nor conics. Whichever surface comes first.
+    #[test]
+    fn the_closed_forms_alone_give_the_same_curves_or_none() {
+        let k = Kernel::default();
+        // about the line y = 2, z = 1, from x = -20 to 20
+        let across = || {
+            Surface::from(Cone::new_cylinder_bounded(
+                Point3::new(-20.0, 2.0, 1.0),
+                Vec3::Y,
+                Vec3::Z,
+                5.0,
+                0.0,
+                360.0,
+                40.0,
+                false,
+                false,
+                false,
+            ))
+        };
+        let plane = |normal: Vec3| {
+            let mut p = Plane::from_normal(Point3::new(0.0, 0.0, 1.0), normal);
+            p.adjust_step_uv_domain(&Extent2d::from_bounds(-30.0, -30.0, 30.0, 30.0))
+                .unwrap();
+            Surface::from(p)
+        };
+        let level = || plane(Vec3::Z);
+        let tilted = || plane(Vec3::new(0.6, 0.0, 0.8));
+        // a parabola's arc swept along z, from z = -20 to 20
+        let swept = || {
+            let pw = [(10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+                .map(|(x, y)| CPoint::from_point(Vec3::new(x, y, 0.0)));
+            let arc = NurbCurve::new(pw.to_vec(), 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let arc = Curve::from(BSplineCurve::from_nurb(arc, 3, false));
+            let mut s = SurfOfExtrusion::create_canonical(&k, arc, Vec3::Z).unwrap();
+            s.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, -20.0, 1.0, 20.0))
+                .unwrap();
+            Surface::from(s)
+        };
+        // (whether a closed form gives the whole answer)
+        let rows = [
+            ("plane/cylinder", tilted(), cylinder(&k, 10.0), true),
+            ("plane/sphere", tilted(), sphere(&k, 10.0), true),
+            ("plane/torus", level(), torus(&k), true),
+            ("cylinder/sphere", cylinder(&k, 8.0), sphere(&k, 10.0), true),
+            ("cylinder/torus", cylinder(&k, 10.0), torus(&k), true),
+            (
+                "torus/torus",
+                torus(&k),
+                torus_at(&k, &frame(4.0), 10.0, 2.0),
+                true,
+            ),
+            ("tilted plane/torus", tilted(), torus(&k), false),
+            ("across/cylinder", across(), cylinder(&k, 10.0), false),
+            ("across/cone", across(), cone(&k), false),
+            ("across/sphere", across(), sphere(&k, 10.0), false),
+            ("across/torus", across(), torus(&k), false),
+            ("across/extrusion", across(), swept(), false),
+        ];
+        let conic = |c: &Curve| matches!(c.kind(), CurveKind::Line(_) | CurveKind::Ellipse(_));
+        let mut failures = Vec::new();
+        for (what, a, b, closed) in &rows {
+            for (order, one, two) in [("as given", a, b), ("swapped", b, a)] {
+                let whole = one.natural_uv_domain_with_nurb(&k).unwrap();
+                let other = two.natural_uv_domain_with_nurb(&k).unwrap();
+                let edges = [false; 2];
+                let full = one
+                    .global_surface_intersect(&k, &whole, two, &other, edges, Some(1e-4), None)
+                    .unwrap();
+                let alone = one
+                    .closed_form_intersect(&k, &whole, two, &other, edges, Some(1e-4), None)
+                    .unwrap();
+                let as_wanted = if *closed {
+                    full.curves_3d.iter().all(conic) && format!("{alone:?}") == format!("{full:?}")
+                } else {
+                    !full.curves_3d.iter().any(conic) && alone.curves_3d.is_empty()
+                };
+                if full.curves_3d.is_empty() || !as_wanted {
+                    failures.push(format!(
+                        "{what}, {order}: {} curves, {} by the closed forms alone",
+                        full.curves_3d.len(),
+                        alone.curves_3d.len()
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// The circles of two tori about one axis come in the order the general intersector gives

@@ -2575,7 +2575,8 @@ fn mate_exact_pieces(
         if let (Some(search1), Some(search2)) = (search1, search2) {
             cut_plane_to(k, &mut analytic1, &search1)?;
             cut_plane_to(k, &mut analytic2, &search2)?;
-            let exact = analytic1.global_surface_intersect(
+            // (`exact_piece` takes only lines and conics, which no general intersection gives)
+            let exact = analytic1.closed_form_intersect(
                 k,
                 &search1,
                 &analytic2,
@@ -4112,6 +4113,9 @@ fn move_within(distance: f64, allowed: f64) -> bool {
 /// unless that curve fails its own validity check. The faces of the changed edges get
 /// their UV trim curves made again. Notifications go through `stores`.
 ///
+/// Not upstream (#44077): the surfaces are intersected by their closed forms alone. The general
+/// intersection, which marched the edge, gives no line or conic.
+///
 /// Not upstream (#16587):
 /// * the faces' cone and cylinder copies are intersected grown along their axes by the
 ///   edges' tolerance plus twice the intersection's approximation tolerance
@@ -4275,7 +4279,9 @@ fn exact_edge(
     let domain1 = s1.natural_uv_domain_with_nurb(k)?;
     let domain2 = s2.natural_uv_domain_with_nurb(k)?;
     // The surfaces' own intersection: none found (tangent surfaces) leaves the edge.
-    let exact = match s1.global_surface_intersect_with_context(
+    // (only by a closed form: `exact_piece` takes only lines and conics, and the general
+    // intersection, which marched the edge, gives neither)
+    let exact = match s1.closed_form_intersect_with_context(
         k,
         [
             Some(CacheObject::Surface(f0)),
@@ -14459,6 +14465,116 @@ mod tests {
         assert!(exact_piece(&k, &off_both, exact, tol, planes)
             .unwrap()
             .is_none());
+    }
+
+    /// The marched pieces of a cylinder across a wider one: neither a line nor a conic runs along
+    /// them, so they stay as they are, and the two aren't searched a second time (no start point
+    /// of a search is found). Those of a sphere about the wider one's axis become its two circles.
+    #[test]
+    fn marched_pieces_with_no_exact_curve_are_not_searched_for_again() {
+        use crate::primitive::api_primitives as ap;
+        use crate::surface::surface::p2::base_global_surface_intersect;
+        let k = Kernel::default();
+        let wide = || {
+            let foot = Point3::new(0.0, 0.0, -20.0);
+            Surface::from(ap::create_cylinder_surface(&k, foot, 10.0, 40.0).unwrap())
+        };
+        let across = || {
+            Surface::from(crate::surface::cone::Cone::new_cylinder_bounded(
+                Point3::new(-20.0, 2.0, 1.0),
+                Vec3::Y,
+                Vec3::Z,
+                5.0,
+                0.0,
+                360.0,
+                40.0,
+                false,
+                false,
+                false,
+            ))
+        };
+        let ball = || {
+            let frame = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+            let ball = crate::surface::sphere::Sphere::create_canonical(&k, &frame, 12.0);
+            Surface::from(ball.unwrap())
+        };
+        let starts = || k.work_counters.ssi_starts_solved() + k.work_counters.ssi_starts_skipped();
+        let (ssi_tol, tol) = (1e-4, 1e-3);
+        for (other, exact) in [(across(), false), (ball(), true)] {
+            let wall = wide();
+            let domains = [&wall, &other].map(|s| s.natural_uv_domain_with_nurb(&k).unwrap());
+            let mut ssi = base_global_surface_intersect(
+                &k,
+                &wall,
+                &domains[0],
+                &other,
+                &domains[1],
+                [true, true],
+                Some(ssi_tol),
+                Some(20.0_f64.to_radians()),
+            )
+            .unwrap();
+            assert!(!ssi.curves_3d.is_empty() && !ssi.curves_3d.iter().any(is_exact_kind));
+            let (marched, searched) = (format!("{:?}", ssi.curves_3d), starts());
+            assert!(exact || searched > 0);
+            mate_exact_pieces(
+                &k,
+                &mut ssi,
+                [&wall, &other],
+                [&domains[0], &domains[1]],
+                ssi_tol,
+                [Some(wide()), Some(if exact { ball() } else { across() })],
+                tol,
+                0.5_f64.to_radians(),
+            )
+            .unwrap();
+            assert_eq!(starts(), searched);
+            if exact {
+                assert!(ssi.curves_3d.iter().all(is_exact_kind));
+            } else {
+                assert_eq!(format!("{:?}", ssi.curves_3d), marched);
+            }
+        }
+    }
+
+    /// The edges where a bar runs through a wider one across it lie on two cylinders whose
+    /// meeting is no line or conic: made exact, the body keeps them as they are, and the two
+    /// aren't searched a second time (no start point of a search is found).
+    #[test]
+    fn edges_with_no_exact_curve_stay_without_another_search() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::offset::offset_executive::attributes;
+        use crate::primitive::api_primitives as ap;
+        let mut k = Kernel::default();
+        let wide = ap::create_cylinder(&mut k, Point3::new(0.0, 0.0, -20.0), 10.0, 40.0).unwrap();
+        // about the line y = 2, z = 1, from x = -20 to 20
+        let frame = Axis2Placement::new(Point3::new(-20.0, 2.0, 1.0), Vec3::Y, Vec3::Z);
+        let across = ap::create_cylinder_on(&mut k, &frame, 5.0, 40.0).unwrap();
+        let mut b = boolean_union(&mut k, wide, across).unwrap();
+        b.refresh_cached_topology();
+        let curves = |b: &Brep| -> Vec<String> {
+            let edges = b.edge_list().iter().map(|&e| b.edge(e).unwrap());
+            edges.map(|e| format!("{:?}", e.curve)).collect()
+        };
+        let marched = b.edge_list().iter().filter(|&&e| {
+            let curve = b.edge(e).unwrap().curve.as_ref().unwrap();
+            !curve.is_analytic()
+        });
+        assert!(marched.count() > 0);
+        let starts =
+            |k: &Kernel| k.work_counters.ssi_starts_solved() + k.work_counters.ssi_starts_skipped();
+        let (was, searched) = (curves(&b), starts(&k));
+        assert!(searched > 0);
+        let mut records = attributes::simple_records(&b);
+        let mut store = crate::geom::attribute::AttributeStore::default();
+        let mut stores = NotificationStores {
+            records: &mut records,
+            attributes: &mut store,
+            key_of: &attributes::result_key,
+        };
+        make_edges_on_analytics_exact(&mut k, &mut b, &mut stores).unwrap();
+        assert_eq!(starts(&k), searched);
+        assert_eq!(curves(&b), was);
     }
 
     /// The pieces of one cubic split apart and joined back again: the joint knot (full
