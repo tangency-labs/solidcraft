@@ -24,6 +24,10 @@ The family and edition travel with each record; conversion is never automatic.
 - One tolerance compartment: width, diameter or spherical diameter, a value in
   millimetres, optional maximum/least material modifier and optional projected
   height. No arbitrary symbol strings or mutually conflicting material modifiers.
+- A text beside the tolerance value (`tolerance_text`, on a drawing's frames), such as
+  `TBD`: up to 24 characters the lettering has, right after the number. It is words,
+  not grammar: nothing here reads it, and the rest of the frame is checked as before. It
+  can't start with a digit, a point or a dash, which would read as part of the number.
 - A surface or derived feature of size is explicitly recorded. Roundness,
   cylindricity, profiles and runout control surfaces in this subset. Position,
   concentricity/coaxiality and symmetry control derived size features here.
@@ -128,7 +132,8 @@ to the deferred leader/attachment layer.
 
 All geometry is original code: lines, analytic circular arcs and filled runout
 arrowheads, plus a small original single-stroke alphabet for values, decimal point,
-comma, narrow space (U+202F) and datum letters. Characteristic and modifier Unicode characters are transcriptions only;
+comma, narrow space (U+202F), datum letters and the text beside a tolerance (which also
+has a space and `- / ( ) *`). Characteristic and modifier Unicode characters are transcriptions only;
 no font glyph is used to draw a symbol. No standard's figures, fonts, text or
 commercial CAD assets/code were copied.
 

@@ -169,6 +169,10 @@ pub struct FrameAddParams {
     pub at: [f64; 2],
     pub characteristic: CharacteristicParam,
     pub tolerance_mm: f64,
+    /// Words or a mark right after the number, such as TBD: at most 24 capital letters, digits,
+    /// spaces and . , - / ( ) *, not starting with a digit. The standard's checks don't read it.
+    #[serde(default)]
+    pub tolerance_text: Option<String>,
     /// A diameter (⌀) zone.
     #[serde(default)]
     pub diameter: bool,
@@ -194,6 +198,8 @@ pub struct FrameSet {
     pub at: Option<[f64; 2]>,
     pub characteristic: Option<CharacteristicParam>,
     pub tolerance_mm: Option<f64>,
+    /// Words or a mark right after the number, or "" to take them away.
+    pub tolerance_text: Option<String>,
     pub diameter: Option<bool>,
     pub material: Option<MaterialParam>,
     /// A height, or 0 to take the projected zone away.

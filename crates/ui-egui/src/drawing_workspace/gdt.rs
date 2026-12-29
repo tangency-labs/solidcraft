@@ -88,6 +88,8 @@ pub struct Draft {
     moving: bool,
     pub(crate) characteristic: Characteristic,
     tolerance: String,
+    /// Words or a mark beside the tolerance, on a drawing: empty for none.
+    tolerance_text: String,
     diameter: bool,
     material: Option<MaterialModifier>,
     projected: String,
@@ -115,6 +117,7 @@ impl Draft {
             moving: false,
             characteristic: Characteristic::Flatness,
             tolerance: "0.1".into(),
+            tolerance_text: String::new(),
             diameter: false,
             material: None,
             projected: String::new(),
@@ -204,6 +207,7 @@ impl Draft {
             characteristic: self.characteristic,
             feature: self.feature_for(self.characteristic),
             zone: Zone { value_mm: value, shape, material: self.material, projected_height_mm: projected },
+            tolerance_text: self.tolerance_text.trim().to_owned(),
             datums,
         };
         frame.validate().map_err(|e| reason(e.0))?;
@@ -224,6 +228,7 @@ fn reason(why: &str) -> String {
         "a diameter zone is not supported for this feature and characteristic" => "ui.drawing_gdt.why_no_diameter",
         "an in-frame projected height is supported only for ASME position" => "ui.drawing_gdt.why_projected",
         "the supported ISO concentricity/coaxiality indication uses a diameter zone" => "ui.drawing_gdt.why_concentricity_diameter",
+        gdt::TOLERANCE_TEXT_RULE => "ui.drawing_gdt.why_tolerance_text",
         _ if why.starts_with("a material modifier is supported only") => "ui.drawing_gdt.why_material",
         _ => return crate::i18n::tr_diagnostic(why),
     };
@@ -373,6 +378,7 @@ pub(super) fn start(app: &mut SolveApp, kind: Kind, editing: Option<u64>) {
                 draft.view = Some(f.view);
                 draft.at = Some(f.at);
                 draft.set_frame(f.characteristic, &f.zone, &f.datums);
+                draft.tolerance_text = f.tolerance_text.clone();
                 f.controls.clone()
             }),
             Kind::Datum => d.datum_feature(id).map(|x| {
@@ -776,6 +782,15 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
             }
         });
     });
+    // The lettering is capitals only, so what is typed becomes capitals.
+    if !given.on_model
+        && ui_kit::row(ui, tr!("ui.drawing_gdt.tolerance_text"), |ui| {
+            ui_kit::text_field(ui, &mut draft.tolerance_text, tr!("ui.drawing_gdt.tolerance_text_hint")).0
+        })
+    {
+        draft.tolerance_text.make_ascii_uppercase();
+        draft.refused = None;
+    }
     let response = ui.add_enabled_ui(open.diameter.is_none(), |ui| ui_kit::checkbox(ui, tr!("ui.drawing_gdt.diameter"), &mut draft.diameter)).inner;
     if let Some(why) = &open.diameter {
         response.backing_on_disabled_hover_text(reason(why));
@@ -1020,6 +1035,7 @@ fn commit(app: &mut SolveApp, standard: Standard) -> bool {
             let Ok(frame) = draft.frame(standard) else { return false };
             let mut fields = frame_values(&frame);
             fields["at"] = json!(at);
+            fields["tolerance_text"] = json!(frame.tolerance_text);
             match draft.editing {
                 Some(id) => {
                     let mut set = fields;
@@ -1134,6 +1150,39 @@ mod tests {
         }
         draft.round = false;
         assert!(draft.frame(Standard::AsmeY14_5_2018).is_err(), "position on a line that is no rim");
+    }
+
+    /// #30321: the panel adds, reopens and takes away the text beside a tolerance.
+    #[test]
+    fn the_panel_keeps_the_text_beside_a_tolerance() {
+        crate::i18n::install();
+        let mut session = solidcraft_engine_app::session();
+        let mut run = |command: &str, params: Value| session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        run("solid.box", json!({"length": 40, "width": 30, "height": 5}));
+        run("drawing.create", json!({}));
+        let view = run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "2:1"}))["view"].clone();
+        let view = ids::decode(view.as_str().unwrap()).unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        let standard = standard_of(&app);
+        start(&mut app, Kind::Frame, None);
+        let draft = app.drawing_workspace.gdt.as_mut().unwrap();
+        draft.picked = Some(Picked { view, controls: json!({"edge": [20, 0, 5]}), feature: Feature::Surface, round: false, end: None });
+        (draft.view, draft.at) = (Some(view), Some([0.0, 40.0]));
+        draft.tolerance_text = "5".into();
+        let why = draft.problem(standard).unwrap();
+        assert_eq!(why, tr!("ui.drawing_gdt.why_tolerance_text"));
+        draft.tolerance_text = "TBD ".into();
+        assert_eq!(draft.problem(standard), None);
+        assert!(commit(&mut app, standard));
+        let saved = |app: &SolveApp| app.session.drawing("test").unwrap().feature_frames.iter().map(|f| (f.id, f.tolerance_text.clone())).collect::<Vec<_>>();
+        let [(id, text)] = saved(&app).try_into().unwrap();
+        assert_eq!(text, "TBD");
+        start(&mut app, Kind::Frame, Some(id));
+        let draft = app.drawing_workspace.gdt.as_mut().unwrap();
+        assert_eq!(draft.tolerance_text, "TBD");
+        draft.tolerance_text.clear();
+        assert!(commit(&mut app, standard));
+        assert_eq!(saved(&app), [(id, String::new())]);
     }
 
     /// #35507: the editor reopens a frame on a hole's axis as one, a frame on its rim's surface as a
