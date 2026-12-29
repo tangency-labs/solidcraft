@@ -739,6 +739,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
     refused("stitch")
 }
 
+/// A copy of what the Stitch command sewed, as a pattern of it makes.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_copy(_bodies: &[&Body], _tol: f64, _stays_surface: bool, _one_way: bool) -> Result<Body> {
+    refused("stitch")
+}
+
 /// Sew for the explicit Sew command, its sheets facing one way across a seam.
 ///
 /// # Errors

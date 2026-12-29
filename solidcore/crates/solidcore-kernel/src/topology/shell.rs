@@ -1992,6 +1992,26 @@ fn limit_crossing<O>(
         .any(|s| s.limit_root)
 }
 
+/// Where a ray of [`is_inner_shell_of`] crosses a face between two shells.
+struct RayFaceHit {
+    t: f64,
+    face: crate::FaceId,
+    up_shell: Option<ShellId>,
+    down_shell: Option<ShellId>,
+    tolerance: f64,
+}
+
+impl RayFaceHit {
+    /// Whether the two faces have no shell in common.
+    fn disjoint(&self, other: &Self) -> bool {
+        let shares = |x: Option<ShellId>, y: Option<ShellId>| x.is_some() && x == y;
+        !(shares(self.up_shell, other.up_shell)
+            || shares(self.up_shell, other.down_shell)
+            || shares(self.down_shell, other.up_shell)
+            || shares(self.down_shell, other.down_shell))
+    }
+}
+
 /// (Not upstream, SolidCraft#39525) Whether `start`, a point of face `f`, stands on a sliver:
 /// another face crosses the line through it along `direction` within
 /// [`NEAR_START`](crate::topology::topology_traverser::NEAR_START) tolerances of `f`, on either
@@ -2030,29 +2050,12 @@ fn starts_on_sliver(
         .any(|o| matches!(o, CacheObject::Face(other) | CacheObject::Surface(other) if other != f)))
 }
 
-/// When a ray crosses two faces of disjoint shells whose separation along the ray exceeds
-/// both faces' individual tolerances (`gap > max(tol_a, tol_b)` and `> 4 * tol`, so neither
-/// face's tolerance band reaches the other face) yet lies within the sum of their tolerances
-/// (`gap <= (tol_a + tol_b) * (1 + 1e-6)`), returns per-face caps (`0.25 * gap`) for only
-/// those qualifying faces so `CurveClassification` keeps both shell crossings distinct rather
-/// than merging them into one and losing the outer crossing.
-///
-/// Gaps where either face's band reaches the other face (`<= max(tol_a, tol_b)`), same-shell
-/// pairs, normal separations above the combined tolerances, and unrelated faces elsewhere on
-/// the same ray keep their stored face tolerances unchanged.
-fn thin_shell_face_tol_caps(
+/// The faces among a ray's `solutions` that have another shell on each side.
+fn ray_face_hits(
     b: &Brep,
     solutions: &[crate::geom::solution_array::Solution<crate::topology::brep_cache::CacheObject>],
-    tol: f64,
-) -> Result<Vec<(crate::FaceId, f64)>> {
+) -> Result<Vec<RayFaceHit>> {
     use crate::topology::brep_cache::CacheObject;
-    struct RayFaceHit {
-        t: f64,
-        face: crate::FaceId,
-        up_shell: Option<ShellId>,
-        down_shell: Option<ShellId>,
-        tolerance: f64,
-    }
     let mut hits: Vec<RayFaceHit> = Vec::new();
     for sol in solutions {
         let Some(CacheObject::Face(face) | CacheObject::Surface(face)) =
@@ -2082,13 +2085,149 @@ fn thin_shell_face_tol_caps(
             tolerance: face_rec.tolerance,
         });
     }
-    let disjoint = |a: &RayFaceHit, b: &RayFaceHit| {
-        let shares = |x: Option<ShellId>, y: Option<ShellId>| x.is_some() && x == y;
-        !(shares(a.up_shell, b.up_shell)
-            || shares(a.up_shell, b.down_shell)
-            || shares(a.down_shell, b.up_shell)
-            || shares(a.down_shell, b.down_shell))
+    Ok(hits)
+}
+
+/// (Not upstream) The shells a ray leaves and enters, face by face, where it passes two walls
+/// that lie on each other: solids that touch, as sewn from one file (#39035). The curve's
+/// classification keeps one point for both walls, so one crossing would be lost and the solid
+/// beyond would seem to hold the shell. `None` where the ray meets no such walls.
+///
+/// The order of two crossings at one place can't be read from their parameters, but a ray passes
+/// from region to region: it starts in `region`, and each face it crosses next has that region on
+/// its near side. Where not exactly one face does, the list is empty: the ray decides nothing.
+/// A ray that starts on the face `own` may also start on a wall that lies on it. Of those, only
+/// one with `region` on a side is ahead of the ray, as the wall of a cavity a solid stands
+/// against; the others are behind it.
+fn crossings_at_touching_walls(
+    k: &Kernel,
+    b: &Brep,
+    hits: Vec<RayFaceHit>,
+    own: Option<crate::FaceId>,
+    region: Option<RegionId>,
+    tol: f64,
+) -> Result<Option<Vec<[Option<ShellId>; 2]>>> {
+    let at_one_place = |x: &RayFaceHit, y: &RayFaceHit| {
+        (y.t - x.t).abs() <= x.tolerance.max(y.tolerance).max(4.0 * tol)
     };
+    let region_of = |s: Option<ShellId>| -> Result<Option<RegionId>> {
+        s.map_or(Ok(None), |s| Ok(b.shell(s)?.region))
+    };
+    let mut starts_at_wall = false;
+    let mut ahead = Vec::new();
+    for hit in hits {
+        if hit.t <= hit.tolerance.max(4.0 * tol) {
+            let bounds =
+                (region_of(hit.up_shell)? == region) != (region_of(hit.down_shell)? == region);
+            if Some(hit.face) == own || !bounds {
+                continue;
+            }
+            starts_at_wall = true;
+        }
+        ahead.push(hit);
+    }
+    let mut hits = ahead;
+    hits.sort_by(|x, y| x.t.total_cmp(&y.t));
+    let touch = starts_at_wall
+        || hits.iter().enumerate().any(|(i, x)| {
+            hits.iter()
+                .skip(i + 1)
+                .take_while(|y| at_one_place(x, y))
+                .any(|y| x.face != y.face && x.disjoint(y))
+        });
+    if !touch {
+        return Ok(None);
+    }
+    let mut now = region;
+    let mut crossings = Vec::new();
+    // Sorted along the ray, so the hits before `done` are all crossed, and only those at one place
+    // with the first after it are looked at.
+    let mut crossed = vec![false; hits.len()];
+    let mut done = 0;
+    while let Some(first) = hits.get(done) {
+        if crossed.get(done).is_none_or(|&c| c) {
+            done += 1;
+            continue;
+        }
+        k.check_cancelled("is_inner_shell_of")?;
+        let mut next = None;
+        for (i, hit) in hits.iter().enumerate().skip(done) {
+            if !at_one_place(first, hit) {
+                break;
+            }
+            if crossed.get(i).is_none_or(|&c| c) {
+                continue;
+            }
+            let (up, down) = (region_of(hit.up_shell)?, region_of(hit.down_shell)?);
+            let (from, to, beyond) = if up == now {
+                (hit.up_shell, hit.down_shell, down)
+            } else {
+                (hit.down_shell, hit.up_shell, up)
+            };
+            if (up == now) == (down == now) {
+                continue; // not a wall of this region, or this region on both sides
+            }
+            if next.replace((i, [from, to], beyond)).is_some() {
+                return Ok(Some(Vec::new()));
+            }
+        }
+        let Some((i, crossing, beyond)) = next else {
+            return Ok(Some(Vec::new()));
+        };
+        if let Some(c) = crossed.get_mut(i) {
+            *c = true;
+        }
+        crossings.push(crossing);
+        now = beyond;
+    }
+    Ok(Some(crossings))
+}
+
+/// Puts a crossing's shells on the stack of those not left again.
+fn cross_shells(stack: &mut Vec<Option<ShellId>>, ordered: [Option<ShellId>; 2]) {
+    for s in ordered {
+        if stack.last().is_some_and(|last| *last == s) {
+            // this is a balanced intersection - remove the last stack member
+            stack.pop();
+        } else {
+            // this is an unbalanced intersection - add it to the stack
+            stack.push(s);
+        }
+    }
+}
+
+/// The answer of [`is_inner_shell_of`] from the shells its ray crossed without coming back.
+fn inner_by_stack(stack: &[Option<ShellId>], outer: Option<ShellId>) -> i32 {
+    let inner = match (stack.first(), outer) {
+        // an inner shell of the infinite region, which is what no outer shell asks for
+        (None, outer) => outer.is_none(),
+        (Some(_), None) => false,
+        // the first shell left for good is the one round this one
+        (Some(first), Some(outer)) => *first == Some(outer),
+    };
+    if inner {
+        SM_TRUE
+    } else {
+        SM_FALSE
+    }
+}
+
+/// When a ray crosses two faces of disjoint shells whose separation along the ray exceeds
+/// both faces' individual tolerances (`gap > max(tol_a, tol_b)` and `> 4 * tol`, so neither
+/// face's tolerance band reaches the other face) yet lies within the sum of their tolerances
+/// (`gap <= (tol_a + tol_b) * (1 + 1e-6)`), returns per-face caps (`0.25 * gap`) for only
+/// those qualifying faces so `CurveClassification` keeps both shell crossings distinct rather
+/// than merging them into one and losing the outer crossing.
+///
+/// Gaps where either face's band reaches the other face (`<= max(tol_a, tol_b)`), same-shell
+/// pairs, normal separations above the combined tolerances, and unrelated faces elsewhere on
+/// the same ray keep their stored face tolerances unchanged.
+fn thin_shell_face_tol_caps(
+    b: &Brep,
+    solutions: &[crate::geom::solution_array::Solution<crate::topology::brep_cache::CacheObject>],
+    tol: f64,
+) -> Result<Vec<(crate::FaceId, f64)>> {
+    let hits = ray_face_hits(b, solutions)?;
     let min_resolved = 4.0 * tol;
     let mut caps: Vec<(crate::FaceId, f64)> = Vec::new();
     let mut record = |face: crate::FaceId, cap: f64| {
@@ -2100,7 +2239,7 @@ fn thin_shell_face_tol_caps(
     };
     for (i, a) in hits.iter().enumerate() {
         for b in hits.get(i + 1..).unwrap_or(&[]) {
-            if a.face == b.face || !disjoint(a, b) {
+            if a.face == b.face || !a.disjoint(b) {
                 continue;
             }
             let gap = (b.t - a.t).abs();
@@ -2489,6 +2628,28 @@ fn is_inner_shell_of_holding(
                 continue;
             }
 
+            // (not upstream) walls that lie on each other: the classification would keep one.
+            // Such a ray answers also from a sliver: its crossings fit from region to region,
+            // which they don't where one is missed or counted twice.
+            if let Some(crossings) = crossings_at_touching_walls(
+                k,
+                b,
+                ray_face_hits(b, solutions.as_slice())?,
+                source,
+                b.shell(id)?.region,
+                tol,
+            )? {
+                if crossings.is_empty() {
+                    found_solution = false;
+                    continue;
+                }
+                let mut stack = Vec::new();
+                for crossing in crossings {
+                    cross_shells(&mut stack, crossing);
+                }
+                return Ok(inner_by_stack(&stack, outer));
+            }
+
             // load solution into a CurveClassification
             let line_handle = CacheObject::Other(crate::geom::object::ObjectRef {
                 type_code: Line::TYPE,
@@ -2587,27 +2748,10 @@ fn is_inner_shell_of_holding(
                     [down_shell, up_shell]
                 };
 
-                // parse the ordered shells into the shell stack
-                for s in ordered {
-                    if shell_stack.last().is_some_and(|last| *last == s) {
-                        // this is a balanced intersection - remove the last stack member
-                        shell_stack.pop();
-                    } else {
-                        // this is an unbalanced intersection - add it to the stack
-                        shell_stack.push(s);
-                    }
-                }
+                cross_shells(&mut shell_stack, ordered);
             }
 
-            // the stack picks the return value: empty, this is an inner shell of the infinite
-            // region; when pOptOuterShell == sShellStack[0] then this was an inner shell of the
-            // given outer shell
-            let inside = match (shell_stack.first(), outer) {
-                (None, outer) => outer.is_none(),
-                (Some(first), Some(outer)) => *first == Some(outer),
-                (Some(_), None) => false,
-            };
-            let answer = if inside { SM_TRUE } else { SM_FALSE };
+            let answer = inner_by_stack(&shell_stack, outer);
             if let Some(f) = source {
                 if starts_on_sliver(k, b, &rays.query, f, line_pnt, line_vec, tol)? {
                     *doubtful = doubtful.or(Some(answer));

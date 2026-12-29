@@ -258,6 +258,19 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
 }
 
+/// A copy of what the Stitch command sewed, as a pattern of it makes
+/// ([`adapter::surfaces::stitch_copy`]).
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_copy(bodies: &[&Body], tol: f64, stays_surface: bool, one_way: bool) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    // Not asked of another kernel, as the Stitch itself is not: its stitch promises nothing of solids
+    // that touch.
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_copy(bodies, tol, stays_surface, one_way))
+}
+
 /// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
 ///
 /// # Errors

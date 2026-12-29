@@ -38927,15 +38927,11 @@ fn replay_planned(
                 let refs: Vec<&kernel::Body> = std::iter::once(&mb.body).chain(copies.iter().map(|c| &c.body)).collect();
                 let names: Vec<crate::BodyName> = std::iter::once(crate::BodyName(name.clone())).chain(others.iter().cloned()).collect();
                 let surfaces: Vec<bool> = std::iter::once(&mb).chain(&sewn_in).map(ModelBody::is_surface).collect();
-                // A copy kept a surface is sewn by solidcore, as the Stitch's own result is (another
-                // kernel's stitch has no closed surface to keep: it makes the solid). Its sheets
-                // face one way across a seam where the Stitch's own do.
-                let made =
-                    surface::stitched(&names, &refs, stays_surface.then_some(&surfaces), tol, |bodies| match (*stays_surface, *faces_one_way) {
-                        (true, one_way) => kernel::stitch_as_surface(bodies, tol, false, one_way),
-                        (false, true) => kernel::stitch_sheets(bodies, tol),
-                        (false, false) => kernel::stitch(bodies, tol),
-                    })?;
+                // A copy is sewn by solidcore, as the Stitch's own result is. Its sheets face one way
+                // across a seam where the Stitch's own do.
+                let made = surface::stitched(&names, &refs, stays_surface.then_some(&surfaces), tol, |bodies| {
+                    kernel::stitch_copy(bodies, tol, *stays_surface, *faces_one_way)
+                })?;
                 let distance = kernel::stitch_distance(&refs, tol);
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();

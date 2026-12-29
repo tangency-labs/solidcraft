@@ -89,7 +89,7 @@ use solidcore_ops::blend::{
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
-use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
+use solidcore_ops::stitch::{merge_faces, stitch, stitch_as_surface, stitch_copy, stitch_imported};
 use solidcore_ops::sweep::{
     extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
     DraftCorner, Ends, LoftOptions, SweepFrame,
@@ -134,6 +134,8 @@ const PORTED: &[&str] = &[
     "fillet_variable",
     "chamfer_sides",
     "stitch",
+    "stitch_copy",
+    "stitch_as_surface",
     "split_body_by_sheet",
     "split_body",
     "merge_faces",
@@ -1226,20 +1228,22 @@ fn call_with_copy(
             })?;
             made(merge_faces(body, &order, &keep))
         }
-        "stitch" => {
+        "stitch" | "stitch_copy" | "stitch_as_surface" => {
             let s = copy_for_edit(&first()?)?;
             let t = p["tolerance"].as_f64().ok_or_else(|| bad("tolerance"))?;
             let body = Arc::try_unwrap(s.body)
                 .map_err(|_| Stop::Fail("copy before stitch: the copy is shared".to_owned()))?;
             // a file import's sewing, whose very long edges are held to their trims another way
-            let imported = match &p["imported"] {
-                Value::Null => false,
-                given => given.as_bool().ok_or_else(|| bad("imported"))?,
+            let given = |key: &str| match &p[key] {
+                Value::Null => Ok(false),
+                given => given.as_bool().ok_or_else(|| bad(key)),
             };
-            let sewn = if imported {
-                stitch_imported(body, t)
-            } else {
-                stitch(body, t)
+            let (imported, sheets) = (given("imported")?, given("sheets")?);
+            let sewn = match op {
+                "stitch_copy" => stitch_copy(body, t, sheets),
+                "stitch_as_surface" => stitch_as_surface(body, t, given("requested")?, sheets),
+                _ if imported => stitch_imported(body, t),
+                _ => stitch(body, t),
             };
             // whether the result closed into a solid is not traced: the body is the output
             made(sewn.map(|(b, _closed)| b))

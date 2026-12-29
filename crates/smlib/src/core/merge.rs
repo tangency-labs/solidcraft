@@ -36,6 +36,17 @@ pub(crate) fn stitch_at_requested_tolerance(body: &Body, tolerance: f64) -> Resu
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance)
 }
 
+/// [`stitch`] for a copy of what [`stitch_at_requested_tolerance`] sewed
+/// ([`solidcore_ops::stitch::stitch_copy`]).
+pub(crate) fn stitch_copy(body: &Body, tolerance: f64, sheets: bool) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_copy(body, tolerance, sheets))
+}
+
+/// The sewing of a result kept a surface ([`solidcore_ops::stitch::stitch_as_surface`]).
+pub(crate) fn stitch_as_surface(body: &Body, tolerance: f64, requested: bool, sheets: bool) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_as_surface(body, tolerance, requested, sheets))
+}
+
 /// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
 pub(crate) fn stitch_sheets_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets_at_requested_tolerance)
@@ -52,8 +63,13 @@ pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_imported)
 }
 
+/// Where a solid of the sewn `body` cuts into another ([`solidcore_ops::stitch::solids_that_cross`]).
+pub(crate) fn solids_that_cross(body: &Body) -> Result<Option<[f64; 3]>> {
+    ops_as("stitch::solids_that_cross", &[("brep", body)], super::blend::refused, || solidcore_ops::stitch::solids_that_cross(body))
+}
+
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.
-fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
+fn stitch_by(body: &Body, tolerance: f64, sew: impl Fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
         return Err(Error::Argument);
     }
