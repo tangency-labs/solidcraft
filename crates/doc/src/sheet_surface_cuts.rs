@@ -4185,6 +4185,51 @@ mod tests {
         Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() }
     }
 
+    /// A panel 20 x 10 x 2 cut back to x = 16, beside a neighbour (y 10 to 20) of the same body. Where
+    /// the neighbour ended at x = 16 already, the new wall and its end are one face, and that face is
+    /// the panel's cut wall. Where it ended at x = 18, it was cut too, and the wall is not the panel's.
+    #[test]
+    fn a_cut_wall_that_merges_with_a_neighbours_end_is_the_panels() {
+        use solidcraft_feature_sheet_metal::{Development, Query, Rigid2, Rigid3};
+        use solidcraft_kernel::{BoolOp, FaceSurface, boolean, box_solid, face_surface};
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 1.0,
+            gap: 0.1,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 0.0,
+            relief_width: 0.0,
+            relief_depth: 0.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let region = polygon(&[(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)]);
+        let sheet = crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region.clone(), &[], 1).unwrap().0;
+        assert_eq!(sheet.sheet.panels.len(), 1);
+        let flat = Development { placements: vec![Some(Rigid2::IDENTITY)], ..Development::default() };
+        let block = |y0: f64, x1: f64, y1: f64| box_solid(Vec3::new(0.0, y0, 0.0), Vec3::new(x1, y1, 2.0)).unwrap();
+        let now = block(0.0, 16.0, 20.0);
+        let wall = (0..now.face_count()).find(|f| matches!(face_surface(&now, *f), Some(FaceSurface::Plane { normal, .. }) if normal.vec().x > 0.5));
+        let is_panels = |neighbour: f64| {
+            let was = boolean(&block(0.0, 20.0, 10.0), &block(10.0, neighbour, 20.0), BoolOp::Union).unwrap().unwrap();
+            super::coplanar_flat_panel_wall(
+                &sheet,
+                &flat,
+                &[Some(Rigid3::IDENTITY)],
+                &[(super::Piece::Panel(0), region.clone())],
+                (&was, &Query::of(&was)),
+                (&now, &Query::of(&now)),
+                &[wall.unwrap()],
+                &std::collections::BTreeSet::from([0]),
+                2.0,
+                1e-6,
+                1e-3,
+            )
+        };
+        assert!(is_panels(16.0));
+        assert!(!is_panels(18.0));
+    }
+
     /// Lines: along the edge, across it, touching it at a corner, or round it whole, a region
     /// reaches it; 0.01 short of it, it does not.
     #[test]
