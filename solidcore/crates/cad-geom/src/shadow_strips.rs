@@ -12,9 +12,13 @@
 //! comparison each. No grid of samples, so nothing is too narrow to be found. A wall is walked
 //! from end to end just off its surface instead.
 //!
+//! Planes and cylinders are measured as they are. [`triangles`] and [`patches`] turn any other
+//! surface into flat pieces first.
+//!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
 mod grid;
+mod pieces;
 mod seen;
 mod strips;
 mod walls;
@@ -25,6 +29,7 @@ use std::ops::Range;
 use cad_values::Vec3;
 
 use self::grid::{Grid, Rect};
+pub use self::pieces::{Corner, Reading, Trimmed, patches, triangles};
 use self::seen::Seen;
 use self::strips::{Covered, covered};
 use self::walls::{footprint, is_wall, stuck};
@@ -96,6 +101,14 @@ pub enum Shape {
         /// where it points towards it (a hole).
         outward: f64,
     },
+    /// A flat piece of a curved face, all its corners in one plane.
+    Piece {
+        /// The normal of the piece itself, out of the material.
+        normal: Vec3,
+        /// The side the curved face's own normals are on. Where the face turns over, the piece
+        /// itself may lean the other way.
+        faces: Vec3,
+    },
     /// A face that could not be read: only its bounds are known.
     Box,
 }
@@ -132,6 +145,7 @@ impl Patch {
                 radius,
                 outward,
             } => finite(origin) && finite(axis) && radius.is_finite() && outward.is_finite(),
+            Shape::Piece { normal, faces } => finite(normal) && finite(faces),
             Shape::Box => true,
         };
         shape && self.error.is_finite() && self.rings.iter().flatten().all(|p| finite(*p))
@@ -417,7 +431,7 @@ fn readable(found: &Covered) -> bool {
 fn own_view(patch: &Patch, shared: &View) -> Option<View> {
     match patch.shape {
         Shape::Cylinder { axis, .. } => View::across(shared.up, axis.normalized()?),
-        Shape::Plane { .. } | Shape::Box => Some(*shared),
+        Shape::Plane { .. } | Shape::Piece { .. } | Shape::Box => Some(*shared),
     }
 }
 
@@ -689,7 +703,7 @@ fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
     // twice its radius.
     let grow = match patch.shape {
         Shape::Cylinder { radius, .. } => 2.0 * radius.abs(),
-        Shape::Plane { .. } | Shape::Box => 0.0,
+        Shape::Plane { .. } | Shape::Piece { .. } | Shape::Box => 0.0,
     };
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
@@ -705,18 +719,27 @@ fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
     Some([low, high])
 }
 
-/// A plane's or cylinder's own area inside its outline, whatever the direction it is seen
-/// from; holes count off. `Ok(None)` when the patch can't be used or holds no area.
+/// The own area of a plane, a cylinder or a piece inside its outline, whatever the direction it
+/// is seen from; holes count off. `Ok(None)` when the patch can't be used or holds no area.
 ///
 /// # Errors
 ///
 /// [`Halt`] when the poll says so.
 pub fn outline_area(patch: &Patch, poll: &mut Poll<'_>) -> Result<Option<f64>, Halt> {
     poll.tick(steps_to_read(patch))?;
+    // The side a piece faces says nothing here: it is measured as the plane it lies in.
+    let plane = match (patch.shape, patch.rings.iter().flatten().next()) {
+        (Shape::Piece { normal, .. }, Some(&on)) => Some(Patch {
+            shape: Shape::Plane { normal, on },
+            ..patch.clone()
+        }),
+        _ => None,
+    };
+    let patch = plane.as_ref().unwrap_or(patch);
     let along = match patch.shape {
         Shape::Plane { normal, .. } => normal,
         Shape::Cylinder { axis, .. } => axis,
-        Shape::Box => return Ok(None),
+        Shape::Piece { .. } | Shape::Box => return Ok(None),
     };
     let Some(view) = View::along(along) else {
         return Ok(None);
@@ -747,7 +770,8 @@ fn steps_to_read(patch: &Patch) -> u32 {
 
 /// How far the corners of a plane's or cylinder's outline lie off its surface: the least and
 /// the greatest, positive out of the material. [`outline_area`] can't tell an outline that lies
-/// beside its surface. `None` when there is no corner, or a number that can't be used.
+/// beside its surface. `None` when there is no corner, or a number that can't be used, and for a
+/// piece, whose corners are all there is of its surface.
 #[must_use]
 pub fn outline_offset(patch: &Patch) -> Option<[f64; 2]> {
     if !patch.is_finite() {
@@ -774,7 +798,7 @@ pub fn outline_offset(patch: &Patch) -> Option<[f64; 2]> {
             axis.normalized()?;
             reach(&|p| (line_point_distance(origin, axis, p) - radius) * outward)
         }
-        Shape::Box => return None,
+        Shape::Piece { .. } | Shape::Box => return None,
     };
     (low <= high).then_some([low, high])
 }

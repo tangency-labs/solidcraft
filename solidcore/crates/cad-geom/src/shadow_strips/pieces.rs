@@ -1,0 +1,848 @@
+//! Flat pieces of a trimmed curved face, read from its exact surface.
+//!
+//! [`triangles`] draws lines across the face at fixed `u`, cut to the face's own outline, closer
+//! together until the surface between two of them is nearly flat, and divides all of them in the
+//! same number of steps along `v`. Neighbouring lines are joined into triangles that share their
+//! corners, so no gap is left between two of them. Each corner keeps the surface's true normal:
+//! a flat piece near where the face turns over may lean the wrong way, and the true normals tell
+//! which side it is on. [`patches`] cuts the triangles where that side changes.
+//!
+//! The work is bounded: [`COLUMNS`] columns are each halved at most [`MOST_HALVINGS`] times, by
+//! an explicit stack of no more than the sum of the two, so a face has at most 32,769 lines; and
+//! each span of a line has at most [`MOST_STEPS`] steps.
+//!
+//! Not upstream. Deviations: none (no upstream counterpart). No recursion.
+
+use std::f64::consts::PI;
+
+use cad_values::Vec3;
+
+use super::strips::SAME_LIMIT;
+use super::{Halt, Patch, Poll, Shape, around, finite};
+use crate::det;
+use crate::vec_geom::Vec3Geom as _;
+
+/// The columns a face is cut into at first.
+const COLUMNS: u32 = 8;
+
+/// The most times a column is halved.
+const MOST_HALVINGS: u32 = 12;
+
+/// The most steps along `v` in one span of a line.
+const MOST_STEPS: usize = 256;
+
+/// The steps a line is read in at first. Two lines are compared at the ends of these.
+const FIRST_STEPS: usize = 4;
+
+/// What a face's surface is at one place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reading {
+    /// The point.
+    pub at: Vec3,
+    /// The normal, out of the material.
+    pub normal: Vec3,
+    /// The area to one unit of (u, v): 0 where the surface runs together into a point.
+    pub scale: f64,
+}
+
+/// A trimmed face that can be read from its surface.
+pub trait Trimmed {
+    /// The ranges of its parameters: `[[u_min, u_max], [v_min, v_max]]`.
+    fn bounds(&self) -> [[f64; 2]; 2];
+    /// The parts of the line at `u` that lie inside the outline, in order of `v`. An empty list
+    /// is a line with nothing inside. `None` means that it can't be told, never that there is
+    /// nothing.
+    fn spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>>;
+    /// The surface at `[u, v]`, anywhere within the bounds, outside the outline too. `None` where
+    /// it can't be read.
+    fn read(&self, uv: [f64; 2]) -> Option<Reading>;
+}
+
+/// A corner of a piece: a point of the surface, and the surface's own normal there, of length
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corner {
+    /// The point.
+    pub at: Vec3,
+    /// The normal, out of the material.
+    pub normal: Vec3,
+}
+
+/// A trimmed face as flat triangles with their corners on its surface. Between two neighbouring
+/// lines, and between two corners of a line, the surface is within `chord` of flat and turns by
+/// no more than `turn` radians, as far as the places looked at and the most lines and steps
+/// allowed tell.
+///
+/// `Ok(None)` when the face answered `None` anywhere, or gave a number that can't be used: it is
+/// unreadable, not smaller. So it is when `chord` or `turn` is not a finite number above 0.
+/// Where two neighbouring lines, as close as they get, still differ in their number of spans,
+/// what lies between them is left out: compare the area with the face's own.
+///
+/// It counts one step for each line and for each place read.
+///
+/// # Errors
+///
+/// [`Halt`] when the poll says so.
+pub fn triangles(
+    face: &mut dyn Trimmed,
+    chord: f64,
+    turn: f64,
+    poll: &mut Poll<'_>,
+) -> Result<Option<Vec<[Corner; 3]>>, Halt> {
+    match cut(face, chord, turn, poll) {
+        Ok(found) => Ok(Some(found)),
+        Err(End::Unreadable) => Ok(None),
+        Err(End::Halt(halt)) => Err(halt),
+    }
+}
+
+/// Why a face was not read to its end.
+enum End {
+    Unreadable,
+    Halt(Halt),
+}
+
+impl From<Halt> for End {
+    fn from(halt: Halt) -> End {
+        End::Halt(halt)
+    }
+}
+
+fn cut(
+    face: &mut dyn Trimmed,
+    chord: f64,
+    turn: f64,
+    poll: &mut Poll<'_>,
+) -> Result<Vec<[Corner; 3]>, End> {
+    let usable = |x: f64| x.is_finite() && x > 0.0;
+    if !(usable(chord) && usable(turn)) {
+        return Err(End::Unreadable);
+    }
+    let flat = Flat {
+        chord,
+        cos: det::cos(turn.min(PI)),
+    };
+    let mut surface = Surface::new(face, poll)?;
+    let lines = surface.lines(&flat, poll)?;
+    let (lines, stride) = surface.steps(lines, &flat, poll)?;
+
+    let mut found = Vec::new();
+    for (left, right) in columns(&lines) {
+        for [a, b, c, d] in cells(left, right, stride) {
+            found.push([a, b, c]);
+            found.push([a, c, d]);
+        }
+    }
+    Ok(found)
+}
+
+/// How flat the surface between corners must be.
+struct Flat {
+    chord: f64,
+    /// The cosine of the most that it may turn.
+    cos: f64,
+}
+
+impl Flat {
+    /// Whether the surface from `a` past `middle` to `b` is flat enough.
+    fn along(&self, a: &Corner, middle: &Corner, b: &Corner) -> bool {
+        let near = |p: &Corner, q: &Corner| p.normal.dot(q.normal) >= self.cos;
+        middle.at.dist((a.at + b.at) * 0.5) <= self.chord
+            && near(a, b)
+            && near(a, middle)
+            && near(middle, b)
+    }
+
+    /// Whether four corners lie nearly in one plane. On a twisted surface every line may be
+    /// straight, and the surface still lie far from a triangle: half way between the middles of
+    /// the two diagonals, where it is little curved.
+    fn across(&self, [a, b, c, d]: &[Corner; 4]) -> bool {
+        let apart = (a.at + c.at - b.at - d.at) * 0.5;
+        let normal = (a.normal + b.normal + c.normal + d.normal) * 0.25;
+        0.5 * apart.dot(normal).abs() <= self.chord
+    }
+}
+
+/// A line across the face at one `u`.
+struct Line {
+    u: f64,
+    spans: Vec<Span>,
+}
+
+/// A part of a line inside the outline.
+struct Span {
+    from: f64,
+    to: f64,
+    /// Its corners, evenly from one end to the other.
+    row: Vec<Corner>,
+}
+
+/// The spans that lie side by side on two neighbouring lines.
+fn columns(lines: &[Line]) -> impl Iterator<Item = (&Span, &Span)> {
+    let pairs = lines.iter().zip(lines.iter().skip(1));
+    pairs
+        .filter(|(left, right)| left.spans.len() == right.spans.len())
+        .flat_map(|(left, right)| left.spans.iter().zip(&right.spans))
+}
+
+/// The four-sided cells between two spans, taking each `stride`th corner. The corners go round.
+fn cells(left: &Span, right: &Span, stride: usize) -> impl Iterator<Item = [Corner; 4]> {
+    let across = |skip: usize| {
+        let of = |span: &'_ Span| -> Vec<Corner> {
+            let row = span.row.iter().step_by(stride.max(1));
+            row.skip(skip).copied().collect()
+        };
+        of(left).into_iter().zip(of(right))
+    };
+    across(0)
+        .zip(across(1))
+        .map(|((a, b), (d, c))| [a, b, c, d])
+}
+
+/// A face being read.
+struct Surface<'a> {
+    face: &'a mut dyn Trimmed,
+    bounds: [[f64; 2]; 2],
+    /// The largest scale found inside: next to nothing of it is a place where the surface runs
+    /// together.
+    usual: f64,
+}
+
+impl<'a> Surface<'a> {
+    fn new(face: &'a mut dyn Trimmed, poll: &mut Poll<'_>) -> Result<Surface<'a>, End> {
+        let bounds = face.bounds();
+        let proper = |[from, to]: [f64; 2]| from < to && (to - from).is_finite();
+        if !bounds.into_iter().all(proper) {
+            return Err(End::Unreadable);
+        }
+        let mut surface = Surface {
+            face,
+            bounds,
+            usual: 0.0,
+        };
+        // Off the middle and off each other, or a surface that repeats could hide itself.
+        for along_u in [0.21, 0.5, 0.83] {
+            for along_v in [0.23, 0.5, 0.79] {
+                let [u, v] = surface.bounds;
+                let at = [part(u, along_u), part(v, along_v)];
+                let scale = surface.read(at, poll)?.scale;
+                surface.usual = surface.usual.max(scale);
+            }
+        }
+        Ok(surface)
+    }
+
+    fn read(&self, uv: [f64; 2], poll: &mut Poll<'_>) -> Result<Reading, End> {
+        poll.tick(1)?;
+        let reading = self.face.read(uv).ok_or(End::Unreadable)?;
+        let usable = finite(reading.at) && finite(reading.normal) && reading.scale.is_finite();
+        if usable {
+            Ok(reading)
+        } else {
+            Err(End::Unreadable)
+        }
+    }
+
+    fn corner(&self, u: f64, v: f64, poll: &mut Poll<'_>) -> Result<Corner, End> {
+        let [us, vs] = self.bounds;
+        // A place on the very end can fall outside by rounding.
+        let keep = (vs[1] - vs[0]) * 1e-12;
+        let v = v.max(vs[0] + keep).min(vs[1] - keep);
+        let here = self.read([u, v], poll)?;
+        // Where the surface runs together, as at the pole of a ball, its normal is noise: it is
+        // taken from just beside. Along `v` first; a whole line that runs together is left
+        // along `u`.
+        let inward = |[from, to]: [f64; 2], at: f64| {
+            let step = (to - from) * 1e-3;
+            if at < 0.5 * (from + to) {
+                at + step
+            } else {
+                at - step
+            }
+        };
+        let together = |r: &Reading| r.scale < self.usual * 1e-6;
+        let mut told = here;
+        if together(&told) {
+            told = self.read([u, inward(vs, v)], poll)?;
+        }
+        if together(&told) {
+            told = self.read([inward(us, u), inward(vs, v)], poll)?;
+        }
+        Ok(Corner {
+            at: here.at,
+            normal: told.normal.normalized().ok_or(End::Unreadable)?,
+        })
+    }
+
+    /// The line at `u`, read in [`FIRST_STEPS`]. On an end of the range there may be nothing
+    /// inside: its spans are then those a little further in, along `inward` (1.0 or -1.0; 0.0
+    /// for a line between the ends).
+    fn line(&mut self, u: f64, inward: f64, poll: &mut Poll<'_>) -> Result<Line, End> {
+        let [from, to] = self.bounds[0];
+        let further: &[f64] = if inward == 0.0 {
+            &[0.0]
+        } else {
+            &[0.0, 1e-7, 1e-5]
+        };
+        let mut inside = Vec::new();
+        for by in further {
+            poll.tick(1)?;
+            let at = u + inward * by * (to - from);
+            inside = self.face.spans(at).ok_or(End::Unreadable)?;
+            if !inside.is_empty() {
+                break;
+            }
+        }
+        let mut spans = Vec::new();
+        for span @ [from, to] in inside {
+            if !(from.is_finite() && to.is_finite()) {
+                return Err(End::Unreadable);
+            }
+            let mut row = Vec::new();
+            for step in 0..=FIRST_STEPS {
+                let v = part(span, step as f64 / FIRST_STEPS as f64);
+                row.push(self.corner(u, v, poll)?);
+            }
+            spans.push(Span { from, to, row });
+        }
+        Ok(Line { u, spans })
+    }
+
+    /// The lines across the face, in order of `u`, each close enough to the next.
+    fn lines(&mut self, flat: &Flat, poll: &mut Poll<'_>) -> Result<Vec<Line>, End> {
+        let us = self.bounds[0];
+        let mut lines = vec![self.line(us[0], 1.0, poll)?];
+        // The lines still to come, the next one last, each with how often its column was halved.
+        let mut stack = Vec::new();
+        for column in (1..=COLUMNS).rev() {
+            let last = column == COLUMNS;
+            let u = if last {
+                us[1]
+            } else {
+                part(us, f64::from(column) / f64::from(COLUMNS))
+            };
+            stack.push((self.line(u, if last { -1.0 } else { 0.0 }, poll)?, 0));
+        }
+        while let (Some(left), Some((right, halved))) = (lines.last(), stack.pop()) {
+            if halved == MOST_HALVINGS {
+                lines.push(right);
+                continue;
+            }
+            let middle = self.line(0.5 * (left.u + right.u), 0.0, poll)?;
+            if between(left, &middle, &right, flat) {
+                lines.push(right);
+            } else {
+                stack.push((right, halved + 1));
+                stack.push((middle, halved + 1));
+            }
+        }
+        Ok(lines)
+    }
+
+    /// Reads the lines finer until one number of steps is fine enough for all of them. Gives
+    /// them back with how many corners of a row make one step.
+    fn steps(
+        &mut self,
+        mut lines: Vec<Line>,
+        flat: &Flat,
+        poll: &mut Poll<'_>,
+    ) -> Result<(Vec<Line>, usize), End> {
+        let (mut stored, mut steps) = (FIRST_STEPS, 1);
+        while steps < MOST_STEPS {
+            // The middle of each step must be there to look at.
+            if stored < 2 * steps {
+                for line in &mut lines {
+                    for span in &mut line.spans {
+                        self.finer(line.u, span, poll)?;
+                    }
+                }
+                stored *= 2;
+            }
+            let stride = stored / steps;
+            let mut rows = lines.iter().flat_map(|line| &line.spans);
+            let along = rows.all(|span| {
+                let corner = |at: usize| span.row.get(at);
+                (0..steps).all(|step| {
+                    let from = step * stride;
+                    match [from, from + stride / 2, from + stride].map(corner) {
+                        [Some(a), Some(middle), Some(b)] => flat.along(a, middle, b),
+                        _ => true,
+                    }
+                })
+            });
+            let across = || {
+                columns(&lines).all(|(left, right)| {
+                    cells(left, right, stride).all(|corners| flat.across(&corners))
+                })
+            };
+            if along && across() {
+                break;
+            }
+            steps *= 2;
+        }
+        Ok((lines, stored / steps))
+    }
+
+    /// Reads the middle of each step of a row as well.
+    fn finer(&mut self, u: f64, span: &mut Span, poll: &mut Poll<'_>) -> Result<(), End> {
+        let halves = 2.0 * span.row.len().saturating_sub(1) as f64;
+        let mut row = Vec::new();
+        for (i, &corner) in span.row.iter().enumerate() {
+            if i > 0 {
+                let way = (2.0 * i as f64 - 1.0) / halves;
+                row.push(self.corner(u, part([span.from, span.to], way), poll)?);
+            }
+            row.push(corner);
+        }
+        span.row = row;
+        Ok(())
+    }
+}
+
+/// The place `way` of the way from one end of a range to the other.
+fn part([from, to]: [f64; 2], way: f64) -> f64 {
+    from + (to - from) * way
+}
+
+/// Whether the surface between two lines is flat enough, as told by the line in their middle.
+fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
+    let spans = [left, middle, right].map(|line| line.spans.len());
+    spans[0] == spans[1]
+        && spans[1] == spans[2]
+        && left
+            .spans
+            .iter()
+            .zip(&middle.spans)
+            .zip(&right.spans)
+            .all(|((a, m), b)| {
+                let mut places = a.row.iter().zip(&m.row).zip(&b.row);
+                places.all(|((a, m), b)| flat.along(a, m, b))
+            })
+}
+
+/// The triangles as patches of one face, each cut where the surface's own normals turn over as
+/// seen along `up`. `error` is how far a piece may lie from the surface.
+///
+/// A corner exactly on that line belongs to both sides, so a triangle with no corner past it on
+/// one side is not cut. One with all three on it is a wall. What is no wider than a hair is left
+/// out: it has no direction of its own.
+#[must_use]
+pub fn patches(
+    face: usize,
+    solid: usize,
+    triangles: &[[Corner; 3]],
+    up: Vec3,
+    error: f64,
+) -> Vec<Patch> {
+    let mut found = Vec::new();
+    for corners in triangles {
+        let [a, b, c] = corners;
+        let Some(normal) = (b.at - a.at).cross(c.at - a.at).normalized() else {
+            continue;
+        };
+        // Out of the material, whichever way round the corners run.
+        let normal = if normal.dot(a.normal + b.normal + c.normal) < 0.0 {
+            -normal
+        } else {
+            normal
+        };
+        let mut add = |normal: Vec3, faces: Vec3, ring: Vec<Vec3>| {
+            if !is_hair(&ring) {
+                found.push(Patch {
+                    face,
+                    solid,
+                    shape: Shape::Piece { normal, faces },
+                    rings: vec![ring],
+                    error,
+                });
+            }
+        };
+        let shares = corners.map(|corner| (corner.at, corner.normal.dot(up)));
+        let mut edge_on = true;
+        for side in [1.0, -1.0] {
+            if shares.iter().any(|(_, share)| share * side > 0.0) {
+                edge_on = false;
+                add(normal, up * side, facing(&shares, side));
+            }
+        }
+        if edge_on {
+            // Its own plane may lean where the surface doesn't.
+            let across = up.normalized().map(|up| normal - up * normal.dot(up));
+            let normal = across.and_then(Vec3::normalized).unwrap_or(normal);
+            add(normal, normal, corners.map(|corner| corner.at).to_vec());
+        }
+    }
+    found
+}
+
+/// The part of a triangle on one side of the line where its corners' shares change sign.
+fn facing(corners: &[(Vec3, f64); 3], side: f64) -> Vec<Vec3> {
+    let mut ring = Vec::new();
+    for (&(p, at_p), &(q, at_q)) in around(corners) {
+        if at_p * side >= 0.0 {
+            ring.push(p);
+        }
+        // Always from the end above the line, so that both sides, and the triangle beyond this
+        // edge, are cut at the same point.
+        if at_p > 0.0 && at_q < 0.0 {
+            ring.push(p.lerp(q, at_p / (at_p - at_q)));
+        } else if at_p < 0.0 && at_q > 0.0 {
+            ring.push(q.lerp(p, at_q / (at_q - at_p)));
+        }
+    }
+    ring
+}
+
+/// Whether a flat ring without dents is so narrow that its two sides are taken as one line.
+fn is_hair(ring: &[Vec3]) -> bool {
+    let Some(&first) = ring.first() else {
+        return true;
+    };
+    let twice = around(ring).fold(Vec3::default(), |sum, (p, q)| {
+        sum + (*p - first).cross(*q - first)
+    });
+    let longest = around(ring).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+    twice.len() <= 2.0 * SAME_LIMIT * longest
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+    use cad_values::Vec3;
+
+    use super::super::strips::tests::{near, tolerances, v};
+    use super::super::walls::is_wall;
+    use super::super::{Halt, Part, Patch, Poll, Shade, Shape, outline_area, shade};
+    use super::{Corner, Reading, Trimmed, patches, triangles};
+    use crate::det;
+    use crate::vec_geom::Vec3Geom as _;
+
+    const CHORD: f64 = 0.05;
+    const TURN: f64 = 10.0 * PI / 180.0;
+
+    /// A surface by its formula: the point, the normal and the area to a unit of (u, v).
+    type Formula = Box<dyn Fn(f64, f64) -> (Vec3, Vec3, f64)>;
+
+    /// A face that is as hard to read as a real one: a line on either end of the range of `u`
+    /// has nothing inside, and a point on either end of the range of `v` can't be read.
+    struct Face {
+        bounds: [[f64; 2]; 2],
+        surface: Formula,
+        /// The spans of a line that is not on an end.
+        spans: fn(f64) -> Option<Vec<[f64; 2]>>,
+    }
+
+    impl Trimmed for Face {
+        fn bounds(&self) -> [[f64; 2]; 2] {
+            self.bounds
+        }
+        fn spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>> {
+            let [from, to] = self.bounds[0];
+            if u <= from || u >= to {
+                return Some(Vec::new());
+            }
+            (self.spans)(u)
+        }
+        fn read(&self, [u, v]: [f64; 2]) -> Option<Reading> {
+            let [from, to] = self.bounds[1];
+            let (at, normal, scale) = (self.surface)(u, v);
+            (v > from && v < to).then_some(Reading { at, normal, scale })
+        }
+    }
+
+    /// The whole ball about the origin, by longitude and latitude; `out` is 1.0 for the outside
+    /// and -1.0 for a hollow. At the poles its normal is noise.
+    fn ball(radius: f64, out: f64) -> Face {
+        Face {
+            bounds: [[0.0, TAU], [-FRAC_PI_2, FRAC_PI_2]],
+            surface: Box::new(move |lon, lat| {
+                let ((s, c), (up, level)) = (det::sin_cos(lon), det::sin_cos(lat));
+                let to = v(level * c, level * s, up);
+                let normal = if level < 1e-7 { v(s, 0.0, c) } else { to * out };
+                (to * radius, normal, radius * radius * level)
+            }),
+            spans: |_| Some(vec![[-FRAC_PI_2, FRAC_PI_2]]),
+        }
+    }
+
+    /// The same ball read the other way round: its poles are the ends of the range of `u`.
+    fn ball_on_its_side(radius: f64) -> Face {
+        let upright = ball(radius, 1.0).surface;
+        Face {
+            bounds: [[-FRAC_PI_2, FRAC_PI_2], [0.0, TAU]],
+            surface: Box::new(move |lat, lon| upright(lon, lat)),
+            spans: |_| Some(vec![[0.0, TAU]]),
+        }
+    }
+
+    fn ring(large: f64, small: f64) -> Face {
+        Face {
+            bounds: [[0.0, TAU], [0.0, TAU]],
+            surface: Box::new(move |a, b| {
+                let ((sa, ca), (sb, cb)) = (det::sin_cos(a), det::sin_cos(b));
+                let far = large + small * cb;
+                let at = v(far * ca, far * sa, small * sb);
+                (at, v(cb * ca, cb * sa, sb), far * small)
+            }),
+            spans: |_| Some(vec![[0.0, TAU]]),
+        }
+    }
+
+    /// The level square of 10 × 10.
+    fn square(spans: fn(f64) -> Option<Vec<[f64; 2]>>) -> Face {
+        Face {
+            bounds: [[0.0, 10.0], [0.0, 10.0]],
+            surface: Box::new(|x, y| (v(x, y, 0.0), v(0.0, 0.0, 1.0), 1.0)),
+            spans,
+        }
+    }
+
+    fn read(mut face: Face) -> Option<Vec<[Corner; 3]>> {
+        let stopped = || false;
+        triangles(&mut face, CHORD, TURN, &mut Poll::new(&stopped, None)).unwrap()
+    }
+
+    fn area(triangles: &[[Corner; 3]]) -> f64 {
+        let twice = |[a, b, c]: &[Corner; 3]| (b.at - a.at).cross(c.at - a.at).len();
+        0.5 * triangles.iter().map(twice).sum::<f64>()
+    }
+
+    fn patch_area<'a>(patches: impl IntoIterator<Item = &'a Patch>) -> f64 {
+        let stopped = || false;
+        let mut poll = Poll::new(&stopped, None);
+        patches
+            .into_iter()
+            .map(|p| outline_area(p, &mut poll).unwrap().unwrap())
+            .sum()
+    }
+
+    /// Whether a piece lies on the side of the direction.
+    fn faces_along(patch: &Patch, up: Vec3) -> bool {
+        match patch.shape {
+            Shape::Piece { faces, .. } => faces.dot(up) > 0.0,
+            _ => panic!("no piece: {patch:?}"),
+        }
+    }
+
+    #[test]
+    fn a_ball_needs_few_pieces() {
+        for face in [ball(15.0, 1.0), ball_on_its_side(15.0)] {
+            let got = read(face).unwrap();
+            assert!(got.len() <= 10_000, "{}", got.len());
+            // 4π × 15².
+            near(area(&got), 2827.433, 28.27);
+            // No corner keeps the noise at a pole: each normal is the way out from the middle,
+            // but for the 0.1% of the range that it is read beside it.
+            for corner in got.iter().flatten() {
+                assert!(corner.normal.dot(corner.at) > 15.0 * 0.9999, "{corner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cutting_at_the_turn_over_line_keeps_all_the_area() {
+        let ball = read(ball(15.0, 1.0)).unwrap();
+        let whole = area(&ball);
+        for up in [v(0.0, 0.0, 1.0), v(0.3, 0.2, 1.0)] {
+            let got = patches(4, 2, &ball, up, CHORD);
+            assert!(
+                got.iter()
+                    .all(|p| (p.face, p.solid, p.error) == (4, 2, CHORD))
+            );
+            near(patch_area(&got), whole, 1e-6 * whole);
+            let (above, below): (Vec<&Patch>, Vec<&Patch>) =
+                got.iter().partition(|p| faces_along(p, up));
+            // 2π × 15².
+            near(patch_area(above), 1413.717, 14.14);
+            near(patch_area(below), 1413.717, 14.14);
+        }
+    }
+
+    /// A triangle of 10 × 10 / 2 on a slope of 45°, whose normals have these shares along Z.
+    fn sloped(shares: [f64; 3]) -> [Corner; 3] {
+        let at = [v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(0.0, 10.0, 10.0)];
+        let mut corners = at.into_iter().zip(shares);
+        [(); 3].map(|()| {
+            let (at, share) = corners.next().unwrap();
+            let normal = v(0.0, -det::sqrt(1.0 - share * share), share);
+            Corner { at, normal }
+        })
+    }
+
+    #[test]
+    fn a_corner_exactly_on_the_line_belongs_to_both_sides() {
+        let up = v(0.0, 0.0, 1.0);
+        let whole = 50.0 * det::sqrt(2.0);
+        let one = patches(0, 0, &[sloped([0.0, -1.0, -1.0])], up, CHORD);
+        assert_eq!(one.len(), 1);
+        near(patch_area(&one), whole, 1e-9);
+        assert!(!faces_along(&one[0], up));
+
+        let two = patches(0, 0, &[sloped([1.0, 0.0, -1.0])], up, CHORD);
+        assert_eq!(two.len(), 2);
+        for piece in &two {
+            near(patch_area([piece]), 0.5 * whole, 1e-9);
+        }
+        assert_ne!(faces_along(&two[0], up), faces_along(&two[1], up));
+    }
+
+    #[test]
+    fn a_ring_is_covered() {
+        // 4π² × 20 × 5.
+        near(area(&read(ring(20.0, 5.0)).unwrap()), 3947.842, 39.47);
+    }
+
+    #[test]
+    fn a_piece_edge_on_to_the_view_is_a_wall() {
+        let up = v(0.0, 0.0, 1.0);
+        let at = |x: f64, z: f64| Corner {
+            at: v(x, 0.0, z),
+            normal: v(0.0, 1.0, 0.0),
+        };
+        // Its corners run the other way round than its normals say.
+        let triangle = [at(0.0, 0.0), at(10.0, 0.0), at(0.0, 10.0)];
+        let got = patches(0, 0, &[triangle], up, CHORD);
+        assert_eq!(got.len(), 1);
+        near(patch_area(&got), 50.0, 1e-9);
+        assert!(is_wall(&got[0].shape, up, 1e-6));
+        // It is walked on the side that its normals are on.
+        let Shape::Piece { normal, .. } = got[0].shape else {
+            panic!("no piece")
+        };
+        assert!(normal.dist(v(0.0, 1.0, 0.0)) < 1e-12);
+    }
+
+    #[test]
+    fn an_unreadable_line_is_not_an_empty_one() {
+        let mut face = ball(15.0, 1.0);
+        face.spans = |u| {
+            let known = !(1.0..1.2).contains(&u);
+            known.then(|| vec![[-FRAC_PI_2, FRAC_PI_2]])
+        };
+        assert!(read(face).is_none());
+
+        // Nor is a point that can't be read, or a number that can't be used.
+        for (at, scale) in [(f64::NAN, 1.0), (0.0, f64::INFINITY)] {
+            let mut face = square(|_| Some(vec![[0.0, 10.0]]));
+            face.surface = Box::new(move |x, y| (v(x, y, at), v(0.0, 0.0, 1.0), scale));
+            assert!(read(face).is_none());
+        }
+        let mut face = square(|_| Some(vec![[0.0, 10.0]]));
+        face.surface = Box::new(|x, y| (v(x, y, 0.0), v(0.0, 0.0, 0.0), 1.0));
+        assert!(read(face).is_none());
+        let mut face = square(|_| Some(vec![[0.0, 10.0]]));
+        face.bounds[0][1] = f64::NAN;
+        assert!(read(face).is_none());
+        assert!(read(square(|_| Some(vec![[0.0, f64::NAN]]))).is_none());
+    }
+
+    /// The first and the last line find nothing inside, and the ends of each can't be read.
+    #[test]
+    fn a_flat_face_is_covered_from_end_to_end() {
+        let got = read(square(|_| Some(vec![[0.0, 10.0]]))).unwrap();
+        // 8 columns of one step.
+        assert_eq!(got.len(), 16);
+        near(area(&got), 100.0, 1e-9);
+    }
+
+    #[test]
+    fn a_hole_in_a_face_is_left_out() {
+        let holed = |x: f64| {
+            let half = det::sqrt((9.0 - (x - 5.0) * (x - 5.0)).max(0.0));
+            Some(if half > 0.0 {
+                vec![[0.0, 5.0 - half], [5.0 + half, 10.0]]
+            } else {
+                vec![[0.0, 10.0]]
+            })
+        };
+        // 10 × 10 less π × 3².
+        near(area(&read(square(holed)).unwrap()), 71.726, 0.72);
+    }
+
+    /// Every line of it is straight either way, so only its twist tells how far off a flat
+    /// piece is: 10 at one corner of 100 × 100, and all its normals are within 10° of each other.
+    #[test]
+    fn a_twisted_face_is_cut_until_its_pieces_lie_on_it() {
+        let mut face = square(|_| Some(vec![[0.0, 100.0]]));
+        face.bounds = [[0.0, 100.0]; 2];
+        face.surface = Box::new(|x, y| {
+            let out = v(-y * 1e-3, -x * 1e-3, 1.0);
+            (v(x, y, x * y * 1e-3), out / out.len(), out.len())
+        });
+        for [a, b, c] in read(face).unwrap() {
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let middle = (p.at + q.at) * 0.5;
+                near(middle.z, middle.x * middle.y * 1e-3, CHORD);
+            }
+        }
+    }
+
+    #[test]
+    fn reading_counts_its_steps_and_can_be_stopped() {
+        let run = |poll: &mut Poll<'_>| triangles(&mut ball(15.0, 1.0), CHORD, TURN, poll);
+        let (running, stopped) = (|| false, || true);
+        let mut poll = Poll::new(&running, None);
+        let full = run(&mut poll).unwrap().unwrap();
+        let used = poll.used();
+        // Each corner is read once at least.
+        assert!(used > full.len() as u64 / 2, "{used}");
+        assert_eq!(
+            run(&mut Poll::new(&running, Some(used - 1))),
+            Err(Halt::Spent)
+        );
+        assert!(run(&mut Poll::new(&running, Some(used))).is_ok());
+        assert_eq!(run(&mut Poll::new(&stopped, None)), Err(Halt::Stopped));
+    }
+
+    #[test]
+    fn a_fineness_that_cannot_be_used_reads_nothing() {
+        let running = || false;
+        for (chord, turn) in [
+            (f64::NAN, TURN),
+            (0.0, TURN),
+            (CHORD, -1.0),
+            (CHORD, f64::NAN),
+        ] {
+            let mut poll = Poll::new(&running, None);
+            assert_eq!(
+                triangles(&mut ball(15.0, 1.0), chord, turn, &mut poll),
+                Ok(None)
+            );
+        }
+    }
+
+    /// The areas of a face made of pieces: free along `up`, free the other way, covered.
+    fn shaded(face: Face, up: Vec3) -> [f64; 3] {
+        let pieces = patches(0, 0, &read(face).unwrap(), up, CHORD);
+        let parts: Vec<Part> = pieces.into_iter().map(Part::Exact).collect();
+        let stopped = || false;
+        let got = shade(&parts, up, &tolerances(), &mut Poll::new(&stopped, None)).unwrap();
+        got.parts.iter().fold([0.0; 3], |sum, part| {
+            let Shade::Measured(s) = part else {
+                panic!("a piece is {part:?}")
+            };
+            near(s.unsure, 0.0, 0.0);
+            [sum[0] + s.up, sum[1] + s.down, sum[2] + s.blocked]
+        })
+    }
+
+    #[test]
+    fn a_ball_covers_nothing_and_a_hollow_all_of_itself() {
+        for up in [v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0), v(1.0, 2.0, 3.0)] {
+            // 2π × 8² each way.
+            let [above, below, covered] = shaded(ball(8.0, 1.0), up);
+            near(above, 402.124, 4.02);
+            near(below, 402.124, 4.02);
+            near(covered, 0.0, 1e-3);
+            // 4π × 8², but for a band along the rim: seen from there the pieces fold a little
+            // beside the line they are cut at, by the chord at most, and a ball lies within d of
+            // its rim as seen over 4π × 8 × √(2 × 8 × d) of its surface. Along Z the lines run
+            // along the rim, so none of it is lost.
+            let rim = 4.0 * PI * 8.0 * det::sqrt(2.0 * 8.0 * CHORD);
+            let [_, _, covered] = shaded(ball(8.0, -1.0), up);
+            let within = if up.x == 0.0 { 8.04 } else { rim };
+            near(covered, 804.248, within);
+        }
+    }
+}

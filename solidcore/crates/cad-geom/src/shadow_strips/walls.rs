@@ -24,8 +24,12 @@ pub(super) const OFF: f64 = 3.0;
 /// one that reaches less far than [`OFF`] off a wall with a corner further out would be missed.
 const BOX_OFF: f64 = 2.0;
 
+/// The share of a piece's normal along the view up to which it is a wall. Its corners lie on a
+/// curved face and it doesn't, so it leans a little where the face itself runs along the view.
+const PIECE_LEAN: f64 = 1e-4;
+
 /// Whether a face of this shape runs along `up`, within `angle` radians: a plane whose normal
-/// is square to it, or a cylinder whose axis runs along it.
+/// is square to it, or a cylinder whose axis runs along it. A piece does within [`PIECE_LEAN`].
 pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
     let Some(up) = up.normalized() else {
         return false;
@@ -37,6 +41,9 @@ pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
         Shape::Cylinder { axis, .. } => axis
             .normalized()
             .is_some_and(|a| a.cross(up).len() <= angle),
+        Shape::Piece { normal, .. } => normal
+            .normalized()
+            .is_some_and(|n| n.dot(up).abs() <= PIECE_LEAN),
         Shape::Box => false,
     }
 }
@@ -72,9 +79,18 @@ fn stuck_by(
     keep: fn(&Band, &Edge) -> bool,
 ) -> Result<Covered, Halt> {
     let mut out = Covered::default();
+    let piece = matches!(wall.shape, Shape::Piece { .. });
     let Some(wall) = Wall::of(wall, view, tol) else {
         out.open = true;
         return Ok(out);
+    };
+    // A piece of a curved wall may be narrower than what counts: stuck from end to end it does,
+    // or many of them side by side would never be.
+    let overlap = if piece {
+        let long = (wall.to - wall.from) * wall.course.scale();
+        tol.overlap.min(long - 2.0 * SAME_LIMIT)
+    } else {
+        tol.overlap
     };
     out.lean = wall.lean;
     let mut near = wall.near(view.up, above, below, tol.height);
@@ -186,7 +202,7 @@ fn stuck_by(
     }
 
     out.open |= out.total.is_nan() || out.total <= 0.0;
-    for run in known.counted(&wall.course, tol.overlap) {
+    for run in known.counted(&wall.course, overlap) {
         out.blocked += run.area;
         out.by.extend(run.by);
         if let Some((area, at, height)) = run.widest
@@ -196,7 +212,7 @@ fn stuck_by(
         }
     }
     let any: f64 = any
-        .counted(&wall.course, tol.overlap)
+        .counted(&wall.course, overlap)
         .iter()
         .map(|run| run.area)
         .sum();
@@ -400,7 +416,7 @@ impl Wall {
         let ends = || patch.rings.iter().flat_map(|ring| around(ring));
 
         let (course, edges, from, to, lean) = match patch.shape {
-            Shape::Plane { normal, .. } => {
+            Shape::Plane { normal, .. } | Shape::Piece { normal, .. } => {
                 let out = (normal - up * normal.dot(up)).normalized()?;
                 let along = up.cross(out);
                 // From the outermost corner, so that no corner is beyond the line off the wall.
@@ -520,7 +536,7 @@ impl Wall {
                 let rise = match seen.shape {
                     Shape::Plane { normal, .. } => self.rise(normal, up, off),
                     Shape::Cylinder { .. } => Rise::Curved,
-                    Shape::Box => Rise::Straight,
+                    Shape::Piece { .. } | Shape::Box => Rise::Straight,
                 };
                 (reaches && close).then_some(Near {
                     seen,
@@ -1448,6 +1464,7 @@ pub(super) mod tests {
                 Shape::Cylinder { origin, axis, .. } => {
                     (*origin, *axis) = (turn(*origin), turn(*axis));
                 }
+                Shape::Piece { normal, faces } => (*normal, *faces) = (turn(*normal), turn(*faces)),
                 Shape::Box => {}
             }
             patch
@@ -1503,6 +1520,40 @@ pub(super) mod tests {
                 near(got.unsure, 0.0, 1e-6);
                 assert_eq!(got.by, (0..1000).chain([6000]).collect());
             }
+        }
+    }
+
+    #[test]
+    fn narrow_wall_pieces_under_one_lid_are_stuck() {
+        let patches = [
+            shelf(1, 10.0, -1.0, 11.0, false),
+            shelf(2, 0.0, -1.0, 11.0, true),
+        ];
+        let out = v(1.0, 0.0, 0.0);
+        let shape = Shape::Piece {
+            normal: out,
+            faces: out,
+        };
+        let stuck: f64 = (0..1000)
+            .map(|i| {
+                let from = f64::from(i) * 0.0015;
+                let strip = upright_wall(from, from + 0.0015, 0.0, 10.0);
+                measure(&Patch { shape, ..strip }, &patches).blocked
+            })
+            .sum();
+        // 1,000 × 0.0015 × 10.
+        near(stuck, 15.0, 1e-6);
+    }
+
+    #[test]
+    fn a_piece_is_a_wall_within_a_wider_angle_than_a_whole_face() {
+        let up = v(0.0, 0.0, 1.0);
+        for (lean, wanted) in [(0.9e-4, true), (-0.9e-4, true), (1.1e-4, false)] {
+            let piece = Shape::Piece {
+                normal: v(2.0, 0.0, 2.0 * lean),
+                faces: up,
+            };
+            assert_eq!(is_wall(&piece, up, 1e-6), wanted, "{lean}");
         }
     }
 
@@ -1853,7 +1904,7 @@ pub(super) mod tests {
         match &mut patch.shape {
             Shape::Plane { on, .. } => *on += by,
             Shape::Cylinder { origin, .. } => *origin += by,
-            Shape::Box => {}
+            Shape::Piece { .. } | Shape::Box => {}
         }
         patch
     }
