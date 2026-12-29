@@ -2418,6 +2418,10 @@ pub(crate) struct Checkpoint {
     file: Option<Arc<DesignFile>>,
     /// What a batch or a tool goes back to while it runs ([`Session::held_checkpoint`]).
     held: bool,
+    /// The recovery copies to delete once what was done since stands ([`Session::discard_recovery_copy`]).
+    discards: Vec<recovery::Discard>,
+    /// A dry run's: nothing done since is to stay, though the checkpoint is only dropped.
+    dry: bool,
 }
 
 /// Which file a design belongs to and what that file holds of it: what goes with a design that
@@ -3380,9 +3384,15 @@ impl Session {
 
     /// A session on `doc` evaluated as `model`, with what it hides. A design opened from before
     /// folds kept which side stays, or before a feature found its sheet by its pick, has those
-    /// settled first ([`Self::with_sheet_choices`]).
+    /// settled first ([`Self::with_sheet_choices`]), and one from before patterns kept their copies'
+    /// places stores them, before a count changes ([`Self::keep_copy_places`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
-        let (doc, model) = Self::with_sheet_choices(doc, model);
+        let (mut doc, mut model) = Self::with_sheet_choices(doc, model);
+        let places = pattern_names::places_to_keep(&doc, &model);
+        if !places.is_empty() {
+            let keep = model.pinned_prefix(&doc, &[]);
+            pattern_names::store_places(&mut doc, &mut model, places, keep);
+        }
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
         let issued_ids = doc.next_id;
@@ -7012,6 +7022,8 @@ impl Session {
                 self.refresh();
                 if finished {
                     self.settle_pattern_names();
+                } else {
+                    self.keep_copy_places();
                 }
                 self.hide_split_pieces();
                 self.background_checks = background;
@@ -7787,6 +7799,8 @@ impl Session {
             internal,
             file: None,
             held,
+            discards: Vec::new(),
+            dry: false,
         });
         self.keep_last_checkpoints(|c| c.held == held && c.internal == internal);
         id
@@ -7847,6 +7861,7 @@ impl Session {
             // A kept checkpoint with no Form of its own yet was taken with the editor as it is
             // now: it gets that one, before this restore puts another in its place.
             self.remember_form_at_checkpoints();
+            self.checkpoints.iter_mut().skip(i).for_each(|c| c.discards.clear());
             self.checkpoints.get(i).cloned()
         } else {
             self.checkpoints.drain(i..).next()
@@ -7926,8 +7941,52 @@ impl Session {
 
     /// Forget checkpoint `id` without going back. Later checkpoints stay: a batch forgets the
     /// checkpoint it took before its first step, and one a step of it took outlives the batch.
-    pub fn drop_checkpoint(&mut self, id: u64) {
-        self.checkpoints.retain(|c| c.id != id);
+    /// What was done since stands with that, unless an earlier checkpoint is still held: the recovery
+    /// copies it discarded are deleted then. Returns what it says of those that are still there.
+    pub fn drop_checkpoint(&mut self, id: u64) -> Vec<String> {
+        let Some(i) = self.checkpoints.iter().position(|c| c.id == id) else { return Vec::new() };
+        let dropped = self.checkpoints.remove(i);
+        let mut discards = dropped.discards;
+        if dropped.held {
+            for later in self.checkpoints.iter_mut().skip(i).take_while(|c| !c.held) {
+                discards.append(&mut later.discards);
+            }
+        }
+        if dropped.dry {
+            return Vec::new();
+        }
+        if self.checkpoints.iter().take(i).any(|c| c.held) {
+            if let Some(before) = i.checked_sub(1).and_then(|before| self.checkpoints.get_mut(before)) {
+                before.discards.append(&mut discards);
+            }
+            return Vec::new();
+        }
+        // (Its batch's checkpoint was pushed out: whether the batch stands is not known.)
+        if !dropped.held {
+            return Vec::new();
+        }
+        discards.iter().filter_map(recovery::Discard::run).collect()
+    }
+
+    /// The checkpoint `id` is a dry run's: its client puts the design back after it is dropped.
+    pub fn dry_checkpoint(&mut self, id: u64) {
+        if let Some(checkpoint) = self.checkpoints.iter_mut().find(|c| c.id == id) {
+            checkpoint.dry = true;
+        }
+    }
+
+    /// Delete a recovery copy. While a batch or a tool holds a checkpoint it is deleted only once
+    /// that is dropped: going back would leave the work in it in no design and in no copy (#43621).
+    /// The latest checkpoint keeps it, so going back to any before this forgets it. Whether it is
+    /// deleted now.
+    pub(crate) fn discard_recovery_copy(&mut self, copy: recovery::Discard) -> Result<bool> {
+        if self.checkpoints.iter().any(|c| c.held)
+            && let Some(last) = self.checkpoints.last_mut()
+        {
+            last.discards.push(copy);
+            return Ok(false);
+        }
+        copy.remove().map(|()| true)
     }
 
     /// The file of this design, or of the design this scratch copy was taken from (read-only).
@@ -9510,6 +9569,13 @@ impl Session {
     pub fn preview_visible_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
         let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
         Preview::visible_world(self, &after, replies)
+    }
+
+    /// The id the next command gives the first item it makes: past the design's counter and past
+    /// every id this session gave out, which after an undo is further on. For a preview that names
+    /// an item before the command that makes it has run.
+    pub fn next_item_id(&self) -> Result<u64> {
+        Ok(self.doc.next_item_id()?.max(self.issued_ids))
     }
 
     /// The scratch copy a live preview runs on (T-4536), so each pick and typed value shows the

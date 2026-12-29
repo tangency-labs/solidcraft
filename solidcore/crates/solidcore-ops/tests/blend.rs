@@ -6216,6 +6216,204 @@ fn a_variable_round_of_a_closed_rim_builds() {
     }
 }
 
+/// A variable round of a rim with a round notch cut down through it, and of the notch's own top
+/// edge, in one pass (#29650): the top of a cone (25 to 10, 50 tall, its rim one edge) and of a
+/// cylinder (20, 60 tall, its rim two edges where the side's seam ends). With one radius all
+/// along it builds the constant round of the same edges, which is the same balls rolled along
+/// the same edges, so to its volume; with a radius that grows along the edges and comes back it
+/// cuts more than the constant round of its least radius and less than that of its largest.
+/// On the cone, rounding the notch first and then the rim comes to the same.
+/// Just past an end of the rim, across the notch, the round's stations took the parameters of
+/// the rim's other end, and the round failed with status 1001. As built, far from the
+/// origin, and turned.
+#[test]
+fn a_variable_round_of_a_notched_rim_is_the_constant_round() {
+    use solidcore_ops::affine::{apply_point, rotation};
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::{boolean::boolean, fillet_variable_chains_from, BooleanOp};
+    all_fixes();
+    let seam: f64 = 0.6131;
+    let drum = |centre: [f64; 3], radius: f64, height: f64| {
+        let circle = [Curve::Arc {
+            center: centre,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: seam,
+            end: seam + 2.0 * PI,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        extrude(&circle, up, height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let cone = || {
+        let line = |start, end| Curve::Line { start, end };
+        let half = [
+            line([0.0; 3], [25.0, 0.0, 0.0]),
+            line([25.0, 0.0, 0.0], [10.0, 0.0, 50.0]),
+            line([10.0, 0.0, 50.0], [0.0, 0.0, 50.0]),
+            line([0.0, 0.0, 50.0], [0.0; 3]),
+        ];
+        revolve(&half, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap()
+    };
+    let mut far = rotation([0.0; 3], [0.0, 0.0, 1.0], 0.0).unwrap();
+    far[3] = [9000.0, -7000.0, 4000.0, 1.0];
+    let turned = rotation([3.0, 5.0, 7.0], [0.6, 0.0, 0.8], 0.7).unwrap();
+    let places = [None, Some(far), Some(turned)];
+    // (the part, the notch's radius, the rim's edges and the notch's, each by a point on it)
+    let part = |on_cone: bool| {
+        let (body, notch, r, wall, top) = if on_cone {
+            (cone(), drum([10.0, 0.0, 45.0], 1.2, 5.0), 10.0, 1.2, 50.0)
+        } else {
+            (
+                drum([0.0; 3], 20.0, 60.0),
+                drum([20.0, 0.0, 40.0], 2.4, 20.0),
+                20.0,
+                2.4,
+                60.0,
+            )
+        };
+        let b = boolean(body, notch, BooleanOp::Subtract).unwrap().unwrap();
+        let mut rim = vec![[0.0, -r, top]];
+        if !on_cone {
+            // the piece from the notch to the side's seam
+            let (sin, cos) = det::sin_cos(0.35);
+            rim.push([r * cos, r * sin, top]);
+        }
+        (b, vec![rim, vec![[r - wall, 0.0, top]]])
+    };
+    for (on_cone, radius) in [(true, 0.3), (true, 1.0), (false, 0.3), (false, 1.0)] {
+        // (moved and turned with one radius of the two)
+        let moved = if radius < 1.0 { 1 } else { places.len() };
+        for (n, place) in places.iter().take(moved).enumerate() {
+            let what = format!("cone {on_cone}, radius {radius}, place {n}");
+            let at = |p: [f64; 3]| place.map_or(p, |map| apply_point(&map, p));
+            let placed = || {
+                let (b, picks) = part(on_cone);
+                if let Some(map) = place {
+                    b.transform(map).unwrap();
+                }
+                let chains: Vec<Vec<usize>> = picks
+                    .iter()
+                    .map(|chain| chain.iter().map(|&p| edge_at(&b, at(p))).collect())
+                    .collect();
+                let start = at(picks[0][0]);
+                (b, chains, start)
+            };
+            let constant = |r: f64| {
+                let (b, chains, _) = placed();
+                let edges = chains.concat();
+                let sizes = vec![r; edges.len()];
+                blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+                volume(&b)
+            };
+            let variable = |knots: &[f64], radii: &[f64]| {
+                let (b, chains, start) = placed();
+                fillet_variable_chains_from(&b, &chains, start, 1, knots, radii)
+                    .unwrap_or_else(|e| panic!("{what}, {radii:?}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                volume(&b)
+            };
+            let least = constant(radius);
+            let v = variable(&[0.0, 0.0, 1.0, 1.0], &[radius; 2]);
+            assert!(rel(v, least) < 1e-9, "{what}: {v} against {least}");
+            if on_cone && radius == 1.0 {
+                // the notch in a pass of its own, and then the rim, which runs onto its round
+                let (b, chains, start) = placed();
+                let one = |edge: usize| {
+                    fillet_variable_from(&b, edge, start, 1, &[0.0, 0.0, 1.0, 1.0], &[radius; 2])
+                        .unwrap_or_else(|e| panic!("{what}, in turn: {e:?}"));
+                };
+                one(chains[1][0]);
+                one(edge_at(&b, start));
+                let v = volume(&b);
+                // (the rim is built as before #29650, 1.7e-4 mm3 off the constant round)
+                assert!(rel(v, least) < 1e-8, "{what}, in turn: {v} against {least}");
+            }
+            if on_cone && radius < 1.0 {
+                let most = constant(2.0 * radius);
+                let radii = [radius, 2.0 * radius, radius];
+                let v = variable(&[0.0, 0.0, 0.5, 1.0, 1.0], &radii);
+                assert!(
+                    most < v && v < least,
+                    "{what}: {v} not between {most} and {least}"
+                );
+            }
+        }
+    }
+    // a chain in two of them, and none, are refused before the body changes
+    let (b, picks) = part(true);
+    let before = volume(&b);
+    let rim = vec![edge_at(&b, picks[0][0])];
+    for chains in [vec![rim.clone(), rim], Vec::new(), vec![Vec::new()]] {
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let r = fillet_variable_chains_from(&b, &chains, picks[0][0], 1, &knots, &[0.3, 0.3]);
+        assert_eq!(r, Err(Error::Argument), "{chains:?}");
+    }
+    assert_eq!(volume(&b), before);
+}
+
+/// A variable round of a rim that a slanted wedge cuts open, whose ends nearly meet, builds with
+/// "Certify geometry" off as with it on (#29650), to the volume it has always had: the top rim of
+/// a cone (12.8 to 8, 10 tall), 2 mm growing to 3 mm. The application's default is off, and
+/// every other test here has it on. With it off this round is refused where its trace stops short
+/// of where the rim's ends meet, so it needs the usual run-on past them, which is tried first.
+#[test]
+fn a_variable_round_of_a_rim_cut_by_a_wedge_builds_certified_or_not() {
+    use solidcore_ops::session::certifying;
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::{boolean::boolean, fillet_variable_chains_from, BooleanOp};
+    all_fixes();
+    let line = |start, end| Curve::Line { start, end };
+    let outline = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let next = points.iter().cycle().skip(1);
+        points.iter().zip(next).map(|(&a, &b)| line(a, b)).collect()
+    };
+    let half = [
+        [0.0; 3],
+        [12.8, 0.0, 0.0],
+        [8.0, 0.0, 10.0],
+        [0.0, 0.0, 10.0],
+    ];
+    let wedge = [
+        [4.0, 0.0, 0.0],
+        [20.874062470993614, -19.172147261841022, 0.0],
+        [29.24990049974427, -3.8402785911607205, 0.0],
+    ];
+    let start = [-7.106107393843643, 3.674675183898668, 10.0];
+    for certified in [true, false] {
+        let cone = revolve(&outline(&half), [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
+        let up = [0.0, 0.0, 1.0];
+        let cut = extrude(
+            &outline(&wedge),
+            up,
+            11.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let b = boolean(cone, cut, BooleanOp::Subtract).unwrap().unwrap();
+        // both edges of the rim, split at the cone's seam
+        let mut rim = vec![edge_at(&b, start)];
+        let (sin, cos) = det::sin_cos(-0.0375);
+        let other = edge_at(&b, [8.0 * cos, 8.0 * sin, 10.0]);
+        if !rim.contains(&other) {
+            rim.push(other);
+        }
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        certifying(certified, || {
+            fillet_variable_chains_from(&b, &[rim], start, 1, &knots, &[2.0, 3.0])
+        })
+        .unwrap_or_else(|e| panic!("certified {certified}: {e:?}"));
+        let v = volume(&b);
+        assert!(
+            rel(v, 3271.749368274912) < 1e-9,
+            "certified {certified}: {v}"
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{certified}");
+    }
+}
+
 /// A variable round of a closed edge whose law ends at another radius than it starts at is
 /// refused by name, and the body is left as it was: the edge's two ends are one vertex, where
 /// the round would need both radii at once. Both ways round, on a cup's concave floor circle
@@ -9876,6 +10074,146 @@ fn a_setback_too_long_at_a_corner_is_refused_by_the_kernel() {
     )
     .unwrap();
     assert!(volume(&b) < 6000.0);
+}
+
+/// #13832: a corner no setback builds is refused naming its vertex, its point and the test that
+/// ruled the setbacks out (the kernel's `BlendRefusal::SetbackUncertified`), not as a blend
+/// larger than its faces allow. The three bodies are the kernel's own (`blend_refusal.rs`,
+/// `fork_smlib125_open_setbacks.rs`), where each reason is derived:
+/// - a box of 5 x 5.5 x 7, its corner's edges rounded 2, 3 and 4 with no setback asked: the
+///   rule's setbacks fill the edges and their fill is convex only from 1.056 times them;
+/// - a box of 40 x 30 x 3.55, rounded 3 and asked 3.5: the fill is convex from 3.5595 on, longer
+///   than the upright edge;
+/// - a box less a cylinder of radius 20, rounded 2 and asked 4: no fill beside the cylinder is
+///   certified no more concave than its faces.
+#[test]
+fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
+    use solidcore_ops::UncertifiedWhy;
+    all_fixes();
+    let boxed = |x: f64, y: f64, z: f64| make_box([0.0; 3], [x, y, z]).unwrap();
+    let notched = built(|k| {
+        let b = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 40.0, 20.0)?;
+        let c = create_cylinder(k, Vec3::new(40.0, 40.0, -5.0), 20.0, 30.0)?;
+        boolean_difference(k, b, c)
+    });
+    let cases = [
+        (
+            boxed(5.0, 5.5, 7.0),
+            [[2.5, 5.5, 7.0], [5.0, 2.75, 7.0], [5.0, 5.5, 3.5]],
+            vec![2.0, 3.0, 4.0],
+            [5.0, 5.5, 7.0],
+            None,
+            UncertifiedWhy::ConvexFill,
+        ),
+        (
+            boxed(40.0, 30.0, 3.55),
+            [[20.0, 30.0, 3.55], [40.0, 15.0, 3.55], [40.0, 30.0, 1.775]],
+            vec![3.0],
+            [40.0, 30.0, 3.55],
+            Some(3.5),
+            UncertifiedWhy::PastRoom,
+        ),
+        (
+            notched,
+            [
+                [10.0, 40.0, 20.0],
+                [20.0, 40.0, 10.0],
+                [25.0, 40.0 - 175.0_f64.sqrt(), 20.0],
+            ],
+            vec![2.0],
+            [20.0, 40.0, 20.0],
+            Some(4.0),
+            UncertifiedWhy::ConcaveFill,
+        ),
+    ];
+    for (b, picks, sizes, corner, asked, want) in cases {
+        let edges = picks.map(|p| edge_at(&b, p));
+        let v = vertex_at(&b, corner);
+        let set_back: Vec<SetBack> = asked
+            .map(|distance| SetBack {
+                vertex: v,
+                distance,
+            })
+            .into_iter()
+            .collect();
+        let before = b.to_record().unwrap().0;
+        let e = blend(&b, Blend::Round, &edges, &sizes, &set_back, Corners::Filled).unwrap_err();
+        let Error::SetbackUncertified {
+            vertex,
+            at: Some(at),
+            why,
+        } = e
+        else {
+            panic!("{want:?}: {e:?}");
+        };
+        assert_eq!((vertex, why), (Some(v), want));
+        assert!((0..3).all(|i| (at[i] - corner[i]).abs() < 1e-9), "{at:?}");
+        assert_eq!(
+            b.to_record().unwrap().0,
+            before,
+            "a refusal leaves its input intact"
+        );
+    }
+}
+
+/// #13832: where a corner at the other end of an edge cuts its round before any patch is
+/// certified (the kernel's `BlendRefusal::SetbackUncertifiedWithinRails`), the refusal names the
+/// corner and that reach. The body of the kernel's own test
+/// (`curved_setback_growth_uncertified_within_rail_reach_is_refused_as_data`), its straight edge
+/// 7 long: a box from x = 13 to 40 less a cylinder of radius 20 about (40, 40), four edges
+/// rounded 2, the corner (20, 40, 20) asked 4. The round of the back edge x = 13 has its contact
+/// line at x = 15, so it cuts the straight edge's round 20 - 15 = 5 from the corner; less the fit
+/// margin, a thousand of the edge's tolerances.
+#[test]
+fn a_corner_whose_rounds_are_cut_before_a_patch_builds_names_that_reach() {
+    use solidcore_ops::UncertifiedWhy;
+    all_fixes();
+    let b = built(|k| {
+        let block = create_box(k, Vec3::new(13.0, 0.0, 0.0), 27.0, 40.0, 20.0)?;
+        let c = create_cylinder(k, Vec3::new(40.0, 40.0, -2.0), 20.0, 24.0)?;
+        boolean_difference(k, block, c)
+    });
+    let d = 200.0_f64.sqrt();
+    let edges = [
+        [16.5, 40.0, 20.0],
+        [20.0, 40.0, 10.0],
+        [40.0 - d, 40.0 - d, 20.0],
+        [13.0, 20.0, 20.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    let tol = {
+        let (_k, kb) = kernel_copy(&b);
+        edge::tolerance(&kb, kb.edge_list()[edges[0]]).unwrap()
+    };
+    let corner = vertex_at(&b, [20.0, 40.0, 20.0]);
+    let e = blend(
+        &b,
+        Blend::Round,
+        &edges,
+        &[2.0],
+        &[SetBack {
+            vertex: corner,
+            distance: 4.0,
+        }],
+        Corners::Filled,
+    )
+    .unwrap_err();
+    let Error::SetbackUncertified {
+        vertex: Some(vertex),
+        at: Some(at),
+        why: UncertifiedWhy::RailsReach { reach },
+    } = e
+    else {
+        panic!("{e:?}");
+    };
+    assert_eq!(vertex, corner);
+    assert!((at[0] - 20.0).abs() + (at[1] - 40.0).abs() + (at[2] - 20.0).abs() < 1e-9);
+    // the kernel certifies the cut to a bracket the edge's tolerance wide
+    let want = 5.0 - 1000.0 * tol;
+    assert!(
+        reach <= want && want - reach <= tol,
+        "{reach} against {want}"
+    );
 }
 
 /// Cancel stops a long fillet promptly (solidcore#3247): a 2 mm round along one helical edge of
@@ -36094,6 +36432,269 @@ fn same_convexity_valence3_unequal_radii_exact_corners() {
     }
 }
 
+/// The trapezoid of SolidCraft #40430, with one R5 upright. Its inward parallel at distance
+/// t has area A - P t + C t² and perimeter P - 2 C t. Before rounding the upright, C is the
+/// sum of the four half-angle cotangents. Rounding the right angle subtracts K (5 - t)²
+/// from every section, K = 1 - pi/4. On a rim of radius r, t = r - sqrt(r² - z²) measured
+/// from the cylinder end. Integrate the section over height for volume, the perimeter over
+/// meridian arc length plus both flat caps for area.
+fn upright_between_rims(sign: f64, upright_first: bool, reverse: bool) {
+    use solidcore::surface::procedural_blend::exact::{circle_round_torus, ExactClass};
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::continuity::{ContinuityTolerances, G1AllAlong};
+    use solidcore_ops::{blend_with_turns, EdgeTurn};
+
+    all_fixes();
+    let (x, y, dx) = (50.0_f64, 25.71150438746157_f64, 30.64177772475912_f64);
+    let (h, big, small) = (12.0_f64, 5.0_f64, 2.5_f64);
+    let slope = det::hypot(dx, y);
+    let k = 1.0 - PI / 4.0;
+    let a = (x - dx / 2.0) * y - k * big * big;
+    let p = 2.0 * x - dx + y + slope - 2.0 * k * big;
+    let c = 2.0 + 2.0 * slope / y - k;
+    let squares = big * big + small * small;
+    let want_v = h * a - k * p * squares
+        + (5.0 / 3.0 - PI / 2.0) * c * (det::powi(big, 3) + det::powi(small, 3));
+    let want_a = 2.0 * a + p * (h - 2.0 * k * (big + small)) + (3.0 - PI) * c * squares;
+
+    let points = [
+        [0.0; 3],
+        [sign * x, 0.0, 0.0],
+        [sign * x, y, 0.0],
+        [sign * dx, y, 0.0],
+    ];
+    let profile = [0, 1, 2, 3].map(|i| Curve::Line {
+        start: points[i],
+        end: points[(i + 1) % 4],
+    });
+    let body = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        h,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let upright = [sign * x, y, h / 2.0];
+    if upright_first {
+        blend(
+            &body,
+            Blend::Round,
+            &[edge_at(&body, upright)],
+            &[big],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+    }
+    // The adapter lists earlier rounds latest first, keeping each turn's chronological group.
+    let mut picks = Vec::new();
+    for (z, r, group) in [(0.0, small, 1), (h, big, 0)] {
+        for [u, v] in [
+            [x / 2.0, 0.0],
+            [x, y / 2.0],
+            [(x + dx) / 2.0, y],
+            [dx / 2.0, y / 2.0],
+        ] {
+            picks.push(([sign * u, v, z], r, group));
+        }
+    }
+    if upright_first {
+        // Independent control: both new quarter circles must be in the same call as the rims.
+        let d = big * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        picks.push(([sign * (x - d), y - d, 0.0], small, 1));
+        picks.push(([sign * (x - d), y - d, h], big, 0));
+    } else {
+        picks.push((upright, big, 2));
+    }
+    if reverse {
+        picks.reverse();
+    }
+    let points = picks.iter().map(|p| p.0).collect::<Vec<_>>();
+    let edges = solidcore_ops::pick::edges(&body, &points, 1e-6)
+        .unwrap()
+        .unwrap();
+    let (sizes, turns): (Vec<_>, Vec<_>) = picks
+        .iter()
+        .map(|&(_, r, group)| {
+            (
+                r,
+                EdgeTurn {
+                    turn: Turn::Mitre,
+                    group,
+                },
+            )
+        })
+        .unzip();
+    let result = blend_with_turns(
+        &body,
+        Blend::Round,
+        &edges,
+        &sizes,
+        &turns,
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(result.dropped, vec![false; picks.len()]);
+    assert_eq!(result.made.len(), if upright_first { 10 } else { 11 });
+    body.check_solid().unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+    let (v, area) = (body.volume(1e-10).unwrap(), body.area(1e-10).unwrap());
+    assert!(
+        rel(v, want_v) < 1e-9,
+        "sign={sign} reverse={reverse}: {v} vs {want_v}"
+    );
+    assert!(
+        rel(area, want_a) < 1e-9,
+        "sign={sign} reverse={reverse}: {area} vs {want_a}"
+    );
+    // Six planes, nine cylinders and two end patches. The sphere has three sides (its
+    // contact with the cap is a point), the torus four. Both meet the same upright.
+    assert_eq!(body.counts().unwrap(), [17, 34, 19]);
+    let (record, order) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let seams = {
+        let b = body.kernel();
+        let checker = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let vertical = Vec3::new(0.0, 0.0, 1.0);
+        let axis_at = |z| Vec3::new(sign * (x - big), y - big, z);
+        let mut upright_face = None;
+        let mut ends = Vec::new();
+        for &f in b.face_list() {
+            let surface = face::surface(&b, f).unwrap().unwrap();
+            if let SurfaceKind::Cone(c) = surface.kind() {
+                let cone = c.canonical();
+                if cone.origin.z_axis().cross(vertical).length() < 1e-12 {
+                    assert!(c.is_cylinder() && cone.semi_angle_deg == 0.0);
+                    assert!(rel(cone.radius, big) < 1e-12);
+                    let offset = cone.origin.origin() - axis_at(0.0);
+                    assert!(offset.cross(vertical).length() < 1e-9);
+                    let Some(BlendRef::Exact { round, net }) = surface.procedural_blend() else {
+                        panic!("the upright must retain its exact round");
+                    };
+                    assert_eq!(round.class, ExactClass::Line);
+                    assert!(rel(round.radius(), big) < 1e-12);
+                    assert_eq!(round.recertify(&checker, net).unwrap(), 0.0);
+                    assert!(upright_face.replace(f).is_none());
+                }
+                continue;
+            }
+            // The sphere can also be stored as a revolution of major radius zero.
+            let (centre, major, minor) = if let SurfaceKind::BallPatch(ball) = surface.kind() {
+                (ball.centre(), 0.0, ball.radius())
+            } else {
+                let Some((centre, axis, major, minor)) = circle_round_torus(surface).unwrap()
+                else {
+                    continue;
+                };
+                assert!((axis.z.abs() - 1.0).abs() < 1e-12);
+                (centre, major, minor)
+            };
+            let sides = solidcore::topology::face::p4::edges(&b, f, None, false, None).unwrap();
+            let (radius, z) = if sides.len() == 3 {
+                let net = match surface.kind_with_nurb(&checker).unwrap() {
+                    SurfaceKind::BallPatch(ball) => ball.net(),
+                    SurfaceKind::SurfOfRevolution(rev) => rev.base(),
+                    SurfaceKind::Torus(torus) => torus.base().base(),
+                    _ => panic!("missing spherical net"),
+                };
+                assert!(
+                    BallPatch::is_on_sphere(net, axis_at(h - big), big, ON_SPHERE_REL_TOL).unwrap()
+                );
+                (big, h - big)
+            } else {
+                (small, small)
+            };
+            assert!(centre.distance(axis_at(z)) < 1e-9);
+            assert!(rel(major, big - radius) < 1e-12);
+            assert!(rel(minor, radius) < 1e-12);
+            ends.push(sides);
+        }
+        let cylinder = upright_face.expect("one vertical R5 cylinder");
+        ends.sort_unstable_by_key(Vec::len);
+        assert!(ends.iter().map(Vec::len).eq([3, 4]), "{ends:?}");
+        let mut seams = Vec::new();
+        for sides in ends {
+            let shared = sides
+                .iter()
+                .filter(|&&e| edge::faces(&b, e, None).unwrap().contains(&cylinder))
+                .count();
+            assert_eq!(shared, 1, "each end shares one edge with the same upright");
+            seams.extend(
+                order
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| sides.contains(e).then_some(i)),
+            );
+        }
+        seams
+    };
+    let report = body
+        .continuity_report(
+            &order,
+            &seams,
+            5,
+            ContinuityTolerances {
+                gap_mm: 1e-6,
+                angle_rad: 1e-5,
+                curvature_per_mm: 0.0,
+                curvature_change_per_mm2: 0.0,
+                curvature_change_rate_per_mm3: 0.0,
+            },
+        )
+        .unwrap();
+    assert!(report.unmeasured.is_empty(), "{report:?}");
+    assert_eq!(report.seams.len(), 7);
+    for seam in report.seams {
+        assert!(seam.order_at_stations.is_some_and(|g| g >= 1), "{seam:?}");
+        // The normal at the sphere's pole can be undefined. All interior stations must measure.
+        assert_eq!(
+            seam.stations
+                .iter()
+                .filter(|s| 0.0 < s.edge_fraction && s.edge_fraction < 1.0)
+                .count(),
+            3
+        );
+        // Require sampled G1 and no whole-edge contradiction. Report unresolved
+        // edges separately so a sample never counts as a whole-edge proof.
+        match &seam.g1_all_along {
+            G1AllAlong::Undecided | G1AllAlong::NotDecided(_) => {
+                eprintln!(
+                    "edge {}: sampled G1 only, {:?}",
+                    seam.edge, seam.g1_all_along
+                );
+            }
+            verdict => assert_eq!(verdict, &G1AllAlong::Tangent, "{seam:?}"),
+        }
+    }
+    let (read, _) = Body::from_record(&record, true).unwrap();
+    assert!(read.check(CheckLevel::All).unwrap().is_valid());
+}
+
+#[test]
+fn upright_first_then_both_rims_with_their_arcs() {
+    for sign in [1.0, -1.0] {
+        upright_between_rims(sign, true, false);
+    }
+}
+
+#[test]
+fn upright_between_unequal_rims_has_a_ball_and_a_torus_in_either_pick_order() {
+    for sign in [1.0, -1.0] {
+        for reverse in [false, true] {
+            upright_between_rims(sign, false, reverse);
+        }
+    }
+}
+
 /// The volume a chamfer of distance `d` takes off the edge where a sphere of radius `r`
 /// about the origin meets the plane through the x axis at 30 degrees, on the body that
 /// profile turns 30 degrees towards the plane at 0 degrees (#7859). Every section square
@@ -47746,10 +48347,11 @@ fn slope_end_chamfer_volume(round: f64, d: f64) -> f64 {
 /// ball of `tan 67.5 degrees` = 2.414 at the short edge, where the slope meets x = 20 at 135
 /// degrees, and that ball fits inside a round of 3. This is the open-chain twin of
 /// [`equal_chamfer_around_sloped_rounded_top_builds_up_to_fold_limit`]: five edges that end on
-/// the top, at a slope of 45 degrees. The chamfer builds for every size under
-/// `round tan 22.5 degrees` (1.2426 for 3), with the volume of [`slope_end_chamfer_volume`]
-/// taken off and its strips' corners where the flat strips' setbacks put them. Past that size
-/// it is refused and the body left as it was.
+/// the top, at a slope of 45 degrees. At the sizes checked here, up to 1.2 between rounds of
+/// 3, the chamfer builds with the volume of [`slope_end_chamfer_volume`] taken off and its
+/// strips' corners where the flat strips' setbacks put them. At 1.3, past
+/// `round tan 22.5 degrees` (1.2426 for 3) where the ball is as large as the round, it is
+/// refused and the body left as it was. The sizes close to that limit are not checked here.
 #[test]
 fn an_equal_chamfer_round_the_end_of_a_slope_between_two_rounds_builds_up_to_the_fold_limit() {
     const SQRT_2: f64 = std::f64::consts::SQRT_2;
@@ -51585,6 +52187,98 @@ fn a_foot_round_just_wider_than_its_ledge_rolls_onto_the_ledge_s_rim() {
         assert!(
             (added - want).abs() < 1e-6 * want,
             "{r}: {added}, want {want}"
+        );
+    }
+}
+
+/// A bar along x whose top is a cylinder of radius 15 that runs on tangentially into one of radius
+/// 2.5 and down to its side y = 2.5, joined with a plate beside it (top z = 0, y up to 20) whose
+/// end slopes down at 45 degrees from (5, y, 0), and a round of 1 along the foot of the slope on
+/// the bar (tangency-labs/solidcraft#42053). That round thins out to a point where the plate's
+/// top meets the bar's at a shallow angle. The plate is made taller and starting inside the bar,
+/// so that its foot is rounded all along, and cut down to z = 0 around the bar afterwards.
+fn bar_with_a_sloped_plate_rounded_at_its_foot() -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let depth = 2.543_560_762_610_401;
+    let (my, mz) = (1.0, -0.252_272_915_132_479_6);
+    let at = |y: f64, z: f64| [-20.0, y, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    // clockwise about (y, z), from one point to the other
+    let arc = |[y, z]: [f64; 2], [ay, az]: [f64; 2], [by, bz]: [f64; 2]| Curve::Arc {
+        center: at(y, z),
+        axis: [-1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: det::hypot(ay - y, az - z),
+        start: -det::atan2(az - z, ay - y),
+        end: -det::atan2(bz - z, by - y),
+    };
+    let bar = [
+        line(at(2.5, -depth), at(2.5, -20.0)),
+        line(at(2.5, -20.0), at(-5.0, -20.0)),
+        line(at(-5.0, -20.0), at(-5.0, 1.0)),
+        arc([-5.0, -14.0], [-5.0, 1.0], [my, mz]),
+        arc([0.0, -depth], [my, mz], [2.5, -depth]),
+    ];
+    let plate = [
+        line([10.0, -2.0, 5.0], [10.0, -2.0, -12.0]),
+        line([10.0, -2.0, -12.0], [-7.0, -2.0, -12.0]),
+        line([-7.0, -2.0, -12.0], [10.0, -2.0, 5.0]),
+    ];
+    let prism = |profile: &[Curve], along: [f64; 3], length: f64| {
+        extrude(profile, along, length, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let bar = prism(&bar, [1.0, 0.0, 0.0], 30.0);
+    let plate = prism(&plate, [0.0, 1.0, 0.0], 22.0);
+    let above = make_box([0.0, -3.0, 0.0], [11.0, 24.0, 8.0]).unwrap();
+    let above = boolean(above, bar.copy().unwrap(), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let b = boolean(bar, plate, BooleanOp::Union).unwrap().unwrap();
+    let foot = [
+        [-2.271_780_381, 2.5, -7.271_780_381],
+        [3.825_745_631, 2.091_650_066, -1.174_254_369],
+    ]
+    .map(|p| nearest_edge(&b, p));
+    let foot = tangent_chain(&b, None, &foot, &[], 2.0_f64.to_radians())
+        .unwrap()
+        .members;
+    blend(&b, Blend::Round, &foot, &[1.0], &[], Corners::Filled).unwrap();
+    boolean(b, above, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// tangency-labs/solidcraft#42053: the edge between the slope and the plate's top is rounded with
+/// its tangent chain, which goes on along the thin end of the older round at the slope's foot. The
+/// ball's contact there leaves the older round's face for the slope's round further down, within a
+/// step of the split's stations, and the far end of the chain has no ball at all. Each row: the
+/// radius and what the round takes away, from the opening of the part by that ball (its top as a
+/// height field, on ever finer grids).
+#[test]
+fn a_round_s_chain_runs_on_along_the_thin_end_of_an_older_round() {
+    all_fixes();
+    let b = bar_with_a_sloped_plate_rounded_at_its_foot();
+    let whole = volume(&b);
+    assert!((whole - 6887.1111).abs() < 1e-3, "the part: {whole}");
+    let top = tangent_chain(
+        &b,
+        None,
+        &[nearest_edge(&b, [5.0, 10.0, 0.0])],
+        &[],
+        2.0_f64.to_radians(),
+    )
+    .unwrap()
+    .members;
+    assert_eq!(top.len(), 2, "{top:?}");
+    for (r, taken) in [(0.2, 0.0164), (0.5, 0.1021), (0.8, 0.2604), (1.0, 0.4058)] {
+        let rounded = b.copy().unwrap();
+        let made = blend(&rounded, Blend::Round, &top, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e}"));
+        assert!(!made.dropped.contains(&true), "r {r}: {:?}", made.dropped);
+        let report = rounded.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report:?}");
+        let got = whole - volume(&rounded);
+        assert!(
+            (got - taken).abs() < 0.005 * taken,
+            "r {r}: {got}, not {taken}"
         );
     }
 }
