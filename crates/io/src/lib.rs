@@ -144,6 +144,7 @@ pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
+pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_records;
 pub use native_cad::native_cad_shapeless_sketches;
@@ -203,6 +204,7 @@ pub use dxf::read_dxf;
 pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
+pub use dxf::read_dxf_sketch_file;
 pub use dxf::read_dxf_thinned;
 pub use dxf::write_dxf;
 pub use dxf::write_dxf_entities;
@@ -361,7 +363,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::{Ap242Edition, CurveSet, WrittenPcurves};
+use solidcraft_kernel::{Ap242Edition, CurveSet, StepReadMode, WrittenPcurves};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -508,7 +510,8 @@ pub fn is_step_xml_path(path: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepNames {
     /// Keep meaningful solid names; use a shared face label for `NONE`, otherwise replace
-    /// placeholders with the nearest named product.
+    /// placeholders with the nearest named product. In a file SolidWorks wrote, a name it made up
+    /// from the body's last feature (`Chamfer8`) is a placeholder.
     #[default]
     Auto,
     /// The solid's own name in the file, else the name of the product that holds it.
@@ -566,13 +569,72 @@ pub fn translator_name(n: &str) -> bool {
     label("step translator") || label("step processor") || n.starts_with("=>[")
 }
 
+/// Whether the header of the file `import` was read from names SolidWorks as the program that
+/// wrote it. A file SolidCraft wrote is its own, whatever its description says.
+pub fn written_by_solidworks(import: &solidcraft_kernel::StepImport) -> bool {
+    !import.system.trim().starts_with("SolidCraft")
+        && [&import.system, &import.preprocessor, &import.description].iter().any(|h| h.to_ascii_lowercase().contains("solidworks"))
+}
+
+/// The features SolidWorks names a body after when its user gave it no name: in small letters,
+/// without the hyphens and spaces some of them are written with.
+const SOLIDWORKS_FEATURES: &[&str] = &[
+    "bossextrude",
+    "bossthin",
+    "chamfer",
+    "cirpattern",
+    "combine",
+    "cutextrude",
+    "cutloft",
+    "cutrevolve",
+    "cutsweep",
+    "cutthin",
+    "dome",
+    "draft",
+    "extrude",
+    "fillet",
+    "hole",
+    "loft",
+    "lpattern",
+    "mirror",
+    "pattern",
+    "revolve",
+    "rib",
+    "scale",
+    "shell",
+    "split",
+    "sweep",
+    "thicken",
+    "varfillet",
+];
+
+/// A name SolidWorks gives a body by itself: the last feature that made it and that feature's
+/// number (`Chamfer8`, `Boss-Extrude1`), with the body's number behind it where one feature made
+/// several (`LPattern1[2]`), or `Sharp Edges`. A feature word alone, or with more words, is a
+/// name somebody chose (`Chamfer`, `Mirror bracket 2`).
+fn solidworks_feature_name(n: &str) -> bool {
+    let n = n.trim();
+    let counted = n.strip_suffix(']').and_then(|n| n.rsplit_once('[')).filter(|(_, k)| !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()));
+    let n = counted.map_or(n, |(n, _)| n);
+    let word = n.trim_end_matches(|c: char| c.is_ascii_digit());
+    let word_alone: String = word.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| c.to_ascii_lowercase()).collect();
+    (word.len() < n.len() && SOLIDWORKS_FEATURES.contains(&word_alone.as_str())) || n.eq_ignore_ascii_case("sharp edges")
+}
+
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
-/// one is missing or says nothing.
-fn choose_body_name(name: &str, common_face_name: Option<&String>, path: &[String], instance: Option<&String>, names: StepNames) -> String {
+/// one is missing or says nothing. `solidworks`: a name SolidWorks made up says nothing either.
+fn choose_body_name(
+    name: &str,
+    common_face_name: Option<&String>,
+    path: &[String],
+    instance: Option<&String>,
+    names: StepNames,
+    solidworks: bool,
+) -> String {
     let usable = |n: &&String| !generic_name(n);
     let chosen = match names {
         StepNames::Auto if name.trim().eq_ignore_ascii_case("none") => common_face_name.filter(usable),
-        StepNames::Auto if !generic_name(name) => None,
+        StepNames::Auto if !generic_name(name) && !(solidworks && solidworks_feature_name(name)) => None,
         StepNames::Auto => path.iter().rev().find(usable).or_else(|| instance.filter(usable)),
         StepNames::Solid => None,
         StepNames::Product => path.last().filter(usable),
@@ -581,14 +643,25 @@ fn choose_body_name(name: &str, common_face_name: Option<&String>, path: &[Strin
     chosen.cloned().unwrap_or_else(|| name.to_string())
 }
 
-fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
-    choose_body_name(&b.name, b.common_face_name.as_ref(), &b.path, b.instance.as_ref(), names)
+fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames, solidworks: bool) -> String {
+    choose_body_name(&b.name, b.common_face_name.as_ref(), &b.path, b.instance.as_ref(), names, solidworks)
+}
+
+/// The automatic names the bodies of a SolidWorks file had while its feature names counted as
+/// names (before #8196), in one flat component or not; `None` for any other file. A link
+/// finds its bodies by them: the part's name is the same for all its bodies.
+pub fn names_with_solidworks_features(import: &solidcraft_kernel::StepImport, flat: bool) -> Option<Vec<String>> {
+    if !written_by_solidworks(import) {
+        return None;
+    }
+    let names: Vec<String> = import.bodies.iter().map(|b| body_name(b, StepNames::Auto, false)).collect();
+    Some(if flat { flat_body_names(import, &names) } else { names })
 }
 
 /// The body names `records` produces under `names`, read directly from the stored metadata without
 /// rebuilding any B-rep bodies.
 pub fn records_body_names(records: &solidcraft_kernel::ImportRecords, names: StepNames) -> Vec<String> {
-    records.bodies.iter().map(|b| choose_body_name(&b.name, None, &b.path, b.instance.as_ref(), names)).collect()
+    records.bodies.iter().map(|b| choose_body_name(&b.name, None, &b.path, b.instance.as_ref(), names, false)).collect()
 }
 
 /// A name a flattened body should not keep: one [`generic_name`] gives up on, a name an exporting
@@ -842,18 +915,20 @@ pub fn step_import_feature_named(bytes: &[u8], file: &str, names: StepNames) -> 
 
 /// [`step_import_feature_named`], a STEP, IGES, FreeCAD or Rhino file read by `reader`.
 pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, reader: StepReader) -> Result<StepFeature> {
-    step_import_feature_selection(bytes, file, names, reader, None)
+    step_import_feature_selection(bytes, file, names, reader, None, StepReadMode::default())
 }
 
 /// [`step_import_feature_read`] reading only the body occurrence `body_index` names, when one is
 /// given (see [`solidcraft_kernel::step_import_selection_shared`]). Only a STEP file read by
-/// SolidCraft's own reader can be selected from.
+/// SolidCraft's own reader can be selected from. `mode`: how STEP text is read, as a new import or as
+/// one an older design holds.
 pub fn step_import_feature_selection(
     bytes: &[u8],
     file: &str,
     names: StepNames,
     reader: StepReader,
     body_index: Option<usize>,
+    mode: StepReadMode,
 ) -> Result<StepFeature> {
     if body_index.is_some() && !reader.supports_body_selection(file) {
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
@@ -862,16 +937,22 @@ pub fn step_import_feature_selection(
     // A name of no CAD format holds STEP text (a link keeps the name of the file it came from).
     if !is_step_path(file) {
         limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
-        return step_text_import_feature(bytes, file, names, body_index);
+        return step_text_import_feature(bytes, file, names, body_index, mode);
     }
-    let options = formats::ReadOptions { names, reader, body_index, ..Default::default() };
+    let options = formats::ReadOptions { names, reader, body_index, step_mode: mode, ..Default::default() };
     formats::read_brep(bytes, file, &options).map(|read| read.feature)
 }
 
 /// STEP bytes read by SolidCraft's own reader. STEP is 7-bit text with escapes; stray 8-bit bytes
 /// are tolerated.
-pub(crate) fn step_text_import_feature(bytes: &[u8], file: &str, names: StepNames, body_index: Option<usize>) -> Result<StepFeature> {
-    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index)
+pub(crate) fn step_text_import_feature(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    body_index: Option<usize>,
+    mode: StepReadMode,
+) -> Result<StepFeature> {
+    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index, mode)
 }
 
 /// An Import feature that keeps `text`: a STEP file's own, or the STEP that `file` (`bytes`) was
@@ -883,23 +964,25 @@ pub(crate) fn restated_import_feature(
     file: &str,
     names: StepNames,
     body_index: Option<usize>,
+    mode: StepReadMode,
 ) -> Result<StepFeature> {
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
     design::check_step_importable(&text)?;
-    let imp = solidcraft_kernel::step_import_selection_shared(&text, body_index)?;
+    let imp = solidcraft_kernel::step_import_selection_shared_mode(&text, body_index, mode)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
     // Automatic names never keep a translator's: with no named product, the file's name.
+    let solidworks = written_by_solidworks(&imp);
     let body_names: Vec<String> = imp
         .bodies
         .iter()
         .map(|b| {
-            let n = body_name(b, names);
+            let n = body_name(b, names, solidworks);
             if names == StepNames::Auto && translator_name(&n) { stem.clone() } else { n }
         })
         .collect();
@@ -997,7 +1080,8 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
+    let solidworks = written_by_solidworks(&imp);
+    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names, solidworks)).collect();
     let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
@@ -1048,7 +1132,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, StepNames::default())).collect();
+    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, StepNames::default(), false)).collect();
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
         ([root], _) if !generic_name(&root.name) => root.name.clone(),
@@ -5757,9 +5841,9 @@ ENDSEC;END-ISO",
         assert_eq!(body.common_face_name, None);
         body.path = vec!["Part".into()];
         body.instance = Some("Part-1".into());
-        assert_eq!(body_name(&body, StepNames::Auto), "nOnE", "without a shared face name, preserve the source label");
+        assert_eq!(body_name(&body, StepNames::Auto, false), "nOnE", "without a shared face name, preserve the source label");
         body.path.clear();
-        assert_eq!(body_name(&body, StepNames::Auto), "nOnE", "an instance does not replace an unchanged source label");
+        assert_eq!(body_name(&body, StepNames::Auto, false), "nOnE", "an instance does not replace an unchanged source label");
         // The timeline entry is the root product's name whatever the bodies are called.
         for choice in [StepNames::Auto, StepNames::Solid, StepNames::Product, StepNames::Instance] {
             assert_eq!(step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap().name, "Frame");
@@ -5778,6 +5862,43 @@ ENDSEC;END-ISO",
         assert_eq!(StepNames::parse(" Product "), Some(StepNames::Product));
         assert_eq!(StepNames::parse("INSTANCE"), Some(StepNames::Instance));
         assert_eq!(StepNames::parse("label"), None);
+    }
+
+    /// The frame as SolidWorks would write it: automatic names pass over the last feature's name,
+    /// whichever part of the header names the program, and keep a name somebody chose.
+    #[test]
+    fn a_solidworks_files_feature_names_give_way_to_the_parts() {
+        let ours = frame_step();
+        let text = ours.replace("'SolidCraft'", "'SolidWorks 2021'");
+        assert_ne!(ours, text, "the header names the program");
+        let names = |text: &str, choice| step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap().body_names;
+        assert_eq!(names(&text, StepNames::Auto), ["Plate", "Post", "Post"]);
+        assert_eq!(names(&text, StepNames::Solid), ["Cut-Extrude3", "Boss-Extrude1", "Boss-Extrude1"]);
+        let before = |text: &str| names_with_solidworks_features(&step_import_feature(text.as_bytes(), "frame.step").unwrap().import, false);
+        assert_eq!(before(&text), Some(names(&text, StepNames::Solid)));
+        assert_eq!(before(&ours), None);
+        // A name of the user's own stays.
+        let chosen = text.replace("'Cut-Extrude3'", "'Mirror'").replace("'Boss-Extrude1'", "'Fillet gauge 5'");
+        assert_eq!(names(&chosen, StepNames::Auto), ["Mirror", "Fillet gauge 5", "Fillet gauge 5"]);
+        for name in ["Chamfer8", "Fillet1", "Sharp Edges", "Boss-Extrude1", "Cut-Extrude12", "LPattern1[2]", "CirPattern3", " mirror2 "] {
+            assert!(solidworks_feature_name(name), "{name:?}");
+        }
+        for name in [
+            "",
+            "Chamfer",
+            "8",
+            "Shell",
+            "Fillet gauge 5",
+            "Bracket2",
+            "Mirror bracket 2",
+            "Fillet1 left",
+            "LPattern[2]",
+            "Fillet1[a]",
+            "Fillet1[]",
+            "]",
+        ] {
+            assert!(!solidworks_feature_name(name), "{name:?}");
+        }
     }
 
     fn stl_volume(bytes: &[u8]) -> f64 {
