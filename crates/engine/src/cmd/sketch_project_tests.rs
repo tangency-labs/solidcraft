@@ -4057,6 +4057,9 @@ fn project_to_surface_along_an_axis() {
         p["direction"] = json!(direction);
         run(&mut s, "sketch.project_to_surface", p);
     }
+    // Along Z the upright line is a point on a level plane: refused, and nothing is added.
+    let p = json!({"sources": [{"sketch": upright, "curve": "x"}], "planes": ["XY"], "direction": "z"});
+    assert!(s.execute("sketch.project_to_surface", &p).unwrap_err().to_string().contains("edge-on"));
     let check = |s: &Session| {
         let st = s.model.state();
         let wires = &st.sketch(made).unwrap().sketch.wires;

@@ -2587,12 +2587,15 @@ pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<Wi
 /// Curve `ci` of `ss` moved along `along` onto the plane `onto`: its points (for display) and its
 /// exact curves, as [`sketch_curves`] gives them. An arc is taken in its rational form, which the
 /// move turns into the exact ellipse it makes. `None` where the plane is edge-on to `along`, or
-/// where the curve is seen edge-on and would fold onto a line or a point.
+/// where the curve is seen edge-on and would fold onto a line or a point. A straight line folds only
+/// where it runs along `along` itself, so it may lie in a sketch that is edge-on.
 fn curve_onto_plane(ss: &crate::eval::SolvedSketch, ci: usize, onto: &Plane, along: Vec3) -> Option<(Vec<Vec3>, Vec<WireCurve>)> {
     use cad_geom::space_section::onto_plane_along;
     use solidcraft_kernel::api::record::brep::Curve;
-    // The curve's own plane must face the projection as well.
-    if !onto_plane_along(&mut [], &ss.plane, along) {
+    // The curve's own plane must face the projection as well, unless the curve is a line.
+    let edge_on = !onto_plane_along(&mut [], &ss.plane, along);
+    let pieces = sketch_curves(ss, ci);
+    if edge_on && !matches!(pieces.as_slice(), [WireCurve { curve: Curve::Line { .. }, .. }]) {
         return None;
     }
     let place = |points: Vec<[f64; 3]>| -> Option<Vec<[f64; 3]>> {
@@ -2602,13 +2605,15 @@ fn curve_onto_plane(ss: &crate::eval::SolvedSketch, ci: usize, onto: &Plane, alo
     let drawn = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p).into()).collect();
     let points = place(drawn)?.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect();
     let mut exact = Vec::new();
-    for WireCurve { curve, interval } in sketch_curves(ss, ci) {
+    for WireCurve { curve, interval } in pieces {
         let (curve, interval) = match curve {
             Curve::Circle { .. } | Curve::Ellipse { .. } => solidcraft_kernel::api::forms::curve(&curve, interval)?,
             curve => (curve, interval),
         };
         let curve = match curve {
             Curve::Line { start, end } => match place(vec![start, end])?.as_slice() {
+                // Along the projection, the line would be a point.
+                [start, end] if edge_on && solidcraft_kernel::points::points_meet(*start, *end, 1e-9).unwrap_or(true) => return None,
                 [start, end] => Curve::Line { start: *start, end: *end },
                 _ => return None,
             },
