@@ -108,8 +108,8 @@ fn a_join_behind_a_hairline_step_saved_by_0_69_0_says_it_came_out_differently() 
 }
 
 /// #35000 review (Scripts 1 & 2): a rounded block joined with a box 0.0000297 mm lower than
-/// flush (`distinct_parallel_planes`) and a 10 x 8 x 6 block cut 0.0000118 mm deep by a tangent
-/// cylinder (`parallel_supports` fallback) both build with their exact volumes.
+/// flush and a 10 x 8 x 6 block cut 0.0000118 mm deep by a tangent cylinder both build with their
+/// exact volumes.
 #[test]
 fn rounded_block_low_box_join_and_tangent_cylinder_shallow_cut_keep_exact_volumes() {
     // Script 1: 20 x 16 x 12 block with two R2 top fillets joined with 8 x 10 x 7.9999703 box.
@@ -138,7 +138,7 @@ fn rounded_block_low_box_join_and_tangent_cylinder_shallow_cut_keep_exact_volume
 /// `tilted-shallow-groove-0.70.0.sc` was saved by SolidCraft 0.70.0 from a 50 mm cube cut
 /// 0.000018 mm deep along its -Y face by a 10 x 1.000018 x 52 box tilted by 0.000001 degrees
 /// about Z. 0.70.0 skipped the near-parallel pair and warned that the cut removed no material,
-/// saving the intact 6-face cube (125000 mm³). With `parallel_supports`, the groove is cut
+/// saving the intact 6-face cube (125000 mm³). The groove is cut now
 /// (10 faces, 124999.991 mm³). Opened now, the saved cube is shown first, the rebuild says it
 /// came out differently and keeps it, and Undo shows the grooved cube.
 #[test]

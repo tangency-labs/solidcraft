@@ -278,6 +278,17 @@ impl Drop for GeometryOwnerScope<'_, '_> {
     }
 }
 
+/// Whether `find_region_of_other_face_with_void` is constrained to the regions a face's mated
+/// edges share and the operation's kept void/solid side (radial-sector recovery paths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatedRegions {
+    /// The plain search.
+    Free,
+    /// Constrained; `differed` once a face got another region than the plain search gives it
+    /// (#42255).
+    Constrained { differed: bool },
+}
+
 /// The kernel adapter for the ported merge and topology-intersector stages.
 /// The canonical merge state owns the single shared face/edge/vertex mate store;
 /// notifications use `records` and the attributes supplied to each operation.
@@ -290,9 +301,8 @@ pub struct ManifoldKernelAdapter<'a> {
     pub records: crate::topology::topology::NotifyRecords,
     /// `m_bTopologyDeleted`; dependency editing stages update this same flag.
     pub topology_deleted: bool,
-    /// When set, constrain `find_region_of_other_face_with_void` to mated-edge regions and
-    /// the operation's kept void/solid side (used on radial-sector recovery paths).
-    pub(crate) constrain_mated_regions: bool,
+    /// How a face's region is searched among those its mated edges share.
+    pub(crate) mated_regions: MatedRegions,
     /// Set by a difference or intersection: a region that cannot take a copied face, or
     /// that lies on the wrong void/solid side of the operation, is looked for again among
     /// those the face's mated edges share. A union leaves the failure to the radial-sector
@@ -411,10 +421,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
     fn swap_state(&mut self, other: &mut ManifoldKernelAdapter<'_>) {
         std::mem::swap(&mut self.merge, &mut other.merge);
         std::mem::swap(&mut self.topology_deleted, &mut other.topology_deleted);
-        std::mem::swap(
-            &mut self.constrain_mated_regions,
-            &mut other.constrain_mated_regions,
-        );
+        std::mem::swap(&mut self.mated_regions, &mut other.mated_regions);
         std::mem::swap(
             &mut self.recheck_mated_regions,
             &mut other.recheck_mated_regions,
@@ -432,7 +439,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             merge: MergeState::new(Relations::default()),
             records: crate::topology::topology::NotifyRecords::new(),
             topology_deleted: false,
-            constrain_mated_regions: false,
+            mated_regions: MatedRegions::Free,
             recheck_mated_regions: false,
             keys,
             body_ids: match keys {
@@ -735,6 +742,10 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             });
         }
         let options = self.merge.options;
+        let brought = primary
+            .as_ref()
+            .map(crate::heal::bad_gaps::wide_edge_tolerances)
+            .unwrap_or_default();
         let assigned = manifold_boolean(
             kernels, primary, other, self, state, attributes, options, manifold, operation, lock,
         )?;
@@ -753,11 +764,13 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
         {
             if let Some(body) = primary.as_mut() {
                 // The merge has restored the result to world coordinates. Certify the
-                // copied boundaries at the coordinates and tolerances the result keeps.
-                crate::heal::bad_gaps::tighten_copied_edge_tolerances(
+                // copied boundaries and the primary's shortened ones at the coordinates and
+                // tolerances the result keeps.
+                crate::heal::bad_gaps::tighten_boolean_edge_tolerances(
                     kernels.primary,
                     body,
                     &self.merge.intersector.copied_edges,
+                    &brought,
                 )?;
             }
         }
@@ -1021,6 +1034,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             // remains stable so surviving handles keep their identities.
             result.map(|_| ())
         })?
+    }
+
+    fn take_dropped_definition(&mut self) -> Option<SolidError> {
+        self.intersector.take_dropped_definition()
     }
 
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()> {
@@ -1319,6 +1336,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         self.merge.intersector.edges.other(edge)
     }
 
+    fn other_edge_mate(&self, edge: EdgeId) -> Option<EdgeId> {
+        self.merge.intersector.edges.primary(edge)
+    }
+
     fn face_mate(&self, face: FaceId) -> Option<FaceId> {
         self.merge.intersector.faces.other(face)
     }
@@ -1515,6 +1536,27 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         faceuse: FaceuseId,
         original_region: Option<RegionId>,
     ) -> Result<MadeFaceuse> {
+        self.make_faceuse_precomputed(
+            kernels,
+            primary,
+            other,
+            attributes,
+            faceuse,
+            original_region,
+            None,
+        )
+    }
+
+    fn make_faceuse_precomputed(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        faceuse: FaceuseId,
+        original_region: Option<RegionId>,
+        precomputed: Option<&mut p2::MakeFaceusePrecomputed>,
+    ) -> Result<MadeFaceuse> {
         let keys = self.keys;
         let vertex_source = |id| keys.object(true, EntityRef::Vertex(id));
         let destination = |entity| keys.object(false, entity);
@@ -1542,7 +1584,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             None => MergeContext::Shared(kernels.primary),
         };
         let mut faces = Vec::new();
-        let made = p2::make_faceuse_with(
+        let made = p2::make_faceuse_with_precomputed(
             ctx,
             primary,
             other,
@@ -1551,6 +1593,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             &mut self.merge.intersector,
             &mut copy,
             Some(&mut faces),
+            precomputed,
         )?;
         Ok(MadeFaceuse {
             old_region: made.old_region,
@@ -1583,7 +1626,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         faceuse: FaceuseId,
         required_void: Option<bool>,
     ) -> Result<Option<RegionId>> {
-        if !self.constrain_mated_regions {
+        let MatedRegions::Constrained { differed } = self.mated_regions else {
             let found = self.find_region_of_other_face(k, primary, other, faceuse)?;
             // A region none of the face's mated edges share was read wrong at one edge, and
             // the merge cannot get past it (SolidCraft#19326). When a face is placed on the
@@ -1629,15 +1672,33 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                 }
             }
             return Ok(found);
-        }
-        p1::find_brep_region_of_other_face_with_void(
+        };
+        let found = p1::find_brep_region_of_other_face_with_void(
             k,
             primary,
             other,
             faceuse,
             self.merge.intersector.edges.other_to_primary(),
             required_void,
-        )
+        )?;
+        // Only the first difference is asked: from there on the two unions are not the same.
+        if !differed {
+            let plain = k
+                .contact_readings()
+                .only_asking(|| self.find_region_of_other_face(k, primary, other, faceuse));
+            let differed = match plain {
+                Ok(plain) => plain != found,
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                    return Err(e)
+                }
+                Err(_) => true,
+            };
+            self.mated_regions = MatedRegions::Constrained { differed };
+        }
+        Ok(found)
+    }
+    fn placed_by_rule(&self) -> bool {
+        self.mated_regions == MatedRegions::Constrained { differed: true }
     }
     fn set_intersection_loop_closed(&mut self, closed: bool) {
         self.merge.intersection_loop_closed = Some(closed);
