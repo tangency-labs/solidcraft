@@ -254,7 +254,7 @@ fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&M
 }
 
 /// Trial: also follow where the face is the only one on its surface.
-const JOINT_ALONE: bool = true;
+const JOINT_ALONE: bool = false;
 
 /// How many faces of `body` lie on the surface of face `face` of `of`.
 fn faces_on_surface(body: &ModelBody, (of, face): (&ModelBody, usize)) -> usize {
