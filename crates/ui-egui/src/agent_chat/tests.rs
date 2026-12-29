@@ -14608,6 +14608,7 @@ fn persistence_failed_save_retries_do_not_duplicate_archived_active_chat() {
         session_id: None,
         session_cwd: None,
         session_agent_id: None,
+        agent_base_url: None,
         design_fingerprint: None,
         items: Vec::new(),
         times: Vec::new(),
@@ -14995,4 +14996,193 @@ fn resume_context_note_stays_strictly_within_char_budget_with_large_plan() {
     );
     assert!(note.contains("Saved plan:"));
     assert!(note.contains("Recent conversation:"));
+}
+
+fn test_api_agent_pref(id: &str, name: &str, base_url: &str) -> agents::AgentConfig {
+    agents::AgentConfig {
+        id: id.into(),
+        name: name.into(),
+        kind: agents::Kind::Api,
+        base_url: base_url.into(),
+        model: "gpt-4o-mini".into(),
+        allow_insecure_http: true,
+        ..Default::default()
+    }
+}
+
+fn save_api_conversation(store_dir: &std::path::Path, design_path: &str, id: &str, name: &str, base_url: &str) {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(store_dir.to_path_buf());
+    app.session.path = Some(design_path.to_string());
+    app.preferences.agents.push(test_api_agent_pref(id, name, base_url));
+    app.agent_chat.agent_id = Some(id.into());
+    app.agent_chat.running_id = id.into();
+    app.agent_chat.running_kind = Some(agents::Kind::Api);
+    app.agent_chat.running_endpoint = base_url.into();
+    let (_script, ctx) = attach_script(&mut app);
+    send(&mut app, &ctx, "Design a mounting bracket".into());
+    finish_turn(&mut app.agent_chat, &mut app.session);
+    persist_active_now(&mut app);
+}
+
+#[test]
+fn resume_same_api_endpoint_shows_no_endpoint_notice() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-api-same-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let design_path = dir.join("same-api.sc").to_string_lossy().into_owned();
+    save_api_conversation(&store_dir, &design_path, "api-a", "Studio API", "https://api-a.example/v1/");
+
+    let mut reopened = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    reopened.agent_chat.store_root = Some(store_dir);
+    reopened.session.path = Some(design_path.clone());
+    reopened.preferences.agents.push(test_api_agent_pref("api-a", "Studio API", "https://api-a.example/v1"));
+    reopened.agent_chat.detection = Some(discover::Detection::default());
+    restore_for_path(&mut reopened, &design_path);
+
+    let entry = agents::current(&reopened).expect("same api agent");
+    assert_eq!(entry.id, "api-a");
+    assert!(!api_endpoint_differs(&reopened.agent_chat, &entry));
+    assert!(api_resume_endpoint_notice(&reopened.agent_chat, Some(&entry)).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_different_api_endpoint_shows_pre_send_notice_naming_service() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-api-diff-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let design_path = dir.join("diff-api.sc").to_string_lossy().into_owned();
+    save_api_conversation(&store_dir, &design_path, "api-a", "Studio API", "https://api-a.example/v1");
+
+    let mut reopened = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    reopened.agent_chat.store_root = Some(store_dir);
+    reopened.session.path = Some(design_path.clone());
+    reopened.preferences.agents.push(test_api_agent_pref("api-a", "Studio API", "https://api-a.example/v1"));
+    reopened.preferences.agents.push(test_api_agent_pref("api-b", "External Proxy", "https://api-b.example/v1"));
+    reopened.agent_chat.detection = Some(discover::Detection::default());
+    restore_for_path(&mut reopened, &design_path);
+
+    // Switch to a different API endpoint before connecting or sending.
+    reopened.agent_chat.agent_id = Some("api-b".into());
+    let entry_b = agents::current(&reopened).expect("api-b");
+    let notice = api_resume_endpoint_notice(&reopened.agent_chat, Some(&entry_b)).expect("pre-send notice");
+    assert!(notice.contains("External Proxy"), "notice must name target service: {notice}");
+
+    // Switching back to the original endpoint clears the warning; starting New chat clears it too.
+    reopened.agent_chat.agent_id = Some("api-a".into());
+    let entry_a = agents::current(&reopened).expect("api-a");
+    assert!(api_resume_endpoint_notice(&reopened.agent_chat, Some(&entry_a)).is_none());
+
+    reopened.agent_chat.agent_id = Some("api-b".into());
+    reopened.agent_chat.pending_api_endpoint_notice = Some(entry_b.name.clone());
+    reopened.agent_chat.on_event(Event::Ready { agent: entry_b.name.clone(), images: false });
+    assert!(
+        reopened.agent_chat.items.iter().any(|item| matches!(item, Item::Notice { text, error: false } if text.contains("External Proxy"))),
+        "Event::Ready should record the pre-send notice in the transcript"
+    );
+    // Until the user actually sends a message, the panel notice remains visible so they can still start a New chat.
+    assert!(api_resume_endpoint_notice(&reopened.agent_chat, Some(&entry_b)).is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_edited_api_base_url_shows_pre_send_notice_naming_service() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-api-url-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let design_path = dir.join("edited-url.sc").to_string_lossy().into_owned();
+    save_api_conversation(&store_dir, &design_path, "api-a", "Local Relay", "https://old-host.example/v1");
+
+    // Reopen with the same agent id, but its endpoint URL was edited in Preferences.
+    let mut reopened = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    reopened.agent_chat.store_root = Some(store_dir);
+    reopened.session.path = Some(design_path.clone());
+    reopened.preferences.agents.push(test_api_agent_pref("api-a", "Local Relay", "https://new-host.example/v1"));
+    reopened.agent_chat.detection = Some(discover::Detection::default());
+    restore_for_path(&mut reopened, &design_path);
+
+    let entry = agents::current(&reopened).expect("api-a");
+    let notice = api_resume_endpoint_notice(&reopened.agent_chat, Some(&entry)).expect("edited URL notice");
+    assert!(notice.contains("Local Relay"), "notice must name target service: {notice}");
+
+    // Sending a turn accepts the edited endpoint and clears the warning for subsequent restores.
+    reopened.agent_chat.running_id = "api-a".into();
+    reopened.agent_chat.running_kind = Some(agents::Kind::Api);
+    reopened.agent_chat.running_endpoint = "https://new-host.example/v1".into();
+    let (_script, ctx) = attach_script(&mut reopened);
+    send(&mut reopened, &ctx, "Continue on new relay".into());
+    assert!(api_resume_endpoint_notice(&reopened.agent_chat, Some(&entry)).is_none());
+    assert_eq!(reopened.agent_chat.saved_agent_base_url.as_deref(), Some("https://new-host.example/v1"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_two_owners_save_as_and_clear_session_id_respect_active_stamp() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-two-owners-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let v1 = dir.join("v1.sc").to_string_lossy().into_owned();
+    let v2 = dir.join("v2.sc").to_string_lossy().into_owned();
+    let v1_key = store::StoreKey::design(&v1).unwrap();
+    let v2_key = store::StoreKey::design(&v2).unwrap();
+
+    // Seed v1.sc with an initial conversation and live ACP session.
+    {
+        let mut seed = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        seed.agent_chat.store_root = Some(store_dir.clone());
+        seed.session.path = Some(v1.clone());
+        seed.agent_chat.running_id = "antigravity".into();
+        seed.agent_chat.on_event(Event::SessionId { id: "sess-initial".into(), cwd: "/work".into() });
+        seed.agent_chat.push(persistence_user_item("Shared starting prompt"));
+        persist_active_now(&mut seed);
+    }
+
+    // Two SolidCraft windows both open v1.sc and hold the initial ownership stamp.
+    let mut win1 = persistence_program(&store_dir, Some(&v1));
+    let mut win2 = persistence_program(&store_dir, Some(&v1));
+    let stale_stamp = win1.agent_chat.disk_stamp.clone().expect("win1 stamp");
+
+    // Window 2 starts a new live ACP session on v1.sc and saves its own turn to v1.sc/active/.
+    win2.agent_chat.running_id = "antigravity".into();
+    win2.agent_chat.on_event(Event::SessionId { id: "sess-win2-live".into(), cwd: "/work".into() });
+    win2.agent_chat.push(persistence_user_item("Window 2 active work"));
+    persist_active_now(&mut win2);
+
+    let store = store::Store::new(store_dir.clone());
+    // Stale ownership checks must refuse to detach or steal Window 2's live v1.sc session.
+    assert!(!store.clear_session_id(&v1_key, Some(&stale_stamp)).unwrap());
+    assert!(!store.copy_active_detaching_source_session(&v1_key, Some(&stale_stamp), &v2_key).unwrap());
+    let v1_after_guard = store.load_active(&v1_key).unwrap().expect("v1 still intact");
+    assert_eq!(v1_after_guard.session_id.as_deref(), Some("sess-win2-live"));
+    assert!(store.load_active(&v2_key).unwrap().is_none());
+
+    // Now Window 1 makes a local edit and clicks Save As -> v2.sc.
+    // Window 2's v1.sc/active/ and live session id must stay completely untouched, while v2.sc
+    // receives Window 1's own conversation.
+    win1.agent_chat.push(persistence_user_item("Window 1 forked to v2"));
+    let doc_id = win1.session.document_id.clone();
+    win1.session.path = Some(v2.clone());
+    on_design_saved(&mut win1, &doc_id, Some(&v2), Some(&v1));
+
+    let v1_final = store.load_active(&v1_key).unwrap().expect("v1 kept");
+    assert_eq!(v1_final.session_id.as_deref(), Some("sess-win2-live"), "Window 2's live ACP session on v1 must not be cleared");
+    assert!(
+        v1_final.items.iter().any(|i| matches!(i, Item::User { text, .. } if text == "Window 2 active work")),
+        "Window 2's v1 conversation must remain active on v1"
+    );
+    let v2_final = store.load_active(&v2_key).unwrap().expect("v2 saved");
+    assert!(
+        v2_final.items.iter().any(|i| matches!(i, Item::User { text, .. } if text == "Window 1 forked to v2")),
+        "Window 1's own conversation must be saved to v2"
+    );
+    assert!(
+        !v2_final.items.iter().any(|i| matches!(i, Item::User { text, .. } if text == "Window 2 active work")),
+        "v2 must not steal Window 2's v1 conversation"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -285,6 +285,8 @@ pub struct PanelView {
     pub thinking_folded: bool,
     /// Why the chosen model may not work, if it may not.
     pub model_warning: Option<String>,
+    /// Pre-send warning when resuming a saved conversation on a different or edited API endpoint.
+    pub resume_endpoint_notice: Option<String>,
     /// The chat buttons' tooltip: name and shortcut.
     /// The keys that show or hide the chat, and whether the keymap editor is taking keys.
     pub toggle_keys: Vec<String>,
@@ -317,6 +319,7 @@ impl PanelView {
             if app.agent_chat.state().running() { Some(app.agent_chat.running_id.clone()) } else { current.as_ref().map(|e| e.id.clone()) };
         let permission = permission_agent.as_deref().map_or(app.preferences.ai_permissions, |id| agents::mode_in_force(app, id));
         let visible_models = permission_agent.as_deref().map(|id| super::visible_models_for(&app.preferences, id).to_vec()).unwrap_or_default();
+        let resume_endpoint_notice = super::api_resume_endpoint_notice(&app.agent_chat, current.as_ref());
         let entity_index = super::entity_links::cached_index(app);
         PanelView {
             shown: shown(app),
@@ -337,6 +340,7 @@ impl PanelView {
             turn_limit: app.preferences.agent_chat_turn_limit,
             thinking_folded: app.preferences.agent_thinking_folded,
             model_warning: settings::model_warning(app),
+            resume_endpoint_notice,
             toggle_keys: crate::keymap::keys(app, "ui.assistant"),
             capturing_keys: crate::keymap::capturing(app),
             rtl: crate::i18n::panel_direction(&app.preferences.language) == solidcraft_engine::panels::Direction::Rtl,
@@ -2098,6 +2102,10 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
     });
     if let Some(warning) = &view.model_warning {
         ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
+    }
+    if let Some(notice) = &view.resume_endpoint_notice {
+        let label = ui.add(egui::Label::new(RichText::new(notice).color(t.warning).size(t.font_small)).wrap());
+        solidcraft_ui_registry::publish_rect("agent_chat:resume_endpoint_notice", label.rect);
     }
     if let Some(options) = chat.config_options.clone() {
         config_selects(chat, ui, &options, &view.visible_models);
@@ -5019,6 +5027,7 @@ mod tests {
             turn_limit: 0,
             thinking_folded: true,
             model_warning: None,
+            resume_endpoint_notice: None,
             toggle_keys: Vec::new(),
             capturing_keys: false,
             rtl: false,

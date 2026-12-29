@@ -295,6 +295,7 @@ pub(crate) struct ConversationSnapshot {
     pub session_id: Option<String>,
     pub session_cwd: Option<String>,
     pub session_agent_id: Option<String>,
+    pub agent_base_url: Option<String>,
     pub design_fingerprint: Option<String>,
     pub items: Vec<Item>,
     pub times: Vec<Stamp>,
@@ -346,6 +347,7 @@ pub(crate) struct LoadedConversation {
     pub session_id: Option<String>,
     pub session_cwd: Option<String>,
     pub session_agent_id: Option<String>,
+    pub agent_base_url: Option<String>,
     pub design_fingerprint: Option<String>,
     pub items: Vec<Item>,
     pub times: Vec<Stamp>,
@@ -391,6 +393,8 @@ struct MetaFile {
     session_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     design_fingerprint: Option<String>,
 }
@@ -933,61 +937,115 @@ impl Store {
     /// conversation, archive it under `to/archive/` before replacing it so prior history is never lost.
     #[cfg(test)]
     pub(crate) fn copy_active_to(&self, from: &StoreKey, to: &StoreKey) -> Result<(), String> {
-        self.copy_active_inner(from, to, false)
+        self.copy_active_inner(from, None, to, false).map(|_| ())
+    }
+
+    /// Whether `key/active/` is safe for this window to flush/detach during Save As: true when
+    /// `key/active/` does not yet exist on disk, or when its `meta.json` matches `expected`.
+    pub(crate) fn owns_or_absent_active(&self, key: &StoreKey, expected: Option<&ActiveStamp>) -> bool {
+        let key_dir = key.dir(&self.root);
+        recover_pending_prev(&key_dir);
+        let active_dir = key_dir.join("active");
+        !active_dir.is_dir() || active_owned_by(&active_dir, expected)
+    }
+
+    /// Read the current ownership stamp of `key/active/`, if present and readable.
+    pub(crate) fn active_stamp(&self, key: &StoreKey) -> Option<ActiveStamp> {
+        let key_dir = key.dir(&self.root);
+        recover_pending_prev(&key_dir);
+        let active_dir = key_dir.join("active");
+        active_dir.is_dir().then(|| read_meta_stamp(&active_dir)).flatten()
     }
 
     /// Save As (`v1.sc` -> `v2.sc`) for live ACP sessions: stage the copy (including the live
     /// `session_id`) for `to`, detach `from`'s `session_id` BEFORE publishing `to/active/`, and
     /// then commit `to/active/` so an interrupted Save As can never leave both designs pointing at
     /// the same live ACP session on disk.
-    pub(crate) fn copy_active_detaching_source_session(&self, from: &StoreKey, to: &StoreKey) -> Result<(), String> {
-        self.copy_active_inner(from, to, true)
+    ///
+    /// Ownership rule: returns `Ok(false)` without touching `from` or `to` when `from/active/`
+    /// does not match `expected_from` (for example, when another SolidCraft window took over
+    /// `from/active/` with its own conversation or live session).
+    pub(crate) fn copy_active_detaching_source_session(
+        &self,
+        from: &StoreKey,
+        expected_from: Option<&ActiveStamp>,
+        to: &StoreKey,
+    ) -> Result<bool, String> {
+        self.copy_active_inner(from, expected_from, to, true)
     }
 
-    fn copy_active_inner(&self, from: &StoreKey, to: &StoreKey, detach_source_session: bool) -> Result<(), String> {
+    fn copy_active_inner(
+        &self,
+        from: &StoreKey,
+        expected_from: Option<&ActiveStamp>,
+        to: &StoreKey,
+        detach_source_session: bool,
+    ) -> Result<bool, String> {
         if from == to {
-            return Ok(());
+            return Ok(true);
         }
-        let src_active = from.dir(&self.root).join("active");
+        let from_dir = from.dir(&self.root);
+        recover_pending_prev(&from_dir);
+        let src_active = from_dir.join("active");
         if !src_active.is_dir() {
-            return Ok(());
+            return Ok(false);
+        }
+        if detach_source_session && !active_owned_by(&src_active, expected_from) {
+            return Ok(false);
         }
         let dst_dir = to.dir(&self.root);
         let dst_active = dst_dir.join("active");
-        preserve_existing_active_to_archive(&dst_dir, None)?;
-        let staged = dst_dir.join(".active-copy-tmp");
+        let staged = dst_dir.join(format!(".active-copy-tmp-{}-{}", std::process::id(), NEXT_CONV_SEQ.fetch_add(1, Ordering::Relaxed)));
         if staged.exists() {
             let _ = fs::remove_dir_all(&staged);
         }
         copy_dir_recursive(&src_active, &staged)?;
-        if detach_source_session && let Err(e) = self.clear_session_id(from) {
-            let _ = fs::remove_dir_all(&staged);
-            return Err(e);
+        if detach_source_session {
+            match self.clear_session_id(from, expected_from) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = fs::remove_dir_all(&staged);
+                    return Ok(false);
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&staged);
+                    return Err(e);
+                }
+            }
         }
+        preserve_existing_active_to_archive(&dst_dir, None)?;
         replace_dir_staged(&staged, &dst_active)?;
         let active_id = read_meta_id(&dst_active);
         self.write_context(&dst_dir, to, active_id.as_deref(), unix_ms_now())?;
-        Ok(())
+        Ok(true)
     }
 
     /// Clear persisted ACP session identity from `key`'s active `meta.json` while keeping its
     /// transcript, plan, draft, and archives intact. Called on the source design after Save As so
     /// the original file cannot later resume the live ACP session that continued on the new file.
-    pub(crate) fn clear_session_id(&self, key: &StoreKey) -> Result<(), String> {
-        let meta_path = key.dir(&self.root).join("active").join("meta.json");
-        if !meta_path.is_file() {
-            return Ok(());
+    ///
+    /// Ownership rule: leaves `key/active/` untouched and returns `Ok(false)` when `active/` does
+    /// not match `expected`.
+    pub(crate) fn clear_session_id(&self, key: &StoreKey, expected: Option<&ActiveStamp>) -> Result<bool, String> {
+        let key_dir = key.dir(&self.root);
+        recover_pending_prev(&key_dir);
+        let active_dir = key_dir.join("active");
+        if !active_dir.is_dir() || !active_owned_by(&active_dir, expected) {
+            return Ok(false);
         }
+        let meta_path = active_dir.join("meta.json");
         let bytes = read_bounded(&meta_path, MAX_META_BYTES)?;
         let mut meta: MetaFile = serde_json::from_slice(&bytes).map_err(|e| format!("parse meta.json: {e}"))?;
-        if meta.session_id.is_none() && meta.session_cwd.is_none() && meta.session_agent_id.is_none() {
-            return Ok(());
+        if meta.session_id.is_none() && meta.session_cwd.is_none() {
+            return Ok(true);
         }
         meta.session_id = None;
         meta.session_cwd = None;
         meta.session_agent_id = None;
+        meta.write_tag = Some(new_write_tag());
         let out = serde_json::to_vec_pretty(&meta).map_err(|e| format!("encode meta.json: {e}"))?;
-        write_private_atomic(&meta_path, &out).map_err(|e| format!("write meta.json: {e}"))
+        write_private_atomic(&meta_path, &out).map_err(|e| format!("write meta.json: {e}"))?;
+        Ok(true)
     }
 
     /// First save of an unsaved design: move `unsaved/<id>/` (active + archives) to `designs/<key>/`.
@@ -1260,6 +1318,7 @@ fn write_conversation_dir(
         session_id: snapshot.session_id.clone(),
         session_cwd: snapshot.session_cwd.clone(),
         session_agent_id: snapshot.session_agent_id.clone(),
+        agent_base_url: snapshot.agent_base_url.clone(),
         design_fingerprint: snapshot.design_fingerprint.clone(),
     };
     let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| format!("encode meta.json: {e}"))?;
@@ -1382,6 +1441,7 @@ fn read_conversation_dir(dir: &Path, include_draft: bool) -> Result<LoadedConver
         session_id: meta.session_id,
         session_cwd: meta.session_cwd,
         session_agent_id: meta.session_agent_id,
+        agent_base_url: meta.agent_base_url,
         design_fingerprint: meta.design_fingerprint,
         items,
         times,
@@ -1639,6 +1699,7 @@ fn ensure_archive_meta(dir: &Path, fallback_id: &str) -> Result<(), String> {
         session_id: None,
         session_cwd: None,
         session_agent_id: None,
+        agent_base_url: None,
         design_fingerprint: None,
     };
     let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| format!("encode recovered meta.json: {e}"))?;
@@ -1847,6 +1908,7 @@ mod tests {
             session_id: Some("sess-123".into()),
             session_cwd: Some("/work".into()),
             session_agent_id: Some("antigravity".into()),
+            agent_base_url: None,
             design_fingerprint: Some("fp-abc".into()),
             items: vec![
                 Item::User {

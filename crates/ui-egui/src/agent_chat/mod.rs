@@ -846,6 +846,10 @@ pub struct AgentChat {
     /// Working folder the persisted ACP session was created in.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) saved_session_cwd: Option<String>,
+    /// API endpoint base URL that last sent/saved this conversation (used to warn before sharing a
+    /// restored conversation with a different or edited API endpoint).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) saved_agent_base_url: Option<String>,
     /// Lightweight design fingerprint saved with the last turn (used in PR 2 stale-CAD guard).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) saved_fingerprint: Option<String>,
@@ -881,6 +885,15 @@ pub struct AgentChat {
     /// failure preserves `restored_from_store` for the next retry.
     #[cfg(not(target_arch = "wasm32"))]
     pending_fallback_on_ready: bool,
+    /// True from restoring a non-empty conversation until its first live turn is actually sent, so
+    /// API endpoint mismatch notices remain visible before sending even after `Event::Ready` and
+    /// switching endpoints before sending keeps reloading the saved transcript.
+    #[cfg(not(target_arch = "wasm32"))]
+    awaiting_first_resumed_turn: bool,
+    /// API service name to warn about on `Event::Ready` when resuming a saved chat on a different
+    /// or edited API endpoint.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_api_endpoint_notice: Option<String>,
     /// Stable per-conversation scroll owner and last `ScrollArea` state, carried with `AgentChat`
     /// across tab swaps so switching design tabs never resets or rewinds scroll (#28309).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1511,6 +1524,13 @@ impl AgentChat {
                 } else if self.restored_from_store {
                     self.restored_from_store = false;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(service) = self.pending_api_endpoint_notice.take() {
+                    let notice = tr!("ui.agent_chat_resume_endpoint_notice", service = &service).to_string();
+                    if !matches!(self.items.last(), Some(Item::Notice { text, error: false }) if *text == notice) {
+                        self.notice(notice, false);
+                    }
+                }
                 // Keep the mode across a new chat.
                 if self.config_options.is_none()
                     && let Some(m) = self.restore_mode.take()
@@ -1771,6 +1791,7 @@ impl AgentChat {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     self.pending_fallback_on_ready = false;
+                    self.pending_api_endpoint_notice = None;
                 }
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
@@ -2052,11 +2073,13 @@ pub(crate) fn connect_on(
     chat.results = acp::claude_dir().and_then(|claude| acp::claude_project_dir(&claude, &cwd));
     let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: agent_wake(ctx) };
     let restoring = chat.restored_from_store && !chat.items.is_empty();
+    let restoring_api = (restoring || chat.awaiting_first_resumed_turn) && !chat.items.is_empty() && entry.kind.is_api();
     let same_agent = chat.saved_session_agent_id.as_deref().is_some_and(|id| id == entry.id);
     let resume_sid = if restoring && entry.kind == agents::Kind::Acp && same_agent { chat.saved_session_id.clone() } else { None };
     let acp_fallback_now = restoring && entry.kind == agents::Kind::Acp && resume_sid.is_none();
+    let api_endpoint_notice = (restoring_api && api_endpoint_differs(chat, &entry)).then(|| entry.name.clone());
     let queued_index = chat.queued.as_ref().and_then(|q| q.2);
-    let api_history = if restoring && entry.kind.is_api() { api_resume_history(&chat.items, queued_index) } else { Vec::new() };
+    let api_history = if restoring_api { api_resume_history(&chat.items, queued_index) } else { Vec::new() };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
         agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
         agents::Kind::Acp => {
@@ -2092,6 +2115,7 @@ pub(crate) fn connect_on(
             // Keep `restored_from_store` pending until `Event::Resumed` or `Event::Ready` confirms
             // initialization succeeded, so a startup failure preserves restoration state for retries.
             chat.pending_fallback_on_ready = restoring && acp_fallback_now;
+            chat.pending_api_endpoint_notice = api_endpoint_notice;
             b.set_instructions(&preferences.agent_instructions);
             chat.synced_instructions = Some(preferences.agent_instructions.clone());
             let tier = if chat.api_service_tier.as_ref().is_some_and(|c| c.agent_id == entry.id && c.endpoint == entry.base_url) {
@@ -3540,6 +3564,7 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
         chat.saved_session_id = None;
         chat.saved_session_agent_id = None;
         chat.saved_session_cwd = None;
+        chat.saved_agent_base_url = None;
         chat.saved_fingerprint = None;
         chat.saved_config_choices.clear();
         chat.has_saved_on_disk = false;
@@ -3550,6 +3575,8 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
         chat.pending_resume_seed = false;
         chat.check_stale_design = false;
         chat.pending_fallback_on_ready = false;
+        chat.awaiting_first_resumed_turn = false;
+        chat.pending_api_endpoint_notice = None;
     }
     chat.items.clear();
     chat.reset_scroll();
@@ -3746,6 +3773,19 @@ fn start_turn_with_on(
     } else {
         chat.seen.as_ref().and_then(Revision::get::<solidcraft_engine::doc::Document>).and_then(|seen| changed_note(&seen, &session.doc))
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chat.awaiting_first_resumed_turn = false;
+        if chat.running_kind.is_some_and(agents::Kind::is_api) {
+            if !chat.running_id.is_empty() {
+                chat.saved_session_agent_id = Some(chat.running_id.clone());
+            }
+            chat.saved_agent_base_url = (!chat.running_endpoint.is_empty()).then(|| chat.running_endpoint.clone());
+            chat.persist_dirty = true;
+        } else if chat.running_kind == Some(agents::Kind::Acp) && chat.saved_agent_base_url.take().is_some() {
+            chat.persist_dirty = true;
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let resume_note: Option<String> = if std::mem::take(&mut chat.pending_resume_seed) {
         chat.check_stale_design = false;
@@ -6386,6 +6426,7 @@ fn snapshot_chat(chat: &AgentChat) -> store::ConversationSnapshot {
         session_id: if session_seeded { chat.saved_session_id.clone() } else { None },
         session_cwd: if session_seeded { chat.saved_session_cwd.clone() } else { None },
         session_agent_id: if session_seeded { chat.saved_session_agent_id.clone() } else { None },
+        agent_base_url: chat.saved_agent_base_url.clone(),
         design_fingerprint: chat.saved_fingerprint.clone(),
         items: chat.items.clone(),
         times: chat.times.clone(),
@@ -6411,12 +6452,16 @@ fn apply_loaded_chat(chat: &mut AgentChat, loaded: store::LoadedConversation) {
         chat.mode = loaded.mode;
     }
     chat.saved_session_id = loaded.session_id;
-    chat.saved_session_agent_id = if chat.saved_session_id.is_some() { loaded.session_agent_id.or_else(|| chat.agent_id.clone()) } else { None };
+    chat.saved_session_agent_id =
+        if chat.saved_session_id.is_some() || !chat.items.is_empty() { loaded.session_agent_id.or_else(|| chat.agent_id.clone()) } else { None };
     chat.saved_session_cwd = loaded.session_cwd;
+    chat.saved_agent_base_url = loaded.agent_base_url;
     chat.saved_fingerprint = loaded.design_fingerprint;
     chat.saved_config_choices = loaded.config_choices;
     chat.pending_resume_seed = false;
     chat.pending_fallback_on_ready = false;
+    chat.pending_api_endpoint_notice = None;
+    chat.awaiting_first_resumed_turn = !chat.items.is_empty();
     chat.check_stale_design = !chat.items.is_empty() && chat.saved_fingerprint.is_some();
     chat.input = loaded.draft.input;
     chat.input_chars = chat.input.chars().count();
@@ -6878,6 +6923,32 @@ pub(crate) fn on_design_recovered(app: &mut SolveApp, uid: u64, old_id: &str, ne
     true
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn save_as_chat(store: &store::Store, old_key: &store::StoreKey, new_key: &store::StoreKey, chat: &mut AgentChat) {
+    if store.owns_or_absent_active(old_key, chat.disk_stamp.as_ref()) {
+        let _ = persist_chat(store, old_key, chat);
+        match store.copy_active_detaching_source_session(old_key, chat.disk_stamp.as_ref(), new_key) {
+            Ok(true) => {
+                chat.disk_stamp = store.active_stamp(new_key);
+                chat.has_saved_on_disk = chat.disk_stamp.is_some();
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("agent_chat store: Save As copy failed: {e}");
+                return;
+            }
+        }
+    }
+    // Another window owns `old_key/active/` (or `old_key` had no active folder on disk): leave
+    // `old_key` untouched and persist this window's own conversation directly to `new_key`.
+    chat.disk_stamp = None;
+    if chat_has_persistable_content(chat) {
+        chat.persist_dirty = true;
+        let _ = persist_chat(store, new_key, chat);
+    }
+}
+
 /// A design finished saving (`file.save`, `file.save_as`, or `file.save_all`).
 /// - Save As (`v1.sc` -> `v2.sc`): copies the active conversation to `v2.sc`, keeping `v1.sc` and its archives intact.
 /// - First save of an unsaved design: promotes `unsaved/<id>/` (active + archives) to `designs/<new-key>/`.
@@ -6895,10 +6966,7 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
 
     if app.session.document_id == document_id {
         if is_save_as && let Some(old_key) = previous_path.and_then(store::StoreKey::design) {
-            let _ = persist_chat(&store, &old_key, &mut app.agent_chat);
-            if let Err(e) = store.copy_active_detaching_source_session(&old_key, &new_key) {
-                log::warn!("agent_chat store: Save As copy failed: {e}");
-            }
+            save_as_chat(&store, &old_key, &new_key, &mut app.agent_chat);
         } else if previous_path.is_none() {
             let unsaved_id =
                 app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone()).or_else(|| app.agent_chat.fallback_unsaved_id.take());
@@ -6920,10 +6988,7 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
     for slot in app.docs.background_mut() {
         if slot.session.document_id == document_id {
             if is_save_as && let Some(old_key) = previous_path.and_then(store::StoreKey::design) {
-                let _ = persist_chat(&store, &old_key, &mut slot.agent_chat);
-                if let Err(e) = store.copy_active_detaching_source_session(&old_key, &new_key) {
-                    log::warn!("agent_chat store: background Save As copy failed: {e}");
-                }
+                save_as_chat(&store, &old_key, &new_key, &mut slot.agent_chat);
             } else if previous_path.is_none() {
                 let unsaved_id = slot.autosave.as_ref().map(|s| s.id.clone()).or_else(|| slot.agent_chat.fallback_unsaved_id.take());
                 if let Some(unsaved_id) = unsaved_id
@@ -7128,6 +7193,37 @@ pub(crate) fn design_fingerprint(doc: &solidcraft_engine::doc::Document) -> Stri
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn normalize_base_url(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
+}
+
+/// Whether resuming a restored conversation on `entry` will send the saved transcript to a
+/// different API agent or an edited endpoint URL than the one that saved it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_endpoint_differs(chat: &AgentChat, entry: &agents::Entry) -> bool {
+    if !(chat.restored_from_store || chat.awaiting_first_resumed_turn) || chat.items.is_empty() || !entry.kind.is_api() {
+        return false;
+    }
+    let owner_id = chat.saved_session_agent_id.as_deref().or(chat.agent_id.as_deref());
+    let same_id = owner_id == Some(entry.id.as_str());
+    let same_url = chat.saved_agent_base_url.as_deref().is_some_and(|saved| normalize_base_url(saved) == normalize_base_url(&entry.base_url));
+    !(same_id && same_url)
+}
+
+/// Pre-send warning shown in the Assistant panel when a restored conversation would be shared with
+/// a different API agent or an edited endpoint URL.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_resume_endpoint_notice(chat: &AgentChat, entry: Option<&agents::Entry>) -> Option<String> {
+    let entry = entry?;
+    api_endpoint_differs(chat, entry).then(|| tr!("ui.agent_chat_resume_endpoint_notice", service = &entry.name).to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn api_resume_endpoint_notice(_chat: &AgentChat, _entry: Option<&agents::Entry>) -> Option<String> {
+    None
 }
 
 /// Build structured `(user, text)` history turns for reloading an API backend from a saved
