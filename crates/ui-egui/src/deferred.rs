@@ -68,6 +68,36 @@ pub struct Deferred {
     /// The copies of a paste its worker goes on with ([`crate::paste_job::ahead`]): they stay in the
     /// queue until they land with it.
     pub(crate) ahead: Vec<u64>,
+    /// How many of [`Self::ahead`] the worker has computed: it stops after a while, and the rest wait on.
+    pub(crate) computed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Deferred {
+    /// The copies computed with this one, once it is in: another that waits may be cancelled without
+    /// this one being computed again (#42177 review). Pinned by
+    /// `only_the_copies_computed_with_a_paste_must_wait_still`.
+    fn computed_ahead(&self) -> &[u64] {
+        self.ahead.get(..self.computed.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(&self.ahead)
+    }
+}
+
+/// Of three copies that wait behind a paste the worker computed one with it: a cancel of the last
+/// leaves what is computed as it is, and a cancel of the first does not (#42177 review).
+#[cfg(test)]
+#[test]
+fn only_the_copies_computed_with_a_paste_must_wait_still() {
+    let (mut job, _held) = Deferred::held("component.paste_new");
+    job.ahead = vec![1, 2, 3];
+    assert!(job.computed_ahead().is_empty());
+    job.computed.store(1, std::sync::atomic::Ordering::Relaxed);
+    let mut app = SolveApp::new(Default::default(), Default::default());
+    let wait = |app: &mut SolveApp, serials: &[u64]| {
+        app.deferred_queue = serials.iter().map(|serial| ("component.paste_new".into(), Value::Null, *serial)).collect();
+    };
+    wait(&mut app, &[1, 2]);
+    assert!(crate::paste_job::still_ahead(&app, job.computed_ahead()));
+    wait(&mut app, &[2, 3]);
+    assert!(!crate::paste_job::still_ahead(&app, job.computed_ahead()));
 }
 
 /// A command computed whole beside the window, or why it failed.
@@ -90,6 +120,7 @@ impl Deferred {
             whole: None,
             wake: Default::default(),
             ahead: Vec::new(),
+            computed: Default::default(),
         };
         (job, tx)
     }
@@ -132,6 +163,7 @@ impl Deferred {
             whole: None,
             wake: Default::default(),
             ahead: Vec::new(),
+            computed: Default::default(),
         };
         (job, tx)
     }
@@ -787,7 +819,7 @@ impl SolveApp {
                             prepared.whatever_is_selected(&self.session);
                         }
                         // One of the copies computed with it was taken out of the queue.
-                        !prepared.is_current(&self.session) || !crate::paste_job::still_ahead(self, &job.ahead)
+                        !prepared.is_current(&self.session) || !crate::paste_job::still_ahead(self, job.computed_ahead())
                     }
                     _ => job.revision != self.session.revision,
                 };
@@ -928,6 +960,7 @@ impl SolveApp {
             whole: None,
             wake: Default::default(),
             ahead: Vec::new(),
+            computed: Default::default(),
         })
     }
 
@@ -953,6 +986,8 @@ impl SolveApp {
         let quality = crate::prefs::drawn_quality(self);
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
+        let computed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = computed.clone();
         let (tx, done) = std::sync::mpsc::channel();
         let (whole_tx, whole) = std::sync::mpsc::channel::<Whole>();
         let wake = std::sync::Arc::new(std::sync::OnceLock::<egui::Context>::new());
@@ -975,6 +1010,7 @@ impl SolveApp {
                         if watching.is_cancelled() || since.elapsed() > crate::paste_job::TOGETHER || prepared.execute_after(id, &params).is_err() {
                             break;
                         }
+                        counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     // Its meshes only spare the window making them: without them it still lands.
                     let _ = prepared.warm_display(quality, || !watching.is_cancelled());
@@ -1015,6 +1051,7 @@ impl SolveApp {
             whole: Some(whole),
             wake,
             ahead,
+            computed,
         }))
     }
 
@@ -1061,6 +1098,7 @@ impl SolveApp {
             whole: None,
             wake: Default::default(),
             ahead: Vec::new(),
+            computed: Default::default(),
         })
     }
 }
