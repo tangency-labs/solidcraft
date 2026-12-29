@@ -3702,6 +3702,41 @@ fn saved_tangent_plane_follows_a_verified_merged_surface_alias() {
     assert!(solidcraft_doc::naming::merged_surface_face(&ambiguous, &old_name, pick).is_none());
 }
 
+/// #4361: a wall projected into a sketch, saved under the name of the extension that a later build
+/// joins into the base's wall. The sketch keeps it while the whole wall projects to exactly what
+/// the sketch holds, and still asks again once the wall has changed.
+#[test]
+fn a_projected_wall_saved_under_a_merged_name_is_kept_while_it_is_unchanged() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "name": "Base"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "start_offset": 10, "operation": "join", "name": "Extension"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Projection"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Body1", "face": [5, 0, 15]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let old_name = format!("F{}:side:c", id(&s, "Extension"));
+    let mut doc = solidcraft_doc::Document::clone(&s.doc);
+    let solidcraft_doc::FeatureKind::Sketch { sketch: held, .. } = &mut doc.feature_mut(sketch).unwrap().kind else { panic!("sketch") };
+    assert_eq!(held.links[0].face_name.as_deref(), Some(format!("F{}:side:c", id(&s, "Base")).as_str()));
+    held.links[0].face_name = Some(old_name);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert_eq!(error(&cold, "Projection"), None);
+    let state = cold.model.state();
+    let kept = &state.sketch(sketch).unwrap().sketch;
+    assert!(!kept.links[0].lost);
+    let before = s.model.state();
+    let before = &before.sketch(sketch).unwrap().sketch;
+    assert_eq!(serde_json::to_value(&kept.curves).unwrap(), serde_json::to_value(&before.curves).unwrap());
+    assert_eq!(serde_json::to_value(&kept.points).unwrap(), serde_json::to_value(&before.points).unwrap());
+    // Two millimetres taller, the wall is not what the sketch holds any more.
+    run(&mut cold, "timeline.edit", json!({"feature": "Extension", "set": {"extent.distance": 12}}));
+    assert!(error(&cold, "Projection").is_some());
+}
+
 /// #11588: the round wall's old half number also occurs inside the chamfer's name.
 #[test]
 fn numbered_round_wall_inside_a_chamfer_projection_reopens() {
@@ -4126,17 +4161,50 @@ fn a_rim_saved_as_arcs_is_found_whole_only_with_all_of_them() {
     let (x, y) = (-12f64.sqrt(), 24f64.sqrt());
     only_all_arcs_find_the_rim(&s, &[(half(1), [x, y, 10.0]), (half(2), [x, -y, 10.0])]);
 
-    // Thirds of a rim, saved when the rod was a millimetre thicker.
+    // Thirds of a rim, saved when the rod was a millimetre thicker, in a wall of more pieces.
     let (mut s, rod) = cylinder(8.0);
     run(&mut s, "solid.chamfer", json!({"edges": [[8, 0, 10]], "distance": 1, "name": "Rim"}));
     let (x, y) = (4.5, 4.5 * 3f64.sqrt());
     let thirds = [[x, y, 10.0], [-9.0, 0.0, 10.0], [x, -y, 10.0]];
-    let arcs: Vec<(String, [f64; 3])> = (1..).map(|k| format!("F{rod}:side#{k}|F{rod}:top")).zip(thirds).collect();
+    let arcs: Vec<(String, [f64; 3])> = (2..).map(|k| format!("F{rod}:side#{k}|F{rod}:top")).zip(thirds).collect();
     only_all_arcs_find_the_rim(&s, &arcs);
     // Picks that lie on no one circle about the rod say nothing of its rim.
     let mut astray = arcs;
     astray[1].1 = [-8.0, 0.0, 10.0];
     assert!(reselect(&with_rim_saved_on(&s, &astray), "Rim").is_some());
+}
+
+/// #4361: a boss made taller after its top rim was rounded. The rim was saved as the two halves of
+/// an old round wall, at points where it no longer lies. The two names together still say which
+/// rim it is; one half alone asks again, and so do picks that lie on another edge now.
+#[test]
+fn a_rim_saved_as_two_halves_follows_a_boss_made_taller() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 12, "name": "Boss"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 12]], "radius": 1, "name": "Rim"}));
+    let boss = id(&s, "Boss");
+    let halves: Vec<String> = [1, 2].into_iter().map(|k| format!("F{boss}:side:c1#{k}|F{boss}:top")).collect();
+    let reopened = |names: &[String], picks: Value| {
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+        rim["edge_names"] = json!(names);
+        rim["edges"] = picks;
+        rim["edge_refs"] = json!([]);
+        crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+    };
+    // Picked when the boss was 10 mm tall.
+    let cold = reopened(&halves, json!([[5, 0, 10], [-5, 0, 10]]));
+    assert_eq!(error(&cold, "Rim"), None);
+    // The cylinder pi r² h, with the top millimetre narrowed to radius 4 + sqrt(1 - z²):
+    // integral_0^1 pi (4 + sqrt(1 - z²))² dz = pi (16 + 2 pi + 2/3).
+    let pi = std::f64::consts::PI;
+    assert!(has_volume(&cold, "Body1", pi * (25.0 * 11.0 + 16.0 + 2.0 * pi + 2.0 / 3.0)));
+    assert!(reselect(&reopened(&halves[..1], json!([[5, 0, 10]])), "Rim").is_some());
+    // Both picks lie on the bottom rim, which the names do not mean.
+    assert!(reselect(&reopened(&halves, json!([[5, 0, 0], [-5, 0, 0]])), "Rim").is_some());
 }
 
 /// A chamfer or round saved on the edge right of a slot stays on that side. The slot moves past
