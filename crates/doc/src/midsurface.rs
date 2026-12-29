@@ -47,8 +47,8 @@ use solidcraft_kernel::midsurface::{
     plane_meets_cylinder, planes_angle, planes_meeting, round_directions, wall_steps,
 };
 use solidcraft_kernel::{
-    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
-    planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked, stitch_sheets,
+    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, SheetStitch, extend_surface, face_surface, offset_surface,
+    patch_region, planar_regions_boolean, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked, stitch_sheets,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -6071,7 +6071,7 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
                     stitch_ranked(&refs, 0.0, &rank)
                 }
                 (None, Sew::InOrder) => stitch(&refs, 0.0),
-                (None, Sew::OneWay) => stitch_sheets(&refs, 0.0),
+                (None, Sew::OneWay) => stitch_sheets(&refs, 0.0, SheetStitch { one_way: true, ..Default::default() }),
             };
             Ok(vec![sewn.map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?])
         }

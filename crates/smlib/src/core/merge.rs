@@ -11,7 +11,7 @@
 
 use solidcore_ops::Contract;
 use solidcore_ops::pick::Miss;
-use solidcore_ops::stitch::{KeptEdges, MergeOptions};
+use solidcore_ops::stitch::{KeptEdges, MergeOptions, SheetSide};
 
 use super::Body;
 use super::blend::{points_ok, tolerance_ok};
@@ -25,20 +25,11 @@ pub(crate) fn stitch(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch)
 }
 
-/// [`stitch`] for sheets a user sees each side of ([`solidcore_ops::stitch::stitch_sheets`]): two
-/// that run on into each other across a seam a third ends on face the same way where they can.
-pub(crate) fn stitch_sheets(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets)
-}
-
-/// Sew within the explicitly requested pairing distance.
-pub(crate) fn stitch_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance)
-}
-
-/// [`stitch_at_requested_tolerance`], joining sheets at a seam as [`stitch_sheets`] does.
-pub(crate) fn stitch_sheets_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets_at_requested_tolerance)
+/// [`stitch`], an open sheet facing as `side` says, `tolerance` a hard pairing distance when
+/// `requested`, and sheets that run on into each other across a seam a third ends on facing one way
+/// where they can with `one_way` ([`solidcore_ops::stitch::stitch_facing`]).
+pub(crate) fn stitch_facing(body: &Body, tolerance: f64, requested: bool, one_way: bool, side: SheetSide) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_facing(body, tolerance, requested, one_way, side))
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
@@ -53,7 +44,7 @@ pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.
-fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
+fn stitch_by(body: &Body, tolerance: f64, sew: impl Fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
         return Err(Error::Argument);
     }

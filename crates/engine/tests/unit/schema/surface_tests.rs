@@ -78,7 +78,10 @@ fn schemas_and_the_key_check_agree() {
         keys.sort_unstable();
         keys
     };
-    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "body_features", "faces_one_way", "stays_surface", "tolerance"]));
+    assert_keys(
+        input_schema_for::<StitchParams>(),
+        &with(&["allow_open", "bodies", "body_features", "faced", "faces_one_way", "stays_surface", "tolerance"]),
+    );
     assert_keys(
         input_schema_for::<PatchParams>(),
         &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
@@ -1210,5 +1213,266 @@ mod stays_surface {
             assert!((grams - mass).abs() <= 1e-9 * mass.max(1.0), "{stays_surface}: {total}, the list {mass}");
             assert_eq!(total["open_bodies_skipped"], u64::from(stays_surface), "{total}");
         }
+    }
+}
+
+// Stitch's `faced` (#39001): the side an open sheet faces, read off a one-sided Thicken of it.
+mod stitch_side {
+    use std::path::Path;
+
+    use serde_json::{Value, json};
+    use solidcraft_doc::Document;
+
+    use crate::Session;
+
+    fn run(s: &mut Session, c: &str, p: Value) -> Value {
+        s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))
+    }
+
+    /// The surface body `P<name>`: the flat rectangle x `x`…`x + 10`, y 0…10 in XY, facing up
+    /// unless `down`.
+    fn patch(s: &mut Session, name: &str, x: f64, down: bool) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 10.0, 10]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": name, "body_name": format!("P{name}")}));
+        if down {
+            run(s, "surface.reverse_normal", json!({"body": format!("P{name}")}));
+        }
+    }
+
+    /// The bounds in z of body `name`.
+    fn heights(s: &Session, name: &str) -> (f64, f64) {
+        let st = s.world_state().unwrap();
+        let b = solidcraft_kernel::measure(&st.body(name).unwrap().body).unwrap().bbox;
+        (b.min.z, b.max.z)
+    }
+
+    /// The side of the flat sheet in z = 0 the 1 mm wall `name` was thickened to: up, or down.
+    #[track_caller]
+    fn up(s: &Session, name: &str) -> bool {
+        let (low, high) = heights(s, name);
+        let up = high > 0.5;
+        let want = if up { (0.0, 1.0) } else { (-1.0, 0.0) };
+        assert!((low - want.0).abs() < 1e-6 && (high - want.1).abs() < 1e-6, "{name}: {low} to {high}");
+        up
+    }
+
+    /// The Stitch `name` as a saved design holds its `faced`.
+    fn saved_faced(s: &Session, name: &str) -> Option<bool> {
+        let v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let f = v["features"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap().clone();
+        assert_eq!(f["type"], "stitch");
+        f.get("faced").map(|v| v.as_bool().unwrap())
+    }
+
+    /// The design as one saved before `faced` holds it, opened.
+    fn before_faced(s: &Session) -> Session {
+        let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for f in v["features"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("faced");
+        }
+        Session::new(Document::from_json(&v.to_string()).unwrap())
+    }
+
+    fn reopened(s: &Session) -> Session {
+        Session::new(Document::from_json(&s.doc.to_json()).unwrap())
+    }
+
+    /// Three squares in a row, the first facing up and the other two down, stitched (`extra`
+    /// added to the call) and thickened by 1 mm on one side.
+    fn row(extra: Value) -> Session {
+        let mut s = Session::default();
+        for (name, x, down) in [("A", 0.0, false), ("B", 10.0, true), ("C", 20.0, true)] {
+            patch(&mut s, name, x, down);
+        }
+        let mut stitch = json!({"bodies": ["PA", "PB", "PC"], "allow_open": true, "name": "Sew"});
+        stitch.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "surface.stitch", stitch);
+        run(&mut s, "surface.thicken", json!({"bodies": ["PA"], "thickness": "1 mm", "body_name": "Part"}));
+        s
+    }
+
+    /// Edit Feature's call: the Stitch dialog's own fields, `faced` not among them.
+    fn redefine(s: &mut Session, tolerance: &str) {
+        let params = json!({"bodies": ["PA", "PB", "PC"], "tolerance": tolerance});
+        run(s, "timeline.redefine", json!({"feature": "Sew", "command": "surface.stitch", "params": params}));
+    }
+
+    /// A new Stitch saves `faced` and its open sheet faces its first patch's way, though the two
+    /// others face down: the wall goes up. One without it (saved before, or asked for with
+    /// `false`) faces the way most of its patches do: the wall goes down. Each keeps its side
+    /// through Edit Feature, a recompute, undo and a reopening.
+    #[test]
+    fn a_new_stitch_faces_its_first_patchs_way_and_a_saved_one_keeps_its_side() {
+        let new = row(json!({}));
+        assert_eq!(saved_faced(&new, "Sew"), Some(true));
+        let old = before_faced(&new);
+        assert_eq!(saved_faced(&old, "Sew"), None);
+        for (what, mut s, faced) in [("new", new, true), ("saved before", old, false), ("asked for", row(json!({"faced": false})), false)] {
+            let check = |s: &Session, when: &str| {
+                assert_eq!(up(s, "Part"), faced, "{what}, {when}");
+                assert_eq!(saved_faced(s, "Sew"), faced.then_some(true), "{what}, {when}");
+            };
+            check(&s, "made");
+            redefine(&mut s, "0.01 mm");
+            check(&s, "redefined");
+            run(&mut s, "timeline.edit", json!({"feature": "Sew", "set": {"tolerance": "0.02 mm"}}));
+            check(&s, "edited");
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "timeline.compute_all", json!({}));
+            check(&s, "undone and computed");
+            check(&reopened(&s), "reopened");
+        }
+    }
+
+    /// An edit that does not say the side keeps it, however it is written: with the command's
+    /// name in other letters, and with null for the side.
+    #[test]
+    fn an_edit_that_leaves_the_side_open_keeps_it() {
+        for (made, faced) in [(row(json!({})), true), (before_faced(&row(json!({}))), false)] {
+            for (command, side) in
+                [("SURFACE.STITCH", json!({})), ("surface.stitch", json!({"faced": null})), ("Surface.Stitch", json!({"faced": null}))]
+            {
+                let mut s = Session::new(Document::from_json(&made.doc.to_json()).unwrap());
+                let mut params = json!({"bodies": ["PA", "PB", "PC"], "tolerance": "0.02 mm"});
+                params.as_object_mut().unwrap().extend(side.as_object().unwrap().clone());
+                run(&mut s, "timeline.redefine", json!({"feature": "Sew", "command": command, "params": params}));
+                assert_eq!(up(&s, "Part"), faced, "{command} {side}");
+                assert_eq!(saved_faced(&s, "Sew"), faced.then_some(true), "{command} {side}");
+            }
+        }
+    }
+
+    /// The side can be changed on a saved Stitch by asking for it, a new Stitch in an old design
+    /// follows its first patch, and a value that is no truth value is refused.
+    #[test]
+    fn a_saved_stitch_takes_the_new_side_when_asked() {
+        let mut s = before_faced(&row(json!({})));
+        for (name, x, down) in [("D", 50.0, false), ("E", 60.0, true), ("F", 70.0, true)] {
+            patch(&mut s, name, x, down);
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": ["PD", "PE", "PF"], "allow_open": true, "name": "New"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["PD"], "thickness": "1 mm", "body_name": "Beside"}));
+        assert!(!up(&s, "Part") && up(&s, "Beside"));
+        let params = json!({"bodies": ["PA", "PB", "PC"], "faced": true});
+        run(&mut s, "timeline.redefine", json!({"feature": "Sew", "command": "surface.stitch", "params": params}));
+        assert!(up(&s, "Part"));
+        assert_eq!(saved_faced(&s, "Sew"), Some(true));
+        let err = s.execute("surface.stitch", &json!({"bodies": ["PA"], "faced": "yes"})).unwrap_err().to_string();
+        assert!(err.contains("faced"), "{err}");
+    }
+
+    /// A lofted strip facing up with a sheet of two patches facing down stitched on to it. The
+    /// copies a mirror and a pattern of the loft and the Stitch make face the way the Stitch's
+    /// own sheet does, on the strip's side for a new Stitch and on the two patches' for one saved
+    /// before `faced`; and so does the sheet of the pasted features.
+    #[test]
+    fn copies_of_a_stitch_keep_its_side() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create3d", json!({"name": "L"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[5, 0, 0], [5, 10, 0]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[15, 0, 0], [15, 10, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "L", "curves": ["w1"]}, {"sketch": "L", "curves": ["w2"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "PA", "name": "Strip"}));
+        patch(&mut s, "B", 15.0, true);
+        patch(&mut s, "C", 25.0, true);
+        run(&mut s, "surface.stitch", json!({"bodies": ["PB", "PC"], "allow_open": true, "name": "Pre"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["PA", "PB"], "allow_open": true, "name": "Sew"}));
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for f in old["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "stitch") {
+            f.as_object_mut().unwrap().remove("faced");
+        }
+        let old = old.to_string();
+        let features: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+        for (design, faced) in [(s.doc.to_json(), true), (old, false)] {
+            for (command, params) in [
+                ("solid.mirror", json!({"features": ["Strip", "Sew"], "plane": "YZ"})),
+                ("solid.pattern.rectangular", json!({"features": ["Strip", "Sew"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20})),
+                ("timeline.paste", json!({})),
+            ] {
+                let mut s = Session::new(Document::from_json(&design).unwrap());
+                if command == "timeline.paste" {
+                    run(&mut s, "timeline.copy", json!({"features": features}));
+                }
+                run(&mut s, command, params);
+                let sheets: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+                assert_eq!(sheets.len(), 2, "{command}: {sheets:?}");
+                for (k, sheet) in sheets.iter().enumerate() {
+                    let wall = format!("Wall{k}");
+                    assert_eq!(s.world_state().unwrap().body(sheet).unwrap().body.face_count(), 3, "{command}: {sheet}");
+                    run(&mut s, "surface.thicken", json!({"bodies": [sheet], "thickness": "1 mm", "body_name": wall}));
+                    assert_eq!(up(&s, &wall), faced, "{command}, faced {faced}: {sheet}");
+                }
+            }
+        }
+    }
+
+    /// The design at `path` opened as the app opens it, shown as saved, then rebuilt: the rebuild
+    /// says nothing, and no body is kept as it was saved (as a base feature), so the design holds
+    /// the features it was saved with and its bodies are this build's.
+    #[track_caller]
+    fn opened_and_rebuilt(path: &Path) -> Session {
+        let mut s = crate::session();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut s, "doc.open", json!({"path": path}));
+        let features = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let saved = features(&s);
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty(), "{path:?}: {said:?}");
+        assert_eq!(features(&s), saved, "{path:?}");
+        s
+    }
+
+    /// The design `file` saved by SolidCraft 0.71.0, opened and rebuilt ([`opened_and_rebuilt`]):
+    /// its body `Part` reaches down to `low`, and does after every feature is computed again,
+    /// `edit` is made and the design is saved and opened.
+    #[track_caller]
+    fn keeps_its_part(file: &str, low: f64, edit: impl Fn(&mut Session)) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = opened_and_rebuilt(&path);
+        let check = |s: &Session, when: &str| {
+            let (at, _) = heights(s, "Part");
+            assert!((at - low).abs() < 1e-6, "{file}, {when}: down to {at}, not {low}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}, {when}: {:?}", s.model.results);
+        };
+        check(&s, "opened");
+        run(&mut s, "timeline.compute_all", json!({}));
+        check(&s, "computed again");
+        edit(&mut s);
+        check(&s, "edited");
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("again.sc");
+        run(&mut s, "file.save", json!({"path": saved}));
+        let mut s = opened_and_rebuilt(&saved);
+        run(&mut s, "timeline.compute_all", json!({}));
+        check(&s, "saved and opened again");
+    }
+
+    /// `stitch-first-patch-outnumbered-0.71.0.sc` was saved by the SolidCraft 0.71.0 release CLI:
+    /// three 10 mm squares in a row, the first facing up and the other two down, stitched with
+    /// the first one first and `allow_open`, and thickened by 1 mm on one side. The part lies
+    /// below the sheet there (z -1 to 0), and does here, whatever is done to the Stitch.
+    #[test]
+    fn a_stitched_sheet_saved_by_0_71_0_is_thickened_on_the_same_side() {
+        keeps_its_part("stitch-first-patch-outnumbered-0.71.0.sc", -1.0, |s| {
+            assert_eq!(saved_faced(s, "Sew"), None);
+            redefine(s, "0.01 mm");
+            assert_eq!(saved_faced(s, "Sew"), None);
+            assert!(!up(s, "Part"));
+        });
+    }
+
+    /// `trim-stitch-first-surface-outnumbered-0.71.0.sc` was saved by the SolidCraft 0.71.0
+    /// release CLI: a floor facing up and a wall of two patches trimmed by each other and sewn
+    /// into the floor by the Trim's own `stitch`, the wall facing so that the floor is the one
+    /// turned over, then thickened by 1 mm: below the floor (z -1). A Trim sews its sheet facing
+    /// the way most of its faces do, as it did.
+    #[test]
+    fn a_trim_that_stitches_saved_by_0_71_0_is_thickened_on_the_same_side() {
+        keeps_its_part("trim-stitch-first-surface-outnumbered-0.71.0.sc", -1.0, |s| {
+            run(s, "timeline.edit", json!({"feature": "Thicken1", "set": {"thickness": "1.0 mm"}}));
+        });
     }
 }

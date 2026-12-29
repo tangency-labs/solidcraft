@@ -237,6 +237,21 @@ pub enum ExtendLimit<'a, B> {
     EachOther,
 }
 
+/// How surface bodies are sewn into one (`stitch_sheets`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SheetStitch {
+    /// The tolerance is the gap limit in both sewing passes; else the items' own widen it.
+    pub requested: bool,
+    /// A result whose shells close stays a surface with nothing inside; else it is a solid.
+    pub stays_surface: bool,
+    /// An open sheet of the result faces the way its first face faces, a face of the first body
+    /// in it; else the way most of its faces do. A closed shell faces the same way either way.
+    pub first_side: bool,
+    /// Where more than two sheets end on one seam, two that run on into each other across it are
+    /// joined there if the order they come in left them facing opposite ways.
+    pub one_way: bool,
+}
+
 /// What an extension of a surface (`extend_surface`) does, over a build's body `B`.
 #[derive(Debug)]
 pub struct ExtendOptions<'a, B> {

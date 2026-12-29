@@ -89,7 +89,7 @@ use solidcore_ops::blend::{
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
-use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
+use solidcore_ops::stitch::{merge_faces, stitch_facing, stitch_imported, SheetSide};
 use solidcore_ops::sweep::{
     extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
     DraftCorner, Ends, LoftOptions, SweepFrame,
@@ -1231,15 +1231,22 @@ fn call_with_copy(
             let t = p["tolerance"].as_f64().ok_or_else(|| bad("tolerance"))?;
             let body = Arc::try_unwrap(s.body)
                 .map_err(|_| Stop::Fail("copy before stitch: the copy is shared".to_owned()))?;
-            // a file import's sewing, whose very long edges are held to their trims another way
-            let imported = match &p["imported"] {
-                Value::Null => false,
-                given => given.as_bool().ok_or_else(|| bad("imported"))?,
+            let flag = |name: &'static str| match &p[name] {
+                Value::Null => Ok(false),
+                given => given.as_bool().ok_or_else(|| bad(name)),
             };
-            let sewn = if imported {
+            // a file import's sewing, whose very long edges are held to their trims another way
+            let sewn = if flag("imported")? {
                 stitch_imported(body, t)
             } else {
-                stitch(body, t)
+                // the Stitch command's: a hard pairing distance, sheets facing one way
+                // across a seam, an open sheet on its first face's side
+                let side = if flag("first_side")? {
+                    SheetSide::FirstFace
+                } else {
+                    SheetSide::MostFaces
+                };
+                stitch_facing(body, t, flag("requested")?, flag("one_way")?, side)
             };
             // whether the result closed into a solid is not traced: the body is the output
             made(sewn.map(|(b, _closed)| b))
@@ -4239,6 +4246,63 @@ fn an_import_s_stitch_is_replayed_as_one() {
         call(&step("yes".into()), &mut [input]),
         Err(Stop::Fail(why)) if why.contains("imported")
     ));
+}
+
+/// The Stitch command's sewing says in its trace which side an open sheet takes. Three unit
+/// squares in a row in z = 0, the first facing up and the other two down: with `first_side` the
+/// replayed sheet faces up, else down. A `first_side` or a `requested` that is neither true nor
+/// false is bad replay data.
+#[test]
+fn a_stitch_that_keeps_the_first_side_is_replayed_as_one() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let square = |x: f64, up: bool| {
+        let mut corners = [[x, 0.0], [x + 1.0, 0.0], [x + 1.0, 1.0], [x, 1.0]];
+        if !up {
+            corners.reverse();
+        }
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| {
+                let ([ax, ay], [bx, by]) = (corners[i], corners[(i + 1) % 4]);
+                Curve::Line {
+                    start: [ax, ay, 0.0],
+                    end: [bx, by, 0.0],
+                }
+            })
+            .collect();
+        solidcore_ops::sweep::planar_faces(&sides).unwrap()
+    };
+    let front = |b: &Body, x: f64| {
+        let (_, order) = b.to_record().unwrap();
+        let at = [x, 0.5, 0.0];
+        let face = b.face_at(&order, at, 1e-6).unwrap().unwrap();
+        let normal = b.face_normal_at_point(&order, face, at).unwrap().unwrap();
+        normal.value[2]
+    };
+    let squares = [square(0.0, true), square(1.0, false), square(2.0, false)];
+    let up = front(&squares[0], 0.5);
+    assert_eq!(front(&squares[1], 1.5), -up);
+    let input = Slot {
+        body: Arc::new(solidcore_ops::stitch::gather(&squares.iter().collect::<Vec<_>>()).unwrap()),
+        order: None,
+    };
+    let step = |requested: Value, first_side: Value| serde_json::json!({"op": "stitch", "params": {"tolerance": 1e-5, "requested": requested, "first_side": first_side}});
+    for (requested, first_side) in [(true, true), (false, true), (true, false), (false, false)] {
+        let step = step(requested.into(), first_side.into());
+        let out = call(&step, &mut [input.clone()]).unwrap().unwrap();
+        let want = if first_side { up } else { -up };
+        for x in [0.5, 1.5, 2.5] {
+            assert_eq!(front(&out.body, x), want, "{step}, x = {x}");
+        }
+    }
+    for (step, name) in [
+        (step("yes".into(), true.into()), "requested"),
+        (step(true.into(), "yes".into()), "first_side"),
+    ] {
+        assert!(matches!(
+            call(&step, &mut [input.clone()]),
+            Err(Stop::Fail(why)) if why.contains(name)
+        ));
+    }
 }
 
 /// A tolerance the operation refuses is its refusal; a call without one is bad replay data.

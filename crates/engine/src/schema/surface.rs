@@ -128,6 +128,11 @@ pub struct StitchParams {
     /// without it makes it a solid. Default: false, a result that closes is a solid.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// A sheet that stays open faces the way its first patch, a face of the first body, faces.
+    /// Default: true; `false` faces it the way most of its patches face, as Stitches saved
+    /// before it do.
+    #[serde(default)]
+    pub faced: Option<bool>,
     /// Default true: two sheets that run on into each other across a seam a third ends on are joined
     /// there, so they face the same way whatever the order they come in. False: sewn in that order,
     /// as features saved before it keep.

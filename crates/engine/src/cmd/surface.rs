@@ -67,7 +67,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close; solids that overlap by more than a hair are refused: join those with solid.combine); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); stays_surface?: bool (default false: a result whose shells close is a solid; true keeps it a closed surface body until a Stitch without it); faces_one_way?: bool (default true: two sheets that run on into each other across a seam a third ends on are joined there, so they face the same way whatever the order; false: sewn in the order they come, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close; solids that overlap by more than a hair are refused: join those with solid.combine); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); stays_surface?: bool (default false: a result whose shells close is a solid; true keeps it a closed surface body until a Stitch without it); faces_one_way?: bool (default true: two sheets that run on into each other across a seam a third ends on are joined there, so they face the same way whatever the order; false: sewn in the order they come, as features saved before it keep); faced?: bool (default true: a sheet that stays open faces the way its first patch, a face of the first of `bodies`, faces; false: the way most of its patches face, as Stitches saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.thicken", "Thicken", crate::checked!("surface.thicken", thicken)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_thicken")
@@ -1719,6 +1719,10 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`stays_surface` must be true or false"))?,
     };
+    let faced = match p.get("faced") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
+    };
     add_feature(
         s,
         p,
@@ -1728,6 +1732,7 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
             tolerance,
             allow_open,
             stays_surface,
+            faced,
             form_seam: None,
             faces_one_way,
         },
@@ -7520,7 +7525,9 @@ mod tests {
     /// floors face one way whichever two of the three sheets at the seam share its edge: offset by
     /// 1 both lie at z = 1, 2 · 50 · 50 = 5000 in area (picked A first, B was at z = -1). Where A
     /// and W2 are the two, picked B before them, they still are, and the edges A–W1 and W1–W2 each
-    /// take a 2 mm fillet as before.
+    /// take a 2 mm fillet as before. The sheet faces the way its first patch does (#39001): A, B
+    /// (up) and W1 (-y, into the corner over A) each have the floors up. W2 faces +x, out of that
+    /// corner, so where it is picked first the floors face down and lie at z = -1.
     #[test]
     fn stitch_faces_floors_on_both_sides_of_a_wall_one_way_in_every_order() {
         let mut s = Session::default();
@@ -7552,7 +7559,8 @@ mod tests {
             }
             run(&mut s, "surface.offset", json!({"body": picked[0], "faces": [[-25, -25, 0], [25, -25, 0]], "distance": 1, "body_name": "Up"}));
             let bb = bbox(&s, "Up");
-            assert!((bb.min.z - 1.0).abs() < 1e-9 && (bb.max.z - 1.0).abs() < 1e-9, "{picked:?}: {bb:?}");
+            let z = if picked[0] == "W2" { -1.0 } else { 1.0 };
+            assert!((bb.min.z - z).abs() < 1e-9 && (bb.max.z - z).abs() < 1e-9, "{picked:?}: {bb:?}");
             assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{picked:?}: {}", area(&s, "Up"));
             run(&mut s, "edit.undo", json!({}));
             // the first picked of the three at the seam is the one left beside the other two

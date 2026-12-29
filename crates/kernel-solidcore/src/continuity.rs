@@ -602,7 +602,12 @@ mod tests {
             let reversed = crate::extrude_sheet(&plane, std::slice::from_ref(&clockwise), 0., 15.).unwrap();
             let loft = crate::loft_sheet(&[(plane, circle.segs.clone()), (plane.offset(15.), circle.segs.clone())]).unwrap();
             for (base, top) in [(&disc, &wall), (&disc, &reversed), (&disc, &loft), (&lower, &wall)] {
-                let body = crate::surfaces::stitch_at_requested_tolerance(&[base, top], 0.).unwrap();
+                let body = crate::surfaces::stitch_sheets(
+                    &[base, top],
+                    0.,
+                    solidcraft_kernel_api::op_values::SheetStitch { requested: true, ..Default::default() },
+                )
+                .unwrap();
                 let edges = pick_edges(&body, &probes).unwrap();
                 assert_eq!(edges, pick_edges(&body, &[]).unwrap(), "{angle}°");
                 assert!(pick_edges(&body, &[rim(angle)]).is_ok(), "{angle}°");

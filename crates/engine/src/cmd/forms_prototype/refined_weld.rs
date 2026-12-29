@@ -86,6 +86,7 @@ pub(super) fn author(s: &mut Session, p: &Value) -> Result<Value> {
             tolerance: "0".into(),
             allow_open: false,
             stays_surface: false,
+            faced: false,
             form_seam: Some(Box::new(seam)),
             faces_one_way: false,
         },

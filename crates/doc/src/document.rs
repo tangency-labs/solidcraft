@@ -4257,6 +4257,10 @@ pub enum FeatureKind {
         /// it), a result that closes is a solid.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// An open sheet faces the way its first patch faces. Designs saved before keep theirs
+        /// facing the way most of its patches do.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        faced: bool,
         /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,

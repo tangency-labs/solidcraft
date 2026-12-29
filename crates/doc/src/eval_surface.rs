@@ -193,7 +193,7 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None, faces_one_way } => {
+        FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, faced, form_seam: None, faces_one_way } => {
             let tol = val(vals, tolerance, Kind::Length)?;
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             let idx: Vec<usize> = resolved_bodies
@@ -220,12 +220,9 @@ pub(super) fn eval(
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
                 let surfaces: Vec<bool> = idx.iter().map(|&i| st.bodies.get(i).is_some_and(ModelBody::is_surface)).collect();
+                let how = kernel::SheetStitch { requested: true, stays_surface: *stays_surface, first_side: *faced, one_way: *faces_one_way };
                 let sewn =
-                    stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| match (*stays_surface, *faces_one_way) {
-                        (true, one_way) => kernel::stitch_as_surface(bodies, tol, true, one_way),
-                        (false, true) => kernel::stitch_sheets_at_requested_tolerance(bodies, tol),
-                        (false, false) => kernel::stitch_at_requested_tolerance(bodies, tol),
-                    })?;
+                    stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), tol, |bodies| kernel::stitch_sheets(bodies, tol, how))?;
                 let distance = kernel::stitch_distance(&refs, tol);
                 // The kernel's history is over the bodies in this order, each as it was sewn, so a
                 // face keeps the name it had on its own body (#20633).
