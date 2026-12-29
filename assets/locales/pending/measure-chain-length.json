@@ -1,0 +1,26 @@
+{
+  "en": {
+    "measure.total_length": "Total length"
+  },
+  "ar": {
+    "measure.total_length": "الطول الإجمالي"
+  },
+  "de": {
+    "measure.total_length": "Gesamtlänge"
+  },
+  "he": {
+    "measure.total_length": "אורך כולל"
+  },
+  "ja": {
+    "measure.total_length": "合計長さ"
+  },
+  "ko": {
+    "measure.total_length": "총 길이"
+  },
+  "vi": {
+    "measure.total_length": "Tổng chiều dài"
+  },
+  "zh": {
+    "measure.total_length": "总长度"
+  }
+}

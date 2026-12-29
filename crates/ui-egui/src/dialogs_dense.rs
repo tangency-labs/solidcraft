@@ -2813,7 +2813,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, show, dual_units, spacing, enclosed, labels, at, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2825,7 +2825,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
+            let options = (*spacing, *enclosed);
             measure_rows(app, host, result.as_ref(), show, dual_units, (spacing, enclosed), &mut labels.hovered_axis);
+            // The same open chain gives a length or a refusal, depending on the request.
+            if options != (*spacing, *enclosed) {
+                *at = None;
+                host.request_repaint();
+            }
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -3117,7 +3123,7 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
-/// closed flat loop, the area inside and the perimeter.
+/// closed flat loop, the area inside and the perimeter; for an open chain, its total length.
 fn measure_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
@@ -3171,6 +3177,17 @@ fn measure_rows(
     let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
     let mut measurements = Vec::new();
+    if let Some(total) = r.get("total_length_mm").filter(|v| v.is_number()) {
+        rows.push((
+            "total_length".to_owned(),
+            tr!("measure.total_length").to_owned(),
+            primary_mm(total),
+            secondary_mm(total),
+            copy_mm(total),
+            None,
+            true,
+        ));
+    }
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
         for (k, line) in crate::quick_measure::item_lines_with_units(app, item, *dual).into_iter().enumerate() {
             // Item descriptions include coordinate triples: keep the complete line wrapping
@@ -3186,7 +3203,7 @@ fn measure_rows(
     }
     // The area inside a loop is what was asked for: it comes before the length of every edge.
     let items_last = r["enclosed"].is_object();
-    if !items_last {
+    if !items_last && !measurements.is_empty() {
         render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     }
     area_moment_rows(app, host, &r["area_moments"], *dual);

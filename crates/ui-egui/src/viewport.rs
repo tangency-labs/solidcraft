@@ -10770,6 +10770,10 @@ pub(crate) fn component_selection(app: &SolveApp, body: &str) -> Sel {
 
 /// A pick for the open dialog's active input (a click, or a Select Other row).
 pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
+    dialog_pick_with_add(app, hit, sel, false);
+}
+
+fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add: bool) {
     // While OK computes, the dialog's inputs hold.
     if app.applying.is_some() {
         return;
@@ -10851,6 +10855,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             d.pick(&app.session, sel.clone());
             d.active = on;
         }
+        crate::hole_place::PickMove::No if matches!(d.kind, crate::dialogs::Kind::Measure { .. }) => d.pick_with_add(&app.session, sel.clone(), add),
         crate::hole_place::PickMove::No => crate::dialogs_frame::pick_hit(app, &mut d, hit, sel.clone()),
         crate::hole_place::PickMove::Moved | crate::hole_place::PickMove::Spent => {
             // A hole added, moved or taken out by the pick goes back with Undo as a pick does.
@@ -15021,7 +15026,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         let before = crate::dialogs_move::before_model_pick(app);
                         let point = before.as_ref().and_then(|_| crate::dialogs_move::snapped_point(app, &hit, &proj, p));
-                        dialog_pick(app, &hit, sel);
+                        dialog_pick_with_add(app, &hit, sel, add);
                         crate::dialogs_move::after_model_pick(app, point, before);
                     }
                 } else if body_row_click(app, add && allow_toggle) {

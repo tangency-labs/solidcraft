@@ -178,6 +178,18 @@ fn several_edges_show_their_count_and_total_length() {
     assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
 }
 
+#[test]
+fn a_missing_curve_never_gives_a_partial_length_total() {
+    let mut h = harness();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0],[30,40]]})).unwrap();
+    let curves = ["l1", "l2", "missing"].map(|id| Sel::SketchCurve { id: id.into(), sketch: None });
+    let total = crate::quick_measure::length_total(&h.app.session, &curves[..2]).unwrap();
+    assert_eq!(total["count"], 2);
+    assert_eq!(total["total_length_mm"], 70.0);
+    assert!(crate::quick_measure::length_total(&h.app.session, &curves).is_none());
+}
+
 /// Edges that close a flat loop show the area inside as well, in any order (#37717).
 #[test]
 fn edges_of_a_closed_loop_show_the_area_inside() {
