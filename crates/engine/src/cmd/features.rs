@@ -2168,6 +2168,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
             distance: p.distance,
         })
         .collect();
+    let sides = super::surface_boundary::side_reports(s, id);
     let reply = FeatureResult {
         feature: id,
         name: fname,
@@ -2182,6 +2183,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         ms: r.as_ref().and_then(solidcraft_doc::FeatureResult::time_ms),
         param_warnings: Vec::new(),
         picks,
+        sides,
         error: failure,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))

@@ -127,6 +127,58 @@ pub fn seam_diagnostics(body: &Body, edges: &[usize], samples: usize, tolerances
     crate::guard("continuity", || measure(body, edges, samples, tolerances))
 }
 
+/// The seams along the open edges `chain` of `from` (indices in its display-mesh order) between
+/// the face beside each and `made`, a surface built on them ([`crate::boundary_surface`]): the
+/// report [`seam_diagnostics`] gives of a body's own seams, though the two are bodies of their own.
+/// Where `made` holds that edge as a seam (it was joined into `from`'s body), the seam is
+/// measured there. A sheet of one face has no side of its own to be out on, so its normal is
+/// taken on the neighbour's side.
+pub(crate) fn seams_beside(from: &Body, chain: &[usize], made: &Body, samples: usize, tolerances: ContinuityTolerances) -> Result<ContinuityReport> {
+    if !(MIN_SAMPLES..=MAX_SAMPLES).contains(&samples) {
+        return Err(KernelError::Invalid(format!("`samples` must be {MIN_SAMPLES}…{MAX_SAMPLES}")));
+    }
+    let Topology { record, adjacent, outward } = topology(from)?;
+    let built = made.record();
+    let mut out = ContinuityReport { seams: Vec::new(), skipped: 0, unmeasured: 0 };
+    for &index in chain {
+        let edge = record.edges.get(index).ok_or_else(|| KernelError::Invalid(format!("the body has no edge {index}")))?;
+        let curve = ExactCurve::read(edge.parameters()).map_err(|_| KernelError::Failed(format!("continuity: edge {index} can't be evaluated")))?;
+        let [t0, t1] = edge.interval;
+        // Joined: the edge is a seam of the body the surface went into.
+        if let Some((middle, _)) = curve.derivs(t0 + (t1 - t0) * 0.5)
+            && let Ok(shared) = pick_seams(made, &[EdgePick::Point(middle)])
+        {
+            let ContinuityReport { seams, skipped, unmeasured } = measure(made, &shared, samples, tolerances)?;
+            out.seams.extend(seams);
+            out.skipped += skipped;
+            out.unmeasured += unmeasured;
+            continue;
+        }
+        let (Some(&[beside]), [face]) = (adjacent.get(index).map(Vec::as_slice), built.faces.as_slice()) else {
+            out.skipped += 1;
+            continue;
+        };
+        let own = |outward: bool| {
+            let f = record.faces.get(beside)?;
+            FaceSurface::new(f.parameters(), outward, crate::bridge::boundary_runs_along(&record, beside, index))
+        };
+        let side = outward.get(beside).copied().unwrap_or(true);
+        let turned = curve.derivs(t0 + (t1 - t0) * 0.5).and_then(|(p, _)| {
+            let (mut a, mut b) = (own(side)?, FaceSurface::new(face.parameters(), true, None)?);
+            Some(a.project(p)?.1.dot(b.project(p)?.1) < 0.0)
+        });
+        let report = match (own(side), FaceSurface::new(face.parameters(), turned != Some(true), None)) {
+            (Some(a), Some(b)) => seam(index, &curve, edge.interval, a, b, samples, tolerances),
+            _ => None,
+        };
+        match report {
+            Some(report) => out.seams.push(report),
+            None => out.unmeasured += 1,
+        }
+    }
+    Ok(out)
+}
+
 /// The body's record with, per edge, the faces it bounds (each once: a periodic face's own seam
 /// bounds one), and per face whether its surface's natural normal points out of the material;
 /// refused past the caps.

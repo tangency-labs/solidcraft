@@ -381,13 +381,13 @@ pub struct ThicknessResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct Metric {
     pub value: f64,
     pub at: [f64; 3],
     pub edge_fraction: f64,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Smooth,
@@ -395,7 +395,7 @@ pub enum Verdict {
     Sharp,
     Gap,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct EdgeReport {
     pub edge: usize,
     pub length_mm: f64,

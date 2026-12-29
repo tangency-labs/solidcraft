@@ -1122,6 +1122,7 @@ fn feature_result_serializes_like_the_old_reply() {
             notice: None,
             note: None,
             picks: vec![],
+            sides: vec![],
             error: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));

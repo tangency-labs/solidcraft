@@ -2581,6 +2581,59 @@ pub fn boundary_notice(note: &kernel::BoundaryNote) -> String {
     }
 }
 
+/// One side of a boundary surface that was asked to be tangent to the faces beside it or to have
+/// their curvature, and how it meets them ([`Model::boundary_sides`]).
+pub struct BoundarySide {
+    /// The curve's label, as messages name it: `U1`, `V2`.
+    pub curve: String,
+    /// The body its edges are picked on.
+    pub body: String,
+    /// What was asked for there.
+    pub continuity: kernel::Continuity,
+    /// The seam along each of its edges, as `inspect.continuity` reports one.
+    pub report: kernel::ContinuityReport,
+}
+
+impl Model {
+    /// How the boundary surface feature `id` made meets the faces beside its sides with tangent or
+    /// curvature continuity (#40199): the gap, the angle and the curvature difference along each,
+    /// measured on the surface as built, at `inspect.continuity`'s stations and tolerances. The
+    /// curves are resolved again on the bodies as they are just before the feature. Empty for any
+    /// other feature, one that failed, and a boundary with no such side.
+    pub fn boundary_sides(&self, doc: &Document, id: u64) -> Result<Vec<BoundarySide>> {
+        let (Some(at), Some(result)) = (doc.features.iter().position(|f| f.id == id), self.result(id)) else { return Ok(Vec::new()) };
+        let Some(f) = doc.features.get(at) else { return Ok(Vec::new()) };
+        let FeatureKind::SurfaceNetwork { u, v, operation, .. } = &f.kind else { return Ok(Vec::new()) };
+        if result.error.is_some() || u.iter().chain(v).all(|c| c.continuity == kernel::Continuity::G0) {
+            return Ok(Vec::new());
+        }
+        let made = if *operation == crate::Operation::Join {
+            // joined into the body of the first curve picked on a body's edges
+            u.iter().chain(v).find_map(|c| c.body.as_ref()).and_then(|name| result.state.body(name))
+        } else {
+            result.state.bodies.iter().find(|b| b.feature == id)
+        };
+        let Some(made) = made else { return Ok(Vec::new()) };
+        let st = self.state_before(id);
+        let vals = doc.evaluation_values();
+        let mut doubts = Doubts::default();
+        let us = network_sources(doc, &vals, &st, f, u, ("U", 0), &mut doubts)?;
+        let vs = network_sources(doc, &vals, &st, f, v, ("V", u.iter().map(|c| c.edges.len()).sum()), &mut doubts)?;
+        let (us, vs) = (network_curves(&us), network_curves(&vs));
+        let mut out = Vec::new();
+        for (curve, given) in us.iter().chain(&vs).zip(u.iter().chain(v)) {
+            if curve.continuity == kernel::Continuity::G0 {
+                continue;
+            }
+            let tolerances = kernel::ContinuityTolerances::default();
+            let Some(report) = kernel::boundary_side_seams(&made.body, curve, kernel::DEFAULT_SAMPLES, tolerances)? else { continue };
+            let body = given.body.as_ref().map(ToString::to_string).unwrap_or_default();
+            out.push(BoundarySide { curve: curve.label.clone(), body, continuity: curve.continuity, report });
+        }
+        Ok(out)
+    }
+}
+
 /// The kernel's curves over resolved sources (borrowing their bodies).
 fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
     sources

@@ -343,6 +343,25 @@ fn side_note(n: SideNote, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> BoundaryN
     }
 }
 
+/// How the surface `made` (a boundary surface through `curve`, or the body it was joined into)
+/// meets the faces beside `curve`'s edges, edge by edge along its chain: the gap, the angle and
+/// the curvature difference, measured as `inspect.continuity` measures a seam (#40199). `None` for
+/// a curve that is no chain of edges, which has no face beside it.
+pub fn boundary_side_seams(
+    made: &Body,
+    curve: &BoundaryCurve,
+    samples: usize,
+    tolerances: crate::ContinuityTolerances,
+) -> Result<Option<crate::ContinuityReport>> {
+    let CurveSource::Edges { body, at } = &curve.source else { return Ok(None) };
+    body.require_brep("continuity")?;
+    made.require_brep("continuity")?;
+    crate::guard("continuity", || {
+        let chain: Vec<usize> = edge_chain(body, at)?.into_iter().map(|(edge, _)| edge).collect();
+        crate::continuity::seams_beside(body, &chain, made, samples, tolerances).map(Some)
+    })
+}
+
 /// [`boundary_surface`] with what a caller may want to say of the surface that was built
 /// ([`BoundaryNote`]): a side whose tangent was shortened because the full one turned the surface
 /// back over itself, or one beside which it turns back whatever the length (#37172).

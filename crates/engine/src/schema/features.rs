@@ -3052,10 +3052,33 @@ pub struct FeatureResult {
     /// (at least 0.001 mm) is also named in `warning`. Left out by every other feature.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub picks: Vec<PickedEdge>,
+    /// A boundary surface's sides with g1 or g2, `u` before `v`: how the surface meets the faces
+    /// beside each. Left out by every other feature, and where no side has either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sides: Vec<BoundarySide>,
     /// Why the feature fails to build, when it was kept in its failed state
     /// (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// How one side of a boundary surface meets the faces beside it, measured on the surface as built.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BoundarySide {
+    /// The curve: `U1` is the first of `u`, `V2` the second of `v`.
+    pub curve: String,
+    /// The body its edges are on.
+    pub body: String,
+    /// The continuity asked for: g1 or g2.
+    pub continuity: String,
+    /// Each of the curve's edges, as `inspect.continuity` reports a seam at its default stations
+    /// and tolerances: the largest gap, angle and curvature difference, each with its place. `edge`
+    /// is the edge's index in `body`, or with `operation: join` in the joined body.
+    pub edges: Vec<super::surface_analysis::EdgeReport>,
+    /// Edges left out of the measurement.
+    pub skipped: usize,
+    /// Edges that could not be measured.
+    pub unmeasured: usize,
 }
 
 /// Where one edge pick of a fillet or chamfer landed.
