@@ -6773,9 +6773,8 @@ mod tests {
     /// left one and is continued to the right one only because that has to be parted too: 10 × 15 and
     /// 10 × 22.5 more, 1375, as up to the same wall through the sheet
     /// ([`extend_of_two_legs_up_to_a_spline_wall_over_one_or_between_them_reaches_both`]). Extended
-    /// alone past a longer right leg, the left one stops there and the right one stays whole, 1450. Natural
-    /// and as a strip at 0°. The
-    /// ends are 1 below the wall or, on the right, farther from it.
+    /// alone past a longer right leg, the left one stops there and the right one stays whole, 1450, natural
+    /// and as a strip at 0°. The ends are 1 below the wall or, on the right, farther from it.
     #[test]
     fn legs_past_the_border_of_a_spline_wall_as_wide_as_one_of_them_end_on_its_surface() {
         let third = 10.0 / 3.0;
@@ -6786,9 +6785,9 @@ mod tests {
         let picks = [Vec3::new(5.0, 30.0, 0.0), Vec3::new(35.0, 30.0, 0.0)];
         for (right, at, want, ends) in [(30.0, &picks[..], 1375.0, 2), (60.0, &picks[..1], 1450.0, 1)] {
             // (a strip's surface is fitted to a tolerance)
-            for (opts, close) in
-                [(with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true), 1e-6), (law(0.0, ExtendLimit::UpToBody(&wall)), 1e-5)]
-            {
+            let ways = [(with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true), 1e-6), (law(0.0, ExtendLimit::UpToBody(&wall)), 1e-5)];
+            // One strip takes one chain of edges, so only the leg alone is extended both ways.
+            for (opts, close) in ways.into_iter().take(if at.len() == 1 { 2 } else { 1 }) {
                 let (out, notes) = extend_surface_noted(&u_sheet(right), at, &opts).unwrap();
                 assert!(rel(area(&out), want) < close, "{right}: {}", area(&out));
                 let [ExtendNote::EndsPastBody { edges, unchecked: None, .. }] = notes.as_slice() else { panic!("{right}: {notes:?}") };
