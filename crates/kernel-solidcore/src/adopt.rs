@@ -130,6 +130,16 @@ pub fn pieces(made: Vec<Arc<dyn HeldBody>>, body: &Body) -> Result<Vec<Body>> {
     made.into_iter().map(|m| made_from(m, body)).collect()
 }
 
+/// What solidcore's record of `body` does not hold of it, by its own face and edge indices, where its
+/// kernel gives no record and solidcore read it from the neutral model: a round that crossed as its
+/// spline, say. Nothing before the record is first read, and for any other body.
+pub fn record_not_kept(body: &Body) -> &[solidcraft_kernel_api::NotKept] {
+    match &body.record {
+        crate::body::RecordCell::Held(cell) => cell.not_kept(),
+        crate::body::RecordCell::Ready(_) | crate::body::RecordCell::Moved(_) | crate::body::RecordCell::Step(_) => &[],
+    }
+}
+
 /// A body a kernel took over for an operation the route sends it ([`import`]), from its record or
 /// from the neutral model: the body as that kernel holds it. Kept with the record it came from while
 /// that lives, so the result's history ([`made_from`] and the rest) and the faces an operation names
