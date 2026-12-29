@@ -2946,7 +2946,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
         }
     }
-    super::linked_edges::refuse_link_in_edit(set, f.edge_selection.as_deref(), cmd)?;
+    super::linked_picks::refuse_link_in_edit(set, f.pick_selection.as_deref(), cmd)?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
@@ -3305,11 +3305,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         nf.edge_refs = refs;
         nf.edge_names = names;
-        nf.edge_selection = None;
-    } else if f.edge_selection.is_some() && nf.edge_selection.is_none() {
-        s.flush_deferred_edits();
-        nf.edge_selection.clone_from(&f.edge_selection);
-        nf = super::linked_edges::unlinked(super::linked_edges::with_every_feature(s).as_ref().unwrap_or(s), &nf);
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
@@ -3648,6 +3643,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
             nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
+        }
+    }
+    // Picks sent for a feature that follows a named selection are picks from now on; without new
+    // ones, ending the link keeps those it has, by the names they have.
+    if f.pick_selection.is_some() {
+        if nf.kind.linkable_picks() != f.kind.linkable_picks() || ["edges", "faces", "body"].iter().any(|path| sets_path(set, path)) {
+            nf.pick_selection = None;
+        } else if nf.pick_selection.is_none() {
+            s.flush_deferred_edits();
+            nf.pick_selection.clone_from(&f.pick_selection);
+            nf = super::linked_picks::unlinked(super::linked_picks::with_every_feature(s).as_ref().unwrap_or(s), &nf);
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
@@ -7520,7 +7526,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
-        slot.edge_selection = new.edge_selection;
+        slot.pick_selection = new.pick_selection;
         slot.face_names = new.face_names;
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;

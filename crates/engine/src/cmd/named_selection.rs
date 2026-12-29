@@ -34,7 +34,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("select")
         .contract(&SAVE_CONTRACT)
         .output(output_schema_for::<SelectionSaved>)
-        .params("name?; items?: [as select.set takes them] (default: the current selection) → {selection, count}. solid.fillet and solid.chamfer take a selection of edges as `edges`: {\"selection\": name}"),
+        .params("name?; items?: [as select.set takes them] (default: the current selection) → {selection, count}. Features take one as `edges` or `faces`: {\"selection\": name}"),
     CommandSpec::new("named_selection.apply", "Select Named Selection", crate::checked!("named_selection.apply", apply))
         .icon("select")
         .noundo()
@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&UPDATE_CONTRACT)
         .output(output_schema_for::<SelectionUpdated>)
         .params(
-            "selection: name; items?: [as select.set takes them] (default: the current selection); add?: bool (default false: they replace the items; true: they join them) → {selection, count, rebuilt?, warnings?, failing?}: the fillets and chamfers that take their edges from it are rebuilt with it, in the same undo step",
+            "selection: name; items?: [as select.set takes them] (default: the current selection); add?: bool (default false: they replace the items; true: they join them) → {selection, count, rebuilt?, warnings?, failing?}: the features that take their edges or faces from it are rebuilt with it, in the same undo step",
         ),
     CommandSpec::new("named_selection.rename", "Rename Named Selection", crate::checked!("named_selection.rename", rename))
         .icon("rename")
@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("delete")
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<SelectionDeleted>)
-        .params("selection: name (its items stay in the design) → {deleted, unlinked?: the fillets and chamfers that took their edges from it, which keep them as normal picks}"),
+        .params("selection: name (its items stay in the design) → {deleted, unlinked?: the features that took their edges or faces from it, which keep them as normal picks}"),
     CommandSpec::new("named_selection.list", "List Named Selections", crate::checked!("named_selection.list", list))
         .icon("list")
         .noundo()
@@ -281,7 +281,7 @@ impl Session {
             .filter(|group| !group.items.is_empty() && group.items.iter().all(|item| item.get("type").and_then(Value::as_str) == Some("face")))
     }
 
-    /// Selections of edges only, which a fillet or chamfer can take its edges from.
+    /// Selections of edges only, which a feature can take its edges from.
     pub fn named_edge_selections(&self) -> impl Iterator<Item = &solidcraft_doc::NamedSelection> {
         self.doc
             .named_selections
@@ -289,12 +289,12 @@ impl Session {
             .filter(|group| !group.items.is_empty() && group.items.iter().all(|item| item.get("type").and_then(Value::as_str) == Some("edge")))
     }
 
-    /// The edges of the named selection `name` that are in the model now, as picks, without
-    /// changing the live selection.
-    pub fn named_selection_edges(&self, name: &str) -> Vec<Sel> {
+    /// The edges and faces of the named selection `name` that are in the model now, as picks,
+    /// without changing the live selection.
+    pub fn named_selection_picks(&self, name: &str) -> Vec<Sel> {
         let (Some(held), Ok(state)) = (self.doc.named_selections.iter().find(|x| x.name == name), self.world_state()) else { return Vec::new() };
-        let edges = held.items.iter().filter_map(|item| super::edit::selection_item(self, found(&state, item.clone())?).ok());
-        edges.filter(|sel| matches!(sel, Sel::Edge { .. })).collect()
+        let picks = held.items.iter().filter_map(|item| super::edit::selection_item(self, found(&state, item.clone())?).ok());
+        picks.filter(|sel| matches!(sel, Sel::Edge { .. } | Sel::Face { .. })).collect()
     }
 }
 
@@ -428,13 +428,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, SelectionApplied { selection: name.to_string(), selected: s.selection.len(), skipped, param_warnings: Vec::new() })
 }
 
-/// Name selection `i` `name`, for the features that take their edges from it too.
+/// Name selection `i` `name`, for the features that take their picks from it too.
 fn set_name(s: &mut Session, i: usize, name: &str) {
     let doc = s.doc_mut();
     let Some(x) = doc.named_selections.get_mut(i) else { return };
     let old = std::mem::replace(&mut x.name, name.to_string());
-    for f in doc.features.iter_mut().filter(|f| f.edge_selection.as_ref() == Some(&old)) {
-        f.edge_selection = Some(name.to_string());
+    for f in doc.features.iter_mut().filter(|f| f.pick_selection.as_ref() == Some(&old)) {
+        f.pick_selection = Some(name.to_string());
     }
 }
 
@@ -475,7 +475,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => name,
     };
-    let super::linked_edges::Followed { rebuilt, warnings, failing } = super::linked_edges::follow(s, &name, cmd)?;
+    let super::linked_picks::Followed { rebuilt, warnings, failing } = super::linked_picks::follow(s, &name, cmd)?;
     reply(cmd, SelectionUpdated { selection: name, count, rebuilt, warnings, failing, param_warnings: Vec::new() })
 }
 
@@ -504,8 +504,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "named_selection.delete";
     let name = p.get("selection").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`selection` must be a name"))?;
     let i = index_of(s, name, cmd)?;
-    let unlinked = super::linked_edges::users(s, name);
-    super::linked_edges::unlink(s, &unlinked.iter().map(|u| u.feature).collect::<Vec<_>>());
+    let unlinked = super::linked_picks::users(s, name);
+    super::linked_picks::unlink(s, &unlinked.iter().map(|u| u.feature).collect::<Vec<_>>());
     let gone = s.doc_mut().named_selections.remove(i);
     reply(cmd, SelectionDeleted { deleted: gone.name, unlinked, param_warnings: Vec::new() })
 }
@@ -515,7 +515,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
         name: x.name.clone(),
         items: x.items.clone(),
         generated: x.generated,
-        used_by: super::linked_edges::users(s, &x.name),
+        used_by: super::linked_picks::users(s, &x.name),
     };
     reply("named_selection.list", SelectionListResult { selections: s.doc.named_selections.iter().map(entry).collect(), param_warnings: Vec::new() })
 }

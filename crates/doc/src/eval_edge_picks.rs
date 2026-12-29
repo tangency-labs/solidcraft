@@ -199,6 +199,12 @@ impl<'a> PickBody<'a> {
             && edge_through(self.b, p).is_some_and(|edge| runs_as_held(&self.b.body, edge, held))
     }
 
+    /// Whether the edge picked at `p` is still there though its name `name` finds none: the body is
+    /// as it was, or a piece of the edge lies there.
+    fn still_has(&self, p: Vec3, name: &str, held: Option<&EdgeRef>) -> bool {
+        held.is_some_and(|r| self.unchanged_at(p, r)) || self.has_piece_at(p, name, held)
+    }
+
     /// Whether the edge at `p` has the name `name` but for its number, and runs as the picked one did
     /// (`held`, where that is kept): a piece of that edge, cut in two since, or that edge numbered
     /// otherwise.
@@ -266,8 +272,7 @@ pub(super) fn followed(bodies: &[&ModelBody], held: Held, picks: &[Position], do
                 off_corners(b.b, &hit, p)
             }
             None => {
-                let still_there = |b: &PickBody| place.is_some_and(|r| b.unchanged_at(p, r)) || b.has_piece_at(p, name, place);
-                if !on.iter().any(still_there) {
+                if !on.iter().any(|b| b.still_has(p, name, place)) {
                     go_on()?;
                     doubts.is_lost(p);
                 }
@@ -285,6 +290,26 @@ pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[Position])
     // The places only tell what to warn of, which the feature's result says.
     let found = followed(&[sheet], Held { names, refs: &[] }, picks, &mut Doubts::default());
     found.map_or_else(|_| picks.to_vec(), |now| now.into_iter().map(Position).collect())
+}
+
+/// The picks of a patch on edges or an extension (indices into its `edges`) whose edges are not in
+/// `st`, the model before it: those [`followed`] would take at their point for want of a name.
+pub(super) fn lost_surface_picks(doc: &Document, st: &ModelState, f: &Feature, edges: &[Position]) -> Result<Vec<usize>> {
+    let shown = if matches!(f.kind, FeatureKind::Patch { shown_pick: true, .. }) { Some(state_in_frame(doc, st, f.component)?) } else { None };
+    let st = shown.as_deref().unwrap_or(st);
+    let on = match &f.kind {
+        FeatureKind::SurfaceExtend { body, .. } => PickBody::all(st.body(body).as_slice()),
+        FeatureKind::Patch { body, .. } => PickBody::all(&surface::patch_pick_bodies(st, body_at(st, body, &crate::plain(edges))?)),
+        _ => return Ok(Vec::new()),
+    };
+    let held = Held::of(f, 0, edges.len());
+    let is_lost = |i: &usize| {
+        let Some((p, name)) = edges.get(*i).zip(held.names.get(*i)).filter(|(_, name)| !name.is_empty()) else { return false };
+        !on.iter().any(|b| locate_edge(b.b, name, p.0).is_ok()) && !on.iter().any(|b| b.still_has(p.0, name, held.refs.get(*i)))
+    };
+    let lost = (0..edges.len()).filter(is_lost).collect();
+    go_on()?;
+    Ok(lost)
 }
 
 /// `Err` when the evaluation is being stopped.

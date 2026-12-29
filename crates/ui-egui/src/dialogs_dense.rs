@@ -1030,6 +1030,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         crate::dialogs_surface::split_curve_cards(app, d, host);
         let n = d.inputs.len();
         picks_range(host, d, &app.session, crate::dialogs_surface::SPLIT_TOOL + 1..n, PickLayout::Group);
+        crate::dialogs_linked_picks::row(&app.session, d, host);
+        crate::command_sketch::offer_row(app, d, host);
+    } else if matches!(d.kind, Kind::Fillet { .. }) {
+        let range = 0..d.visible_input_count();
+        picks_range(host, d, &app.session, range, PickLayout::Group);
+        // Edges can come from a named selection instead (#40203).
+        crate::dialogs_linked_picks::row(&app.session, d, host);
         crate::command_sketch::offer_row(app, d, host);
     } else if matches!(d.kind, Kind::Frame(_)) {
         // The group switcher determines which path the pick row edits.
@@ -1051,6 +1058,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         if !range.is_empty() {
             picks_range(host, d, &app.session, range, PickLayout::Group);
         }
+        crate::dialogs_linked_picks::row(&app.session, d, host);
         crate::command_sketch::offer_row(app, d, host);
     }
     // A loft's sections, as its picks make them, to move about or reverse (#34781).

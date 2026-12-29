@@ -231,7 +231,7 @@ fn faces_and_target(schema: &mut Schema) {
 /// Move planar faces onto a plane, or onto the plane of a parallel planar face. `target_face` is
 /// read before `target`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = faces_and_target)]
+#[schemars(deny_unknown_fields, transform = faces_and_target, transform = super::types::faces_or_selection)]
 pub struct ReplaceFaceParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
     // its own message.

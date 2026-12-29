@@ -7151,6 +7151,12 @@ impl Session {
             self.watch_kept_bodies(false);
         }
         let world_picks = frames::take_host_world_picks() || outermost;
+        // A named selection given in place of edges or faces, as if they were picked in the world.
+        let (from_selection, given_selection) = match if world_picks { cmd::given_selection(self, spec.id, params)? } else { None } {
+            Some((params, given)) => (Some(params), Some(given)),
+            None => (None, None),
+        };
+        let params = from_selection.as_ref().unwrap_or(params);
         let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
@@ -7204,7 +7210,10 @@ impl Session {
         let was_raised = raised.is_some();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
-            None => (spec.run)(self, params).map(|v| (v, None)),
+            None => {
+                let v = (spec.run)(self, params)?;
+                Ok((if let Some(given) = given_selection { given.link(self, v)? } else { v }, None))
+            }
         }));
         drop(scope);
         // Keep the candidate local across post-command checks. Even an early error drops it.

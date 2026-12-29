@@ -315,7 +315,7 @@ fn faces_required(schema: &mut Schema) {
 /// close). Every face moves to its exact offset, none is fitted; an offset that would fold a face
 /// over is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = faces_required)]
+#[schemars(deny_unknown_fields, transform = faces_required, transform = super::types::faces_or_selection)]
 pub struct OffsetParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
     // its own message, which the contract gives `null` and an empty list (`present`: a `null`
@@ -638,7 +638,7 @@ fn extend_required(schema: &mut Schema) {
 
 /// Push boundary edges of a surface body out. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = extend_required)]
+#[schemars(deny_unknown_fields, transform = extend_required, transform = super::types::edges_or_selection)]
 pub struct SurfaceExtendParams {
     /// The surface body, by name.
     #[serde(deserialize_with = "body_name")]
@@ -1626,7 +1626,7 @@ fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
 /// A planar face on a sketch's regions or on its planar 3D-sketch loops, or one face on a closed
 /// loop of a body's edges. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = super::types::edges_or_selection)]
 pub struct PatchParams {
     /// The sketch to patch, by id or name. Default: the active sketch, else the last sketch.
     /// Ignored when `edges` is given.

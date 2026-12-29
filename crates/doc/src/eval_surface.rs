@@ -2395,7 +2395,7 @@ enum NetSource {
 
 /// The bodies a patch's picked edges are looked for on: the body named or picked (`first`), then
 /// the other surfaces, which its loop may run over (#23659).
-fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
+pub(super) fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
     let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != first && o.body.is_surface()).map(|(_, o)| o);
     st.bodies.get(first).into_iter().chain(others).collect()
 }

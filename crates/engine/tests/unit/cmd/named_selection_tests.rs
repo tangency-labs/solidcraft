@@ -410,7 +410,7 @@ fn chamfer_rim(s: &mut Session) -> Value {
 }
 
 fn link(s: &Session) -> Option<&str> {
-    s.doc.find_feature("Bevel").unwrap().edge_selection.as_deref()
+    s.doc.find_feature("Bevel").unwrap().pick_selection.as_deref()
 }
 
 /// The table of #40203: a chamfer follows its named selection. 40 · 30 · 20 = 24,000; one 40 mm
@@ -613,7 +613,7 @@ fn a_selection_a_blend_cannot_use_is_refused_with_why() {
 }
 
 /// Editing the feature keeps the link while its edges are the selection's; picks in their place,
-/// or `edge_selection: null`, end it. The stored fields don't make a link.
+/// or `pick_selection: null`, end it. The stored fields don't make a link.
 #[test]
 fn an_edit_keeps_the_link_until_other_edges_are_given() {
     let mut s = block();
@@ -626,11 +626,11 @@ fn an_edit_keeps_the_link_until_other_edges_are_given() {
     run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance": "2 mm"}}));
     has_volume(&s, "Block", 23_920.0);
     assert_eq!(link(&s), Some("Rim"));
-    for (set, why) in [(json!({"edges": {"selection": "Rim"}}), "timeline.redefine"), (json!({"edge_selection": "Other"}), "timeline.redefine")] {
+    for (set, why) in [(json!({"edges": {"selection": "Rim"}}), "timeline.redefine"), (json!({"pick_selection": "Other"}), "timeline.redefine")] {
         let e = s.execute("timeline.edit", &json!({"feature": "Bevel", "set": set})).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
     }
-    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"edge_selection": null}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"pick_selection": null}}));
     assert_eq!(link(&s), None);
     has_volume(&s, "Block", 23_920.0);
     // Linked again, by a redefine with the selection, then given picks.
@@ -663,7 +663,7 @@ fn a_linked_chamfer_works_in_a_placed_component() {
     has_volume(&s, "Block", 23_840.0);
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "component.paste_new", json!({"component": made["component"]}));
-    let links: Vec<_> = s.doc.features.iter().filter(|f| f.kind.kind_key() == "chamfer").map(|f| f.edge_selection.as_deref()).collect();
+    let links: Vec<_> = s.doc.features.iter().filter(|f| f.kind.kind_key() == "chamfer").map(|f| f.pick_selection.as_deref()).collect();
     assert_eq!(links, [Some("Rim"), None]);
 }
 
@@ -679,4 +679,310 @@ fn a_change_behind_the_history_marker_reaches_the_feature() {
     has_volume(&s, "Block", 24_000.0);
     run(&mut s, "timeline.rollback", json!({}));
     has_volume(&s, "Block", 23_840.0);
+}
+
+const TOP: [f64; 3] = [20.0, 15.0, 20.0];
+const RIGHT: [f64; 3] = [40.0, 15.0, 10.0];
+const FACE_LEFT: [f64; 3] = [0.0, 15.0, 10.0];
+const FACE_FRONT: [f64; 3] = [20.0, 0.0, 10.0];
+
+fn items(kind: &str, body: &str, points: &[[f64; 3]]) -> Value {
+    points.iter().map(|p| json!({"type": kind, "body": body, "point": p})).collect()
+}
+
+fn faces(points: &[[f64; 3]]) -> Value {
+    items("face", "Block", points)
+}
+
+/// `command` makes "User" with the first item of selection "Set" as its `field`; the second then
+/// joins the selection. `size` reads `one` after the first, `two` after both, `one` again after
+/// the undo, and `two` after the redo and after the design is saved, opened and built again.
+fn follows(s: &mut Session, command: &str, field: &str, set: &[Value; 2], params: Value, size: &dyn Fn(&Session) -> f64, one: f64, two: f64) {
+    let is = |s: &Session, expected: f64, when: &str| {
+        let got = size(s);
+        assert!((got - expected).abs() < 1e-6 * expected.max(1.0), "{command} {when}: {got}, not {expected}");
+    };
+    run(s, "named_selection.save", json!({"name": "Set", "items": [set[0]]}));
+    let mut params = params;
+    params[field] = json!({"selection": "Set"});
+    params["name"] = json!("User");
+    run(s, command, params);
+    is(s, one, "with one");
+    let updated = run(s, "named_selection.update", json!({"selection": "Set", "items": [set[1]], "add": true}));
+    assert_eq!(updated["rebuilt"][0]["name"], "User", "{command}: {updated}");
+    assert!(updated.get("warnings").is_none(), "{command}: {updated}");
+    is(s, two, "with two");
+    run(s, "edit.undo", json!({}));
+    is(s, one, "after the undo");
+    run(s, "edit.redo", json!({}));
+    run(s, "named_selection.rename", json!({"selection": "Set", "name": "Renamed"}));
+    let mut again = crate::session();
+    *again.doc_mut() = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    again.refresh();
+    is(&again, two, "opened again");
+    assert_eq!(again.doc.find_feature("User").unwrap().pick_selection.as_deref(), Some("Renamed"), "{command}");
+    let deleted = run(s, "named_selection.delete", json!({"selection": "Renamed"}));
+    assert_eq!(deleted["unlinked"][0]["name"], "User", "{command}: {deleted}");
+    assert_eq!(s.doc.find_feature("User").unwrap().pick_selection, None);
+    is(s, two, "with normal picks");
+}
+
+fn volume(body: &'static str) -> impl Fn(&Session) -> f64 {
+    move |s| s.model.state().body(body).unwrap().volume().unwrap()
+}
+
+/// The area of the sheet `body`.
+fn area(body: &'static str) -> impl Fn(&Session) -> f64 {
+    move |s| solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap().area
+}
+
+fn pair(kind: &str, body: &str, points: [[f64; 3]; 2]) -> [Value; 2] {
+    points.map(|p| json!({"type": kind, "body": body, "point": p}))
+}
+
+/// Shell 2 mm: open at the top, 24,000 − 36 · 26 · 18 = 7,152; at the front too, the hollow is
+/// 28 deep: 24,000 − 36 · 28 · 18 = 5,856.
+#[test]
+fn a_shell_follows_a_selection_of_faces() {
+    follows(
+        &mut block(),
+        "solid.shell",
+        "faces",
+        &pair("face", "Block", [TOP, FACE_FRONT]),
+        json!({"thickness": 2}),
+        &volume("Block"),
+        7_152.0,
+        5_856.0,
+    );
+}
+
+/// 2 mm out of the top: 40 · 30 · 22 = 26,400; out of the right side too: 42 · 30 · 22 = 27,720.
+#[test]
+fn an_offset_face_follows_a_selection_of_faces() {
+    follows(
+        &mut block(),
+        "solid.offset_face",
+        "faces",
+        &pair("face", "Block", [TOP, RIGHT]),
+        json!({"distance": 2}),
+        &volume("Block"),
+        26_400.0,
+        27_720.0,
+    );
+}
+
+/// A side drafted by 10° about the ground adds or takes a prism, ½ · 20² · tan 10° · 30; the
+/// opposite side the same again.
+#[test]
+fn a_draft_follows_a_selection_of_faces() {
+    let prism = 6_000.0 * 10f64.to_radians().tan();
+    let mut s = block();
+    let one = run(&mut s, "solid.draft", json!({"faces": [RIGHT], "angle": 10, "neutral": "XY"}));
+    let sign = if volume("Block")(&s) > 24_000.0 { 1.0 } else { -1.0 };
+    assert!(one["feature"].is_u64(), "{one}");
+    run(&mut s, "edit.undo", json!({}));
+    let set = pair("face", "Block", [RIGHT, FACE_LEFT]);
+    let expected = |n: f64| 24_000.0 + sign * n * prism;
+    follows(&mut s, "solid.draft", "faces", &set, json!({"angle": 10, "neutral": "XY"}), &volume("Block"), expected(1.0), expected(2.0));
+}
+
+/// The faces of two chamfers, 80 mm³ each, deleted one after the other.
+#[test]
+fn a_delete_face_follows_a_selection_of_faces() {
+    let mut s = block();
+    run(&mut s, "solid.chamfer", json!({"edges": [FRONT, BACK], "distance": 2}));
+    has_volume(&s, "Block", 23_840.0);
+    let set = pair("face", "Block", [[20.0, 1.0, 19.0], [20.0, 29.0, 19.0]]);
+    follows(&mut s, "face.delete", "faces", &set, json!({}), &volume("Block"), 23_920.0, 24_000.0);
+}
+
+/// A second block 20 long and 10 high joined to the right: the block's top at 25 makes
+/// 40 · 30 · 25 + 20 · 30 · 10 = 36,000, both tops there 60 · 30 · 25 = 45,000.
+#[test]
+fn a_replace_face_follows_a_selection_of_faces() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "corner": [40, 0, 0], "operation": "join"}));
+    let set = pair("face", "Block", [TOP, [50.0, 15.0, 10.0]]);
+    let target = json!({"target": {"origin": [0, 0, 25], "normal": [0, 0, 1]}});
+    follows(&mut s, "solid.replace_face", "faces", &set, target, &volume("Block"), 36_000.0, 45_000.0);
+}
+
+/// A block's six faces: the plane through its middle makes seven, then eight, and takes nothing.
+#[test]
+fn a_split_face_follows_a_selection_of_faces() {
+    let count = |s: &Session| solidcraft_doc::naming::face_names(s.model.state().body("Block").unwrap()).len() as f64;
+    let mut s = block();
+    let set = pair("face", "Block", [TOP, [20.0, 15.0, 0.0]]);
+    let plane = json!({"plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}});
+    follows(&mut s, "solid.split_face", "faces", &set, plane, &count, 7.0, 8.0);
+    has_volume(&s, "Block", 24_000.0);
+}
+
+/// Copies of the block's faces: the top 40 · 30, then the right side's 30 · 20 with it.
+#[test]
+fn a_surface_offset_follows_a_selection_of_faces() {
+    let set = pair("face", "Block", [TOP, RIGHT]);
+    follows(&mut block(), "surface.offset", "faces", &set, json!({"distance": 0, "body_name": "Skin"}), &area("Skin"), 1_200.0, 1_800.0);
+}
+
+/// A copy of the block's top, 40 · 30, made 5 mm longer at the front, then at the back too.
+#[test]
+fn an_extend_follows_a_selection_of_edges() {
+    let mut s = block();
+    run(&mut s, "surface.offset", json!({"faces": [TOP], "distance": 0, "body_name": "Skin"}));
+    let set = pair("edge", "Skin", [FRONT, BACK]);
+    follows(&mut s, "surface.extend", "edges", &set, json!({"distance": 5}), &area("Skin"), 1_400.0, 1_600.0);
+}
+
+/// A bit of radius r at a square corner cuts beyond the corner the half disc on the far side of
+/// the chord between the two walls, without the triangle at the corner: r²(π/2 − 1). The pocket,
+/// 20 · 10, is 10 deep.
+#[test]
+fn a_dogbone_follows_a_selection_of_edges() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [10, 10, 10], "operation": "cut"}));
+    has_volume(&s, "Block", 22_000.0);
+    let relief = 9.0 * (std::f64::consts::FRAC_PI_2 - 1.0) * 10.0;
+    let set = pair("edge", "Block", [[10.0, 10.0, 15.0], [30.0, 20.0, 15.0]]);
+    follows(&mut s, "solid.dogbone", "edges", &set, json!({"diameter": 6}), &volume("Block"), 22_000.0 - relief, 22_000.0 - 2.0 * relief);
+}
+
+/// A patch on the loop round the top, 40 · 30, then on the loop round the right side, 30 · 20:
+/// the items are replaced, not added.
+#[test]
+fn a_patch_follows_a_selection_of_edges() {
+    let mut s = block();
+    let top = edges(&[FRONT, BACK, LEFT, [40.0, 15.0, 20.0]]);
+    let right = edges(&[[40.0, 15.0, 20.0], [40.0, 15.0, 0.0], [40.0, 0.0, 10.0], [40.0, 30.0, 10.0]]);
+    run(&mut s, "named_selection.save", json!({"name": "Loop", "items": top}));
+    run(&mut s, "surface.patch", json!({"edges": {"selection": "Loop"}, "body_name": "Lid"}));
+    let size = |s: &Session| (area("Lid")(s) * 1e6).round() / 1e6;
+    assert_eq!(size(&s), 1_200.0);
+    run(&mut s, "named_selection.update", json!({"selection": "Loop", "items": right}));
+    assert_eq!(size(&s), 600.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(size(&s), 1_200.0);
+}
+
+/// Faces of the selection that are gone are skipped and counted, and found again when they come
+/// back. A boss, 10 · 10 · 5, is on the block's top.
+#[test]
+fn lost_faces_of_a_selection_are_skipped_and_counted() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [15, 10, 20], "operation": "join", "name": "Boss"}));
+    run(&mut s, "named_selection.save", json!({"name": "Tops", "items": faces(&[[20.0, 15.0, 25.0], RIGHT])}));
+    run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Tops"}, "distance": 2, "name": "Grow"}));
+    // The boss 7 high, and the block 42 long.
+    has_volume(&s, "Block", 42.0 * 600.0 + 700.0);
+    run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": true}));
+    has_volume(&s, "Block", 42.0 * 600.0);
+    let result = |s: &Session| {
+        let r = s.model.result(s.doc.find_feature("Grow").unwrap().id).unwrap();
+        (r.error.clone(), r.warning.clone().unwrap_or_default())
+    };
+    let (error, warning) = result(&s);
+    assert_eq!(error, None);
+    assert!(warning.contains("1 of the 2 faces"), "{warning}");
+    // A new feature takes what is left and says so.
+    let made = run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Tops"}, "distance": 1, "name": "More"}));
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("1 of the 2 faces")), "{made}");
+    has_volume(&s, "Block", 43.0 * 600.0);
+    run(&mut s, "timeline.delete", json!({"feature": "More"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": false}));
+    has_volume(&s, "Block", 42.0 * 600.0 + 700.0);
+    assert_eq!(result(&s), (None, String::new()));
+}
+
+/// A face made by a later feature is refused with the item and that feature named.
+#[test]
+fn a_face_made_later_in_the_timeline_is_refused_with_why() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Set", "items": faces(&[TOP])}));
+    run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Set"}, "distance": 2, "name": "Grow"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [15, 10, 22], "operation": "join", "name": "Boss"}));
+    let before = s.doc.clone();
+    let refused = s.execute("named_selection.update", &json!({"selection": "Set", "items": faces(&[[20.0, 15.0, 27.0]]), "add": true}));
+    let why = refused.unwrap_err().to_string();
+    assert!(why.contains("`Grow`") && why.contains("item 2") && why.contains("`Boss`"), "{why}");
+    assert_eq!((&s.doc.named_selections, &s.doc.features), (&before.named_selections, &before.features));
+}
+
+/// What a feature can't take from a selection is refused with why, and nothing is made.
+#[test]
+fn a_selection_a_face_feature_cannot_use_is_refused_with_why() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "Other"}));
+    let [top, other] = [faces(&[TOP])[0].clone(), items("face", "Other", &[[62.5, 2.5, 5.0]])[0].clone()];
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    run(&mut s, "named_selection.save", json!({"name": "Two", "items": [top, other]}));
+    run(&mut s, "named_selection.save", json!({"name": "Top", "items": [top]}));
+    for (params, why) in [
+        (json!({"faces": {"selection": "Rim"}}), "item 1 of named selection `Rim` is an edge, not a face"),
+        (json!({"faces": {"selection": "Two"}}), "on 2 bodies, `Block`, `Other`"),
+        (json!({"faces": {"selection": "Nope"}}), "no named selection `Nope`"),
+        (json!({"faces": {"selection": 5}}), "must be the name"),
+        (json!({"faces": {"selection": "Top"}, "body": "Other"}), "`body` is `Other`"),
+    ] {
+        let mut params = params;
+        params["distance"] = json!(1);
+        let e = s.execute("solid.offset_face", &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), 2);
+}
+
+/// A linked feature edited with the selection stays linked, with picks or `pick_selection: null`
+/// it is not, and other parameters leave the link alone.
+#[test]
+fn an_edit_of_a_face_feature_keeps_the_link_until_other_faces_are_given() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Set", "items": faces(&[TOP])}));
+    run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Set"}, "distance": 2, "name": "Grow"}));
+    let link = |s: &Session| s.doc.find_feature("Grow").unwrap().pick_selection.clone();
+    let redefine = |s: &mut Session, picks: Value| {
+        run(s, "timeline.redefine", json!({"feature": "Grow", "command": "solid.offset_face", "params": {"faces": picks, "distance": 3}}));
+    };
+    redefine(&mut s, json!({"selection": "Set"}));
+    has_volume(&s, "Block", 1_200.0 * 23.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Grow", "set": {"distance": "1 mm"}}));
+    has_volume(&s, "Block", 1_200.0 * 21.0);
+    assert_eq!(link(&s).as_deref(), Some("Set"));
+    run(&mut s, "timeline.edit", json!({"feature": "Grow", "set": {"pick_selection": null}}));
+    assert_eq!(link(&s), None);
+    redefine(&mut s, json!({"selection": "Set"}));
+    assert_eq!(link(&s).as_deref(), Some("Set"));
+    redefine(&mut s, json!([RIGHT]));
+    assert_eq!(link(&s), None);
+    has_volume(&s, "Block", 43.0 * 600.0);
+}
+
+/// Faces and edges picked in the world work for features of a component that is moved and turned:
+/// a quarter turn about Z, then 100 along X, shows (x, y, z) at (100 − y, x, z).
+#[test]
+fn linked_features_work_in_a_placed_component() {
+    let mut s = crate::session();
+    let made = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    let matrix = [0.0, -1.0, 0.0, 100.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    run(&mut s, "occurrence.ground", json!({"occurrence": made["occurrence"], "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "space": "local", "to_matrix": matrix}));
+    let shown = |[x, y, z]: [f64; 3]| [100.0 - y, x, z];
+    let body = s.world_state().unwrap().bodies[0].name.clone();
+    let item = |kind: &str, p| json!({"type": kind, "body": body, "point": shown(p)});
+    let size = |s: &Session, name| (area(name)(s) * 1e6).round() / 1e6;
+    // A lid in the component and one outside it, on the same loop.
+    let top = [FRONT, BACK, LEFT, [40.0, 15.0, 20.0]].map(|p| item("edge", p));
+    let right = [[40.0, 15.0, 20.0], [40.0, 15.0, 0.0], [40.0, 0.0, 10.0], [40.0, 30.0, 10.0]].map(|p| item("edge", p));
+    run(&mut s, "named_selection.save", json!({"name": "Loop", "items": top}));
+    run(&mut s, "surface.patch", json!({"edges": {"selection": "Loop"}, "body_name": "Inner"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "surface.patch", json!({"edges": {"selection": "Loop"}, "body_name": "Outer"}));
+    assert_eq!((size(&s, "Inner"), size(&s, "Outer")), (1_200.0, 1_200.0));
+    run(&mut s, "named_selection.update", json!({"selection": "Loop", "items": right}));
+    assert_eq!((size(&s, "Inner"), size(&s, "Outer")), (600.0, 600.0));
+    run(&mut s, "named_selection.save", json!({"name": "Set", "items": [item("face", TOP)]}));
+    run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Set"}, "distance": 2}));
+    has_volume(&s, "Block", 26_400.0);
+    run(&mut s, "named_selection.update", json!({"selection": "Set", "items": [item("face", RIGHT)], "add": true}));
+    has_volume(&s, "Block", 27_720.0);
 }

@@ -43,7 +43,7 @@ Inspect one feature of each kind, not every copy.
 - **Ambiguous wording:** "2 mm higher" on a value written as `wall + 6` can be relative (`wall + 8`) or absolute.
   - Keep the design's intent, which is the relative reading.
   - Tell the user which reading you used. This matters most when the same request also changes `wall`, because then the two readings give different heights.
-- **Edges that change together:** `named_selection.save` them and give `solid.fillet` or `solid.chamfer` `edges: {"selection": name}`. `named_selection.update` then rebuilds every feature that uses the selection, in one undo step. Edges those features have cut away can't be picked: add new ones with `add: true`.
+- **Edges or faces that change together:** `named_selection.save` them (all edges or all faces, on one body) and give `edges: {"selection": name}` to `solid.fillet`, `solid.chamfer`, `solid.dogbone`, `surface.extend` or `surface.patch`, or `faces: {"selection": name}` to `solid.shell`, `solid.draft`, `solid.offset_face`, `face.delete`, `solid.replace_face`, `solid.split_face` or `surface.offset`. `named_selection.update` then rebuilds every feature that uses the selection, in one undo step. What those features have cut away can't be picked: add new items with `add: true`.
 - **New constants** such as a chamfer size go in user parameters, so the user can change them later.
 
 ## Verify

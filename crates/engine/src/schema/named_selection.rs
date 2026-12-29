@@ -56,7 +56,7 @@ pub struct SelectionApplied {
 }
 
 /// Replace a named selection's items with the items given, or with what is selected now, and
-/// rebuild the fillets and chamfers that take their edges from it. One undo step.
+/// rebuild the features that take their edges or faces from it. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectionUpdateParams {
@@ -71,7 +71,7 @@ pub struct SelectionUpdateParams {
     pub add: Option<bool>,
 }
 
-/// A fillet or chamfer that takes its edges from a named selection.
+/// A feature that takes its edges or faces from a named selection.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SelectionUser {
     /// The feature's id.
@@ -87,7 +87,7 @@ pub struct SelectionUpdated {
     pub selection: String,
     /// How many items it holds.
     pub count: usize,
-    /// The fillets and chamfers that take their edges from it and have other edges now. Absent
+    /// The features that take their edges or faces from it and have others now. Absent
     /// when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rebuilt: Vec<SelectionUser>,
@@ -123,8 +123,8 @@ pub struct SelectionRenamed {
     pub param_warnings: Vec<String>,
 }
 
-/// Delete a named selection; its items stay in the design, and a fillet or chamfer that takes its
-/// edges from it keeps them as normal picks. One undo step.
+/// Delete a named selection; its items stay in the design, and a feature that takes its
+/// edges or faces from it keeps them as normal picks. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectionDeleteParams {
@@ -137,7 +137,7 @@ pub struct SelectionDeleteParams {
 pub struct SelectionDeleted {
     /// The name of the named selection that is gone.
     pub deleted: String,
-    /// The fillets and chamfers that took their edges from it: they keep them as normal picks.
+    /// The features that took their edges or faces from it: they keep them as normal picks.
     /// Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinked: Vec<SelectionUser>,
@@ -160,7 +160,7 @@ pub struct SelectionEntry {
     /// Whether SolidCraft made the name (then it follows an update); left out when not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generated: bool,
-    /// The fillets and chamfers that take their edges from it. Absent when there are none.
+    /// The features that take their edges or faces from it. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub used_by: Vec<SelectionUser>,
 }

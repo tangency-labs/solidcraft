@@ -2486,7 +2486,7 @@ fn faces_required(schema: &mut Schema) {
 /// Hollow a solid into walls of a thickness, opening the faces picked (none: a closed hollow
 /// body). One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = faces_required)]
+#[schemars(deny_unknown_fields, transform = faces_required, transform = super::types::faces_or_selection)]
 pub struct ShellParams {
     // Optional in the type, required in the schema: left out, the handler refuses the call with
     // its own message; a `null` goes to `ShellFaces` (`present`), which refuses it the same way.
@@ -2524,7 +2524,7 @@ fn neutral_plane<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PlaneParam>, 
 /// Draft faces so the part comes out of its mould along the pull direction. By default,
 /// faces tilt about their intersection with the neutral plane. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = faces_and_neutral_required)]
+#[schemars(deny_unknown_fields, transform = faces_and_neutral_required, transform = super::types::faces_or_selection)]
 pub struct DraftParams {
     // Required in the schema (`faces_and_neutral_required`), optional in the type, as Shell's.
     #[serde(default, deserialize_with = "present")]

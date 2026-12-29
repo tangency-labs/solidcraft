@@ -104,7 +104,7 @@ pub struct SplitBodyParams {
 /// sketch's curves (along the sketch's normal) or a sketch's 3D curves (along the faces' normal
 /// at them), without cutting the body: each face becomes several, and the body keeps its shape.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = super::types::faces_or_selection)]
 pub struct SplitFaceParams {
     /// The faces to split.
     pub faces: FaceRefs,

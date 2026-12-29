@@ -1786,6 +1786,31 @@ impl JsonSchema for BlendEdges {
     }
 }
 
+/// `edges` that the command may also take from a named selection it follows (#40203). The picks
+/// reach the handler as points (`cmd::given_selection`), so its own type never sees the name.
+pub(crate) fn edges_or_selection(schema: &mut Schema) {
+    or_selection(schema, "edges");
+}
+
+/// `faces` that the command may also take from a named selection, as [`edges_or_selection`].
+pub(crate) fn faces_or_selection(schema: &mut Schema) {
+    or_selection(schema, "faces");
+}
+
+fn or_selection(schema: &mut Schema, field: &str) {
+    let Some(slot) = schema.get_mut("properties").and_then(|p| p.get_mut(field)) else { return };
+    let mut picks = slot.take();
+    let said = picks.as_object_mut().and_then(|p| p.remove("description")).and_then(|d| d.as_str().map(str::to_string));
+    let said = said.map(|d| format!("{d} ")).unwrap_or_default();
+    *slot = serde_json::json!({
+        "description": format!("{said}Or {{\"selection\": name}}: the {field} of a named selection (named_selection.save), all on one body. The feature follows the selection: named_selection.update rebuilds it."),
+        "anyOf": [
+            picks,
+            {"type": "object", "properties": {"selection": {"type": "string"}}, "required": ["selection"]}
+        ]
+    });
+}
+
 /// A face of a body whose surface, extended, cuts like a plane: the `tool` of `solid.split_body`,
 /// `solid.split_face` and `surface.trim`, which read `tool.body` and then `tool.point` with these
 /// messages. Other keys in it are ignored, as the handlers ignore them. Whether the body exists

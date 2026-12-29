@@ -1077,12 +1077,12 @@ overlap are all multi-trims; `frame.multi_trim` sets how one corner of a frame i
 A selection kept in the design under a name, so its items can be selected again in one click and
 then hidden, coloured or moved together. It can hold components, bodies, faces, edges and features
 from anywhere in the design. It does not change how the Browser lists them, as a group does.
-A fillet or chamfer can take its edges from one: a change of the selection then rebuilds it.
+A feature can take its edges or faces from one: a change of the selection then rebuilds it.
 
 - **In SolidCraft:** `named_selection.save`, `named_selection.apply`, `named_selection.update`,
   `named_selection.rename`, `named_selection.delete`, `named_selection.list`; the Named Selections
-  folder in the Browser; Edges From in the Fillet and Chamfer windows; the `named_selections` and
-  `edge_selection` design-file keys.
+  folder in the Browser; Edges From and Faces From in feature windows; the `named_selections` and
+  `pick_selection` design-file keys.
 - **Don't use:** group (that only changes how items are listed), set on its own.
 - **Elsewhere:** saved selection, selection set.
 - **For translators:** a saved choice of items, not the act of selecting.
