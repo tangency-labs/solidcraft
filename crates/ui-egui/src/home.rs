@@ -234,8 +234,15 @@ impl HomeState {
             self.recent.insert(0, path.to_string());
             self.arrange_recent();
         }
-        self.opened_at.insert(path.to_string(), web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        self.opened_at.remove(path);
         self.opened_at.retain(|p, _| self.recent.contains(p));
+        // Designs opened within one second still have times in their order, which an unpinned one
+        // goes back by: a time just ahead of the clock is one of theirs. One further ahead is from
+        // a clock that was wrong.
+        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let ahead = now..now.saturating_add(60 * 60);
+        let now = self.opened_at.values().filter(|taken| ahead.contains(taken)).max().map_or(now, |last| last.saturating_add(1));
+        self.opened_at.insert(path.to_string(), now);
         self.thumbs.remove(path);
         // A save can change what it says and whether it is there: ask again.
         self.signed.remove(path);
@@ -3518,6 +3525,10 @@ mod tests {
         for i in 0..40 {
             h.add_recent(&format!("/e/{i}.sc"));
         }
+        for pin in [true, false] {
+            h.set_pinned("/e/35.sc", pin);
+        }
+        assert_eq!(h.recent[1..6], ["/e/39.sc", "/e/38.sc", "/e/37.sc", "/e/36.sc", "/e/35.sc"], "opened within one second, back in place");
         assert_eq!((h.recent.len(), h.recent[0].as_str(), h.recent[1].as_str()), (1 + MAX_RECENT, "/d/./a.sc", "/e/39.sc"));
         for path in h.recent.clone() {
             h.set_pinned(&path, true);
