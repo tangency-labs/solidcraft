@@ -251,7 +251,15 @@ fn target_face<'a>(design: &Document, state: &'a ModelState, target: &ConfigFace
     }
 }
 
-/// Whether the whole edge of face `new` lies on face `old`: the same face, or a piece of it.
+/// Whether `new` and `old` are the same face: each lies in the other, and their areas are the same (a
+/// hole that is gone, or a new one, does not show on the outer edge).
+fn same_place(new: (&ModelBody, usize), old: (&ModelBody, usize)) -> bool {
+    let area = |(body, face): (&ModelBody, usize)| body.body.face_area(face).ok().flatten();
+    let same = area(new).zip(area(old)).is_some_and(|(a, b)| (a - b).abs() <= 1e-6 * a.max(b));
+    same && lies_in_face(new, old) && lies_in_face(old, new)
+}
+
+/// Whether every edge of face `new` lies on face `old`.
 fn lies_in_face((new, face): (&ModelBody, usize), (old, whole): (&ModelBody, usize)) -> bool {
     let edges = new.body.face_edge_polylines(face);
     let on = |p: &Vec3| old.body.point_lies_on_face(whole, *p, 1e-6).ok().flatten().is_some();
@@ -796,8 +804,8 @@ impl Document {
     /// Gives the outline a sketch projected from the face it is on that face's new name, where the
     /// sketch's attachment has another name now than in `design`: the outline is read only while
     /// both name the same face (#43684). The attachment is found by its place, which another face of
-    /// the same plane can have taken when the part changed: the outline follows only onto a face
-    /// that lies in the one it was drawn from, so it is asked for again otherwise.
+    /// the same plane can have taken when the part changed: the outline follows only where the face is
+    /// the one it was, in the same place and of the same size, so it is asked for again otherwise.
     fn rename_attached_outlines(&mut self, design: &Document, before: &ModelState, after: &ModelState) {
         for feature in &mut self.features {
             let FeatureKind::Sketch { plane, sketch } = &mut feature.kind else { continue };
@@ -805,7 +813,7 @@ impl Document {
             let Some(FeatureKind::Sketch { plane: was, .. }) = design.feature(feature.id).map(|f| &f.kind) else { continue };
             let Some(was) = plane_face_anchor(was).map(|anchor| &anchor.target).filter(|was| was.name != now.name) else { continue };
             let faces = target_face(design, before, was).zip(target_face(design, after, now));
-            if !faces.is_some_and(|(old, new)| lies_in_face(new, old)) {
+            if !faces.is_some_and(|(old, new)| same_place(new, old)) {
                 continue;
             }
             for link in sketch.links.iter_mut().filter(|link| link.auto_face) {

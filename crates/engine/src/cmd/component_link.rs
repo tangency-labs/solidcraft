@@ -11510,16 +11510,27 @@ mod tests {
                 run(s, "solid.box", boss);
             }
         };
+        // Beside the pick, through the boss the sketch is on.
+        let hole = |s: &mut Session| {
+            run(s, "solid.cylinder", json!({"radius": 1, "height": 40, "base": [22, 12, -5], "operation": "cut", "name": "Hole"}));
+        };
         let made = [(20.0, 10.0), (40.0, 14.0)];
-        for (case, again, stays) in [
-            ("as they were", made, true),
-            ("the other one under the pick", [(2.0, 10.0), (18.0, 14.0)], false),
-            ("a wider one", [(18.0, 14.0), (40.0, 14.0)], false),
+        for (case, again, [holed, holed_again], stays) in [
+            ("as they were", made, [false, false], true),
+            ("with its hole as it was", made, [true, true], true),
+            ("the other one under the pick", [(2.0, 10.0), (18.0, 14.0)], [false, false], false),
+            ("a wider one", [(18.0, 14.0), (40.0, 14.0)], [false, false], false),
+            ("a narrower one inside its place", [(22.0, 6.0), (40.0, 14.0)], [false, false], false),
+            ("its hole gone", made, [true, false], false),
+            ("a hole added", made, [false, true], false),
         ] {
             let path = dir.join(format!("{}.sc", case.replace(' ', "-")));
             let mut part = Session::default();
             run(&mut part, "solid.box", json!({"length": 60, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
             bosses(&mut part, made);
+            if holed {
+                hole(&mut part);
+            }
             run(&mut part, "file.save", json!({"path": path}));
 
             let mut s = Session::default();
@@ -11532,15 +11543,22 @@ mod tests {
                 let state = s.model.state();
                 state.bodies.iter().find(|b| b.feature == extrude).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume)
             };
-            assert!((volume(&s).unwrap() - 300.0).abs() < 1e-6, "{case}: 10 x 10 x 3 as it is made");
+            let before = volume(&s).unwrap();
+            assert!(holed || (before - 300.0).abs() < 1e-6, "{case}: 10 x 10 x 3 as it is made, not {before}");
 
+            if holed {
+                run(&mut part, "timeline.delete", json!({"feature": "Hole"}));
+            }
             run(&mut part, "timeline.delete", json!({"feature": "Boss 1"}));
             run(&mut part, "timeline.delete", json!({"feature": "Boss 0"}));
             bosses(&mut part, again);
+            if holed_again {
+                hole(&mut part);
+            }
             run(&mut part, "file.save", json!({}));
             let update = run(&mut s, "component.update_links", json!({}));
             if stays {
-                assert!((volume(&s).unwrap() - 300.0).abs() < 1e-6, "{case}: {update}");
+                assert!((volume(&s).unwrap() - before).abs() < 1e-6, "{case}: {update}");
                 assert_eq!(update["warnings"], json!([]), "{case}");
             } else {
                 assert_eq!(volume(&s), None, "{case}: built on another face");
@@ -11551,10 +11569,10 @@ mod tests {
     }
 
     /// Two sketches on one face of a linked feature, one with a dimension to its outline, both stay
-    /// when the feature is made again as it was. When a slot then cuts the face in two, an extruded
-    /// outline is the piece the sketch was put on, never the other one (#43684).
+    /// when the feature is made again as it was. When a slot also cuts the face in two in one update,
+    /// neither piece is the face the outline was: it is lost and says so, as in 0.77.0 (#43684).
     #[test]
-    fn sketches_take_the_outline_of_their_own_piece_of_a_linked_feature_made_again() {
+    fn sketches_keep_the_outline_of_a_linked_feature_made_again_until_it_is_cut() {
         use cad_values::Vec3;
 
         let dir = std::env::temp_dir().join(format!("solidcraft-link-remade-outline-{}", std::process::id()));
@@ -11608,8 +11626,10 @@ mod tests {
         let slot = json!({"length": 30, "width": 4, "height": 5, "corner": [15, 18, 16], "operation": "cut", "name": "Slot"});
         run(&mut part, "solid.box", slot);
         run(&mut part, "file.save", json!({}));
-        run(&mut s, "component.update_links", json!({}));
-        same(bounds(&s, outline, "cut in two"), [Vec3::new(22.0, 22.0, 20.0), Vec3::new(38.0, 28.0, 23.0)], "cut in two");
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert!(update["warnings"].to_string().contains("is lost"), "cut in two: {update}");
+        assert!(feature_error(&s, outline).is_some(), "cut in two: {update}");
+        assert!(!s.model.state().bodies.iter().any(|b| b.feature == outline), "cut in two: built on a piece");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
