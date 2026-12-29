@@ -10510,6 +10510,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         tangents_estimated: _,
         joins_saved_as_one: _,
         weld_touches: _,
+        beads_rebuilt,
         copied_bodies: _,
         body_name_log: _,
         param_name_log: _,
@@ -10655,6 +10656,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *notes == b.notes
         && *annotations == b.annotations
         && *welds == b.welds
+        && *beads_rebuilt == b.beads_rebuilt
         && *weld_standard == b.weld_standard
         && *weld_bodies == b.weld_bodies
         && *weld_symbol_look == b.weld_symbol_look

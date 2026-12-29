@@ -28,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Use Rebuilt Body"
     .contract(&CONTRACT)
     .output(output_schema_for::<TimelineUseRebuiltResult>)
     .params(
-        "bodies?: [names of bodies kept as they were saved] (default: every one) → bodies: the bodies shown as rebuilt now; no_longer_built?: saved bodies this version no longer builds, taken away with them (all of them when `bodies` is not given, else those lying wholly in a rebuilt body); still_saved?: bodies still kept as they were saved; deleted: the features that kept them as saved, by id; failing?: [{feature, error}] (later features that worked and now fail). When a design opens and a body comes out differently from the saved one, the saved one is kept by two features (Remove <body>, <body> Saved Model), and edits of earlier features do not show in it. This deletes the two, in one undo step. A body a join keeps as one because it was saved so, though its pieces only touch, is one of these bodies too: its pieces become separate bodies and no feature is deleted",
+        "bodies?: [names of bodies kept as they were saved] (default: every one) → bodies: the bodies shown as rebuilt now; no_longer_built?: saved bodies this version no longer builds, taken away with them (all of them when `bodies` is not given, else those lying wholly in a rebuilt body); still_saved?: bodies still kept as they were saved; deleted: the features that kept them as saved, by id; failing?: [{feature, error}] (later features that worked and now fail). When a design opens and a body comes out differently from the saved one, the saved one is kept by two features (Remove <body>, <body> Saved Model), and edits of earlier features do not show in it. This deletes the two, in one undo step. A body a join keeps as one because it was saved so, though its pieces only touch, is one of these bodies too: its pieces become separate bodies and no feature is deleted. A weld whose bead came out differently is one too, by the weld's name (W1): its bead is shown as rebuilt, and no feature is deleted",
     )];
 
 /// A body kept as it was saved, in a design's history.
@@ -278,6 +278,11 @@ impl Session {
             }
         }
         for (_, name) in super::piece_names::kept_as_one(self) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        for (_, name) in self.beads_as_saved() {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -716,7 +721,7 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
         if same && !configured.contains(&k.base) {
             let (doc, kept) = (s.doc.clone(), s.kept_as_saved());
             let shown = shown_name(&kept, &k).to_string();
-            let used = use_rebuilt(s, &json!({ "bodies": [shown] }));
+            let used = use_rebuilt_bodies(s, &json!({ "bodies": [shown] }));
             // The column of a face that was not found on the rebuilt body goes with the copy.
             let columns_stay = s.doc.configs.columns.len() == doc.configs.columns.len();
             if used.is_ok_and(|reply| reply.get("failing").is_none_or(Value::is_null)) && columns_stay && !still_named(&s.doc, k.base) {
@@ -987,11 +992,60 @@ fn separate_joined(s: &mut Session, names: Option<&Value>) -> Result<(Option<Val
     Ok((left, bodies.into_iter().collect()))
 }
 
-/// `timeline.use_rebuilt`: delete the two features that keep a body as saved, and the saved bodies
+/// `timeline.use_rebuilt`: [`use_rebuilt_bodies`], and the beads of welds kept as they were saved
+/// ([`Session::beads_as_saved`]), by the weld's name: those are shown as rebuilt from here on.
+fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
+    let given = p.get("bodies").filter(|v| !v.is_null());
+    let asked = given.and_then(Value::as_array);
+    let is_asked = |name: &str| given.is_none() || asked.is_some_and(|a| a.iter().any(|n| n.as_str() == Some(name)));
+    let (chosen, staying): (Vec<_>, Vec<_>) = s.beads_as_saved().into_iter().partition(|(_, name)| is_asked(name));
+    let kept = s.kept_as_saved();
+    let is_body = |name: &str| kept.iter().any(|k| shown_name(&kept, k) == name) || super::piece_names::kept_as_one(s).iter().any(|(_, n)| n == name);
+    let is_bead = |n: &Value| n.as_str().is_some_and(|n| chosen.iter().any(|(_, weld)| weld == n) && !is_body(n));
+    let left = match asked {
+        _ if chosen.is_empty() => Some(p.clone()),
+        None => (kept.iter().any(|k| k.remove.is_some()) || !super::piece_names::kept_as_one(s).is_empty()).then(|| p.clone()),
+        Some(asked) => {
+            let left: Vec<&Value> = asked.iter().filter(|n| !is_bead(n)).collect();
+            (!left.is_empty()).then(|| json!({ "bodies": left }))
+        }
+    };
+    let still: Vec<String> = kept.iter().map(|k| shown_name(&kept, k).to_string()).collect();
+    // Refused before any bead changes.
+    let mut out = match left {
+        Some(left) => use_rebuilt_bodies(s, &left)?,
+        None => serde_json::to_value(TimelineUseRebuiltResult {
+            bodies: Vec::new(),
+            no_longer_built: Vec::new(),
+            still_saved: still,
+            deleted: Vec::new(),
+            failing: None,
+            param_warnings: Vec::new(),
+        })
+        .map_err(|e| bad(CMD, e.to_string()))?,
+    };
+    let mut add = |list: &str, welds: &[(u64, String)]| {
+        if let Some(out) = out.as_object_mut().filter(|_| !welds.is_empty())
+            && let Some(names) = out.entry(list).or_insert_with(|| json!([])).as_array_mut()
+        {
+            names.extend(welds.iter().map(|(_, name)| json!(name)));
+        }
+    };
+    add("bodies", &chosen);
+    add("still_saved", &staying);
+    if !chosen.is_empty() {
+        let mut doc = (*s.doc).clone();
+        doc.beads_rebuilt.extend(chosen.iter().map(|(id, _)| *id));
+        s.set_doc(doc);
+    }
+    Ok(out)
+}
+
+/// `timeline.use_rebuilt` for bodies: delete the two features that keep a body as saved, and the saved bodies
 /// the features before them no longer build. What was built or put on the saved body's faces since
 /// (later features, joints, face appearances) moves to the same faces of the rebuilt body, where it
 /// has them. A body a join keeps as one because it was saved so becomes the bodies its pieces are.
-fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
+fn use_rebuilt_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let worked = super::working_features(s);
     let (names, separated) = separate_joined(s, p.get("bodies").filter(|v| !v.is_null()))?;
     if !separated.is_empty() && names.is_none() {

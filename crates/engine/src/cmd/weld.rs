@@ -1349,6 +1349,7 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
     use solidcraft_feature_weld::weld_grade::{Grade, below_class, counts, of_built};
     let state = s.world_state().map_err(|e| bad(cmd, e.to_string()))?;
     let state = s.assembled(state);
+    s.settle_saved_beads(&state);
     let numbers: Vec<(u32, bool, Option<String>)> = doc.welds.iter().map(|w| (w.number, w.suppressed, w.label.clone())).collect();
     // the welds converted to bodies (weld.to_bodies): told as such, and not built, which would be
     // over their own body (SY17, WW8: "failed" or "built"; a curved one for over a minute)
@@ -1497,6 +1498,7 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                     entry.notices = solidcraft_doc::weld_build::in_words(&notices);
                     entry.notices.extend(spots_aside.remove(&w.id));
                     entry.notices.extend(on_another.remove(&w.id));
+                    entry.notices.extend(s.bead_as_saved(w.id).filter(|_| !suppressed).map(|how| as_saved(&how)));
                     let settings = doc.welds.iter().find(|d| d.id == w.id).map(|d| &d.settings);
                     let inches = crate::weld_beads::in_inches(&doc);
                     grade = settings.map(|s| of_built(&notices, &solidcraft_doc::weld::WeldSettings { inches, ..s.clone() })).unwrap_or_default();
@@ -1571,6 +1573,12 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
         })
         .collect();
     Ok(welds)
+}
+/// What is told of a weld whose bead is shown as another version saved it: `how` this one's differs.
+fn as_saved(how: &str) -> String {
+    format!(
+        "its bead came out differently when this version of SolidCraft rebuilt the design ({how}): it is kept as it was saved, and Use Rebuilt Body (timeline.use_rebuilt) shows the rebuilt one"
+    )
 }
 /// A pick's point, edge and face coordinates, given as weld.create takes them, as `[x, y, z]`.
 pub(super) fn exact_coordinates(cmd: &str, item: &mut Value) -> Result<()> {

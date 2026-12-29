@@ -8925,6 +8925,10 @@ pub struct Document {
     /// saved; shared by this design's copies (a cache of the built beads, not an input).
     #[serde(skip)]
     pub weld_touches: crate::joints::WeldTouches,
+    /// The welds whose beads were kept as another build saved them and are to be shown as this one builds
+    /// them (Use Rebuilt Body), by id. Never saved: the file then keeps this build's beads.
+    #[serde(skip)]
+    pub beads_rebuilt: std::collections::BTreeSet<u64>,
     /// Per Move with Copy that picks features, the bodies it copied, in the order of its copies, as
     /// the last evaluation found them (#41327): the timeline alone cannot tell which bodies a feature
     /// changed, nor the pieces a join left apart. A copy has its source's material by it. Never saved:
@@ -9819,6 +9823,7 @@ impl Document {
             newer_file: None,
             container_generator: None,
             weld_touches: Default::default(),
+            beads_rebuilt: Default::default(),
             copied_bodies: Default::default(),
             render: Default::default(),
             format: default_format(),
@@ -10373,6 +10378,8 @@ impl Document {
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
+            // the user's choice, which an undo takes back
+            beads_rebuilt,
             // read from the evaluation, never an edit
             copied_bodies: _,
             body_name_log: _,
@@ -10478,6 +10485,7 @@ impl Document {
             && *notes == other.notes
             && *annotations == other.annotations
             && *welds == other.welds
+            && *beads_rebuilt == other.beads_rebuilt
             && *weld_standard == other.weld_standard
             && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class

@@ -158,7 +158,9 @@ impl Notices {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
                     if app.offers_rebuilt() {
-                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, Some(message("kept_body.use_rebuilt_tip")));
+                        // (a weld's bead is kept by no features)
+                        let tip = (!app.session.kept_as_saved().is_empty()).then(|| message("kept_body.use_rebuilt_tip"));
+                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, tip);
                     } else if app.offers_save_sc() {
                         n.respond("save", message("document.save_as_sc"), primary, None);
                     } else if offer_settings {

@@ -1,5 +1,6 @@
 {
   "ar": {
+    "ui.weld.news_as_saved": "ظهر {weld} بشكل مختلف عندما أعاد هذا الإصدار من SolidCraft بناء التصميم ({why}). تم الاحتفاظ بالدرزة كما حُفظت.",
     "ui.weld.news_failed": "لا توجد درزة لـ {weld}: {why}. حرره أو احذفه في مجلد اللحامات.",
     "ui.weld.news_placed": "لا يزال {weld} قيد الحساب. سينتهي في الخلفية.",
     "ui.weld.news_ready": "أصبح {weld} جاهزًا.",
@@ -103,6 +104,7 @@
     "ui.weld.notice.said_wide_open": "الحلق أصغر من المطلوب على طول {where}: ينفتح الوجهان هناك بأكثر من 90°، ولا يتسعان للساقين الأطول اللازمتين."
   },
   "de": {
+    "ui.weld.news_as_saved": "{weld} ist anders ausgefallen, als diese Version von SolidCraft das Design neu berechnet hat ({why}). Die gespeicherte Raupe bleibt erhalten.",
     "ui.weld.news_failed": "{weld} hat keine Raupe: {why}. Im Ordner Schweißnähte bearbeiten oder löschen.",
     "ui.weld.news_placed": "{weld} wird noch berechnet. Das läuft im Hintergrund zu Ende.",
     "ui.weld.news_ready": "{weld} ist fertig.",
@@ -206,6 +208,7 @@
     "ui.weld.notice.said_wide_open": "Das a-Maß ist entlang {where} kleiner als verlangt: die Flächen öffnen sich dort weiter als 90°, und die nötigen längeren Schenkel passen nicht darauf."
   },
   "en": {
+    "ui.weld.news_as_saved": "{weld} came out differently when this version of SolidCraft rebuilt the design ({why}). The bead as it was saved is kept.",
     "ui.weld.news_failed": "{weld} has no bead: {why}. Edit it or delete it in the Welds folder.",
     "ui.weld.news_placed": "{weld} is still being calculated. It finishes in the background.",
     "ui.weld.news_ready": "{weld} is ready.",
@@ -309,6 +312,7 @@
     "ui.weld.notice.said_wide_open": "The throat is smaller than asked along {where}: the faces open wider than 90° there, and the longer legs it needs do not fit on them."
   },
   "he": {
+    "ui.weld.news_as_saved": "{weld} יצא שונה כשגרסה זו של SolidCraft בנתה מחדש את התכנון ({why}). התפר נשאר כפי שנשמר.",
     "ui.weld.news_failed": "אין תפר ל-{weld}: {why}. ערכו או מחקו אותו בתיקיית הריתוכים.",
     "ui.weld.news_placed": "עדיין מחושב {weld}. החישוב יסתיים ברקע.",
     "ui.weld.news_ready": "הריתוך {weld} מוכן.",
@@ -412,6 +416,7 @@
     "ui.weld.notice.said_wide_open": "עובי הצוואר קטן מהמבוקש לאורך {where}: הפאות נפתחות שם ביותר מ-90°, והניצבים הארוכים הדרושים אינם נכנסים עליהן."
   },
   "ja": {
+    "ui.weld.news_as_saved": "このバージョンの SolidCraft でデザインを再構築すると、{weld} の形状が変わりました（{why}）。保存時のビードを保持しています。",
     "ui.weld.news_failed": "{weld} にビードがありません: {why}。溶接フォルダーで編集または削除してください。",
     "ui.weld.news_placed": "{weld} はまだ計算中です。バックグラウンドで完了します。",
     "ui.weld.news_ready": "{weld} の準備ができました。",
@@ -515,6 +520,7 @@
     "ui.weld.notice.said_wide_open": "{where} に沿って、のど厚が指定より小さくなります。そこでは面が 90° より広く開き、必要な長い脚が面に収まりません。"
   },
   "ko": {
+    "ui.weld.news_as_saved": "이 버전의 SolidCraft가 디자인을 다시 만들 때 {weld}이(가) 다르게 나왔습니다({why}). 저장된 비드를 유지합니다.",
     "ui.weld.news_failed": "{weld}에 비드가 없습니다: {why}. 용접 폴더에서 편집하거나 삭제하십시오.",
     "ui.weld.news_placed": "{weld}을(를) 아직 계산하는 중입니다. 백그라운드에서 완료됩니다.",
     "ui.weld.news_ready": "{weld}이(가) 준비되었습니다.",
@@ -618,6 +624,7 @@
     "ui.weld.notice.said_wide_open": "{where}을(를) 따라 목두께가 요청보다 작습니다. 그곳에서는 면이 90°보다 넓게 벌어져 필요한 더 긴 다리가 들어가지 않습니다."
   },
   "vi": {
+    "ui.weld.news_as_saved": "{weld} cho kết quả khác khi phiên bản SolidCraft này dựng lại thiết kế ({why}). Đường hàn đã lưu được giữ lại.",
     "ui.weld.news_failed": "{weld} không có đường hàn: {why}. Hãy sửa hoặc xóa nó trong thư mục mối hàn.",
     "ui.weld.news_placed": "{weld} vẫn đang được tính. Nó sẽ hoàn tất trong nền.",
     "ui.weld.news_ready": "{weld} đã sẵn sàng.",
@@ -721,6 +728,7 @@
     "ui.weld.notice.said_wide_open": "Chiều dày mối hàn nhỏ hơn yêu cầu dọc theo {where}: các mặt ở đó mở rộng hơn 90°, và các cạnh dài hơn cần có không vừa trên chúng."
   },
   "zh": {
+    "ui.weld.news_as_saved": "此版本的 SolidCraft 重建设计时，{weld} 的结果不同（{why}）。已保留保存时的焊道。",
     "ui.weld.news_failed": "{weld} 没有焊道：{why}。请在焊缝文件夹中编辑或删除它。",
     "ui.weld.news_placed": "{weld} 仍在计算中。将在后台完成。",
     "ui.weld.news_ready": "{weld} 已就绪。",

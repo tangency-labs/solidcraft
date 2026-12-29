@@ -31,6 +31,8 @@ pub struct SavedBeads {
     pub region: Vec<Aabb3>,
     /// The parts the beads touch besides the picked ones.
     pub touches: BTreeSet<String>,
+    /// Another build made them, and this file keeps them as they were saved: they are compared again when it opens.
+    pub as_saved: bool,
 }
 
 /// [`SavedBeads`] among a saved model's records: its solids by their place in [`SavedModel::bodies`].
@@ -41,6 +43,8 @@ struct BeadRecord {
     notices: Vec<WeldNotice>,
     region: Vec<Aabb3>,
     touches: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    as_saved: bool,
 }
 
 /// The records' list of [`BeadRecord`]s. No state holds these solids, so a model thinned to fit its file
@@ -62,9 +66,9 @@ impl SavedModel {
     #[must_use]
     pub fn with_weld_beads(mut self, beads: Vec<SavedBeads>) -> SavedModel {
         let mut list = Vec::new();
-        for SavedBeads { weld, bodies, notices, region, touches } in beads {
+        for SavedBeads { weld, bodies, notices, region, touches, as_saved } in beads {
             let first = self.bodies.len();
-            let record = BeadRecord { weld, bodies: (first..first + bodies.len()).collect(), notices, region, touches };
+            let record = BeadRecord { weld, bodies: (first..first + bodies.len()).collect(), notices, region, touches, as_saved };
             if let Ok(record) = serde_json::to_value(record) {
                 self.bodies.extend(bodies);
                 list.push(record);
@@ -117,9 +121,9 @@ impl SavedModel {
     }
 
     fn beads_of(&self, record: BeadRecord) -> Option<SavedBeads> {
-        let BeadRecord { weld, bodies, notices, region, touches } = record;
+        let BeadRecord { weld, bodies, notices, region, touches, as_saved } = record;
         let bodies: Vec<Body> = bodies.into_iter().map(|i| self.bodies.get(i).cloned()).collect::<Option<_>>()?;
-        (!bodies.is_empty()).then_some(SavedBeads { weld, bodies, notices, region, touches })
+        (!bodies.is_empty()).then_some(SavedBeads { weld, bodies, notices, region, touches, as_saved })
     }
 }
 
