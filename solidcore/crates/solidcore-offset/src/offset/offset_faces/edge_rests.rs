@@ -6,8 +6,8 @@
 //! face past its edge moved, and the round stayed where it was, or was cut or carried on, with
 //! nothing said. Discovery names those dependencies; the caller identifies the fillets and
 //! surviving pieces of their original ledges. Straight rounds follow parallel wall moves or
-//! edges sliding in a known ledge plane, through the existing circular section and face-move
-//! construction. Unsupported contacts keep the refusal. A drawn arc has no fillet ownership.
+//! edges sliding in a known ledge plane, each made again as the cylinder of its radius and moved
+//! with the faces. Unsupported contacts keep the refusal. A drawn arc has no fillet ownership.
 
 use super::{
     edge, end_vertices, face_across, face_edges, outward_normal, Stretch, TANGENCY_TOL_DEG,
@@ -759,9 +759,9 @@ fn rebuilt(
     faces: &[FaceId],
     surfaces: &[Surface],
 ) -> Result<(Surface, Contacts)> {
-    use crate::blend::fillet_standard_solver::p1::{CircularCrossSectionFsg, FilletSolverType};
-    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::geom::axis2_placement::Axis2Placement;
     use crate::nurbs::b_spline_surface::SurfParamType;
+    use crate::surface::cone::p1::Cone;
     let tol = b.tolerance();
     let rest = rest_of(k, b, round, tol)?.ok_or_else(cannot_follow)?;
     let [wall] = rest.walls.as_slice() else {
@@ -822,28 +822,24 @@ fn rebuilt(
     let height = (strip * (2.0 * radius - strip)).sqrt();
     let centre = a + n * across + up * height;
     let end_centre = centre + (z - a);
-    let mut centres = BSplineCurve::create_line_segment(3, centre, end_centre)?;
-    let mut contact =
-        BSplineCurve::create_line_segment(3, centre - n * radius, end_centre - n * radius)?;
-    let mut edge = BSplineCurve::create_line_segment(3, a, z)?;
-    let generator = CircularCrossSectionFsg {
-        approximate_arcs: false,
-        ..Default::default()
+    // The round runs from the wall to the edge, about its own axis. Its numbers are known here, so
+    // it is made from them: sections skinned with a spline need not be exactly a cylinder.
+    let to_wall = -n;
+    let to_edge = to_wall * across - up * height;
+    let turns_with_axis = axis.dot(to_wall.cross(to_edge)) > 0.0;
+    let (base, about) = if turns_with_axis {
+        (centre, axis)
+    } else {
+        (end_centre, -axis)
     };
-    let net = generator.create_surface(
+    let mut surface = Surface::from(Cone::create_canonical_bounded_cylinder(
         k,
-        tol,
-        FilletSolverType::ConstRadius,
-        &mut centres,
-        &mut contact,
-        &mut edge,
-    )?;
-    let mut surface = Surface::from(net.clone());
-    let found = analytic_of(k, &surface, tol)?
-        .filter(|f| f.exact)
-        .ok_or_else(cannot_follow)?;
-    // Keep the exact analytic support and the section generator's parameterisation.
-    surface = found.support.ok_or_else(cannot_follow)?.build(k, net)?;
+        &Axis2Placement::from_stored(base, to_wall, about.cross(to_wall)),
+        radius,
+        0.0,
+        det::atan2(height, across).to_degrees(),
+        (z - a).length(),
+    )?);
     // The move lifts the face's edges off their old parameters, which it stretches onto the
     // new surface's domain. So the wall's rail and the edge must lie on the same sides of it as
     // before. The same lay on the same side of the axis also keeps the normal's sense.
