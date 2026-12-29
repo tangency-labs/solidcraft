@@ -1036,7 +1036,7 @@ impl<'de> Deserialize<'de> for ExplodeCreateParams {
         {
             keys.remove("scale");
         }
-        serde_path_to_error::deserialize(&value).map(ExplodeCreateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ExplodeCreateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

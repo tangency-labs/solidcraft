@@ -389,7 +389,7 @@ pub(crate) fn runs_over(b: &Body, made: &Body, open: &[usize], out: f64) -> crat
 /// # Errors
 /// The kernel's, asked about a face or a point.
 pub(crate) fn whole_walls(b: &Body, made: &Body, open: &[usize], (out, inn): (f64, f64)) -> crate::Result<bool> {
-    let samples = b.area_samples(out + inn, 1500)?;
+    let samples = b.area_samples(out + inn, 1500, solidcraft_kernel::api::AreaPart::ALL)?;
     if samples.unsampled.iter().any(|f| !open.contains(f)) {
         return Ok(false);
     }
@@ -445,7 +445,7 @@ pub(crate) fn stands_open(
         return Ok(false);
     }
     let joints = joints(b, open, false)?;
-    let samples = b.area_samples(out + inn, 1500)?;
+    let samples = b.area_samples(out + inn, 1500, solidcraft_kernel::api::AreaPart::ALL)?;
     if samples.unsampled.iter().any(|f| !open.contains(f)) {
         return Ok(false);
     }

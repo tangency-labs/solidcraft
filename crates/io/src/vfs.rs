@@ -37,20 +37,20 @@ mod imp {
         check(path)?;
         touched();
         // Cheap and non-blocking: refuse before opening, in case the open itself would block.
-        let meta = std::fs::metadata(path)?;
+        let meta = std::fs::metadata(path).inspect_err(unread)?;
         if !meta.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         if meta.len() > max as u64 {
             return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(meta.len())));
         }
-        let mut f = std::fs::File::open(path)?;
+        let mut f = std::fs::File::open(path).inspect_err(unread)?;
         // The path may have been swapped between the two calls; the handle decides.
         if !f.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         let mut out = Vec::with_capacity(meta.len().min(16 << 20) as usize);
-        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max as u64 + 1), &mut out)?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max as u64 + 1), &mut out).inspect_err(unread)?;
         if out.len() > max {
             // The file grew or was replaced. The buffer only holds max + 1 bytes.
             let size = f.metadata()?.len().max(out.len() as u64);
@@ -90,8 +90,8 @@ mod imp {
     pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
         check(path)?;
         touched();
-        let mut file = std::fs::File::open(path)?;
-        if !file.metadata()?.is_file() {
+        let mut file = NotedFile(std::fs::File::open(path).inspect_err(unread)?);
+        if !file.0.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         Ok(f(&mut file))
@@ -883,6 +883,15 @@ impl PathScope {
         self
     }
 
+    /// How the user of this scope lets the agent into another folder, in words for a refusal.
+    pub fn how_to_allow(&self) -> &'static str {
+        if self.assistant {
+            "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
+        } else {
+            "allow another folder with `--allow-path DIR`"
+        }
+    }
+
     /// The folders named for this scope that were left out, with the reason.
     pub fn rejected(&self) -> &[RejectedRoot] {
         &self.rejected
@@ -1070,11 +1079,7 @@ impl PathScope {
                     ),
                 );
             }
-            let allow = if self.assistant {
-                "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
-            } else {
-                "allow another folder with `--allow-path DIR`"
-            };
+            let allow = self.how_to_allow();
             Error::new(ErrorKind::PermissionDenied, format!("{path}: outside the folders this agent may use ({roots}); {allow}"))
         };
         let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));
@@ -1354,6 +1359,7 @@ static NETWORK: std::sync::RwLock<NetworkPolicy> = std::sync::RwLock::new(Networ
 thread_local! {
     static ONCE_HOSTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The count [`refused_paths`] reads. A worker thread that runs for a caller (the evaluation
     /// carrier, [`ThreadContext`]) counts into the caller's.
     static REFUSED_PATHS: std::cell::RefCell<Arc<AtomicUsize>> = std::cell::RefCell::new(Arc::default());
@@ -1576,6 +1582,59 @@ fn carry_to_worker() -> solidcraft_doc::worker_scope::Carried {
 #[doc(hidden)]
 pub fn file_calls() -> usize {
     FILE_CALLS.with(|c| c.get())
+}
+
+/// Runs `f`, and says whether the system failed to give it a file, or a part of one, on this thread: the file is
+/// gone, another program holds it, its drive is away. The error `f` ends with is words by then, and the file may be
+/// readable again a moment later, so asking for it afterwards tells nothing (#36829). What was read and is no good, too
+/// large or not allowed does not count.
+pub fn noting_unread<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let outer = UNREAD.replace(false);
+    let made = f();
+    let unread = UNREAD.get();
+    UNREAD.set(outer || unread);
+    (made, unread)
+}
+
+/// Runs `f`, which reads what its caller does well without: a file it did not get is not noted ([`noting_unread`]).
+pub fn optional<T>(f: impl FnOnce() -> T) -> T {
+    let before = UNREAD.get();
+    let made = f();
+    UNREAD.set(before);
+    made
+}
+
+/// The system failed to give a file, or a part of it ([`noting_unread`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn unread(_: &Error) {
+    UNREAD.set(true);
+}
+
+/// An open file whose failed reads are noted ([`noting_unread`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct NotedFile(pub(crate) std::fs::File);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Read for NotedFile {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.0.read(buf).inspect_err(unread)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Seek for NotedFile {
+    fn seek(&mut self, to: std::io::SeekFrom) -> Result<u64> {
+        self.0.seek(to).inspect_err(unread)
+    }
+}
+
+/// Whether the open file `held` is the one at `path`, and not one deleted or replaced since. A drive that can't tell
+/// files apart is taken at its word; without another handle to ask with, nothing is known, and it is not.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_at(held: &std::fs::File, path: &std::path::Path) -> bool {
+    let Ok(there) = same_file::Handle::from_path(path) else { return false };
+    let Ok(held) = held.try_clone() else { return false };
+    same_file::Handle::from_file(held).map_or(true, |held| held == there)
 }
 
 /// Count one file system call (native).
