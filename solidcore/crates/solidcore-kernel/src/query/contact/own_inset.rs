@@ -312,7 +312,7 @@ pub(super) fn keeps_off(
         } else {
             part.has_lines_across_u()
         };
-        let Some(halves) = part.halves(along_u)? else {
+        let Some(halves) = part.halves(k, along_u)? else {
             return Ok(false);
         };
         work.extend(halves);
@@ -470,7 +470,7 @@ pub(super) fn apart_at_most(
                     return Ok(None);
                 }
                 most = Some(by.max(most.unwrap_or(0.0)));
-            } else if let Some(halves) = part.halves(part.has_lines_across_u())? {
+            } else if let Some(halves) = part.halves(k, part.has_lines_across_u())? {
                 work.extend(halves);
             } else {
                 return Ok(None);
