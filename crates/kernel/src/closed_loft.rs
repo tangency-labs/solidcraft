@@ -10,9 +10,10 @@
 //! `g0` goes on past the body's edges on one side all the way round ([`Leave::Past`]).
 
 use scx_make::{EndOrder, SectionFrame};
-use solidcraft_values::{Plane, Seg2, Vec2};
+use solidcraft_values::{Plane, Seg2};
 
 use super::*;
+use crate::flat_region;
 use crate::loft_shape::{xp, xv};
 use crate::point_path::PathPiece;
 use crate::{PathSeg, SpaceLoftSection};
@@ -124,75 +125,33 @@ impl<'a> Read<'a> {
         !self.corners && self.segs.iter().all(same)
     }
 
-    /// The section's plane and its curves on it, exactly; a body's edges' plane faces `towards`.
-    /// `None` where it is not flat, or where one of its curves is none a sketch has.
-    fn flat(&self, towards: Vec3) -> Option<(Plane, Vec<Seg2>)> {
+    /// The section's plane and its curves on it, exactly. `None` where it is not flat, or where one of
+    /// its curves is none a sketch has.
+    fn flat(&self) -> Option<(Plane, Vec<Seg2>)> {
         if let Some(drawn) = &self.drawn {
             return Some(drawn.clone());
         }
-        let n = PathSeg::plane_normal(&self.segs, 1e-9)?;
-        let n = if n.dot(towards) < 0.0 { -n } else { n };
-        let origin = self.segs.first()?.start();
-        let away = self.segs.iter().map(PathSeg::end).chain(self.segs.iter().filter_map(|s| Some(s.along(0.5)?.0)));
-        let x = away.map(|p| p - origin).max_by(|a, b| a.len().total_cmp(&b.len()))?;
-        let x = (x - n * x.dot(n)).normalized()?;
-        let plane = Plane::new(origin, x, n.cross(x))?;
-        Some((plane, self.segs.iter().map(|s| flat_seg(s, &plane)).collect::<Option<_>>()?))
+        let chain: Vec<(PathSeg, usize)> = self.segs.iter().map(|s| (*s, 0)).collect();
+        let plane = flat_region::plane_of(&chain).ok()??;
+        let segs = self
+            .segs
+            .iter()
+            .map(|s| flat_region::in_plane(s, &plane).ok().filter(|_| flat_region::farthest_off(s, &plane).is_ok_and(|off| off <= 1e-9)));
+        Some((plane, segs.collect::<Option<_>>()?))
     }
 }
 
 /// The angle (radians) between the way `a` ends and the way `b` starts.
 fn turn(a: Option<&PathSeg>, b: Option<&PathSeg>) -> Option<f64> {
     let (a, b) = (a?.along(1.0)?.1, b?.along(0.0)?.1);
-    Some(a.cross(b).len().det_atan2(a.dot(b)))
+    xv(a).angle_between(xv(b)).ok()
 }
 
-/// A path segment that lies on `plane` as the sketch segment it is there exactly.
-fn flat_seg(s: &PathSeg, plane: &Plane) -> Option<Seg2> {
-    let at = |p: Vec3| Vec2::new((p - plane.origin).dot(plane.x), (p - plane.origin).dot(plane.y));
-    match *s {
-        PathSeg::Line { a, b } => Some(Seg2::Line { a: at(a), b: at(b) }),
-        PathSeg::Arc { a, center, axis, angle } => {
-            let (start, center) = (at(a), at(center));
-            let r = start - center;
-            let up = axis.dot(plane.x.cross(plane.y));
-            Some(Seg2::Arc { center, radius: r.len(), start: r.y.det_atan2(r.x), sweep: angle * up.signum() })
-        }
-        PathSeg::Curve { .. } | PathSeg::Helix { .. } => None,
-        PathSeg::Bezier(b) => {
-            let ctrl = b.ctrl();
-            let points: Vec<Vec2> = ctrl.iter().map(|h| at(Vec3::new(h.x / h.w, h.y / h.w, h.z / h.w))).collect();
-            let w = ctrl.first()?.w;
-            let even = ctrl.iter().all(|h| (h.w - w).abs() <= 1e-15 * w.abs());
-            match points.as_slice() {
-                &[a, b] if even => Some(Seg2::Line { a, b }),
-                &[a, q, b] if even => Some(Seg2::Cubic { p0: a, p1: a + (q - a) * (2.0 / 3.0), p2: b + (q - b) * (2.0 / 3.0), p3: b }),
-                &[a, apex, b] => {
-                    let [h0, h1, h2] = ctrl else { return None };
-                    let w = h1.w / (h0.w * h2.w).sqrt();
-                    (w.is_finite() && w > 0.0).then_some(Seg2::Conic { a, apex, b, w })
-                }
-                &[p0, p1, p2, p3] if even => Some(Seg2::Cubic { p0, p1, p2, p3 }),
-                points if even && points.len() <= solidcraft_values::MAX_BEZIER_CTRL => {
-                    let mut p = [Vec2::ZERO; solidcraft_values::MAX_BEZIER_CTRL];
-                    p.iter_mut().zip(points).for_each(|(slot, q)| *slot = *q);
-                    Some(Seg2::Bezier { n: u8::try_from(points.len() - 1).ok()?, p })
-                }
-                _ => None,
-            }
-        }
-    }
-}
-
-/// Whether the flat `sections` all lie in one plane. Between two of them there is a sheet, but no
-/// solid, and scx's loft of closed sections is a solid's.
-fn in_one_plane(sections: &[(Plane, Vec<Seg2>)]) -> bool {
-    let Some((first, _)) = sections.first() else { return false };
-    let n = first.x.cross(first.y);
-    sections.iter().all(|(p, segs)| {
-        let off = |q: Vec2| (p.to_world(q) - first.origin).dot(n).abs() <= 1e-9;
-        p.x.cross(p.y).cross(n).len() <= 1e-12 && segs.iter().all(|s| off(s.start()) && off(s.point_at(0.5)))
-    })
+/// Whether the `sections` all lie in one plane. Between two of them there is a sheet, but no solid,
+/// and scx's loft of closed sections is a solid's.
+fn in_one_plane(sections: &[Read<'_>]) -> bool {
+    let all: Vec<PathSeg> = sections.iter().flat_map(|r| r.segs.iter().copied()).collect();
+    PathSeg::plane_normal(&all, 1e-12).is_some()
 }
 
 /// A sheet through closed `sections`, in order ([module](self)), leaving the first and the last with
@@ -223,8 +182,8 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
     let mut blended = None;
     if ends == [EndOrder::G0; 2]
         && (read.iter().any(|r| r.corners) || read.iter().all(Read::is_circle))
-        && let Some(flat) = read.iter().enumerate().map(|(i, r)| r.flat(step(i))).collect::<Option<Vec<_>>>()
-        && !in_one_plane(&flat)
+        && let Some(flat) = read.iter().map(Read::flat).collect::<Option<Vec<_>>>()
+        && !in_one_plane(&read)
     {
         let joins: Vec<Vec<bool>> = read.iter().map(|r| r.joins.clone()).collect();
         match crate::surfaces::loft_closed_sheet(&flat, &joins) {
@@ -405,12 +364,10 @@ fn folds_back(first: &[SectionFrame], last: &[SectionFrame]) -> bool {
         let round = crate::plane_fit::loop_area(&points.iter().map(|p| *p - middle).collect::<Vec<_>>()).dot(way) / (size * size).max(1e-300);
         (round.abs() > 1e-9).then_some(End { points, way, middle, round })
     };
-    // Whether `a` goes round `p`, both seen along `a`'s way: the sum of the turns seen from `p`.
+    // Whether `a` goes round `p`, both seen along `a`'s way.
     let goes_round = |a: &End, p: Vec3| {
-        let flat = |q: Vec3| (q - p) - a.way * (q - p).dot(a.way);
-        let next = a.points.iter().cycle().skip(1);
-        let sum: f64 = a.points.iter().zip(next).map(|(q, r)| (flat(*q), flat(*r))).map(|(q, r)| q.cross(r).dot(a.way).det_atan2(q.dot(r))).sum();
-        sum.abs() > std::f64::consts::PI
+        let round: Vec<Vec3> = a.points.iter().chain(a.points.first()).copied().collect();
+        crate::axis_geom::winding_turn(&round, p, a.way, a.way.any_perp()).abs() > std::f64::consts::PI
     };
     let (Some(a), Some(b)) = (read(first), read(last)) else { return false };
     (a.round > 0.0) == (b.round > 0.0) && !goes_round(&a, b.middle) && !goes_round(&b, a.middle)
