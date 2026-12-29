@@ -14953,6 +14953,42 @@ fn a_kept_import_keeps_each_bodys_material() {
     assert_eq!(materials(&kept), materials(&read));
 }
 
+/// A kept import keeps the names the file gives its colours, as a fresh read does: a body
+/// colour's, with and without face colours beside it, and a face colour's; a colour with no name
+/// keeps none (#33468). So do the parts its check healed.
+#[test]
+fn a_kept_import_keeps_the_names_of_the_files_colours() {
+    let at = |x: f64| box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 10.0)).unwrap();
+    let face = |face, color, name: Option<&str>| crate::FacePaint { face, color, opacity: 1.0, name: name.map(str::to_owned) };
+    let paint = |name: Option<&str>, faces| Some(crate::Paint { opacity: 1.0, faces, name: name.map(str::to_owned), layer: None });
+    let solid = at(0.0).with_color(Some([0.75, 0.25, 0.125])).with_paint(paint(Some("Brick red"), Vec::new()));
+    let mixed = at(20.0)
+        .with_color(Some([0.125, 0.25, 0.75]))
+        .with_paint(paint(Some("Deep blue"), vec![face(1, [0.875, 0.75, 0.125], Some("Mustard")), face(4, [0.5, 0.5, 0.5], None)]));
+    let plain = at(40.0);
+    let read = step_import(&step_export(&[&solid, &mixed, &plain], "kept colours").unwrap()).unwrap();
+    let paints = |imp: &StepImport| imp.bodies.iter().map(|b| b.body.paint().cloned()).collect::<Vec<_>>();
+    let names = |paint: &Option<crate::Paint>| {
+        let faces = paint.iter().flat_map(|p| &p.faces).map(|f| f.name.clone()).collect::<Vec<_>>();
+        (paint.as_ref().and_then(|p| p.name.clone()), faces)
+    };
+    let fresh = paints(&read);
+    assert_eq!(names(&fresh[0]), (Some("Brick red".into()), Vec::new()));
+    assert_eq!(names(&fresh[1]).0, Some("Deep blue".into()));
+    assert!(names(&fresh[1]).1.contains(&Some("Mustard".into())) && names(&fresh[1]).1.contains(&None), "{:?}", fresh[1]);
+    assert_eq!(names(&fresh[2]), (None, Vec::new()));
+    let bytes = super::store::encode(&read).unwrap();
+    assert_eq!(paints(&super::store::decode(&bytes).unwrap()), fresh);
+    assert_eq!(paints(&super::store::decode_serial(&bytes).unwrap()), fresh);
+
+    let mut healed = read.clone();
+    let heal = HealedBody { index: 1, body: read.bodies[1].body.clone(), face_origin: vec![11; 6], face_source: vec![0, 1, 2, 3, 4, 5] };
+    healed.report.checks = ImportChecks::ended_for_tests(Vec::new(), vec![heal]);
+    let kept = super::store::decode(&super::store::encode(&healed).unwrap()).unwrap();
+    let heals = kept.report.checks.heals().expect("the healed part comes back");
+    assert_eq!(heals.bodies()[0].body.paint().cloned(), fresh[1]);
+}
+
 /// solidcore#3653: what the import found of a part's record (SMLib's check of it, and the heals
 /// tried on it that kept nothing) is kept with the import and comes back with it, so Repair Part
 /// on a kept import takes it instead of running the same check and heals again.
