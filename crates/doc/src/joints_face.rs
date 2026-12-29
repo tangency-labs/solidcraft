@@ -88,6 +88,7 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     // On none of them (the face's body has gone to another component since): wherever the name
     // is now. Never silently resolve onto a different linked component's own bodies (e.g. after
     // single-placement `component.relink` when a face was not matched onto the new source).
+    super::LOOKED_EVERYWHERE.set(true);
     let hit = crate::name_lookup::locate_face(st, name, pick).ok_or_else(|| gone(name))?;
     let body = st.bodies.get(hit.body).ok_or_else(|| gone(name))?;
     if body.component != component
@@ -96,12 +97,75 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     {
         return Err(gone(name));
     }
+    // Nor onto a body that used up the face's own, where a joint can move this part: a Combine built
+    // with the part where the joint holds it would place the part in turn (#41925). A part that is held
+    // in place stands where the Combine took it from, whatever the result is; so does the part a solve
+    // with nothing grounded keeps still, where the result's place is its own.
+    if !was_in_component(doc, st, component, body, name) && !held_in_place(doc, component) {
+        let place = |component| doc.component_transform(component);
+        if !kept_in_place(doc, st, component) || super::placement_moved(&place(component), &place(doc.model_body_component(body))) {
+            return Err(gone(name));
+        }
+        super::FOUND_FOR_THIS_SOLVE.set(true);
+    }
     let Some(offset) = doc.model_body_offset(body).copied() else {
         return Ok(NamedFace { body, face: hit.face, point: hit.point, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false });
     };
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
+}
+
+/// Whether a solve keeps every placement of `component` where it is, though not all are grounded: the other
+/// parts of its group move to it ([`super::kept_still`]).
+pub(super) fn kept_in_place(doc: &Document, st: &ModelState, component: u64) -> bool {
+    let kept = super::kept_still(doc, st);
+    let mut placed = doc.occurrences.iter().filter(|o| o.component == component).peekable();
+    !kept.is_empty() && placed.peek().is_some() && placed.all(|o| o.grounded || kept.contains(&o.id))
+}
+
+/// Whether no joint can move `component`: it is the root, or every placement of it is grounded, in a
+/// component that is held in place itself.
+pub(super) fn held_in_place(doc: &Document, component: u64) -> bool {
+    let (mut todo, mut seen) = (vec![component], std::collections::BTreeSet::from([0]));
+    while let Some(component) = todo.pop() {
+        if !seen.insert(component) {
+            continue;
+        }
+        let placed = todo.len();
+        for o in doc.occurrences.iter().filter(|o| o.component == component) {
+            if !o.grounded {
+                return false;
+            }
+            todo.push(o.parent);
+        }
+        if todo.len() == placed {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `body`, in another component now, is a body of `component` with its face `name`, and not
+/// one that took the face over from a body it used up (a Combine without Keep Tools).
+///
+/// A Body Transfer says where it took a body from, and a design from before those the component of the
+/// feature that made it. Move Features to Component leaves neither: there the body is one that the
+/// feature the face is named after made or changed, under its name of now or the one it was made with.
+/// Where that feature has several bodies and one of them is used up, it can't be told which had the face.
+fn was_in_component(doc: &Document, st: &ModelState, component: u64, body: &ModelBody, name: &str) -> bool {
+    let given_away = |f: &crate::Feature| match &f.kind {
+        crate::FeatureKind::BodyTransfer { bodies, from, .. } => !f.suppressed && *from == component && bodies.iter().any(|b| b.0 == body.name),
+        _ => false,
+    };
+    if doc.legacy_body_component(&body.name, body.feature) == component || doc.features.iter().any(given_away) {
+        return true;
+    }
+    let Some(maker) = crate::persistent_name::made_by(name) else { return true };
+    let worked_on = st.bodies_worked_on(maker);
+    let made_as = st.bodies_worked_on(body.feature);
+    (worked_on.contains(&body.name.as_str()) || worked_on.iter().any(|b| made_as.contains(b)))
+        && (worked_on.len() < 2 || worked_on.iter().all(|b| st.body(b).is_some()))
 }
 
 /// Capture a between-faces pick on the exact trimmed geometry of this component's bodies.
@@ -114,13 +178,13 @@ pub fn between_face_pick(doc: &Document, st: &ModelState, component: u64, pick: 
             let at = apply_point(&mat_inverse(&offset)?, pick);
             let tolerance = (body.body.size() * 1e-3).max(1e-3);
             let (distance, index) = body.body.face_and_dist_at(at, tolerance)?;
-            Some((distance, body, index))
+            Some((distance, body, index, at))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0));
     let no_face =
         || DocError::Invalid(format!("no face of this part at [{:.3}, {:.3}, {:.3}]; center takes two faces of one part", pick.x, pick.y, pick.z));
-    let (_, body, index) = picked.ok_or_else(no_face)?;
-    let face = crate::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned().ok_or_else(no_face)?;
+    let (_, body, index, at) = picked.ok_or_else(no_face)?;
+    let face = body.picked_face_name(index, at).ok_or_else(no_face)?;
     Ok(FacePick { pick, face })
 }
 
@@ -1036,7 +1100,7 @@ pub(super) fn x_axis(doc: &Document, st: &ModelState, component: u64, x: Option<
 /// The persistent name of the exact trimmed face at `pick`, in component coordinates.
 /// `round` prefers a cylinder or cone when faces meet at a rim.
 pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3, round: bool) -> Option<String> {
-    let mut best: Option<(f64, &ModelBody, usize)> = None;
+    let mut best: Option<(f64, &ModelBody, usize, Vec3)> = None;
     for b in component_bodies(doc, st, component) {
         if b.body.is_mesh() {
             continue;
@@ -1056,12 +1120,12 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
             );
             let score = d - if round && is_round { tol } else { 0.0 };
             if best.as_ref().is_none_or(|(s, ..)| score < *s) {
-                best = Some((score, b, f));
+                best = Some((score, b, f, p));
             }
         }
     }
-    let (_, b, f) = best?;
-    crate::naming::face_names(b).get(f).filter(|n| !n.is_empty()).cloned()
+    let (_, b, f, p) = best?;
+    b.picked_face_name(f, p)
 }
 
 /// The names of the faces of `component` that hold `pick` (the component's coordinates), each to its
