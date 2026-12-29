@@ -42,7 +42,8 @@ pub fn gusset_largest_sizes(s: &Session, p: &Value) -> Result<Option<[f64; 3]>> 
     let args: GussetParams = crate::schema::read(CMD, p)?;
     let supports = args.supports.into_iter().take(3).map(|pick| support(s, pick)).collect::<Result<Vec<_>>>()?;
     let [first, second] = supports.as_slice() else { return Ok(None) };
-    let length = |e: &str| s.doc.eval(e, Kind::Length).map_err(|e| bad(CMD, e.to_string()));
+    // As the feature will read them: a bare number is in the design's units.
+    let length = |e: &str| super::features::built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(CMD, e.to_string()));
     let or_none = |e: Option<LengthExpr>| e.map_or(Ok(0.0), |e| length(&e.0));
     let wanted = Dimensions {
         leg1: length(&args.leg1.0)?,
@@ -52,7 +53,8 @@ pub fn gusset_largest_sizes(s: &Session, p: &Value) -> Result<Option<[f64; 3]>> 
         clip: or_none(args.clip)?,
         offset: or_none(args.offset)?,
     };
-    let fits = gusset::largest_sizes(&s.doc, &s.model.state(), s.active_component, [first, second], wanted, side(args.placement))
+    // Where the picks were made: the command captures a move not captured yet before it builds.
+    let fits = gusset::largest_sizes(&s.placed_document(), &s.model.state(), s.active_component, [first, second], wanted, side(args.placement))
         .map_err(|e| bad(CMD, e.to_string()))?;
     Ok(fits.map(|d| [d.leg1, d.leg2, d.thickness]))
 }
