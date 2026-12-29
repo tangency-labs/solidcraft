@@ -7946,6 +7946,74 @@ fn a_new_body_takes_nothing_recorded_for_a_deleted_body() {
     }
 }
 
+/// The same for the piece a join leaves apart (`Body1 (1)`, whose name no feature stores until it
+/// is renamed): joined again, the block starts shown and without the old one's records (#40991).
+#[test]
+fn a_new_piece_of_a_join_takes_nothing_recorded_for_a_deleted_one() {
+    let bar = json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"});
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]});
+    for (command, renamed) in [("timeline.delete", false), ("timeline.delete", true), ("component.delete", false), ("component.delete", true)] {
+        let mut s = Session::default();
+        let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+        if command == "timeline.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        run(&mut s, "solid.box", bar.clone());
+        run(&mut s, "solid.box", block.clone());
+        let piece = if renamed { "Stopper" } else { "Body1 (1)" };
+        if renamed {
+            run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": piece}));
+        }
+        run(&mut s, "material.assign", json!({"bodies": [piece], "material": "Steel"}));
+        run(&mut s, "body.collision", json!({"body": piece, "shape": "box"}));
+        run(&mut s, "body.mass", json!({"body": piece, "include": false}));
+        run(&mut s, "config.row", json!({"name": "a"}));
+        run(&mut s, "config.column", json!({"material": piece}));
+        run(&mut s, "browser.visibility", json!({"items": [piece], "visible": false}));
+        let records = |s: &Session| {
+            let d = &s.doc;
+            (d.materials.len(), d.collision_shapes.len(), d.massless_bodies.len(), d.configs.columns.len(), s.visibility.hidden_bodies.len())
+        };
+        assert_eq!(records(&s), (1, 1, 1, 1, 1), "{command} {piece}");
+        match command {
+            "timeline.delete" => run(&mut s, command, json!({"features": ["Second"]})),
+            _ => run(&mut s, command, json!({"component": component})),
+        };
+        assert_eq!(records(&s), (0, 0, 0, 0, 0), "{command} {piece}");
+        if command == "component.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.box", bar.clone());
+        }
+        run(&mut s, "solid.box", block.clone());
+        assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1", "Body1 (1)"], "{command} {piece}");
+        assert!(s.body_visible("Body1 (1)"), "{command} {piece}");
+    }
+}
+
+/// A piece of a join renamed to the old name of a used-up body keeps its material when that body
+/// is deleted (#40991).
+#[test]
+fn a_renamed_piece_of_a_join_keeps_its_material_when_an_older_body_of_its_name_is_deleted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "operation": "new", "name": "Bar", "body_name": "Body1"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 2, "width": 2, "height": 2, "corner": [10, 4, 8], "operation": "new", "name": "T", "body_name": "Stopper"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Stopper"], "operation": "cut", "name": "Comb"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]}),
+    );
+    run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": "Stopper"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Stopper"], "material": "Steel"}));
+    run(&mut s, "timeline.delete", json!({"features": ["Comb", "T"]}));
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1", "Stopper"]);
+    assert_eq!(s.doc.materials.get("Stopper").map(String::as_str), Some("Steel"));
+}
+
 /// A comment and a favourite belong to the parameter, not to its name: they go when the feature
 /// or sketch that had it is deleted, so the next `d1` starts plain. Undo brings them back.
 #[test]

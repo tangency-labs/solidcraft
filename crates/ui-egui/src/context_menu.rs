@@ -638,13 +638,14 @@ fn parts_hidden(app: &SolveApp) -> bool {
 /// The empty-space menus' Show All.
 fn show_all_item(app: &SolveApp) -> Item {
     let vis = &app.session.visibility;
-    // Swap Shown and Hidden can leave only Origin items, joints or cable routes hidden; Show All shows them.
+    // Swap Shown and Hidden can leave only Origin items, joints, joint origins, weld symbols or cable routes hidden; Show All shows them.
     let anything_hidden = parts_hidden(app)
         || !vis.hidden_sketches.is_empty()
         || !vis.hidden_sketch_copies.is_empty()
         || !vis.hidden_folders.is_empty()
         || !vis.hidden_origin.is_empty()
         || !vis.hidden_joints.is_empty()
+        || !vis.hidden_joint_origins.is_empty()
         || !vis.hidden_weld_symbols.is_empty()
         || !vis.hidden_routes.is_empty()
         || app.session.doc.welds.iter().any(|w| app.session.weld_hidden(w.id));

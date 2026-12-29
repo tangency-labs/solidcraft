@@ -1892,7 +1892,7 @@ pub(crate) fn sync_step_structure(
             }
         }
     }
-    let kept_names: BTreeSet<&String> = built.values().chain(doc.features.iter().flat_map(|f| f.body_names.iter())).collect();
+    let kept_names: BTreeSet<&String> = built.values().chain(doc.features.iter().flat_map(|f| f.stored_body_names())).collect();
     let gone: BTreeSet<String> = old.names.iter().filter(|n| !n.is_empty() && !kept_names.contains(n) && ownable(&*doc, n)).cloned().collect();
     doc.body_components.retain(|name, _| !gone.contains(name));
     doc.forget_bodies(&gone);
