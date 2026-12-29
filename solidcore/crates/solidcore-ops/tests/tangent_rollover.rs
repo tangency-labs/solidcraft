@@ -443,11 +443,10 @@ impl CarryOnOps for Steps {
     }
 
     fn raised(&self, c: &CarriedFace) -> Result<Raised, Error> {
-        self.beside
-            .as_ref()
-            .map_or_else(|| Ok(Raised::default()), |(asked, edge, _)| {
-                raised_ordered(asked, &asked.own_order(), c, *edge)
-            })
+        self.beside.as_ref().map_or_else(
+            || Ok(Raised::default()),
+            |(asked, edge, _)| raised_ordered(asked, &asked.own_order(), c, *edge),
+        )
     }
 
     fn face_sheet(&self, _: &CarriedFace) -> Result<(Body, Raised), Error> {
