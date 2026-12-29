@@ -1530,10 +1530,7 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
 
 /// The label of the closed group of the active sketch that holds the dimension `id`, if any.
 fn holding_group(app: &SolveApp, id: &str) -> Option<String> {
-    app.session
-        .active_sketch
-        .and_then(|s| app.session.doc.sketch(s).ok())
-        .and_then(|sk| sk.groups.iter().find(|b| b.held.iter().any(|h| h == id)).map(crate::sketch_group_tree::label))
+    app.session.active_sketch.and_then(|s| app.session.doc.sketch(s).ok()).and_then(|sk| sk.holding_group(id).map(crate::sketch_group_tree::label))
 }
 
 /// Whether a closed group holds the dimension `id`: it changes only with Edit Group Contents.
@@ -1850,8 +1847,8 @@ pub(crate) enum Dragged {
     /// A sketch dimension, by its constraint id: `sketch.dimension_text`.
     Sketch(String),
     /// Anything placed on a drawing's sheet, by its id: a view, a dimension's text, a note, a balloon,
-    /// a GD&T frame or datum feature, a table, a revision tag, an image. Each moves its own place by
-    /// the pointer's way, all by one `drawing.object.move`.
+    /// a GD&T frame or datum feature, a weld symbol, a table, a revision tag, an image. Each moves its
+    /// own place by the pointer's way, all by one `drawing.object.move`.
     Drawing(u64),
     /// A drawing view's label, by its view's id: `drawing.object.move` with `labels`.
     Label(u64),
@@ -3637,7 +3634,7 @@ fn pad_shown() -> bool {
 /// keyboard. The key tapped, and whether a press landed on the pad (the field keeps the keyboard).
 fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id) -> (Option<crate::ui_kit::PadKey>, bool) {
     use crate::input_sources::Source;
-    let by_hand = matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
+    let by_hand = app.preferences.number_pad && matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
     // A sheet's text is words, not a value.
     if e.sheet.is_some() || !by_hand || PAD_OFF.get() == e.opened {
         PAD_AT.set(None);
@@ -3898,7 +3895,8 @@ fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, S
             // A tool that stays on asks for its next picks again, as the other sketch tools
             // do once they finish; the confirmation alone read as the tool having ended,
             // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
-            if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+            // With tool hints turned off only the confirmation is shown (#27902).
+            if app.preferences.sketch_tool_hints && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
                 app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
             } else {
                 app.set_status(status, false);
@@ -4858,6 +4856,40 @@ mod tests {
         let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
         assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
         h.step(&json!({"key":"Escape"})).unwrap();
+        cancel();
+    }
+
+    /// With the number pad turned off in Preferences, a device the system takes for a pen brings
+    /// no pad up under the dimension box, and a typed value applies as with a mouse (#33837).
+    #[test]
+    fn with_the_pad_turned_off_a_pen_brings_none_up_under_a_dimension() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"number_pad": false}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"sketch":[25,10]}})).unwrap();
+        assert!(editing(), "{:?}", h.app.status);
+        let mut pen = PointerFrame::default();
+        pen.push(PointerEvent::new(Source::Pen, 1, Phase::Move, egui::pos2(4.0, 4.0), 0.0));
+        h.frame_with_input(vec![], pen);
+        h.frames(2);
+        assert!(editing() && !pad_shown(), "off: no pad");
+        h.call("ui.prefs", json!({"number_pad": true}));
+        h.frames(2);
+        assert!(pad_shown(), "on again: the pad");
+        h.call("ui.prefs", json!({"number_pad": false}));
+        h.frames(2);
+        assert!(editing() && !pad_shown());
+        h.step(&json!({"text":"42"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(!editing(), "{:?}", h.app.status);
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
+        assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
         cancel();
     }
 
