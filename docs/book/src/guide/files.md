@@ -34,7 +34,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 **File → Export GLB…** (`file.export` with a `.glb` path) writes one binary glTF file for web viewers,
 renderers such as Blender, and game engines. Each body is a node named after it, where the design places
 it. Its colour, metallic and roughness become a glTF material, and a face with a look of its own gets that
-look. A body with no colour gets the Render workspace's grey. The file is in metres with Y up, as glTF
+look. A look's glow becomes the material's emission. A body with no colour gets the Render workspace's grey. The file is in metres with Y up, as glTF
 requires, through one root node. A transparent body or face, and a body that a render setup gives an
 image texture or optics, are refused with a message that names the body, since the file would show it
 wrongly; leave such a body out with `bodies`. A refused export leaves a file already at the path as it was.
@@ -81,7 +81,7 @@ joint, with a warning. Cams, suppressed joints and links of other joint kinds ar
 For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
 of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
 for an asset loaded into a simulator's own scene; `name` names the root prim; and
-`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
+`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). `base_frame` names a joint origin on a part placed in the design itself: that part's link is written about the origin's point, with its own axes (an IMU's point, so the base's velocity is the one it measures); its meshes, mass and joint frames follow, so nothing moves in the world. The joints
 keep their names. Each revolute or slider joint's saved dynamics (`joint.dynamics`) go with it: a
 position drive as a `UsdPhysics` drive limited by the effort, the armature and speed limit as
 PhysX joint attributes, and the friction as PhysX's per-axis friction effort; Newton, which reads its own
@@ -916,19 +916,25 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
 - **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
   that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
   read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
-  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
-  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
-  to keep your changes in another file.
+  why. Save asks for a new file, and nothing replaces the read-only one. When the file is writable
+  again, the open design is too: Save writes to it, and you don't have to close and open the
+  design. SolidCraft looks at the file when you save, when you open it again and when you come
+  back to the window. A design you opened with **Open Read-Only** or `--read-only` stays
+  read-only, and so does one that another SolidCraft has open. If the file becomes read-only after
+  you opened it, Save stops before writing anything and says so: use **Save As** to keep your
+  changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
-  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. The same happens when
-  the edit lands while SolidCraft is still saving: the other version stays in place.
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. SolidCraft
+  checks once more right before it replaces the file, so it also asks when the edit lands while it
+  is still saving. An edit that lands after that last check isn't noticed.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is
 read-only on disk opens read-only too, with `read_only_on_disk: true` in the result), and
 `file.save` over a file that changed on disk fails with an error until it is given
 `overwrite: true`. `file.save` and `file.save_as` never replace a file that is read-only on disk.
+`file.save` works again as soon as the file is writable.
 
 `solidcraft-cli run SCRIPT --save FILE` still saves when a fresh lock shows the design is open
 in another SolidCraft window. It prints a warning to standard error, even with `--quiet`.

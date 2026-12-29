@@ -127,6 +127,17 @@ pub fn trim_member(
     targets: &[TrimTarget<'_>],
     gap: f64,
 ) -> Result<[Option<Cut>; 2], TrimRefusal> {
+    trim_member_indexed(m, ends, end, targets, gap).map(|hits| hits.map(|hit| hit.map(|(_, cut)| cut)))
+}
+
+/// Like [`trim_member`], retaining the index of each target used.
+pub fn trim_member_indexed(
+    m: &MemberData,
+    ends: &[Option<Plane>; 2],
+    end: End,
+    targets: &[TrimTarget<'_>],
+    gap: f64,
+) -> Result<[Option<(usize, Cut)>; 2], TrimRefusal> {
     let refused = |target: Option<usize>| move |why| TrimRefusal::Member { target, why };
     let trimmed = member(m).map_err(refused(None))?;
     // The target members checked first, each refusal naming its target as the trim's would.
@@ -148,7 +159,7 @@ pub fn trim_member(
             (TrimTarget::Member { .. }, None) => return Err(refused(Some(k))(MemberRefusal::Degenerate)),
         });
     }
-    trim::trim(&trimmed, ends, end, &checked, gap)
+    trim::trim_indexed(&trimmed, ends, end, &checked, gap)
 }
 
 /// The end of `member` run on past a body whose box runs `lo` to `hi`, to be coped to it.
@@ -258,6 +269,19 @@ mod tests {
         let short = [(v(-500.0, 0.0, 0.0), v(500.0, 0.0, 0.0)), (v(0.0, 0.0, 0.0), v(0.0, 300.0, 0.0)), (v(100.0, 100.0, 0.0), v(300.0, 300.0, 0.0))];
         for (lines, why) in [(&apart[..], crate::joint_plate::NO_MEETING), (&short[..], crate::joint_plate::NO_REACH)] {
             assert_eq!(joint_plate_joint(&face, lines).unwrap_err(), JointPlateFailure::Unmet(why.to_string()));
+        }
+    }
+
+    #[test]
+    fn flat_cuts_identify_used_targets_across_misses_in_either_order() {
+        let rail = member_along(&Plane::YZ, Vec3::ZERO, v(100.0, 0.0, 0.0), Vec2::new(-5.0, -5.0), Vec2::new(5.0, 5.0)).unwrap();
+        let along = TrimTarget::Plane(&Plane::XY);
+        let start = TrimTarget::Point(v(-40.0, 0.0, 0.0));
+        let end = TrimTarget::Point(v(150.0, 0.0, 0.0));
+        for (targets, indices) in [([end, along, start], [2, 0]), ([start, end, along], [0, 1])] {
+            let hits = trim_member_indexed(&rail, &[None, None], End::Nearer, &targets, 2.0).unwrap();
+            assert_eq!(hits.map(|h| h.unwrap().0), indices);
+            assert_eq!(hits.map(|h| h.unwrap().1.origin.x), [-38.0, 148.0]);
         }
     }
 

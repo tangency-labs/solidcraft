@@ -37,7 +37,8 @@ pub struct BodyDistance {
     /// On the second body.
     pub to: Vec3,
     /// Measured on the exact faces and edges (false: on the meshes, for a mesh body or where the
-    /// exact geometry gave no answer).
+    /// exact geometry gave no answer; or on the faces, by a search that ended while the gap was
+    /// still closing).
     pub exact: bool,
     /// How much less the distance between two edges could still be, where the kernel's search
     /// stopped before it proved it the least one (#42337): infinite where nothing is known. 0 where
