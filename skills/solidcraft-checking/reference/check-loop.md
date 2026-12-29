@@ -17,6 +17,7 @@ Before the first build call, write a table: what must be true, the command that 
 - `expect {bodies, bbox}` on `batch` (a one-step `batch` for a single command; `call_command` does not take it): the server checks the body count and bounding box after the call and answers `expectation.ok` with a `mismatch` list.
 - `measure {}` per body: bbox, face count, `closed`. `inspect.measure {"within":{...}}` measures only what lies in a box.
 - `body_topology {"body":...,"faces":"cylinders"}`: each round hole or boss with `radius`, `origin` and `axis`. `inspect.holes {"body":...}` lists every hole with `center`, `axis`, `diameter`, `depth`, `through` and its thread.
+- `inspect.check_body {"bodies":[...], "tiny_mm":0.05}`: is the body sound? `verdict` is `sound`, `usable` (notes only) or `errors`; each finding has a `kind` (`invalid`, `crossing`, `open_edge`, `crowded_edge`, `short_edge`), `why` and, where one is known, the `edge` or `face` and a point `at` (`invalid` has none). `complete: false` with `verdict: null` means something was not checked (`not_checked` says what, a mesh body for one): that is no pass.
 - `inspect.parameter_sweep {"parameter":..., "from":..., "to":..., "steps":...}`: rebuilds a copy at each value and answers `ok`, `failed`, `sketches_flipped` and `joints_lost` per value. `inspect.parameter_variants` compares named sets of values.
 
 **Degrees of freedom and motion**
@@ -58,6 +59,7 @@ Before the first build call, write a table: what must be true, the command that 
 
 **Manufacturability**
 - `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`. Only planes and cylinders are judged for undercuts: read `unjudged_faces` (cone, sphere, torus and spline faces) and `warnings` before trusting `machinable_in_setups`.
+- `inspect.undercuts {"body":"Case","pull":[0,0,1]}` for a part pulled out of a mold: read `clear`. If it is false, read `complete`, `undercuts`, `possible_undercuts`, `sealed` and `unchecked`. When `complete` is false the check did not finish or could not judge everything, even if all four lists are empty: `limit_reached` says whether the work limit ended it. A part that is clear can still lock in a mold split at a flat plane.
 - `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet. `complete: false` means some points or bodies were not checked (`incomplete` says which), so `below_min: 0` is no pass: check a piece of the body at a time when the check ran out of work, and give `edge_margin` (such as 0.5 mm) when the points are on sharp edges.
 - `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every shown body; a pick finds only shown bodies.
 - `inspect.overhang.report {"angle":45}` for 3D printing; `body.print_faces` before an STL or 3MF export.
