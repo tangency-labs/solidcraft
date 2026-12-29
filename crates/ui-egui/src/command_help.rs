@@ -169,6 +169,7 @@ pub const DOCUMENTED: &[&str] = &[
     "mesh.convert",
     "mesh.reduce",
     "mesh.section_stack",
+    "mesh.split",
     "motion.study",
     "motion.trace",
     "note.add",

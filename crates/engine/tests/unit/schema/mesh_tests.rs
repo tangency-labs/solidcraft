@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult};
+use super::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, MeshSplitParams};
 use crate::Sel;
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -197,4 +197,16 @@ fn reduction_schema_and_reply() {
     assert!(reply.get("param_warnings").is_none());
     assert!(reply["achieved_triangles"].as_u64().unwrap() < reply["original_triangles"].as_u64().unwrap());
     assert!(!crate::schema::issues("mesh.reduce", &json!({"body":"Mesh","percentage":50,"unknown":1})).is_empty());
+}
+
+/// Split Mesh takes a body and names, and says what is wrong the same way in strict.
+#[test]
+fn split_schema_and_errors() {
+    assert_keys(input_schema_for::<MeshSplitParams>(), &["body", "body_names", "name"]);
+    assert_strict_keeps_todays_errors(&[
+        ("mesh.split", json!({})),
+        ("mesh.split", json!({"body": " "})),
+        ("mesh.split", json!({"body": "Nope", "name": "Parts", "body_names": ["Left"]})),
+    ]);
+    assert!(!crate::schema::issues("mesh.split", &json!({"body": "Mesh", "unknown": 1})).is_empty());
 }

@@ -168,6 +168,46 @@ pub fn reduce_mesh_with_cleanup(body: &Body, target: usize) -> Result<(Body, usi
     Ok((Body::of_mesh(mesh).with_color(body.color()), reduction.reduced_triangles, reduction.removed_degenerate_triangles))
 }
 
+/// Most bodies one mesh may be split into: beyond it the mesh is noise, not parts.
+pub const MAX_MESH_PIECES: usize = 1000;
+
+/// The separate pieces of a mesh body, each a mesh body of its own with the source's colour:
+/// triangles that share an edge stay together, and a hollow's wall stays with the piece round it.
+/// The pieces come in the order of their first triangle, each triangle and shading normal as it
+/// was. One body, as the source, when the mesh is one piece.
+///
+/// # Errors
+/// When `body` is no mesh body, or has more than [`MAX_MESH_PIECES`] pieces.
+pub fn split_mesh(body: &Body) -> Result<Vec<Body>> {
+    let (positions, triangles) = body.triangle_mesh().ok_or_else(|| KernelError::Invalid("select a mesh body".into()))?;
+    let normals = body.triangle_corner_normals().unwrap_or_default();
+    let points: Vec<solidcore::Vec3> = positions.iter().map(|p| solidcore::Vec3::new(p.x, p.y, p.z)).collect();
+    let run = || solidcore_ops::split_mesh(&points, triangles, body.fan_diagonals().unwrap_or_default());
+    let pieces = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, run),
+        None => run(),
+    }
+    .map_err(|e| match e {
+        e @ solidcore_ops::Error::Refused { .. } => KernelError::Invalid(format!("the mesh can't be split: {e}")),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("mesh split: {m}")),
+        e => KernelError::Failed(format!("the mesh can't be split: {e}")),
+    })?;
+    if pieces.len() < 2 {
+        return Ok(vec![body.clone()]);
+    }
+    if pieces.len() > MAX_MESH_PIECES {
+        return Err(KernelError::Invalid(format!("the mesh has {} separate pieces; at most {MAX_MESH_PIECES} can become bodies", pieces.len())));
+    }
+    pieces
+        .into_iter()
+        .map(|solidcore::mesh_pieces::MeshPiece { positions, triangles, source_triangles, marked }| {
+            let corner_normals = source_triangles.iter().filter_map(|index| normals.get(*index).copied()).collect();
+            let positions = positions.iter().map(|p| Vec3::new(p.x, p.y, p.z)).collect();
+            Ok(finish_mesh(TriMesh { positions, triangles, corner_normals, fan_diagonals: marked, closed: false })?.with_color(body.color()))
+        })
+        .collect()
+}
+
 /// A mesh with optional independent, finite nonzero shading normals per triangle corner.
 /// Welding and winding repair affect geometric indices; seams never affect connectivity.
 pub fn mesh_body_with_normals(positions: &[Vec3], triangles: &[[u32; 3]], normals: &[[Vec3; 3]]) -> Result<Body> {
@@ -413,6 +453,40 @@ mod reduction_tests {
         let error = stop.within(|| reduce_mesh(&body, 2)).unwrap_err();
         assert!(matches!(&error, KernelError::Failed(_)) && error.to_string().to_lowercase().contains("cancel"));
         assert!(reduce_mesh(&body, 2).is_ok_and(|(reduced, count)| count < 4 && !reduced.is_closed_mesh()));
+    }
+
+    #[test]
+    fn a_split_keeps_each_pieces_triangles_normals_and_diagonals() {
+        // Two flat squares apart, each fanned over one marked diagonal, and shaded their own way.
+        let square = |x: f64| [Vec3::new(x, 0., 0.), Vec3::new(x + 2., 0., 0.), Vec3::new(x + 2., 2., 0.), Vec3::new(x, 2., 0.)];
+        let points: Vec<Vec3> = square(0.).into_iter().chain(square(5.)).collect();
+        // The facets of the two take turns, so a piece's facets do not lie side by side.
+        let facets = [[4, 5, 6], [0, 1, 2], [4, 6, 7], [0, 2, 3]];
+        let (up, tilted) = (Vec3::Z, Vec3::new(0., 0.6, 0.8));
+        let normals = [[tilted; 3], [up; 3], [tilted; 3], [up; 3]];
+        let source =
+            build_mesh(points.iter().copied(), &facets, normals.iter().copied(), &[[0, 2], [4, 6]]).unwrap().with_color(Some([0.2, 0.5, 0.8]));
+        let pieces = split_mesh(&source).unwrap();
+        assert_eq!(pieces.len(), 2);
+        for (piece, (x, normal)) in pieces.iter().zip([(5., tilted), (0., up)]) {
+            let (positions, triangles) = piece.triangle_mesh().unwrap();
+            assert_eq!(triangles, [[0, 1, 2], [0, 2, 3]]);
+            assert_eq!(positions, square(x));
+            assert_eq!(piece.triangle_corner_normals().unwrap(), [[normal; 3]; 2]);
+            assert_eq!(piece.fan_diagonals().unwrap(), [[0, 2]]);
+            assert_eq!(piece.color(), source.color());
+        }
+        assert_eq!(split_mesh(pieces.first().unwrap()).unwrap().len(), 1, "one piece stays as it is");
+    }
+
+    #[test]
+    fn a_split_into_too_many_pieces_is_refused_with_their_number() {
+        let count = MAX_MESH_PIECES + 1;
+        let points: Vec<Vec3> = (0..count).flat_map(|k| [0., 1., 2.].map(|i| Vec3::new(3. * k as f64 + i, i * i, 0.))).collect();
+        let facets: Vec<[u32; 3]> = (0..count as u32).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
+        let error = split_mesh(&mesh_body(&points, &facets).unwrap()).unwrap_err().to_string();
+        assert!(error.contains("1001 separate pieces; at most 1000"), "{error}");
+        assert_eq!(split_mesh(&mesh_body(&points, facets.get(1..).unwrap()).unwrap()).unwrap().len(), MAX_MESH_PIECES);
     }
 
     #[test]

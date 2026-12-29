@@ -9959,7 +9959,7 @@ impl Feature {
             // scan can take minutes, and any change before it, even deleting an unused
             // construction point, converted it again (#29661).
             FeatureKind::MeshConvert { body, .. } => bodies(named(std::slice::from_ref(&body.0))?),
-            FeatureKind::MeshReduce { body, .. } => {
+            FeatureKind::MeshReduce { body, .. } | FeatureKind::MeshSplit { body } => {
                 bodies(with_overlapping_bodies(st, named(std::slice::from_ref(&body.0))?, |mesh| more::exact_box(&mesh.body).map(mesh_naming_box))?)
             }
             FeatureKind::Thread { face, additional_faces, target_bodies, up_to, .. } => {
@@ -10570,6 +10570,7 @@ fn local_geometric_naming(f: &Feature) -> bool {
             | FeatureKind::Combine { .. }
             | FeatureKind::MeshImport { .. }
             | FeatureKind::MeshReduce { .. }
+            | FeatureKind::MeshSplit { .. }
     )
 }
 
@@ -12034,6 +12035,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             } else {
                 reads.all = true;
             }
+        }
+        // Every piece but the first carries the mesh's placement, unless it has its own. How many
+        // pieces there are is known only once they are parted, so every body's own is read.
+        FeatureKind::MeshSplit { body } => {
+            reads.placed_body(st, body);
+            serde_json::to_string(&doc.body_offsets).unwrap_or_default().hash(&mut h);
         }
         // A solid added beside a kept mesh carries the mesh's placement, unless it has its own,
         // as a reduced copy does: both are read.
@@ -45364,6 +45371,40 @@ fn eval_feature_kind(
             let mut reduced = ModelBody::new(name, result, f.id);
             reduced.mesh_inputs = inputs.map(Arc::new);
             st.bodies.push(reduced);
+            Ok(())
+        }
+        FeatureKind::MeshSplit { body } => {
+            let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let source = st.bodies.get(index).cloned().ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            if doc.model_body_component(&source) != f.component {
+                return Err(DocError::Invalid("activate the mesh body's component before splitting it".into()));
+            }
+            let mut pieces = kernel::split_mesh(&source.body)?.into_iter();
+            let (Some(first), 1..) = (pieces.next(), pieces.len()) else {
+                return Err(DocError::Invalid(format!("the mesh `{body}` is one connected piece: there is nothing to split")));
+            };
+            let offset = doc.model_body_offset(&source).copied();
+            let mut names = BodyNames::new(st);
+            // The first piece takes the source's place and name, as a reduction that replaces its
+            // source does, so its placement and component keep applying to it.
+            let inputs = crate::lineage::MeshInputs::of_piece(&source, 0, None, &first);
+            let mut kept = ModelBody::new(source.name.clone(), first, source.feature);
+            kept.mesh_inputs = inputs.map(Arc::new);
+            let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            *target = kept;
+            for (k, piece) in pieces.enumerate() {
+                let name = names.import_copy(&f.body_names, k, &source.name);
+                // The source's offset goes into the geometry, as a reduced copy's does.
+                let offset = offset.filter(|_| !doc.body_offsets.contains_key(&name));
+                let piece = match offset {
+                    Some(offset) => kernel::transform_matrix(&piece, offset)?,
+                    None => piece,
+                };
+                let inputs = crate::lineage::MeshInputs::of_piece(&source, k + 1, offset.as_ref(), &piece);
+                let mut made = ModelBody::new(name, piece, f.id);
+                made.mesh_inputs = inputs.map(Arc::new);
+                st.bodies.push(made);
+            }
             Ok(())
         }
         FeatureKind::Repair { body, gap, patch_holes } => {

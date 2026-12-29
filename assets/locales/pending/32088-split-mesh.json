@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.mesh_split": "Split Mesh",
+    "help.mesh.split": "Parts a mesh into its separate pieces, each a body of its own. Pieces that share an edge stay together, and the wall of a hollow stays with the piece around it."
+  },
+  "ar": {
+    "cmd.mesh_split": "تقسيم الشبكة",
+    "help.mesh.split": "يفصل الشبكة إلى أجزائها المنفصلة، ويصبح كل جزء جسمًا مستقلًا. تبقى الأجزاء التي تشترك في حافة معًا، ويبقى جدار التجويف مع الجزء المحيط به."
+  },
+  "de": {
+    "cmd.mesh_split": "Netz trennen",
+    "help.mesh.split": "Zerlegt ein Netz in seine getrennten Teile, jedes ein eigener Körper. Teile mit einer gemeinsamen Kante bleiben zusammen, und die Wand eines Hohlraums bleibt bei dem Teil, das ihn umgibt."
+  },
+  "fr": {
+    "cmd.mesh_split": "Scinder le maillage",
+    "help.mesh.split": "Sépare un maillage en ses morceaux distincts, chacun devenant un corps. Les morceaux qui partagent une arête restent ensemble, et la paroi d'une cavité reste avec le morceau qui l'entoure."
+  },
+  "he": {
+    "cmd.mesh_split": "פיצול רשת",
+    "help.mesh.split": "מפצל רשת לחלקיה הנפרדים, וכל חלק הופך לגוף משלו. חלקים שחולקים קצה נשארים יחד, ודופן של חלל נשארת עם החלק שמקיף אותו."
+  },
+  "ja": {
+    "cmd.mesh_split": "メッシュを分割",
+    "help.mesh.split": "メッシュを離れた部分ごとに分け、それぞれを独立したボディにします。エッジを共有する部分はまとまったままで、空洞の壁はそれを囲む部分に残ります。"
+  },
+  "ko": {
+    "cmd.mesh_split": "메쉬 분할",
+    "help.mesh.split": "메쉬를 서로 떨어진 조각으로 나누어 각각 별도의 바디로 만듭니다. 모서리를 공유하는 조각은 함께 유지되고, 빈 공간의 벽은 이를 둘러싼 조각에 남습니다."
+  },
+  "vi": {
+    "cmd.mesh_split": "Chia tách lưới",
+    "help.mesh.split": "Tách lưới thành các phần rời nhau, mỗi phần là một khối riêng. Các phần có chung một cạnh vẫn đi cùng nhau, và thành của khoang rỗng ở lại với phần bao quanh nó."
+  },
+  "zh": {
+    "cmd.mesh_split": "分割网格",
+    "help.mesh.split": "将网格拆分为彼此分离的部分，每一部分成为单独的实体。共用一条边的部分保持在一起，空腔的壁面与包围它的部分保持在一起。"
+  }
+}

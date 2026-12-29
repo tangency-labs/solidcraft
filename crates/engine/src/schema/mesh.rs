@@ -176,6 +176,30 @@ pub struct MeshReduceParams {
     pub participants: Option<StringList>,
 }
 
+/// Part a mesh body into its separate pieces, each a mesh body in the source's component.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshSplitParams {
+    /// Mesh body name; omitted or blank uses the selected body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Names for the new bodies, in order; the first piece keeps the source's name.
+    #[serde(default)]
+    pub body_names: Option<StringList>,
+    /// Timeline feature name.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Feature result with the names of the pieces.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshSplitResult {
+    #[serde(flatten)]
+    pub feature: super::features::FeatureResult,
+    /// The pieces, the one that keeps the source's name first.
+    pub bodies: Vec<String>,
+}
+
 /// Feature result with the requested and actual triangle counts.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MeshReduceResult {

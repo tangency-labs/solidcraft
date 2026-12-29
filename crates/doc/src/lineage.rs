@@ -1146,6 +1146,22 @@ impl MeshInputs {
         Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
     }
 
+    /// The inputs of `piece`, the piece number `index` of `source`, placed by `offset`: `None`
+    /// where the source is a mesh as given, whose pieces hold its own triangles.
+    pub(crate) fn of_piece(source: &crate::ModelBody, index: usize, offset: Option<&crate::Mat>, piece: &Body) -> Option<MeshInputs> {
+        use sha2::{Digest, Sha256};
+        let (true, source) = MeshInputs::of_body(source)? else { return None };
+        let mut hash = Sha256::new();
+        hash.update(b"solidcraft-mesh-piece-inputs-v1");
+        hash.update(source.as_bytes());
+        hash.update((index as u64).to_le_bytes());
+        for value in offset.into_iter().flatten().flatten() {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        let (positions, triangles) = piece.triangle_mesh()?;
+        Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
+    }
+
     /// Whether the kernel worked out the mesh of `body`, and the digest of what it came from: the
     /// mesh itself where nothing did.
     fn of_body(body: &crate::ModelBody) -> Option<(bool, String)> {

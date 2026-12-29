@@ -1154,6 +1154,14 @@ pub fn reduce_mesh_with_cleanup(_body: &Body, _target: usize) -> Result<(Body, u
     refused("reduce mesh")
 }
 
+/// The separate pieces of a mesh body, each a mesh body of its own.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_mesh(_body: &Body) -> Result<Vec<Body>> {
+    refused("split mesh")
+}
+
 /// Whether B-rep bodies `a` and `b` are apart: their exact boxes, each grown by twice its
 /// record's tolerance (as `union_apart` takes them), do not meet. Never for a mesh body. The
 /// way to skip work on bodies that cannot meet: a mesh's box is not the body's.

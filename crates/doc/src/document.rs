@@ -5234,6 +5234,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replace_source: bool,
     },
+    /// A mesh body parted into its separate pieces, each a mesh body (`format/pending/mesh-split.rs`).
+    /// The first keeps the body's name and place, the others are new bodies in its component.
+    MeshSplit {
+        body: BodyName,
+    },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
         /// Source file name (display only).
@@ -7080,6 +7085,7 @@ impl FeatureKind {
             FeatureKind::MeshImport { .. } => "MeshFeature",
             FeatureKind::MeshConvert { .. } => "MeshConvertFeature",
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
+            FeatureKind::MeshSplit { .. } => "MeshSplitFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
         }
@@ -7201,6 +7207,7 @@ impl FeatureKind {
             FeatureKind::Import { .. } => "import",
             FeatureKind::MeshConvert { .. } => "mesh_convert",
             FeatureKind::MeshReduce { .. } => "mesh_reduce",
+            FeatureKind::MeshSplit { .. } => "mesh_split",
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
@@ -7323,6 +7330,7 @@ impl FeatureKind {
             "MeshFeature" => "mesh_import",
             "MeshConvertFeature" => "mesh_convert",
             "MeshReduceFeature" => "mesh_reduce",
+            "MeshSplitFeature" => "mesh_split",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
             _ => return None,
@@ -7459,6 +7467,7 @@ impl FeatureKind {
             FeatureKind::Form { .. } => DefaultFeatureKind::Form,
             FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
+            FeatureKind::MeshSplit { .. } => DefaultFeatureKind::SplitMesh,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
@@ -7721,6 +7730,7 @@ define_default_feature_kinds!(
     Form => ("Form", "feature_name.Form", None),
     ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
+    SplitMesh => ("SplitMesh", "feature_name.SplitMesh", Some("cmd.mesh_split")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );

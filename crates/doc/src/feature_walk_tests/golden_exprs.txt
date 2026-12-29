@@ -809,6 +809,7 @@ mesh_convert
     Tolerance = mesh_convert.tolerance (Length)
   expressions: mesh_convert.tolerance
 mesh_reduce
+mesh_split
 mesh_import
 repair
   inputs:

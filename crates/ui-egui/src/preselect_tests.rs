@@ -8370,6 +8370,28 @@ fn mesh_context_menu_opens_tools_on_the_named_mesh() {
     }
 }
 
+/// #32088: Split Mesh, on the body's menu, splits the mesh it was opened on at once; it is not on
+/// a solid's menu. Started with nothing selected it says what to select.
+#[test]
+fn split_mesh_on_the_menu_splits_the_named_mesh() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = mesh_conversion_harness();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Solid"})).unwrap();
+    assert!(!items(&h.app, &Target::Body { name: "Solid".into() }).iter().any(|i| i.id == "mesh.split"));
+    h.app.session.selection = vec![Sel::Body { name: "Solid".into() }];
+    let menu = items(&h.app, &Target::Body { name: "Mesh".into() });
+    let item = menu.iter().find(|i| i.id == "mesh.split").unwrap();
+    assert!(item.enabled);
+    run_item(&mut h.app, item, egui::Pos2::ZERO);
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert!(status.contains("`Mesh` is one connected piece"), "{status}");
+    h.app.session.selection.clear();
+    h.app.start("mesh.split");
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert!(status.contains("select a mesh body"), "{status}");
+    assert!(h.app.dialog.is_none());
+}
+
 /// #3001: Convert Mesh opens a dialog instead of failing with "select a mesh body". With the
 /// mesh selected first it takes it, and OK rebuilds it as faces.
 #[test]

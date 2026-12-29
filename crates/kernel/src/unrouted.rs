@@ -546,6 +546,12 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     solidcraft_kernel_solidcore::reduce_mesh(body, target)
 }
 
+/// [`solidcraft_kernel_solidcore::split_mesh`], marking the Exchange operation's family used.
+pub fn split_mesh(body: &Body) -> Result<Vec<Body>> {
+    let _ = which(OpKind::Exchange);
+    solidcraft_kernel_solidcore::split_mesh(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
