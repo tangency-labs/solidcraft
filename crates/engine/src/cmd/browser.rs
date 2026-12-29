@@ -1559,7 +1559,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         // only the hidden occurrences, so such a body stayed hidden under a shown component.
         // A placement that is hidden itself is different (#42537): showing it takes back that hide
         // alone, so hiding and showing leaves each body as it was. Unless every body under it is
-        // hidden one by one: then nothing would appear, and they show too.
+        // hidden one by one: then nothing would appear, and they show too. Asked for every body in
+        // them (#42087), they all show.
         // Every shown path's bodies are expanded before anything changes, as the folder keys
         // above are: an invalid path or an expansion over the limit leaves the state as it was.
         let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
@@ -1567,7 +1568,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             let hidden: HashSet<&String> = s.visibility.hidden_bodies.iter().collect();
             for path in &paths {
                 let bodies = s.occurrence_bodies(path, true)?;
-                if !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
+                if every_body || !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
                     shown.extend(bodies);
                 }
             }
