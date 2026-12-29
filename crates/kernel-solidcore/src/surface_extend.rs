@@ -2112,11 +2112,18 @@ fn too_long(r: &Refusal) -> bool {
 /// refusal naming the distance it builds at, else the last). A failure of the work itself
 /// ([`halts`]: it was stopped, or the kernel failed inside) ends the search there: it is the
 /// answer, and no other length is tried. Nor is one past the distance named for a full turn: that
-/// is the turn itself, or short of it by the gap the sheet's edges need between them.
+/// is the turn itself, or short of it by the gap the sheet's edges need between them. There the
+/// far edge has come round to the sheet's own other side, onto it where the turn is the surface's
+/// own limit, and a cut can't part the two ([`ended_on`]). So where the first length was past the
+/// turn and nothing shorter has missed yet, a miss there is taken as the turn too far and shorter
+/// lengths are tried: the first length stays only a saving ([`first_length`]). Where a shorter
+/// length missed already, the search came up to the turn lengthening, and a miss there ends it.
 fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f64) -> Attempted<Option<T>>) -> Result<Reach<T>> {
     let mut refused = None;
     let mut past: Option<Refusal> = None;
     let mut halted: Option<KernelError> = None;
+    // whether a length short of a full turn was built and missed
+    let mut missed_short = false;
     let found = solidcore_ops::ruled_strip::up_to_target(
         first,
         longest,
@@ -2125,12 +2132,17 @@ fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f
             if let Some(e) = &halted {
                 return Err(Refusal::Other(e.clone()));
             }
+            let turn = match &past {
+                Some(r @ Refusal::TooFar { why: ExtendRefusal::OverATurn, largest: Some(l), .. }) => Some((r.clone(), *l)),
+                _ => None,
+            };
             // past the distance named before a full turn there is only the gap the edges need
-            match &past {
-                Some(r @ Refusal::TooFar { why: ExtendRefusal::OverATurn, largest: Some(l), .. }) if length > *l => return Err(r.clone()),
-                _ => {}
+            if let Some((r, l)) = &turn
+                && length > *l
+            {
+                return Err(r.clone());
             }
-            attempt(length).inspect_err(|r| {
+            let tried = attempt(length).inspect_err(|r| {
                 if r.halts() {
                     halted = Some(KernelError::from(r.clone()));
                 } else {
@@ -2143,7 +2155,16 @@ fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f
                         }
                     }
                 }
-            })
+            });
+            match (tried, turn) {
+                // at it the far edge has come round to the sheet itself: the turn too far, where no
+                // shorter length missed yet
+                (Ok(None), Some((r, l))) if length >= l && !missed_short => Err(r),
+                (tried, _) => {
+                    missed_short |= matches!(tried, Ok(None));
+                    tried
+                }
+            }
         },
         |r: &Refusal| match r {
             Refusal::TooFar { largest, .. } => Refused::TooLong { largest: *largest },
@@ -4018,6 +4039,45 @@ mod tests {
         assert!(tried[8..].iter().all(|l| (32.0..turn).contains(l)), "{tried:?}");
     }
 
+    /// A first length already past a full turn (10, the turn 8.4 away) goes to the distance named
+    /// for the turn, where the far edge has come round onto the sheet's other side and the cut
+    /// misses (#43240). With nothing shorter missed, that is the turn too far: the search halves
+    /// from it, and 4.2 reaches a target 1.05 out. A target never reached is still refused as past
+    /// a full turn, after the lengths between 4.2 and the turn. From 1 the search lengthens up to
+    /// the turn, 8 missing, and a miss at the turn ends it as before.
+    #[test]
+    fn an_up_to_search_that_starts_past_a_turn_goes_below_it_after_a_miss_there() {
+        let turn = 8.4;
+        let over = |l: f64| Refusal::TooFar { at: None, distance: l, why: ExtendRefusal::OverATurn, largest: Some(turn) };
+        let mut tried = Vec::new();
+        let got = searched(10.0, 866.0, "target", |l| {
+            tried.push(l);
+            if l > turn {
+                Err(over(l))
+            } else if l == turn {
+                Ok(None)
+            } else {
+                Ok((l >= 1.05).then_some(l))
+            }
+        });
+        assert_eq!((got, tried), (Ok(Reach::Cut(4.2)), vec![10.0, turn, 4.2]));
+        for first in [10.0, 1.0] {
+            let mut tried = Vec::new();
+            let got = searched(first, 866.0, "target", |l| {
+                tried.push(l);
+                if l > turn { Err(over(l)) } else { Ok(None::<f64>) }
+            });
+            let e = got.unwrap_err().to_string();
+            assert!(e.contains("can't reach the target") && e.contains("past a full turn"), "{first}: {e}");
+            if first > turn {
+                assert_eq!(&tried[..3], &[10.0, turn, 4.2]);
+                assert!(tried[3..].iter().all(|l| *l > 4.2 && *l < turn), "{tried:?}");
+            } else {
+                assert_eq!(tried, vec![1.0, 2.0, 4.0, 8.0, 16.0, turn]);
+            }
+        }
+    }
+
     /// Each too-far reason is said in one sentence with the distance asked; one naming a length
     /// says it builds there, in the words `named_fit` reads back (#32920's ask); a fold or a trim
     /// running past keeps the words it always had.
@@ -4232,6 +4292,32 @@ mod tests {
             let out = extend_surface(&tube, &at, &natural(fits)).unwrap();
             assert!(rel(area(&out), grown(fits)) < 1e-6, "{fits}: {} vs {}", area(&out), grown(fits));
         }
+    }
+
+    /// #43240: one end of a long arch, the circle of radius 2 about the line x = z = 0 from 30° over
+    /// the top to 150°, 100 long, up to the plane z = 0 or a face on it, goes round the circle 30°
+    /// down to it, and the other end stays: 2 (2π/3 + π/6) × 100 = 523.5988. The search's first
+    /// length, a tenth of the arch's size, is past the 240° = 8.3776 the end has before it comes
+    /// round to the other one; at that turn the far edge lies on the other end. Both ends up to
+    /// the plane together come down to it, each 30°: 2π × 100.
+    #[test]
+    fn an_end_of_a_long_arch_comes_down_to_a_plane_just_below_it() {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 2.0, start: PI / 6.0, sweep: 2.0 * PI / 3.0 }];
+        let arch = crate::extrude_sheet(&xz, &[arc], 0.0, 100.0).unwrap();
+        let corners = [Vec2::new(-15.0, -110.0), Vec2::new(15.0, -110.0), Vec2::new(15.0, 10.0), Vec2::new(-15.0, 10.0)];
+        let floor = patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap();
+        let plane = SplitTool::Plane(Plane::XY);
+        let face = SplitTool::Face { body: &floor, face: 0 };
+        let (one, other) = (Vec3::new(3.0_f64.sqrt(), -50.0, 1.0), Vec3::new(-(3.0_f64.sqrt()), -50.0, 1.0));
+        for (what, tool) in [("plane", &plane), ("face", &face)] {
+            let out = extend_surface(&arch, &[one], &with(ExtendMode::Natural, ExtendLimit::UpTo(tool), true)).unwrap();
+            assert!(rel(area(&out), 500.0 * PI / 3.0) < 1e-6, "{what}: {}", area(&out));
+            let bb = measure(&out).unwrap().bbox;
+            assert!(bb.min.z.abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6 && (bb.min.x + 3.0_f64.sqrt()).abs() < 1e-6, "{what}: {bb:?}");
+        }
+        let both = extend_surface(&arch, &[one, other], &with(ExtendMode::Natural, ExtendLimit::UpTo(&plane), true)).unwrap();
+        assert!(rel(area(&both), 200.0 * PI) < 1e-6, "{}", area(&both));
     }
 
     /// The half tube sewn from two sheets, a quarter arc each, -90° to 0° and 0° to 90°: each face is all of its own

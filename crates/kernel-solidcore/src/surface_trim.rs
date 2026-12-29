@@ -4094,6 +4094,31 @@ mod tests {
         }
     }
 
+    /// #43240: a long arch stopping above the floor at both ends comes down at both. The arch is
+    /// the circle of radius 2 about the line x = z = 0, from 30° over the top to 150°, 100 long
+    /// (y 0 to −100); the floor z = 0 is x −15…15, y −110…10. Each end runs on round the circle 30°
+    /// down to the floor, so the arch is the half circle, 2π × 100, and the floor loses the strip
+    /// the circle's surface cuts out of it, x −2…2 along all of its 120: 30 × 120 − 4 × 120 = 3120.
+    /// A tenth of the arch's size is the first length tried, past the 240° = 8.3776 an end has
+    /// alone before it comes round to the other; at that turn its far edge lies on the other end.
+    /// The arch from 60° to 120° comes down to the same half circle and floor. Its first end grows
+    /// within the 300° it has alone, and then both ends grow together, which share those 300°.
+    #[test]
+    fn a_long_arch_just_above_the_floor_comes_down_at_both_ends() {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let floor = rect(&Plane::XY, -15.0, -110.0, 15.0, 10.0);
+        let (top, beside) = (TrimKeep::Side(Vec3::new(0.0, -50.0, 2.0)), TrimKeep::Side(Vec3::new(-7.0, -50.0, 0.0)));
+        for (start, sweep) in [(PI / 6.0, 2.0 * PI / 3.0), (PI / 3.0, PI / 3.0)] {
+            let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 2.0, start, sweep }];
+            let arch = extrude_sheet(&xz, &[arc], 0.0, 100.0).unwrap();
+            let (ta, tf) = mutual_trim(&arch, &floor, top, beside, true).unwrap();
+            assert!(rel(area(&ta), 200.0 * PI) < 1e-6, "{start}: arch {}", area(&ta));
+            assert!(rel(area(&tf), 3120.0) < 1e-6, "{start}: floor {}", area(&tf));
+            let bb = measure(&ta).unwrap().bbox;
+            assert!(bb.min.z.abs() < 1e-6 && (bb.min.x + 2.0).abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6, "{start}: {bb:?}");
+        }
+    }
+
     /// A line in two pieces is one side's (#36215): the half arch over a floor with a slot, y
     /// 8.5…9.5 from x = 4 out to x = 10, or its mirror image. The slot lies beside the arch (y 2…8)
     /// and parts the line the floor is cut along under one end, x = √24, into y 0…8.5 and 9.5…10.

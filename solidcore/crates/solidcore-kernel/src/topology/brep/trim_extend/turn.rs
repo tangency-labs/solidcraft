@@ -8,6 +8,12 @@
 //! the first edge of the sheet itself on the same cylinder. It is read off the sheet's boundary
 //! in closed form, the radius times the angle between two rulings, before anything is built.
 //!
+//! A face that is all of a surface less than a turn round keeps that surface's own limit, the
+//! whole turn, where the face closes on itself. That limit is asked of one edge at a time, though,
+//! so two of the face's sides moved out together, each coming to meet the other, would each be
+//! given all of the turn: they share it here, and the distance named leaves them the gap their
+//! edges need.
+//!
 //! It is told only where it is certain:
 //! - the picked edge is a ruling, and the edges beside it run back from it square to it, round
 //!   the axis. The geodesics square to a ruling are the cylinder's circles, so the edge moved out
@@ -73,7 +79,8 @@ pub struct TurnRoom {
     /// round a full turn.
     pub limit: f64,
     /// The distance to name as building for every picked edge, short of the least of their limits
-    /// by nine tolerances (half of that where two picked edges meet); none where one of them may
+    /// by nine tolerances (half of that where two picked edges meet), and by the gap the edges need
+    /// too where the limit is a face's own, at which it closes on itself; none where one of them may
     /// not build there: its room is not certain; its face's surface may not reach that far (a
     /// face trimmed within less than a turn of the cylinder, or one whose way out crosses the
     /// ruling its closed surface starts and ends at); or the distance is within the body's
@@ -86,7 +93,7 @@ pub struct TurnRoom {
 /// cylinder (module docs): the least of theirs. An edge whose way round ends at another picked
 /// edge, which comes to meet it, has half of the way. `None` where no edge's room is certain,
 /// and for a face that is the whole box of a surface less than a turn round and ends its own
-/// way: the surface's own limit holds there.
+/// way at an edge not picked: the surface's own limit holds there.
 ///
 /// # Errors
 ///
@@ -316,7 +323,7 @@ fn room_of(
     let turn = TAU * on.radius;
 
     // The first ruling met on the way out, each picked one coming to meet this one.
-    let mut least: Option<(f64, f64, FaceId)> = None;
+    let mut least: Option<(f64, f64, bool, FaceId)> = None;
     for g in joined_faces(k, b, f, &on)? {
         let theirs = loops_of(k, b, g)?;
         let outer = fp2::outer_loops(b, g)?.len();
@@ -341,30 +348,37 @@ fn room_of(
                 // apart
                 return Ok(None);
             }
-            let share = if picked.iter().any(|(_, x)| *x == u.edge) {
-                0.5
-            } else {
-                1.0
-            };
-            if least.is_none_or(|(w, s, _)| (way - gap) * share < (w - gap) * s) {
-                least = Some((way, share, g));
+            let meets = picked.iter().any(|(_, x)| *x == u.edge);
+            let share = if meets { 0.5 } else { 1.0 };
+            if least.is_none_or(|(w, s, ..)| (way - gap) * share < (w - gap) * s) {
+                least = Some((way, share, meets, g));
             }
         }
     }
-    let Some((way, share, facing)) = least else {
+    let Some((way, share, meets, facing)) = least else {
         return Ok(None);
     };
     let whole = loops.len() == 1 && fills_box(k, surface, outer, &on, tol)?;
-    let reaches = match seam_of(k, surface)? {
-        // the surface's own limit is the same way's
-        None if whole && facing == f => return Ok(None),
+    let seam = seam_of(k, surface)?;
+    // the face is all of a surface less than a turn round and ends its own way: the surface's own
+    // limit is the same way's for this edge alone, and is shared with the picked edge it meets
+    let own = seam.is_none() && whole && facing == f;
+    if own && !meets {
+        return Ok(None);
+    }
+    let reaches = match seam {
         None => whole,
         Some(p) => {
             let seam = way_to(p);
             seam >= way - near && turn - seam > near
         }
     };
-    let limit = (way - gap) * share;
+    // (the surface's own limit lets the face close on itself, so no gap is kept for it there)
+    let limit = if own {
+        way * share
+    } else {
+        (way - gap) * share
+    };
     let builds = (way - gap - CLEAR * tol) * share;
     // an edge moved no farther than the tolerance has not moved, which an extension refuses
     let named = reaches && builds > tol;
