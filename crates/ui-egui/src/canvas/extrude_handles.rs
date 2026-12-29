@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition, is_literal};
 use solidcraft_engine::doc::{Document, ModelState};
-use solidcraft_engine::geom::PlaneGeom as _;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::ThinWallGuide;
 use solidcraft_theme::Tokens;
 
@@ -270,7 +270,7 @@ pub(crate) fn parameter_changes(app: &SolveApp, d: &Dialog) -> Option<(Dialog, V
     Some((named, changes))
 }
 
-/// The value of `field` in mm or degrees; an empty one is 0. A parameter pulled in another field
+/// The value of `field` in mm or radians; an empty one is 0. A parameter pulled in another field
 /// has the value it was pulled to.
 fn value(doc: &Document, kind: &Kind, field: Field) -> Option<f64> {
     let text = field.text(kind)?.trim();
@@ -461,7 +461,7 @@ fn wall_pulls(f: &Frame<'_>, d: &Dialog) -> Vec<Pull> {
         Some((plane.to_world(at) + plane.normal() * height, plane.dir_to_world(left)))
     };
     // The distance arrow of a picked line starts at the line's middle too.
-    let meets = stand(0.0).and_then(|(at, _)| f.proj.to_screen(at)).is_some_and(|at| at.distance(f.stand.bs) < NEAR);
+    let meets = stand(0.0).and_then(|(at, _)| f.proj.to_screen(at)).is_some_and(|at| (at - f.stand.bs).length() < NEAR);
     let first = if meets { 1.0 } else { 0.0 };
     let t = Tokens::get();
     let (inside, ink) = (Some(most_inside(guide.closes)), [t.manipulator, t.accent]);
@@ -494,7 +494,7 @@ fn arrow(f: &Frame<'_>, ui: &mut egui::Ui, d: &mut Dialog, pull: &Pull, handles:
     let (tail, head) = super::arrow_ends(foot, n, reach, least, true);
     let (ts, hs) = (f.proj.to_screen(tail)?, f.proj.to_screen(head)?);
     // Measured on the shortest arrow: a value of 0 has one too.
-    let seen = f.proj.to_screen(foot + n * least)?.distance(f.proj.to_screen(foot)?);
+    let seen = (f.proj.to_screen(foot + n * least)? - f.proj.to_screen(foot)?).length();
     if seen < SHORTEST && !held {
         return None;
     }
@@ -533,9 +533,10 @@ fn arrow(f: &Frame<'_>, ui: &mut egui::Ui, d: &mut Dialog, pull: &Pull, handles:
     let mut now = before.clone();
     let (tip, ..) = super::drag_arrow_to(doc, ui, f.painter, f.proj, line, id, f.half_height, grid_ctx, &[], decimals, &mut now, ink)?;
     if now != before {
-        if share != 1.0 {
-            let reach = crate::length_input::eval(doc, &now, ValueKind::Length).ok()?;
-            now = super::format_len_drag(doc, reach / share, super::snap_step(f.half_height, grid_ctx), decimals);
+        // The arrow shows a share of the value; and a pull to zero from below reads 0, not -0.
+        let pulled = crate::length_input::eval(doc, &now, ValueKind::Length).ok()?;
+        if share != 1.0 || pulled == 0.0 {
+            now = super::format_len_drag(doc, pulled / share + 0.0, super::snap_step(f.half_height, grid_ctx), decimals);
         }
         writes.write(doc, &mut d.kind, field, now);
     }

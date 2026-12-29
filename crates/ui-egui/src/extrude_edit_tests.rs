@@ -3547,7 +3547,9 @@ fn flat_view(h: &mut Harness) {
 }
 
 /// Where `handle` is on screen, and where it is `by` (mm in the model) further.
-fn pulled_to(h: &Harness, handle: &str, by: [f64; 3]) -> [[f64; 2]; 2] {
+fn pulled_to(h: &mut Harness, handle: &str, by: [f64; 3]) -> [[f64; 2]; 2] {
+    // The handles are the ones of the window drawn last: this one, where a test has two.
+    h.frame();
     let at = h.at(&json!({"handle":handle})).unwrap_or_else(|e| panic!("the {handle} handle: {e}"));
     let (from, to) = (h.at(&json!({"world":[0,0,0]})).unwrap(), h.at(&json!({"world":by})).unwrap());
     [[at[0], at[1]], [at[0] + to[0] - from[0], at[1] + to[1] - from[1]]]
@@ -3627,8 +3629,8 @@ fn the_start_arrow_sets_the_offset() {
     for mut h in [new(), edited()] {
         esc_takes_back(&mut h, "start_offset", [0.0, 0.0, 4.0], offset);
         pull(&mut h, "start_offset", [0.0, 0.0, 4.0]);
-        assert_eq!(offset(&h), "5 mm");
-        assert!(view_box_texts(&h).contains(&"5 mm".to_owned()), "the value box shows it: {:?}", view_box_texts(&h));
+        assert_eq!(offset(&h), "5.00 mm");
+        assert!(view_box_texts(&h).contains(&"5.00 mm".to_owned()), "the value box shows it: {:?}", view_box_texts(&h));
         let (steps, features) = (h.app.session.undo.len(), h.app.session.doc.features.len());
         let was = h.app.editing_state.is_some();
         press_ok(&mut h);
@@ -3645,9 +3647,9 @@ fn the_start_arrow_sets_the_offset() {
     }
     let mut h = new();
     pull(&mut h, "start_offset", [0.0, 0.0, -4.0]);
-    assert_eq!(offset(&h), "-3 mm", "the arrow passes through zero");
+    assert_eq!(offset(&h), "-3.00 mm", "the arrow passes through zero");
     pull(&mut h, "start_offset", [0.0, 0.0, 3.0]);
-    assert_eq!(offset(&h), "0 mm");
+    assert_eq!(offset(&h), "0.00 mm");
     assert!(is_drawn("start_offset"), "an offset of zero can be pulled again");
 }
 
@@ -3673,7 +3675,7 @@ fn each_of_two_sides_has_its_taper_handle() {
             let was = start_and_tapers(&h);
             pull(&mut h, handle, by);
             let now = start_and_tapers(&h);
-            assert_eq!(h.app.session.doc.eval(&now[field], solidcraft_engine::doc::expr::Kind::Angle).unwrap(), 5.0, "{handle}: {now:?}");
+            assert_eq!(now[field], "5°", "{handle}: {now:?}");
             assert_eq!(now[other], was[other], "{handle}: the other side stays");
             let steps = h.app.session.undo.len();
             press_ok(&mut h);
@@ -3685,12 +3687,12 @@ fn each_of_two_sides_has_its_taper_handle() {
         }
     }
     let mut h = new_square_extrude(two_sides(""));
-    let apart = |h: &Harness| h.at(&json!({"handle":"taper2"})).unwrap()[0];
-    let before = apart(&h);
+    let apart = |h: &mut Harness| h.at(&json!({"handle":"taper2"})).unwrap()[0];
+    let before = apart(&mut h);
     let right = h.app.cam.basis().0;
     pull(&mut h, "taper", [-right.x * five, -right.y * five, -right.z * five]);
     assert_eq!(start_and_tapers(&h)[2], "", "Taper Angle 2 stays empty");
-    assert!(apart(&h) < before - 1.0, "and its handle follows the first taper");
+    assert!(apart(&mut h) < before - 1.0, "and its handle follows the first taper");
 }
 
 /// #41270: Symmetric has one taper handle, for both ends.
@@ -3705,11 +3707,11 @@ fn the_symmetric_taper_handle_tilts_both_ends() {
         // Each end is 5 mm from the sketch.
         let five = 5.0 * 5f64.to_radians().det_tan();
         let by = [-right.x * five, -right.y * five, -right.z * five];
+        h.frame();
         assert!(!is_drawn("taper2"));
         esc_takes_back(&mut h, "taper", by, |h| start_and_tapers(h)[1].clone());
         pull(&mut h, "taper", by);
-        let angle = h.app.session.doc.eval(&start_and_tapers(&h)[1], solidcraft_engine::doc::expr::Kind::Angle).unwrap();
-        assert_eq!(angle, 5.0);
+        assert_eq!(start_and_tapers(&h)[1], "5°");
         press_ok(&mut h);
         let (volume, middle) = solid(&h);
         let wide = 20.0 + 2.0 * five;
@@ -3775,30 +3777,48 @@ fn a_handle_pulls_the_parameter_its_field_names() {
     esc_takes_back(&mut h, "start_offset", [0.0, 0.0, 4.0], |h| start_and_tapers(h)[0].clone());
     assert_eq!(start_and_tapers(&h)[0], "lift");
     pull(&mut h, "start_offset", [0.0, 0.0, 4.0]);
-    assert_eq!(start_and_tapers(&h)[0], "lift = 5 mm");
+    assert_eq!(start_and_tapers(&h)[0], "lift = 5.00 mm");
     assert_eq!(lift(&h), "1 mm", "the design changes with OK");
     press_ok(&mut h);
-    assert_eq!(lift(&h), "5 mm");
-    let FeatureKind::Extrude { extent, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("extrude") };
-    assert_eq!(extent.start_offset.as_deref(), Some("lift"), "the extrude keeps the parameter's name");
+    assert_eq!(lift(&h), "5.00 mm");
+    let FeatureKind::Extrude { extent: made, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("extrude") };
+    assert_eq!(made.start_offset.as_deref(), Some("lift"), "the extrude keeps the parameter's name");
     assert!((solid(&h).1 - 10.0).abs() < 1e-6);
     assert_eq!(h.app.session.undo.len(), steps + 1, "one step for the parameter and the extrude");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(lift(&h), "1 mm");
     assert!(h.app.session.world_state().unwrap().bodies.is_empty());
+
+    // An angle, in Edit Feature.
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"lean","expression":"2 deg"})).unwrap();
+    let mut h = make_in(h, json!({"direction":"symmetric","taper":"lean"}));
+    open(&mut h);
+    flat_view(&mut h);
+    let right = h.app.cam.basis().0;
+    let more = 5.0 * (6f64.to_radians().det_tan() - 2f64.to_radians().det_tan());
+    pull(&mut h, "taper", [-right.x * more, -right.y * more, -right.z * more]);
+    assert_eq!(start_and_tapers(&h)[1], "lean = 6°");
+    let steps = h.app.session.undo.len();
+    press_ok(&mut h);
+    assert_eq!(h.app.session.doc.param("lean").unwrap().expr, "6°");
+    assert_eq!(extent(&h).taper.as_deref(), Some("lean"));
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.param("lean").unwrap().expr, "2 deg");
 }
 
 /// #41270: every handle at once in small windows: none lies on another, and each pulls its own value.
 #[test]
 fn all_the_extrude_handles_at_once_can_each_be_pulled_in_a_small_window() {
     let names = ["arrow", "arrow2", "taper", "taper2", "start_offset"];
-    for size in [[1280, 720], [960, 600]] {
+    for size in [(1280, 720), (960, 600)] {
         let mut h = new_square_extrude(|kind| {
             let crate::dialogs::Kind::Extrude { direction, distance2, taper2, offset_start, start, .. } = kind else { panic!("extrude") };
             (*direction, *distance2, *taper2) = (crate::dialogs::TWO_SIDES, "10 mm".into(), "0 deg".into());
             (*offset_start, *start) = (true, "3 mm".into());
         });
-        h.step(&json!({"size": size})).unwrap();
+        h.call("ui.resize", json!({"width": size.0, "height": size.1}));
         h.frames_after_preview(4);
         let at = names.map(|name| h.at(&json!({"handle":name})).unwrap_or_else(|e| panic!("{size:?} {name}: {e}")));
         for (i, a) in at.iter().enumerate() {
