@@ -7724,15 +7724,8 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<Li
     let curved = |sw: f64| !preserve_arcs || exact || sw.abs() >= 20f64.to_radians();
     let make_arc = |points: &[Vec2], c, r, sweep| {
         let geom = arc_geom(points, c, r, sweep, tol)?;
-        if mode == ChainFit::Spun
-            && (matches!(geom, LinkGeom::Circle(..))
-                || !points.windows(2).all(|pair| {
-                    let [a, b] = pair else { return false };
-                    plain_distance(&LinkGeom::Line(*a, *b), c).is_some_and(|d| d >= r - tol)
-                }))
-        {
-            // A spun run is open. Keep each fitted arc within the fitting
-            // tolerance of the chords between its section stations.
+        if mode == ChainFit::Spun && matches!(geom, LinkGeom::Circle(..)) {
+            // A short open spun run can have ends closer than the fit tolerance.
             return None;
         }
         Some(geom)
