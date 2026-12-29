@@ -201,6 +201,11 @@ const STRAIGHT_TILT: f64 = 1e-10;
 /// The most [`STRAIGHT_TILT`] allows, in mm, however long the image.
 const STRAIGHT_BOW: f64 = 1e-9;
 
+/// How far a straight image `length` long may lie off its line.
+fn tilt(length: f64) -> f64 {
+    (length * STRAIGHT_TILT).min(STRAIGHT_BOW)
+}
+
 /// Preserve a control spline, or certify its point/line image and complete extent.
 ///
 /// A rank collapse is accepted only within a coordinate-roundoff budget or the tilt of two
@@ -243,13 +248,12 @@ pub fn classify_control(
         let length = points.first().map_or(0.0, |a| {
             points.iter().fold(0.0_f64, |l, p| l.max(distance2(*a, *p)))
         });
-        let tilt = (length * STRAIGHT_TILT).min(STRAIGHT_BOW);
         if let Some([a, b]) = fit_projection::linear_image(
             &points,
             evaluation_degree,
             &knots,
             &weights,
-            (scale * f64::EPSILON * 64.0).max(tilt),
+            (scale * f64::EPSILON * 64.0).max(tilt(length)),
         )? {
             if !representable(&a) || !representable(&b) {
                 return Err(invalid(
@@ -376,7 +380,8 @@ pub fn coalesce_linear(geometry: Vec<Projection>) -> Vec<Projection> {
         return vec![Projection::Point(a)];
     }
     let axis = Vec2::new(delta.x / len, delta.y / len);
-    let tol = points.iter().fold(1.0_f64, |s, p| s.max(length2(*p))) * f64::EPSILON * 128.0;
+    let scale = points.iter().fold(1.0_f64, |s, p| s.max(length2(*p)));
+    let tol = (scale * f64::EPSILON * 128.0).max(tilt(len));
     if points.iter().any(|p| {
         let d = *p - a;
         (axis.x * d.y - axis.y * d.x).abs() > tol
@@ -683,6 +688,37 @@ mod tests {
             assert!(
                 matches!(projected.as_slice(), [Projection::Spline { .. }]),
                 "{length} long, bow {bow}: {projected:?}"
+            );
+        }
+    }
+
+    /// #6022: a full circle of radius 20 whose plane is 1e-11 off square to the sketch's is projected
+    /// in quarters. They are one line as long as the circle is wide, 40, wherever the circle starts.
+    #[test]
+    fn a_circle_seen_edge_on_between_computed_planes_is_one_line() {
+        let source = frame([0., 0., 0.], [1., 0., 0.], [0., 1., 0.]);
+        let target = frame([0., 0., 0.], [1., 0., 0.], [0., 1e-11, 1.]);
+        for start in [0., 0.4, 2.] {
+            let arc = PlanarPiece::Seg(Seg2::Arc {
+                center: Vec2::new(5., 3.),
+                radius: 20.,
+                start,
+                sweep: std::f64::consts::TAU,
+            });
+            let projected = project_arcs(&target, &source, &[arc], 1e9)
+                .unwrap()
+                .unwrap();
+            let [Projection::Line(a, b)] = projected.as_slice() else {
+                panic!("{start}: {projected:?}")
+            };
+            let (left, right) = if a.x < b.x { (a, b) } else { (b, a) };
+            assert!(
+                left.distance(Vec2::new(-15., 0.)) < 1e-8,
+                "{start}: {left:?}"
+            );
+            assert!(
+                right.distance(Vec2::new(25., 0.)) < 1e-8,
+                "{start}: {right:?}"
             );
         }
     }
