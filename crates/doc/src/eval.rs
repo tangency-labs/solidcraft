@@ -2375,7 +2375,7 @@ impl OriginFrames {
         (kept.len() == bodies.len() && kept.iter().zip(bodies).all(|(a, b)| a.same(b))).then(|| frame.clone())
     }
 
-    /// Count one origin resolved from the bodies, kept or not.
+    /// Count one origin resolved from the bodies, kept or not, or one whose face was looked for on them.
     pub(crate) fn note_resolved(&self) {
         self.resolved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2842,8 +2842,8 @@ impl ModelState {
         self.feature_body_names(feature_id).contains(&body_name)
     }
 
-    /// How many joint origins have been resolved from the bodies of this model (and its copies),
-    /// not taken from the frames kept ([`OriginFrames`]).
+    /// How many joint origins have been resolved, or had their face looked for, on the bodies of this
+    /// model (and its copies), not taken from the frames kept ([`OriginFrames`]).
     pub fn origin_resolutions(&self) -> usize {
         self.origin_frames.resolved()
     }

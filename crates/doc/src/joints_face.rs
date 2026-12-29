@@ -124,9 +124,20 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
 }
 
-/// The component of the body that the first face `snap` itself is on is found on, for a side on `component`.
-pub(super) fn owner(doc: &Document, st: &ModelState, component: u64, snap: &Snap) -> Option<u64> {
-    let (Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. }) = snap else { return None };
+/// The component of the body that the first face `side`'s snap itself is on is found on, for a side on
+/// `component`. A frame kept from an earlier solve under the component's own bodies was found on one of them.
+pub(super) fn owner<'a, B: IntoIterator<Item = &'a ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    side: &super::JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<u64> {
+    let (Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. }) = &side.snap else { return None };
+    if super::origin_key(doc, side, bodies_for).is_some_and(|(key, bodies)| matches!(st.origin_frames.get(&key, &bodies), Some(Ok(_)))) {
+        return Some(component);
+    }
+    st.origin_frames.note_resolved();
     Some(doc.model_body_component(named_face(doc, st, component, *pick, face.as_deref()?).ok()?.body))
 }
 

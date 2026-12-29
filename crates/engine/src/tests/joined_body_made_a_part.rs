@@ -188,6 +188,25 @@ fn parts_that_hang_on_each_other_through_a_moved_body_stay_put() {
     }
 }
 
+/// In a design with a body moved to another component, a solve looks for no face again that an earlier one
+/// found on the side's own part.
+#[test]
+fn a_second_solve_with_a_moved_body_looks_for_no_face_again() {
+    let mut s = joined(None, false, false);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "body_name": "Spare", "operation": "new"}));
+    run(&mut s, "component.create", json!({"name": "Goal"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Spare"], "component": "Goal"}));
+    run(&mut s, "joint.solve", json!({}));
+    let looked = s.model.state().origin_resolutions();
+    assert!(looked > 0, "the joint's faces were never looked for");
+    for _ in 0..2 {
+        run(&mut s, "joint.solve", json!({}));
+        assert_eq!(s.model.state().origin_resolutions(), looked, "a face was looked for again");
+    }
+    assert_follows(&s, 10.0, "solved again");
+}
+
 /// `Post` goes into the component `Goal`, which stands 50 mm up and slides along z on `on`.
 fn slide_post(s: &mut Session, on: Value) {
     run(s, "component.create", json!({"name": "Goal", "grounded": false}));

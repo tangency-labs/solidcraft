@@ -61,7 +61,7 @@ fn on_carrier<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     if side.occurrence != 0 && doc.occurrence_of(own).is_none_or(|o| o.id != side.occurrence) {
         return None;
     }
-    let mut component = face::owner(doc, st, own, &side.snap).filter(|owner| *owner != own)?;
+    let mut component = face::owner(doc, st, own, side, bodies_for).filter(|owner| *owner != own)?;
     let mut carrier = None;
     for _ in 0..crate::assembly::MAX_PLACEMENT_DEPTH {
         let Some(o) = doc.occurrence_of(component) else { break };
