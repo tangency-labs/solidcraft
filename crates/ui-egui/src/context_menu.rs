@@ -2703,6 +2703,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     }
     v.push(Item::sep());
     let mut own = vec![cmd(app, "component.create", "New Component").with(json!({ "parent": id }))];
+    if !doc.links.is_empty() && (id == 0 || doc.links.contains_key(&id)) {
+        own.push(cmd(app, "component.relocate", "Relocate Linked Files"));
+    }
     if app.tree.links.get(id).is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
         own.push(cmd(app, "component.update_links", "Update Links").with(json!({"component": id})));
     }

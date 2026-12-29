@@ -1395,6 +1395,7 @@ fn file_scopes_require_separate_read_and_write_approvals() {
         "component.insert_design",
         "component.links",
         "component.relink",
+        "component.relocate",
         "component.replace_with_link",
         "component.update_links",
         "inspect.where_used",
@@ -1738,6 +1739,13 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     let links = host.run_command("component.links", &json!({})).unwrap();
     assert_eq!(links["links"][0]["file"], json!(lib.join("other.sc").to_string_lossy()), "the refused relink changed nothing: {links}");
 
+    std::fs::copy(lib.join("other.sc"), lib.join("moved.sc")).unwrap();
+    let relocation = |path: Value| json!({"links": [{"component": relinked["component"], "previous_path": "grant:lib/other.sc", "path": path}]});
+    let outside = host.run_command("component.relocate", &relocation(json!(root.join("outside.sc"))));
+    assert!(matches!(&outside, Err(HostError::PermissionDenied { .. })), "{outside:?}");
+    let moved = host.run_command("component.relocate", &relocation(json!("grant:lib/moved.sc"))).unwrap();
+    assert_eq!(moved["count"], 1);
+
     host.run_command("component.activate", &json!({"component":0})).unwrap();
     host.run_command("component.create", &json!({"name":"Plate"})).unwrap();
     host.run_command("solid.box", &json!({"length":10,"width":10,"height":5})).unwrap();
@@ -1745,7 +1753,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     assert!(replaced.is_ok(), "a copy is replaced by a link to a granted design: {replaced:?}");
 
     host.groups.clear();
-    for id in ["component.links", "component.update_links", "component.relink", "component.replace_with_link"] {
+    for id in ["component.links", "component.update_links", "component.relink", "component.relocate", "component.replace_with_link"] {
         let refused = host.run_command(id, &json!({"component":"Part","path":"grant:lib/part.sc"}));
         assert!(matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("`file` permission")), "{id}: {refused:?}");
     }

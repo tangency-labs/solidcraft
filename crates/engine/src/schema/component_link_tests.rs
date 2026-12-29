@@ -6,8 +6,8 @@ use solidcraft_doc::DesignLink;
 
 use super::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, ExtractParams, ExtractResult, InsertDesignParams, InsertDesignResult,
-    LinkModeParams, LinksParams, LinksResult, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams,
-    SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
+    LinkModeParams, LinksParams, LinksResult, RelinkParams, RelinkResult, RelocateParams, RelocateResult, ReplaceWithLinkParams,
+    ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -40,6 +40,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<RelocateParams>(), &["links"]);
     assert_keys(
         input_schema_for::<RelinkParams>(),
         &["component", "configuration", "configuration_identity", "flexible", "names", "occurrence", "parameters", "path", "structure"],
@@ -77,6 +78,9 @@ fn strict_keeps_todays_errors() {
         ("component.update_links", json!({"components": []})),
         ("component.update_links", json!({"components": [true]})),
         ("component.update_links", json!({"component": "Nope"})),
+        ("component.relocate", json!({"links": []})),
+        ("component.relocate", json!({"links": [{"component": 1, "path": "part.sc"}]})),
+        ("component.relocate", json!({"links": [{"component": "A", "previous_path": "a.sc", "path": "b.sc"}]})),
         ("component.relink", json!({})),
         ("component.relink", json!({"component": null, "path": "plate.solidcraft"})),
         ("component.relink", json!({"component": [1], "path": "plate.solidcraft"})),
@@ -147,6 +151,15 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"component": 1, "components": [1]}), false),
             (json!({"components": []}), false),
             (json!({"components": [true]}), false),
+        ],
+    );
+    takes(
+        input_schema_for::<RelocateParams>(),
+        &[
+            (json!({"links": [{"component": 1, "previous_path": "a.sc", "path": "b.sc"}]}), true),
+            (json!({"links": []}), false),
+            (json!({"links": [{"component": 1, "path": "b.sc"}]}), false),
+            (json!({"links": [{"component": "A", "previous_path": "a.sc", "path": "b.sc"}]}), false),
         ],
     );
     takes(
@@ -393,6 +406,12 @@ fn link_replies_match_the_output_schema() {
     let moved = run("component.relink", json!({"component": "A", "path": b}));
     assert!(moved["geometry_changed"] == true && moved["joint_errors"] == json!([]), "{moved}");
     matches(output_schema_for::<RelinkResult>(), "component.relink", &moved);
+    let renamed = dir.join("relocated.solidcraft");
+    std::fs::copy(&b, &renamed).unwrap();
+    let file = run("component.links", json!({}))["links"][0]["file"].clone();
+    let relocated = run("component.relocate", json!({"links": [{"component": first["component"], "previous_path": file, "path": renamed}]}));
+    assert_eq!(relocated["count"], 1, "{relocated}");
+    matches(output_schema_for::<RelocateResult>(), "component.relocate", &relocated);
     let broken = run("component.break_link", json!({"component": "A"}));
     assert_eq!(broken["component"], first["component"], "{broken}");
     matches(output_schema_for::<BreakLinkResult>(), "component.break_link", &broken);

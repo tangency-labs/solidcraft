@@ -2917,6 +2917,208 @@ fn assert_variant_length(s: &mut Session, occurrence: u64, length: f64) {
 }
 
 #[test]
+fn relocate_keeps_variants_step_and_placements_in_one_undo_step_and_saves_relative_paths() {
+    let dir = folder("relocate-variants");
+    let moved = dir.join("new");
+    std::fs::create_dir_all(&moved).unwrap();
+    let family = dir.join("family.sc");
+    let step = dir.join("block.step");
+    let assembly = dir.join("assembly.sc");
+    let (_, short, long) = configured_part(&family);
+    step_block(&step, 10);
+    let mut s = Session::default();
+    let a = run(&mut s, "component.insert_design", json!({"path": family, "configuration": short, "reuse": true}));
+    let b = run(&mut s, "component.insert_design", json!({"path": family, "configuration": long, "translate": [50, 0, 0]}));
+    let c = run(&mut s, "component.insert_design", json!({"path": family, "configuration": short, "reuse": true, "translate": [150, 0, 0]}));
+    assert_eq!(a["component"], c["component"]);
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    run(&mut s, "file.save", json!({"path": assembly}));
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    let mut expected = (*before).clone();
+    let mut rows = Vec::new();
+    for (&component, link) in &mut expected.links {
+        let path = moved.join(if link.is_design() { "family.sc" } else { "block.step" });
+        rows.push(json!({"component": component, "previous_path": link.path, "path": path}));
+        link.path = path.to_string_lossy().into_owned();
+    }
+    std::fs::rename(&family, moved.join("family.sc")).unwrap();
+    std::fs::rename(&step, moved.join("block.step")).unwrap();
+    let result = run(&mut s, "component.relocate", json!({"links": rows}));
+    assert_eq!(result["count"], 3, "{result}");
+    assert_eq!(*s.doc, expected, "only the source paths change");
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(*s.doc, expected);
+    run(&mut s, "file.save", json!({}));
+    let disk = solidcraft_io::read_design(&std::fs::read(&assembly).unwrap()).unwrap();
+    assert_eq!(disk.links.len(), 3);
+    for link in disk.links.values() {
+        assert_eq!(link.path, if link.is_design() { "new/family.sc" } else { "new/block.step" });
+    }
+    let mut back = Session::default();
+    assert_eq!(run(&mut back, "doc.open", json!({"path": assembly}))["errors"], 0);
+    let listed = run(&mut back, "component.links", json!({}));
+    assert!(listed["links"].as_array().unwrap().iter().all(|l| l["found"] == true && l["changed"] == false), "{listed}");
+    for (link, length) in [(&a, 25.0), (&b, 30.0), (&c, 25.0)] {
+        assert_variant_length(&mut back, link["occurrence"].as_u64().unwrap(), length);
+    }
+    // Only the new STEP path now supplies the block.
+    step_block(&moved.join("block.step"), 15);
+    let refreshed = run(&mut back, "component.update_links", json!({}));
+    assert_eq!(refreshed["failed"], json!([]), "{refreshed}");
+    assert!(refreshed["updated"].as_array().unwrap().iter().any(|name| name == "block"), "{refreshed}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relocate_checks_again_after_preview_and_rejects_the_entire_batch() {
+    let dir = folder("relocate-mismatch");
+    let moved = dir.join("new");
+    std::fs::create_dir_all(&moved).unwrap();
+    let (a, b) = (dir.join("pin.sc"), dir.join("plate.sc"));
+    part(&a, 10);
+    part(&b, 20);
+    let mut s = Session::default();
+    let first = run(&mut s, "component.insert_design", json!({"path": a}))["component"].as_u64().unwrap();
+    let second = run(&mut s, "component.insert_design", json!({"path": b}))["component"].as_u64().unwrap();
+    let (pin, plate) = (moved.join("pin.sc"), moved.join("plate.sc"));
+    std::fs::rename(&a, &pin).unwrap();
+    std::fs::rename(&b, &plate).unwrap();
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    let preview = s.scratch_for_links();
+    preview.check_link_relocation(second, &before.links[&second].path, &plate.to_string_lossy()).unwrap();
+    let good = json!({"component": first, "previous_path": before.links[&first].path, "path": pin});
+    let wrong = json!({"component": second, "previous_path": before.links[&second].path, "path": plate});
+    // The same name now points to a different plate, after a successful preview.
+    part(&plate, 21);
+    let err = s.execute("component.relocate", &json!({"links": [good, wrong]})).unwrap_err().to_string();
+    assert!(err.contains("plate.sc") && err.contains("do not match"), "{err}");
+    for links in [
+        json!([]),
+        json!([good, good]),
+        json!([good, {"component": second, "previous_path": "stale.sc", "path": plate}]),
+        json!([good, {"component": second, "previous_path": before.links[&second].path, "path": moved.join("missing.sc")}]),
+    ] {
+        assert!(s.execute("component.relocate", &json!({"links": links})).is_err());
+    }
+    assert_eq!(s.doc, before);
+    assert_eq!(s.undo.len(), undo);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relocate_restores_omitted_bodies_and_rolls_back_a_race_during_the_reread() {
+    let dir = folder("relocate-restore");
+    let (a, b, assembly) = (dir.join("part.sc"), dir.join("block.step"), dir.join("host.sc"));
+    part(&a, 30);
+    step_block(&b, 10);
+    let mut host = Session::default();
+    let comp = run(&mut host, "component.insert_design", json!({"path": a}))["component"].as_u64().unwrap();
+    let step = run(&mut host, "file.insert_step", json!({"path": b}))["component"].as_u64().unwrap();
+    run(&mut host, "file.save", json!({"path": assembly, "linked_bodies": false}));
+    let (part_file, step_file) = (dir.join("moved.sc"), dir.join("moved.step"));
+    std::fs::rename(&a, &part_file).unwrap();
+    std::fs::rename(&b, &step_file).unwrap();
+    let mut s = Session::default();
+    assert_eq!(run(&mut s, "doc.open", json!({"path": assembly}))["errors"], 2);
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    let design = json!({"component": comp, "previous_path": before.links[&comp].path, "path": part_file});
+    let block = json!({"component": step, "previous_path": before.links[&step].path, "path": step_file});
+    let old_step = std::fs::read(&step_file).unwrap();
+    let swapped = step_file.clone();
+    let err = super::with_before_settle_reread(
+        move || std::fs::write(swapped, b"changed while restoring").unwrap(),
+        || s.execute("component.relocate", &json!({"links": [design, block]})),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("moved.step"), "{err}");
+    assert_eq!(s.doc, before);
+    assert_eq!(s.undo.len(), undo);
+    std::fs::write(&step_file, old_step).unwrap();
+    let restored = run(&mut s, "component.relocate", json!({"links": [design, block]}));
+    assert_eq!(restored["count"], 2, "{restored}");
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!((volume(&mut s) - (10. * 20. * 30. + 10. * 10. * 10.)).abs() < 1e-5);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    // A different missing file does not stop a repair of just one.
+    run(&mut s, "component.relocate", json!({"links": [design]}));
+    assert!((volume(&mut s) - 6000.0).abs() < 1e-5);
+    assert_eq!(s.doc.links[&step], before.links[&step]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relocate_rejects_an_identical_subassembly_that_reads_a_different_part_at_the_destination() {
+    let dir = folder("relocate-subassembly");
+    let moved = dir.join("new");
+    std::fs::create_dir_all(&moved).unwrap();
+    let leaf = dir.join("part.sc");
+    let unit = dir.join("unit.sc");
+    part(&leaf, 10);
+    let mut sub = Session::default();
+    run(&mut sub, "component.insert_design", json!({"path": leaf}));
+    run(&mut sub, "file.save", json!({"path": unit, "linked_bodies": false}));
+    let mut host = Session::default();
+    let component = run(&mut host, "component.insert_design", json!({"path": unit, "structure": true}))["component"].as_u64().unwrap();
+    let before = host.doc.clone();
+    let undo = host.undo.len();
+    let relocated = moved.join("unit.sc");
+    std::fs::rename(&unit, &relocated).unwrap();
+    let command = json!({"links": [{"component": component, "previous_path": before.links[&component].path, "path": relocated}]});
+    part(&moved.join("part.sc"), 20);
+    assert!(host.execute("component.relocate", &command).is_err());
+    assert_eq!(host.doc, before);
+    assert_eq!(host.undo.len(), undo);
+    std::fs::copy(&leaf, moved.join("part.sc")).unwrap();
+    run(&mut host, "component.relocate", command);
+    assert_eq!(host.doc.links[&component].tree, before.links[&component].tree);
+    assert!((volume(&mut host) - 2000.0).abs() < 1e-5);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relocate_rechecks_relative_cycles_and_refuses_remote_and_unverified_files() {
+    let dir = folder("relocate-cycle");
+    let old = dir.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    let part = old.join("part.sc");
+    let assembly = dir.join("assembly.sc");
+    // The relative reference points back to the open design only in the destination folder.
+    design_linking(&part, &["assembly.sc"]);
+    let mut s = Session::default();
+    let id = run(&mut s, "component.insert_design", json!({"path": part}))["component"].as_u64().unwrap();
+    run(&mut s, "file.save", json!({"path": assembly}));
+    let previous = s.doc.links[&id].path.clone();
+    std::fs::copy(&part, dir.join("part.sc")).unwrap();
+    let err = s.check_link_relocation(id, &previous, "part.sc").unwrap_err();
+    assert!(matches!(&err, crate::EngineError::LinkCycle { .. }), "{err}");
+    for path in [r"\\blocked.example\share\part.sc", r"\\.\pipe\part.sc"] {
+        let calls = solidcraft_io::vfs::file_calls();
+        assert!(s.check_link_relocation(id, &previous, path).is_err());
+        assert_eq!(solidcraft_io::vfs::file_calls(), calls);
+    }
+    assert_eq!(s.doc.links[&id].path, previous);
+    std::fs::copy(&part, old.join("copy.sc")).unwrap();
+    let link = s.doc_mut().links.get_mut(&id).unwrap();
+    link.file_sha256 = None;
+    assert!(s.check_link_relocation(id, &previous, "old/copy.sc").is_err());
+    // A legacy whole-file digest is still valid, even when the old location is now forbidden.
+    let blocked = r"\\blocked.example\share\part.sc";
+    let link = s.doc_mut().links.get_mut(&id).unwrap();
+    link.path = blocked.into();
+    link.file_sha256 = Some(solidcraft_doc::DesignLink::file_digest(&std::fs::read(&part).unwrap()));
+    run(&mut s, "component.relocate", json!({"links": [{"component": id, "previous_path": blocked, "path": "old/copy.sc"}]}));
+    assert_eq!(std::path::Path::new(&s.doc.links[&id].path), old.join("copy.sc"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn linked_configurations_keep_distinct_sizes_through_reuse_updates_and_offline_reopen() {
     let dir = folder("configuration-lifecycle");
     let file = dir.join("family.sc");
