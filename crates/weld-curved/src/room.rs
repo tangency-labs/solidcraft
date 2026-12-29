@@ -261,7 +261,8 @@ pub(crate) fn in_sight(tracer: &Tracer<'_>, span: &[Section], outlines: &[Vec<Ve
 /// its face to two neighbouring points round it, from one section to the next. All of the bead lies in
 /// them but for a dip of at most `slack`; so where every cell has all of a part behind one plane, no
 /// part of it is in the bead, however thin: a sheet between two sections has them on either side.
-/// `None` where the bead bows out further than that between two sections, or its sections do not match.
+/// `None` where the bead bows out further than that between two sections or may, in a shaped end, or its
+/// sections do not match.
 pub(crate) fn cells(tracer: &Tracer<'_>, span: &[Section], slack: f64) -> Option<Vec<Vec<Vec3>>> {
     let steps = (tracer.legs[0].max(tracer.legs[1]) / STEP).ceil().clamp(1.0, 256.0) as usize;
     let rounds: Vec<Vec<Vec3>> = span.iter().map(|s| s.round(tracer, steps)).collect();
@@ -275,6 +276,10 @@ pub(crate) fn cells(tracer: &Tracer<'_>, span: &[Section], slack: f64) -> Option
             continue;
         }
         if a.len() != b.len() || s.face.len() != t.face.len() {
+            return None;
+        }
+        // (a shaped end's legs change along it on a curve of their own, which nothing here bounds)
+        if s.shaped.is_some() || t.shaped.is_some() {
             return None;
         }
         let far = a.iter().zip(b).map(|(p, q)| (*q - *p).len()).fold(0.0, f64::max);

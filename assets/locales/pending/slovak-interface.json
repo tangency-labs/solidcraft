@@ -2795,7 +2795,7 @@
     "ui.weld.notice.joints_lost": "Počet vynechaných chýbajúcich spojov zvaru: {count} ({why}). Zvyšok sa vytvorí. Spoje sa obnovia spolu so súčiastkou.",
     "ui.weld.notice.row_end_gap": "Krajný bod radu je {value} mm od konca hrany, čo je menej ako {passes} mm (1,25 d, {source}).",
     "ui.weld.notice.row_inset": "Body radu sú {value} mm od hrany, čo je menej ako {passes} mm (1,25 d, {source}).",
-    "ui.weld.notice.row_past_joint": "Na spoj dlhý {length} mm sa zmestí {built} z {saved} úsekov. Ostatné by začínali za jeho koncom.",
+    "ui.weld.notice.row_past_joint": "Na spoj {joint} dlhý {length} mm sa zmestí {built} z {saved} úsekov. Ostatné by začínali za jeho koncom.",
     "ui.weld.notice.row_spacing": "Rozstup bodov v rade je {value} mm, čo je menej ako {passes} mm (16 t, {source}).",
     "ui.weld.notice.stack_differs": "Bod {spot} prechádza cez {sheets} ({count}T), bod {first_spot} cez {first} ({first_count}T).",
     "ui.weld.notice.stops_at_gap": "Húsenica sa preruší v medzere spoja (otvor, sedlo alebo výrez). Počet úsekov: {stretches}, celková dĺžka {length} mm.",

@@ -8791,6 +8791,43 @@ fn a_fillet_stops_at_every_opening_of_its_joint_wherever_it_lies_w301() {
     }
 }
 
+/// A fillet along a round hole through the plate that reaches a little under the web's foot stops where
+/// the hole opens its leg and goes on past it: these welds were refused, and designs saved with one lost
+/// it. Webs from -L/2 to L/2 with their face at x, legs z, the hole of radius r at (cx, cy). The hole
+/// takes the leg from cy - h to cy + h, h = sqrt(r^2 - (cx - x - 0.98 z)^2) where the leg is asked:
+/// - r 40, z 4.3: h 21.11, 357.78 of the 400 laid; the leg first lies on the plate 9.6 past where the hole
+///   leaves the joint;
+/// - r 7.88, z 6.08: h 7.77, 20.19 before the hole and 4.27 after it, of 40;
+/// - the same hole 5 nearer the web's end: no room for the leg is left after it, 25.23 before it.
+#[test]
+fn a_fillet_beside_a_hole_that_reaches_a_little_under_the_web_is_built() {
+    use crate::weld_fillet::FilletNotice::{StopsAtGap, StopsAtPartEnd};
+    let cases = [
+        (2.15, 200.0, 4.3, 10.56, [40.0, 40.34, 102.68], 357.78, 2),
+        (4.255, 20.0, 6.08, 9.71, [7.88, 11.553, 7.96], 24.47, 2),
+        (4.255, 20.0, 6.08, 9.71, [7.88, 11.553, 13.0], 25.23, 1),
+    ];
+    for (x, half, z, thick, [r, cx, cy], laid, stretches) in cases {
+        let web = block([-x, -half, 0.0], [x, half, 60.0]);
+        let plate = block([-60.0, -half - 10.0, -thick], [100.0, half + 10.0, 0.0]);
+        let hole = solidcraft_kernel::cylinder([cx, cy, -thick - 1.0].into(), UP.into(), r, thick + 2.0).unwrap();
+        let plate = solidcraft_kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
+        let (wall, top) = ([x, -half + 1.0, 30.0], [80.0, -half + 1.0, 0.0]);
+        let line = vec![face("Web", face_at(&web, [1.0, 0.0, 0.0], wall), wall), face("Base", face_at(&plate, UP, top), top)];
+        let s = saved("fillet", &[("z", z)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+        let what = format!("hole r {r} at y {cy}");
+        let got = build_weld(&s, &[("Web", &web), ("Base", &plate)]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let (volume, want) = (volume_of(&got.bodies), 0.5 * z * z * laid);
+        // (a leg counts as on the plate up to 0.05 past the hole's edge: 0.2 mm along the joint a side)
+        assert!((volume - want).abs() < 0.5 * z * z * 0.4, "{what}: {volume}, not {want}");
+        assert_eq!((got.bodies.len(), got.bodies[0].lumps().unwrap().len()), (1, stretches), "{what}");
+        let over = [x + 0.5, cy, 0.5];
+        assert!(!got.bodies[0].contains(over.into()), "{what}: over the hole");
+        let told = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { length, .. } | StopsAtPartEnd { length, .. }) if (length - laid).abs() < 0.4);
+        assert!(got.notices.iter().any(told), "{what}: {:?}", got.notices);
+    }
+}
+
 /// The block from `lo` to `hi` less the block from `cut_lo` to `cut_hi`.
 fn block_less(lo: [f64; 3], hi: [f64; 3], cut_lo: [f64; 3], cut_hi: [f64; 3]) -> Body {
     solidcraft_kernel::boolean(&block(lo, hi), &block(cut_lo, cut_hi), BoolOp::Cut).unwrap().unwrap()

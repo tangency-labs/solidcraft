@@ -1146,7 +1146,7 @@
     "ui.weld.notice.joints_lost": "Brakuje złączy tej spoiny: {count} – pominięto je ({why}); reszta została zbudowana. Wrócą razem ze swoją częścią.",
     "ui.weld.notice.row_end_gap": "Skrajny punkt rzędu leży {value} mm od końca swojej krawędzi, poniżej {passes} mm (1,25 d, {source}).",
     "ui.weld.notice.row_inset": "Punkty rzędu leżą {value} mm od krawędzi, poniżej {passes} mm (1,25 d, {source}).",
-    "ui.weld.notice.row_past_joint": "Na złączu (o długości {length} mm) mieści się {built} z {saved} odcinków: pozostałe zaczynałyby się za jego końcem.",
+    "ui.weld.notice.row_past_joint": "Na złączu {joint} (o długości {length} mm) mieści się {built} z {saved} odcinków: pozostałe zaczynałyby się za jego końcem.",
     "ui.weld.notice.row_spacing": "Punkty rzędu są oddalone od siebie o {value} mm, poniżej {passes} mm (16 t, {source}).",
     "ui.weld.notice.stack_differs": "Punkt {spot} przechodzi przez {sheets} ({count}T), punkt {first_spot} przez {first} ({first_count}T).",
     "ui.weld.notice.stops_at_gap": "Ścieg kończy się na przerwie w złączu (otwór, podcięcie lub wycięcie): zbudowano odcinki: {stretches}, łącznie {length} mm.",
