@@ -25,6 +25,9 @@ const BOUND_SHARE: f64 = 0.99;
 pub(super) const BESIDE: f64 = 2.0 * TOUCH;
 /// The shortest stretch of a joint a bead is laid on (mm), a straight corner's own least.
 const LEAST: f64 = 0.1;
+/// The cosine of the angle two faces meet at past which the edge between them is an opening's rim, not
+/// a bend's: a slope that falls away more than `TOUCH` over the 2 `LEAST` it is asked at.
+const RIM: f64 = 0.97;
 
 /// The stretches of a straight joint between `ends` (along the unit `along` from `root`) that both
 /// `bodies` lie beside, each across its own way in `ways` ([`stretches`]).
@@ -50,27 +53,30 @@ pub(super) fn ring_runs(bodies: [&Body; 2], ring: &Ring) -> Option<Vec<[f64; 2]>
 /// own) or bends away from it smoothly (a box section's rounded edge under a tube: no opening), or an
 /// edge cannot be read: the kernel's bead then.
 fn stretches(on: [(&Body, Track); 2], ends: Option<[f64; 2]>, least: f64) -> Option<Vec<[f64; 2]>> {
-    let mut cuts = Vec::new();
-    for (body, track) in &on {
-        cuts.extend(crossings(body, track)?);
-    }
-    let pieces = track::pieces(cuts, ends, least);
+    let [a, b] = &on;
+    let cuts = [crossings(a.0, &a.1)?, crossings(b.0, &b.1)?];
+    let pieces = track::pieces(cuts.iter().flatten().map(|&(at, _)| at).collect(), ends, least);
     if pieces.len() < 2 {
         return Some(pieces);
     }
     let mut held = vec![true; pieces.len()];
-    for (body, track) in &on {
+    for ((body, track), cuts) in on.iter().zip(&cuts) {
+        // (round a circle the last piece runs on to the first cut, a turn on)
+        let rim = |t: f64| cuts.iter().any(|&(at, rim)| rim && (at == t || at + std::f64::consts::TAU == t));
         // each piece at its middle, and just in from its ends, where a face that bends away smoothly is
-        // still within `TOUCH` and an opening's side is not
+        // still within `TOUCH`, and so is the side of an opening the line only just runs into (a hole
+        // that reaches a little under a web): there the edge crossed tells them apart
         let places = |&[a, b]: &[f64; 2]| {
             let step = (2.0 * least).min(0.5 * (b - a));
             [0.5 * (a + b), a + step, b - step].map(|t| Vec3::from(track.at(t)))
         };
         let asked: Vec<Vec3> = pieces.iter().flat_map(places).collect();
         let found = body.points_within_faces(&asked, TOUCH).ok().filter(|found| found.len() == asked.len())?;
-        for (held, (found, asked)) in held.iter_mut().zip(found.chunks(3).zip(asked.chunks(3))) {
+        let asked = found.chunks(3).zip(asked.chunks(3));
+        for ((held, &[from, to]), (found, asked)) in held.iter_mut().zip(&pieces).zip(asked) {
             let (&[middle, start, end], Some(&p)) = (found, asked.first()) else { return None };
-            if !middle && (start || end || !matches!(body.classify_point(p), Ok(PointClass::Outside))) {
+            let bends = start && !rim(from) || end && !rim(to);
+            if !middle && (bends || !matches!(body.classify_point(p), Ok(PointClass::Outside))) {
                 return None;
             }
             *held &= middle;
@@ -81,11 +87,11 @@ fn stretches(on: [(&Body, Track); 2], ends: Option<[f64; 2]>, least: f64) -> Opt
 
 /// The places where an edge of `body` lying in the face of `track` crosses it. `None` where an edge has
 /// no curve to read.
-fn crossings(body: &Body, track: &Track) -> Option<Vec<f64>> {
+fn crossings(body: &Body, track: &Track) -> Option<Vec<(f64, bool)>> {
     // (`Body::edge_faces_and_points` runs its lines this close to a curved edge)
     let chord = (body.size() * 1e-3).max(1e-4);
     let mut out = Vec::new();
-    for (e, (_, points)) in body.edge_faces_and_points().iter().enumerate() {
+    for (e, (faces, points)) in body.edge_faces_and_points().iter().enumerate() {
         let points: Vec<[f64; 3]> = points.iter().map(|&p| arr(p)).collect();
         if !track.holds(&points, TOUCH) {
             continue;
@@ -93,10 +99,19 @@ fn crossings(body: &Body, track: &Track) -> Option<Vec<f64>> {
         let straight = matches!(body.edge_curve_kind(e), EdgeCurveKind::Line);
         if track.may_cross(&points, straight, chord) {
             let curve = body.edge_curve(e)?;
-            out.extend(track.crossings(straight, curve.interval(), |t| curve.point(t).map(arr))?);
+            let places = track.crossings(straight, curve.interval(), |t| curve.point(t).map(arr))?;
+            out.extend(places.into_iter().map(|t| (t, is_rim(body, faces, track.at(t)))));
         }
     }
     Some(out)
+}
+
+/// Whether the two `faces` of `body` that meet in an edge at `p` meet at an angle there ([`RIM`]), as a
+/// face and the side of an opening in it do. Not where either has no normal there.
+fn is_rim(body: &Body, faces: &[u32], p: [f64; 3]) -> bool {
+    let normal = |f: u32| body.face_normal_at(f as usize, p.into()).ok().flatten().map(arr);
+    let &[a, b] = faces else { return false };
+    matches!((normal(a), normal(b)), (Some(n), Some(m)) if dot(n, m) < RIM)
 }
 
 /// A ring fillet's section `region` (x up the ring's axis from the flat face, y out from the axis)
