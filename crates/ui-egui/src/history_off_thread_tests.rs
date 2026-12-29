@@ -863,12 +863,17 @@ fn an_agent_continuous_frame_member_reuses_the_worker_result() {
 fn a_persons_edit_meanwhile_goes_first_and_the_agents_lands_after() {
     let (mut h, tx) = agent_harness();
     let features = h.app.session.doc.features.len();
+    let asked_at = h.app.session.design_revision();
     let hole = ask(&tx, "engine.execute", second_hole());
     h.frames(1);
     assert!(h.app.agent_computing().is_some());
     h.app.run("solid.box", json!({"corner": [40, 5, 10], "length": 5, "width": 5, "height": 5, "operation": "join"})).unwrap();
+    let theirs = h.app.session.design_revision();
     let r = reply_to(&mut h, &hole);
     assert_eq!(r["ok"], true, "{r}");
+    // The reply says it ran on the design with the person's edit in it (#41617).
+    assert!(theirs > asked_at);
+    assert_eq!(r["revisions"], json!({"before": theirs, "after": h.app.session.design_revision()}), "{r}");
     assert_eq!(h.app.session.doc.features.len(), features + 2, "both kept");
     // Undo takes the agent's hole first: it came last.
     h.app.run("edit.undo", json!({})).unwrap();
@@ -1683,6 +1688,10 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
             let want = 60.0 * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0;
             assert!((v - want).abs() < 1.0, "batch {batch}: the design at the checkpoint: {v}");
             comparable(&mut r);
+            // Their numbers differ from one run to the next: whether the design changed.
+            if let Some(revisions) = r.get("revisions").cloned() {
+                r["revisions"] = json!(revisions["after"] != revisions["before"]);
+            }
             seen.push((r, h.app.session.doc.clone(), h.app.session.undo.len()));
         }
         let ((beside, doc, history), (here, twin, twin_history)) = (&seen[0], &seen[1]);
@@ -3034,6 +3043,149 @@ fn an_agent_request_waiting_its_turn_is_a_row_the_x_cancels() {
     assert!(agent_rows(&mut h).is_empty());
 }
 
+/// An agent's change to the design it names in `document`, or to the one in front when it names none,
+/// lands there, also when the person opens a file while it computes: it waits for the file, which
+/// then has its own tab in front. It changed the design just opened (#42338). With its design closed
+/// meanwhile it is refused, and no other design changes.
+#[test]
+fn an_agents_change_stays_in_its_design_when_a_file_opens_meanwhile() {
+    for case in 0..8 {
+        let (batch, closed, names_it) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        let opened = h.dir.join("opened.sc");
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        let named = h.app.session.document_id.clone();
+        let features = h.app.session.doc.features.len();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.document_id, named);
+        let mut request = if batch { json!({"commands": [second_hole(), boss_step()]}) } else { second_hole() };
+        if names_it {
+            request["document"] = json!(named);
+        }
+        let reply = ask(&tx, if batch { "engine.batch" } else { "engine.execute" }, request);
+        h.frames(1);
+        assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        h.app.wait_control_job_for_test();
+        let ctx = h.ctx.clone();
+        h.app.poll_control_jobs(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "computed, it waits for the file");
+        if closed {
+            crate::documents::close(&mut h.app, 0, true);
+            assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        }
+        let reply = reply_to(&mut h, &reply);
+        for _ in 0..500 {
+            if !h.app.file_load.busy() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        until_settled(&mut h);
+        let designs: Vec<_> = crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect();
+        // Closing the design the file was opened from can end that open.
+        assert!(if closed { !designs.is_empty() } else { designs.len() == 3 }, "{designs:?}: {reply}");
+        for (id, now) in &designs {
+            let want = if *id == named { features + 1 + usize::from(batch) } else { 1 };
+            assert_eq!(*now, want, "batch {batch}, names it {names_it}, {id} (its design {named}, beside {beside}): {reply}");
+        }
+        assert_eq!(reply["ok"] == true, !closed, "{reply}");
+        if closed {
+            assert!(reply["error"].as_str().unwrap().contains(&named), "it names the design: {reply}");
+        }
+    }
+}
+
+/// An agent's change waits for a file, and the design it names is closed before it runs: it is
+/// refused, also when another open design has the title it gave by then, or its id for a title
+/// (#42338).
+#[test]
+fn an_agents_change_that_waits_never_goes_by_a_title_to_another_design() {
+    for by_title in [true, false] {
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        h.app.preferences.names_from_file = false;
+        let opened = h.dir.join("opened.sc");
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = "Bracket".into();
+        until_settled(&mut h);
+        let named = if by_title { "Bracket".to_owned() } else { h.app.session.document_id.clone() };
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        let mut request = second_hole();
+        request["document"] = json!(named);
+        let (req, reply) = crate::ControlRequest::new("engine.execute", request);
+        tx.send(req).unwrap();
+        let ctx = h.ctx.clone();
+        h.app.drain_control(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "it waits for the file");
+        let slot = h.app.docs.background_mut().next().unwrap();
+        std::sync::Arc::make_mut(&mut slot.session.doc).name = named.clone();
+        crate::documents::close(&mut h.app, 0, true);
+        assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        let reply = reply_to(&mut h, &reply);
+        until_settled(&mut h);
+        assert_eq!(reply["ok"], false, "by title {by_title}: {reply}");
+        assert!(reply["error"].as_str().unwrap().contains("nothing was applied"), "{reply}");
+        for s in crate::documents::open_sessions(&h.app) {
+            assert_eq!(s.doc.features.len(), 1, "by title {by_title}, {}: {reply}", s.document_id);
+        }
+    }
+}
+
+/// An agent's change that names no design is refused when the person turns to another design and opens
+/// a file while it computes: neither of those two changes, nor the one it was computed for (#42338).
+#[test]
+fn an_agents_unnamed_change_is_refused_after_a_turn_and_an_opened_file() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.file_operations_wait = true;
+    let opened = h.dir.join("opened.sc");
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+    other.execute("file.save", &json!({"path": opened})).unwrap();
+    h.app.run("file.new", json!({"new_tab": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    until_settled(&mut h);
+    let designs = |h: &Harness| -> Vec<(String, usize)> {
+        crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect()
+    };
+    let before = designs(&h);
+    let reply = ask(&tx, "engine.execute", second_hole());
+    h.frames(1);
+    assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+    crate::documents::switch(&mut h.app, 1);
+    crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+    assert!(h.app.file_load_holds(), "the file is opening");
+    h.app.wait_control_job_for_test();
+    let ctx = h.ctx.clone();
+    h.app.poll_control_jobs(&ctx);
+    let reply = reply_to(&mut h, &reply);
+    until_settled(&mut h);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("nothing was applied"), "{reply}");
+    let after = designs(&h);
+    for design in &before {
+        assert!(after.contains(design), "{design:?} is as it was: {after:?} {reply}");
+    }
+    assert!(after.iter().all(|(id, n)| before.iter().any(|(b, _)| b == id) || *n == 1), "nor did the file's design change: {after:?}");
+}
+
 /// A batch waiting its turn is one row named for its commands ("Batch: Box, Cylinder"), and a
 /// command named the way an MCP client names it reads as its label, in the panel and in the echo
 /// the status line and the undo toast follow: never an id with `mcp` in it.
@@ -3670,6 +3822,77 @@ fn an_interference_check_of_a_motion_study_is_read_on_a_copy() {
     assert_eq!((&hits[0]["a"], &hits[0]["first_step"]), (&json!("A:1"), &json!(11.0)), "{r}");
 }
 
+/// Sweeps (unless `apply: true`), joint limit searches, motion plots and cable route checks only
+/// read the design, so they answer on a copy even with `agent_off_thread` off, matching the window
+/// thread and leaving the design and undo stack untouched.
+#[test]
+fn motion_sweeps_limits_plots_and_route_checks_are_read_on_a_copy() {
+    fn untimed(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(o) => {
+                serde_json::Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
+            }
+            serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(untimed).collect()),
+            _ => v.clone(),
+        }
+    }
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("A", 0), ("B", 20)] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence": "A:1", "grounded": true})).unwrap();
+    h.app.run("joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"})).unwrap();
+    h.app.run("joint.drive", json!({"joint": "Rail", "value": 10})).unwrap();
+    h.app.run("motion.study", json!({"name": "Push", "steps": 15, "keys": [{"joint": "Rail", "points": [[0, 10], [15, -5]]}]})).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+
+    let readings = [
+        ("joint.sweep", json!({"joint": "Rail", "from": 10, "to": -5, "step": 1})),
+        ("joint.sweep", json!({"joint": "Rail", "from": 10, "to": -5, "step": 1, "apply": false})),
+        ("joint.find_limits", json!({"joint": "Rail", "step": 1})),
+        ("motion.plot", json!({"study": "Push"})),
+        (
+            "route.check",
+            json!({"anchors": [{"occurrence": "A:1", "point": [10, 5, 5]}, {"occurrence": "B:1", "point": [20, 5, 5]}], "study": "Push", "samples": 4}),
+        ),
+    ];
+    for (id, params) in readings {
+        let here = h.app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let (req, reply) = crate::ControlRequest::new("engine.execute", json!({"command": id, "params": params}));
+        assert!(crate::control_job::copy_read_for(&h.app.session, &req).is_some(), "{id} is read on a copy");
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App).is_none(), "{id} left the window thread");
+        assert_eq!(h.app.control_answering.len(), 1, "{id} computing on a copy off the window thread");
+        let mut beside = None;
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            beside = reply.try_recv().ok();
+            if beside.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let beside = beside.unwrap_or_else(|| panic!("{id} answered"));
+        assert_eq!(beside["ok"], true, "{id}: {beside}");
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{id}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "{id} left the design as it was");
+        assert_eq!(history, h.app.session.undo.len(), "{id}");
+    }
+
+    let (applied, _reply) = crate::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "joint.sweep", "params": {"joint": "Rail", "from": 10, "to": -5, "step": 1, "apply": true}}),
+    );
+    assert!(crate::control_job::copy_read_for(&h.app.session, &applied).is_none(), "applying a joint sweep changes the design: it runs here");
+}
+
 /// #20484: `drawing.view.snapshot`, an automatic drawing's `drawing.scene`, and `drawing.export`
 /// run on a copy off the window thread so large-assembly hidden-line projection does not block the
 /// control channel; `ui.*` answers meanwhile and the replies match running on the window thread.
@@ -3828,7 +4051,7 @@ fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
 /// their relative paths, both picked in the Browser, and the two linked components. Every
 /// command computes off the window thread.
 fn two_linked_plates(tag: &str) -> (Harness, [u64; 2], std::path::PathBuf) {
-    let folder = std::env::temp_dir().join(format!("solidcraft-break-link-{tag}-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("solidcraft-break-links-off-thread-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(folder.join("parts")).unwrap();
     let mut h = Harness::new();

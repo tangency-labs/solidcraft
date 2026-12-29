@@ -185,7 +185,8 @@ use crate::math::{max2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQR
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::query::r#loop::{
-    contains_uv_point_with_topology, FaceLoopIndex, UvContainment, WalkExclusion,
+    contains_uv_point_with_topology, FaceLoopIndex, FaceWalkIndex, NearWalk, UvContainment,
+    WalkExclusion,
 };
 use crate::surface::surface::p1::{
     get_surface_cache_with_face, get_trim_surface_cache, make_surface_cache, make_trim_srf_cache,
@@ -201,7 +202,8 @@ use crate::topology::loopuse;
 use crate::topology::loopuse::QueryTopology;
 use crate::topology::proto_topology::{ProtoTopologyManager, ProtoVertex};
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId, VertexId, VertexuseId,
+    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, LoopId, LoopuseId, VertexId,
+    VertexuseId,
 };
 
 const OP_CLASSIFY: &str = "query::face::p2::point_classify";
@@ -989,6 +991,7 @@ pub fn point_classify(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1021,7 +1024,91 @@ pub fn point_classify_prepared(
         None,
         None,
         None,
+        None,
     )
+}
+
+/// [`point_classify_prepared`] with the face's `index` ([`point_classify_by_index`]).
+///
+/// # Errors
+///
+/// Those of [`point_classify_prepared`].
+pub(crate) fn point_classify_prepared_by_index(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    uv: Point2,
+    pc: &mut PointClassification<EntityRef>,
+    opts: PointClassifyOptions<'_>,
+    index: Option<&FaceClassifyIndex>,
+) -> Result<()> {
+    point_classify_with_topology(
+        k,
+        &mut QueryTopology::Prepared(b),
+        f,
+        uv,
+        pc,
+        opts,
+        None,
+        None,
+        None,
+        index,
+    )
+}
+
+/// Which of two faces each point of `uvs` lies in, worked out beside each other
+/// ([`crate::beside::work_beside`]): 1 for inside the first, 2 for inside the second and not the
+/// first, 0 for neither, as `ClassifyParamOnFaces` asks them in turn, by the faces' `indices`
+/// where they have one. The B-rep is only read. `None` where the caller classifies the points
+/// itself: where nothing is worked out beside, or where a point fails, as one that needs a trim
+/// made does. A repair on one point can affect how a later one is classified, so the caller
+/// then takes all of them, in order.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`] for a cancelled kernel.
+pub(crate) fn points_on_faces_beside(
+    k: &Kernel,
+    b: &Brep,
+    faces: [FaceId; 2],
+    uvs: &[Point2],
+    tolerance: f64,
+    indices: [Option<&FaceClassifyIndex>; 2],
+) -> Result<Option<Vec<i32>>> {
+    let ([first, second], [first_index, second_index]) = (faces, indices);
+    let classified = crate::beside::work_beside(k, uvs.len(), |wk, i| -> Result<i32> {
+        let &uv = uvs
+            .get(i)
+            .ok_or_else(|| SolidError::invalid_input(OP_CLASSIFY, "missing split point"))?;
+        wk.work_counters.add_split_face_classification();
+        for (face, side, index) in [(first, 1, first_index), (second, 2, second_index)] {
+            let mut pc = PointClassification::new(tolerance);
+            let options = PointClassifyOptions {
+                src_zone_tol_3d: tolerance,
+                do_boundary_intersections: true,
+                use_uv_classification: true,
+                ..PointClassifyOptions::default()
+            };
+            point_classify_prepared_by_index(wk, b, face, uv, &mut pc, options, index)?;
+            if pc.point_class() == PointClassType::Face {
+                return Ok(side);
+            }
+        }
+        Ok(0)
+    });
+    let Some(classified) = classified else {
+        return Ok(None);
+    };
+    if classified.iter().any(|(side, _)| side.is_err()) {
+        k.check_cancelled("classify split points")?;
+        return Ok(None);
+    }
+    let mut sides = Vec::with_capacity(uvs.len());
+    for (side, counted) in classified {
+        k.work_counters.add_counted(&counted);
+        sides.push(side?);
+    }
+    Ok(Some(sides))
 }
 
 pub(crate) fn point_classify_requested(
@@ -1043,6 +1130,7 @@ pub(crate) fn point_classify_requested(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1055,7 +1143,7 @@ pub(crate) fn point_classify_live(
     opts: PointClassifyOptions<'_>,
     cache: Option<&SurfaceCache<crate::topology::brep_cache::CacheObject>>,
 ) -> Result<()> {
-    point_classify_live_cached(k, b, f, uv, pc, opts, cache, None)
+    point_classify_live_cached(k, b, f, uv, pc, opts, cache, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1068,6 +1156,7 @@ pub(crate) fn point_classify_live_cached(
     opts: PointClassifyOptions<'_>,
     cache: Option<&SurfaceCache<crate::topology::brep_cache::CacheObject>>,
     point_cache: Option<&FacePointCache>,
+    index: Option<&FaceClassifyIndex>,
 ) -> Result<()> {
     let (vtx_idx, loop_idx) = match point_cache {
         Some(c) => (Some(&c.vertex_index), Some(&c.loop_index)),
@@ -1083,6 +1172,7 @@ pub(crate) fn point_classify_live_cached(
         cache,
         vtx_idx,
         loop_idx,
+        index,
     )
 }
 
@@ -1124,6 +1214,7 @@ pub(crate) struct FaceVertexIndex {
     tail_points: Vec<Point3>,
     max_vertex_tol: f64,
     all_tols_finite: bool,
+    faceuse: Option<FaceuseId>,
     stamps: FaceTopologyStamps,
 }
 
@@ -1134,7 +1225,12 @@ impl FaceVertexIndex {
     /// The index of face `f`'s vertices; `None` when they cannot be listed (the
     /// classification then lists them itself, and fails as it would).
     pub(crate) fn new(b: &Brep, f: FaceId) -> Option<Self> {
-        let vertices = face_vertices(b, f, false, None).ok()?;
+        Self::of_loops(b, f, false)
+    }
+
+    /// [`FaceVertexIndex::new`] of all loops, or of the outer loop alone.
+    fn of_loops(b: &Brep, f: FaceId, outer_only: bool) -> Option<Self> {
+        let vertices = face_vertices(b, f, outer_only, None).ok()?;
         let mut points = Vec::new();
         let mut max_vertex_tol = 0.0_f64;
         let mut all_tols_finite = true;
@@ -1158,15 +1254,19 @@ impl FaceVertexIndex {
             tail_points: Vec::new(),
             max_vertex_tol,
             all_tols_finite,
+            faceuse: b.face(f).ok()?.faceuse,
             stamps: b.face_topology_stamps(),
         })
     }
 
-    /// Whether the B-rep's face/loop/edge/vertex arenas are untouched since this index
-    /// was built or last synced.
+    /// Whether the B-rep's loop/edge/vertex arenas are untouched since this index was built
+    /// or last synced, and the face still has the face use the vertices were listed from. A
+    /// write to face records alone (a surface's owner cleared for a classification and put
+    /// back) moves no vertex of the face.
     #[must_use]
     pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
-        self.stamps.matches_all(b)
+        self.stamps.matches_boundary(b)
+            && b.face(self.face).is_ok_and(|f| f.faceuse == self.faceuse)
     }
 
     /// Advances the cached write stamps after caller-verified edits that left this face's
@@ -1285,13 +1385,28 @@ impl FacePointCache {
         }))
     }
 
+    /// The face it was built for.
+    #[must_use]
+    pub(crate) const fn face(&self) -> FaceId {
+        self.face
+    }
+
     #[must_use]
     pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
         self.vertex_index.is_fresh(b) && self.loop_index.is_fresh(b)
     }
 
+    /// Whether the coordinates checked when this cache was built are the face's still: nothing
+    /// of the B-rep's faces, loops, edges and vertices was written since.
     #[must_use]
     pub(crate) fn coords_verified_fresh(&self, b: &Brep) -> bool {
+        self.coords_ok && self.vertex_index.stamps.matches_all(b)
+    }
+
+    /// [`Self::coords_verified_fresh`] for the face's vertices and edges alone: its surface is
+    /// to be checked again, since face records may have been written.
+    #[must_use]
+    pub(crate) fn boundary_coords_verified(&self, b: &Brep) -> bool {
         self.coords_ok && self.is_fresh(b)
     }
 
@@ -1395,6 +1510,61 @@ pub(crate) fn point_classify_indexed(
         None,
         vertex_index,
         None,
+        None,
+    )
+}
+
+/// The vertices and the loops' edge uses of one face with box searches over them, for a run
+/// of point classifications of the face between which its topology and geometry stay as they
+/// are ([`FaceVertexIndex`], [`FaceWalkIndex`]). Not upstream: a boolean that splits a face
+/// along a detailed outline classifies every crossing left on it at every split, each of
+/// them over every vertex and edge use of the face.
+pub struct FaceClassifyIndex {
+    vertices: FaceVertexIndex,
+    walk: FaceWalkIndex,
+}
+
+impl FaceClassifyIndex {
+    /// The index of face `f` by all its loops, or by its outer loop alone (`outer_only`: for
+    /// classifications with `tgt_loops_only` and no loops named). `None` where one cannot be
+    /// kept ([`FaceWalkIndex::new`]); each point is then classified without.
+    pub(crate) fn new(k: &Kernel, b: &Brep, f: FaceId, outer_only: bool) -> Option<Self> {
+        if !k.memoize_curve_caches {
+            return None;
+        }
+        Some(Self {
+            walk: FaceWalkIndex::new(k, b, f, outer_only)?,
+            vertices: FaceVertexIndex::of_loops(b, f, outer_only)?,
+        })
+    }
+}
+
+/// [`point_classify`] with the face's `index`: the same classification, looking only at the vertices and edge uses near the point.
+///
+/// # Errors
+///
+/// Those of [`point_classify`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_classify_by_index(
+    k: &Kernel,
+    b: crate::topology::BrepEdit<'_>,
+    f: FaceId,
+    uv: Point2,
+    pc: &mut PointClassification<EntityRef>,
+    opts: PointClassifyOptions<'_>,
+    index: Option<&FaceClassifyIndex>,
+) -> Result<()> {
+    point_classify_with_topology(
+        k,
+        &mut QueryTopology::Mutable(b),
+        f,
+        uv,
+        pc,
+        opts,
+        None,
+        None,
+        None,
+        index,
     )
 }
 
@@ -1515,6 +1685,7 @@ fn point_classify_with_topology(
     prepared_cache: Option<&SurfaceCache<crate::topology::brep_cache::CacheObject>>,
     vertex_index: Option<&FaceVertexIndex>,
     loop_index: Option<&FaceLoopIndex>,
+    index: Option<&FaceClassifyIndex>,
 ) -> Result<()> {
     let PointClassifyOptions {
         tgt_loops_only,
@@ -1652,15 +1823,37 @@ fn point_classify_with_topology(
     let surf_pt = ignored(surface.evaluate_1st_derivatives(k, uv, false, false))?
         .map_or(Vec3::UNDEF, |(p, _, _)| p);
 
+    // the caller's index, when it is of the loops asked for
+    let index = index.filter(|index| {
+        tgt_loops.is_none_or(<[LoopId]>::is_empty) && index.walk.holds(f, tgt_loops_only)
+    });
+    // (not upstream) else the one kept with the outline of a face with many edges
+    let outline = if index.is_none()
+        && vertex_index.is_none()
+        && tgt_loops.is_none_or(<[LoopId]>::is_empty)
+    {
+        super::outline_memo::outline(k, b, f)
+    } else {
+        None
+    };
+    let index = index.or_else(|| outline.as_ref()?.by_loops(k, b, tgt_loops_only));
+
     {
         // begin Scope for TargetPoint/Vertex intersection
         // (#431) with a fresh index of this face's vertices (validated via Brep stamps),
         // every vertex within max(face_tol, max_vertex_tol, pc.tol) of surf_pt is returned
         // in `face_vertices` order (non-finite tolerances or query coords fall back to all
         // indexed vertices), so a miss requires no full linear fallback scan.
-        let index =
+        // (the vertices of the caller's own index of the face, and those of a kept outline,
+        // are of the face as it is; an outline without an index, for want of a trim, still
+        // has the vertices)
+        let own_vertices = index.map(|index| &index.vertices).or_else(|| {
+            let outline = outline.as_ref().filter(|_| !tgt_loops_only)?;
+            Some(outline.vertex_index())
+        });
+        let vertex_index =
             vertex_index.filter(|index| !tgt_loops_only && index.face == f && index.is_fresh(b));
-        let verts = match index {
+        let verts = match own_vertices.or(vertex_index) {
             Some(index) => {
                 if index.buckets.is_empty() && index.tail_vertices.is_empty() {
                     Vec::new()
@@ -1706,6 +1899,17 @@ fn point_classify_with_topology(
     let mut type_outer = PointContainment::Unknown;
     let mut checked_outer_loop = false;
 
+    // (not upstream) what is needed to leave out walks or edge uses at this point
+    let exclusion = if (!tgt_loops_only || index.is_some()) && k.memoize_curve_caches {
+        WalkExclusion::at(k, b, f, surface, uv)
+    } else {
+        None
+    };
+    // with the caller's index: every loop with the edge uses its walk has to look at
+    let indexed = index
+        .zip(exclusion.as_ref())
+        .map(|(index, at)| (index.walk.outer(), index.walk.near(at)));
+
     // Get tolerance
     let tol_3d = max2(face_tolerance, pc.tolerance());
 
@@ -1714,13 +1918,9 @@ fn point_classify_with_topology(
     // whose walk provably answers neither, without failing or editing the B-rep, is not
     // walked (`WalkExclusion`): the same answer, where every inner loop was walked for
     // every point (each hole of a plate placed into it walking every hole placed before)
-    let exclusion = if !tgt_loops_only && k.memoize_curve_caches {
-        WalkExclusion::at(k, b, f, surface, uv)
-    } else {
-        None
-    };
+    let exclusion = exclusion.filter(|_| !tgt_loops_only);
 
-    let indexed_loops = if !tgt_loops_only && k.memoize_curve_caches {
+    let indexed_loops = if !tgt_loops_only && indexed.is_none() && k.memoize_curve_caches {
         loop_index.filter(|idx| idx.face() == f && idx.is_fresh(b) && idx.outer_is_first())
     } else {
         None
@@ -1733,7 +1933,7 @@ fn point_classify_with_topology(
                 on_edge,
                 edge_param,
                 ..
-            } = contains_uv_point_with_topology(k, b, outer, Some(surface), uv, tol_3d)?;
+            } = contains_uv_point_with_topology(k, b, outer, Some(surface), uv, tol_3d, None)?;
             type_outer = containment;
             checked_outer_loop = true;
 
@@ -1755,7 +1955,7 @@ fn point_classify_with_topology(
                         on_edge,
                         edge_param,
                         ..
-                    } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d)?;
+                    } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d, None)?;
                     type_inner = containment;
                     if type_inner == PointContainment::Inside {
                         return Ok(());
@@ -1790,7 +1990,7 @@ fn point_classify_with_topology(
                         on_edge,
                         edge_param,
                         ..
-                    } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d)?;
+                    } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d, None)?;
                     type_inner = containment;
                     if type_inner == PointContainment::Inside {
                         return Ok(());
@@ -1801,8 +2001,15 @@ fn point_classify_with_topology(
             }
         }
     } else {
-        let outer_loop = fp2::outer_loops(b, f)?.first().copied();
-        let loops = fp2::loops(b, f, tgt_loops_only, tgt_loops)?;
+        let (outer_loop, loops) = if let Some((outer, near)) = indexed {
+            let loops = near.into_iter();
+            let loops: Vec<_> = loops.map(|(l, eus, near)| (l, Some((eus, near)))).collect();
+            (outer, loops)
+        } else {
+            let outer = fp2::outer_loops(b, f)?.first().copied();
+            let loops = fp2::loops(b, f, tgt_loops_only, tgt_loops)?;
+            (outer, loops.into_iter().map(|l| (l, None)).collect())
+        };
 
         // no work - no loops to check
         if loops.is_empty() {
@@ -1810,11 +2017,23 @@ fn point_classify_with_topology(
         }
 
         // For every loop: check containment
-        for l in loops {
+        for (l, near) in loops {
             let is_outer = Some(l) == outer_loop;
-            if !is_outer && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
+            // (not upstream) outside a loop the index gives no edge use of (`FaceWalkIndex`)
+            if near.as_ref().is_some_and(|(_, near)| near.is_empty()) {
+                if is_outer {
+                    return Ok(()); // outside the outer loop - outside the face
+                }
+                type_inner = PointContainment::Outside;
+                continue;
+            }
+            // (a long loop with a kept index is not listed again: the few edge uses near the
+            // point are walked as fast)
+            let is_short = near.as_ref().is_none_or(|(eus, _)| eus.len() < 32);
+            if !is_outer && is_short && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
                 continue; // neither in nor on this InnerLoop
             }
+            let near = near.as_ref().map(|(eus, near)| NearWalk::new(eus, near));
 
             // check TargetPoint containment
             let UvContainment {
@@ -1822,7 +2041,7 @@ fn point_classify_with_topology(
                 on_edge,
                 edge_param,
                 ..
-            } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d)?;
+            } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d, near)?;
             // when checking an outerloop
             if is_outer {
                 type_outer = containment;
@@ -2127,7 +2346,9 @@ const BOUNDARY_MAX_COORD: f64 = 1.0e140;
 ///
 /// Validated against [`FaceTopologyStamps::matches_boundary`] so `clear_surface_owner` /
 /// `restore_surface_owner` writes to `faces` do not invalidate it while any vertex, edge,
-/// trim, gap, or loop mutation immediately triggers a clean rebuild.
+/// trim, or loop mutation, and a gap written over another, immediately triggers a clean
+/// rebuild. A gap filled into an empty cache leaves it good (#36542): a use whose gap is not
+/// known is a candidate of every curve until [`Self::drop_known_gaps`] finds it filled.
 pub(crate) struct FaceBoundaryIndex {
     face: FaceId,
     stamps: FaceTopologyStamps,
@@ -2153,6 +2374,42 @@ pub(crate) enum FaceBoundaryCacheEntry {
     TooSmall(FaceTopologyStamps),
     /// Built 3D boundary spatial index ready for `O(log N + hits)` queries.
     Indexed(Box<FaceBoundaryIndex>),
+}
+
+/// Whether vertex `v`'s gap to `face` is still to be measured, by whichever curve meets it.
+///
+/// # Errors
+///
+/// Dangling ids.
+fn vertex_needs_gap(b: &Brep, v: VertexId, face: FaceId) -> Result<bool> {
+    let Some(vu) = crate::topology::vertex::vertexuse_of_face(b, v, Some(face))? else {
+        return Ok(true);
+    };
+    Ok(crate::topology::vertexuse::has_vertex_face_gap(b, vu)?
+        && !b.vertexuse(vu)?.vertex_face_gap.is_init())
+}
+
+/// Whether edge `e`'s largest gap to `face` is still to be measured, or is so wide against the
+/// edge's tolerance that the edge reaches past its box.
+///
+/// # Errors
+///
+/// Dangling ids.
+fn edge_needs_gap(b: &Brep, e: EdgeId, face: FaceId) -> Result<bool> {
+    let tol = b.edge(e)?.tolerance;
+    Ok(
+        match crate::topology::edge::edgeuse_of_face(b, e, Some(face))? {
+            Some(eu) if eu1::has_edge_face_gap(b, eu)? => {
+                let g = b.edgeuse(eu)?.max_edge_face_gap;
+                !g.is_init()
+                    || !g.gap_3d.is_finite()
+                    || g.gap_3d < 0.0
+                    || !tol.is_finite()
+                    || g.gap_3d * 1.1 > tol
+            }
+            _ => false,
+        },
+    )
 }
 
 impl FaceBoundaryIndex {
@@ -2198,6 +2455,7 @@ impl FaceBoundaryIndex {
         {
             return Ok(None);
         }
+        k.work_counters.add_face_boundary_search();
 
         let mut vtx_boxes = Vec::new();
         let mut vtx_uncached_gaps = Vec::new();
@@ -2226,18 +2484,8 @@ impl FaceBoundaryIndex {
                 None
             };
             vtx_boxes.push(box_opt);
-            if track_big_gaps {
-                let needs_gap = match crate::topology::vertex::vertexuse_of_face(b, v, Some(face))?
-                {
-                    Some(vu) => {
-                        crate::topology::vertexuse::has_vertex_face_gap(b, vu)?
-                            && !b.vertexuse(vu)?.vertex_face_gap.is_init()
-                    }
-                    None => true,
-                };
-                if needs_gap {
-                    vtx_uncached_gaps.push(ord);
-                }
+            if track_big_gaps && vertex_needs_gap(b, v, face)? {
+                vtx_uncached_gaps.push(ord);
             }
         }
         let vtx_index = SpatialIndex::new(vtx_boxes);
@@ -2291,21 +2539,8 @@ impl FaceBoundaryIndex {
                 None
             };
             edge_boxes.push(box_opt);
-            if track_big_gaps {
-                let needs_gap = match crate::topology::edge::edgeuse_of_face(b, e, Some(face))? {
-                    Some(eu) if eu1::has_edge_face_gap(b, eu)? => {
-                        let g = b.edgeuse(eu)?.max_edge_face_gap;
-                        !g.is_init()
-                            || !g.gap_3d.is_finite()
-                            || g.gap_3d < 0.0
-                            || !tol.is_finite()
-                            || g.gap_3d * 1.1 > tol
-                    }
-                    _ => false,
-                };
-                if needs_gap {
-                    edge_uncached_gaps.push(ord);
-                }
+            if track_big_gaps && edge_needs_gap(b, e, face)? {
+                edge_uncached_gaps.push(ord);
             }
         }
         let edge_index = SpatialIndex::new(edge_boxes);
@@ -2329,6 +2564,34 @@ impl FaceBoundaryIndex {
     #[must_use]
     pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
         self.stamps.matches_boundary(b)
+    }
+
+    /// Leaves out of every curve's candidates the vertices and edges whose gap to the face an
+    /// earlier curve filled in since (#36542): the first curve on a face measures them all, and
+    /// each later one meets those near it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`vertex_needs_gap`] and [`edge_needs_gap`].
+    fn drop_known_gaps(&mut self, b: &Brep) -> Result<()> {
+        let mut unknown = Vec::new();
+        for &ord in &self.vtx_uncached_gaps {
+            if let Some(&v) = self.vertices.get(ord) {
+                if vertex_needs_gap(b, v, self.face)? {
+                    unknown.push(ord);
+                }
+            }
+        }
+        self.vtx_uncached_gaps = core::mem::take(&mut unknown);
+        for &ord in &self.edge_uncached_gaps {
+            if let Some(&e) = self.edges.get(ord) {
+                if edge_needs_gap(b, e, self.face)? {
+                    unknown.push(ord);
+                }
+            }
+        }
+        self.edge_uncached_gaps = unknown;
+        Ok(())
     }
 
     /// Resolves `tgt_loops` on `self.face` in `fu.loopuses` order; returns `Ok(Some(mask))`
@@ -2512,6 +2775,11 @@ pub(crate) fn get_or_build_face_boundary<'a>(
         Build,
         RecordSeenOnce,
     }
+    if let Some(FaceBoundaryCacheEntry::Indexed(idx)) = map.get_mut(&face) {
+        if track_big_gaps && idx.is_fresh(b) {
+            idx.drop_known_gaps(b)?;
+        }
+    }
     let action = match map.get(&face) {
         Some(FaceBoundaryCacheEntry::Indexed(idx))
             if idx.is_fresh(b) && (!track_big_gaps || idx.tracks_big_gaps) =>
@@ -2552,6 +2820,86 @@ pub(crate) fn get_or_build_face_boundary<'a>(
             }
         }
     }
+}
+
+/// What the classifications of many curves on the faces of one body learn of those faces and
+/// keep for the next one ([`curve_on_classify_mut_keeping`]; not upstream, #36542): a blend
+/// classifies every rail on the face beside its edge, and each asked every vertex, edge and
+/// loop of that face again, so the rims of a plate cost the square of their count.
+///
+/// Each part names the write stamps it was read at and is read again once they have moved. A
+/// face is only noted the first time, so a body whose faces are each asked once pays for a
+/// reading of the stamps and nothing else.
+#[derive(Default)]
+pub struct FaceClassifyCaches {
+    seams: BTreeMap<FaceId, SeenFace>,
+    boundaries: BTreeMap<FaceId, FaceBoundaryCacheEntry>,
+    points: BTreeMap<FaceId, FacePointCache>,
+}
+
+/// A face a curve was classified on: the stamps it was seen at and, once `asked`, whether it
+/// has a seam edge ([`face_has_seam`]).
+struct SeenFace {
+    stamps: FaceTopologyStamps,
+    asked: bool,
+    seam: Option<bool>,
+}
+
+impl core::fmt::Debug for FaceClassifyCaches {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FaceClassifyCaches")
+            .field("faces", &self.seams.len())
+            .field("boundaries", &self.boundaries.len())
+            .field("points", &self.points.len())
+            .finish()
+    }
+}
+
+impl FaceClassifyCaches {
+    /// Whether face `f` of `b` has a seam edge; `None` where it is not known: the face is seen
+    /// for the first time since its boundary was last written, or its edges cannot be read.
+    fn seam(&mut self, k: &Kernel, b: &Brep, f: FaceId) -> Option<bool> {
+        match self.seams.get_mut(&f) {
+            Some(seen) if seen.stamps.matches_boundary(b) => {
+                if !seen.asked {
+                    seen.asked = true;
+                    seen.seam = face_has_seam(k, b, f);
+                }
+                seen.seam
+            }
+            _ => {
+                let seen = SeenFace {
+                    stamps: b.face_topology_stamps(),
+                    asked: false,
+                    seam: None,
+                };
+                self.seams.insert(f, seen);
+                None
+            }
+        }
+    }
+}
+
+/// The point cache of face `f` of `b` in `points`, made anew where its boundary was written
+/// since; `None` where none can be made (the query then reads the face itself, and fails as it
+/// would).
+///
+/// # Errors
+///
+/// A cancelled or unported query.
+fn kept_points<'a>(
+    points: &'a mut BTreeMap<FaceId, FacePointCache>,
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<&'a FacePointCache>> {
+    if points.get(&f).is_none_or(|c| !c.is_fresh(b)) {
+        points.remove(&f);
+        if let Some(made) = ignored(FacePointCache::new(k, b, f, true, OP_CLASSIFY))?.flatten() {
+            points.insert(f, made);
+        }
+    }
+    Ok(points.get(&f))
 }
 
 /// The lazy B-rep query state shared by classifications of the same face, or of faces of
@@ -3420,6 +3768,7 @@ pub fn curve_on_classify_cached<O: ClassObject>(
         uv_space_okay,
         None,
         boundary_index,
+        None,
     )
 }
 
@@ -3454,6 +3803,71 @@ pub fn curve_on_classify_mut<O: ClassObject>(
         uv_space_okay,
         None,
     )
+}
+
+/// [`curve_on_classify_mut`] for one of many curves on the faces of a body that stay as they
+/// are between them (not upstream, #36542): what a classification reads of a whole face (its
+/// seams, a search of its vertices and edges, one of its loops) is kept in `caches` for the
+/// next curve on that face, which then meets only the vertices, edges and loops near it, in the
+/// face's own order. The same intervals as [`curve_on_classify_mut`]'s.
+///
+/// # Errors
+///
+/// As [`curve_on_classify_mut`].
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)] // upstream's arguments
+pub fn curve_on_classify_mut_keeping<O: ClassObject>(
+    k: &Kernel,
+    f: FaceId,
+    objects: &mut impl CurveOnClassifyBrep<O>,
+    do_point_classify: bool,
+    cc: &mut CurveClassification<O>,
+    has_big_gaps: bool,
+    do_check_3d: bool,
+    uv_space_okay: bool,
+    caches: &mut FaceClassifyCaches,
+) -> Result<bool> {
+    let keeps = k.memoize_curve_caches && objects.direct_brep_boundary();
+    let seam = if keeps {
+        caches.seam(k, objects.brep(), f)
+    } else {
+        None
+    };
+    let FaceClassifyCaches {
+        boundaries, points, ..
+    } = caches;
+    let boundary = if seam == Some(false)
+        && (!cc.tgt_loops_only() || !cc.tgt_loops().is_empty())
+        && source_curve_supports_boundary_index(objects, cc)
+    {
+        get_or_build_face_boundary(boundaries, k, objects.brep(), f, true, has_big_gaps)?
+    } else {
+        None
+    };
+    // (a face too small for the search of its boundary needs none of its loops either)
+    let points = if boundary.is_some() {
+        kept_points(points, k, objects.brep(), f)?
+    } else {
+        None
+    };
+    let (earlier, earlier_own) = (cc.seam_hint(), cc.own_edge());
+    cc.set_seam_hint(seam.map(|s| (objects.face(f), s)));
+    cc.set_own_edge(None);
+    let result = curve_on_classify_body(
+        k,
+        f,
+        objects,
+        do_point_classify,
+        cc,
+        has_big_gaps,
+        do_check_3d,
+        uv_space_okay,
+        None,
+        boundary,
+        points,
+    );
+    cc.set_seam_hint(earlier);
+    cc.set_own_edge(earlier_own);
+    result
 }
 
 /// Not upstream: whether face `f` has a seam edge (an edge with the face on both sides,
@@ -3576,6 +3990,7 @@ pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge_and_index<O: ClassOb
         uv_space_okay,
         own_edge,
         boundary_index,
+        None,
     );
     cc.set_seam_hint(earlier);
     cc.set_own_edge(earlier_own);
@@ -3653,6 +4068,7 @@ fn curve_on_classify_body<O: ClassObject>(
     uv_space_okay: bool,
     own_edge: Option<EdgeId>,
     boundary_index: Option<&FaceBoundaryIndex>,
+    points: Option<&FacePointCache>,
 ) -> Result<bool> {
     // init output
     reset_classification(k, cc)?;
@@ -3757,6 +4173,8 @@ fn curve_on_classify_body<O: ClassObject>(
                     .iter()
                     .filter_map(|&ord| idx.vertices.get(ord).copied())
                     .collect();
+                k.work_counters
+                    .add_boundary_vertices_classified(cand_ids.len());
                 let gaps = compute_vertex_gaps(k, objects, f, cc, has_big_gaps, &cand_ids)?;
                 let cand_handles: Vec<O> = cand_ids.iter().map(|&v| objects.vertex(v)).collect();
                 let surface = objects
@@ -3825,6 +4243,8 @@ fn curve_on_classify_body<O: ClassObject>(
                 if objects.classify_surface(f)?.is_none() {
                     return Err(null(OP_CURVE, "face without surface"));
                 }
+                k.work_counters
+                    .add_boundary_vertices_classified(vertices.len());
                 let gaps = compute_vertex_gaps(k, objects, f, cc, has_big_gaps, &vertices)?;
                 let vertices = vertices
                     .iter()
@@ -3884,8 +4304,13 @@ fn curve_on_classify_body<O: ClassObject>(
                 )?;
             } else {
                 let edges = if let Some((own_e, ref vs)) = own_endpoints {
-                    let all_edges =
-                        face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+                    // (not upstream) from the kept outline of a face with many edges
+                    let all_edges = match super::outline_memo::outline(k, objects.brep(), f)
+                        .filter(|_| tgt_loops.is_empty())
+                    {
+                        Some(outline) => outline.edges().to_vec(),
+                        None => face_edges(objects.brep(), f, false, Some(&tgt_loops))?,
+                    };
                     let mut kept = Vec::new();
                     for e in all_edges {
                         if e == own_e {
@@ -3959,7 +4384,7 @@ fn curve_on_classify_body<O: ClassObject>(
 
         // classify the interval - avoiding point classification if possible
         if cc.at(ii)?.mid.point_class() == PointClassType::Unknown {
-            cc.classify_face_interval_mut(
+            cc.classify_face_interval_mut_cached(
                 k,
                 &mut WithMadeTrimCurves {
                     inner: &mut *objects,
@@ -3971,6 +4396,7 @@ fn curve_on_classify_body<O: ClassObject>(
                 None,
                 uv_space_okay,
                 None,
+                points,
             )?;
         }
     }
@@ -5409,6 +5835,7 @@ pub(crate) mod tests {
                 PointClassifyOptions::default(),
                 None,
                 Some(&cache),
+                None,
             )
             .unwrap();
             let cached_walks = k.work_counters.loop_walks();
@@ -5442,6 +5869,85 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// #36542: a search of a face's boundary made before the gaps of its vertices and edges to
+    /// the face are known has each of them as a candidate of every curve. Measuring the gaps
+    /// fills empty caches only, so the search stays good, and the next curve is tried against
+    /// those near it alone. A gap written over a known one is a change of the face as before.
+    #[test]
+    fn a_search_made_before_the_gaps_are_known_narrows_once_they_are() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        let mut k = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let segment = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            let (p, q) = (Point3::new(x0, y0, 0.0), Point3::new(x1, y1, 0.0));
+            Curve::from(create_line_segment(p, q).unwrap())
+        };
+        let square = |x: f64, y: f64, side: f64| {
+            let (u, v) = (x + side, y + side);
+            [
+                segment(x, y, u, y),
+                segment(u, y, u, v),
+                segment(u, v, x, v),
+                segment(x, v, x, y),
+            ]
+        };
+        let mut curves = Vec::from(square(0.0, 0.0, 100.0));
+        for i in 0..16 {
+            let (x, y) = (f64::from(i % 4), f64::from(i / 4));
+            curves.extend(square(10.0 + 20.0 * x, 10.0 + 20.0 * y, 8.0));
+        }
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let vertices = face_vertices(&b, f, false, None).unwrap();
+        let edges = face_edges(&b, f, false, None).unwrap();
+        let vertexuses: Vec<VertexuseId> = b.vertexuses().ids().collect();
+        let edgeuses: Vec<EdgeuseId> = b.edgeuses().ids().collect();
+        for vu in vertexuses {
+            b.vertexuse_mut(vu).unwrap().vertex_face_gap.reset();
+        }
+        for eu in edgeuses {
+            b.edgeuse_mut(eu).unwrap().max_edge_face_gap.reset();
+        }
+
+        // a short curve by the corner (30, 30) of one hole
+        let curve = segment(29.0, 29.5, 29.5, 29.0);
+        let ivl = curve.natural_interval();
+        let mut map = BTreeMap::new();
+        let near = |map: &mut BTreeMap<_, _>, b: &Brep| {
+            let index = get_or_build_face_boundary(map, &k, b, f, true, true)
+                .unwrap()
+                .unwrap();
+            let v = index.candidate_vertex_ordinals(&k, &curve, &ivl, 1.0, true, None);
+            let e = index.candidate_edge_ordinals(&k, &curve, &ivl, 1.0, None, true, None);
+            (v.unwrap().len(), e.unwrap().len())
+        };
+        k.work_counters.reset();
+        assert_eq!(near(&mut map, &b), (68, 68), "no gap is known yet");
+        for v in vertices {
+            vertex_face_gap_length(&k, &mut b, v, f).unwrap();
+        }
+        assert_eq!(near(&mut map, &b), (1, 68), "the vertices' gaps are known");
+        let mut measured = None;
+        for e in edges {
+            let eu = crate::topology::edge::edgeuse_of_face(&b, e, Some(f)).unwrap();
+            measured = eu;
+            eu1::max_edge_face_gap(&k, &mut b, eu.unwrap(), false).unwrap();
+        }
+        assert_eq!(near(&mut map, &b), (1, 2), "the edges' gaps are known");
+        assert_eq!(k.work_counters.face_boundary_searches(), 1);
+
+        eu1::max_edge_face_gap(&k, &mut b, measured.unwrap(), true).unwrap();
+        near(&mut map, &b);
+        assert_eq!(
+            k.work_counters.face_boundary_searches(),
+            2,
+            "a gap written over a known one is a change of the face"
+        );
     }
 
     #[test]
