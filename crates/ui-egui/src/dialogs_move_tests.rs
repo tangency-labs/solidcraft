@@ -5751,22 +5751,23 @@ fn zero_fields_is_absent_for_joint_drives_and_feature_edits() {
     assert!(crate::scenario::rect_of("dialog:action:zero_fields").is_none());
 }
 
-/// A component pattern's copy chosen with its seed goes where the pattern takes it: a move of
-/// its own would be refused and undo the whole OK.
+/// A component pattern's copies chosen with their seed go where the pattern takes them: a move of
+/// one on its own would be refused and undo the whole OK.
 #[test]
-fn a_pattern_seed_and_its_copy_move_together() {
+fn a_pattern_seed_and_its_copies_move_together() {
     let mut h = crate::scenario::Harness::new();
     let seed = h.app.run("component.create", json!({"name": "Pin", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
     h.app.run("component.activate", json!({"component": 0})).unwrap();
-    h.app.run("solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30})).unwrap();
-    let copy = h.app.session.doc.occurrences.iter().find(|o| o.id != seed).unwrap().id;
-    open_on_occurrences(&mut h.app, vec![vec![seed], vec![copy]], false);
+    h.app.run("solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30})).unwrap();
+    let row: Vec<u64> = h.app.session.doc.occurrences.iter().map(|o| o.id).collect();
+    assert_eq!((row.len(), row[0]), (3, seed));
+    open_on_occurrences(&mut h.app, row.iter().map(|&id| vec![id]).collect(), false);
     h.settle();
     if let Kind::Move { y, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
         *y = "5 mm".into();
     }
     press_ok(&mut h);
-    let at = |id: u64| h.app.session.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform[3][1]).unwrap();
-    assert_eq!((at(seed), at(copy)), (5.0, 5.0));
+    let ys: Vec<f64> = h.app.session.doc.occurrences.iter().map(|o| o.transform[3][1]).collect();
+    assert_eq!(ys, [5.0, 5.0, 5.0]);
 }
