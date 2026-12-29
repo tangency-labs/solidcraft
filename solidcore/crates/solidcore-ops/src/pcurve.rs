@@ -702,6 +702,8 @@ pub fn loop_areas(loops: &[(Vec<(&Curve2, bool)>, f64)]) -> crate::Result<Vec<Lo
     for (pcurves, slack) in loops {
         let mut curves = Vec::new();
         for &(curve, forward) in pcurves {
+            // each against a budget of its own: the caller holds them all already, and a face
+            // of many edges is no malformed one
             check_curve2(curve, &mut Budget::input())
                 .map_err(|e| crate::Error::Record(e.to_string()))?;
             curves.push((solidcore_convert::curve2(curve), forward));

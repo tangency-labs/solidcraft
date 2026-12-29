@@ -40,9 +40,10 @@
 //!   `y'` does not change. So the enclosure holds the area of the exact translated loop. A
 //!   curve with no translation (the point interval 0) is computed as by [`loop_area_sign`].
 //!
-//! - **The loops of a face.** [`loop_areas`] encloses each loop's area as far as a face's
-//!   questions ask: each loop's sign, as above, and which loop is the largest
-//!   ([`largest_loop`]), for which the two that contend are narrowed in turn.
+//! - **The loops of a face.** [`pcurve_loop_areas`] encloses each loop's area as far as a
+//!   face's questions ask: each loop's sign, as above, and which loop is the largest
+//!   ([`largest_loop`]), for which the two that contend are narrowed in turn. An enclosure is
+//!   kept within the one before it, so what one step proved the next does not lose.
 //!
 //! Deviations: none (not upstream). Bounded work: at most [`CELL_BUDGET`] cells and
 //! [`MAX_DEPTH`] bisections of one cell, no recursion (a work list ordered by width, then by
@@ -704,12 +705,12 @@ fn area_sign(
 
 /// A loop whose area [`loop_areas`] encloses.
 #[derive(Clone, Copy, Debug)]
-pub struct AreaLoop<'a> {
+pub(crate) struct AreaLoop<'a> {
     /// The loop's curves in turn, each with whether the loop runs it forwards.
-    pub curves: &'a [(&'a NurbsCurve, bool)],
+    pub(crate) curves: &'a [(&'a NurbsCurve, bool)],
     /// How far the area meant may lie from the area of `curves`, which stand for the loop only
     /// to within that much (0 for curves that are the loop). The enclosure holds both.
-    pub slack: f64,
+    pub(crate) slack: f64,
 }
 
 /// The narrowest an enclosure is taken to in telling two loops' sizes apart, or a loop's sign
@@ -728,10 +729,11 @@ const RESOLVED: f64 = 1.0 / (1_u64 << 42) as f64;
 ///
 /// # Errors
 ///
-/// As [`loop_area_sign`].
-pub fn loop_areas(k: &Kernel, loops: &[AreaLoop<'_>]) -> Result<Vec<LoopArea>> {
+/// As [`loop_area_sign`], and [`SolidError::InvalidInput`] for a slack below 0 or not finite.
+pub(crate) fn loop_areas(k: &Kernel, loops: &[AreaLoop<'_>]) -> Result<Vec<LoopArea>> {
     let mut all = Vec::new();
     for l in loops {
+        k.check_cancelled(OP)?;
         let mut enclosure = Enclosure::new(l.curves, &[], l.slack)?;
         enclosure.decide(k)?;
         all.push(enclosure);
@@ -810,12 +812,16 @@ pub fn pcurves_wind_clockwise(k: &Kernel, pcurves: &[(&Curve2, bool)]) -> Result
     })
 }
 
-/// [`loop_areas`] of loops of pcurves: each loop its pcurves in turn, each with its forward
-/// sense, and its slack ([`AreaLoop::slack`]).
+/// The signed areas of the loops of one face, each loop its pcurves in turn (each with its
+/// forward sense) and how far the area meant may lie from theirs (0 where they are the loop).
+/// Each is enclosed as far as the face's questions ask: which way each loop runs
+/// ([`LoopArea::clockwise`], the sign [`loop_area_sign`] gives) and which one encloses the most
+/// ([`largest_loop`]).
 ///
 /// # Errors
 ///
-/// As [`pcurves_wind_clockwise`].
+/// As [`pcurves_wind_clockwise`], and [`SolidError::InvalidInput`] for a slack below 0 or not
+/// finite.
 pub fn pcurve_loop_areas(
     k: &Kernel,
     loops: &[(Vec<(&Curve2, bool)>, f64)],
@@ -868,6 +874,12 @@ impl<'a> Enclosure<'a> {
     ) -> Result<Self> {
         if curves.is_empty() {
             return Err(SolidError::invalid_input(OP, "a loop with no curves"));
+        }
+        if !slack.is_finite() || slack < 0.0 {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a slack below 0 or not finite",
+            ));
         }
         let mut enclosure = Enclosure {
             curves,
@@ -944,6 +956,10 @@ impl<'a> Enclosure<'a> {
             for (curve, &(cn, _)) in self.curves.iter().enumerate() {
                 for (span, a, b) in curve_spans(cn) {
                     self.push(curve, span, [a, b], 0)?;
+                    // a curve may have more spans than the budget has cells
+                    if self.cells.len() % 1024 == 0 {
+                        k.check_cancelled(OP)?;
+                    }
                 }
             }
             self.total();
@@ -1486,6 +1502,13 @@ mod tests {
         let unknown = areas(1, 1.0)[0];
         assert_eq!(unknown.clockwise(), None);
         assert!(unknown.cells <= 4, "{unknown:?}");
+        for slack in [-1.0, f64::NAN, f64::INFINITY] {
+            let one = [AreaLoop {
+                curves: &uses[0],
+                slack,
+            }];
+            assert!(loop_areas(&k, &one).is_err(), "a slack of {slack}");
+        }
     }
 
     /// A NaN in a curve decides nothing.
