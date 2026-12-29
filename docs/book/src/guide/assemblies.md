@@ -204,6 +204,12 @@ no bodies were moved into or out of it, and none of its subcomponents is joined 
 design.
 When it can't, the menu shows Extract greyed out, and hovering it says why.
 
+**Extract to File** puts all the component's bodies into the one linked component. To keep its
+subcomponents in this design as well, choose **Extract to File, Keep Its Components…**, which the
+menu shows for a component with components inside it. That makes a linked subassembly, as **Keep
+its components** does in **Insert Design**, and offers no identical copies. In scripts, use
+`structure: true` on `component.extract` (default `false`).
+
 ### Unified and Linked designs
 
 A **Unified design** keeps everything in one `.sc` file: parts, assemblies and drawings. That is
@@ -981,7 +987,8 @@ design with more than 5,000 components or 20,000 occurrences is too large for a 
 With `structure: true` it is refused. With `flexible` alone it goes into one component, and
 the reply says so.
 
-**Extract to File** and **Replace with Link** still make links of the earlier kind.
+**Extract to File**, unless it keeps the components, and **Replace with Link** make links of the
+earlier kind.
 **Replace with Link** and `component.copies` compare a component body for body with such a
 link. They refuse a link that keeps its design's components, and the message says how to go
 on: `component.link_mode` with `structure: false`, replace, then `structure: true` again.
