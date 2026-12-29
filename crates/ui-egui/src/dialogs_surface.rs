@@ -1025,10 +1025,6 @@ pub(crate) fn rows(
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
         }
-        Surf::Offset { distance, chain } => {
-            enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
-            render(host, [Field::section("offset_options", "Options", true, vec![Field::toggle("chain", "Tangent chain", chain)])]);
-        }
         Surf::Ruled { distance, mode, angle, flip, round } => {
             enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             enter |= render(host, [Field::choice("ru_mode", "Type", mode, &RULED_MODES.map(|(label, _)| label))]);
@@ -1211,7 +1207,8 @@ pub(crate) fn rows(
         }
         Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
         // Its rows ask the engine for the proposal: drawn by the dense dialog, which holds the app.
-        Surf::Midsurface(_) => {}
+        // Offset's need the rest of the dialog ([`crate::dialogs_offset_changing::rows`]).
+        Surf::Midsurface(_) | Surf::Offset { .. } => {}
     }
     enter
 }
@@ -1946,13 +1943,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.patch", p)
         }
-        Surf::Offset { chain, .. } => {
+        Surf::Offset { distance, chain } => {
             need(0, "the faces to offset")?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             if faces.is_empty() {
                 return Err("pick faces to offset".into());
             }
-            let mut p = json!({"body": body, "faces": faces});
+            let distance = crate::dialogs_offset_changing::distance(app, distance, inputs, extra)?;
+            let mut p = json!({"body": body, "faces": faces, "distance": distance});
             if *chain {
                 p["chain"] = json!(true);
             }
@@ -2753,7 +2751,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         FeatureKind::SurfaceOffset { faces, body, .. } => {
             let on = body.as_ref().map(|b| b.as_ref());
-            (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()])
+            let k = Surf::simple_restore(kind)?;
+            let mut ins = inputs(&k);
+            if let Some(input) = ins.first_mut() {
+                input.items = faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect();
+            }
+            let mut extra = Map::new();
+            // Its direction is stored in the feature's component; the command takes it as shown.
+            let mut shown = kind.clone();
+            shown.transform_geometry(frame);
+            crate::dialogs_offset_changing::restore(s, &shown, &mut extra, &mut ins);
+            return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, picks_on_bodies, .. } => {
             let k = Surf::Ruled {

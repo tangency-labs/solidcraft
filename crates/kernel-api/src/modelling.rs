@@ -331,6 +331,48 @@ pub enum OffsetCorners {
     Apart,
 }
 
+/// A Surface Offset distance that changes along the faces (tangency-labs/solidcraft#40206): each
+/// point moves along its normal by the distance at its position, 0 where the picked faces begin
+/// along `along` and 1 where they end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffsetAlong {
+    /// The direction the distance runs along; its length says nothing.
+    pub along: Vec3,
+    /// Each position with the distance there, in mm: from 0 to 1, each past the one before it.
+    pub at: Vec<[f64; 2]>,
+    /// Through three or more positions the distance changes smoothly, never past the two values
+    /// it runs between; otherwise evenly from each to the next.
+    pub smooth: bool,
+}
+
+impl OffsetAlong {
+    /// The most positions a distance is given at: the kernel's bound.
+    pub const MOST: usize = 64;
+}
+
+/// An edge between two of the faces a changing distance made ([`OffsetAlong`]) across which they
+/// meet at an angle, though the picked faces meet smoothly there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffsetSeam {
+    /// The picked faces the two were made from, by index in the body's face order, ascending: the
+    /// same one twice where the distance's change turns inside it.
+    pub faces: [usize; 2],
+    /// The largest angle between their normals along the edge, degrees.
+    pub angle_deg: f64,
+}
+
+/// Where one of a changing distance's values ([`OffsetAlong`]) is taken on the faces it moves: what
+/// the view shows the value at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffsetMark {
+    /// The distance.
+    pub distance: f64,
+    /// A point of the faces at the distance's position.
+    pub at: Vec3,
+    /// That point moved by the distance along the faces' normal.
+    pub moved: Vec3,
+}
+
 /// A wall Shell left thicker than asked: a feature of the body whose faces cannot be offset by
 /// the wall stays solid, and is wider than two walls (tangency-labs/solidcraft#36479). Said with
 /// the result, never silently.
@@ -425,6 +467,9 @@ impl OffsetKeptApart {
     /// [`Self::defect`] for faces whose offsets would every one be trimmed away by their
     /// neighbours' (the construction's `SheetOffsetEmpty`).
     pub const NOTHING_LEFT: &'static str = "SheetOffsetEmpty";
+    /// [`Self::defect`] for faces moved by a distance that changes ([`OffsetAlong`]): their
+    /// offsets are not extended to meet across a sharp edge.
+    pub const CHANGING_DISTANCE: &'static str = "ChangingDistance";
     /// [`Self::defect`] for a joined offset that stopped on an error of its own, not a stop or a
     /// cancel: [`Self::cause`] holds the error's words.
     pub const JOIN_FAILED: &'static str = "JoinFailed";
@@ -455,6 +500,9 @@ impl std::fmt::Display for OffsetKeptApart {
                 );
             }
             Self::NOTHING_LEFT => return write!(f, "joined, every face's offset would be trimmed away by its neighbours'"),
+            Self::CHANGING_DISTANCE => {
+                return write!(f, "with a distance that changes, faces that turn sharply across an edge they share are not extended to meet there");
+            }
             Self::JOIN_FAILED => {
                 return match &self.cause {
                     Some(words) => write!(f, "the joined offset could not be made ({words})"),

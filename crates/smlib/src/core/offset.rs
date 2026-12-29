@@ -294,6 +294,15 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
     Ok(w)
 }
 
+/// The one face of a sheet moved along its normal by the distance `along` gives at each point
+/// ([`solidcore_ops::offset_along::offset_face_along`]). The copy is changed, not `body`.
+pub(crate) fn offset_sheet_along(body: &Body, along: &solidcore_ops::offset_along::DistanceAlong) -> Result<Body> {
+    const CALL: &str = "smlib_offset_sheet_along";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset_along::offset_face_along(&w, along))?;
+    Ok(w)
+}
+
 /// The faces of a sheet moved by `distance` along their normals as one sheet
 /// (tangency-labs/solidcraft#32027): across a sharp edge the faces are extended until their
 /// offsets meet, or trimmed where they cross ([`solidcore_ops::offset::offset_sheet_joined`]).

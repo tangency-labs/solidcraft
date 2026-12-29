@@ -166,6 +166,7 @@ pub mod named_selection;
 pub mod net_edits;
 pub mod new_design;
 pub mod notes;
+pub(crate) mod offset_distance;
 pub mod panels;
 pub mod parameter_sweep;
 pub mod parameters;

@@ -2509,6 +2509,35 @@ pub fn offset_surface_with(
     refused("offset")
 }
 
+/// Where on the faces `faces` of `body` the distances of `along` are taken.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_marks(
+    _body: &Body,
+    _faces: &[usize],
+    _along: &solidcraft_kernel_api::OffsetAlong,
+    _near: Vec3,
+) -> Result<Vec<solidcraft_kernel_api::OffsetMark>> {
+    refused("offset")
+}
+
+/// Faces `faces` of `body` offset by the distance `along` gives at each point, with the faces
+/// moved apart and the edges across which the new faces meet at an angle.
+///
+/// # Errors
+/// Always, in the stub build.
+#[allow(clippy::type_complexity)]
+pub fn offset_surface_along(
+    _body: &Body,
+    _faces: &[usize],
+    _along: &solidcraft_kernel_api::OffsetAlong,
+    _tolerance: f64,
+    _corners: solidcraft_kernel_api::OffsetCorners,
+) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>, Vec<solidcraft_kernel_api::OffsetSeam>)> {
+    refused("offset")
+}
+
 /// Two faces of `body` whose offsets in `moved` cross each other.
 ///
 /// # Errors

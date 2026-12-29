@@ -23,6 +23,7 @@ use super::check::{truncate, whole};
 use super::config::NameList;
 use super::features::FeatureResult;
 use super::motion::require;
+use super::offset_distance::{changing_distance, changing_distance_schema};
 use super::sizes::{sizes, sizes_schema};
 use super::surface_boundary::message;
 use super::types::{
@@ -311,9 +312,34 @@ fn faces_required(schema: &mut Schema) {
     require(schema, "faces");
 }
 
+/// Offset Surface's `distance`: a length, or an object, one that changes along the faces
+/// ([`changing_distance`]).
+fn offset_distance<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let v = Value::deserialize(d)?;
+    match &v {
+        Value::Object(o) => {
+            changing_distance(o).map_err(|m| D::Error::custom(whole(format!("`distance`: {m}"))))?;
+        }
+        length => {
+            LengthExpr::deserialize(length.clone()).map_err(D::Error::custom)?;
+        }
+    }
+    Ok(v)
+}
+
+fn offset_distance_schema(generator: &mut SchemaGenerator) -> Schema {
+    let length = generator.subschema_for::<LengthExpr>();
+    let changing = changing_distance_schema(generator);
+    json_schema!({
+        "description": "How far, along the faces' normals; negative: against them; 0 copies the faces. One length, or one that changes along the faces.",
+        "anyOf": [length, changing]
+    })
+}
+
 /// Copy faces at a distance along their normals, as a new surface body (a solid where its faces
-/// close). Every face moves to its exact offset, none is fitted; an offset that would fold a face
-/// over is refused. One undo step.
+/// close). Every face moves to its exact offset, none is fitted, except a curved face by a distance
+/// that changes, which becomes a spline within the body's tolerance; an offset that would fold a
+/// face over is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetParams {
@@ -326,8 +352,9 @@ pub struct OffsetParams {
     /// The body the faces are on, by name. Default: the body at the points.
     #[serde(default)]
     pub body: Option<String>,
-    /// How far, along the faces' normals; negative: against them; 0 copies the faces.
-    pub distance: LengthExpr,
+    #[serde(deserialize_with = "offset_distance")]
+    #[schemars(schema_with = "offset_distance_schema")]
+    pub distance: Value,
     /// True: each point picks its face's whole chain of smoothly joined faces. Default: false.
     #[serde(default)]
     pub chain: Option<bool>,

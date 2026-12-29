@@ -6464,6 +6464,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if matches!(d.kind, Kind::Rib { direction: 2, .. }) && index == 1 {
         return Some("growth");
     }
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Offset { .. })) && index == 1 {
+        return Some(crate::dialogs_offset_changing::ALONG);
+    }
     if matches!(d.kind, Kind::Split { trim: false, .. }) && index == 1 {
         return Some("split_tool_mode");
     }
@@ -10341,6 +10344,7 @@ pub(crate) struct ModeDrafts {
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
+    pub(crate) offset_stations: Vec<crate::tool_form::draft_id::DraftId>,
 }
 
 impl ModeDrafts {
@@ -10717,7 +10721,7 @@ pub(crate) fn spline_radii(extra: &mut serde_json::Map<String, Value>, radius: &
 }
 
 /// A variable fillet's middle radii as (position, radius expression).
-fn mid_points(extra: &serde_json::Map<String, Value>) -> Vec<(f64, String)> {
+pub(crate) fn mid_points(extra: &serde_json::Map<String, Value>) -> Vec<(f64, String)> {
     extra
         .get("mid")
         .and_then(Value::as_array)
@@ -15788,6 +15792,14 @@ pub(crate) fn model_axis_sel(s: &Session, g: &solidcraft_engine::doc::construct:
     }
 }
 
+/// [`saved_pick`] of a direction, which can be a component's own axis too.
+pub(crate) fn saved_axis_pick(s: &Session, reference: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
+    match reference {
+        solidcraft_engine::doc::construct::GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
+        _ => saved_pick(s, reference),
+    }
+}
+
 /// Refill the same axis selection for Revolve and Coil when editing a feature.
 pub(crate) fn axis_reference_pick(s: &Session, axis: &AxisRef, profile_sketch: Option<u64>) -> Option<Sel> {
     match axis {
@@ -18184,11 +18196,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 Some(RibGrowth::Reference { line }) => {
                     set_object_accepting(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, true);
-                    let pick = match &line.0 {
-                        solidcraft_engine::doc::construct::GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
-                        _ => saved_pick(s, &line.0),
-                    };
-                    if let Some(pick) = pick {
+                    if let Some(pick) = saved_axis_pick(s, &line.0) {
                         d.inputs.get_mut(1)?.items = vec![pick];
                         d.extra.insert("growth".into(), json!(line));
                     }

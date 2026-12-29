@@ -285,6 +285,12 @@ fn the_schemas_take_what_the_handlers_take() {
             json!({"faces": [[5, 5]], "distance": 2}),
             json!({"faces": [[5, 5, 10]], "distance": ""}),
             json!({"faces": [[5, 5, 10]]}),
+            // A distance that changes along the faces (#40206).
+            json!({"faces": [[5, 5, 10]], "distance": {"along": [1, 0, 0], "at": [[0, 2], [1, "4 mm"]]}}),
+            json!({"faces": [[5, 5, 10]], "distance": {"along": {"axis": "X"}, "at": [[0, 2], [0.5, 1], [1, 4]], "smooth": true}}),
+            json!({"faces": [[5, 5, 10]], "distance": {"at": [[0, 2], [1, 4]]}}),
+            json!({"faces": [[5, 5, 10]], "distance": {"along": [1, 0, 0], "at": [[0, 2]]}}),
+            json!({"faces": [[5, 5, 10]], "distance": {"along": [1, 0, 0], "at": [[0, 2], [1, 4]], "from": 2}}),
         ],
     );
     agree(

@@ -186,6 +186,8 @@ pub struct Built {
     pub applied: Option<(f64, f64)>,
     /// The radius spline of each edge a fillet tapered (`fit: taper`), with a point on the edge.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// Where the distances of a previewed Surface Offset's changing distance are taken.
+    pub offset_marks: Vec<solidcraft_engine::kernel::OffsetMark>,
     /// The faces a previewed Delete Face deletes beyond its pick: `scene` marks them on the body
     /// as it was, and the dialog says so.
     pub grown: Option<solidcraft_engine::doc::GrownFaces>,
@@ -478,6 +480,8 @@ pub struct PreviewState {
     pub report: Option<serde_json::Value>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
+    /// Where the distances of a previewed Surface Offset's changing distance are taken.
+    pub offset_marks: Vec<solidcraft_engine::kernel::OffsetMark>,
     /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
     pub grown: Option<solidcraft_engine::doc::GrownFaces>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
@@ -758,6 +762,7 @@ impl PreviewState {
         self.placed = None;
         self.report = None;
         self.tapered.clear();
+        self.offset_marks.clear();
         self.grown = None;
         self.mirror_meets = None;
         self.mirror_decided = None;
@@ -901,6 +906,7 @@ impl PreviewState {
                 self.placed = b.placed;
                 self.report = b.report;
                 self.tapered = b.tapered;
+                self.offset_marks = b.offset_marks;
                 self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
@@ -957,6 +963,7 @@ impl PreviewState {
                 self.placed = None;
                 self.report = None;
                 self.tapered.clear();
+                self.offset_marks.clear();
                 self.grown = None;
                 self.mirror_meets = None;
                 self.mirror_decided = None;
@@ -1956,6 +1963,14 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             tapers.iter().map(|(at, taper)| (frame.as_ref().map_or(*at, |m| solidcraft_engine::doc::apply_point(m, *at)), taper.clone())).collect()
         })
         .unwrap_or_default();
+    b.offset_marks = features()
+        .find_map(|id| Some((id, p.model.offset_marks(&p.doc, id)?.ok()?)))
+        .map(|(id, marks)| {
+            let frame = feature_frame(&shown, &p.doc, id);
+            let place = |at: Vec3| frame.as_ref().map_or(at, |m| solidcraft_engine::doc::apply_point(m, at));
+            marks.into_iter().map(|m| solidcraft_engine::kernel::OffsetMark { at: place(m.at), moved: place(m.moved), ..m }).collect()
+        })
+        .unwrap_or_default();
     if let Some((id, grown)) = features().find_map(|id| Some((id, result(id)?.grown_faces(id)?))) {
         let before = p.model.state_before(id);
         mark_grown(&mut b.scene, &before, grown, colors, world_frame(&shown, &before, &grown.body));
@@ -2249,6 +2264,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        offset_marks: Vec::new(),
         grown: None,
         stopped: None,
         mirror_meets: None,
@@ -2876,6 +2892,7 @@ fn build_scene(
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
+        offset_marks: Vec::new(),
         grown: None,
         stopped: None,
         mirror_meets: None,
@@ -3624,6 +3641,7 @@ mod tests {
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
+            offset_marks: Vec::new(),
             grown: None,
             stopped: None,
             mirror_meets: None,

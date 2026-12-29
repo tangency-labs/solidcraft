@@ -860,13 +860,26 @@ pub(super) fn rib_direction(
     component: u64,
     growth: &crate::RibGrowth,
 ) -> Result<Vec3> {
-    use crate::construct::{GeoRef, straight_direction};
-    let line = match growth {
+    match growth {
         crate::RibGrowth::Vector { dir } => {
-            return crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid("the rib growth vector must be nonzero".into()));
+            crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid("the rib growth vector must be nonzero".into()))
         }
-        crate::RibGrowth::Reference { line } => &line.0,
-    };
+        crate::RibGrowth::Reference { line } => line_direction(doc, vals, st, component, line, "rib"),
+    }
+}
+
+/// The direction of the picked straight edge, sketch line or axis `line` in the frame of `component`,
+/// as [`rib_direction`] says; `what` names the direction it gives, for messages.
+pub(super) fn line_direction(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    line: &crate::ObjectRef,
+    what: &str,
+) -> Result<Vec3> {
+    use crate::construct::{GeoRef, straight_direction};
+    let line = &line.0;
     let resolved = match line {
         GeoRef::Axis { feature } => construction_axis_in(Some(doc), st, *feature, component).map(|(_, d)| d),
         GeoRef::Datum { .. } => crate::construct::model_axis_in(Some(doc), st, line, component).map(|(_, d)| d),
@@ -876,11 +889,11 @@ pub(super) fn rib_direction(
             let axis = straight_direction(doc, vals, st, line)?;
             kernel::affine::line_in_frame(&doc.component_transform(component), [0.; 3], axis.into())
                 .map(|(_, d)| d.into())
-                .map_err(|_| DocError::Invalid("the rib's component frame is invalid".into()))
+                .map_err(|_| DocError::Invalid(format!("the {what}'s component frame is invalid")))
         }
-        _ => return Err(DocError::Invalid("pick a straight edge, sketch line or axis for the rib direction".into())),
+        _ => return Err(DocError::Invalid(format!("pick a straight edge, sketch line or axis for the {what} direction"))),
     };
-    resolved.map_err(|e| DocError::Invalid(format!("reselect the rib direction: {e}")))
+    resolved.map_err(|e| DocError::Invalid(format!("reselect the {what} direction: {e}")))
 }
 
 /// Run a straight wall past the supports and keep the portion from the sketch to

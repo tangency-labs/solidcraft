@@ -329,6 +329,18 @@ fn curves_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     Ok(c)
 }
 
+/// The direction `raw` under `key`: a vector, or a straight edge, sketch line or axis, found again at
+/// each rebuild.
+pub(super) fn picked_direction(s: &Session, raw: &Value, cmd: &str, key: &str) -> Result<RibGrowth> {
+    if raw.is_array() || ["x", "y", "z"].iter().any(|key| raw.get(*key).is_some()) {
+        let dir = crate::params::direction3(raw).ok_or_else(|| bad(cmd, format!("`{key}` must be a direction [x, y, z] of numbers")))?;
+        return Ok(RibGrowth::Vector { dir: Dir(dir) });
+    }
+    let state = s.world_state()?;
+    let line = super::construct::geo_in(s, Some(raw), cmd, key, &state)?;
+    Ok(RibGrowth::Reference { line: solidcraft_doc::ObjectRef(line) })
+}
+
 fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     let sketch = feature_sketch(s, p, cmd)?;
     let curves = curves_param(p, cmd)?;
@@ -373,14 +385,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
                 .get("growth")
                 .filter(|v| !v.is_null())
                 .ok_or_else(|| bad(cmd, "a custom direction needs `growth`: [x,y,z], a straight edge, a sketch line or an axis"))?;
-            Some(if raw.is_array() || ["x", "y", "z"].iter().any(|key| raw.get(*key).is_some()) {
-                let dir = crate::params::direction3(raw).ok_or_else(|| bad(cmd, "`growth` must be a direction [x, y, z] of numbers"))?;
-                RibGrowth::Vector { dir: Dir(dir) }
-            } else {
-                let state = s.world_state()?;
-                let line = super::construct::geo_in(s, Some(raw), cmd, "growth", &state)?;
-                RibGrowth::Reference { line: solidcraft_doc::ObjectRef(line) }
-            })
+            Some(picked_direction(s, raw, cmd, "growth")?)
         }
         None | Some("in_plane" | "plane" | "normal") => {
             if p.get("growth").is_some_and(|v| !v.is_null()) {

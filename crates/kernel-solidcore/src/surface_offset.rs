@@ -10,8 +10,10 @@
 //! error, never a fitted surface.
 
 use crate::body::Body;
-use crate::history::FaceOrigin;
-use crate::{KernelError, OffsetCorners, OffsetKeptApart, OffsetsCross, Result};
+use crate::history::{Change, FaceOrigin, FaceProv};
+use solidcore_record::Vec3;
+
+use crate::{KernelError, OffsetAlong, OffsetCorners, OffsetKeptApart, OffsetMark, OffsetSeam, OffsetsCross, Result};
 
 /// The picked faces of `body` (indices in its face order) offset by `distance` along their
 /// outward normals (negative: against them) into one surface body, each on its own: across a
@@ -47,6 +49,195 @@ pub fn offset_surface_with(
         OffsetCorners::Apart => Ok((crate::surfaces::offset_faces(body, &picked, distance, tolerance)?, Vec::new())),
         OffsetCorners::Extended => crate::surfaces::offset_faces_joined(body, &picked, distance, tolerance),
     }
+}
+
+/// The picked faces of `body` offset by a distance that changes along them
+/// (tangency-labs/solidcraft#40206): each point moves along its outward normal by the distance
+/// `along` has at the point's position, 0 where the picked faces begin along its direction and 1
+/// where they end. One distance at every position is [`offset_surface_with`]. Every plane, and
+/// every cylinder and cone the distance runs along the axis of, moves to its exact surface; any
+/// other face to a spline within the body's tolerance of it.
+///
+/// Faces that meet smoothly stay joined. Where they, or the parts a face is cut into where the
+/// distance's course changes, then meet at an angle, the largest along each such edge is said.
+/// Faces that turn sharply across an edge they share come apart there, which `corners`
+/// [`OffsetCorners::Extended`] says by an [`OffsetKeptApart`]. The history is over `[body]`.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for positions that make no course, a distance past a face's radius of
+/// curvature at some point, and a result that passes through itself, with the place; the kernel's.
+#[allow(clippy::type_complexity)]
+pub fn offset_surface_along(
+    body: &Body,
+    faces: &[usize],
+    along: &OffsetAlong,
+    tolerance: f64,
+    corners: OffsetCorners,
+) -> Result<(Body, Vec<OffsetKeptApart>, Vec<OffsetSeam>)> {
+    use solidcore_ops::offset_along::Stations;
+    let stations = Stations::new(&along.at, along.smooth).map_err(|e| KernelError::Invalid(no_course(e)))?;
+    if let Some(distance) = stations.constant() {
+        let (moved, kept_apart) = offset_surface_with(body, faces, distance, tolerance, corners)?;
+        return Ok((moved, kept_apart, Vec::new()));
+    }
+    let picked = picked(body, faces, stations.largest(), tolerance)?;
+    let form = body.ops_body_result("offset", || KernelError::Invalid("a mesh body has no faces to offset".into()))?;
+    let (ops, order) = &*form;
+    let course = ops.distance_over(order, &picked, along.along.into(), stations).map_err(|e| match e {
+        solidcore_ops::Error::Argument => KernelError::Invalid("the picked faces have no length along the direction the distance changes in".into()),
+        e => crate::body::ops_failure("offset: how far the faces reach", e),
+    })?;
+    let (cut, source, moved) = crate::surfaces::offset_faces_along(body, &picked, &course, tolerance)?;
+    if let Some(place) = passes_through_itself(&cut, &moved)? {
+        return Err(KernelError::Invalid(format!(
+            "offset: by that distance the surface passes through itself at {}; use a smaller distance there",
+            self::place(place)
+        )));
+    }
+    let sources = |f: &FaceProv| match f.origins.as_slice() {
+        [FaceOrigin::Offset { operand: 0, face }] => Some((*face, *source.get(*face)?)),
+        _ => None,
+    };
+    let Some(from) = moved.history().and_then(|h| h.faces.iter().map(sources).collect::<Option<Vec<_>>>()) else {
+        return Err(KernelError::Failed("offset: the result does not say which face each of its faces came from".into()));
+    };
+    let kept_apart = match corners {
+        OffsetCorners::Extended => parted(&cut, &source, &picked, &moved, &from),
+        OffsetCorners::Apart => Vec::new(),
+    };
+    let seams = angled_seams(&moved, &from)?;
+    // the history over `body` in place of the one over its cut faces
+    let faces =
+        from.iter().map(|(_, face)| FaceProv { origins: vec![FaceOrigin::Offset { operand: 0, face: *face }], change: Change::Generated }).collect();
+    let history = crate::surfaces::record_history(moved.record(), 1, faces, |_, between, faces| crate::record::meeting(between, faces));
+    Ok((moved.with_checked_history(Some(history), &crate::record::counts(&[body])), kept_apart, seams))
+}
+
+/// The bound the app's crates read is the kernel's.
+const _: () = assert!(OffsetAlong::MOST == solidcore_ops::offset_along::MOST_STATIONS);
+
+/// Where each distance of `along` is taken on the faces `faces` of `body`, near the point `near` of
+/// them, and where it moves that point (tangency-labs/solidcraft#40206): what the view shows the
+/// distances at. A distance the faces have no point for is left out.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for positions that make no course, and faces of no length along the
+/// direction; the kernel's.
+pub fn offset_marks(body: &Body, faces: &[usize], along: &OffsetAlong, near: Vec3) -> Result<Vec<OffsetMark>> {
+    let stations = solidcore_ops::offset_along::Stations::new(&along.at, along.smooth).map_err(|e| KernelError::Invalid(no_course(e)))?;
+    let picked = picked(body, faces, stations.largest(), 0.01)?;
+    let what = "offset: where its distances are";
+    let form = body.ops_body_result("offset", || KernelError::Invalid("a mesh body has no faces to offset".into()))?;
+    let (ops, order) = &*form;
+    let marks = crate::watch::under_stop(|| {
+        let course = ops.distance_over(order, &picked, along.along.into(), stations)?;
+        ops.marks_along(order, &picked, &course, near.into())
+    })
+    .map_err(|e| crate::body::ops_failure(what, e))?;
+    Ok(marks.into_iter().flatten().map(|m| OffsetMark { distance: m.distance, at: m.at.into(), moved: m.moved.into() }).collect())
+}
+
+/// Why positions and distances make no course, in the user's words; positions are counted from 1.
+fn no_course(why: solidcore_ops::offset_along::StationsRefusal) -> String {
+    use solidcore_ops::offset_along::{MOST_STATIONS, StationsRefusal as Why};
+    let nth = |index: usize| index.saturating_add(1);
+    match why {
+        Why::TooFew => "a distance that changes needs a value at position 0 and one at position 1".into(),
+        Why::TooMany => format!("a distance that changes takes at most {MOST_STATIONS} values"),
+        Why::NotFinite { index } => format!("value {} of the changing distance is not a finite position and distance", nth(index)),
+        Why::EndMissing { index: 0 } => "the first value of the changing distance must be at position 0".into(),
+        Why::EndMissing { .. } => "the last value of the changing distance must be at position 1".into(),
+        Why::NotIncreasing { index } => format!("value {} of the changing distance must be at a position past the one before it", nth(index)),
+    }
+}
+
+/// A place as refusals name it, to a thousandth of a millimetre.
+pub(crate) fn place(at: [f64; 3]) -> String {
+    let [x, y, z] = at.map(shown);
+    format!("({x}, {y}, {z})")
+}
+
+/// A length to a thousandth of a millimetre, a value that rounds to zero without its sign.
+pub(crate) fn shown(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+/// A point where the offsets `moved` of faces of `cut` pass through each other, or one through
+/// itself.
+fn passes_through_itself(cut: &Body, moved: &Body) -> Result<Option<[f64; 3]>> {
+    if let Some(cross) = offsets_that_cross(cut, moved)? {
+        return Ok(Some(cross.at.into()));
+    }
+    let what = "an offset that crosses itself";
+    let form = moved.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces to compare".into()))?;
+    let (ops, order) = &*form;
+    let found =
+        crate::guard(what, || crate::watch::under_stop(|| ops.first_face_crossing_itself(order)).map_err(|e| crate::body::ops_failure(what, e)))?;
+    Ok(found.map(|f| f.at))
+}
+
+/// The faces across each two-sided edge of `body`, ascending; an edge of one face, or of more than
+/// two uses, gives none.
+fn neighbours(body: &Body) -> Vec<[usize; 2]> {
+    body.record()
+        .edges
+        .iter()
+        .filter_map(|e| match e.uses.as_slice() {
+            [u, v] if u.face != v.face => Some([u.face.min(v.face) as usize, u.face.max(v.face) as usize]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The picked faces whose offsets came apart across an edge they share: one note for all of them.
+/// `from` holds the face of `cut` and the face of the body each moved face was made from.
+fn parted(cut: &Body, source: &[usize], picked: &[usize], moved: &Body, from: &[(usize, usize)]) -> Vec<OffsetKeptApart> {
+    let mut still: std::collections::BTreeMap<[usize; 2], usize> = std::collections::BTreeMap::new();
+    for [a, b] in neighbours(moved) {
+        if let (Some((a, _)), Some((b, _))) = (from.get(a), from.get(b)) {
+            *still.entry([*a.min(b), *a.max(b)]).or_default() += 1;
+        }
+    }
+    let mut faces: Vec<usize> = Vec::new();
+    for pair in neighbours(cut) {
+        let [Some(a), Some(b)] = pair.map(|f| source.get(f).copied()) else { continue };
+        if !(picked.contains(&a) && picked.contains(&b)) {
+            continue;
+        }
+        match still.get_mut(&pair) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => faces.extend([a, b]),
+        }
+    }
+    faces.sort_unstable();
+    faces.dedup();
+    if faces.is_empty() {
+        return Vec::new();
+    }
+    let defect = OffsetKeptApart::CHANGING_DISTANCE.into();
+    vec![OffsetKeptApart { faces, defect, stage: None, cause: None, unextended: None, face: None, edge: None }]
+}
+
+/// How many places along an edge its two faces' normals are compared at.
+const SEAM_STATIONS: usize = 33;
+
+/// The least angle between two faces that is said, degrees: half of the last digit it is said with.
+const LEAST_SEAM_ANGLE: f64 = 0.005;
+
+/// The edges of `moved` across which its faces meet at an angle, each once a pair of the body's
+/// faces they were made from (`from`, as [`parted`] takes it) with the largest.
+fn angled_seams(moved: &Body, from: &[(usize, usize)]) -> Result<Vec<OffsetSeam>> {
+    let mut largest: std::collections::BTreeMap<[usize; 2], f64> = std::collections::BTreeMap::new();
+    let record = moved.record();
+    for seam in moved.seam_extremes(SEAM_STATIONS)?.seams {
+        let Some([u, v]) = record.edges.get(seam.edge).map(|e| e.uses.as_slice()).and_then(|u| <&[_; 2]>::try_from(u).ok()) else { continue };
+        let (Some((_, a)), Some((_, b))) = (from.get(u.face as usize), from.get(v.face as usize)) else { continue };
+        let angle = largest.entry([*a.min(b), *a.max(b)]).or_default();
+        *angle = angle.max(seam.normal_angle_deg);
+    }
+    Ok(largest.into_iter().filter(|(_, angle)| *angle >= LEAST_SEAM_ANGLE).map(|(faces, angle_deg)| OffsetSeam { faces, angle_deg }).collect())
 }
 
 /// The most pairs of faces [`offsets_that_cross`] intersects. Only pairs that share no corner and
@@ -128,7 +319,6 @@ mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, sphere};
     use cad_geom::det::DetMath;
-    use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
 
     fn rel(a: f64, b: f64) -> f64 {
@@ -436,6 +626,166 @@ mod tests {
         let cross = moved(&floor_and_wall, -12.0).1.expect("the floor passes through the wall");
         assert_eq!(cross.faces, faces_at(&floor_and_wall, Vec3::new(10.0, 0.0, 20.0), Vec3::new(40.0, 40.0, 20.0)));
         assert!((cross.at.y - 12.0).abs() < 1e-6, "{cross:?}");
+    }
+
+    /// The area of `b`, its faces' own exact ones.
+    fn exact_area(b: &Body) -> f64 {
+        (0..b.face_count()).map(|f| b.face_area(f).unwrap().unwrap()).sum()
+    }
+
+    /// `faces` of `b` moved by the distances `at` their positions along `along`, corners extended.
+    fn changing(b: &Body, faces: &[usize], along: Vec3, at: &[[f64; 2]], smooth: bool) -> Result<(Body, Vec<OffsetKeptApart>, Vec<OffsetSeam>)> {
+        let along = OffsetAlong { along, at: at.to_vec(), smooth };
+        offset_surface_along(b, faces, &along, 0.01, OffsetCorners::Extended)
+    }
+
+    /// The table of tangency-labs/solidcraft#40206. A block's top 40 × 20 moved by 2 at x = 0 to 4 at x = 40
+    /// tilts by atan(2/40): 40 · 20 · √(1 + 0.05²). The side of a cylinder of diameter 20, 30
+    /// high, moved by 2 at the bottom to 5 at the top is a cone of radii 12 and 15:
+    /// π (12 + 15) √(30² + 3²). By 2 at both ends it is what one distance of 2 makes, 2π · 12 · 30.
+    #[test]
+    fn a_changing_distance_tilts_a_flat_and_makes_a_cylinder_a_cone() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let top = [face_at(&block, Vec3::new(20.0, 10.0, 10.0))];
+        let (tilted, notes, seams) = changing(&block, &top, Vec3::X, &[[0.0, 2.0], [1.0, 4.0]], false).unwrap();
+        let m = measure(&tilted).unwrap();
+        assert!((m.area - 800.0 * 1.0025f64.sqrt()).abs() < 1e-3 && notes.is_empty() && seams.is_empty(), "{m:?}");
+        assert!((m.bbox.min.z - 12.0).abs() < 1e-9 && (m.bbox.max.z - 14.0).abs() < 1e-9, "{m:?}");
+
+        let can = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+        let side = [face_at(&can, Vec3::new(0.0, 10.0, 15.0))];
+        let (cone, notes, seams) = changing(&can, &side, Vec3::Z, &[[0.0, 2.0], [1.0, 5.0]], false).unwrap();
+        let area = exact_area(&cone);
+        assert!((area - std::f64::consts::PI * 27.0 * 909f64.sqrt()).abs() < 1e-3, "{area}");
+        assert!(cone.face_count() == 1 && notes.is_empty() && seams.is_empty());
+
+        let (even, notes, seams) = changing(&can, &side, Vec3::Z, &[[0.0, 2.0], [1.0, 2.0]], false).unwrap();
+        let (one, _) = offset_surface_with(&can, &side, 2.0, 0.01, OffsetCorners::Extended).unwrap();
+        assert_eq!(even.record(), one.record(), "as by one distance");
+        let area = exact_area(&even);
+        assert!((area - 720.0 * std::f64::consts::PI).abs() < 1e-3 && notes.is_empty() && seams.is_empty(), "{area}");
+    }
+
+    /// A floor 35 long run on tangent into a round of radius 5 (#40206), moved up and out by 1 at
+    /// x = 0 to 5 at x = 40, stays one sheet. Across their edge, x = 35, the distance is 4.5 and
+    /// changes by s = 0.1 a millimetre: the floor's offset leans by atan(s), and the round's, whose
+    /// points move apart by 1 + 4.5 / 5 there, by atan(s / 1.9). They meet at the difference.
+    #[test]
+    fn a_changing_distance_keeps_tangent_faces_joined_and_says_their_angle() {
+        use solidcore_record::{Seg2, Vec2};
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let b = wall_of(vec![
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(35.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(35.0, -5.0), radius: 5.0, start: quarter, sweep: -quarter },
+        ]);
+        let up = if measure(&offset_surface(&b, &[0, 1], 1.0, 0.01).unwrap()).unwrap().bbox.max.y > 0.5 { 1.0 } else { -1.0 };
+        let (out, notes, seams) = changing(&b, &[0, 1], Vec3::X, &[[0.0, up], [1.0, 5.0 * up]], false).unwrap();
+        assert_eq!((out.face_count(), edges(&out)), (2, 7), "sewn along their edge");
+        assert!(notes.is_empty(), "{notes:?}");
+        let want = (0.1f64.det_atan2(1.0) - 0.1f64.det_atan2(1.9)).to_degrees();
+        let [seam] = seams.as_slice() else { panic!("{seams:?}") };
+        assert!(seam.faces == [0, 1] && (seam.angle_deg - want).abs() < 1e-2, "{seam:?} for {want}");
+        let m = measure(&out).unwrap();
+        assert!((m.bbox.max.x - 45.0).abs() < 1e-2, "the round's end moves out by 5: {m:?}");
+    }
+
+    /// The distances of a changing one are shown where they are taken (#40206): on a block's top
+    /// 40 × 20 × 10, from the pick (5, 3), 2, 4 and 1 at x = 0, 10 and 40 with y as picked.
+    #[test]
+    fn a_changing_distance_is_marked_where_it_is_taken() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let near = Vec3::new(5.0, 3.0, 10.0);
+        let along = OffsetAlong { along: Vec3::X, at: vec![[0.0, 2.0], [0.25, 4.0], [1.0, 1.0]], smooth: false };
+        let marks = offset_marks(&block, &[face_at(&block, near)], &along, near).unwrap();
+        assert_eq!(marks.len(), 3);
+        for (mark, (x, d)) in marks.iter().zip([(0.0, 2.0), (10.0, 4.0), (40.0, 1.0)]) {
+            assert_eq!(mark.distance, d);
+            assert!(mark.at.dist(Vec3::new(x, 3.0, 10.0)) < 1e-4 && mark.moved.dist(Vec3::new(x, 3.0, 10.0 + d)) < 1e-4, "{mark:?}");
+        }
+    }
+
+    /// Distances in between (#40206): by 2, 4 and 4 at 0, a half and 1, a flat 40 × 20 leans to x = 20, by
+    /// 0.1, and is level from there on: 20 · 20 · √(1 + 0.1²) + 400, with the turn atan(0.1) said
+    /// inside the one face. Smoothly it turns nowhere, and stays between 2 and 4.
+    #[test]
+    fn a_changing_distance_runs_through_distances_in_between() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let top = face_at(&block, Vec3::new(20.0, 10.0, 10.0));
+        let at = [[0.0, 2.0], [0.5, 4.0], [1.0, 4.0]];
+        let (even, notes, seams) = changing(&block, &[top], Vec3::X, &at, false).unwrap();
+        let area = exact_area(&even);
+        assert!((area - 400.0 * (1.01f64.sqrt() + 1.0)).abs() < 1e-6 && notes.is_empty(), "{area} {notes:?}");
+        assert_eq!((even.face_count(), edges(&even)), (2, 7));
+        let [seam] = seams.as_slice() else { panic!("{seams:?}") };
+        assert!(seam.faces == [top, top] && (seam.angle_deg - 0.1f64.det_atan2(1.0).to_degrees()).abs() < 1e-6, "{seam:?}");
+
+        let (smooth, notes, seams) = changing(&block, &[top], Vec3::X, &at, true).unwrap();
+        assert!(notes.is_empty() && seams.is_empty(), "{notes:?} {seams:?}");
+        assert_eq!((smooth.face_count(), edges(&smooth)), (2, 7));
+        let m = measure(&smooth).unwrap();
+        assert!((m.bbox.min.z - 12.0).abs() < 1e-6 && (m.bbox.max.z - 14.0).abs() < 1e-6, "{m:?}");
+    }
+
+    /// A block's top and side come apart across their sharp edge under a changing distance, saying
+    /// so (#40206); its history names the block's own faces.
+    #[test]
+    fn a_changing_distance_moves_sharp_faces_apart_saying_so() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let two = faces_at(&block, Vec3::new(20.0, 10.0, 10.0), Vec3::new(20.0, 0.0, 5.0));
+        let (out, notes, seams) = changing(&block, &two, Vec3::X, &[[0.0, 1.0], [1.0, 3.0]], false).unwrap();
+        assert_eq!((out.face_count(), edges(&out)), (2, 8));
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        assert_eq!((note.faces.as_slice(), note.defect.as_str()), (&two[..], OffsetKeptApart::CHANGING_DISTANCE));
+        assert!(seams.is_empty(), "{seams:?}");
+        let mut from: Vec<FaceOrigin> = out.history().unwrap().faces.iter().flat_map(|f| f.origins.clone()).collect();
+        from.sort_by_key(|o| if let FaceOrigin::Offset { face, .. } = o { *face } else { usize::MAX });
+        assert_eq!(from, two.map(|face| FaceOrigin::Offset { operand: 0, face }));
+    }
+
+    /// The closed wall 4 across at its waist (#40106's, 10 high) moved in by 1 at the bottom to d at the
+    /// top (#40206): by 1.9 it stays clear of itself; by 3 the waist passes through itself from
+    /// where the distance is 2, half its height, on up, and a place there is in the refusal.
+    #[test]
+    fn a_changing_distance_that_moves_a_wall_through_itself_is_refused_with_the_place() {
+        use solidcore_record::{Seg2, Vec2};
+        let along = (25f64 * 25.0 - 17.0 * 17.0).sqrt();
+        let turn = 17f64.det_atan2(along);
+        let (half, pi) = (std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        let round = |x: f64, from: f64| Seg2::Arc { center: Vec2::new(x, 0.0), radius: 10.0, start: from, sweep: 2.0 * (pi - turn) };
+        let waist = |y: f64, from: f64| Seg2::Arc { center: Vec2::new(0.0, y), radius: 15.0, start: from, sweep: -2.0 * (half - turn) };
+        let ring = wall_of(vec![round(along, turn - pi), waist(17.0, -turn), round(-along, turn), waist(-17.0, pi - turn)]);
+        let by = |d: f64| changing(&ring, &[0, 1, 2, 3], Vec3::Z, &[[0.0, -1.0], [1.0, -d]], false);
+        let (clear, _, _) = by(1.9).unwrap();
+        assert_eq!(clear.face_count(), 4);
+        let refused = by(3.0).map(|_| ()).unwrap_err().to_string();
+        let place = refused.split_once("passes through itself at (").and_then(|(_, rest)| rest.split_once(')')).map(|(at, _)| at);
+        let at: Vec<f64> = place.unwrap_or_else(|| panic!("{refused}")).split(", ").map(|c| c.parse().unwrap()).collect();
+        assert!(at.len() == 3 && at[1].abs() < 1e-3 && (5.0..=10.0).contains(&at[2]), "{refused}");
+    }
+
+    /// A cylinder of radius 10 moved in by 6 at the bottom to 14 at the top (#40206) would turn inside out
+    /// above half its height: refused with the place, the distance there and the radius. A distance
+    /// with no way to run is refused too.
+    #[test]
+    fn a_changing_distance_past_the_radius_is_refused_with_the_place() {
+        let can = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+        let side = [face_at(&can, Vec3::new(0.0, 10.0, 15.0))];
+        let refused = |along: Vec3, at: &[[f64; 2]]| changing(&can, &side, along, at, false).map(|_| ()).unwrap_err().to_string();
+        let said = refused(Vec3::Z, &[[0.0, -6.0], [1.0, -14.0]]);
+        assert!(said.contains("the face's radius of curvature on that side is 10 mm") && said.contains("offset: at ("), "{said}");
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let top = [face_at(&block, Vec3::new(20.0, 10.0, 10.0))];
+        let flat = changing(&block, &top, Vec3::Z, &[[0.0, 1.0], [1.0, 2.0]], false).map(|_| ()).unwrap_err().to_string();
+        assert!(flat.contains("no length along the direction"), "{flat}");
+        for (at, says) in [
+            (&[[0.0, 1.0]][..], "a value at position 0 and one at position 1"),
+            (&[[0.1, 1.0], [1.0, 2.0]], "the first value"),
+            (&[[0.0, 1.0], [0.9, 2.0]], "the last value"),
+            (&[[0.0, 1.0], [0.0, 2.0], [1.0, 2.0]], "value 2 of the changing distance"),
+        ] {
+            let said = refused(Vec3::Z, at);
+            assert!(said.contains(says), "{said}");
+        }
     }
 
     /// A wall of 40 arcs, each tangent to the next and bowed the other way, moved out by 1: many

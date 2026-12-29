@@ -1765,8 +1765,21 @@ pub(super) fn eval(
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, picks_on_bodies, corners } => {
+        FeatureKind::SurfaceOffset {
+            faces,
+            body,
+            distance,
+            chain,
+            tolerance,
+            changing,
+            distances_saved_with: _,
+            stays_surface,
+            shown_pick,
+            picks_on_bodies,
+            corners,
+        } => {
             let d = val(vals, distance, Kind::Length)?;
+            let then = changing.iter().flat_map(|c| &c.then).map(|(at, d)| Ok([*at, val(vals, d, Kind::Length)?])).collect::<Result<Vec<_>>>()?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
@@ -1775,17 +1788,16 @@ pub(super) fn eval(
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
             let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
             let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
-            let (made, kept_apart, cross) = from_shown(doc, st, f, *shown_pick, |st| {
-                let i = body_at(st, body, &faces)?;
-                let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
-                let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
-                let mut picked: Vec<usize> = Vec::new();
-                for p in &picks {
-                    let fi = crate::appearance::face_index_at(mb, *p)
-                        .ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))?;
-                    if !picked.contains(&fi) {
-                        picked.push(fi);
-                    }
+            let (made, said) = from_shown(doc, st, f, *shown_pick, |st| {
+                let (mb, picked) = offset_faces_picked(st, body, &faces, *chain)?;
+                // The same distance everywhere, as expressions can come to, is the one it is.
+                if let Some(changing) = changing.as_ref().filter(|_| then.iter().any(|[_, next]| *next != d)) {
+                    let along = offset_direction(doc, vals, st, f.component, &changing.along)?;
+                    let at = std::iter::once([0.0, d]).chain(then).collect();
+                    let along = kernel::OffsetAlong { along, at, smooth: changing.smooth };
+                    let (moved, kept_apart, seams) = kernel::offset_surface_along(&mb.body, &picked, &along, tol, corners)?;
+                    let said = kept_apart.iter().map(ToString::to_string).chain(offset_seams(&seams, &mb.name)).collect();
+                    return Ok((Traced::step(moved, &[&mb.traced()]), said));
                 }
                 let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
                 // Joined, two faces that share no corner can still move through each other: said,
@@ -1802,14 +1814,12 @@ pub(super) fn eval(
                 } else {
                     None
                 };
-                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart, cross))
+                let said = kept_apart.iter().map(ToString::to_string).chain(cross).collect::<Vec<_>>();
+                Ok((Traced::step(moved, &[&mb.traced()]), said))
             })?;
             // faces extended corners could not join move apart: never silently (#32027)
-            for note in kept_apart {
+            for note in said {
                 append_warning(warning, format!("Offset: {note}"));
-            }
-            if let Some(cross) = cross {
-                append_warning(warning, format!("Offset: {cross}"));
             }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
@@ -4884,6 +4894,76 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize, between: [f64; 2]) -
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
         .collect())
+}
+
+/// The body Surface Offset moves faces of, and those faces: the ones at `faces`, with `chain` and
+/// all that run on smoothly from them.
+fn offset_faces_picked<'a>(st: &'a ModelState, body: &Option<crate::BodyName>, faces: &[Vec3], chain: bool) -> Result<(&'a ModelBody, Vec<usize>)> {
+    let i = body_at(st, body, faces)?;
+    let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
+    let picks = if chain { smooth_chain(mb, faces) } else { faces.to_vec() };
+    let mut picked: Vec<usize> = Vec::new();
+    for p in &picks {
+        let fi = crate::appearance::face_index_at(mb, *p).ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))?;
+        if !picked.contains(&fi) {
+            picked.push(fi);
+        }
+    }
+    Ok((mb, picked))
+}
+
+/// Where the distances of the Surface Offset `f`'s changing distance are taken
+/// ([`crate::Model::offset_marks`]), `st` being the model just before it.
+pub(super) fn offset_marks(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<kernel::OffsetMark>> {
+    let FeatureKind::SurfaceOffset { faces, body, distance, chain, changing: Some(changing), shown_pick, picks_on_bodies, .. } = &f.kind else {
+        return Ok(Vec::new());
+    };
+    let mut at = vec![[0.0, val(vals, distance, Kind::Length)?]];
+    for (position, d) in &changing.then {
+        at.push([*position, val(vals, d, Kind::Length)?]);
+    }
+    let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
+    let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
+    from_shown(doc, st, f, *shown_pick, |st| {
+        let (mb, picked) = offset_faces_picked(st, body, &faces, *chain)?;
+        let along = offset_direction(doc, vals, st, f.component, &changing.along)?;
+        let Some(near) = faces.first() else { return Ok(Vec::new()) };
+        Ok(kernel::offset_marks(&mb.body, &picked, &kernel::OffsetAlong { along, at, smooth: changing.smooth }, *near)?)
+    })
+}
+
+/// The direction Surface Offset's distance changes in (#40206), in the frame of `component`.
+fn offset_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, along: &crate::RibGrowth) -> Result<Vec3> {
+    match along {
+        crate::RibGrowth::Vector { dir } => {
+            crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid("the direction the offset distance changes in must be nonzero".into()))
+        }
+        crate::RibGrowth::Reference { line } => super::more::line_direction(doc, vals, st, component, line, "offset distance's"),
+    }
+}
+
+/// What Surface Offset says of the edges across which the faces a changing distance made of `body`'s
+/// meet at an angle (#40206), numbered as [`crate::face_numbers`] numbers them: the first few.
+fn offset_seams(seams: &[kernel::OffsetSeam], body: &str) -> Vec<String> {
+    const NAMED: usize = 8;
+    let each: Vec<String> = seams
+        .iter()
+        .take(NAMED)
+        .map(|seam| {
+            let [a, b] = seam.faces;
+            if a == b {
+                format!("inside {} ({:.2}°)", crate::face_numbers::faces(&[a]), seam.angle_deg)
+            } else {
+                format!("between {} ({:.2}°)", crate::face_numbers::faces(&seam.faces), seam.angle_deg)
+            }
+        })
+        .collect();
+    let more = seams.len().saturating_sub(each.len());
+    let more = if more > 0 { format!(" and at {more} more edges") } else { String::new() };
+    if each.is_empty() {
+        return Vec::new();
+    }
+    vec![format!("as the distance changes, the new surface of `{body}` turns {}{more}, at most by the angle given", each.join(", "))]
 }
 
 /// What Surface Offset says of two faces of `body` it moved through each other (#40106), numbered

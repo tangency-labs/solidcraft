@@ -21,6 +21,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::offset_along::DistanceAlong;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
@@ -487,7 +488,12 @@ pub(crate) fn uv_swapped(f: &b::Face) -> Option<b::Face> {
 
 /// The history of a record over `operands` operands: its faces' `faces`, each edge's origins as
 /// `edge` gives them (from the edge's index, the faces it bounds, ascending, and `faces`).
-fn record_history(r: &Brep, operands: usize, faces: Vec<FaceProv>, edge: impl Fn(usize, &[usize], &[FaceProv]) -> Vec<EdgeOrigin>) -> History {
+pub(crate) fn record_history(
+    r: &Brep,
+    operands: usize,
+    faces: Vec<FaceProv>,
+    edge: impl Fn(usize, &[usize], &[FaceProv]) -> Vec<EdgeOrigin>,
+) -> History {
     let between = r.edges.iter().map(|e| e.uses.iter().map(|u| u.face as usize).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
     let edges = between.enumerate().map(|(i, between)| EdgeProv { origins: edge(i, &between, &faces), faces: between }).collect();
     History { operands, faces, edges }
@@ -3118,13 +3124,114 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
             }
         }
     }
+    Ok(as_offsets(result, h, &c, &offsets, body, picked))
+}
+
+/// The stitch `result` (with its history `h` over `c`) of the moved faces `picked` of `body`, each
+/// face with the one it is the offset of as its history.
+fn as_offsets(result: Body, h: Option<History>, c: &Canonical, offsets: &Offsets, body: &Body, picked: &[usize]) -> Body {
     let offset = |k: usize, _: usize| FaceOrigin::Offset { operand: 0, face: picked.get(k).copied().unwrap_or(0) };
     let faces = h
-        .and_then(|h| carried(&h, &c, &offsets, 1, offset))
+        .and_then(|h| carried(&h, c, offsets, 1, offset))
         .map(|h| h.faces.into_iter().map(|f| FaceProv { change: Change::Generated, ..f }).collect::<Vec<_>>());
     let rec = result.record();
     let h = faces.map(|faces| record_history(rec, 1, faces, |_, between, faces| record::meeting(between, faces)));
-    Ok(result.with_checked_history(h, &record::counts(&[body])))
+    result.with_checked_history(h, &record::counts(&[body]))
+}
+
+/// The faces `picked` of `body` moved by a distance that changes
+/// (tangency-labs/solidcraft#40206), each point along its normal by the distance `along` gives at
+/// it, sewn as [`offset_faces`] sews: faces that meet smoothly stay joined, since the points of the
+/// edge they share move alike in both. The faces are first cut where the distance's course changes,
+/// so the result's history is over the first body returned, `body` with those cuts; the list says
+/// which face of `body` each of its faces is.
+pub(crate) fn offset_faces_along(body: &Body, picked: &[usize], along: &DistanceAlong, tolerance: f64) -> Result<(Body, Vec<usize>, Body)> {
+    let (cut, source) = cut_at_stations(body, picked, along)?;
+    let wanted: BTreeSet<usize> = picked.iter().copied().collect();
+    let pieces: Vec<usize> = source.iter().enumerate().filter(|(_, f)| wanted.contains(f)).map(|(piece, _)| piece).collect();
+    let moved = pieces.iter().map(|f| imp::offset_face_along(&cut, *f, along)).collect::<Result<Vec<_>>>()?;
+    let all: Vec<usize> = (0..pieces.len()).collect();
+    let sheet = match sew_along(&cut, &pieces, &moved, &all, tolerance) {
+        Ok((sheet, None)) => sheet,
+        // A stitch that sews what the sources do not join: in the groups of its sound seams, and
+        // where those cannot be put side by side it stands, as for one distance.
+        Ok((sheet, Some(groups))) => match sewn_apart(&cut, &pieces, &moved, &groups, tolerance) {
+            Ok(apart) => apart,
+            Err(e) => {
+                unless_stopped(e)?;
+                sheet
+            }
+        },
+        // A stitch refused for all the faces at once: component by component.
+        Err(e @ KernelError::Stopped(_)) => return Err(e),
+        Err(e) => match Parts::of(cut.record(), &pieces.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells()) {
+            Ok(components) if components.len() > 1 => sewn_apart(&cut, &pieces, &moved, &components, tolerance)?,
+            _ => return Err(e),
+        },
+    };
+    Ok((cut, source, sheet))
+}
+
+/// `body` with its faces `picked` cut at each plane where the distance's course `along` changes,
+/// and which face of `body` each face is.
+fn cut_at_stations(body: &Body, picked: &[usize], along: &DistanceAlong) -> Result<(Body, Vec<usize>)> {
+    let mut source: Vec<usize> = (0..body.face_count()).collect();
+    let mut cut = body.clone();
+    let wanted: BTreeSet<usize> = picked.iter().copied().collect();
+    let form = body.ops_body_result("offset", || KernelError::Invalid("a mesh body has no faces to offset".into()))?;
+    let (ops, order) = &*form;
+    let cuts = ops.cuts_along(order, picked, along).map_err(|e| crate::body::ops_failure("offset: where the distance changes", e))?;
+    let square = along.direction();
+    for cut_at in cuts {
+        let plane = Plane::from_normal(cut_at.into(), Vec3::new(square.x, square.y, square.z))
+            .ok_or_else(|| failed("offset: the distance's direction has no length"))?;
+        let faces: Vec<usize> = source.iter().enumerate().filter(|(_, f)| wanted.contains(f)).map(|(piece, _)| piece).collect();
+        if let Some((split, from)) = crate::splitface::split_if_crossed(&cut, &faces, &crate::splitface::SplitTool::Plane(plane))? {
+            source =
+                from.iter().map(|f| source.get(*f).copied().ok_or_else(|| failed("offset: a cut face with no source"))).collect::<Result<_>>()?;
+            cut = split;
+        }
+    }
+    Ok((cut, source))
+}
+
+/// The moved faces `moved` (each with its unproved faces) of the faces `pieces` of `cut` at the
+/// places `group`, stitched within `tolerance`, with history over `cut`; and, where the stitch
+/// sews faces whose sources share no edge ([`Sewing`]), the groups (places in `pieces`) its sound
+/// seams join.
+#[allow(clippy::type_complexity)]
+fn sew_along(cut: &Body, pieces: &[usize], moved: &[(Brep, Vec<usize>)], group: &[usize], tolerance: f64) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    let picked: Vec<usize> = group.iter().filter_map(|k| pieces.get(*k).copied()).collect();
+    let (records, unchecked): (Vec<&Brep>, Vec<Vec<usize>>) = group.iter().filter_map(|k| moved.get(*k)).map(|(r, u)| (r, u.clone())).unzip();
+    let (parts, offsets) = Parts::joined(&records)?;
+    let c = parts.with_unchecked(&offsets, &unchecked).canonical()?;
+    let tol = tolerance.max(c.brep.tolerance);
+    let (result, h) = imp::stitched_offsets(&c, tol)?;
+    let apart = if picked.len() > 1 {
+        let sewing = Sewing::of(cut, &picked, 0.0, tol, &c, &offsets, result.record(), h.as_ref());
+        let groups = || sewing.groups(picked.len()).into_iter().map(|g| g.into_iter().filter_map(|k| group.get(k).copied()).collect()).collect();
+        (!sewing.faithful).then(groups)
+    } else {
+        None
+    };
+    Ok((as_offsets(result, h, &c, &offsets, cut, &picked), apart))
+}
+
+/// [`sew_along`] of each of `groups` on its own, put side by side unsewn; a group whose stitch
+/// still sews what its sources do not join goes face by face.
+fn sewn_apart(cut: &Body, pieces: &[usize], moved: &[(Brep, Vec<usize>)], groups: &[Vec<usize>], tolerance: f64) -> Result<Body> {
+    let mut made = Vec::with_capacity(groups.len());
+    for group in groups {
+        match sew_along(cut, pieces, moved, group, tolerance)? {
+            (sheet, None) => made.push(sheet),
+            (_, Some(_)) => {
+                for k in group {
+                    made.push(sew_along(cut, pieces, moved, &[*k], tolerance)?.0);
+                }
+            }
+        }
+    }
+    side_by_side(cut, made)
 }
 
 /// [`offset_faces`] after the stitch of all the moved faces failed on `e`: the picked faces in
@@ -3213,7 +3320,9 @@ struct Sewing {
 
 impl Sewing {
     /// The stitch `sewn` (with its history `h` over `c`) at `tol` of the faces `picked` of `body`
-    /// moved by `distance`, joined in `c` (each moved record's parts where `offsets` says).
+    /// moved by `distance` (0 for one that changes, which can be 0 along an edge and so keep its
+    /// two images together however sharply its faces turn: every shared edge counts), joined in
+    /// `c` (each moved record's parts where `offsets` says).
     #[allow(clippy::too_many_arguments)]
     fn of(body: &Body, picked: &[usize], distance: f64, tol: f64, c: &Canonical, offsets: &Offsets, sewn: &Brep, h: Option<&History>) -> Sewing {
         let r = body.record();
@@ -6372,9 +6481,47 @@ mod imp {
     /// unproved faces. A face the body holds unproved goes in so: read as proved, its sampled bound
     /// is refused (#38550).
     pub(super) fn offset_face(body: &Body, f: usize, d: f64) -> Result<(Brep, Vec<usize>)> {
+        moved_face(body, f, |sheet| sheet.offset_sheet(d).map_err(|e| offset_refused(d, e)))
+    }
+
+    /// [`offset_face`] by the distance `along` gives at each point.
+    pub(super) fn offset_face_along(body: &Body, f: usize, along: &super::DistanceAlong) -> Result<(Brep, Vec<usize>)> {
+        moved_face(body, f, |sheet| sheet.offset_sheet_along(along).map_err(|e| along_refused(along, e)))
+    }
+
+    /// The refusal of a face's offset by the changing distance `along`: where it folds, the place,
+    /// the distance there and the face's radius of curvature on that side. Anything else stays the
+    /// kernel's own error.
+    fn along_refused(along: &super::DistanceAlong, e: solidcraft_smlib::Error) -> KernelError {
+        let words = match &e {
+            solidcraft_smlib::Error::WallFolds { largest: Some(radius), at: Some(at) } if radius.is_finite() && *radius > 0.0 => {
+                along.at((*at).into()).ok().map(|d| {
+                    format!(
+                        "offset: at {} the distance is {} mm and the face's radius of curvature on that side is {} mm, so the offset would fold over \
+                         itself; keep the distance there below that radius",
+                        crate::surface_offset::place(*at),
+                        crate::surface_offset::shown(d),
+                        crate::surface_offset::shown(*radius)
+                    )
+                })
+            }
+            solidcraft_smlib::Error::WallFolds { at: Some(at), .. } => Some(format!(
+                "offset: at {} the distance is more than the face curves on that side, so the offset would fold over itself; use a smaller distance there",
+                crate::surface_offset::place(*at)
+            )),
+            _ => None,
+        };
+        match words {
+            Some(words) => crate::failure::translated(e, |_| KernelError::Invalid(words)),
+            None => sm("offset")(e),
+        }
+    }
+
+    /// The face `f` of `body` alone as `moved` makes it, checked as [`offset_face`] says.
+    fn moved_face(body: &Body, f: usize, moved: impl FnOnce(&SmBrep) -> Result<SmBrep>) -> Result<(Brep, Vec<usize>)> {
         let one = Parts::of_body(body, body.record(), &[(f, false)])?.canonical()?;
         let sheet = SmBrep::from_record_unchecked(&one.brep, true, &one.unchecked).map_err(sm("offset"))?;
-        let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
+        let moved = moved(&sheet)?;
         if !crate::validation::skipped() {
             let check = moved.check(CheckLevel::All).map_err(sm("offset"))?;
             if !check.is_valid() {

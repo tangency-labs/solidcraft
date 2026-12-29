@@ -276,6 +276,7 @@ const ANSWERING: &[&str] = &[
     "stitch_imported",
     "sheet_from_net",
     "offset_sheet",
+    "offset_sheet_along",
     "offset_sheet_joined",
     "turns_sharply",
     "classify_point",
@@ -510,6 +511,9 @@ fn every_entry_point_answers() {
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
     says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
     says("offset_sheet", sheet.offset_sheet(1.0));
+    let stations = solidcore_ops::offset_along::Stations::new(&[[0.0, 1.0], [1.0, 2.0]], false).unwrap();
+    let along = solidcore_ops::offset_along::distance_along(stations, [0.0; 3], [10.0, 0.0, 0.0]).unwrap();
+    says("offset_sheet_along", sheet.offset_sheet_along(&along));
     says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
     assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
     says("turns_sharply", sheet.turns_sharply(1.0));

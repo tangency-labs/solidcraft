@@ -5945,6 +5945,58 @@ fn offset_surface_dialog_takes_faces_a_distance_and_the_chain() {
     assert_eq!(back.inputs[0].items.len(), 1);
 }
 
+/// Offset Surface's distance set to change (#40206): it needs a direction, sends the distances at
+/// their positions in order, comes back with them on an edit, shows each at its place in the
+/// preview, and goes back to one distance. A flat 40 × 20 from 2 to 5 at 10 along and on to 4.
+#[test]
+fn offset_surface_dialog_takes_a_distance_that_changes() {
+    let mut app =
+        app_with(json!([{"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Box"}}]));
+    let mut d = start(&mut app, vec![], "surface.offset");
+    d.inputs[0].items = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    if let Kind::Surface(crate::dialogs_surface::Surf::Offset { distance, .. }) = &mut d.kind {
+        *distance = "2 mm".into();
+    }
+    assert_eq!(apply_commands(&app, &d).unwrap().remove(0).1["distance"], json!("2 mm"), "one distance as before");
+    d.extra.insert("changing".into(), json!(true));
+    d.extra.insert("end_distance".into(), json!("4 mm"));
+    d.extra.insert("mid".into(), json!([[0.75, "3 mm"], [0.25, "5 mm"]]));
+    assert!(apply_commands(&app, &d).unwrap_err().contains("direction"), "no direction yet");
+    let along = edge(&app, Vec3::new(20.0, 0.0, 10.0));
+    let mut active = 0;
+    let accept = crate::selection::AXES | crate::selection::EDGES | crate::selection::SKETCH_LINES;
+    crate::dialogs::set_object_accepting(&mut d.inputs, &mut active, "Direction", accept, true);
+    d.inputs[1].items = vec![along];
+    let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p["distance"]["at"], json!([[0, "2 mm"], [0.25, "5 mm"], [0.75, "3 mm"], [1, "4 mm"]]), "{p}");
+    assert_eq!(p["distance"]["smooth"], json!(false), "{p}");
+    app.session.execute(&id, &p).unwrap();
+    // 20 · √(length² + change²) for each stretch: 10 mm by 3, 20 mm by 2, 10 mm by 1
+    let want = 20.0 * (109f64.sqrt() + 404f64.sqrt() + 101f64.sqrt());
+    let area = app.session.model.state().bodies.last().unwrap().mesh().measure().area;
+    assert!((area - want).abs() < 1e-6, "{area} for {want}");
+
+    let fid = app.session.doc.features.last().unwrap().id;
+    let marks = app.session.model.offset_marks(&app.session.doc, fid).unwrap().unwrap();
+    let places: Vec<[f64; 3]> = marks.iter().map(|m| [m.distance, m.at.x, m.moved.z]).collect();
+    let wanted = [[2.0, 0.0, 12.0], [5.0, 10.0, 15.0], [3.0, 30.0, 13.0], [4.0, 40.0, 14.0]];
+    let near = places.iter().zip(&wanted).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3));
+    assert!(places.len() == 4 && near, "{places:?}");
+
+    let mut back = crate::dialogs::for_feature(&app, fid, None).unwrap();
+    assert_eq!(back.extra.get("changing"), Some(&json!(true)));
+    assert_eq!(back.extra.get("end_distance"), Some(&json!("4 mm")));
+    assert_eq!(back.extra.get("mid"), Some(&json!([[0.25, "5 mm"], [0.75, "3 mm"]])));
+    let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
+    assert_eq!(p["params"]["distance"]["at"], json!([[0, "2 mm"], [0.25, "5 mm"], [0.75, "3 mm"], [1, "4 mm"]]), "{p}");
+    back.extra.insert("changing".into(), json!(false));
+    let (id, p) = apply_commands(&app, &back).unwrap().remove(0);
+    assert_eq!(p["params"]["distance"], json!("2 mm"), "{p}");
+    app.session.execute(&id, &p).unwrap();
+    let area = app.session.model.state().bodies.last().unwrap().mesh().measure().area;
+    assert!((area - 800.0).abs() < 1e-6, "{area}");
+}
+
 #[test]
 fn patch_dialog_fills_a_loop_of_edges_that_is_not_planar() {
     // A box with its top cut away by a sideways cylinder: its rim is a closed loop of four

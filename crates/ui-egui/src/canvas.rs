@@ -968,6 +968,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if crate::loft_handles::applies(&d) {
         crate::loft_handles::show(app, ui, painter, proj, &mut d);
     }
+    crate::dialogs_offset_changing::show_marks(app, painter, proj, &d);
     if matches!(d.kind, Kind::Section { .. }) {
         section_references(app, &d, painter, proj);
     }

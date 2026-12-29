@@ -451,6 +451,25 @@ pub fn offset_surface_with(
     solidcraft_kernel_solidcore::offset_surface_with(body, faces, distance, tolerance, corners)
 }
 
+/// [`solidcraft_kernel_solidcore::offset_surface_along`], marking the OffsetFaces operation's
+/// family used, as [`offset_surface`] does.
+#[allow(clippy::type_complexity)]
+pub fn offset_surface_along(
+    body: &Body,
+    faces: &[usize],
+    along: &OffsetAlong,
+    tolerance: f64,
+    corners: OffsetCorners,
+) -> Result<(Body, Vec<OffsetKeptApart>, Vec<OffsetSeam>)> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_surface_along(body, faces, along, tolerance, corners)
+}
+
+/// [`solidcraft_kernel_solidcore::offset_marks`], which only reads `body`.
+pub fn offset_marks(body: &Body, faces: &[usize], along: &OffsetAlong, near: Vec3) -> Result<Vec<OffsetMark>> {
+    solidcraft_kernel_solidcore::offset_marks(body, faces, along, near)
+}
+
 /// [`solidcraft_kernel_solidcore::offset_tool`], marking the OffsetFaces operation's family used.
 /// Asked first of the kernel holding the body, adopted over `[b]`; else solidcore's.
 #[allow(clippy::too_many_arguments)]

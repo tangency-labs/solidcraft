@@ -62,6 +62,32 @@ fn a_copied_revolve_turns_about_the_copied_sketchs_line() {
     near(volume(&mut s, copied), ring(20.0));
 }
 
+/// An offset whose distance changes along a line, copied with its component, runs along the copy's
+/// line: turning the original's line leaves the copy as it was (#40206). A 40 × 20 flat, off by 2
+/// to 4 along (a, b)/c, reaches L = (40 a + 20 b)/c that way and tilts to 800 √(1 + (2/L)²).
+#[test]
+fn a_copied_offset_that_changes_along_a_line_follows_the_copied_line() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Way"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[30,40]],"ids":["way"]}));
+    run(&mut s, "sketch.dimension", json!({"entities":["way.start","way.end"],"type":"horizontal","value":30}));
+    let rise = run(&mut s, "sketch.dimension", json!({"entities":["way.start","way.end"],"type":"vertical","value":40}));
+    run(&mut s, "sketch.finish", json!({}));
+    let distance = json!({"along":{"sketch":"Way","curve":"way"},"at":[[0,2],[1,4]]});
+    run(&mut s, "surface.offset", json!({"body":"Block","faces":[[20,10,10]],"distance":distance,"body_name":"Off"}));
+    let copied = copy(&mut s, part)["component"].as_u64().unwrap();
+    // The block's own faces are 2 (40 · 20 + 40 · 10 + 20 · 10) = 2800.
+    let area = |reach: f64| 2800.0 + 800.0 * (1.0 + 4.0 / (reach * reach)).sqrt();
+    let got = |s: &mut Session, id: u64| run(s, "component.properties", json!({"component":id}))["total"]["area_mm2"].as_f64().unwrap();
+    near(got(&mut s, copied), area(40.0));
+    // 30 across and 72 up is 5, 12, 13.
+    run(&mut s, "parameters.change", json!({"name":rise["param"],"expression":"72 mm"}));
+    near(got(&mut s, part), area(440.0 / 13.0));
+    near(got(&mut s, copied), area(40.0));
+}
+
 #[test]
 fn nested_definition_dag_and_histories_are_independent() {
     let mut s = Session::default();

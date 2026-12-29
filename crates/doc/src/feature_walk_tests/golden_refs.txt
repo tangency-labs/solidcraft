@@ -296,6 +296,9 @@ surface_blend
   remap_bodies: from.body
 surface_offset
   remap_bodies: body
+surface_offset_changing
+  remap_bodies: body
+surface_offset_along_line
 surface_midsurface
   remap_bodies: body
 surface_fillet

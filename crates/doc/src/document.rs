@@ -1217,7 +1217,8 @@ pub enum ScaleAbout {
     Pick { at: GeoRef },
 }
 
-/// A straight wall's growth, independent of the sketch plane and of its run.
+/// A straight wall's growth, independent of the sketch plane and of its run, or the direction an
+/// offset's distance changes in ([`OffsetChange`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RibGrowth {
@@ -1225,6 +1226,23 @@ pub enum RibGrowth {
     Vector { dir: Dir },
     /// A picked straight edge, sketch line or axis, resolved again at each rebuild.
     Reference { line: ObjectRef },
+}
+
+/// How an Offset Surface's distance changes along its faces (#40206): the feature's `distance`
+/// where they begin along `along`, and those of `then` on from there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct OffsetChange {
+    /// The direction the distance runs along: a vector, or a picked straight edge, sketch line or
+    /// axis.
+    pub along: RibGrowth,
+    /// The further distances, each with its position: past 0, where the picked faces begin along
+    /// the direction, each past the one before it, the last at 1, where they end.
+    #[walk(length = |i: usize, n: usize| if i + 1 == n { "End distance" } else { "Middle distance" })]
+    pub then: Vec<(f64, Expr)>,
+    /// With distances in between: the distance changes smoothly through them, and not evenly from
+    /// each to the next.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smooth: bool,
 }
 
 /// Revolve axis.
@@ -4633,6 +4651,15 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// A distance that changes along the faces (#40206), `distance` where they begin. None:
+        /// `distance` everywhere, as features saved before it
+        /// (`format/pending/offset-changing-distance.rs`). Its distances are the last of the
+        /// feature's inputs ([`crate::SavedInputs`]), so it stays after `tolerance`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changing: Option<OffsetChange>,
+        /// What that goes with, in the file only ([`crate::SavedWith`]): `None` in an open design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distances_saved_with: Option<crate::SavedWith>,
         /// How picked faces that turn sharply across an edge they share move (#32027): as one
         /// sheet, each extended or trimmed to meet its neighbour, or each on its own, coming apart
         /// there. New features save it; `None`, a design saved before it, builds apart, as it

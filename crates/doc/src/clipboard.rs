@@ -1138,6 +1138,9 @@ impl crate::Feature {
             K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => {
                 remap_geo(at, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
+            K::SurfaceOffset { changing: Some(crate::OffsetChange { along: crate::RibGrowth::Reference { line }, .. }), .. } => {
+                remap_geo(&mut line.0, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            }
             // An Align frame's joint origin finds its faces and edges by name, as the feature's
             // own face names are found.
             K::Align { from_frame, to_frame, .. } => {
