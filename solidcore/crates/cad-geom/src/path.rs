@@ -1056,20 +1056,35 @@ fn bernstein_interior_roots(coeffs: &[f64]) -> Vec<f64> {
 
 /// Whether `path` runs square to `normal` all the way: at `samples + 1` evenly spaced stations of
 /// every span ([`PathSpan::along`]), its direction of travel is within `tol` (the sine of the
-/// angle) of square to the normal. `false` for an empty path, a zero normal, or a span that does
-/// not evaluate. A profile on a plane with that normal, carried along such a path with the path's
-/// turns, stays in its plane (#29057).
+/// angle) of square to the normal. A curve drawn on a plane square to the normal is looked at in
+/// its ends only, so a cusp on its way does not count against it. `false` for an empty path, a
+/// zero normal, or a span that does not evaluate. A profile on a plane with that normal, carried
+/// along such a path with the path's turns, stays in its plane (#29057).
 #[must_use]
 pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64) -> bool {
     let Some(n) = unit3(normal) else { return false };
     let samples = samples.max(1);
     !path.is_empty()
         && path.iter().all(|s| {
+            let samples = pieces_to_look_at(s, n, samples, tol);
             (0..=samples).all(|i| {
                 s.along(i as f64 / samples as f64)
                     .is_some_and(|(_, t)| crate::vector::dot(n.into(), t.into()).abs() < tol)
             })
         })
+}
+
+/// The pieces [`runs_square_to`] cuts `span` into, asked for `samples`, to look at the direction of
+/// travel at their ends. One is enough, to tell whether the span evaluates, for a curve drawn on a
+/// plane square to the unit `n`: every direction of travel is one of that plane's, so its sine to
+/// `n` is at most the sum of those of the plane's two axes. Half of `tol` is asked of the sum, so
+/// that rounding cannot tell this answer from the one all the stations give.
+fn pieces_to_look_at(span: &PathSpan, n: Vec3, samples: usize, tol: f64) -> usize {
+    let off = |axis: Vec3| crate::vector::dot(n.into(), axis.into()).abs();
+    match span {
+        PathSpan::Curve { plane, .. } if off(plane.x) + off(plane.y) < 0.5 * tol => 1,
+        _ => samples,
+    }
 }
 
 /// Where a path bends more tightly than a section swept along it allows ([`folding_bend`]).
@@ -1404,6 +1419,82 @@ mod tests {
             1e-6
         ));
         assert!(!runs_square_to(&[], z, 16, 1e-6));
+    }
+
+    /// `seg` drawn on a plane that the X axis runs in and that rises by `tilt` along Y.
+    fn drawn_on_a_tilted_plane(tilt: f64, seg: Seg2) -> PathSpan {
+        let y = Vec3::new(0.0, 1.0, tilt);
+        let plane = plane_new(Vec3::ZERO, Vec3::X, y).unwrap();
+        PathSpan::Curve { plane, seg }
+    }
+
+    /// Of a wave and a bow drawn on that plane: the pieces looked at to tell whether they run
+    /// square to Z, and whether they do, which has to be what all their stations say.
+    fn square_to_z(tilt: f64) -> [(usize, bool); 2] {
+        let v = Vec2::new;
+        let n = Vec3::new(0.0, 0.0, 1.0);
+        let wave = Seg2::Cubic {
+            p0: v(0.0, 0.0),
+            p1: v(3.0, 5.0),
+            p2: v(6.0, -5.0),
+            p3: v(9.0, 1.0),
+        };
+        let bow = Seg2::Conic {
+            a: v(0.0, 0.0),
+            apex: v(4.0, 6.0),
+            b: v(9.0, 0.0),
+            w: 0.7,
+        };
+        [wave, bow].map(|seg| {
+            let span = drawn_on_a_tilted_plane(tilt, seg);
+            let square = runs_square_to(&[span], n, 64, 1e-6);
+            let stations = (0..=64).all(|i| {
+                let (_, t) = span.along(f64::from(i) / 64.0).unwrap();
+                t.z.abs() < 1e-6
+            });
+            assert_eq!(square, stations, "{tilt}");
+            (pieces_to_look_at(&span, n, 64, 1e-6), square)
+        })
+    }
+
+    /// A curve drawn on a plane is square to that plane's normal all along, which its ends and the
+    /// plane tell, on a plane tilted by less than half the tolerance too. One drawn into a point
+    /// has no direction, and runs nowhere.
+    #[test]
+    fn a_curve_drawn_on_a_plane_is_square_to_its_normal_by_the_plane_alone() {
+        for tilt in [0.0, 4e-7] {
+            assert_eq!(square_to_z(tilt), [(1, true); 2], "{tilt}");
+        }
+        let v = Vec2::new;
+        let n = Vec3::new(0.0, 0.0, 1.0);
+        let p = v(2.0, 3.0);
+        let point = Seg2::Cubic {
+            p0: p,
+            p1: p,
+            p2: p,
+            p3: p,
+        };
+        let point = drawn_on_a_tilted_plane(0.0, point);
+        assert!(!runs_square_to(&[point], n, 64, 1e-6));
+        // This curve stands still halfway, at one of the stations, where it has no direction or
+        // only one that rounding gives.
+        let cusp = Seg2::Cubic {
+            p0: v(0.0, 0.0),
+            p1: v(1.0, 1.0),
+            p2: v(0.0, 1.0),
+            p3: v(1.0, 0.0),
+        };
+        let cusp = drawn_on_a_tilted_plane(0.0, cusp);
+        assert!(runs_square_to(&[cusp], n, 64, 1e-6));
+    }
+
+    /// On a plane tilted by more than half the tolerance the plane alone does not tell: all the
+    /// stations of the curve are looked at, and they decide.
+    #[test]
+    fn a_curve_drawn_on_a_tilted_plane_is_square_to_a_direction_where_its_stations_are() {
+        for (tilt, square) in [(9e-7, true), (3e-6, false), (1.0, false)] {
+            assert_eq!(square_to_z(tilt), [(64, square); 2], "{tilt}");
+        }
     }
 
     /// An arc of negative angle runs the other way round its axis, and its tangents say so:
