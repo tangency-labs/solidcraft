@@ -26,6 +26,7 @@ use solidcore::surface::procedural_blend::ProceduralBlend;
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::SolidError;
 use solidcore_record::brep::blend::BlendDefinition;
+use solidcore_record::Vec3;
 
 use crate::error::{Error, Result};
 
@@ -38,6 +39,20 @@ pub type Knots<'a> = (&'a [f64], usize);
 #[must_use]
 pub fn piece_at((knots, degree): Knots<'_>, points: usize, x: f64) -> usize {
     span(knots, degree, points, x)
+}
+
+/// How far a foot stated at `stated` on a support lies at most from `rail`, where the round's net
+/// meets that support. `held` is the nearest place to it on the support itself, and the last
+/// argument the support's point and first derivatives there: past its ends a support is carried on
+/// straight.
+#[must_use]
+pub fn off_the_rail(
+    rail: Vec3,
+    stated: [f64; 2],
+    held: [f64; 2],
+    (at, along_u, along_v): (Vec3, Vec3, Vec3),
+) -> f64 {
+    cad_geom::vec_geom::distance_carried_on(rail, at, [along_u, along_v], stated, held)
 }
 
 /// Something of the feet of one section, or of many: for each support, by `u` and `v`.

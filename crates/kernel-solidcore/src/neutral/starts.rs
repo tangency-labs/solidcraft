@@ -12,7 +12,7 @@
 //! Nothing here is taken for true. The kernel solves each section from these places and proves the
 //! net against what it finds, or the definition is lost.
 
-use cad_geom::vec_geom::Vec3Geom;
+use solidcore_ops::blend_feet::off_the_rail;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Surface;
 use solidcore_record::brep::blend::{NurbsCurveRecord, NurbsSurfaceRecord};
@@ -161,8 +161,7 @@ impl Rails<'_> {
             };
             let held: [f64; 2] = std::array::from_fn(|i| ends(i).map_or(uv[i], |[a, b]| uv[i].max(a).min(b)));
             if let Some(p) = place {
-                let (s, su, sv) = surface.derivs(held[0], held[1]).ok_or_else(lost)?;
-                let far = s.distance(p) + (uv[0] - held[0]).abs() * su.length() + (uv[1] - held[1]).abs() * sv.length();
+                let far = off_the_rail(p, uv, held, surface.derivs(held[0], held[1]).ok_or_else(lost)?);
                 if !(far <= size) {
                     return Err(format!("its section is stated to meet a support {far} mm from where its net does, on another branch of it"));
                 }
