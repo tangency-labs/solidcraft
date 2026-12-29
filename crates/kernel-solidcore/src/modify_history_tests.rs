@@ -367,6 +367,18 @@ fn shell_of_a_painted_body() {
     assert!(with(h, &[FaceOrigin::Offset { operand: 0, face: top }]).is_empty());
 }
 
+/// #42979: a cylinder's wall with a rib is stored in two pieces, split at its seam. One point
+/// drafts the whole wall, as both points do.
+#[test]
+fn one_point_drafts_a_round_wall_stored_in_pieces() {
+    let pin = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let rib = box_solid(Vec3::new(0.0, -4.0, 0.0), Vec3::new(16.0, 4.0, 20.0)).unwrap();
+    let part = crate::boolean(&pin, &rib, crate::BoolOp::Union).unwrap().unwrap();
+    let drafted = crate::draft(&part, &[Vec3::new(-10.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 1f64.to_radians()).unwrap();
+    let volume = crate::measure_mass(&drafted).unwrap().volume;
+    assert!((volume - 7098.8982).abs() < 0.01, "{volume}");
+}
+
 #[test]
 fn draft_tilts_faces() {
     let b = cube();
