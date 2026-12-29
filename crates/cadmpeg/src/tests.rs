@@ -848,6 +848,100 @@ fn same_bodies(a: &[(bool, usize, f64, [f64; 6])], b: &[(bool, usize, f64, [f64;
         })
 }
 
+/// `entries` as a zip archive, each stored as it is.
+fn stored_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+    let crc =
+        |bytes: &[u8]| !bytes.iter().fold(!0u32, |crc, b| (0..8).fold(crc ^ u32::from(*b), |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())));
+    let (mut files, mut list) = (Vec::new(), Vec::new());
+    for (name, text) in entries {
+        let size = text.len() as u32;
+        // From the version needed to the length of the extra field.
+        let mut entry = [20u16, 0, 0, 0, 0x21].map(u16::to_le_bytes).concat();
+        entry.extend([crc(text.as_bytes()), size, size].map(u32::to_le_bytes).concat());
+        entry.extend([name.len() as u16, 0].map(u16::to_le_bytes).concat());
+        list.extend([&b"PK\x01\x02\x14\0"[..], &entry, &[0; 10], &(files.len() as u32).to_le_bytes(), name.as_bytes()].concat());
+        files.extend([&b"PK\x03\x04"[..], &entry, name.as_bytes(), text.as_bytes()].concat());
+    }
+    let count = (entries.len() as u16).to_le_bytes();
+    let end = [&b"PK\x05\x06\0\0\0\0"[..], &count, &count, &(list.len() as u32).to_le_bytes(), &(files.len() as u32).to_le_bytes(), &[0; 2]];
+    [files, list, end.concat()].concat()
+}
+
+/// A FreeCAD part written by hand: the cylinder of radius 5 mm about z from z = 0 up to the plane
+/// z = 10 + x, so 5√2 by 5 mm in the ellipse at its top. That ellipse is trimmed to a whole turn
+/// from the angle `start`, where the cylinder's seam and vertices are; the solid stands `up` mm
+/// higher by a placement of its own in the shape.
+fn slanted_cylinder(start: f64, up: f64) -> Vec<u8> {
+    use std::f64::consts::{FRAC_1_SQRT_2 as S, SQRT_2, TAU};
+    let (n, c) = start.sin_cos();
+    let (x, y, height, turned) = (5.0 * c, 5.0 * n, 10.0 + 5.0 * c, start + TAU);
+    let round = format!("2 0 0 0 0 0 1 {c:?} {n:?} 0 {:?} {c:?} 0 5", -n);
+    let slant = format!("{:?} 0 {S:?} {S:?} 0 {S:?} 0 1 0", -S);
+    let vertex = |z: f64| format!("Ve\n1e-07\n{x:?} {y:?} {z:?}\n0 0\n\n0101101\n*");
+    let edge = |curve: u8, from: f64, to: f64, ends: &str| format!("Ed\n 1e-07 1 1 0\n1  {curve} 0 {from:?} {to:?}\n0\n\n0101000\n{ends} *");
+    let wire = |edges: &str| format!("Wi\n\n0101100\n{edges} *");
+    let face = |surface: u8, flags: &str, wire: &str| format!("Fa\n0  1e-07 {surface} 0\n\n{flags}\n{wire} *");
+    // Each shape names those before it by their place from the end of the list, 14 to 1.
+    let shapes = [
+        vertex(0.0),
+        vertex(height),
+        edge(1, 0.0, TAU, "+14 0 -14 0"),
+        edge(2, start, turned, "+13 0 -13 0"),
+        edge(3, 0.0, height, "+14 0 -13 0"),
+        wire("+12 0"),
+        wire("+11 0"),
+        wire("+12 0 +10 0 -11 0 -10 0"),
+        face(1, "0111000", "+9 0"),
+        face(2, "0111000", "+8 0"),
+        face(3, "0101000", "+7 0"),
+        "Sh\n\n0101100\n-6 0 +5 0 +4 0 *".to_string(),
+        "So\n\n0100000\n+3 0 *".to_string(),
+        "Co\n\n1100000\n+2 1 *".to_string(),
+    ];
+    let brep = [
+        format!("\nCASCADE Topology V1, (c) Matra-Datavision\nLocations 1\n1\n1 0 0 0\n0 1 0 0\n0 0 1 {up:?}"),
+        format!("Curve2ds 0\nCurves 3\n{round}\n8 {start:?} {turned:?}\n3 0 0 10 {slant} {:?} 5\n1 {x:?} {y:?} 0 0 0 1", 5.0 * SQRT_2),
+        "Polygon3D 0\nPolygonOnTriangulations 0\nSurfaces 3\n1 0 0 0 0 0 1 1 0 0 0 1 0".to_string(),
+        format!("1 0 0 10 {slant}\n{round}\nTriangulations 0\n\nTShapes {}\n{}\n\n+1 0 \n", shapes.len(), shapes.join("\n")),
+    ]
+    .join("\n");
+    let document = r#"<?xml version='1.0' encoding='utf-8'?>
+<Document SchemaVersion="4" ProgramVersion="0.21" FileVersion="1">
+ <Properties Count="0"></Properties>
+ <Objects Count="1"><Object type="Part::Feature" name="Cut" id="1"/></Objects>
+ <ObjectData Count="1"><Object name="Cut"><Properties Count="2">
+  <Property name="Label" type="App::PropertyString"><String value="Cut"/></Property>
+  <Property name="Shape" type="Part::PropertyPartShape"><Part file="PartShape.brp"/></Property>
+ </Properties></Object></ObjectData>
+</Document>"#;
+    stored_zip(&[("Document.xml", document), ("PartShape.brp", &brep)])
+}
+
+/// A solid with an edge on an ellipse trimmed to start anywhere comes in whole by both routes
+/// (#43878): three faces and 250π mm³ (the plane at its top is 10 mm up on average), from z = 0 to
+/// 15, moved up with the solid's own placement. The trims start on the ellipse's axes, one ulp
+/// off them (where cadmpeg no longer states the ellipse as one) and between them.
+#[test]
+fn a_freecad_solid_with_a_trimmed_ellipse_edge_is_whole() {
+    use std::f64::consts::PI;
+    for start in [0.0, PI, PI.next_up(), 0.5, PI / 2.0, 2.5] {
+        for up in [0.0, 20.0] {
+            let what = format!("trimmed from {start:?}, {up} mm up");
+            let file = slanted_cylinder(start, up);
+            let (step, losses) = staged::restate_as_step("cut.FCStd", &file, DEFAULT_MAX_BYTES).unwrap();
+            let (records, warnings) = by_records(&neutral(&file, "cut.FCStd"));
+            let routes = [("STEP", solidcraft_kernel::step_import(&step).map_err(|e| e.to_string()), losses), ("records", records, warnings)];
+            for (route, imported, notes) in routes {
+                let bodies = built(&imported.unwrap_or_else(|e| panic!("{what}, {route}: {e} {notes:?}")));
+                let [(true, 3, volume, bbox)] = bodies.as_slice() else { panic!("{what}, {route}: {bodies:?} {notes:?}") };
+                assert!((volume - 250.0 * PI).abs() < 1e-6 * 250.0 * PI, "{what}, {route}: {volume}");
+                assert!((bbox[2] - up).abs() < 1e-6 && (bbox[5] - up - 15.0).abs() < 1e-3, "{what}, {route}: {bbox:?}");
+                assert!(!notes.iter().any(|n| n.contains("unsupported") || n.contains("ellipse")), "{what}, {route}: {notes:?}");
+            }
+        }
+    }
+}
+
 /// The parts compared between the two routes: every FreeCAD and Rhino fixture, and every
 /// step-conformance part decoded by cadmpeg's STEP decoder (as the cadmpeg STEP reader reads it),
 /// and the import kernel cases whose surfaces the records once read differently

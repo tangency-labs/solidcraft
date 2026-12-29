@@ -1,7 +1,8 @@
 //! CADIR's curve and surface carriers as record curves and surfaces.
 //!
-//! A curve keeps its parameter exactly: an edge's interval on the CADIR carrier is its interval
-//! on the record curve. CADIR's line is `origin + t direction` with a unit direction, its circle
+//! A curve keeps its parameter: an edge's interval on the CADIR carrier is its interval on the
+//! record curve, less a constant for a stretched circle or ellipse alone (below), 0 for every
+//! other. CADIR's line is `origin + t direction` with a unit direction, its circle
 //! and ellipse are at the angle `t` from the frame's reference direction (the major axis of an
 //! ellipse) about its axis, and a NURBS curve is on its own knots: the record's line through
 //! `origin` and `origin + direction`, and its circle, ellipse and spline, have the same `t`. A
@@ -37,7 +38,11 @@
 //! A placed carrier (`Transformed`) is its basis mapped by its affine placement, when that is a
 //! rotation and a uniform scale (with a move): frames turn, lengths scale and parameters are
 //! kept, and a spindle or horn torus's revolution has its circle and axis mapped. A placement
-//! that shears, scales unevenly or mirrors is refused. What the placement
+//! that shears, scales unevenly or mirrors is refused, but on a circle or ellipse: any affine map
+//! that does not flatten one makes it an ellipse. cadmpeg states an ellipse trimmed to start off
+//! its axes that way, as the unit circle under the map whose columns are two conjugate
+//! semi-diameters, its angle 0 where the trim starts. It is read as the exact ellipse, whose angle
+//! is the carrier's less a constant ([`Carrier::Stretched`]). What a placement
 //! differs from a similarity by (its rounding), and the rounding of the map itself, moves a
 //! point of the carrier by at most a fixed fraction (its `slack`) of its distance from the
 //! origin; the carrier is refused unless that, over the largest distance from the origin of a
@@ -51,12 +56,20 @@
 //! of its direction too: the record holds a line by two points, and the second one's rounding
 //! turns the line by up to an ulp of it over its length, which grows with the parameter.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use cadmpeg_ir::document::CadIr;
+use cadmpeg_ir::geometry::analytic::EllipseCurve;
 use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition;
 use cadmpeg_ir::geometry::{
-    CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry,
+    Curve, CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry,
 };
+use cadmpeg_ir::ids::CurveId;
+use cadmpeg_ir::math::{Point3, Vector3};
+use cadmpeg_ir::topology::EdgeCarrier;
 use cadmpeg_ir::units::OrthonormalFrame3;
 use solidcore::Vec3;
+use solidcore::math::det;
 use solidcore_record::brep::{Curve as BCurve, Frame, Surface as BSurface};
 use solidcore_step::assembly::{SweptSurface, spline_curve, spline_surface};
 
@@ -120,6 +133,16 @@ fn point(p: cadmpeg_ir::math::Point3) -> [f64; 3] {
 fn unit(u: &cadmpeg_ir::units::UnitVector3) -> Vec3 {
     let r = u.as_raw();
     Vec3::new(r.x, r.y, r.z)
+}
+
+/// The linear part of the affine map `rows` on `d`.
+fn turned(rows: &[[f64; 4]; 3], d: [f64; 3]) -> [f64; 3] {
+    rows.map(|r| r[0] * d[0] + r[1] * d[1] + r[2] * d[2])
+}
+
+/// The affine map `rows` on the point `p`.
+fn moved(rows: &[[f64; 4]; 3], p: [f64; 3]) -> [f64; 3] {
+    rows.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
 }
 
 /// The record frame of a CADIR frame at `origin`: x its reference direction, z its axis.
@@ -248,13 +271,12 @@ impl Similarity {
     }
 
     pub(crate) fn point(&self, p: [f64; 3]) -> [f64; 3] {
-        self.rows
-            .map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
+        moved(&self.rows, p)
     }
 
     /// A vector (a direction times a length): scaled with the placement.
     fn vector(&self, d: [f64; 3]) -> [f64; 3] {
-        self.rows.map(|r| r[0] * d[0] + r[1] * d[1] + r[2] * d[2])
+        turned(&self.rows, d)
     }
 
     /// A unit direction: turned, still unit.
@@ -541,6 +563,13 @@ pub(crate) enum Carrier {
     /// A record curve with CADIR's parameter; `periodic`: a spline CADIR evaluates modulo its
     /// period, so an edge's interval on it may lie past its range or across its seam.
     Curve { curve: BCurve, periodic: bool },
+    /// The ellipse a placement stretches a circle or ellipse to ([`stretched`]): its angle is
+    /// CADIR's parameter less `ahead`.
+    Stretched {
+        frame: Frame,
+        radii: [f64; 2],
+        ahead: f64,
+    },
     /// A parabola (`vertex + f t² x + 2 f t y`), which the record holds as the exact spline over
     /// each edge's interval.
     Parabola {
@@ -587,7 +616,11 @@ fn solved_curve(g: &SolvedCurveGeometry, depth: usize, fit: Fit) -> R<Option<(Ca
             if depth >= MAX_PLACEMENTS {
                 return Err("placed curves nested too deeply".into());
             }
-            let s = Similarity::of(placed.transform().rows3())?;
+            let rows = placed.transform().rows3();
+            let s = match Similarity::of(rows) {
+                Ok(s) => s,
+                Err(why) => return stretched(placed.basis(), rows, depth, fit, why),
+            };
             let Some((basis, inner)) = solved_curve(placed.basis(), depth + 1, fit.through(&s))?
             else {
                 return Ok(None);
@@ -596,6 +629,15 @@ fn solved_curve(g: &SolvedCurveGeometry, depth: usize, fit: Fit) -> R<Option<(Ca
                 Carrier::Curve { curve, periodic } => Carrier::Curve {
                     curve: s.curve(curve)?,
                     periodic,
+                },
+                Carrier::Stretched {
+                    frame,
+                    radii,
+                    ahead,
+                } => Carrier::Stretched {
+                    frame: s.frame(&frame),
+                    radii: radii.map(|r| r * s.scale()),
+                    ahead,
                 },
                 Carrier::Parabola {
                     vertex,
@@ -626,6 +668,9 @@ fn solved_curve(g: &SolvedCurveGeometry, depth: usize, fit: Fit) -> R<Option<(Ca
                 Carrier::Curve { curve, .. } => {
                     (curve_reach(curve, fit), line_rounding(curve, fit))
                 }
+                Carrier::Stretched { frame, radii, .. } => {
+                    (norm(frame.origin) + radii[0].max(radii[1]), 0.0)
+                }
                 Carrier::Parabola { vertex: o, .. } | Carrier::Hyperbola { center: o, .. } => {
                     (fit.extent + 2.0 * norm(*o), 0.0)
                 }
@@ -645,6 +690,174 @@ fn solved_curve(g: &SolvedCurveGeometry, depth: usize, fit: Fit) -> R<Option<(Ca
         }
     };
     Ok(Some((carrier, bound)))
+}
+
+/// A circle or ellipse under the affine map `rows`, which is no similarity (`why` says how), and
+/// how far rounding may move it, as [`solved_curve`] has them; a carrier of any other kind is
+/// refused with `why`, and so is a map that flattens the curve to a segment or a point.
+///
+/// The map takes `c + a cos t x + b sin t y` to `C + cos t U + sin t W`, with `U` and `W` conjugate
+/// semi-diameters of an ellipse. With `t = s + q` that is `C + cos s P + sin s Q`, where
+/// `P = cos q U + sin q W` and `Q = cos q W - sin q U`, and `P·Q = 0` when
+/// `tan 2q = 2 U·W / (U·U - W·W)`: `P` and `Q` are then its semi-axes, `P` the longer for the `q`
+/// of `atan2`, and `s = t - q` its angle from `P` towards `Q`. (Where `U` and `W` are square and
+/// of one length, a circle, any `q` does.) That holds whatever side the map turns the plane to.
+///
+/// The basis's own bound is taken with nothing to hold it to, and held here: the map stretches it
+/// by at most the Frobenius norm of its linear part. The rounding of the map and of the axes is a
+/// few ε of the lengths it adds (the placed centre's terms and the semi-diameters), within 64 ε
+/// of their sum.
+fn stretched(
+    basis: &SolvedCurveGeometry,
+    rows: [[f64; 4]; 3],
+    depth: usize,
+    fit: Fit,
+    why: String,
+) -> R<Option<(Carrier, f64)>> {
+    let unheld = Fit {
+        tolerance: f64::INFINITY,
+        extent: f64::INFINITY,
+    };
+    let Some((basis, inner)) = solved_curve(basis, depth + 1, unheld)? else {
+        return Ok(None);
+    };
+    let (frame, radii, ahead) = match basis {
+        Carrier::Curve {
+            curve: BCurve::Circle { frame, radius },
+            ..
+        } => (frame, [radius; 2], 0.0),
+        Carrier::Curve {
+            curve: BCurve::Ellipse { frame, radii },
+            ..
+        } => (frame, radii, 0.0),
+        Carrier::Stretched {
+            frame,
+            radii,
+            ahead,
+        } => (frame, radii, ahead),
+        _ => return Err(why),
+    };
+    let [u, w] = [(frame.x_axis, radii[0]), (frame.y_axis, radii[1])]
+        .map(|(axis, radius)| v(turned(&rows, axis)) * radius);
+    // Over the longer of the two, so that no square overflows or vanishes.
+    let size = u.length().max(w.length());
+    if !(size > 0.0 && size.is_finite()) {
+        return Err(why);
+    }
+    let (u, w) = (u * (1.0 / size), w * (1.0 / size));
+    let turn = 0.5 * det::atan2(2.0 * u.dot(w), u.dot(u) - w.dot(w));
+    let (sin, cos) = det::sin_cos(turn);
+    let (major, minor) = (u * cos + w * sin, w * cos - u * sin);
+    let long = major.length();
+    let x = major * (1.0 / long);
+    // Square to the major axis again: what rounding leaves along it is small beside the major
+    // axis, but not beside a minor axis much shorter than it.
+    let square = minor - x * minor.dot(x);
+    let short = square.length();
+    if !(short > SIMILARITY * long) {
+        return Err(why);
+    }
+    let y = square * (1.0 / short);
+    let y = y - x * y.dot(x);
+    let y = y * (1.0 / y.length());
+    let origin = moved(&rows, frame.origin);
+    let norm_of = |f: fn(&[f64; 4]) -> f64| rows.iter().map(f).sum::<f64>().sqrt();
+    let stretch = norm_of(|r| r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    let shift = norm_of(|r| r[3] * r[3]);
+    let lengths = stretch * (norm(frame.origin) + radii[0].abs().max(radii[1].abs())) + shift;
+    let bound = stretch * inner + 64.0 * f64::EPSILON * lengths;
+    if !(bound <= fit.tolerance) {
+        return Err(unsupported(format!(
+            "a stretched circle or ellipse, which its placement's rounding may move by \
+             {bound:.1e} mm, past the tolerance {}",
+            fit.tolerance
+        )));
+    }
+    let carrier = Carrier::Stretched {
+        frame: Frame {
+            origin,
+            x_axis: a(x),
+            y_axis: a(y),
+        },
+        radii: [size * long, size * short],
+        ahead: ahead + turn,
+    };
+    Ok(Some((carrier, bound)))
+}
+
+/// The edges of `ir` on a circle or ellipse that a placement stretches, moved onto the exact
+/// ellipse it is ([`stretched`]), each edge's interval on that ellipse's angle: for a writer that
+/// has no form for the placed carrier. The ellipse is a curve of its own, named after the one it
+/// restates, which whatever else refers to it still finds with its own parameter. A carrier with a
+/// construction is left as it is, and so is one that is not read.
+pub fn restate_stretched_ellipses(ir: &mut CadIr) {
+    let fit = Fit {
+        tolerance: crate::tolerance(ir),
+        extent: 0.0,
+    };
+    let mut restated: BTreeMap<CurveId, (CurveId, f64)> = BTreeMap::new();
+    let mut ellipses = Vec::new();
+    let taken: BTreeSet<&str> = (ir.geometry.curves.iter())
+        .map(|c| c.id.as_str())
+        .filter(|id| id.ends_with("-ellipse"))
+        .collect();
+    for curve in &ir.geometry.curves {
+        let CurveGeometry::Solved(placed @ SolvedCurveGeometry::Transformed(_)) = &curve.geometry
+        else {
+            continue;
+        };
+        let Ok(Some((
+            Carrier::Stretched {
+                frame,
+                radii,
+                ahead,
+            },
+            _,
+        ))) = solved_curve(placed, 0, fit)
+        else {
+            continue;
+        };
+        let (x, y) = (v(frame.x_axis), v(frame.y_axis));
+        let direction = |d: Vec3| Vector3::new(d.x, d.y, d.z);
+        let [cx, cy, cz] = frame.origin;
+        let (Ok(ellipse), Ok(id)) = (
+            EllipseCurve::try_new(
+                Point3::new(cx, cy, cz),
+                direction(x.cross(y)),
+                direction(x),
+                radii[0],
+                radii[1],
+            ),
+            CurveId::try_from(format!("{}-ellipse", curve.id)),
+        ) else {
+            continue;
+        };
+        if taken.contains(id.as_str()) {
+            continue;
+        }
+        ellipses.push(Curve {
+            id: id.clone(),
+            geometry: CurveGeometry::Solved(SolvedCurveGeometry::Ellipse(ellipse)),
+            parameter_range: None,
+            source_object: curve.source_object.clone(),
+        });
+        restated.insert(curve.id.clone(), (id, ahead));
+    }
+    if ellipses.is_empty() {
+        return;
+    }
+    for edge in &mut ir.geometry.edges {
+        let Some((id, ahead)) = edge.curve().and_then(|c| restated.get(c)) else {
+            continue;
+        };
+        let interval = edge.param_range().map(|r| r.get().map(|t| t - ahead));
+        if let Ok(carrier) = EdgeCarrier::new(Some(id.clone()), interval) {
+            edge.carrier = carrier;
+        }
+    }
+    ir.geometry.curves.extend(ellipses);
+    // CADIR holds its entities in the order of their ids.
+    (ir.geometry.curves).sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
 }
 
 /// The record curve of a carrier that is one, with CADIR's parameter, or `None` for a degenerate
@@ -765,6 +978,8 @@ pub(crate) fn directrix(d: &ProceduralSurfaceDefinition) -> Option<&cadmpeg_ir::
 pub(crate) fn swept(d: &ProceduralSurfaceDefinition, profile: Carrier) -> R<(SweptSurface, bool)> {
     let profile = match profile {
         Carrier::Curve { curve, .. } => curve,
+        // A sweep or revolution is the same surface whatever the angle its profile counts from.
+        Carrier::Stretched { frame, radii, .. } => BCurve::Ellipse { frame, radii },
         Carrier::Parabola { .. } | Carrier::Hyperbola { .. } => {
             return Err(unsupported("a parabola or hyperbola swept or revolved"));
         }
