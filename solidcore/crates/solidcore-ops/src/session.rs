@@ -50,9 +50,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, GapClosing,
-    Grazes, HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
-    UpstreamFixes,
+    Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds, PoleReading,
+    PoleReadings, UpstreamFixes,
 };
+pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -345,6 +346,27 @@ pub(crate) fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with this thread's booleans as those of two bodies the user combines: one of a ball or
+/// a ring that comes out in doubt is done again with the pieces its seams cut the crossing into
+/// joined (tangency-labs/solidcraft#39711). A boolean inside another operation, such as a round, is
+/// not: it has its own ways on from a refusal, and an empty answer means something to it. Puts the
+/// thread's own state back after it, also when `f` panics.
+pub fn combining<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMBINING.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(COMBINING.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread's booleans are of two bodies the user combines ([`combining`]).
+pub(crate) fn combines() -> bool {
+    COMBINING.with(Cell::get)
+}
+
 /// Whether this thread is in a later try of an operation: one of [`trying_again`], or the second
 /// of [`settling_grazes`].
 pub(crate) fn later_try() -> bool {
@@ -352,12 +374,14 @@ pub(crate) fn later_try() -> bool {
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
-/// points near poles as before, putting back the thread's own after it, also when `f` panics.
+/// points near poles and where two branches meet as before, putting back the thread's own after it,
+/// also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let readings = readings
         .with_poles(own.poles().clone())
-        .with_kept_short(own.kept_short().clone());
+        .with_kept_short(own.kept_short().clone())
+        .with_meetings(own.meetings().clone());
     with_readings(readings, f)
 }
 
@@ -932,6 +956,39 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     first
 }
 
+/// `first`, the answer of `attempt`, an operation on a body that is one whole ball, or where it
+/// does not stand (`stands`) the first answer that does with the ball turned about its centre:
+/// `attempt` makes it on the ball so turned ([`crate::boolean::turned_ball`],
+/// tangency-labs/solidcraft#32271). A ball's poles and the seam between them are only where its
+/// surface's parameters begin and end, no feature of it, yet a boolean whose curves end or run a
+/// few hundredths of a micrometre beside them can take the two for one. Turned about its centre
+/// the ball is the same body with its poles and seam elsewhere. An operation that stands as the
+/// ball lies is never made again, so what built keeps its faces and edges. Where no turn helps it
+/// is `first`, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`]. A try with the ball turned does not start the second tries of
+/// [`settling_poles`] and [`settling_splits`] ([`trying_again`]).
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_turned_balls<T>(
+    first: T,
+    mut attempt: impl FnMut(BallTurn) -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    for turn in BallTurn::ALL {
+        let answer = trying_again(|| attempt(turn));
+        if stands(&answer) {
+            return answer;
+        }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
@@ -998,6 +1055,33 @@ pub fn settling_grazes<T>(
     first
 }
 
+/// What `attempt` gives, and whether a march along a crossing curve turned aside in it at a point
+/// where two branches meet ([`Meetings`], tangency-labs/solidcraft#41868): one that is refused may
+/// then build with the marches going on over such points ([`stepping_over_meetings`]). Never inside
+/// that: one second try starts no other.
+pub fn noting_meetings<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.meetings().are_stepped_over() {
+        return (attempt(), false);
+    }
+    let meetings = Meetings::default();
+    let made = with_readings(own.clone().with_meetings(meetings.clone()), attempt);
+    if meetings.turned_aside() {
+        // (an attempt this one is part of turned aside too)
+        own.meetings().note_turned_aside();
+    }
+    (made, meetings.turned_aside())
+}
+
+/// `attempt` with the marches along crossing curves going on over points where two branches meet:
+/// the second try of an operation refused after one turned aside there ([`noting_meetings`]), and so a
+/// later try ([`trying_again`]). Its answer is taken only where the first does not stand
+/// ([`settling_by`]), so nothing that builds without it changes.
+pub fn stepping_over_meetings<T>(attempt: impl FnOnce() -> T) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    trying_again(|| with_readings(own.with_meetings(Meetings::stepped_over()), attempt))
+}
+
 /// What `attempt` gives, and whether an edge's two crossings of a face were kept apart in it that
 /// one vertex could hold ([`Grazes`]): its answer may then be wrong however well it checks
 /// ([`settling_grazes`]).
@@ -1024,16 +1108,26 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// An answer that does not stand is also tried with the vertices beside a seam merged as without it
 /// where one was moved off an edge whose tolerance covers the seam, or by more than a tenth of that
 /// tolerance ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its
-/// face, and two bodies' walls can run a hair apart.
-/// In a later try of the operation ([`trying_again`]) that is not tried again.
+/// face, and two bodies' walls can run a hair apart. Then it is tried without the crossings of two
+/// faces that run beside an edge both bodies share, where there were some
+/// ([`ContactReadings::without_lines_beside`], tangency-labs/solidcraft#41733).
+/// Before both, it is tried with the sections of turned spline walls traced where one was taken as
+/// the wall's own curve ([`ContactReadings::tracing_turned_walls`], tangency-labs/solidcraft#41915).
+/// In a later try of the operation ([`trying_again`]) none of the three is tried again.
 ///
-/// Last, an answer that does not stand is tried with a flat face and a cylinder's face apart where
+/// An answer that still does not stand is tried with a flat face and a cylinder's face apart where
 /// they were taken as coincident and only stay together along a strip
 /// ([`ContactReadings::along_all_over`], tangency-labs/solidcraft#41541): a box's side can stop a
 /// hair inside a bore. Not in a later try either.
 ///
+/// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
+/// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
+/// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
+/// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
+///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so or two faces were taken so.
+/// vertex was moved so, such a crossing was kept, two faces were taken so, two faces touched so or a
+/// wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1055,7 +1149,10 @@ pub fn settling_splits_held<T>(
 ) -> T {
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
+    let line_beside = Cell::new(false);
     let in_part = Cell::new(false);
+    let strip = Cell::new(false);
+    let own_curve = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -1063,7 +1160,10 @@ pub fn settling_splits_held<T>(
                 let readings = c.borrow();
                 split.set(split.get() || readings.split_at_tolerance());
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
+                line_beside.set(line_beside.get() || readings.had_line_beside());
                 in_part.set(in_part.get() || readings.along_in_part());
+                strip.set(strip.get() || readings.touched_along_a_strip());
+                own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
             answer
         },
@@ -1071,7 +1171,15 @@ pub fn settling_splits_held<T>(
         &refuted,
         &shown,
     );
-    if !split.get() && !left_edge.get() && !in_part.get() {
+    let doubts = [
+        &split,
+        &left_edge,
+        &line_beside,
+        &in_part,
+        &strip,
+        &own_curve,
+    ];
+    if !doubts.into_iter().any(Cell::get) {
         return first;
     }
     // (asked of the answer given, which is not always the last one made)
@@ -1100,16 +1208,32 @@ pub fn settling_splits_held<T>(
         }
     }
     // (nor inside the second try of [`settling_grazes`]: one second try starts no other)
-    if left_edge.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
-        let (on_edge, stands) = again(ContactReadings::on_loose_edges);
-        if stands {
-            return on_edge;
+    let last = [
+        (
+            own_curve.get(),
+            ContactReadings::tracing_turned_walls as fn(&ContactReadings) -> ContactReadings,
+        ),
+        (left_edge.get(), ContactReadings::on_loose_edges),
+        (line_beside.get(), ContactReadings::without_lines_beside),
+    ];
+    for (noted, readings) in last {
+        if noted && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+            let (answer, stands) = again(readings);
+            if stands {
+                return answer;
+            }
         }
     }
     if in_part.get() && !stood && !TRYING_AGAIN.with(Cell::get) {
         let (apart, stands) = again(ContactReadings::along_all_over);
         if stands {
             return apart;
+        }
+    }
+    if strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (patched, stands) = again(ContactReadings::one_patch);
+        if stands {
+            return patched;
         }
     }
     DETAIL.with(|d| d.replace(words));
@@ -1258,11 +1382,14 @@ where
     let as_caller = || {
         with_thread_fixes(Some(fixes), || {
             certifying(certify, || {
-                reading_contacts(contacts.clone(), || {
-                    holding_grazes(grazes.clone(), || {
-                        crate::fuel::within(fuel, || match &token {
-                            Some(t) => crate::cancel::within(t, run_loop),
-                            None => run_loop(),
+                let meetings = contacts.meetings().clone();
+                with_readings(ContactReadings::default().with_meetings(meetings), || {
+                    reading_contacts(contacts.clone(), || {
+                        holding_grazes(grazes.clone(), || {
+                            crate::fuel::within(fuel, || match &token {
+                                Some(t) => crate::cancel::within(t, run_loop),
+                                None => run_loop(),
+                            });
                         });
                     });
                 });
@@ -1543,6 +1670,8 @@ thread_local! {
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread is in a later try of an operation ([`trying_again`]).
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread's booleans are of two bodies the user combines ([`combining`]).
+    static COMBINING: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// When this thread's shells close their narrow gaps, and whether one was refused with them

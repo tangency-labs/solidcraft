@@ -1054,6 +1054,8 @@ impl SurfaceIntersector<'_> {
             .map(|&id| self.point(id).cloned())
             .collect::<Result<Vec<_>>>()?;
 
+        let pnts = self.close_ring_at_its_side(k, pnts)?;
+
         let lone_start_on_found_curve = self.lone_start_on_found_curve.take();
 
         // check no points to flush.
@@ -2694,8 +2696,8 @@ mod tests {
             .unwrap();
             if p.crv_deriv().x < 0.0 {
                 p.curve_pv[1] = -p.curve_pv[1];
-                for s in 0..2 {
-                    p.uv_curve_pv[s][1] = -p.uv_curve_pv[s][1];
+                for uv in &mut p.uv_curve_pv {
+                    uv[1] = -uv[1];
                 }
             }
             p.curve_parameter = t;

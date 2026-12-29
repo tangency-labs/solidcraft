@@ -289,6 +289,120 @@ fn popped_out_browser() -> (Harness, egui::ViewportId) {
     (h, windows[0])
 }
 
+/// Click down the window's rows until `focused`: a row was hit. False when none was.
+fn click_a_row(h: &mut Harness, window: egui::ViewportId, x: f32, focused: impl Fn(&Harness) -> bool) -> bool {
+    (0..60).any(|row| {
+        let at = egui::pos2(x, 14.0 + 10.0 * row as f32);
+        for events in [click(at, egui::PointerButton::Primary), release(at, egui::PointerButton::Primary), Vec::new()] {
+            send(window, events);
+            frame(h, Vec::new());
+        }
+        focused(h)
+    })
+}
+
+/// Press `key` in the window that has the keyboard, let go a frame later as a hand does, and let the
+/// view settle.
+fn arrow_in(h: &mut Harness, window: egui::ViewportId, key: egui::Key, modifiers: egui::Modifiers) {
+    let press = |pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+    let down = vec![egui::Event::ModifiersChanged(modifiers), press(true)];
+    let up = vec![press(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)];
+    for events in [down, up] {
+        if window == egui::ViewportId::ROOT {
+            frame(h, events);
+        } else {
+            send(window, events);
+            frame(h, Vec::new());
+        }
+    }
+    for _ in 0..3 {
+        frame(h, Vec::new());
+    }
+}
+
+/// The camera of the view in the first view window.
+fn child_camera(h: &Harness) -> solidcraft_viewport::Camera {
+    h.app.docs.views.windows()[0].views.active().spec.expect("the view window's view has a camera").camera
+}
+
+/// The Browser in its own window has that window's keyboard only: the arrows pressed in the main
+/// window still turn the view there, and Preferences open in the main window leaves the Browser its
+/// keys.
+#[test]
+fn a_popped_out_browser_and_the_main_window_each_keep_their_own_keys() {
+    let (mut h, browser) = popped_out_browser();
+    h.app.preferences.navigation.look_at_anim = false;
+    h.call("ui.prefs", json!({"open": "General"}));
+    for _ in 0..3 {
+        frame(&mut h, Vec::new());
+    }
+    let on_xy = |h: &Harness| h.app.tree.content.keyboard_in(browser).is_some() && format!("{:?}", h.app.session.selection).contains("XY");
+    assert!(click_a_row(&mut h, browser, 80.0, on_xy), "a click on the XY plane's row gives the popped-out Browser the keyboard");
+    let before = h.app.cam;
+    arrow_in(&mut h, browser, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert!(h.app.prefs_window.shell.open);
+    let selected = format!("{:?}", h.app.session.selection);
+    assert!(selected.contains("XZ"), "Down goes to the next plane with Preferences open in the main window: {selected}");
+    assert_eq!(h.app.cam, before, "and turns no view");
+    h.app.prefs_window.shell.open = false;
+    FOCUSED.with(|f| *f.borrow_mut() = None);
+    frame(&mut h, Vec::new());
+    assert!(!crate::browser::has_keyboard(&h.app, &h.ctx), "the main window's keys are not the Browser's");
+    arrow_in(&mut h, egui::ViewportId::ROOT, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    assert!((h.app.cam.yaw - before.yaw).abs() > 0.1, "Left turns the main window's view");
+}
+
+/// A view window's keys are its own: the main window's Browser does not hold them back, and a
+/// Browser among the window's own panels does. In clean view that Browser is gone, so the arrows
+/// turn the view again.
+#[test]
+fn a_view_windows_arrows_belong_to_its_own_browser_or_its_view() {
+    let (mut h, children) = windows(1);
+    let child = children[0];
+    h.app.preferences.navigation.look_at_anim = false;
+    let row = crate::scenario::handle_at("row:Body1").expect("the main window's Browser row");
+    frame(&mut h, click(row, egui::PointerButton::Primary));
+    frame(&mut h, release(row, egui::PointerButton::Primary));
+    frame(&mut h, Vec::new());
+    assert!(h.app.tree.content.keyboard_in(egui::ViewportId::ROOT).is_some(), "the main window's Browser has its keyboard");
+    FOCUSED.with(|f| *f.borrow_mut() = Some(child));
+    frame(&mut h, Vec::new());
+    let before = child_camera(&h);
+    arrow_in(&mut h, child, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    assert!((child_camera(&h).yaw - before.yaw).abs() > 0.1, "Left turns the view window's view");
+
+    let (_, window) = crate::documents::view_window_ids(&h.app)[0];
+    h.app.run("tab.window.set_options", json!({"window": window, "panels": true})).unwrap();
+    for _ in 0..8 {
+        frame(&mut h, Vec::new());
+    }
+    let own = |h: &Harness| crate::view_windows::host_browser_focused(&h.app, 0, child);
+    assert!(click_a_row(&mut h, child, 100.0, own), "a click on a row of the window's own Browser gives it the keyboard");
+    let before = child_camera(&h);
+    for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+        arrow_in(&mut h, child, egui::Key::ArrowUp, modifiers);
+        assert_eq!(child_camera(&h), before, "the arrows are its Browser's now ({modifiers:?})");
+    }
+
+    // The first arrow is the view's, with no frame drawn in between.
+    h.app.run("tab.window.clean", json!({"window": window, "on": true})).unwrap();
+    let before = child_camera(&h);
+    arrow_in(&mut h, child, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    assert!((child_camera(&h).yaw - before.yaw).abs() > 0.1, "Left turns the clean view");
+    assert!(!own(&h), "clean view shows no Browser");
+
+    h.app.run("tab.window.clean", json!({"window": window, "on": false})).unwrap();
+    for _ in 0..8 {
+        frame(&mut h, Vec::new());
+    }
+    assert!(click_a_row(&mut h, child, 100.0, own), "its Browser is back and takes the keyboard");
+    h.app.run("tab.window.set_options", json!({"window": window, "panels": false})).unwrap();
+    let before = child_camera(&h);
+    arrow_in(&mut h, child, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    assert!((child_camera(&h).yaw - before.yaw).abs() > 0.1, "Left turns the view of the window without panels");
+    assert!(!own(&h), "no panels, no Browser");
+}
+
 fn click(at: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
     let modifiers = egui::Modifiers::NONE;
     vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button, pressed: true, modifiers }]
