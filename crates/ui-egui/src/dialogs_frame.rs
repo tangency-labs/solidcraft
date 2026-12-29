@@ -2335,6 +2335,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         MemberProfile::Library { profile } => {
             m.load_dims_from_spec(profile);
             if let Some(name) = profile.size.as_deref()
+                && frame::sizes::find(name).is_some_and(|size| frame::ProfileSpec::of_size(&size).dims == profile.dims)
                 && m.select_standard_size(name)
             {
                 m.standard_size = true;

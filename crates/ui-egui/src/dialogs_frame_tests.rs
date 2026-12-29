@@ -4383,6 +4383,42 @@ fn standard_size_picker_builds_reopens_and_copies_to_custom() {
     assert_eq!(c[0].1["params"]["profile"]["thickness"], json!("8 mm"), "{}", c[0].1);
 }
 
+/// A saved member naming a standard size (`RSC 203x89`) whose saved dimensions differ from the
+/// catalogue (for example a height of 200 instead of 203.2) reopens on its plain profile with the
+/// saved dimensions, and confirming without changes keeps that height instead of replacing it from
+/// the table.
+#[test]
+fn editing_a_named_size_with_custom_saved_dimensions_keeps_them() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    app.run("frame.member", json!({"sketch": sketch_id(&app, "Frame"), "lines": &lines[..1], "profile": {"size": "RSC 203x89"}})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let feat = app.session.doc_mut().feature_mut(f).unwrap();
+    if let FeatureKind::FrameMember { profile: MemberProfile::Library { profile }, .. } = &mut feat.kind {
+        let mut saved = serde_json::to_value(&*profile).unwrap();
+        saved["height"] = json!("200");
+        *profile = serde_json::from_value(saved).unwrap();
+    } else {
+        panic!("expected a library frame member");
+    }
+
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let m = member(&mut e);
+    assert!(!m.standard_size, "mismatched saved dimensions must stay on the plain profile");
+    assert_eq!(frame::profile_kinds()[m.kind].kind, "channel");
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    let prof = &c[0].1["params"]["profile"];
+    assert_eq!(prof["kind"], json!("channel"), "{prof}");
+    assert!(prof.get("size").is_none(), "must not overwrite with table lookup: {prof}");
+    assert_eq!(prof["height"], json!("200 mm"), "{prof}");
+    run_all(&mut app, c);
+    let FeatureKind::FrameMember { profile: MemberProfile::Library { profile }, .. } = &app.session.doc.feature(f).unwrap().kind else {
+        panic!("expected a library frame member after redefine");
+    };
+    assert_eq!(profile.dims.get("height").map(|e| e.as_str()), Some("200 mm"));
+}
+
 /// Interactive UI check: choosing Standard Size in Profile exposes Family and Size dropdowns,
 /// builds a European section (`UPN 320`), and switching back to Channel copies its dimensions for
 /// custom editing.
