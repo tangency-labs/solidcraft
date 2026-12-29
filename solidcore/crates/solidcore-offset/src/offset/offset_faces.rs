@@ -6542,7 +6542,7 @@ impl OffsetFacesExecutive {
 
     /// The stretch [`stretch::plan`] finds for `face` moved by `t`, or `None` where a round beside the
     /// face is one that stays ([`Self::beside`]) or is cut right through
-    /// ([`split_rounds::any_split_round`]); with it, whether a round beside the face is one
+    /// ([`split_rounds::leaves_a_round`]); with it, whether a round beside the face is one
     /// only the trim tells of, where the ordinary edit goes first.
     ///
     /// # Errors
@@ -6563,7 +6563,7 @@ impl OffsetFacesExecutive {
         // (tangency-labs/solidcraft#41440) under a rounded rim, what a slot or a hole leaves of a
         // round beside the face hangs on it as a whole round does, and the rest of the corner,
         // past the cut, would stay behind
-        if split_rounds::any_split_round(k, b, &[face], tol)? {
+        if split_rounds::leaves_a_round(k, b, face, tol)? {
             return Ok(None);
         }
         Ok(match self.beside(k, b, face, tol)? {
@@ -6800,7 +6800,7 @@ impl OffsetFacesExecutive {
             _ if !blends.is_empty() => {
                 // (tangency-labs/solidcraft#41440, #41611) a corner that a hole, a slot or a notch
                 // cuts through is none of the rounds that follow: the face would move without it
-                if split_rounds::any_split_round(k, b, &[face], tol)?
+                if split_rounds::leaves_a_round(k, b, face, tol)?
                     || cut_rounds::parted_from(k, b, face, &blends, tol)?
                 {
                     return Err(match refused {

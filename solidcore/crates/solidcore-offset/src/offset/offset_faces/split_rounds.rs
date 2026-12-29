@@ -4,8 +4,11 @@
 //!
 //! Neither piece is a blend between two faces any more, so none follows the move: the side would
 //! move and its corner stay behind. A round hole is filled for the move and drilled again
-//! (`cut_rounds`, tangency-labs/solidcraft#41611); what is left for this are a slot or a notch, and a
-//! hole that cannot be filled.
+//! (`cut_rounds`, tangency-labs/solidcraft#41611), before this is asked; what is left for it are a slot
+//! or a notch, and a hole that cannot be filled.
+//!
+//! The two moves that take the rounds beside a face along, the stretch and the one with the rounds off
+//! (tangency-labs/solidcraft#33985), ask [`leaves_a_round`] instead, before any hole is filled.
 
 use std::collections::BTreeSet;
 
@@ -14,7 +17,7 @@ use crate::error::Result;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{vertex, Brep, FaceId};
 
 /// A round's cylinder: a point of its axis, its unit axis, its radius, and 1 where it bulges out of
 /// the body or -1 where it is hollow.
@@ -105,37 +108,44 @@ fn past_walls(
     }
 }
 
-/// Whether a piece of `round` with the faces `beside` it runs into a flat face level with `own`, into
-/// one that faces the other way, and into one at an angle to it. A piece that runs into the first and
-/// the last is whole.
-fn runs_into(
+/// Whether a piece of `round` with the faces `beside` it runs into a flat face level with `own`, and
+/// into another at an angle to it: a round no hole has cut through there.
+fn is_whole(
     b: &Brep,
     beside: &[FaceId],
     round: &Round,
     own: consumed::Plane,
     tol: f64,
-) -> Result<[bool; 3]> {
-    let mut into = [false; 3];
+) -> Result<bool> {
+    let (mut level, mut across) = (false, false);
     for &g in beside {
         if let Some(p) = consumed::plane(b, g)? {
             if round.touches(p, tol) {
                 let cos = p.normal.dot(own.normal);
-                into[0] |= cos >= least_turn();
-                into[1] |= cos <= -least_turn();
-                into[2] |= cos.abs() < least_turn();
+                level |= cos >= least_turn();
+                across |= cos.abs() < least_turn();
             }
         }
     }
-    Ok(into)
+    Ok(level && across)
 }
 
 /// Whether a hole has cut a round between the flat face `moved` and another flat face right
-/// through, none of its pieces in `faces`.
+/// through, none of its pieces in `faces`. With `spare_whole`, what lies past the walls beside a
+/// whole piece ([`is_whole`]) does not count: from such a piece the walk goes on over the body, to
+/// faces that only lie level with those the piece touches.
 ///
 /// # Errors
 ///
 /// Those of the topology queries and of the evaluation.
-fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) -> Result<bool> {
+fn split_round(
+    k: &Kernel,
+    b: &Brep,
+    moved: FaceId,
+    faces: &[FaceId],
+    spare_whole: bool,
+    tol: f64,
+) -> Result<bool> {
     let Some(own) = consumed::plane(b, moved)? else {
         return Ok(false);
     };
@@ -163,30 +173,13 @@ fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) 
             continue;
         }
         let mut beside = Vec::new();
-        // the pieces a hole may have left. A whole round, this one or another boss's in line with
-        // it, is none: the walk from it goes on over the body, to faces that only lie level with
-        // those it touches. It may still end at a cut that parts the rest of its corner from the
-        // moved face, and that rest is a piece of its own
         let mut cut = Vec::new();
-        let mut parted = false;
         for (piece, past) in &pieces {
             let at = neighbours(b, *piece)?;
-            let [level, opposite, across] = runs_into(b, &at, &round, own, tol)?;
-            if !(level && across) {
+            if !(spare_whole && is_whole(b, &at, &round, own, tol)?) {
                 cut.push((at.clone(), past));
             }
-            parted |= !level && !opposite;
             beside.push(at);
-        }
-        // (with no piece beside the moved face, the hole's wall ends that face, as a notch ends it
-        // that parts a side: it moves up to there, and leaves no round behind)
-        if !beside.iter().any(|at| at.contains(&moved)) {
-            continue;
-        }
-        // a piece that runs into no face level with the moved one stays where it is, also where
-        // another piece is whole (one that runs into the opposite side is that side's round)
-        if parted {
-            return Ok(true);
         }
         let supports: BTreeSet<FaceId> = (pieces.iter().flat_map(|(_, past)| past))
             .chain(beside.iter().flatten())
@@ -201,12 +194,15 @@ fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) 
             if !round.touches(other, tol) || cos.abs() >= least_turn() {
                 continue;
             }
-            // every piece runs into a side here. One that runs into both faces is a whole round;
-            // the hole's pieces reach the two at least past its wall
+            // a piece that runs into both is a whole round; the hole's pieces reach the two at
+            // least past its wall
             let whole = (beside.iter()).any(|at| at.contains(&moved) && at.contains(&support));
+            // (with no piece beside the moved face, the hole's wall ends that face, as a notch
+            // ends it that parts a side: it moves up to there, and leaves no round behind)
+            let left = beside.iter().any(|at| at.contains(&moved));
             let met =
                 (cut.iter()).any(|(at, past)| at.contains(&support) || past.contains(&support));
-            if !whole && met {
+            if !whole && left && met {
                 return Ok(true);
             }
         }
@@ -221,9 +217,62 @@ fn split_round(k: &Kernel, b: &Brep, moved: FaceId, faces: &[FaceId], tol: f64) 
 /// Those of [`split_round`].
 pub(super) fn any_split_round(k: &Kernel, b: &Brep, moved: &[FaceId], tol: f64) -> Result<bool> {
     for &f in moved {
-        if split_round(k, b, f, moved, tol)? {
+        if split_round(k, b, f, moved, false, tol)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// How far face `f` reaches along `round`'s axis, by its vertices; `None` where it has none.
+fn along(b: &Brep, f: FaceId, round: &Round) -> Result<Option<(f64, f64)>> {
+    let mut reach: Option<(f64, f64)> = None;
+    for v in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+        let h = (vertex::point(b, v)? - round.origin).dot(round.axis);
+        reach = Some(reach.map_or((h, h), |(low, high)| (low.min(h), high.max(h))));
+    }
+    Ok(reach)
+}
+
+/// Whether a round beside the flat face `moved` would stay behind in part where the face takes its
+/// rounds along: a slot, a slit or a notch has cut it right through ([`split_round`]), or a face on
+/// the same cylinder that does not touch `moved` lies beside one that does, at the same height
+/// along their axis. A face further along the axis stays rightly: the round of a side set back
+/// behind a groove, or of another boss in line.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the evaluation.
+pub(super) fn leaves_a_round(k: &Kernel, b: &Brep, moved: FaceId, tol: f64) -> Result<bool> {
+    let Some(own) = consumed::plane(b, moved)? else {
+        return Ok(false);
+    };
+    let own_neighbours = neighbours(b, moved)?;
+    let faces = crate::topology::brep::p1::faces(b, None)?;
+    for &f in &own_neighbours {
+        let Some(round) = Round::of(k, b, f)? else {
+            continue;
+        };
+        if !round.touches(own, tol) {
+            continue;
+        }
+        let reach = along(b, f, &round)?;
+        for &g in &faces {
+            if g == f
+                || own_neighbours.contains(&g)
+                || !Round::of(k, b, g)?.is_some_and(|r| r.is(&round, tol))
+            {
+                continue;
+            }
+            // (where one of the two has no vertex to tell by, they count as side by side)
+            let apart = match (reach, along(b, g, &round)?) {
+                (Some(a), Some(c)) => a.1.min(c.1) - a.0.max(c.0) <= tol,
+                _ => false,
+            };
+            if !apart {
+                return Ok(true);
+            }
+        }
+    }
+    split_round(k, b, moved, &[moved], true, tol)
 }

@@ -1258,7 +1258,8 @@ fn a_corner_whole_at_one_end_and_cut_through_at_the_other_is_not_left_behind() {
 /// beside the rest of the round a slot has parted from the side above. The whole piece does not
 /// speak for that rest, so the side takes all of its corner along or stays: V = V0 + d A, with A the
 /// section of what the side ends. Without the top rounds only Offset Face is asked: Transform Face
-/// moves such a side by itself. The block is 42 x 44 x 30 with upright rounds of 8, and top rounds
+/// moves such a side by itself. A side that a groove ends moves, whatever its neighbour behind the
+/// groove does. The block is 42 x 44 x 30 with upright rounds of 8, and top rounds
 /// of 4 in the parts that say so, the slit 4 deep and 2 high, the slot above it to y = 4.
 #[test]
 fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
@@ -1275,6 +1276,25 @@ fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
         ("prong", false, vec![slit, slot(3.0), ([21.0, -1.0, 9.0], [22.0, 2.0, 22.0])], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 38.0),
         // the side is cut away above the slit, and what is left of the corner there belongs to none
         ("no side above", false, vec![slit, ([38.0, -1.0, 11.0], [5.0, 46.0, 20.0])], [42.0, 22.0, 5.0], 44.0 * 9.0 + 40.0 * 2.0),
+        ("no side above, no roof", false, vec![slit, ([38.0, -1.0, 10.0], [5.0, 46.0, 21.0])], [42.0, 22.0, 5.0], 44.0 * 9.0 + 40.0),
+        // the front stays one face over a neck between two slits, under a slot all along
+        (
+            "neck",
+            false,
+            vec![slit, ([-1.0, -1.0, 9.0], [16.0, 5.0, 2.0]), ([-1.0, 3.0, 11.0], [44.0, 1.0, 20.0])],
+            [42.0, 22.0, 15.0],
+            1320.0 - 8.0 - 19.0,
+        ),
+        // above the slit only a tab 16 wide is left, whose round end runs into both its sides
+        ("tab", false, vec![([30.0, -1.0, 9.0], [13.0, 5.0, 2.0]), ([30.0, 3.0, 9.0], [13.0, 1.0, 22.0])], [42.0, 22.0, 15.0], 1320.0 - 8.0 - 19.0),
+        // the side stops at a groove, and is set back by 1 behind it
+        (
+            "groove",
+            true,
+            vec![([36.0, 20.0, -1.0], [7.0, 2.0, 32.0]), ([41.0, 22.0, -1.0], [2.0, 23.0, 32.0])],
+            [42.0, 14.0, 15.0],
+            600.0 - rims / 2.0,
+        ),
     ];
     let mut wrong = Vec::new();
     for (name, rim, cuts, at, section) in parts {
@@ -1283,6 +1303,17 @@ fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
         run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": [[42, 0, 15], [42, 44, 15], [0, 0, 15], [0, 44, 15]]}));
         if rim {
             run(&mut s, "solid.fillet", json!({"body": "P", "radius": 4, "edges": [[21, 0, 30]]}));
+        }
+        if name == "tab" {
+            for (corner, length, width) in [([-1.0, -1.0, 11.0], 27.0, 46.0), ([25.0, -1.0, 11.0], 18.0, 9.0)] {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": corner, "length": length, "width": width, "height": 20, "operation": "cut", "targets": ["P"]}),
+                );
+            }
+            let end = json!({"radius": 8, "height": 19, "base": [34, 8, 11], "axis": [0, 0, 1], "operation": "join", "targets": ["P"]});
+            run(&mut s, "solid.cylinder", end);
         }
         for (corner, [length, width, height]) in cuts {
             run(
@@ -1297,12 +1328,19 @@ fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
             let transform = ("solid.transform_face", json!({"body": "P", "face": at, "translate": [d, 0, 0]}));
             for (command, params) in [offset, transform].into_iter().take(if rim { 2 } else { 1 }) {
                 let label = format!("{name}: {command} by {d}");
-                if s.execute(command, &params).is_ok() {
+                // (the tab moved in is built on main, by the edit that moves the side without its round)
+                if name == "tab" && d < 0.0 {
+                    continue;
+                }
+                let done = s.execute(command, &params);
+                if done.is_ok() {
                     let (got, want) = (volume(&mut s), before + d * section);
                     if rel(got, want) >= 1e-9 {
                         wrong.push(format!("{label}: {got}, want {want}"));
                     }
                     run(&mut s, "edit.undo", json!({}));
+                } else if name == "groove" {
+                    wrong.push(format!("{label}: {done:?}"));
                 }
             }
         }
