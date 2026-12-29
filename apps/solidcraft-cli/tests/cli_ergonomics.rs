@@ -409,6 +409,23 @@ fn an_out_name_that_cannot_be_written_is_refused_before_the_work() {
 }
 
 #[test]
+fn an_out_name_waits_for_a_script_that_may_install_its_exporter() {
+    let scratch = Scratch::new("out-after-install");
+    let part = scratch.0.join("part.smp");
+    let setup = scratch.0.join("setup.json");
+    // The second spelling is the same command to a JSON reader.
+    for name in ["plugin.install", "plugin\\u002einstall"] {
+        std::fs::write(&setup, format!(r#"[{{"command": "{name}", "params": {{"path": "no-such-plugin"}}}}]"#)).unwrap();
+        for input in [vec!["run".into(), "--in".into(), setup.clone().into_os_string()], vec!["run".into(), setup.clone().into_os_string()]] {
+            let output = cli().args(&input).arg("--out").arg(&part).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(stderr.contains("no-such-plugin") && !stderr.contains("--out"), "{input:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn run_flat_and_curved_faces_control_mesh_export_and_reject_invalid_values() {
     // #25950's strip: a 120 x 3 mm rectangle at a radius of 5.88 m revolved through 45 degrees.
     let dir = Scratch::new("run-face-modes");
