@@ -111,7 +111,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
     let r = node_row(
         rows,
         Spec { key: KEY, ..Default::default() },
-        Row { depth, fold: Some(open), icon: "params", label: solidcraft_ui_text::tr("ui.parameters"), handle: Some(KEY), ..Default::default() },
+        Row { depth, fold: Some(open), icon: "params", label: tr!("ui.parameters"), handle: Some(KEY), ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, KEY, false);
@@ -219,11 +219,8 @@ fn field(app: &mut SolveApp, ui: &mut egui::Ui, label: Rect, parameter: &Shown) 
 /// The menu of a parameter's row.
 pub(crate) fn items(app: &SolveApp, name: &str) -> Vec<Item> {
     let driven = app.session.doc.is_driven_param(name);
-    let mut items = vec![
-        Item::action("ui.editParameterValue", solidcraft_ui_text::tr("browser.edit_parameter_value"), "edit")
-            .with(json!({ "name": name }))
-            .on_if(!driven),
-    ];
+    let mut items =
+        vec![Item::action("ui.editParameterValue", tr!("browser.edit_parameter_value"), "edit").with(json!({ "name": name })).on_if(!driven)];
     items.extend(folder_items());
     items
 }
