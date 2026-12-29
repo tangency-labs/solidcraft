@@ -32,7 +32,7 @@ fn part(s: &mut Session) -> (f64, bool, u64) {
 fn a_slot_is_filled_beside_a_piece_that_lies_on_the_moved_one() {
     for depth in [1.377, 2.2] {
         let start = 9.081 * 3.068 * 11.507 + 8.427 * 3.068 * 4.927 - 9.081 * depth * 2.278;
-        for (face, up) in [([16.8714, 0.6366, 2.082], 1.0), ([16.8714, 0.7404, 4.36], -1.0)] {
+        for (face, up) in [([16.8714, 0.6365, 2.082], 1.0), ([16.8714, 0.7404, 4.36], -1.0)] {
             for d in [0.25, 1.0, -0.25] {
                 for (command, params) in [
                     ("solid.transform_face", json!({"body": "part", "face": face, "translate": [0, 0, up * d]})),
