@@ -314,11 +314,11 @@ pub fn import(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<I
 }
 
 fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Imported, ExchangeError> {
-    let (mut imported, sources) = read_nested(bytes, format, options, &creo::Chain::default())?;
+    let chain = creo::Chain::default();
+    let (mut imported, sources) = read_nested(bytes, format, options, &chain)?;
     if format == Format::Creo {
         let name = std::path::Path::new(&options.name).file_name().map_or_else(|| options.name.clone(), |n| n.to_string_lossy().to_string());
-        let own = creo::key(&name);
-        creo::say_first(&mut imported, &name, sources.iter().any(|(file, _)| *file != own));
+        creo::say_first(&mut imported, &name, &sources, &chain);
     }
     Ok(imported)
 }
@@ -412,6 +412,11 @@ fn read_bodies(
         shown,
         externals,
     )?;
+    if let Some(externals) = externals
+        && let Some(faces) = creo::faces_in_file(report)
+    {
+        externals.set_faces(faces);
+    }
     Ok((records, warnings, refused, y_up))
 }
 

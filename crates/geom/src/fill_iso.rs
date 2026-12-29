@@ -1199,10 +1199,27 @@ impl Quilt {
 
     /// The unknowns control point `flat` of patch `p` is, with their coefficients: one for a
     /// free point, the sum a tied point is, `None` where the loop holds it.
-    fn terms(&self, p: usize, flat: usize) -> Option<Vec<(usize, f64)>> {
+    fn terms(&self, p: usize, flat: usize) -> Option<Unknowns<'_>> {
         match self.slots.get(p).and_then(|s| s.get(flat)).copied().flatten() {
-            Some(id) => Some(vec![(id, 1.0)]),
-            None => self.tied.get(p).and_then(|t| t.get(&flat)).cloned(),
+            Some(id) => Some(Unknowns::Free([(id, 1.0)])),
+            None => self.tied.get(p).and_then(|t| t.get(&flat)).map(|t| Unknowns::Tied(t)),
+        }
+    }
+}
+
+/// The unknowns a control point is, with their coefficients ([`Quilt::terms`]): read as a slice,
+/// and never a list of its own, since the normal equations ask twice for every entry they add.
+enum Unknowns<'a> {
+    Free([(usize, f64); 1]),
+    Tied(&'a [(usize, f64)]),
+}
+
+impl std::ops::Deref for Unknowns<'_> {
+    type Target = [(usize, f64)];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Free(one) => one,
+            Self::Tied(sum) => sum,
         }
     }
 }
@@ -1930,11 +1947,17 @@ fn energy_of(patch: &Patch, m: usize) -> SplineResult<Vec<(usize, usize, f64)>> 
     let at = |g: &[Vec<Vec<f64>>], r: usize, a: usize, b: usize| g.get(r).and_then(|x| x.get(a)).and_then(|x| x.get(b)).copied().unwrap_or(0.0);
     let binom = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
     let [cu, cv] = patch.counts();
+    // Two functions of a space overlap only near each other: where every Gram matrix of a side
+    // has a zero, so has the energy, and most pairs are such.
+    let overlapping = |g: &[Vec<Vec<f64>>], n: usize| -> Vec<Vec<usize>> {
+        (0..n).map(|a| (0..n).filter(|&b| (0..=m).any(|r| at(g, r, a, b) != 0.0)).collect()).collect()
+    };
+    let (us, vs) = (overlapping(&gu, cu), overlapping(&gv, cv));
     let mut out = Vec::new();
-    for j in 0..cv {
-        for l in 0..cv {
-            for i in 0..cu {
-                for k in 0..cu {
+    for (j, ls) in vs.iter().enumerate() {
+        for &l in ls {
+            for (i, ks) in us.iter().enumerate() {
+                for &k in ks {
                     let e: f64 = (0..=m).map(|r| binom(m, r) * at(&gu, r, i, k) * at(&gv, m - r, j, l)).sum();
                     if e != 0.0 {
                         out.push((i + cu * j, k + cu * l, e));
@@ -2025,10 +2048,10 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
         for &(f, g, e) in entries {
             let Some(xs) = quilt.terms(p, f) else { continue };
             let ys = quilt.terms(p, g);
-            for &(x, cx) in &xs {
+            for &(x, cx) in xs.iter() {
                 match &ys {
                     Some(ys) => {
-                        for &(y, cy) in ys {
+                        for &(y, cy) in ys.iter() {
                             for k in 0..3 {
                                 a.add(3 * x + k, 3 * y + k, lambda * e * cx * cy);
                             }

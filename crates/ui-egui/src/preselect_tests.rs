@@ -3847,6 +3847,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         trim: FilletTrim::First,
         extend: true,
         section: Default::default(),
+        picks_on_bodies: true,
     };
     let (k, (id, p)) = edit(&fillet);
     assert!(matches!(k, Surf::Fillet { trim: 1, extend: true, .. }));
@@ -3864,6 +3865,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         flip: true,
         trim: FilletTrim::None,
         extend: false,
+        picks_on_bodies: true,
     };
     let (k, (id, p)) = edit(&chamfer);
     assert!(matches!(k, Surf::Chamfer { ctype: 2, flip: true, trim: 2, .. }));

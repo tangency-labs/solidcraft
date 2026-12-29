@@ -6990,6 +6990,14 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
         ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
         ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
         ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
+        (
+            "surface.fillet",
+            json!({"a": {"body": "Sheet", "point": [118, 5, 0]}, "b": {"body": "Post", "point": [113, 5, 5]}, "radius": 1, "trim": "none"}),
+        ),
+        (
+            "surface.chamfer",
+            json!({"a": {"body": "Post", "point": [113, 5, 5]}, "b": {"body": "Sheet", "point": [118, 5, 0]}, "distance": 1, "trim": "first"}),
+        ),
     ];
     for (command, params) in cases {
         let mut h = crate::scenario::Harness::new();
@@ -7005,6 +7013,11 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
         }
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "space": "world", "translate": [100, 0, 0]})).unwrap();
+        // A post of the root standing on the sheet, past its hole.
+        h.app.run("sketch.create", json!({"plane": {"origin": [113, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Post"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, -5], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": "Post", "body_name": "Post"})).unwrap();
         let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
         let saved = |app: &SolveApp| serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
         let before = saved(&h.app);
@@ -7012,6 +7025,44 @@ fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
         let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no dialog"));
         crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command}: {e}"));
         assert_eq!(saved(&h.app), before, "{command}");
+    }
+}
+
+/// Edit Feature of a Surface Fillet made with the root active on a wall in a moved part (8 along
+/// y) and saved by 0.70.0, whose points are in the root's frame (#37978): the form opens with both
+/// surfaces, and OK on it unchanged puts the round where they meet, with the points now kept on
+/// their bodies. The floor is 40 by 33 and the wall 40 by 20, 15 from the floor's edge: the round
+/// alone is `40 pi`, y 15 to 17, and both trimmed are `520 + 720 + 40 pi`.
+#[test]
+fn edit_surface_fillet_saved_by_0_70_0_on_a_moved_part_opens_and_rounds_the_corner() {
+    let round = 40.0 * std::f64::consts::PI;
+    for (file, body, area, low, high) in [
+        ("surface-fillet-both-moved-part-0.70.0.sc", "Wall", 1240.0 + round, 15.0, 30.0),
+        ("surface-fillet-round-alone-moved-part-0.70.0.sc", "Round", round, 15.0, 17.0),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures").join(file);
+        h.app.run("doc.open", json!({ "path": path })).unwrap();
+        h.app.session.settle_recheck(true);
+        // The round alone came out differently and is kept as saved: Undo shows the rebuilt one.
+        if h.app.session.doc.features.iter().any(|f| f.name.ends_with("Saved Model")) {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::SurfaceFillet { .. })).unwrap().id;
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{file}: no dialog"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let state = h.app.session.world_state().unwrap();
+        let shown = state.bodies.iter().find(|b| b.name == body).unwrap_or_else(|| panic!("{file}: no {body}"));
+        let m = solidcraft_engine::kernel::measure(&shown.body).unwrap();
+        let got = m.area;
+        assert!((got - area).abs() < 1e-3, "{file}: area {got}, not {area}");
+        let (min, max) = (m.bbox.min, m.bbox.max);
+        assert!((min.y - low).abs() < 1e-3 && (max.y - high).abs() < 1e-3, "{file}: y {} to {}", min.y, max.y);
+        let solidcraft_engine::doc::FeatureKind::SurfaceFillet { picks_on_bodies, .. } = &h.app.session.doc.feature(id).unwrap().kind else {
+            panic!()
+        };
+        assert!(*picks_on_bodies, "{file}: the points are kept on their bodies");
     }
 }
 

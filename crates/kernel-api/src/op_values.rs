@@ -584,6 +584,16 @@ pub enum SpaceLoftSection {
     Space(crate::PointPath),
 }
 
+/// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
+/// the piece of its path (one drawn curve) and the fraction (0 to 1) of that piece in the path's
+/// direction, each span of the piece an equal share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpaceLoftPoint {
+    pub at: Vec3,
+    pub piece: usize,
+    pub fraction: f64,
+}
+
 /// What a search for the largest blend size that fits found: the largest size it built, with its
 /// result, or (none built) the smallest size it tried and that candidate's own refusal, so a
 /// caller can describe what was tried instead of repeating the first refusal's estimate. `B` is

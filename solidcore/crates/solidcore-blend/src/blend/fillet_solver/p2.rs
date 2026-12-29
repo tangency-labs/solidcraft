@@ -2222,12 +2222,17 @@ impl FilletSolver {
                         }
 
                         // when rail endPoint is before start of edge - set m_bExtendAfter
+                        // Not upstream (tangency-labs/solidcraft#33549): before it by more
+                        // than the solver's tolerance, as a distance (as #17594 judges a
+                        // point on the axis), not by a cosine past an absolute 1e-12: a ball
+                        // corner's rail ends lie square to the edge at its end, and rounding
+                        // put one 2e-11 before it, which turned the round on 67.5 degrees
+                        // past its end and left the corner open
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.min())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) < -EFF_ZERO {
+                        if vector.dot(tangent) < -center_tol {
                             s.extend_after = true;
                         }
                     }
@@ -2256,12 +2261,13 @@ impl FilletSolver {
                         }
 
                         // when rail EndPoint is beyond edge end - set m_bExtendAfter = TRUE
+                        // (not upstream, tangency-labs/solidcraft#33549: beyond it by more
+                        // than the solver's tolerance, as above)
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.max())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) > EFF_ZERO {
+                        if vector.dot(tangent) > center_tol {
                             s.extend_after = true;
                         }
                     }

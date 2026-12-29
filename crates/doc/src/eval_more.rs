@@ -84,10 +84,29 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             // #10940: an emboss or deboss whose tool lies clear of the body (a sketch on the far
             // side of the material, a depth that stops short) used to report success and change
-            // nothing. Say so: the body is compared before and after, as the command's reply does.
+            // nothing. Join and Cut are monotone: the material added (or removed) is
+            // their exact boolean difference, even when the result rebuilds the old faces.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
             apply_op(doc, st, f, tools, if *deboss { Operation::Cut } else { Operation::Join }, &resolved_targets)?;
-            let unchanged = st.bodies.len() == before.len() && st.bodies.iter().zip(&before).all(|(b, old)| old.same(&b.body));
+            let unchanged = st.bodies.len() == before.len()
+                && st.bodies.iter().zip(&before).all(|(b, old)| {
+                    if old.same_content(&b.body) {
+                        return true;
+                    }
+                    // A changed face count or material volume rules out a no-op without
+                    // another boolean. Only ambiguous rebuilt bodies need the exact difference.
+                    if old.face_count() != b.body.face_count() {
+                        return false;
+                    }
+                    let Some((was, now)) = old.volume_at(0.0).zip(b.body.volume_at(0.0)) else {
+                        return false;
+                    };
+                    if !was.is_finite() || !now.is_finite() || (was - now).abs() > 1e-9 * was.abs().max(now.abs()).max(1.0) {
+                        return false;
+                    }
+                    let (larger, smaller) = if *deboss { (old, &b.body) } else { (&b.body, old) };
+                    matches!(kernel::boolean(larger, smaller, BoolOp::Cut), Ok(None))
+                });
             if unchanged {
                 let what = if *deboss { "deboss" } else { "emboss" };
                 append_warning(
@@ -767,7 +786,18 @@ fn rib_tool(
             } else {
                 *q
             };
-            let h = across(from, n)?;
+            let mut h = across(from, n)?;
+            // Drop borrowed overlap at a plate corner only for a run to the next face
+            // (#22902). A requested depth is independent of the supporting plate.
+            if depth.is_none() && (i == 0 || i == samples) && h > tol {
+                // The ray tolerance can still be inside the body's boundary tolerance.
+                // Probe on the same scale as the inset, at most halfway along this run.
+                let probes = cad_geom::plane_geom::EdgeRunProbes::new(&ss.plane, *q, from, n, h, nudge.min(0.5 * h));
+                let solids = st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
+                if kernel::leaves_support_edge(solids, probes)? {
+                    h = 0.0;
+                }
+            }
             // A run-on end meets the wall it reaches between two samples, where the run across the
             // plane jumps (from the far side to straight into that wall): find the jump closely, so
             // the outline does not cut a wedge off the corner there. Looked for wherever the run
@@ -861,6 +891,8 @@ fn rib_tool(
         let mut poly = side(wall, n)?;
         poly.extend(side(back, n * -1.0)?.into_iter().rev());
         let mut lp = Loop2::polygon(&poly);
+        // Where both sides end on the same corner there is no end edge.
+        lp.segs.retain(|s| s.start() != s.end());
         if lp.signed_area() < 0.0 {
             lp = lp.reversed();
         }
@@ -892,6 +924,7 @@ fn rib_tool(
     poly.extend(far.into_iter().rev());
     poly.extend(fills.0.iter().rev().copied());
     let mut lp = Loop2::polygon(&poly);
+    lp.segs.retain(|s| s.start() != s.end());
     if lp.signed_area() < 0.0 {
         lp = lp.reversed();
     }
@@ -1608,15 +1641,15 @@ fn surface_sheet_at(
 #[doc(hidden)]
 pub fn edge_flange_cut_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash("edge-flange-cut-across-joint-25042", &mut h);
+    std::hash::Hash::hash("edge-flange-edge-left-by-cut-across-joint", &mut h);
     std::hash::Hasher::finish(&h)
 }
 
 /// Whether `f` is an edge flange (a Flange on picked edges) and a sheet of the model as it stands
 /// before it, `st`, holds a cut across a joint ([`crate::develop::Cut`]). Such a flange takes an
 /// edge that cut left inside a panel (#25042), where a pick near that edge's end took the panel's
-/// outline before, so its fingerprint is salted ([`edge_flange_cut_salt`]) and a saved one
-/// rebuilds once. Every edge flange on such a model is salted (over-salting only costs one
+/// outline before, and an edge of the outline as long as the cut left it, where it took the whole
+/// edge before. So its fingerprint is salted ([`edge_flange_cut_salt`]) and a saved one rebuilds once. Every edge flange on such a model is salted (over-salting only costs one
 /// rebuild); one on a model without keeps the key it had.
 pub(super) fn edge_flange_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
     matches!(&f.kind, FeatureKind::SheetFlange { edges, .. } if !edges.is_empty()) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
@@ -2629,10 +2662,9 @@ pub(super) fn sheet_eval(
             // their edges (see `SurfaceSheet::slit_inside_corners`).
             let steepest = picks.iter().flat_map(|(_, runs)| runs.iter().map(|run| run.span.3)).fold(0.0, f64::max);
             let depth = solidcraft_feature_sheet_metal::flat::inside_corner_depth(rr, t, steepest, offset);
-            // How much further out than the sheet unfolded about its sharp each flange lies flat:
-            // its bend's allowance less the setbacks either side of the sharp, the bend's outside
-            // (R + T) tan(θ/2) where it turns toward the material and its inside R tan(θ/2) where
-            // it turns away (see `SurfaceSheet::flanges_on`).
+            // How much further toward the flange on the other edge each one reaches than its side,
+            // the slit's carried on across its bend: the outside of the bend early in its turn, or
+            // the flange laid flat (see `SurfaceSheet::slit_inside_corners`).
             let k = sk.sheet.k_factor;
             // The K-factor these flanges' bends unfold by in place of the rule's (#32315): the
             // one given, or the one a bend turning `angle` takes its given allowance from,
@@ -2667,9 +2699,7 @@ pub(super) fn sheet_eval(
                 .flat_map(|(edge, runs)| {
                     runs.iter().map(move |run| {
                         let (_, _, _, angle, flip) = run.span;
-                        let toward = edge.far_face != flip;
-                        let setback = if toward { rr + t } else { rr } * (angle / 2.0).det_tan();
-                        angle * (rr + k_at(angle).unwrap_or(k) * t) - 2.0 * setback
+                        solidcraft_feature_sheet_metal::flat::corner_spread(angle, rr, t, k_at(angle).unwrap_or(k), edge.far_face != flip)
                     })
                 })
                 .fold(0.0, f64::max);

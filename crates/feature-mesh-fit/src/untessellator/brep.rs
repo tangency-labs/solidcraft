@@ -238,7 +238,7 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
             // each set's weakest face, all in one round (a set one of whose faces already went is settled)
             Err(sets) => {
                 let mut gone = 0;
-                for faces in &sets {
+                for (faces, _) in &sets {
                     let mut out: Vec<usize> = faces.iter().map(|&f| cand_of[f]).filter(|&c| c != NONE).collect();
                     if out.iter().any(|&c| !keep[c]) {
                         continue;
@@ -250,7 +250,12 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
                     }
                 }
                 if gone == 0 {
-                    return Err(String::from("a facet's corner is off its own plane").into());
+                    // facets alone meet on their own corners, so no mesh is known to get here
+                    let [x, y, z] = sets.first().map_or([0.0; 3], |s| s.1);
+                    return Err(format!(
+                        "the facets at ({x:.3}, {y:.3}, {z:.3}) mm do not meet: remesh them there, or convert with the Standard method"
+                    )
+                    .into());
                 }
             }
         }
@@ -261,8 +266,11 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
     Ok(brep)
 }
 
-/// The faces' topology and geometry; Ok(Err(sets)) when some corners or edges cannot lie on all their faces'
-/// surfaces near the mesh (the faces concerned, one of which should become facets).
+/// Faces of which one should become facets, and a point of the mesh where they fail to meet.
+type Unmet = (Vec<usize>, V3);
+
+/// The faces' topology and geometry; Ok(Err(sets)) when some corners, edges or facets cannot lie on all their faces'
+/// surfaces near the mesh.
 #[allow(clippy::type_complexity)]
 fn lay_out(
     verts: &[V3],
@@ -272,7 +280,7 @@ fn lay_out(
     tri_face: Vec<usize>,
     surfaces: Vec<Option<Surface>>,
     tol: f64,
-) -> Result<Result<Layout, Vec<Vec<usize>>>, String> {
+) -> Result<Result<Layout, Vec<Unmet>>, String> {
     let he_from = |h: usize| tv[h / 3][h % 3] as usize;
     let he_to = |h: usize| tv[h / 3][(h % 3 + 1) % 3] as usize;
     let face = |h: usize| tri_face[h / 3];
@@ -318,8 +326,27 @@ fn lay_out(
         let on: Vec<Surface> = faces_at[v].iter().filter_map(|&f| surfaces[f]).collect();
         match snap(verts[v], &on, tol, 100.0 * tol) {
             Some(p) => pos[v] = p,
-            None => return Ok(Err(vec![faces_at[v].clone()])),
+            None => return Ok(Err(vec![(faces_at[v].clone(), verts[v])])),
         }
+    }
+
+    // a facet its neighbours' surfaces have pressed onto a line or a point (a narrow step between them, its corners
+    // moved onto them) has no face left: one of those surfaces becomes facets, and its corners stay apart
+    let pressed: Vec<Unmet> = (0..tv.len())
+        .filter(|&t| surfaces[tri_face[t]].is_none())
+        .filter_map(|t| {
+            let ids = tv[t].map(|i| i as usize);
+            let now = facet_height(ids.map(|i| pos[i]));
+            (now <= FLAT * tol && now < 1e-3 * facet_height(ids.map(|i| verts[i]))).then(|| {
+                let mut on: Vec<usize> = ids.iter().flat_map(|&i| faces_at[i].iter().copied()).filter(|&f| surfaces[f].is_some()).collect();
+                on.sort_unstable();
+                on.dedup();
+                (on, verts[ids[0]])
+            })
+        })
+        .collect();
+    if !pressed.is_empty() {
+        return Ok(Err(pressed));
     }
 
     // each face's surface for its edges: a facet's own plane through its corners where they now are, so an edge
@@ -327,11 +354,8 @@ fn lay_out(
     let mut geo = surfaces.clone();
     for (t, &f) in tri_face.iter().enumerate() {
         if surfaces[f].is_none() {
-            let [a, b, c] = tv[t].map(|i| pos[i as usize]);
-            let n = cross(sub(b, a), sub(c, a));
-            if norm(n) > 0.0 {
-                geo[f] = Some(Surface::Plane { origin: a, normal: normalize(n) });
-            }
+            let p = tv[t].map(|i| pos[i as usize]);
+            geo[f] = facet_normal(p, tol).map(|normal| Surface::Plane { origin: p[0], normal });
         }
     }
 
@@ -380,7 +404,7 @@ fn lay_out(
     // whole circle. One of its two faces becomes facets, whose corners then follow the other surfaces apart. A short
     // edge the surfaces only shorten keeps its faces, and so does a loop the surfaces left as the mesh had it, however
     // small: the rim of a hole no wider than the tolerance
-    let pinned: Vec<Vec<usize>> = chains
+    let pinned: Vec<Unmet> = chains
         .iter()
         .zip(&sides)
         .filter(|&(c, &(fa, fb))| {
@@ -404,7 +428,7 @@ fn lay_out(
             let twice_area_mesh = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(verts[w[0]], o), sub(verts[w[1]], o)))));
             along > 2.0 * along_mesh || twice_area * along_mesh * along_mesh < 0.5 * twice_area_mesh * along * along
         })
-        .map(|(_, &(fa, fb))| vec![fa, fb])
+        .map(|(c, &(fa, fb))| (vec![fa, fb], verts[c[0]]))
         .collect();
     if !pinned.is_empty() {
         return Ok(Err(pinned));
@@ -441,7 +465,7 @@ fn lay_out(
             }
             (Some(a), Some(b), None) => match refine(&p, &[a, b], tol) {
                 Some(q) => edges.push(q),
-                None => return Ok(Err(vec![vec![fa, fb]])),
+                None => return Ok(Err(vec![(vec![fa, fb], verts[c[0]])])),
             },
             _ => edges.push(p),
         }
@@ -522,14 +546,58 @@ fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout,
                 (placed(&s, &pts), along >= 0.0)
             }
             None => {
-                let [a, b, c] = corners(tris_of[f][0]);
-                let frame = Frame::new(a, normalize(cross(sub(b, a), sub(c, a))), sub(b, a));
+                // a facet with no height (a sliver of the mesh that could not be split away) takes any plane along it
+                let p = corners(tris_of[f][0]);
+                let frame = match facet_normal(p, tol) {
+                    Some(n) => Frame::new(p[0], n, sub(p[1], p[0])),
+                    None => {
+                        let along = longest_edge(p).1;
+                        Frame::new(p[0], perp(along), along)
+                    }
+                };
                 (FaceSurface::Plane { frame }, true)
             }
         };
         faces.push(Face { surface, same_sense, loops: l.loops[f].clone(), body: body[tris_of[f][0]], fit: l.surfaces[f] });
     }
     Brep { tolerance: tol, bodies, vertices, edges, faces, demoted }
+}
+
+/// A facet no taller than this times the tolerance has no plane of its own: its corners are on one line as closely
+/// as their places are known.
+const FLAT: f64 = 1e-4;
+
+/// A facet's longest edge, from which corner and along what.
+fn longest_edge(p: [V3; 3]) -> (usize, V3) {
+    let [a, b, c] = p;
+    let edges = [sub(b, a), sub(c, b), sub(a, c)];
+    let mut long = (0, edges[0]);
+    for (k, e) in edges.into_iter().enumerate().skip(1) {
+        if norm(e) > norm(long.1) {
+            long = (k, e);
+        }
+    }
+    long
+}
+
+/// Twice a facet's area as a vector, taken at the corner its longest edge starts from.
+fn area_vector(p: [V3; 3]) -> V3 {
+    let (k, e) = longest_edge(p);
+    let [a, b, c] = p;
+    let (from, third) = [(a, c), (b, a), (c, b)][k];
+    cross(e, sub(third, from))
+}
+
+/// A facet's height over its longest edge; 0 where its corners are one point.
+fn facet_height(p: [V3; 3]) -> f64 {
+    let long = norm(longest_edge(p).1);
+    if long > 0.0 { norm(area_vector(p)) / long } else { 0.0 }
+}
+
+/// A facet's unit normal, however small the facet; None where its corners lie on one line.
+fn facet_normal(p: [V3; 3], tol: f64) -> Option<V3> {
+    let n = area_vector(p);
+    (facet_height(p) > FLAT * tol).then(|| scale(n, 1.0 / norm(n)))
 }
 
 /// Distinct vertices (as the mesh pairs them, to 1e-6 of the diagonal), each facet with three of them, and the mesh

@@ -40,6 +40,45 @@ fn closed_pipe_after_a_design_command_exits_without_panicking() {
     }
 }
 
+/// `--version`, `crashes` and the `bench-*` commands meet a closed pipe as the others do. The
+/// reading end is closed before the program starts, so the first line already meets it.
+#[test]
+fn a_closed_pipe_does_not_panic_version_crashes_or_benches() {
+    let crashes = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("closed-pipe-crashes");
+    let id = "20261101-120000-0000000000000000";
+    let report = crashes.join(id);
+    std::fs::create_dir_all(&report).unwrap();
+    std::fs::write(report.join("report.json"), format!(r#"{{"id": "{id}", "kind": "unclean_exit"}}"#)).unwrap();
+    std::fs::write(report.join("replay.json"), r#"{"commands": [{"command": "solid.box"}]}"#).unwrap();
+    let design = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bracket.json");
+    // `clear` is last: it deletes the report the others read.
+    let cases: [&[&str]; 9] = [
+        &["--version"],
+        &["crashes", "list"],
+        &["crashes", "list", "--json"],
+        &["crashes", "show", id],
+        &["crashes", "replay", id],
+        &["crashes", "dir"],
+        &["crashes", "clear"],
+        &["bench-edit", design, "width", "70 mm"],
+        &["bench-agent", "--scale", "0.02"],
+    ];
+    for args in cases {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .args(args)
+            .env("SOLIDCRAFT_CRASH_DIR", &crashes)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: status {}; stderr: {stderr}", output.status);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
+
 /// A result that cannot be written (a full disk) is an error with exit 1, not a panic (exit 101).
 #[cfg(target_os = "linux")]
 #[test]

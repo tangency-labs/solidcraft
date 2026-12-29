@@ -195,6 +195,9 @@ fn params_with_axes(
             let (a, b) = (curve_operand(a, active)?, curve_operand(b, active)?);
             (a != b).then(|| json!({"a": a, "b": b}))
         }
+        ("sketch.constraint.horizontal_vertical", _) if selection.len() >= 3 => {
+            alignment_points_in(selection, active).map(|points| json!({"points": points}))
+        }
         ("sketch.constraint.horizontal_vertical", [a]) => own_curve(a, active).map(|id| json!({"line": id})),
         // A point and a straight line (a circle's centre and a square's edge, #617): align the
         // point with the line, in the mode the line's own axis suggests. When the line is external,
@@ -480,24 +483,29 @@ fn own_spline_handle_line<'a>(selection: &'a [Sel], sketch: &Sketch, active: Opt
     }
 }
 
-/// Two distinct point intents for the alignment command, without creating sketch points.
-pub fn alignment_points(selection: &[Sel]) -> Option<[Value; 2]> {
+/// Distinct point intents for alignment, without creating sketch points.
+pub fn alignment_points(selection: &[Sel]) -> Option<Vec<Value>> {
     alignment_points_in(selection, None)
 }
 
-fn alignment_points_in(selection: &[Sel], active: Option<u64>) -> Option<[Value; 2]> {
-    let [a, b] = selection else { return None };
-    if !selection.iter().any(|s| is_own_entity(s, active)) {
+fn alignment_points_in(selection: &[Sel], active: Option<u64>) -> Option<Vec<Value>> {
+    if !(2..=MOST).contains(&selection.len()) || !selection.iter().any(|s| is_own_entity(s, active)) {
         return None;
     }
-    let point = |s: &Sel| match s {
-        Sel::SketchPoint { id } => Some(json!(id)),
-        Sel::SketchMidpoint { id } => Some(json!({"midpoint": id})),
-        // Horizontal/Vertical takes no origin axis yet: a selection with one isn't consumed.
-        s => point_operand(s, active),
-    };
-    let (a, b) = (point(a)?, point(b)?);
-    (a != b).then_some([a, b])
+    let mut points = Vec::with_capacity(selection.len());
+    for s in selection {
+        let point = match s {
+            Sel::SketchPoint { id } => json!(id),
+            Sel::SketchMidpoint { id } => json!({"midpoint": id}),
+            // Horizontal/Vertical takes no origin axis yet.
+            s => point_operand(s, active)?,
+        };
+        if points.contains(&point) {
+            return None;
+        }
+        points.push(point);
+    }
+    Some(points)
 }
 
 /// Coincident's two operands for a two-item selection: points and curves by id, a line's

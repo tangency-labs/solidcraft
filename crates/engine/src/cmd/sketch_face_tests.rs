@@ -77,14 +77,18 @@ fn explicit_rebind_preserves_geometry_dimensions_context_and_one_undo() {
 #[test]
 fn unsupported_face_has_explicit_fixed_alternative_and_no_live_projection() {
     let mut s = Session::default();
-    // A coil's end: a coil reports no roles for the faces it sweeps (Traced::unnamed), so its
-    // flat end has no construction certificate and no exact history name to attach by.
-    run(&mut s, "solid.coil", json!({"diameter":40,"revolutions":1.5,"pitch":8,"section":"square","section_size":4,"body_name":"Coil"}));
+    // A wedge's face: a wedge reports no roles for its faces (Traced::unnamed), so its flat
+    // faces have no construction certificate and no exact history name to attach by.
+    run(
+        &mut s,
+        "solid.wedge",
+        json!({"corner":[0,0,0],"length":30,"width":20,"height":20,"top_x_min":0,"top_x_max":30,"top_z_min":0,"top_z_max":0,"body_name":"Ramp"}),
+    );
     let mut pick = {
         let world = s.world_state().unwrap();
-        let body = world.body("Coil").unwrap();
+        let body = world.body("Ramp").unwrap();
         let face = body.body.faces(0.01).unwrap().into_iter().find(|face| face.plane_normal.is_some()).unwrap();
-        json!({"body":"Coil","index":face.index,"face":[face.centroid.x,face.centroid.y,face.centroid.z]})
+        json!({"body":"Ramp","index":face.index,"face":[face.centroid.x,face.centroid.y,face.centroid.z]})
     };
     let before = s.doc.to_json();
     let error = s.execute("sketch.create", &json!({"plane":pick})).unwrap_err();

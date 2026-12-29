@@ -1316,6 +1316,39 @@ fn a_weld_with_a_face_on_each_half_is_edited_as_saved() {
     assert_eq!((&p["face2"], &p["size"]["h"], &p["size"]["h2"]), (&json!("concave"), &json!("0.7"), &json!("0.9")));
 }
 
+/// A fillet made by command with only a leg keeps it when it is opened and OK is pressed with
+/// nothing changed, without `size_by_leg` too (#37345): it came back as the 3 mm throat the panel
+/// opens with. One with only a throat keeps that, and one with both the one its flag names.
+#[test]
+fn a_fillet_saved_with_only_a_leg_or_a_throat_keeps_its_size() {
+    for (size, by_leg, key, other) in [
+        (json!({"z": 4}), false, "z", "a"),
+        (json!({"z": 4}), true, "z", "a"),
+        (json!({"a": 2.5}), true, "a", "z"),
+        (json!({"a": 2.5}), false, "a", "z"),
+        (json!({"a": 2.5, "z": 4}), false, "a", "z"),
+        (json!({"a": 2.5, "z": 4}), true, "z", "a"),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        let mut d = Dialog::for_command(&h.app, "weld.create").unwrap();
+        d.inputs[0].items = tee(&mut h.app, 0);
+        let mut weld = request(&d).unwrap();
+        weld["size"] = size.clone();
+        weld["size_by_leg"] = json!(by_leg);
+        let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+        let saved = h.app.session.doc.welds[0].settings.size.clone();
+        edit(&mut h.app, id);
+        h.app.dialog.as_mut().expect("the Weld panel is open").confirm = true;
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{size} {by_leg}: OK closes the panel");
+        assert_eq!(h.app.session.doc.welds.len(), 1);
+        let kept = &h.app.session.doc.welds[0].settings;
+        assert_eq!(kept.size.get(key), saved.get(key), "{size} {by_leg}: {:?}", kept.size);
+        assert_eq!(kept.size.get(other), None, "{size} {by_leg}: {:?}", kept.size);
+        assert_eq!(kept.size_by_leg, key == "z", "{size} {by_leg}");
+    }
+}
+
 /// A flat half's leftover height does not block Apply (#29353): a 0 typed in a half's height, then
 /// that half set flat, is not sent; and a flat first half's 0 is not carried into the second
 /// half's empty height, which starts at 0.5 mm instead.

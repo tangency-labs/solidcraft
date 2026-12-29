@@ -342,6 +342,9 @@ pub struct OffsetExecutive {
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which
     /// `resolve_crossing_loops` resolves when they have one loop.
     pub(super) inverted_faces: BTreeSet<FaceId>,
+    /// Not upstream (solidcraft#32440): `resolve_crossing_loops` rebuilt a face with a seam, so
+    /// the merged inset is checked for edges left unjoined (`merge::leaves_doubled_edge`).
+    pub(super) rebuilt_with_seam: bool,
     /// Genuine endpoints beyond a periodic chart seam, resolved before gap closure.
     pub(super) periodic_boundary_ends: Vec<super::periodic_boundary::BoundaryEnd>,
     /// Not in the fork (solidcore#3329): each wall carried on past a region of a face its
@@ -473,6 +476,7 @@ impl OffsetExecutive {
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
+            rebuilt_with_seam: false,
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
@@ -1580,6 +1584,23 @@ impl OffsetExecutive {
                 coarsest,
                 kernel.uncertified(),
             )?;
+            // (not upstream) a net whose sliver end the check would refuse is made again over the
+            // domain without it, as a shrink that ended there would have left the face
+            if let Some(mut domain) =
+                domain_without_sliver_ends(kernel, &approximation, approximation_tol_3d)?
+            {
+                let mut cut = offset.clone();
+                cut.trim_with_domain(kernel, &mut domain)?;
+                let (net, bound, _) = offset_sheet_surface(
+                    kernel,
+                    &cut,
+                    approximation_tol_3d,
+                    coarsest,
+                    kernel.uncertified(),
+                )?;
+                fix.push((f, net, bound));
+                continue;
+            }
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
         }
@@ -2985,6 +3006,17 @@ impl OffsetExecutive {
                                         )? {
                                             continue;
                                         }
+                                        if self.inset()
+                                            && kernel.inset_crossings.cut()
+                                            && self.planes_cross_again(
+                                                original,
+                                                result,
+                                                [(face, offset_face), (beside, radial_face)],
+                                            )?
+                                        {
+                                            kernel.inset_crossings.note();
+                                            continue;
+                                        }
                                         relate_surface_pair(
                                             result,
                                             &mut no_ssi,
@@ -3163,8 +3195,8 @@ impl OffsetExecutive {
     /// its plane and the edge the two share lies in it, where the other's offset ends; so
     /// an offset with vertices on both sides of the plane crosses it elsewhere too (the
     /// far side of a cylinder lying through an opening's plane), and that cut is not the
-    /// edge the two already share. A plane meets a plane in one line only, so two plane
-    /// faces stay related.
+    /// edge the two already share. Two plane faces are
+    /// [`Self::planes_cross_again`]'s.
     ///
     /// # Errors
     ///
@@ -3193,6 +3225,41 @@ impl OffsetExecutive {
             }
         }
         Ok(false)
+    }
+
+    /// (not upstream, solidcraft#37129) Whether the insets of two plane faces of `original` that
+    /// share an edge, each given with its face, can cross on another stretch of that edge's
+    /// line: each passes through the other's plane ([`passes_plane`]). The planes meet in one
+    /// line only, but a face that is not convex can lie on one side of it along the shared edge
+    /// and on both sides further on, as the inset of a slot's floor does past the corner of an
+    /// outer wall's inset. Taken for a pair that needs no intersection, the two stay uncut there
+    /// and the hollow they bound does not close.
+    ///
+    /// The insets' planes are the faces' own, moved in by the wall (an open face's stays): the
+    /// surface of a face that grows in the inset is a net.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    fn planes_cross_again(
+        &self,
+        original: &Brep,
+        offset: &Brep,
+        [(a, inset_a), (b, inset_b)]: [(FaceId, FaceId); 2],
+    ) -> Result<bool> {
+        let moved = |f: FaceId| -> Result<Option<super::consumed::Plane>> {
+            let Some(mut plane) = super::consumed::plane(original, f)? else {
+                return Ok(None);
+            };
+            if !self.shell_faces.contains(&f) {
+                plane.origin -= plane.normal * self.offset_distance();
+            }
+            Ok(Some(plane))
+        };
+        let (Some(on_a), Some(on_b)) = (moved(a)?, moved(b)?) else {
+            return Ok(false);
+        };
+        Ok(passes_plane(offset, inset_a, on_b)? && passes_plane(offset, inset_b, on_a)?)
     }
 
     /// Builds a face from the supplied offset surface (`BuildOffsetOfFaceuse`).
@@ -5881,6 +5948,112 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
         && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
 }
 
+/// The domain of `net`, an offset face's certified net, without its sliver ends (not upstream):
+/// `None` where `net` passes the check's internal pole test
+/// ([`crate::surface::surface::assert_valid::has_internal_pole`], at the check's own tolerance), or
+/// where no end of it is a sliver.
+///
+/// A sliver end is the span (or spans) at one end of a direction whose control points all lie
+/// within `tolerance` of the end row's: with positive weights the surface over it lies in their
+/// hull, so no point of it is further than that from the row, and the face ends where it did
+/// within `tolerance` without it. An extension a rounding wide, or a trim straying by rounding
+/// past the joint of one, leaves such a span in the base, which the net then carries. Only a net
+/// that fails the test is asked, and the body check refuses a face on such a net: a face whose
+/// net passes keeps it as it is.
+///
+/// # Errors
+///
+/// Those of the net's queries and of the test.
+fn domain_without_sliver_ends(
+    kernel: &Kernel,
+    net: &Surface,
+    tolerance: f64,
+) -> Result<Option<Extent2d>> {
+    use crate::surface::surface::assert_valid::has_internal_pole;
+    let SurfaceKind::BSpline(part) = net.kind() else {
+        return Ok(None);
+    };
+    let Some(nurb) = part.gw_nurb() else {
+        return Ok(None);
+    };
+    if !has_internal_pole(kernel, net, part, crate::geom::tol::ZONE_TOL_3D / 10.0)? {
+        return Ok(None);
+    }
+    Ok(sliver_free_domain(nurb, tolerance))
+}
+
+/// The domain of `nurb` without the end spans whose control points all lie within `tolerance` of
+/// the row at that end ([`domain_without_sliver_ends`]); `None` where it has none.
+fn sliver_free_domain(nurb: &crate::nurbs::srf_basic::Surface, tolerance: f64) -> Option<Extent2d> {
+    let rational = nurb.is_rational();
+    let points: Vec<Vec<Vec3>> = nurb
+        .rows()
+        .map(|row| {
+            row.iter()
+                .map(|c| Vec3::new(c.x, c.y, c.z) * if rational { 1.0 / c.w } else { 1.0 })
+                .collect()
+        })
+        .collect();
+    let across: Vec<Vec<Vec3>> = (0..points.first().map_or(0, Vec::len))
+        .map(|j| {
+            points
+                .iter()
+                .filter_map(|row| row.get(j).copied())
+                .collect()
+        })
+        .collect();
+    let (p, q) = nurb.degrees();
+    let (u0, u1) = without_sliver_ends(nurb.u_knots(), p, &points, tolerance);
+    let (v0, v1) = without_sliver_ends(nurb.v_knots(), q, &across, tolerance);
+    let whole = nurb.parameter_bounds();
+    (u0 != whole.ul || u1 != whole.ur || v0 != whole.vb || v1 != whole.vt)
+        .then(|| Extent2d::from_points(Point2::new(u0, v0), Point2::new(u1, v1)))
+}
+
+/// The ends of the clamped `knots` of degree `degree`, whose control rows are `rows`, moved in
+/// past each end span all of whose rows lie within `tolerance` of the row at that end, point for
+/// point; the middle always keeps a span ([`domain_without_sliver_ends`]).
+fn without_sliver_ends(
+    knots: &[f64],
+    degree: usize,
+    rows: &[Vec<Vec3>],
+    tolerance: f64,
+) -> (f64, f64) {
+    let near = |a: &[Vec3], b: &[Vec3]| {
+        a.iter()
+            .zip(b)
+            .all(|(a, b)| (*a - *b).length() <= tolerance)
+    };
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return (0.0, 0.0);
+    };
+    // the rows within `tolerance` of each end's, counted from that end
+    let low = rows.iter().take_while(|r| near(r, first)).count();
+    let high = rows.iter().rev().take_while(|r| near(r, last)).count();
+    let interior =
+        |t: f64| knots.first().is_some_and(|k| t > *k) && knots.last().is_some_and(|k| t < *k);
+    // the span ending at `knots[i]` has rows up to `i - 1`, so those before `knots[low]` are slivers
+    let from = knots
+        .get(low)
+        .copied()
+        .filter(|&t| low > degree && interior(t));
+    let to = knots
+        .len()
+        .checked_sub(high + 1)
+        .and_then(|i| knots.get(i).copied())
+        .filter(|&t| high > degree && interior(t));
+    let (lo, hi) = (
+        knots.first().copied().unwrap_or(0.0),
+        knots.last().copied().unwrap_or(0.0),
+    );
+    let (a, z) = (from.unwrap_or(lo), to.unwrap_or(hi));
+    if a < z {
+        (a, z)
+    } else {
+        (lo, hi)
+    }
+}
+
 /// The UV trims the uses of face `f`'s loops hold, each with its use.
 fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
     let mut held = Vec::new();
@@ -5938,6 +6111,28 @@ mod tests {
     use crate::surface::plane::Plane;
     use crate::surface::side::BoxSide;
     use crate::topology::{Edge, Edgeuse, Face, Faceuse, ShellId, Vertex, Vertexuse};
+
+    /// A net's sliver end is the end spans whose control rows all lie within the tolerance of the
+    /// row at that end: with knots `0, 0, 0, h, 1, 1, 1` (degree 2) and rows at `x`, the first
+    /// span's three rows within the tolerance end the net at `h`, and one of them past it keeps
+    /// the whole net. The same from the high end; and a net all of whose rows coincide keeps its
+    /// domain.
+    #[test]
+    fn a_sliver_end_is_a_span_whose_rows_lie_within_the_tolerance() {
+        let rows = |xs: &[f64]| -> Vec<Vec<Vec3>> {
+            xs.iter()
+                .map(|&x| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)])
+                .collect()
+        };
+        let low = [0.0, 0.0, 0.0, 1e-6, 1.0, 1.0, 1.0];
+        let high = [0.0, 0.0, 0.0, 1.0 - 1e-6, 1.0, 1.0, 1.0];
+        let ends = |knots: &[f64], xs: &[f64]| without_sliver_ends(knots, 2, &rows(xs), 1e-5);
+        assert_eq!(ends(&low, &[0.0, 4e-6, 9e-6, 1.0]), (1e-6, 1.0));
+        assert_eq!(ends(&low, &[0.0, 4e-6, 2e-5, 1.0]), (0.0, 1.0));
+        assert_eq!(ends(&high, &[0.0, 1.0 - 9e-6, 1.0, 1.0]), (0.0, 1.0 - 1e-6));
+        assert_eq!(ends(&high, &[0.0, 1.0 - 2e-5, 1.0, 1.0]), (0.0, 1.0));
+        assert_eq!(ends(&low, &[0.0, 0.0, 0.0, 0.0]), (0.0, 1.0));
+    }
 
     #[test]
     fn planar_inset_reports_a_trim_build_failure() {

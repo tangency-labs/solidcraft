@@ -22,19 +22,31 @@ use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
-    GAP_REMEASURE_ULPS, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
+    GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p2::{cover_widest_tolerance, widest_tolerance};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::{edge, vertex, Brep, EdgeId};
+
+/// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
+/// `direction`, times the length of `direction`. A body moved or turned into place stores each
+/// coordinate to an ulp of its own size, so each axis counts by its share of `direction`: a
+/// large coordinate square to `direction` moves nothing along it.
+fn stored_rounding_along(direction: Point3, p: Point3, q: Point3) -> f64 {
+    gamma(12)
+        * (direction.x.abs() * (p.x.abs() + q.x.abs())
+            + direction.y.abs() * (p.y.abs() + q.y.abs())
+            + direction.z.abs() * (p.z.abs() + q.z.abs()))
+}
 
 /// Two different drops of a corner on the two straight edges of a planar corner are
 /// two places. If both lie in the intersection search bands but past the edges' own
@@ -80,7 +92,10 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
                 if ![v.point, q].into_iter().all(|p| {
                     let delta = p - position.origin();
                     let round = gamma(12) * delta.length() + UNDERFLOW_ROOT;
-                    delta.dot(normal).abs() <= round * len
+                    // The local offset does not show what a coordinate far from the
+                    // origin was rounded by when it was stored.
+                    let stored = stored_rounding_along(normal, p, position.origin());
+                    delta.dot(normal).abs() <= round * len + stored
                 }) {
                     continue;
                 }
@@ -129,8 +144,12 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
                     let gap = foot.length();
                     let contact = coincidence_tol_3d(k, q_zone, ed.tolerance);
                     // The foot is distinctly off this edge, but the wider intersection
-                    // search still includes it (including rounding at the band's end).
-                    if !(gap - rounding > contact && gap - rounding <= q_zone + ed.tolerance) {
+                    // search still includes it (including rounding at the band's end, that
+                    // of the stored coordinates too).
+                    let stored = stored_rounding_along(foot, support.line_point(), q) / gap;
+                    if !(gap - rounding > contact
+                        && gap - rounding - stored <= q_zone + ed.tolerance)
+                    {
                         continue;
                     }
                     for &(other_foot, other_zone, other_gap, other_error) in &feet {
@@ -763,9 +782,77 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
     Ok(())
 }
 
+/// The widest face, edge or vertex tolerance the operands of a boolean bring to it, each within
+/// what its own body's tolerance allows ([`LARGE_SMALL_SIZE_RATIO`] times it).
+///
+/// The kernel's result has its first operand's tolerance, and keeps each entity's. An imported
+/// part read at 0.003 mm can have an edge 0.08 mm off its face, which its tolerance allows; cut
+/// from a box at the default 0.00002 mm, that edge is past what the box's tolerance allows, and
+/// the check refused a sound result (`SmBrep` tests #59 and #82). The part cut by the box, with
+/// the part's tolerance, was made (tangency-labs/solidcraft#32173).
+#[derive(Debug, Clone, Copy)]
+pub struct CarriedTolerance(f64);
+
+impl CarriedTolerance {
+    /// What `operands` bring, as they go into the boolean.
+    ///
+    /// # Errors
+    /// Those of the entity walks.
+    pub fn of(operands: [&Brep; 2]) -> Result<Self> {
+        let mut most = 0.0_f64;
+        for b in operands {
+            let widest = widest_tolerance(b)?;
+            if widest < LARGE_SMALL_SIZE_RATIO * b.tolerance() {
+                most = most.max(widest);
+            }
+        }
+        Ok(Self(most))
+    }
+
+    /// Raises the tolerance of the result `r` to cover its widest entity's
+    /// ([`cover_widest_tolerance`]) where an operand brought one that wide. A wider one the
+    /// boolean itself made is left for the check to refuse.
+    ///
+    /// # Errors
+    /// Those of [`cover_widest_tolerance`].
+    pub fn cover(self, k: &Kernel, r: &mut Brep) -> Result<()> {
+        if self.0 >= LARGE_SMALL_SIZE_RATIO * r.tolerance() && widest_tolerance(r)? <= self.0 {
+            cover_widest_tolerance(k, r)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result keeps a tolerance wider than any an operand brought, for the check to refuse; one
+    /// an operand brought is covered, by a thousandth of it. An operand whose own tolerance does
+    /// not allow its widest entity brings only what it does allow of the other.
+    #[test]
+    fn only_a_tolerance_an_operand_brought_is_covered() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let plain = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let mut wide = brep_copy(&mut k, &plain).unwrap();
+        let e = wide.edges().ids().next().unwrap();
+        edge::set_tolerance(&mut wide, e, 0.04, true, true).unwrap();
+        let before = wide.tolerance();
+        let brought = CarriedTolerance::of([&wide, &plain]).unwrap();
+        assert_eq!(brought.0.to_bits(), plain.tolerance().to_bits());
+        CarriedTolerance(0.039).cover(&k, &mut wide).unwrap();
+        assert_eq!(wide.tolerance().to_bits(), before.to_bits());
+        CarriedTolerance(0.04).cover(&k, &mut wide).unwrap();
+        assert!(
+            wide.tolerance() > 4e-5 && wide.tolerance() < 5e-5,
+            "{}",
+            wide.tolerance()
+        );
+        let brought = CarriedTolerance::of([&plain, &wide]).unwrap();
+        assert_eq!(brought.0.to_bits(), 0.04_f64.to_bits());
+    }
 
     /// Parallel supports inside the native coincidence reach must not shrink
     /// an operand's tolerance. A gap past that reach still resolves a thin cut.

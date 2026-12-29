@@ -877,7 +877,8 @@ fn side_line_through(
         let Some(curve) = edge::curve(b, e)? else {
             continue;
         };
-        if !curve.is_linear(k, EFF_ZERO, false)?.linear {
+        // (its line is only run on past its end, so a narrow bend along the edge does not count)
+        if !curve.may_be_linear(k, EFF_ZERO)? {
             continue;
         }
         let (sv, ev) = ends_of(b, e)?;

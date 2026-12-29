@@ -722,3 +722,32 @@ fn a_cap_g1_on_three_arcs_meeting_in_one_corner_holds_the_walls_past_the_corner(
     assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
     assert!(!any_fold(&fill), "the cap folds");
 }
+
+/// The fairing energy is every pair of control points' whose energy is not zero, in the order of
+/// a walk over all pairs: looking only at functions that overlap leaves none out.
+#[test]
+fn the_fairing_energy_looks_at_every_pair_that_overlaps() {
+    let spaces = [Space::with_breaks(3, &[0.0, 0.1, 0.3, 0.35, 0.6, 1.0]).unwrap(), Space::with_breaks(2, &[0.0, 0.4, 0.5, 1.0]).unwrap()];
+    let side =
+        |s: &Space, at: fn(f64) -> Vec3| (0..s.count()).map(|i| HPoint::weighted(at(i as f64 / (s.count() - 1) as f64), 1.0)).collect::<Vec<_>>();
+    let [u, v] = &spaces;
+    let (c0, c1) = (side(u, |t| Vec3::new(t, 0.0, 0.0)), side(u, |t| Vec3::new(t, 1.0, 0.0)));
+    let (d0, d1) = (side(v, |t| Vec3::new(0.0, t, 0.0)), side(v, |t| Vec3::new(1.0, t, 0.0)));
+    let patch = coons(spaces.clone(), &c0, &c1, &d0, &d1, false).unwrap();
+    let [cu, cv] = patch.counts();
+    for (m, binom) in [(2, &[1.0, 2.0, 1.0][..]), (3, &[1.0, 3.0, 3.0, 1.0][..])] {
+        let (gu, gv) = (gram(&spaces[0], m).unwrap(), gram(&spaces[1], m).unwrap());
+        let mut want = Vec::new();
+        for (j, l) in (0..cv).flat_map(|j| (0..cv).map(move |l| (j, l))) {
+            for (i, k) in (0..cu).flat_map(|i| (0..cu).map(move |k| (i, k))) {
+                let e: f64 = binom.iter().enumerate().map(|(r, b)| b * gu[r][i][k] * gv[m - r][j][l]).sum();
+                if e != 0.0 {
+                    want.push((i + cu * j, k + cu * l, e.to_bits()));
+                }
+            }
+        }
+        let got: Vec<_> = energy_of(&patch, m).unwrap().into_iter().map(|(a, b, e)| (a, b, e.to_bits())).collect();
+        assert_eq!(got, want, "order {m}");
+        assert!(got.len() < (cu * cv).pow(2) && got.iter().any(|(a, b, _)| a != b));
+    }
+}

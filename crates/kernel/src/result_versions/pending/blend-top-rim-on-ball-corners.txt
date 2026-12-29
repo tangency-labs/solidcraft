@@ -1,0 +1,1 @@
+blend: a ball corner's put-back round ends at its rail ends, and the fillet run-out fill moves faces with Offset Face, whose rim rounds on ball corners now come off and go back, so a round or fill that was refused there can build (#33549)

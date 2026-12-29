@@ -142,8 +142,8 @@ use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{OperandObject, SolutionType};
 use crate::geom::tol::{
-    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, is_degenerate_curve, is_zero,
-    is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve,
+    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, contact_reach, is_degenerate_curve,
+    is_zero, is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve,
     SmallTopoType, ANG_TOL_DEG, ZONE_TOL_3D,
 };
 use crate::geom::vector3d::asin as sm_asin;
@@ -2364,7 +2364,12 @@ fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<b
         ] {
             let anal_pt = s.evaluate_point(k, uv)?;
             let nurb_pt = p.base().evaluate_point(uv)?;
-            let scaled_zero = EFF_ZERO * (1.0 + anal_pt.max_dimension());
+            // Not upstream (solidcraft#32209): both points are sums from the plane's origin, so a
+            // point near zero on a plane whose origin is far from it carries the rounding of
+            // those sums, more than its own size shows.
+            let origin = p.position().origin();
+            let size = origin.max_dimension() + anal_pt.distance(origin);
+            let scaled_zero = contact_reach(EFF_ZERO * (1.0 + anal_pt.max_dimension()), size);
             rtn &= r.report(
                 PLANE_TYPE,
                 5,

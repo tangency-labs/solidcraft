@@ -425,6 +425,10 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   line's iso-curve with the other surface. When the one-sided unit normals on each surface
   agree to the kernel's numerical zero, the trace tests the arriving span at that point.
   The next span starts at the same point with the derivatives from the departing side.
+  Where the surface itself turns at the line, so that the curve in space would turn by more than
+  the 1 degree the curve check allows at a knot, no corner is made there (`curve_kinks_at`): it
+  would be a kink the check refuses. The trace crosses such a crease in short spans held to the
+  tolerance.
 - **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
   domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is

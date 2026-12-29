@@ -308,8 +308,22 @@ impl Session {
                 && seen.bodies.len() == now.bodies.len()
                 && seen.bodies.iter().all(|a| difference(a, now.bodies.iter().find(|b| b.name == a.name)).is_none());
             let name = shown_name(&kept, k).to_string();
-            if !same && !changed.contains(&name) {
-                changed.push(name);
+            if same {
+                continue;
+            }
+            // Where the rebuild gave the body's name to another piece (#37253), the body kept as
+            // that piece was saved is the one the edit doesn't show in: both are said.
+            let saved = |k: &KeptBody| self.model.result(k.base).and_then(|r| r.state.body(&k.body));
+            let was = seen.bodies.iter().find(|b| b.name == k.rebuilt);
+            let other = was
+                .filter(|was| saved(k).is_some_and(|own| !same_size(own, was)))
+                .into_iter()
+                .flat_map(|was| kept.iter().filter(move |other| other.base != k.base && saved(other).is_some_and(|b| same_size(b, was))))
+                .map(|other| shown_name(&kept, other).to_string());
+            for name in std::iter::once(name).chain(other) {
+                if !changed.contains(&name) {
+                    changed.push(name);
+                }
             }
         }
         for body in &changed {
@@ -319,6 +333,13 @@ impl Session {
         }
         changed
     }
+}
+
+/// Whether two bodies have as many faces and edges and the same volume, wherever they are.
+fn same_size(a: &ModelBody, b: &ModelBody) -> bool {
+    a.body.face_count() == b.body.face_count()
+        && a.body.edge_count() == b.body.edge_count()
+        && a.volume().zip(b.volume()).is_some_and(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()))
 }
 
 /// Say in the reply of command `id` that `bodies` did not take its change: with the warnings it has.

@@ -623,6 +623,9 @@ pub struct AgentChat {
     pub(crate) link_hover: entity_links::LinkViewportHover,
     /// Cached index of linkable entities in the active design and open tabs.
     entity_index_cache: entity_links::EntityIndexCache,
+    /// Per-block layout heights, off-screen focus/selection tracking, and scroll targets (#chatscroll).
+    #[cfg(not(target_arch = "wasm32"))]
+    transcript_cache: panel::TranscriptLayoutCache,
     /// What was lit last, and for which entries in which design (a hash): the pointer resting on a
     /// pill asks every frame.
     lit_cache: Option<(u64, Vec<solidcraft_engine::Sel>)>,
@@ -807,6 +810,9 @@ pub struct AgentChat {
     /// Stable identifier for the active conversation in the persistent store.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) conv_id: String,
+    /// Ownership stamp of the `active/` folder on disk this conversation last loaded or saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) disk_stamp: Option<store::ActiveStamp>,
     /// When this conversation started (ms since epoch).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) conv_created_at: u64,
@@ -1282,6 +1288,7 @@ impl AgentChat {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.persist_dirty = true;
+                self.transcript_cache.invalidate_from(self.evicted_items + at as u64);
             }
         }
         if at < self.times.len() {
@@ -1568,8 +1575,8 @@ impl AgentChat {
                 }
                 // Arguments too large to show or read are left with the agent.
                 let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
-                let existing = self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
-                if let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = existing {
+                let existing = self.items.iter_mut().enumerate().rev().find(|(_, i)| matches!(i, Item::Tool { id: x, .. } if *x == id));
+                if let Some((idx, Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. })) = existing {
                     if let Some(v) = title {
                         *t = v;
                     }
@@ -1579,12 +1586,19 @@ impl AgentChat {
                     if status.is_some() {
                         *s = status;
                     }
+                    let payload_changed = input.is_some() || output.is_some();
                     if input.is_some() {
                         *i = input;
                     }
                     if output.is_some() {
                         *o = output;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if payload_changed {
+                        self.transcript_cache.bump_tool_payload(self.evicted_items + idx as u64);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = (idx, payload_changed);
                 } else {
                     self.push(Item::Tool { id, title: title.unwrap_or_default(), kind: kind.unwrap_or_default(), status, input, output });
                 }
@@ -3518,6 +3532,7 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
         chat.history_open = false;
         chat.history_confirm_open = None;
         chat.conv_id = store::new_conversation_id();
+        chat.disk_stamp = None;
         chat.conv_created_at = store::unix_ms_now();
         chat.persist_dirty = false;
         chat.persist_failures = 0;
@@ -3564,6 +3579,8 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.transcript_cache.clear();
     chat.discard_end |= running;
     chat.model_revert = None;
     #[cfg(not(target_arch = "wasm32"))]
@@ -6359,6 +6376,7 @@ fn snapshot_chat(chat: &AgentChat) -> store::ConversationSnapshot {
     let session_seeded = !chat.pending_resume_seed && !chat.pending_fallback_on_ready;
     store::ConversationSnapshot {
         id,
+        expected_active: chat.disk_stamp.clone(),
         created_at,
         updated_at: now,
         agent_id,
@@ -6381,6 +6399,7 @@ fn apply_loaded_chat(chat: &mut AgentChat, loaded: store::LoadedConversation) {
     chat.times = loaded.times;
     chat.evicted_items = 0;
     chat.conv_id = loaded.id;
+    chat.disk_stamp = Some(loaded.disk_stamp);
     chat.conv_created_at = loaded.created_at;
     if loaded.agent_id.is_some() {
         chat.agent_id = loaded.agent_id;
@@ -6487,20 +6506,20 @@ fn persist_draft_only(store: &store::Store, key: &store::StoreKey, chat: &mut Ag
     }
     if !chat_has_persistable_content(chat) {
         if chat.has_saved_on_disk {
-            let expected_id = (!chat.conv_id.is_empty()).then_some(chat.conv_id.as_str());
-            if let Err(e) = store.clear_active_draft(key, expected_id) {
+            if let Err(e) = store.clear_active_draft(key, chat.disk_stamp.as_ref()) {
                 log::warn!("agent_chat store: clear draft failed: {e}");
                 record_persist_failure(chat);
                 return Err(e);
             }
             chat.has_saved_on_disk = false;
+            chat.disk_stamp = None;
             record_persist_success(chat, cur_draft, true);
         }
         return Ok(());
     }
     if chat.has_saved_on_disk {
         let draft = snapshot_draft(chat);
-        match store.save_active_draft_only(key, &chat.conv_id, &draft) {
+        match store.save_active_draft_only(key, chat.disk_stamp.as_ref(), &draft) {
             Ok(true) => {
                 record_persist_success(chat, cur_draft, false);
                 return Ok(());
@@ -6534,13 +6553,13 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
     }
     if !chat_has_persistable_content(chat) {
         if chat.has_saved_on_disk {
-            let expected_id = (!chat.conv_id.is_empty()).then_some(chat.conv_id.as_str());
-            if let Err(e) = store.clear_active_draft(key, expected_id) {
+            if let Err(e) = store.clear_active_draft(key, chat.disk_stamp.as_ref()) {
                 log::warn!("agent_chat store: clear draft failed: {e}");
                 record_persist_failure(chat);
                 return Err(e);
             }
             chat.has_saved_on_disk = false;
+            chat.disk_stamp = None;
             record_persist_success(chat, cur_draft, true);
         }
         return Ok(());
@@ -6549,7 +6568,7 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
     // in place instead of re-encoding the transcript and rewriting assets.
     if chat.has_saved_on_disk && !chat.persist_dirty {
         let draft = snapshot_draft(chat);
-        match store.save_active_draft_only(key, &chat.conv_id, &draft) {
+        match store.save_active_draft_only(key, chat.disk_stamp.as_ref(), &draft) {
             Ok(true) => {
                 record_persist_success(chat, cur_draft, false);
                 return Ok(());
@@ -6567,10 +6586,18 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
         chat.conv_created_at = store::unix_ms_now();
     }
     let snapshot = snapshot_chat(chat);
-    if let Err(e) = store.save_active(key, &snapshot) {
-        log::warn!("agent_chat store: save failed: {e}");
-        record_persist_failure(chat);
-        return Err(e);
+    match store.save_active(key, &snapshot) {
+        Ok(stamp) => {
+            if let Some(stamp) = stamp {
+                chat.conv_id = stamp.id.clone();
+                chat.disk_stamp = Some(stamp);
+            }
+        }
+        Err(e) => {
+            log::warn!("agent_chat store: save failed: {e}");
+            record_persist_failure(chat);
+            return Err(e);
+        }
     }
     chat.has_saved_on_disk = true;
     record_persist_success(chat, cur_draft, true);
@@ -7027,6 +7054,7 @@ pub(crate) fn restore_archive(app: &mut SolveApp, archive_id: &str) {
     match store.restore_archive(&key, archive_id, current_ref) {
         Ok(Some(loaded)) => {
             apply_loaded_chat(&mut app.agent_chat, loaded);
+            app.agent_chat.reset_scroll();
             app.agent_chat.history_open = false;
             app.agent_chat.history_confirm_open = None;
             app.agent_chat.history_entries = store.list_archives(&key);
@@ -7036,6 +7064,7 @@ pub(crate) fn restore_archive(app: &mut SolveApp, archive_id: &str) {
         }
         Err(e) => {
             log::warn!("agent_chat store: restore archive {archive_id} failed: {e}");
+            app.agent_chat.notice(solidcraft_ui_text::format("ui.agent_chat_restore_failed", &[("error", &e)]), true);
         }
     }
 }

@@ -353,6 +353,79 @@ impl PathSpan {
         }
     }
 
+    /// The segment moved to start at `start`, its end where it is, to close a small gap before it:
+    /// a line runs from `start`, a free-form span's first control point moves there (no point of it
+    /// moves further than the gap), and an arc is turned and scaled about its end, so it stays an
+    /// arc of the same angle. `None` where a point of the segment would move further than `most`
+    /// (an arc of nearly a full turn), or for a start that is not finite.
+    #[must_use]
+    pub fn starting_at(&self, start: Vec3, most: f64) -> Option<PathSpan> {
+        let gap = start - self.start();
+        let moved = len3(gap);
+        if moved.is_nan() || moved > most {
+            return None;
+        }
+        let bezier = |b: &SpaceBezier| {
+            let mut ctrl = b.ctrl().to_vec();
+            let first = ctrl.first_mut()?;
+            *first = HPoint::weighted(start, first.w);
+            SpaceBezier::new(&ctrl).map(PathSpan::Bezier)
+        };
+        match *self {
+            PathSpan::Line { b, .. } => Some(PathSpan::Line { a: start, b }),
+            PathSpan::Bezier(ref b) => bezier(b),
+            PathSpan::Curve {
+                seg: Seg2::Line { .. },
+                ..
+            } => Some(PathSpan::Line {
+                a: start,
+                b: self.end(),
+            }),
+            PathSpan::Curve {
+                plane,
+                seg: seg @ Seg2::Arc { .. },
+            } => PathSpan::of_sketch(&plane, &seg).starting_at(start, most),
+            PathSpan::Curve { .. } => bezier(&self.space_bezier()?),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let end = self.end();
+                let (from, to) = (a - end, start - end);
+                let (l0, l1) = (len3(from), len3(to));
+                // The farthest point of the arc from its end: its start up to half a turn, then
+                // the point across the circle. A point moves its distance from the end times the
+                // gap over the chord.
+                let far = if angle <= std::f64::consts::PI {
+                    l0
+                } else {
+                    2.0 * len3(a - center)
+                };
+                if !(l0 > 0.0 && l1 > 0.0 && far * len3(gap) <= most * l0) {
+                    return None;
+                }
+                // The turn of `from` onto `to`: its cosine, and its axis times its sine.
+                let scale = 1.0 / (l0 * l1);
+                let c = crate::vector::dot(from.into(), to.into()) * scale;
+                if c.is_nan() || c <= 0.0 {
+                    return None;
+                }
+                let k = cross3(from, to) * scale;
+                let turned = |v: Vec3| {
+                    v * c + cross3(k, v) + k * (crate::vector::dot(k.into(), v.into()) / (1.0 + c))
+                };
+                Some(PathSpan::Arc {
+                    a: start,
+                    center: end + turned(center - end) * (l1 / l0),
+                    axis: turned(axis),
+                    angle,
+                })
+            }
+        }
+    }
+
     /// The segment carried by the rigid motion `point` of points and `vector` of directions
     /// (a placement); `None` where a carried span no longer evaluates.
     #[must_use]
@@ -482,6 +555,58 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// A span moved to a start 0.0006 (0.0004, 0.0004, 0.0002) away starts there, ends where it did
+    /// and moves by no more than that anywhere, at the same parameter; an arc stays an arc of its
+    /// angle. Half a turn is the longest arc whose points all keep to it; one of 350 degrees (a
+    /// chord of 2 sin 5 degrees = 0.174 radii, so its far side would move 2 / 0.174 = 11 times the
+    /// gap) is moved only where that much is allowed. A start past the limit moves nothing.
+    #[test]
+    fn a_span_starts_at_a_point_near_its_start() {
+        let off = Vec3::new(4e-4, 4e-4, 2e-4);
+        let arc = |angle: f64| PathSpan::Arc {
+            a: Vec3::new(35.0, 2.0, 1.0),
+            center: Vec3::new(30.0, 2.0, 1.0),
+            axis: Vec3::new(0.0, 0.6, 0.8),
+            angle,
+        };
+        let curve = SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(1.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(4.0, 5.0, 1.0), 0.5),
+            HPoint::weighted(Vec3::new(9.0, 0.0, 3.0), 1.0),
+        ])
+        .unwrap();
+        let line = PathSpan::Line {
+            a: Vec3::new(1.0, 2.0, 3.0),
+            b: Vec3::new(-4.0, 0.0, 5.0),
+        };
+        for span in [
+            line,
+            PathSpan::Bezier(curve),
+            arc(1.2),
+            arc(std::f64::consts::PI),
+        ] {
+            let moved = span.starting_at(span.start() + off, 1e-3).unwrap();
+            assert!(len3(moved.start() - span.start() - off) < 1e-12);
+            assert!(len3(moved.end() - span.end()) < 1e-12, "{moved:?}");
+            for i in 0..=20 {
+                let f = f64::from(i) / 20.0;
+                let (p, q) = (span.along(f).unwrap().0, moved.along(f).unwrap().0);
+                assert!(len3(q - p) < 1.2 * len3(off), "{span:?} at {f}");
+            }
+            if let PathSpan::Arc { a, center, .. } = moved {
+                assert!(len3(center - moved.end()) - len3(a - center) < 1e-12);
+            }
+            assert!(span.starting_at(span.start() + off, 5e-4).is_none());
+            assert!(
+                span.starting_at(Vec3::new(f64::NAN, 0.0, 0.0), 1e-3)
+                    .is_none()
+            );
+        }
+        let long = arc(350f64.to_radians());
+        assert!(long.starting_at(long.start() + off, 1e-3).is_none());
+        assert!(long.starting_at(long.start() + off, 1e-2).is_some());
+    }
 
     /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing
     /// runs square to a zero normal, and an empty path runs nowhere.

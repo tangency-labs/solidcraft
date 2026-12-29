@@ -1,0 +1,1 @@
+blend: a blend between two nearly tangent faces that its build proved is proved again when it is read back, in another frame or with finer pieces where its own frame's rounding refused it (#37447)

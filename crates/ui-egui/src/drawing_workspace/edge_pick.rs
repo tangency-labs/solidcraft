@@ -203,15 +203,18 @@ impl Picked {
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
     /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
     /// start point if no unique edge set names an end, or to the circle's centre when the edge is
-    /// a round edge seen edge-on (#25581).
-    pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
+    /// a round edge seen edge-on (#25581). In detail view `view`, an end its region shows (#37054).
+    pub(super) fn end(&self, app: &SolveApp, view: u64) -> Option<Value> {
+        let ends = solidcraft_engine::cmd::drawing_ends_to_measure(&app.session, view, &self.body, self.index(), &self.path);
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
+        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path, &ends) {
             let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
             return Some(json!({"edges": edges, "path": self.path}));
         }
-        if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
-            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
+        if let Ok(line) = app.session.doc.edge_line(&app.session.model, &pick, &self.path)
+            && let Some(at) = ends.first().and_then(|&end| line.get(end))
+        {
+            return Some(json!({"point": [at.x, at.y, at.z], "path": self.path}));
         }
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
     }

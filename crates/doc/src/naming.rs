@@ -205,6 +205,10 @@ impl NameCell {
     pub(crate) fn saved_at(&mut self, depth: usize) {
         self.saved_depth = Some(depth);
     }
+    /// What the body's faces came from, where the feature that made it said so.
+    pub(crate) fn lineage(&self) -> Option<&Arc<Lineage>> {
+        self.lineage.as_ref()
+    }
     /// Identity of the names: clones of a cell share them.
     pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.names) as usize

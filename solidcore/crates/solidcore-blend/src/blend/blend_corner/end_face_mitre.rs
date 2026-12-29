@@ -212,7 +212,8 @@ pub(crate) fn end_face_ring(
 ///   there is no P. Where the blended edges' tangents are parallel at the vertex within
 ///   `tangency_tol_deg`, the refusal says which way: edges that run on into each other
 ///   ([`CornerStep::EndFaceMitreRailsRunOn`]: their rounds would meet in a step on F,
-///   which is not built) or that leave the vertex along one tangent
+///   which no one corner builds: [`crate::blend::run_on`] puts them in turns) or that leave
+///   the vertex along one tangent
 ///   ([`CornerStep::EndFaceMitreEdgesTurnBack`]: T closes to a cusp there); rails of
 ///   exactly tangent edges run side by side at every size. Else it says only what was decided
 ///   ([`CornerStep::EndFaceMitreRailsDoNotCrossAhead`]): the rails may cross past the vertex

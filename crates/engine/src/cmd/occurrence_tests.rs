@@ -428,6 +428,55 @@ fn asking_whether_bodies_are_shown_builds_nothing_while_no_body_is_hidden() {
     assert!(!s.body_visible(&name(&s, &[second])), "a hidden copy is still hidden");
 }
 
+/// A copy of a placement is marked as its source is: a body hidden, locked or drawn see-through
+/// under the source is so under the copy (#25107 did the hide only).
+#[test]
+fn a_copied_placement_keeps_its_bodys_lock_and_opacity_as_it_keeps_its_hide() {
+    for command in ["occurrence.copy", "component.paste_new"] {
+        let mut s = Session::default();
+        let (component, first) = created(&mut s, "Knob");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cap"}));
+        let name = |s: &Session, path: &[u64]| s.occurrence_placement(path).unwrap().bodies[0].world.clone();
+        let source = name(&s, &[first]);
+        run(&mut s, "browser.visibility", json!({"items": [source.clone()], "visible": false}));
+        s.visibility.locked_bodies.push(source.clone());
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": [source.clone()]}));
+        let copy = run(&mut s, command, json!({"component": component, "occurrence": first, "translate": [20, 0, 0]}));
+        let copied = copy["occurrence"].as_u64().unwrap();
+        let shown = name(&s, &[copied]);
+        assert_ne!(shown, source, "{command}");
+        assert!(!s.body_visible(&shown), "{command}: the copy of a hidden body is hidden");
+        assert_eq!(s.visibility.locked_bodies, [source.clone(), shown.clone()], "{command}: the copy of a locked body is locked");
+        assert_eq!(s.visibility.opacity.body(&shown), 40, "{command}: the copy of a see-through body is as see-through");
+        assert_eq!(s.visibility.opacity.body(&source), 40, "{command}");
+    }
+}
+
+/// A copy made from the placement `path` names takes that placement's marks, not those of the
+/// first placement of the parent: the first placement's body is hidden, locked and see-through,
+/// the second's is plain, and a copy from the second is plain.
+#[test]
+fn a_copy_from_a_later_placement_takes_that_placements_marks() {
+    let mut s = Session::default();
+    let (parent_component, first_parent) = created(&mut s, "Parent");
+    let (_, child) = created(&mut s, "Child");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cap"}));
+    let second_parent =
+        run(&mut s, "occurrence.copy", json!({"component": parent_component, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let name = |s: &Session, path: &[u64]| s.occurrence_placement(path).unwrap().bodies[0].world.clone();
+    let (marked, plain) = (name(&s, &[first_parent, child]), name(&s, &[second_parent, child]));
+    assert_ne!(marked, plain);
+    run(&mut s, "browser.visibility", json!({"items": [marked.clone()], "visible": false}));
+    s.visibility.locked_bodies.push(marked.clone());
+    run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": [marked.clone()]}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": child, "path": [second_parent, child], "translate": [0, 20, 0]}));
+    let copied = copy["occurrence"].as_u64().unwrap();
+    let shown = name(&s, &[first_parent, copied]);
+    assert!(s.body_visible(&shown), "the copy of a plain placement is shown");
+    assert!(!s.visibility.locked_bodies.contains(&shown), "the copy of a plain placement is not locked: {:?}", s.visibility.locked_bodies);
+    assert_eq!(s.visibility.opacity.body(&shown), s.visibility.opacity.body(&plain), "the copy is as see-through as its source");
+}
+
 #[test]
 fn body_and_component_renames_keep_hidden_copies_through_history() {
     let mut s = Session::default();

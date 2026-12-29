@@ -356,6 +356,42 @@ fn a_saved_surface_loft_with_a_centerline_and_a_connector_is_not_built_without_t
     assert!(said.contains("takes no connectors"), "{said}");
 }
 
+/// The same for a loft between two open lines in 3D sketches, which take a connector too (#34055).
+#[test]
+fn a_saved_surface_loft_of_3d_lines_with_a_centerline_and_a_connector_is_not_built_without_the_connector() {
+    fn add_centerline(v: &mut Value, line: &Value) -> usize {
+        match v {
+            Value::Object(o) if o.contains_key("connectors") => {
+                o.insert("centerline".into(), line.clone());
+                1
+            }
+            Value::Object(o) => o.values_mut().map(|v| add_centerline(v, line)).sum(),
+            Value::Array(a) => a.iter_mut().map(|v| add_centerline(v, line)).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = setup();
+    let mut lines = vec![];
+    for (name, x) in [("Low", 0), ("High", 10)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        lines.push(run(&mut s, "sketch.line3d", json!({"points": [[x, 0, 0], [x, 5, 3]]}))["curves"][0].clone());
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let (low, high) = (&lines[0], &lines[1]);
+    let sections = json!([{"sketch": "Low", "curves": [low]}, {"sketch": "High", "curves": [high]}]);
+    let connectors = json!([[{"curve": low, "at": 0.5}, {"curve": high, "at": 0.5}]]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": "Duct"}));
+    assert!(s.world_state().unwrap().body("Duct").is_some(), "built with the connector alone");
+    let path = s.doc.find_feature("Path").unwrap().id;
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
+    let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    let said = said.join("; ");
+    assert!(said.contains("takes no connectors"), "{said}");
+}
+
 /// The quarter circle drawn instead as a 3D arc in a 3D sketch (`Space`), through the same three
 /// points: the surface loft follows the arc itself, as it follows the planar `quarter`, so its
 /// walls are the same quarter torus walls, `100 pi^2`, and agree with the planar centerline's to

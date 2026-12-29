@@ -482,6 +482,21 @@ impl Harness {
         drawn
     }
 
+    /// Fills the undo history with small steps until it drops its oldest for each new one, and
+    /// returns its length then.
+    #[cfg(test)]
+    pub fn fill_undo_history(&mut self) -> usize {
+        for i in 0..1000 {
+            let len = self.app.session.undo.len();
+            self.app.run("parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"})).unwrap();
+            if self.app.session.undo.len() == len {
+                self.settle();
+                return len;
+            }
+        }
+        panic!("the undo history has no limit");
+    }
+
     /// `n` frames, each drawn once the dialog's preview worker has answered: what they show does
     /// not depend on how fast the worker ran. On a loaded machine a preview's result (an error
     /// row, say) can otherwise land a frame later than on an idle one.

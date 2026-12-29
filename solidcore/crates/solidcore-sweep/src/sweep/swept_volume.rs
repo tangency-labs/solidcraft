@@ -989,6 +989,17 @@ fn helix(
     (knots, net)
 }
 
+/// Whether `p` is a point the motion (checked) leaves in place: one within `tolerance` of a
+/// turn's axis. A slide or a screw leaves none.
+#[must_use]
+pub fn stays(motion: &Motion, p: V, tolerance: f64) -> bool {
+    let Motion::Turn { point, axis, .. } = *motion else {
+        return false;
+    };
+    let r = sub(p, point);
+    norm(sub(r, mul(axis, dot(axis, r)))) <= tolerance
+}
+
 /// The path of `p` under `motion` (checked), on `[0, 1]`: a line for a slide, a rational arc
 /// for a turn, a rational path within `fit` (the body's tolerance) of the helix for a
 /// screw.
@@ -1003,8 +1014,7 @@ pub fn path(motion: &Motion, p: V, tolerance: f64, fit: f64) -> Result<Curve, Re
             end: add(p, by),
         }),
         Motion::Turn { point, axis, angle } => {
-            let r = sub(p, point);
-            if norm(sub(r, mul(axis, dot(axis, r)))) <= tolerance {
+            if stays(motion, p, tolerance) {
                 return Err(Refusal::OnAxis);
             }
             let (knots, homogeneous) = arc(point, axis, angle, p);
@@ -2751,6 +2761,170 @@ pub fn side_at(motion: &Motion, surface: &Surface, uv: [f64; 2], outward: bool) 
     Some(motion.side([p.x, p.y, p.z], n))
 }
 
+/// A wall on a sphere ([`sphere_wall`]).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SphereWall {
+    /// The surface, a little larger than the wall on every side.
+    pub surface: Surface,
+    /// Its whole domain, `u` then `v`.
+    pub domain: [[f64; 2]; 2],
+    /// Whether its natural normal is that of the arc's own [`wall`] (`Su × Sv`).
+    pub natural: bool,
+}
+
+/// The part of a sphere a circle's arc sweeps as it is turned, for an arc that runs along the
+/// motion at an end ([`runs_along_at_an_end`]): the arc is `curve` over `interval`, on the circle
+/// `circle`, whose own axis meets the turn's, so every point of it is as far from where they
+/// meet. The surface is a [`wall`] on a meridian of that sphere, a little larger than the arc's
+/// own wall on every side.
+///
+/// The arc's own wall folds at that end: the circle's tangent and the motion are one direction,
+/// and past that point the arc passes over the same sphere again. The meridian's has no such
+/// point. `None` for any other motion, curve or place, an arc that turns back inside `interval`
+/// (it would cover part of the sphere twice), one that reaches the axis, and a wall that comes
+/// round to itself.
+///
+/// # Errors
+/// Those of [`wall`].
+pub fn sphere_wall(
+    motion: &Motion,
+    circle: &Curve,
+    curve: &Curve,
+    interval: [f64; 2],
+) -> Result<Option<SphereWall>, Refusal> {
+    let Some((meridian, round, natural)) = sphere_part(motion, circle, curve, interval) else {
+        return Ok(None);
+    };
+    let unit = [0.0, 1.0];
+    let surface = wall(&round, &meridian, unit, 0.0)?;
+    Ok(Some(SphereWall {
+        surface,
+        domain: [unit, unit],
+        natural,
+    }))
+}
+
+/// The meridian [`sphere_wall`] turns, over `[0, 1]`, the turn it makes, and whether the wall they
+/// make has the arc's own wall's natural normal.
+fn sphere_part(
+    motion: &Motion,
+    circle: &Curve,
+    curve: &Curve,
+    interval: [f64; 2],
+) -> Option<(Curve, Motion, bool)> {
+    let Motion::Turn { point, axis, angle } = *motion else {
+        return None;
+    };
+    let Curve::Circle { frame, radius } = circle else {
+        return None;
+    };
+    if !runs_along_at_an_end(motion, curve, interval) {
+        return None;
+    }
+    let a = unit(axis)?;
+    let m = unit(z_of(frame))?;
+    // the two axes' nearest points: `point + s a` and `frame.origin + t m`
+    // with `point` first brought along the axis beside the circle, so that what is allowed for
+    // rounding goes by the circle's size and distance, not by where the axis' point was given
+    let point = add(point, mul(a, dot(sub(frame.origin, point), a)));
+    let between = sub(frame.origin, point);
+    let am = dot(a, m);
+    let square = 1.0 - am * am;
+    if square < 1e-6 {
+        return None;
+    }
+    let s = (dot(between, a) - am * dot(between, m)) / square;
+    let t = (am * dot(between, a) - dot(between, m)) / square;
+    let centre = add(point, mul(a, s));
+    let size = radius + norm(between);
+    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size {
+        return None;
+    }
+    let ball = det::sqrt(t * t + radius * radius);
+    // a circle's height along the axis turns back twice a round: none of its turns lies inside
+    // the arc where the height goes one way at both ends (or stands still) and in the middle
+    let eval = crate::eval::curve::CurveEval::new(curve).ok()?;
+    let at = |u: f64| {
+        let (p, d) = eval.derivs(u)?;
+        let (p, d) = ([p.x, p.y, p.z], [d.x, d.y, d.z]);
+        Some((p, d, dot(unit(d)?, a)))
+    };
+    let (p, d, rising) = at(0.5 * (interval[0] + interval[1]))?;
+    let sine = det::sin(ALONG_DEGREES * core::f64::consts::PI / 180.0);
+    for u in interval {
+        let (q, _, end) = at(u)?;
+        let off = norm(cross(sub(q, centre), a));
+        if end * rising < -1e-9 * rising.abs() || off <= sine * ball {
+            return None;
+        }
+    }
+    if rising.abs() <= 1e-9 {
+        return None;
+    }
+    // the arc's heights and places round the axis, as angles
+    let away = |q: V| {
+        let out = sub(q, centre);
+        let up = dot(out, a);
+        (up, sub(out, mul(a, up)))
+    };
+    let x = unit(away(p).1)?;
+    let y = cross(a, x);
+    let height = |u: f64| {
+        let (up, flat) = away(at(u)?.0);
+        Some(det::atan2(up, norm(flat)))
+    };
+    let (h0, h1) = (height(interval[0])?, height(interval[1])?);
+    let (low, high) = (h0.min(h1), h0.max(h1));
+    let (mut least, mut most, mut last, mut step) = (0.0_f64, 0.0_f64, None, 0.0_f64);
+    for i in 0..=ROUND_SAMPLES {
+        let share = f64::from(i) / f64::from(ROUND_SAMPLES);
+        let (_, flat) = away(at(interval[0] + (interval[1] - interval[0]) * share)?.0);
+        // from the arc's middle, so it does not wrap: a circle clear of the axis, one way up
+        let round = det::atan2(dot(flat, y), dot(flat, x));
+        if let Some(was) = last {
+            step = step.max(f64::abs(round - was));
+        }
+        last = Some(round);
+        least = least.min(round);
+        most = most.max(round);
+    }
+    if step > 0.25 {
+        return None;
+    }
+    // room on every side, never as far as a pole or round to the other side
+    let quarter = core::f64::consts::FRAC_PI_2;
+    let room = |to_pole: f64| (0.5 * to_pole).min(ROOM);
+    let (bottom, top) = (low - room(low + quarter), high + room(quarter - high));
+    let turned = most - least + angle + 2.0 * (ROOM + step);
+    if turned >= core::f64::consts::TAU - ROOM {
+        return None;
+    }
+    let first = turn([0.0; 3], a, least - ROOM - step, x);
+    let foot = add(
+        mul(first, ball * det::cos(bottom)),
+        mul(a, ball * det::sin(bottom)),
+    );
+    let (knots, homogeneous) = arc(centre, cross(first, a), top - bottom, add(centre, foot));
+    // the meridian rises and the turn is right-handed: `a × (a × out)` points in
+    let natural = dot(cross(d, motion.velocity(p)), sub(p, centre)) < 0.0;
+    Some((
+        Curve::RationalSpline { knots, homogeneous },
+        Motion::Turn {
+            point: centre,
+            axis: a,
+            angle: turned,
+        },
+        natural,
+    ))
+}
+
+/// The room, in radians, [`sphere_wall`] leaves round the arc's wall.
+const ROOM: f64 = 0.05;
+
+/// How many steps along the arc [`sphere_wall`] takes its places round the axis at.
+const ROUND_SAMPLES: u32 = 64;
+
 /// The plane a wall ([`wall`]) lies in when it is flat, with its axes turned so that its normal is
 /// the wall's natural normal (`Su × Sv`), and a box of its parameters around the whole wall
 /// (around its control net, which bounds it): a line slid, a curve slid in its own plane, a
@@ -2842,6 +3016,104 @@ mod tests {
     }
 
     use super::*;
+
+    /// The rim of a cylinder of radius 3 lying along x, its end 10 from the z axis, turned about
+    /// it: each point of the rim is √(100 + 9) from the origin. A quarter or a half of the rim from
+    /// its top (where it runs along the turn) sweeps that sphere; one whose circle's axis misses
+    /// the turn's does not get one.
+    #[test]
+    fn a_rim_turned_about_a_crossing_axis_sweeps_a_sphere() {
+        let motion = Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 2.0,
+        };
+        let rim = |y: f64| Curve::Circle {
+            frame: Frame {
+                origin: [10.0, y, 0.0],
+                x_axis: [0.0, 1.0, 0.0],
+                y_axis: [0.0, 0.0, 1.0],
+            },
+            radius: 3.0,
+        };
+        // the quarter from (10, y, 3) to (10, y + 3, 0), and the half from the bottom to the top
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = |y: f64| Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [10.0, y, 3.0, 1.0],
+                [10.0 * half, (y + 3.0) * half, 3.0 * half, half],
+                [10.0, y + 3.0, 0.0, 1.0],
+            ],
+        };
+        let over = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            homogeneous: vec![
+                [10.0, 0.0, -3.0, 1.0],
+                [10.0 * half, -3.0 * half, -3.0 * half, half],
+                [10.0, -3.0, 0.0, 1.0],
+                [10.0 * half, -3.0 * half, 3.0 * half, half],
+                [10.0, 0.0, 3.0, 1.0],
+            ],
+        };
+        let at_wall = |surface: &Surface, uv: [f64; 2]| {
+            let eval = crate::eval::SurfaceEval::new(surface).unwrap();
+            let (p, su, sv) = eval.derivs(uv[0], uv[1]).unwrap();
+            let n = cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]);
+            ([p.x, p.y, p.z], n)
+        };
+        // the quarter, and the half that rises from the bottom to the top
+        for (arc, to) in [(quarter(0.0), 1.0), (over, 2.0)] {
+            let own = wall(&motion, &arc, [0.0, to], 0.0).unwrap();
+            let made = sphere_wall(&motion, &rim(0.0), &arc, [0.0, to])
+                .unwrap()
+                .unwrap();
+            // everywhere on the sphere, and never folded
+            for uv in grid(made.domain) {
+                let (p, n) = at_wall(&made.surface, uv);
+                assert!((dot(p, p) - 109.0).abs() < 1e-9, "{p:?}");
+                assert!(norm(n) > 1.0, "{uv:?} {n:?}");
+            }
+            // its normal beside the arc's own wall's: both along the radius
+            let (p, n) = at_wall(&own, [0.3 * to, 0.5]);
+            let (q, m) = at_wall(&made.surface, [0.5, 0.5]);
+            assert_eq!((dot(p, n) > 0.0) == (dot(q, m) > 0.0), made.natural);
+        }
+        // a circle whose axis passes 1 beside the turn's lies on no sphere about it
+        assert_eq!(
+            sphere_wall(&motion, &rim(1.0), &quarter(1.0), [0.0, 1.0]).unwrap(),
+            None
+        );
+        // wherever along it the turn's axis is given: a tenth beside is still beside, and one that
+        // meets it still sweeps the sphere
+        for z in [0.0, 1e3, -1e12] {
+            let far = Motion::Turn {
+                point: [0.0, 0.0, z],
+                axis: [0.0, 0.0, 1.0],
+                angle: 2.0,
+            };
+            assert_eq!(
+                sphere_wall(&far, &rim(0.1), &quarter(0.1), [0.0, 1.0]).unwrap(),
+                None,
+                "{z}"
+            );
+            let made = sphere_wall(&far, &rim(0.0), &quarter(0.0), [0.0, 1.0])
+                .unwrap()
+                .unwrap();
+            for uv in grid(made.domain) {
+                let (p, _) = at_wall(&made.surface, uv);
+                assert!((dot(p, p) - 109.0).abs() < 1e-9, "{z}: {p:?}");
+            }
+        }
+        // a slide sweeps no sphere
+        let slide = Motion::Slide {
+            by: [0.0, 1.0, 0.0],
+        };
+        assert_eq!(
+            sphere_wall(&slide, &rim(0.0), &quarter(0.0), [0.0, 1.0]).unwrap(),
+            None
+        );
+    }
 
     /// The seam's direction is the corner's, square to the axis, whatever its weight and height.
     #[test]

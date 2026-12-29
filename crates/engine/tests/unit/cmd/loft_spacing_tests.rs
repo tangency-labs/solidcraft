@@ -210,3 +210,43 @@ fn a_loft_saved_by_0_69_0_keeps_its_shape_rounded_mirrored_patterned_and_configu
         }
     }
 }
+
+/// A surface loft with a connector through arcs drawn in 3D sketches (#34055) is spaced as the loft
+/// without one: a new one has the same shape moved by (300, -200, 1000), and one that was saved
+/// with the old spacing keeps that, whose shape depends on where the loft lies (the middle arc is
+/// a half circle, the others quarters, so their control points weigh differently).
+#[test]
+fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
+    fn unmarked(v: &mut Value) -> usize {
+        match v {
+            Value::Object(o) => usize::from(o.remove("measured_spacing").is_some()) + o.values_mut().map(unmarked).sum::<usize>(),
+            Value::Array(a) => a.iter_mut().map(unmarked).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = crate::session();
+    for (n, [x, y, z]) in [("Near", [0.0, 0.0, 0.0]), ("Far", [300.0, -200.0, 1000.0])] {
+        let (mut sections, mut points) = (vec![], vec![]);
+        for (i, (dx, dz, r, end)) in
+            [(0.0, 0.0, 20.0, (0.0, 1.0)), (10.0, 40.0, 30.0, (-1.0, 0.0)), (-5.0, 100.0, 12.0, (0.0, 1.0))].into_iter().enumerate()
+        {
+            let at = |a: f64, b: f64| json!([x + dx + a * r, y + b * r, z + dz]);
+            let name = format!("{n}{i}");
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            let arc =
+                run(&mut s, "sketch.arc3d", json!({"start": at(1.0, 0.0), "through": at(0.6, 0.8), "end": at(end.0, end.1)}))["curves"][0].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": [arc]}));
+            points.push(json!({"curve": arc, "at": 0.5}));
+        }
+        run(&mut s, "surface.loft", json!({"sections": sections, "connectors": [points], "body_name": n, "name": format!("{n} loft")}));
+        assert!(measured(&s, &format!("{n} loft")));
+    }
+    let (near, far) = (size(&mut s, "Near"), size(&mut s, "Far"));
+    assert!((near - far).abs() < 1e-9 * near, "{near} near, {far} far");
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(unmarked(&mut saved), 2);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let (near, far) = (size(&mut old, "Near"), size(&mut old, "Far"));
+    assert!((near - far).abs() > 1e-5 * near, "{near} near, {far} far");
+}

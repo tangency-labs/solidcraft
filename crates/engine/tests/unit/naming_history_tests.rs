@@ -2236,7 +2236,8 @@ fn a_cut_saved_before_the_largest_piece_kept_the_name_opens_with_its_names() {
     slabbed_plate(&mut s, &[[9.0, 9.0, 1.0]]);
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     for f in file["features"].as_array_mut().unwrap() {
-        assert_eq!(f.get("name_kept_by").is_some(), f["name"] == "Slab", "{f}");
+        // The post's join saves the field too (#37253): it can keep touching pieces apart.
+        assert_eq!(f.get("name_kept_by").is_some(), matches!(f["name"].as_str(), Some("Slab" | "Post1")), "{f}");
         f.as_object_mut().unwrap().remove("name_kept_by");
     }
     let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());

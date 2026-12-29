@@ -120,8 +120,17 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
     };
+    // An edited move switched to Point to Point or Point to Position starts again from the
+    // bodies' original place (#32161): its From point is picked where they stood before the move,
+    // so the move made so far is dropped instead of kept. Every such switch does this, so a step
+    // picked earlier in the same edit goes too. A new Move window keeps the move made so far.
+    let restart = d.editing.is_some() && matches!(m, POINT_TO_POINT | POINT_TO_POSITION);
+    if restart {
+        d.extra.remove("chain");
+    }
     // A type whose picks are missing or whose values don't evaluate adds nothing.
     if carried.is_none()
+        && !restart
         && let Ok(Step::Made(p)) = step(app, d)
         && let Ok(made) = transform(app, &p)
     {
@@ -1436,6 +1445,18 @@ pub(crate) fn deg(v: f64) -> String {
     format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
 }
 
+/// A composed turn's angle in radians as the text a move saves: the degrees in full, so the
+/// body turns by exactly the turns entered (#35635). [`deg`]'s four decimals fall short by up to
+/// 0.00005 deg, more than the modelling tolerance at a body's corners. A value that four decimals
+/// already hold to within 1e-9 deg (round-off of a whole turn like 90 deg) keeps that short form.
+fn saved_deg(v: f64) -> String {
+    let d = v.to_degrees();
+    if (d - (d * 1e4).round() / 1e4).abs() < 1e-9 {
+        return deg(v);
+    }
+    format!("{d} deg")
+}
+
 /// The solid.move parameters (bodies, translate, axis, angle): the current type's move after
 /// the earlier types' (`chain`), which alone is made while the current type's picks are missing.
 pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
@@ -1576,7 +1597,7 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
     if th.abs() > 1e-12 {
         p["origin"] = json!([mm(0.0), mm(0.0), mm(0.0)]);
         p["axis"] = json!([axis.x, axis.y, axis.z]);
-        p["angle"] = json!(deg(th));
+        p["angle"] = json!(saved_deg(th));
     }
     p
 }
@@ -1640,7 +1661,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                     }
                     None => {
                         p["axis"] = json!([axis.x, axis.y, axis.z]);
-                        p["angle"] = json!(deg(th));
+                        p["angle"] = json!(saved_deg(th));
                     }
                 }
             }

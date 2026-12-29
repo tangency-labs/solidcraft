@@ -1,0 +1,1 @@
+blend: the surface intersector, stopped on one surface's C0 knot line, passes over a lone line of the other surface within the tolerance of it (#36654)

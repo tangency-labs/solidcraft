@@ -1,0 +1,1 @@
+blend: a round's seam split pass takes as tangent the creases its ball's contacts lie past, each up to its own turn (no other crease), and does not split where the contact crosses onto the next edge's face at their common end

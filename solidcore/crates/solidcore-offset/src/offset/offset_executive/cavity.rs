@@ -14,21 +14,31 @@
 //! `RemoveExcessFaces` uses it);
 //! a failed internal point, point solve or normal skips the face as the fork does, but an
 //! unported dependency still propagates. No recursion.
+//!
+//! Not in the fork (solidcraft#32440): `solid_where_hollow`, points that every correct shell
+//! hollows, tried against the regions an inset keeps.
 
 use super::p1::{solve_original_brep_point, OriginalKeys};
 use crate::error::offset::OffsetFailure;
-use crate::error::{ignored, Failure, Result, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SM_ERR_NULL_POINTER};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
-use crate::intersect::point_class::live_owned_surface_global_point_solve;
+use crate::intersect::point_class::{live_owned_surface_global_point_solve, PointClassType};
 use crate::kernel::Kernel;
+use crate::mass::integrator::properties::region_material;
 use crate::math::Point3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::query::api_queries::{
+    closest_to_points, face_classify_uv, face_normal_at_uv, face_parameters_at_point,
+};
+use crate::query::brep::BrepClassifier;
+use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face;
-use crate::topology::{Brep, RegionId};
+use crate::topology::{Brep, BrepId, FaceId, RegionId};
 
 const OP: &str = "offset::offset_executive::cavity::is_cavity_region";
 
@@ -156,4 +166,221 @@ fn count_behind_ahead(
         }
     }
     Ok((behind, ahead))
+}
+
+/// (not upstream, solidcraft#32440) The grid each wall gives points from in
+/// [`solid_where_hollow`]: `GRID` by `GRID` points over the face's UV box, of which those inside
+/// the face are taken.
+const GRID: u32 = 3;
+
+/// (not upstream, solidcraft#32440) The most walls that give points in [`solid_where_hollow`],
+/// spread evenly over the walls: each point is solved against every wall, so the work stays
+/// linear in the walls.
+const SAMPLED_WALLS: usize = 32;
+
+/// (not upstream, solidcraft#32440) How many times the largest tolerance at stake a point of
+/// [`solid_where_hollow`] keeps clear of every correct cavity's boundary: the factor the offset
+/// takes already to call two points one (`count_behind_ahead`'s `hit`,
+/// `merge::leaves_doubled_edge`), so that a face within its tolerance of the exact one, an
+/// edge's gap and a solve's slack together stay well inside it.
+const CLEAR: f64 = 10.0;
+
+const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
+
+/// (not upstream, solidcraft#32440) A point that `cavity`, the regions an inset of `body` by
+/// `wall` keeps with the faces `open` left open, leaves solid though every correct shell
+/// hollows it: a pocket of the cavity lost by a merge that still closed a sound body.
+///
+/// Why a hit is never a correct cavity's: a correct shell's material lies within `wall` of a
+/// wall (a face of `body` not in `open`), or, where two walls meet at a concave edge or vertex,
+/// in the mitre the cavity's sharp corner leaves there beyond the arc a ball would roll. A
+/// point in such a mitre has its nearest point on each of the two walls on that edge or vertex,
+/// so the two nearest points are one. A point of `body` farther than `wall` from every wall,
+/// whose nearest points on two walls are never one, is therefore hollow in every correct
+/// shell. The points kept here pass both rules by a margin of [`CLEAR`] times the largest
+/// tolerance at stake (`fit`, to which the offsets are made, and the tolerances of both bodies),
+/// and they count only where the classification puts them in material of `body` and in a void
+/// region of `cavity`, never on a boundary. A correct cavity has none, so it is never refused;
+/// the sampling only limits what is found.
+///
+/// The points: each wall (at most [`SAMPLED_WALLS`], spread evenly) gives its internal point and
+/// the points of a [`GRID`] by [`GRID`] grid over its UV box that classify inside it, each
+/// stepped `wall` and two margins into `body` along the face's normal. Every wall's nearest
+/// point to each is solved on the exact trimmed face (`closest_to_points`), and a point within
+/// `wall` and a margin of a wall, or whose nearest points on two walls lie within a margin of
+/// each other, is dropped. The queries run on a copy of `body`, so the trims they make lazily
+/// stay off the input.
+///
+/// # Errors
+///
+/// Those of the copy, the topology queries and the cancel token. A face query, normal, solve
+/// or classification that fails drops its point.
+pub(super) fn solid_where_hollow(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    cavity: &Brep,
+) -> Result<Option<Point3>> {
+    let mut body = body.clone_standing_for_self()?;
+    let walls: Vec<FaceId> = bp1::faces(&body, None)?
+        .into_iter()
+        .filter(|f| !open.contains(f))
+        .collect();
+    let margin = CLEAR
+        * fit
+            .max(largest_tolerance(&body)?)
+            .max(largest_tolerance(cavity)?);
+    if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
+        return Ok(None);
+    }
+    let points = stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
+    let points = clear_of_walls(kernel, &mut body, &walls, points, wall + margin, margin)?;
+    let mut in_body = BrepClassifier::of_brep(&body);
+    let mut in_cavity = BrepClassifier::of_brep(cavity);
+    let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
+    let cavity_zone = brep_zone_tol_3d(kernel, cavity, SmallTopoType::NormalSize);
+    for p in points {
+        kernel.check_cancelled(OP_SOLID)?;
+        if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
+            && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
+        {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+/// The largest of `b`'s tolerance and its faces', edges' and vertices'.
+fn largest_tolerance(b: &Brep) -> Result<f64> {
+    let mut most = b.tolerance();
+    for f in bp1::faces(b, None)? {
+        most = most.max(b.face(f)?.tolerance);
+    }
+    for e in bp1::edges(b, None)? {
+        most = most.max(b.edge(e)?.tolerance);
+    }
+    for v in bp1::vertices(b, None)? {
+        most = most.max(b.vertex(v)?.tolerance);
+    }
+    Ok(most)
+}
+
+/// The points of [`solid_where_hollow`]: from each of at most [`SAMPLED_WALLS`] of `walls`,
+/// its internal point and its grid's points inside it, each `step` into `body` along the
+/// face's normal there.
+fn stepped_points(
+    kernel: &Kernel,
+    body: &mut Brep,
+    walls: &[FaceId],
+    step: f64,
+) -> Result<Vec<Point3>> {
+    // every `stride`-th wall, `stride` the least that leaves at most `SAMPLED_WALLS` of them
+    let extra = usize::from(
+        walls
+            .len()
+            .checked_rem(SAMPLED_WALLS)
+            .is_some_and(|rest| rest > 0),
+    );
+    let stride = walls
+        .len()
+        .checked_div(SAMPLED_WALLS)
+        .map_or(1, |whole| whole.saturating_add(extra))
+        .max(1);
+    let mut points = Vec::new();
+    for (_, &f) in walls
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i.checked_rem(stride) == Some(0))
+    {
+        kernel.check_cancelled(OP_SOLID)?;
+        let Some(out) = face::outer_faceuse(body, f)? else {
+            continue;
+        };
+        let domain = body.face(f)?.uv_domain;
+        let (lo, hi) = (domain.min(), domain.max());
+        let at = |a: f64, b: f64, k: u32| a + (b - a) * f64::from(k) / f64::from(GRID + 1);
+        let mut uvs = Vec::new();
+        if let Some(inner) = ignored(face::calculate_an_internal_point(kernel, body, f))? {
+            let within = face::tolerance(body, f)?.max(body.tolerance());
+            uvs.extend(
+                ignored(face_parameters_at_point(kernel, body, f, inner, within))?.flatten(),
+            );
+        }
+        for i in 1..=GRID {
+            for j in 1..=GRID {
+                let uv = Point2::new(at(lo.x, hi.x, i), at(lo.y, hi.y, j));
+                if ignored(face_classify_uv(kernel, body, f, uv))? == Some(PointClassType::Face) {
+                    uvs.push(uv);
+                }
+            }
+        }
+        for uv in uvs {
+            let Some(normal) = ignored(face_normal_at_uv(kernel, body, f, uv, out))? else {
+                continue;
+            };
+            let Some(surface) = body.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
+                points.push(on - normal.value * step);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// The `points` whose nearest point on every one of `walls` is at least `clear` away, and no
+/// two of whose nearest points lie within `margin` of each other: each wall's nearest point
+/// solved on the exact trimmed face. A point whose solve fails is dropped.
+fn clear_of_walls(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    walls: &[FaceId],
+    points: Vec<Point3>,
+    clear: f64,
+    margin: f64,
+) -> Result<Vec<Point3>> {
+    let id = BrepId::from_index(0);
+    let mut tried: Vec<(Point3, Vec<Point3>)> =
+        points.into_iter().map(|p| (p, Vec::new())).collect();
+    for &g in walls {
+        kernel.check_cancelled(OP_SOLID)?;
+        let live: Vec<Point3> = tried.iter().map(|(p, _)| *p).collect();
+        if live.is_empty() {
+            break;
+        }
+        let found = ignored(closest_to_points(kernel, body, id, &[g], &live))?.unwrap_or_default();
+        let mut kept = Vec::new();
+        for ((p, mut feet), one) in tried.into_iter().zip(found) {
+            let Some(near) = ignored(one)? else {
+                continue;
+            };
+            if near.distance >= clear && feet.iter().all(|f| f.distance(near.on_members) > margin) {
+                feet.push(near.on_members);
+                kept.push((p, feet));
+            }
+        }
+        tried = kept;
+    }
+    Ok(tried.into_iter().map(|(p, _)| p).collect())
+}
+
+/// Whether `p` lies in a material region of the classifier's body: `None` on its boundary, in a
+/// region the kernel is unsure of, or where the classification fails.
+fn material_at(
+    kernel: &Kernel,
+    classifier: &mut BrepClassifier<'_, '_>,
+    zone: f64,
+    p: Point3,
+) -> Result<Option<bool>> {
+    let Some(pc) = ignored(classifier.point_3d_classify(kernel, p, zone, true))? else {
+        return Ok(None);
+    };
+    let (PointClassType::Region, Some(EntityRef::Region(region))) = (pc.point_class(), pc.object())
+    else {
+        return Ok(None);
+    };
+    ignored(region_material(classifier.brep(), region))
 }
