@@ -75,7 +75,7 @@ use solidcore::topology::{edge, EdgeId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
-    blend_expect, blend_impl_in, done, edge_point, left_sharp, Blend, BlendOptions, Corners,
+    blend_expect, blend_impl_in, done, edge_point, left_sharp_before, Blend, BlendOptions, Corners,
     InTurn, SplitEnds,
 };
 use crate::body::Expect;
@@ -865,7 +865,7 @@ enum Built {
     /// one of the blends is refused as too large (the kernel's reason, where it gives one),
     /// or the walls carried on take back all that one of the blends on the part without them
     /// made ([`RoomReason::RunsIntoMaterial`]). Whatever the feet, not built either where the
-    /// walls given back leave a picked edge sharp ([`left_sharp`], the same reason).
+    /// walls given back leave a picked edge sharp ([`left_sharp_before`], the same reason).
     TooLarge {
         /// The middle of a picked edge of that blend, or of the edge left sharp.
         at: [f64; 3],
@@ -938,7 +938,8 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
 /// sphere is not carried on, the edges are not found again, a blend is refused, or an edge of
 /// a first blend runs on past [`Steps::ends`], the picked edges' end points
 /// ([`run_no_further`]; not asked where `None`), or where [`Steps::square_only`] says.
-/// [`Built::TooLarge`] where an edge of `first` is left sharp ([`left_sharp`]): a column holds
+/// [`Built::TooLarge`] where an edge of `first` is left sharp ([`left_sharp_before`]) short of
+/// the walls it runs into ([`WallColumn::ends_before`]): a column holds
 /// whatever the part has within it, a picked edge within the column too, and the material
 /// given back there undoes that edge's blend.
 ///
@@ -1208,18 +1209,24 @@ fn build(
     }
     // the walls given back have taken back a first blend along a picked edge within their
     // column: too large there, as where a foot is left open
-    let (places, mids) = with_body("blend_into_walls", snapshot, |_, b| {
+    let (places, picked) = with_body("blend_into_walls", snapshot, |_, b| {
         let native = b.edge_list();
         let picked = first
             .iter()
             .flat_map(|set| set.picked.iter().zip(&set.mids));
-        Ok(Ok::<(Vec<usize>, Vec<[f64; 3]>), Error>(
+        Ok(Ok::<(Vec<usize>, Vec<(EdgeId, [f64; 3])>), Error>(
             picked
-                .filter_map(|(e, &mid)| Some((native.iter().position(|n| n == e)?, mid)))
+                .filter_map(|(&e, &mid)| Some((native.iter().position(|&n| n == e)?, (e, mid))))
                 .unzip(),
         ))
     })??;
-    if let Some(&at) = left_sharp(snapshot, &places, &out)?.and_then(|i| mids.get(i)) {
+    let ends_before = |i: usize, p| {
+        picked
+            .get(i)
+            .is_some_and(|&(e, _)| columns.iter().any(|c| c.ends_before(e, p)))
+    };
+    let sharp = left_sharp_before(snapshot, &places, &out, ends_before)?;
+    if let Some(&(_, at)) = sharp.and_then(|i| picked.get(i)) {
         return Ok(Some(Built::TooLarge {
             at,
             why: Some(RoomReason::RunsIntoMaterial),

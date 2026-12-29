@@ -42928,6 +42928,141 @@ mod round_into_wall {
         }
     }
 
+    /// A plate 70 x 30 x 10 with a block 20 tall standing through it from x = 10 on, its side
+    /// there leaning 5 degrees one way or the other and rounded 2 into its front, which stands 1
+    /// before the plate's. The plate's top front edge runs from x = -20 onto that round's foot. A
+    /// round of 2 along it stops on the leaning side's plane carried on, as on a slope with an
+    /// earlier round, and the 0.27 of the edge behind that plane keeps its corner: that is no
+    /// edge left sharp, so the round builds. It takes `(1 - pi / 4) r^2` times the length to that
+    /// plane of the line of its section's centroid, `(10 - 3 pi) / (12 - 3 pi) r` under the edge.
+    #[test]
+    fn a_round_into_a_leaning_wall_beside_its_rounded_corner_stops_on_the_wall_s_plane() {
+        all_fixes();
+        let r = 2.0;
+        for lean in [5.0_f64, -5.0] {
+            let slope = det::tan(lean.to_radians());
+            let corners = [
+                [10.0, 0.0],
+                [30.0, 0.0],
+                [30.0, 20.0],
+                [10.0 + 20.0 * slope, 20.0],
+            ]
+            .map(|[x, z]| [x, -1.0, z]);
+            let block = prism(corners, [0.0, 1.0, 0.0], 20.0);
+            let upright = [10.0 + 10.0 * slope, -1.0, 10.0];
+            let block = rounded_together(&block, &[(&[upright], 2.0)], "the block");
+            let plate = make_box([-20.0, 0.0, 0.0], [70.0, 30.0, 10.0]).unwrap();
+            let part = boolean(plate, block, BooleanOp::Union).unwrap().unwrap();
+            let what = format!("lean {lean}");
+            let b = rounded_together(&part, &[(&[[-5.0, 0.0, 10.0]], r)], &what);
+            let taken = volume(&part) - volume(&b);
+            let under = (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI) * r;
+            let want = (1.0 - PI / 4.0) * r * r * (30.0 + slope * (10.0 - under));
+            assert!(rel(taken, want) < 1e-6, "{what}: {taken} for {want}");
+        }
+    }
+
+    /// The straight-sided solid of `outline` swept `length` along `along`.
+    fn prism<const N: usize>(outline: [[f64; 3]; N], along: [f64; 3], length: f64) -> Body {
+        let sides: Vec<Curve> = (0..N)
+            .map(|i| Curve::Line {
+                start: outline[i],
+                end: outline[(i + 1) % N],
+            })
+            .collect();
+        extrude(&sides, along, length, 0.0, DraftCorner::default(), true).unwrap()
+    }
+
+    /// A plate 40 x 30 x 10 between two arms, x 0..10 and 30..40, 20 tall, with a wall behind
+    /// that joins them. The arms' inner sides lean 2.5 degrees, both to the slot or both away,
+    /// and are rounded 2 into the arms' fronts, which stand 1 before the plate's. The plate's top
+    /// front edge ends on such a round's foot at both ends, each beyond the other arm's plane. A
+    /// round of 2 along it stops on both planes, as in
+    /// `a_round_into_a_leaning_wall_beside_its_rounded_corner_stops_on_the_wall_s_plane`.
+    #[test]
+    fn a_round_between_two_leaning_arms_with_rounded_corners_stops_on_both_planes() {
+        all_fixes();
+        let r = 2.0;
+        for lean in [2.5_f64, -2.5] {
+            let slope = det::tan(lean.to_radians());
+            let arm = |outer: f64, foot: f64, slope: f64| {
+                let top = foot + 20.0 * slope;
+                let outline = [[outer, 0.0], [foot, 0.0], [top, 20.0], [outer, 20.0]]
+                    .map(|[x, z]| [x, -1.0, z]);
+                let arm = prism(outline, [0.0, 1.0, 0.0], 31.0);
+                let upright = [foot + 10.0 * slope, -1.0, 10.0];
+                rounded_together(&arm, &[(&[upright], 2.0)], "an arm")
+            };
+            let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+            let back = make_box([0.0, 20.0, 5.0], [40.0, 10.0, 15.0]).unwrap();
+            let part = [arm(0.0, 10.0, slope), arm(40.0, 30.0, -slope), back]
+                .into_iter()
+                .fold(plate, |part, more| {
+                    boolean(part, more, BooleanOp::Union).unwrap().unwrap()
+                });
+            let what = format!("lean {lean}");
+            let b = rounded_together(&part, &[(&[[20.0, 0.0, 10.0]], r)], &what);
+            let taken = volume(&part) - volume(&b);
+            let under = (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI) * r;
+            let want = (1.0 - PI / 4.0) * r * r * (20.0 - 2.0 * slope * (10.0 - under));
+            assert!(rel(taken, want) < 1e-6, "{what}: {taken} for {want}");
+        }
+    }
+
+    /// A floor at z = 10 inside a run of three walls: one on x = 0 whose foot ends at y = -20, one
+    /// on y = -30, and one on x + y = 0 that leans 5 degrees and is rounded 2 at its far end. The
+    /// picked edge runs from (2, -19) to that round's foot, across the plane x = 0 beyond the
+    /// first wall's foot, over open floor. Behind that plane the material given back undoes a
+    /// round of 2.5, about 23 of the edge's 29: the edge does not end on that wall, so it is left
+    /// sharp and the round is refused. A build that rounds it up to the wall it ends on is as
+    /// right, about 36.7 taken.
+    #[test]
+    fn an_edge_left_sharp_behind_a_wall_it_does_not_end_on_is_refused() {
+        all_fixes();
+        let up = [0.0, 0.0, 1.0];
+        let h = 0.5_f64.sqrt();
+        let floor = [
+            [-8.0 - 3.0 / 2.7, 11.0],
+            [2.0, -19.0],
+            [0.0, -20.0],
+            [-15.0, -20.0],
+            [-15.0, -45.0],
+            [45.0, -45.0],
+            [45.0, 11.0],
+        ];
+        let floor = prism(floor.map(|[x, y]| [x, y, 0.0]), up, 10.0);
+        let walls = [
+            [-15.0, -20.0],
+            [0.0, -20.0],
+            [0.0, -30.0],
+            [45.0, -30.0],
+            [45.0, -45.0],
+            [-15.0, -45.0],
+        ];
+        let walls = prism(walls.map(|[x, y]| [x, y, 10.0]), up, 10.0);
+        let (x, y) = (-8.0 - 1.6 * h, 8.0 + 1.6 * h);
+        let t = 10.0 * det::tan(5.0_f64.to_radians());
+        let leaning = [[-t, 0.0], [8.0, 0.0], [8.0, 20.0], [t, 20.0]];
+        let leaning = prism(
+            leaning.map(|[s, z]| [x + h * s, y + h * s, z]),
+            [h, -h, 0.0],
+            62.0,
+        );
+        let leaning = rounded_together(&leaning, &[(&[[x, y, 10.0]], 2.0)], "the third wall");
+        let part = boolean(floor, walls, BooleanOp::Union).unwrap().unwrap();
+        let part = boolean(part, leaning, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&part);
+        let pick = edge_at(&part, [-3.0, -5.5, 10.0]);
+        match blend(&part, Blend::Round, &[pick], &[2.5], &[], Corners::Filled) {
+            Ok(_) => {
+                let taken = before - volume(&part);
+                assert!((taken - 36.75).abs() < 1.0, "took {taken}");
+            }
+            Err(Error::TooLarge { .. }) => assert_eq!(volume(&part), before),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
     /// A plate 40 x 40 x 8 with a pocket of radius 7.7 from above down to z = 2.5 and a
     /// countersink through its floor, radius 7.5 there and 5 at z = 0, and a pin of radius 2
     /// on the underside at (7.5, 0), 3 long. Both rims of the countersink are rounded 1: the

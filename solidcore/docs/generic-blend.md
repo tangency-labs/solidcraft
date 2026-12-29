@@ -946,6 +946,8 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   picked edge within it too (the next edge along, past a low step that leans), and the
   part given back there would undo its round. Where a sharp edge of the body built still runs
   along a picked edge, nothing is built: the round is refused as too large at that edge.
+  Not so for the end of an edge that runs into a wall over an earlier round's foot: the round
+  stops on that wall's plane, and the piece of the edge behind it keeps its corner.
   One such vertex is built in the
   kernel: two plane faces that only
   touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges

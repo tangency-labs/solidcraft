@@ -8678,6 +8678,20 @@ fn sides_in_turns(
 /// # Errors
 /// The kernel's, reading the copies and dropping the points onto the edges.
 fn left_sharp(body: &Body, places: &[usize], out: &Body) -> Result<Option<usize>> {
+    left_sharp_before(body, places, out, |_, _| false)
+}
+
+/// [`left_sharp`], but a piece whose ends and middle all lie past the end of its edge's blend does
+/// not count: `past` says so of a point and of the edge at that place in `places`.
+///
+/// # Errors
+/// Those of [`left_sharp`].
+fn left_sharp_before(
+    body: &Body,
+    places: &[usize],
+    out: &Body,
+    past: impl Fn(usize, Vec3) -> bool,
+) -> Result<Option<usize>> {
     // each asked edge's inner points
     let asked = measure_body("blend_left_sharp", body, |k, b| {
         let native = b.edge_list().to_vec();
@@ -8742,13 +8756,33 @@ fn left_sharp(body: &Body, places: &[usize], out: &Body) -> Result<Option<usize>
                 if !matches!(
                     solidcore::query::tangent_edge::tangent_all_along(k, b, e, TURN_OVER_ANGLE),
                     Ok(Some(solidcore::query::tangent_edge::Tangency::Tangent))
-                ) {
+                ) && !past_all_along(k, b, e, |p| past(asked, p))?
+                {
                     return Ok(Ok::<_, Error>(Some(asked)));
                 }
             }
         }
         Ok(Ok(None))
     })?
+}
+
+/// Whether `past` holds at both ends and the middle of `e`, an edge with a curve.
+fn past_all_along(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    past: impl Fn(Vec3) -> bool,
+) -> solidcore::Result<bool> {
+    let interval = edge::interval(b, e)?;
+    let curve =
+        edge::curve(b, e)?.ok_or_else(|| SolidError::null_pointer("ops::blend::past_all_along"))?;
+    let middle = half_way(interval.min(), interval.max());
+    for t in [interval.min(), middle, interval.max()] {
+        if !past(curve.evaluate_point(k, t)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The points a quarter, half and three quarters of the way along `e`'s interval, each with the
