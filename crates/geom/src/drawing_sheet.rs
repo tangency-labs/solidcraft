@@ -629,6 +629,10 @@ pub struct FrameField {
     pub rect: Aabb2,
     pub cap_mm: f64,
     pub angle: f64,
+    /// The field's extent along the baseline, in millimetres: its long side.
+    pub along_mm: f64,
+    /// The field's extent across the baseline, in millimetres: its narrow side.
+    pub across_mm: f64,
 }
 
 /// The cap height of a zone label (ISO 5457: at least 3.5 mm), or as high as the strip between the
@@ -661,16 +665,6 @@ const CLEAR_MM: f64 = 0.4;
 pub const MAX_FRAME_LABELS: usize = 200;
 
 impl SheetLayout {
-    /// The texts the frame prints: ISO's zone labels and size when its profile asks, and GOST
-    /// 2.104's additional-column captions and format label when that profile asks.
-    pub fn frame_labels(&self) -> Vec<FrameLabel> {
-        let mut out = self.iso_frame_labels();
-        if self.gost_2_104 {
-            self.gost_frame_labels(&mut out);
-        }
-        out
-    }
-
     /// The fields of GOST 2.104's frame, in sheet millimetres: the duplicate designation at the
     /// upper left inside the drawing border, turned half a turn, then the seven value cells of the
     /// additional columns, read up the sheet like their captions.
@@ -690,39 +684,45 @@ impl SheetLayout {
                 },
                 cap_mm: GOST_DUPLICATE_CAP_MM,
                 angle: std::f64::consts::PI,
+                along_mm: GOST_DUPLICATE_WIDTH_MM,
+                across_mm: GOST_DUPLICATE_HEIGHT_MM,
             });
         }
-        let value = |min: Vec2, max: Vec2, caption: &'static str, name: &'static str| FrameField {
+        let value = |min: Vec2, max: Vec2, height: f64, caption: &'static str, name: &'static str| FrameField {
             name,
             caption,
             rect: Aabb2 { min, max },
             cap_mm: GOST_COLUMN_CAP_MM,
             angle: std::f64::consts::FRAC_PI_2,
+            along_mm: height,
+            across_mm: GOST_VALUE_COLUMN_MM,
         };
         let (x0, x1) = (d.min.x - GOST_VALUE_COLUMN_MM, d.min.x);
         let mut y = d.max.y;
         for &(caption, name, height) in &GOST_TOP_CELLS {
             let low = y - height;
-            out.push(value(Vec2::new(x0, low), Vec2::new(x1, y), caption, name));
+            out.push(value(Vec2::new(x0, low), Vec2::new(x1, y), height, caption, name));
             y = low;
         }
         let mut y = d.min.y;
         for &(caption, name, height) in &GOST_BOTTOM_CELLS {
             let high = y + height;
-            out.push(value(Vec2::new(x0, y), Vec2::new(x1, high), caption, name));
+            out.push(value(Vec2::new(x0, y), Vec2::new(x1, high), height, caption, name));
             y = high;
         }
         out
     }
 
-    /// The texts the frame prints, when its profile asks ([`DrawingBorderProfile::zone_labels`]):
+    /// The texts the frame prints: ISO's zone labels and size when its profile asks
+    /// ([`DrawingBorderProfile::zone_labels`]), and GOST 2.104's additional-column captions and
+    /// format label when that profile asks. ISO's marks are:
     /// each column's number on the top and bottom, each row's letter on the left and right, on the
     /// sides the profile labels, centred in the strip between the drawing border and the grid
     /// reference border; and the sheet's size in the margin outside the grid reference border at
     /// the bottom left. The strip is what the two lines' half widths leave between the borders. A text
     /// its strip has no room for, a zone shorter than its label is tall, and all the zones' labels when
     /// the sides labelled would carry more than [`MAX_FRAME_LABELS`], are left out.
-    fn iso_frame_labels(&self) -> Vec<FrameLabel> {
+    pub fn frame_labels(&self) -> Vec<FrameLabel> {
         let mut out = Vec::new();
         if !self.zone_labels {
             return out;
@@ -766,6 +766,9 @@ impl SheetLayout {
         if room >= SIZE_CAP_MM + 2.0 * CLEAR_MM && !self.size_label.is_empty() {
             let at = Vec2::new(d.min.x + 2.0, room / 2.0);
             out.push(FrameLabel { text: self.size_label.clone(), at, cap_mm: SIZE_CAP_MM, align: LabelAlign::Left, angle: 0.0 });
+        }
+        if self.gost_2_104 {
+            self.gost_frame_labels(&mut out);
         }
         out
     }

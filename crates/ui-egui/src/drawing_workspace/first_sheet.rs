@@ -4,7 +4,8 @@ use egui::{Rect, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::{Drawing, gost, template};
 use solidcraft_engine::geom::cell::Projection;
-use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, Sheet, SheetSize};
+use solidcraft_engine::geom::drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet, SheetSize};
+use solidcraft_engine::geom::title_block::TitleBlock;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -15,8 +16,14 @@ use super::panels::{self, PaperChoice};
 pub(super) struct BlankSheet {
     paper: PaperChoice,
     name: String,
-    border: usize,
-    title_block: usize,
+    /// An explicit replacement border; none keeps the preferred template's profile.
+    border: Option<usize>,
+    /// An explicit title block choice: an index into `NAMED_BLOCKS`, or its length for none;
+    /// none keeps the preferred template's block.
+    title_block: Option<usize>,
+    /// The preferred template's own sheet settings, what an untouched choice keeps.
+    template_border: Option<Option<DrawingBorderProfile>>,
+    template_block: Option<Option<TitleBlock>>,
 }
 
 impl BlankSheet {
@@ -26,18 +33,23 @@ impl BlankSheet {
         let mut form = Self {
             paper: PaperChoice::new(Sheet { size: SheetSize::Standard(size), orientation: Orientation::Landscape }),
             name: String::new(),
-            border: 0,
-            title_block: 0,
+            border: Some(0),
+            title_block: Some(0),
+            template_border: None,
+            template_block: None,
         };
         if let Some(drawing) = preferred_template(app)
             && let Some(sheet) = drawing.sheets.first()
         {
-            form.paper = PaperChoice::new(sheet.sheet);
-            form.border = usize::from(sheet.border.as_ref() == Some(&gost::border()));
-            form.title_block = match sheet.title_block.as_ref() {
-                None => panels::NAMED_BLOCKS.len(),
-                Some(block) => panels::NAMED_BLOCKS.iter().position(|(_, named)| named == block).unwrap_or(0),
-            };
+            form.template_border = Some(sheet.border);
+            form.template_block = Some(sheet.title_block.clone());
+            form.border = None;
+            form.title_block = None;
+            // GOST's built-in templates bring their own paper; ISO keeps the old Blank Sheet
+            // default (A3 for a part, A2 for an assembly) and its template's border and block.
+            if sheet.border.is_some_and(|border| border.gost_2_104) || gost::is_gost_block(sheet.title_block.as_ref()) {
+                form.paper = PaperChoice::new(sheet.sheet);
+            }
         }
         form
     }
@@ -229,15 +241,23 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(tr!("cmd.drawing_create"), tr!("ui.cancel"), None)
         .show(ctx, can_create(app) && panels::valid_sheet_name(&form.name) && form.paper.selected().is_some(), |ui| {
             panels::sheet_columns(ui, &mut form.paper, |fields, paper| {
-                panels::paper_preview(fields, paper, true, form.title_block < panels::NAMED_BLOCKS.len());
+                let border = form.border.is_some() || form.template_border.is_some_and(|border| border.is_some());
+                let block = match form.title_block {
+                    Some(choice) => choice < panels::NAMED_BLOCKS.len(),
+                    None => form.template_block.as_ref().is_some_and(Option::is_some),
+                };
+                panels::paper_preview(fields, paper, border, block);
                 ui_kit::text_row(fields, tr!("ui.drawing_panel.name"), &mut form.name, "Sheet 1");
                 let border_labels = [panels::standard_border_label("iso", paper), panels::standard_border_label("gost", paper)];
-                let current_border = border_labels.get(form.border).map(String::as_str).unwrap_or(&border_labels[0]);
+                let current_border = match form.border {
+                    Some(choice) => border_labels.get(choice).cloned().unwrap_or_else(|| border_labels[0].clone()),
+                    None => panels::border_label(paper, form.template_border.as_ref().and_then(|border| border.as_ref())),
+                };
                 ui_kit::row(fields, tr!("ui.drawing_panel.border"), |ui| {
-                    ui_kit::dropdown_menu(ui, "drawing_first_border", current_border, |ui| {
+                    ui_kit::dropdown_menu(ui, "drawing_first_border", &current_border, |ui| {
                         for (index, label) in border_labels.iter().enumerate() {
-                            if ui_kit::list_picker(ui, &format!("drawing_first_border_{index}"), label, form.border == index).clicked() {
-                                form.border = index;
+                            if ui_kit::list_picker(ui, &format!("drawing_first_border_{index}"), label, form.border == Some(index)).clicked() {
+                                form.border = Some(index);
                                 ui.close();
                             }
                         }
@@ -245,17 +265,21 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 let none = tr!("ui.drawing_panel.none");
                 let blocks = panels::NAMED_BLOCKS.iter().map(|(name, _)| panels::named_label(name)).chain([none]).collect::<Vec<_>>();
-                let current_block = blocks.get(form.title_block).copied().unwrap_or(none);
+                let current_block = match form.title_block {
+                    Some(choice) => blocks.get(choice).copied().unwrap_or(none),
+                    None => form.template_block.as_ref().map_or(none, |block| panels::block_label(block.as_ref())),
+                };
                 ui_kit::row(fields, tr!("ui.drawing_panel.title_block"), |ui| {
                     ui_kit::dropdown_menu(ui, "drawing_first_title_block", current_block, |ui| {
                         for (index, label) in blocks.iter().enumerate() {
-                            if ui_kit::list_picker(ui, &format!("drawing_first_title_block_{index}"), label, form.title_block == index).clicked() {
-                                form.title_block = index;
-                                // A named block brings its standard's frame; None leaves the chosen frame alone.
+                            if ui_kit::list_picker(ui, &format!("drawing_first_title_block_{index}"), label, form.title_block == Some(index)).clicked() {
+                                form.title_block = Some(index);
+                                // A GOST form brings its standard's frame; ISO forms and None leave
+                                // the chosen or inherited border alone.
                                 if let Some((name, _)) = panels::NAMED_BLOCKS.get(index)
-                                    && let Some(kind) = panels::named_border(name)
+                                    && panels::named_border(name) == Some("gost")
                                 {
-                                    form.border = usize::from(kind == "gost");
+                                    form.border = Some(1);
                                 }
                                 ui.close();
                             }
@@ -272,12 +296,15 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
         && panels::valid_sheet_name(&form.name)
         && let Some(paper) = form.paper.selected()
     {
-        let block = panels::NAMED_BLOCKS.get(form.title_block).map_or(Value::Null, |(name, _)| json!(name));
-        let mut params = json!({
-            "first_sheet_paper": paper,
-            "first_sheet_border": if form.border == 0 { "iso" } else { "gost" },
-            "first_sheet_title_block": block,
-        });
+        let mut params = json!({"first_sheet_paper": paper});
+        // Untouched preferred-template settings are omitted, so the engine keeps the template's
+        // complete border profile and title block, including custom or missing ones.
+        if let Some(border) = form.border {
+            params["first_sheet_border"] = json!(if border == 0 { "iso" } else { "gost" });
+        }
+        if let Some(choice) = form.title_block {
+            params["first_sheet_title_block"] = panels::NAMED_BLOCKS.get(choice).map_or(Value::Null, |(name, _)| json!(name));
+        }
         if !form.name.is_empty() {
             params["first_sheet_name"] = json!(form.name);
         }

@@ -26,7 +26,7 @@ use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
 use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, place_lines_middle, right_to_left};
 use solidcraft_geom::date::DateFormat;
-use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
+use solidcraft_geom::drawing_sheet::{FrameField, LabelAlign, SheetLayout};
 use solidcraft_geom::paper::text::{Font, TextRun, font_in};
 use solidcraft_geom::title_block::{CellKind, MassUnit, TextCell, TitleBlock, TitleBlockLayout};
 use solidcraft_geom::{Aabb2, EPS, Seg2Geom};
@@ -112,7 +112,23 @@ pub fn shown_frame(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> 
         let values = SheetValues::new(s, tree, d, at, std::iter::once(&content));
         values.with(MassUnit::default(), |values| values.text(&content))
     };
-    let designation = number();
+    // The duplicate repeats what the title block's designation cell shows, which can be a custom
+    // block's own text or fields. Only a block without that cell falls back to the drawing number.
+    let title_designation = sheet
+        .title_block
+        .as_ref()
+        .and_then(|block| block.cells.iter().find(|cell| cell.name == "identification_number"))
+        .and_then(|cell| match &cell.kind {
+            CellKind::Text(text) if text.image.is_none() => Some(&text.content),
+            _ => None,
+        });
+    let designation = match title_designation {
+        Some(content) => {
+            let values = SheetValues::new(s, tree, d, at, std::iter::once(content));
+            values.with(MassUnit::default(), |values| values.text(content))
+        }
+        None => number(),
+    };
     fields
         .into_iter()
         .map(|field| {
@@ -143,9 +159,17 @@ pub fn shown_with(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, mut 
         })
         .collect();
     let resolved = SheetValues::new(s, tree, d, at, texts.iter().map(|(_, content, _)| *content));
+    // GOST 2.104's developer starts with the newest revision's designer and falls back to the
+    // author of the model or drawing until a revision names one. This is the GOST cell's own
+    // rule: the generic revision field, which ISO blocks also read, stays empty without a row.
+    let gost_developer = solidcraft_doc::drawing::gost::is_gost_block(Some(block));
     for &(name, content, mass_unit) in &texts {
         resolved.with(mass_unit, |values| {
-            let value = values.text(content);
+            let value = if gost_developer && name == "developed_name" {
+                values.gost_developer().unwrap_or_else(|| values.text(content))
+            } else {
+                values.text(content)
+            };
             let cell = match sheet.title_block_overrides.get(name) {
                 Some(over) => {
                     let text = crate::paper_words::resolve(&d.language, over);
@@ -693,13 +717,15 @@ fn value_as_saved(
     let width = value_box.size().x;
     let wrap = text.fit.wrap.then_some(width);
     let mut lines = fonts.lines(value, text.cap_mm, wrap, style)?;
+    let mut used_cap = text.cap_mm;
     notes.extend(text.fit.warn_chars(value).map(Note::Fit));
     if widest(&lines) > width + EPS {
         let cap = (text.cap_mm * width / widest(&lines) * (1.0 - 1e-9)).max(least_cap(text.cap_mm));
+        used_cap = cap;
         lines = fonts.lines(value, cap, wrap, style)?;
         if widest(&lines) > width + EPS
             && !text.fit.wrap
-            && let Some((broken, broken_cap, at)) = broken_to_fit(text, value_box, fonts, value, side, style)?
+            && let Some((broken, broken_cap, at)) = broken_to_fit(text, value_box, fonts, value, side, style, text.fit.middle)?
         {
             if broken_cap < text.cap_mm - EPS {
                 notes.push(Note::Fit(Warning::Width));
@@ -712,8 +738,14 @@ fn value_as_saved(
             notes.push(Note::Fit(Warning::Clipped));
         }
     }
-    let (at, height) =
-        place_lines(value_box, lines.lines.len(), text.cap_mm, lines.pitch, side, text.fit.wrap).map_err(|e| SketchError::Invalid(e.to_string()))?;
+    // An explicit middle (GOST's centred cells) also centres a drawing that prints as saved; a
+    // legacy cell without it keeps its first baseline at the cell's own cap height.
+    let (at, height) = if text.fit.middle {
+        place_lines_middle(value_box, lines.lines.len(), used_cap, lines.pitch, side)
+    } else {
+        place_lines(value_box, lines.lines.len(), text.cap_mm, lines.pitch, side, text.fit.wrap)
+    }
+    .map_err(|e| SketchError::Invalid(e.to_string()))?;
     notes.extend(height.map(Note::Fit));
     Ok((lines, at))
 }
@@ -847,6 +879,7 @@ fn broken_to_fit(
     value: &str,
     side: HAlign,
     style: &TextStyle,
+    middle: bool,
 ) -> Result<Option<(PaperLines, f64, Vec2)>, SketchError> {
     let width = value_box.size().x;
     let least = least_cap(text.cap_mm);
@@ -855,8 +888,12 @@ fn broken_to_fit(
     loop {
         let lines = fonts.lines(value, cap, Some(width), style)?;
         if lines.lines.iter().all(|(_, w)| *w <= width + EPS) {
-            let (at, height) =
-                place_lines(value_box, lines.lines.len(), cap, lines.pitch, side, true).map_err(|e| SketchError::Invalid(e.to_string()))?;
+            let (at, height) = if middle {
+                place_lines_middle(value_box, lines.lines.len(), cap, lines.pitch, side)
+            } else {
+                place_lines(value_box, lines.lines.len(), cap, lines.pitch, side, true)
+            }
+            .map_err(|e| SketchError::Invalid(e.to_string()))?;
             if height.is_none() {
                 return Ok(Some((lines, cap, at)));
             }
@@ -867,6 +904,44 @@ fn broken_to_fit(
         }
         cap = (cap - step).max(least);
     }
+}
+
+/// One non-empty GOST frame value, fitted whole in its field and centred as a block on both axes.
+/// Its lines stay in the field's own frame until the result is turned onto the sheet; explicit
+/// line breaks are kept, words may wrap, and a value still too large at the smallest letters is
+/// clipped with an ellipsis so no ink leaves the cell. Answers its lines, their baseline anchor in
+/// sheet millimetres and the field's angle.
+fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(PaperLines, Vec2), SketchError> {
+    let style = TextStyle { align: TextAlign::Center, ..TextStyle::default() };
+    let along_room = (field.along_mm - 2.0 * PADDING_MM).max(0.0);
+    let across_room = (field.across_mm - 2.0 * PADDING_MM).max(0.0);
+    let local = Aabb2 { min: Vec2::ZERO, max: Vec2::new(along_room, across_room) };
+    let mut notes = Vec::new();
+    let (mut lines, mut at) = fitted(local, fonts, text, field.cap_mm, true, true, HAlign::Centre, &style, &mut notes)?;
+    let own = fonts.lines("", field.cap_mm, None, &style)?;
+    let cap = if own.pitch > 0.0 { field.cap_mm * lines.pitch / own.pitch } else { field.cap_mm };
+    let height = cap + lines.pitch * lines.lines.len().saturating_sub(1) as f64;
+    if widest(&lines) > along_room + EPS || height > across_room + EPS {
+        // Even the smallest lettering does not fit every row: one bounded, clipped row stays in
+        // the field rather than crossing its neighbouring cell.
+        let flat = text.replace('\n', " ");
+        let floor = FLOOR_CAP_MM.min(field.cap_mm).min(across_room);
+        lines = clipped(&flat, floor, None, along_room, fonts, &style)?;
+        (at, _) = place_lines_middle(local, lines.lines.len(), floor, lines.pitch, HAlign::Centre)
+            .map_err(|e| SketchError::Invalid(e.to_string()))?;
+    }
+    // Local x runs along the baseline and local y across it; rotate those offsets into the
+    // field's own centre on the sheet.
+    let (sin, cos) = field.angle.sin_cos();
+    let along_axis = Vec2::new(cos, sin);
+    let across_axis = Vec2::new(-sin, cos);
+    let centre = field.rect.center();
+    let along_offset = at.x - along_room / 2.0;
+    let across_offset = at.y - across_room / 2.0;
+    let along_shift = along_axis * along_offset;
+    let across_shift = across_axis * across_offset;
+    let anchor = centre + along_shift + across_shift;
+    Ok((lines, anchor))
 }
 
 /// The frame's labels on `sheet` ([`SheetLayout::frame_labels`]: the zone letters and numbers, the
@@ -898,25 +973,7 @@ pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText]) ->
         let Some(text) = cells.iter().rev().find(|cell| cell.name == field.name).map(|cell| cell.text.as_str()).filter(|text| !text.is_empty()) else {
             continue;
         };
-        let style = TextStyle { align: TextAlign::Center, ..TextStyle::default() };
-        // The field's long side runs along the baseline; a longer entry is set smaller until it
-        // stays inside the field, keeping a little room at both ends.
-        let along = field.rect.size().x * field.angle.cos().abs() + field.rect.size().y * field.angle.sin().abs();
-        let room = (along - 2.0 * PADDING_MM).max(0.0);
-        let mut cap = field.cap_mm;
-        let mut lines = fonts.lines(text, cap, None, &style);
-        if let Ok(measured) = &lines
-            && widest(measured) > room
-            && widest(measured) > 0.0
-            && room > 0.0
-        {
-            cap = (cap * room / widest(measured)).max(1.0);
-            lines = fonts.lines(text, cap, None, &style);
-        }
-        let centre = field.rect.center();
-        let (sin, cos) = field.angle.sin_cos();
-        let at = centre - Vec2::new(-sin, cos) * (cap / 2.0);
-        match Outcome::from(lines.map(|lines| (lines, at, field.angle))) {
+        match Outcome::from(frame_text(&field, text, fonts).map(|(lines, at)| (lines, at, field.angle))) {
             Outcome::Set(text) => out.texts.push(text),
             Outcome::Pending => out.pending = true,
             Outcome::Refused(_) => {}

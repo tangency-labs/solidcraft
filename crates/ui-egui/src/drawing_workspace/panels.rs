@@ -1351,9 +1351,18 @@ pub(super) fn named_label(name: &str) -> &'static str {
     }
 }
 
-/// The label of the named block `block` is, if it is one.
+/// The label of the named block `block` is, if it is one, recognizing the English text and
+/// alignments older drawings kept as well as today's message-based definitions.
 fn label_if_named(block: &TitleBlock) -> Option<&'static str> {
-    NAMED_BLOCKS.iter().find(|(_, named)| named == block).map(|(name, _)| named_label(name))
+    use solidcraft_engine::paper_words::{BuiltInBlock, built_in_block};
+    Some(match built_in_block(block)? {
+        BuiltInBlock::Standard => named_label("built-in"),
+        BuiltInBlock::Iso7200 => named_label("iso-7200"),
+        BuiltInBlock::Compact => named_label("compact"),
+        BuiltInBlock::GostForm1 => named_label("gost-form-1"),
+        BuiltInBlock::GostForm1Assembly => named_label("gost-form-1-assembly"),
+        BuiltInBlock::GostForm2a => named_label("gost-form-2a"),
+    })
 }
 
 /// A sheet's block as the menus name it: a named block's label, None, or Custom for any other block.
@@ -1408,15 +1417,15 @@ pub(super) fn add_sheet_border(choice: usize, inherited: Option<&DrawingBorderPr
     }
 }
 
-/// The border a named title block switches to when it is picked: ISO blocks take ISO 5457 and GOST
-/// blocks take GOST 2.104. Inherit and None leave the border as chosen.
+/// The border a named title block switches to when it is picked: GOST forms take GOST 2.104.
+/// ISO forms, Inherit and None leave the border as chosen, keeping custom ISO margins.
 fn title_block_border(choice: usize) -> Option<usize> {
     let Value::String(name) = add_sheet_block(choice)? else { return None };
-    named_border(&name).map(|kind| if kind == "gost" { 2 } else { 1 })
+    named_border(&name).filter(|kind| *kind == "gost").map(|_| 2)
 }
 
-/// The standard border that goes with a named title block: GOST forms take GOST 2.104, ISO forms
-/// take ISO 5457. None for Inherit, None (the no-block choice) or a custom block.
+/// The standard border a named title block is associated with. Only GOST forms replace a sheet's
+/// border when picked; ISO forms leave the border and its margins alone.
 pub(super) fn named_border(name: &str) -> Option<&'static str> {
     if !template::BLOCK_NAMES.contains(&name) {
         return None;
@@ -2123,7 +2132,9 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
             for (label, value) in named.chain([(none, Value::Null)]) {
                 if ui_kit::list_picker(ui, label, label, current == label).clicked() {
                     if current != label {
-                        let border = value.as_str().and_then(named_border);
+                        // ISO forms stay border-neutral: an existing ISO border keeps its custom
+                        // margins and filing flag until the border control itself changes them.
+                        let border = value.as_str().and_then(named_border).filter(|kind| *kind == "gost");
                         replacement = Some((value, border));
                     }
                     ui.close();

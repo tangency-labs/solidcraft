@@ -2285,7 +2285,9 @@ pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: 
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
         let template = new_drawing_template(doc, p);
-        let gost = template.starts_with("gost-");
+        // Only the built-in GOST templates keep their italic face. A custom file whose name merely
+        // begins with `gost-` is an ordinary template and still takes the interface font.
+        let gost = template::BUILT_INS.contains(&template) && template.starts_with("gost-");
         given.insert("template".into(), json!(template));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();

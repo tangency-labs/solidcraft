@@ -159,7 +159,7 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
             _ => return Err(bad(cmd, "`border` is \"iso\" or \"gost\"")),
         });
     }
-    let lost = match p.get("title_block") {
+    let mut lost = match p.get("title_block") {
         None => Vec::new(),
         Some(Value::Null) => sheet.set_title_block(None),
         Some(Value::String(name)) if let Some(block) = template::named_block(name) => sheet.set_title_block(Some(block)),
@@ -168,6 +168,14 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
             sheet.set_title_block(Some(block))
         }
     };
+    if !sheet.gost_frame() {
+        let dropped: Vec<String> =
+            sheet.title_block_overrides.keys().filter(|name| solidcraft_geom::drawing_sheet::is_gost_frame_field(name)).cloned().collect();
+        for name in &dropped {
+            sheet.title_block_overrides.remove(name);
+        }
+        lost.extend(dropped);
+    }
     match p.get("title_block_overrides") {
         None => {}
         Some(Value::Null) => sheet.title_block_overrides.clear(),
@@ -275,12 +283,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         apply(cmd, &mut sheet, p)?;
         // Typed entries common to both GOST forms travel to the new sheet with the design's own
         // fields. Per-sheet data and an explicit override list in this call are its own.
-        if p.get("title_block_overrides").is_none()
-            && gost::is_gost_block(model.title_block.as_ref())
-            && gost::is_gost_block(sheet.title_block.as_ref())
-        {
+        let same_forms = gost::is_gost_block(model.title_block.as_ref()) && gost::is_gost_block(sheet.title_block.as_ref());
+        let shared_frame = model.gost_frame() && sheet.gost_frame();
+        if p.get("title_block_overrides").is_none() && (same_forms || shared_frame) {
+            let target_frame = sheet.gost_frame();
             for (cell, text) in &model.title_block_overrides {
-                if cell != "sheet" && fields::overridable(sheet.title_block.as_ref(), cell) {
+                let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
+                if cell != "sheet"
+                    && fields::overridable(sheet.title_block.as_ref(), target_frame, cell)
+                    && (same_forms || (frame && shared_frame))
+                {
                     sheet.title_block_overrides.insert(cell.clone(), text.clone());
                 }
             }
@@ -333,7 +345,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let was_scale = sheet.scale;
         let lost = apply(cmd, sheet, p)?;
         set_border(cmd, sheet, p)?;
-        let synced: Vec<(String, Option<PaperText>)> = if gost::is_gost_block(sheet.title_block.as_ref()) {
+        let synced: Vec<(String, Option<PaperText>)> = if gost::is_gost_block(sheet.title_block.as_ref()) || sheet.gost_frame() {
             match p.get("title_block_overrides") {
                 Some(Value::Null) => cleared.into_iter().map(|cell| (cell, None)).collect(),
                 Some(Value::Object(cells)) => cells
@@ -378,20 +390,42 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     answer(s, cmd, None, outside, lost)
 }
 
-/// Copies each entry of `edits` to the other GOST sheets whose title block has that text cell. A
-/// `None` value removes the typed entry there; per-sheet cells such as the sheet number are not
-/// sent.
+/// Copies each entry of `edits` to the other GOST sheets whose title block has that text cell, and
+/// copies GOST frame fields to the other sheets whose border lays that frame out, with or without a
+/// GOST title block. A `None` value removes the typed entry there; per-sheet cells such as the
+/// sheet number are not sent.
 fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<PaperText>)]) {
-    if edits.is_empty() || !gost::is_gost_block(d.sheets.get(from).and_then(|sheet| sheet.title_block.as_ref())) {
+    if edits.is_empty() {
+        return;
+    }
+    let Some(source) = d.sheets.get(from) else { return };
+    let source_block = gost::is_gost_block(source.title_block.as_ref());
+    let source_frame = source.gost_frame();
+    if !source_block && !source_frame {
         return;
     }
     for at in 0..d.sheets.len() {
-        if at == from || !gost::is_gost_block(d.sheets[at].title_block.as_ref()) {
+        if at == from {
+            continue;
+        }
+        let target_block = gost::is_gost_block(d.sheets[at].title_block.as_ref());
+        let target_frame = d.sheets[at].gost_frame();
+        if !target_block && !target_frame {
+            continue;
+        }
+        let same_forms = source_block && target_block;
+        if !same_forms && !(source_frame && target_frame) {
             continue;
         }
         let sheet = Arc::make_mut(&mut d.sheets[at]);
         for (cell, value) in edits {
-            if !fields::overridable(sheet.title_block.as_ref(), cell) {
+            let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
+            let allowed = if same_forms {
+                fields::overridable(sheet.title_block.as_ref(), target_frame, cell)
+            } else {
+                source_frame && target_frame && frame
+            };
+            if !allowed {
                 continue;
             }
             match value {
@@ -410,29 +444,46 @@ fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<Pa
 /// none yet: a GOST sheet given a form that shows more shared fields shows what the drawing's
 /// other sheets already carry.
 fn fill_gost_overrides(d: &mut Drawing, at: usize) {
-    let Some(block) = d.sheets.get(at).and_then(|sheet| sheet.title_block.as_ref()) else { return };
-    if !gost::is_gost_block(Some(block)) {
+    let Some(target_sheet) = d.sheets.get(at) else { return };
+    let target_frame = target_sheet.gost_frame();
+    let target_block = gost::is_gost_block(target_sheet.title_block.as_ref());
+    if !target_block && !target_frame {
         return;
     }
-    let mut target: Vec<String> = block
-        .cells
-        .iter()
-        .filter(|cell| matches!(cell.kind, solidcraft_geom::title_block::CellKind::Text(_)))
-        .map(|cell| cell.name.clone())
-        .filter(|cell| cell != "sheet" && !d.sheets[at].title_block_overrides.contains_key(cell))
-        .collect();
-    target.extend(
-        solidcraft_geom::drawing_sheet::gost_frame_field_names()
-            .filter(|cell| !d.sheets[at].title_block_overrides.contains_key(*cell))
-            .map(str::to_string),
-    );
+    let mut target: Vec<String> = if target_block {
+        target_sheet
+            .title_block
+            .as_ref()
+            .into_iter()
+            .flat_map(|block| block.cells.iter())
+            .filter(|cell| matches!(cell.kind, solidcraft_geom::title_block::CellKind::Text(_)))
+            .map(|cell| cell.name.clone())
+            .filter(|cell| cell != "sheet" && !target_sheet.title_block_overrides.contains_key(cell))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if target_frame {
+        target.extend(
+            solidcraft_geom::drawing_sheet::gost_frame_field_names()
+                .filter(|cell| !target_sheet.title_block_overrides.contains_key(*cell))
+                .map(str::to_string),
+        );
+    }
     let mut from_others: BTreeMap<String, PaperText> = BTreeMap::new();
     for (other_at, other) in d.sheets.iter().enumerate() {
-        if other_at == at || !gost::is_gost_block(other.title_block.as_ref()) {
+        if other_at == at {
+            continue;
+        }
+        let same_forms = target_block && gost::is_gost_block(other.title_block.as_ref());
+        let other_frame = other.gost_frame();
+        if !same_forms && !(target_frame && other_frame) {
             continue;
         }
         for cell in &target {
-            if !from_others.contains_key(cell)
+            let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
+            if (same_forms || (target_frame && other_frame && frame))
+                && !from_others.contains_key(cell)
                 && let Some(text) = other.title_block_overrides.get(cell)
             {
                 from_others.insert(cell.clone(), text.clone());

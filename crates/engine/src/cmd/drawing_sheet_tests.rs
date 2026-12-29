@@ -456,7 +456,8 @@ fn a_sheets_title_block_by_command() {
     run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1"}));
     assert_eq!(sheets(&s)[2].title_block, Some(solidcraft_doc::drawing::gost::form_1(false)));
     // An assembly's Form 1 leaves the material out.
-    run(&mut s, "drawing.sheet.set", json!({"sheet": sheets(&s)[2].name.clone(), "title_block": "gost-form-1-assembly"}));
+    let second_name = sheets(&s)[2].name.clone();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": second_name, "title_block": "gost-form-1-assembly"}));
     assert_eq!(sheets(&s)[2].title_block, Some(solidcraft_doc::drawing::gost::form_1(true)));
     unchanged(&mut s, json!({"sheet": "Sheet 1", "title_block": "gost-form-3"}), "`title_block`");
 }

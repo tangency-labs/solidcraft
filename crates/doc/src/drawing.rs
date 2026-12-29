@@ -502,6 +502,11 @@ pub struct Excluded {
 }
 
 impl Sheet {
+    /// Whether its drawing border lays out GOST 2.104's additional columns and fields.
+    pub fn gost_frame(&self) -> bool {
+        self.border_layout().ok().flatten().is_some_and(|layout| layout.gost_2_104)
+    }
+
     /// Where the sheet's drawing goes, in paper millimetres: inside its drawing border, or the
     /// whole paper when it has none. Nothing on a sheet is saved against its border, so a change
     /// of paper regrows the border and its zones by itself.
@@ -538,7 +543,8 @@ impl Sheet {
     /// Gives the sheet `block` (`None`: no title block). Text typed over a cell stays while `block`
     /// has a text cell of that name; answers the cells whose typed text is dropped.
     pub fn set_title_block(&mut self, block: Option<TitleBlock>) -> Vec<String> {
-        let kept = |name: &String| fields::overridable(block.as_ref(), name);
+        let gost_frame = self.gost_frame();
+        let kept = |name: &String| fields::overridable(block.as_ref(), gost_frame, name);
         let lost = self.title_block_overrides.keys().filter(|name| !kept(name)).cloned().collect();
         self.title_block_overrides.retain(|name, _| kept(name));
         self.title_block = block;
@@ -1401,13 +1407,14 @@ impl Drawing {
             fields::check_block(block)?;
         }
         // Each override names a text cell of its block, and its text is a cell's.
+        let gost_frame = sheet.gost_frame();
         for name in sheet.title_block_overrides.keys() {
             let named = || {
                 let other =
                     fields::standard_block_with(name).map(|block| format!("; the standard block \"{block}\" has one (\"title_block\": \"{block}\")"));
                 format!("its title block has no text cell `{name}` to override{}", other.unwrap_or_default())
             };
-            require(fields::overridable(sheet.title_block.as_ref(), name), named)?;
+            require(fields::overridable(sheet.title_block.as_ref(), gost_frame, name), named)?;
         }
         // Typed text by a cell's rule, a message by its id's; both count toward a cell's bytes.
         let overrides = sheet.title_block_overrides.values();

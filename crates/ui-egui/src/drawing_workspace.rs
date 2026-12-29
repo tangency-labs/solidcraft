@@ -3806,10 +3806,10 @@ mod tests {
         assert_eq!(sheet.title_block, Some(template::named_block("gost-form-1").unwrap()));
     }
 
-    /// A preferred ISO template also sets the blank sheet's paper; an ordinary part's A4 template
-    /// must not fall back to the old hard-coded A3.
+    /// A preferred ISO template keeps the existing Blank Sheet paper default: an ordinary part
+    /// still starts at A3 landscape, while its ISO frame and built-in block are retained.
     #[test]
-    fn blank_sheet_defaults_follow_the_preferred_iso_template() {
+    fn blank_sheet_keeps_the_iso_paper_default_with_a_preferred_template() {
         use solidcraft_engine::doc::drawing::template;
         use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
 
@@ -3825,7 +3825,7 @@ mod tests {
         h.frames(4);
         let drawing = h.app.session.drawing("drawing.inspect").unwrap();
         let sheet = &drawing.sheets[0];
-        assert_eq!(sheet.sheet.size, SheetSize::Standard(PaperSize::A4));
+        assert_eq!(sheet.sheet.size, SheetSize::Standard(PaperSize::A3));
         assert_eq!(sheet.sheet.orientation, Orientation::Landscape);
         assert_eq!(sheet.border, Some(solidcraft_engine::geom::drawing_sheet::DrawingBorderProfile::iso()));
         assert_eq!(sheet.title_block, Some(template::named_block("built-in").unwrap()));
@@ -4214,10 +4214,10 @@ mod tests {
             built_in_block(drawing.sheets[sheet].title_block.as_ref().expect("it has a title block"))
         };
         let border = |h: &Harness, sheet: usize| h.app.session.drawing("test").unwrap().sheets[sheet].border.expect("it has a border");
-        let wanted_border = |block: BuiltInBlock| match block {
-            BuiltInBlock::GostForm1 | BuiltInBlock::GostForm1Assembly | BuiltInBlock::GostForm2a => solidcraft_engine::doc::drawing::gost::border(),
-            _ => solidcraft_engine::geom::drawing_sheet::DrawingBorderProfile::iso(),
-        };
+        // Only GOST forms bring their standard's border. ISO forms stay border-neutral so an
+        // existing ISO frame keeps its custom margins and filing flag.
+        let wants_gost_border =
+            |block: BuiltInBlock| matches!(block, BuiltInBlock::GostForm1 | BuiltInBlock::GostForm1Assembly | BuiltInBlock::GostForm2a);
         // The list beside its label, by the block it shows now: the sheet's row in the browser and the panel's
         // heading say Title block too.
         let pick = |h: &mut Harness, now: &str, row: &str| {
@@ -4239,12 +4239,16 @@ mod tests {
         assert_eq!(block(&h, 0), Some(BuiltInBlock::Standard));
         // Round twice: each is offered whichever the sheet has.
         let mut now = tr!("ui.drawing_panel.built_in");
+        let mut current_border = solidcraft_engine::geom::drawing_sheet::DrawingBorderProfile::iso();
         for (at, (wanted, row)) in named.iter().chain(&named).enumerate() {
             let undo = h.app.session.undo.len();
             pick(&mut h, now, row);
             now = row;
             assert_eq!((block(&h, 0), h.app.session.undo.len()), (Some(*wanted), undo + 1), "{at}: {row}");
-            assert_eq!(border(&h, 0), wanted_border(*wanted), "{at}: {row} brings its standard's border");
+            if wants_gost_border(*wanted) {
+                current_border = solidcraft_engine::doc::drawing::gost::border();
+            }
+            assert_eq!(border(&h, 0), current_border, "{at}: {row} leaves the border as its standard requires");
         }
         toggle_sheet_settings(&mut h.app);
         h.frames(3);
@@ -4264,13 +4268,20 @@ mod tests {
             h.frames(3);
             // It starts at the block of the sheet it follows.
             pick(&mut h, now, &format!("drawing_add_sheet_block_{index}"));
-            now = named.iter().find(|(block, _)| *block == wanted).expect("one of the named blocks").1;
             h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
             h.frames(4);
             assert_eq!(h.app.session.drawing("test").unwrap().sheets.len(), count + 2, "{wanted:?}: the sheet is added");
             let added = h.app.session.drawing("test").unwrap().sheets.iter().position(|sheet| !before.contains(&sheet.id)).unwrap();
             assert_eq!(block(&h, added), Some(wanted));
-            assert_eq!(border(&h, added), wanted_border(wanted), "{wanted:?}: its standard's border");
+            if wants_gost_border(wanted) {
+                current_border = solidcraft_engine::doc::drawing::gost::border();
+            }
+            assert_eq!(border(&h, added), current_border, "{wanted:?}: its standard's border or the inherited one");
+            // The next dialog shows what it would inherit: Form 2a after a first-sheet GOST form.
+            let inherited = h.app.session.drawing("test").unwrap().sheets[added].clone();
+            let shown = solidcraft_engine::doc::drawing::gost::following_block(&inherited).or(inherited.title_block.clone()).unwrap();
+            let shown = built_in_block(&shown).expect("the inherited block is one of the named built-ins");
+            now = named.iter().find(|(known, _)| *known == shown).expect("named above").1;
         }
     }
 
