@@ -495,6 +495,8 @@ pub struct Assembly<'t> {
     /// The tolerance the file states, when the solid is read at a finer one (`tol`) for edges
     /// shorter than it: a vertex's gap is covered up to it ([`vertex_cover`]). Else `tol`.
     pub(crate) stated: f64,
+    /// Whether swept walls take closed forms looser than the tolerance ([`Self::loose_forms`]).
+    pub(crate) loose_walls: bool,
     /// Makes the pcurves of uses that have no closed form; without it such a face is refused.
     pub(crate) trims: Option<&'t dyn Trims>,
     /// Bytes of the STEP text this assembly was read from, or zero when it was not.
@@ -581,6 +583,7 @@ impl<'t> Assembly<'t> {
         Assembly {
             tol: tolerance,
             stated: tolerance,
+            loose_walls: false,
             trims,
             source_bytes: 0,
             vertices: Vec::new(),
@@ -1523,7 +1526,21 @@ impl<'t> Assembly<'t> {
     /// Not what is left of a body refused already, some of its faces ([`Kind::Open`]) or one alone
     /// ([`Self::finish_as_closed`]): with a face of a ring's four back that way, the ring came in
     /// closed with a quarter of its volume.
+    ///
+    /// A body with swept walls ([`is_swept_wall`]) that is refused all ways is read once more with
+    /// their straight and round edges on looser closed forms ([`Self::loose_forms`]). Not before:
+    /// where the kernel makes a wall's trims, as beside the rim of a boss or a side hole, they do
+    /// not always meet the looser ones, and a body the first read takes stays as it is.
     pub fn finish(self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
+        let loose = self.faces.iter().any(|f| is_swept_wall(&f.surface)).then(|| Self { loose_walls: true, ..self.clone() });
+        let Some(loose) = loose else { return self.finish_closed_or_one_way(item, name, shells, kind) };
+        self.finish_closed_or_one_way(item, name.clone(), shells.clone(), kind)
+            .or_else(|refusal| loose.finish_closed_or_one_way(item, name, shells, kind).map_err(|_| refusal))
+    }
+
+    /// [`Self::finish`] with every wall's edges on the forms the tolerance finds, or as
+    /// `loose_walls` says.
+    fn finish_closed_or_one_way(self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         if matches!(kind, Kind::Open { .. }) || !self.faces.iter().any(|f| f.closed) {
             return self.finish_as_closed(item, name, shells, kind);
         }
@@ -2941,7 +2958,8 @@ impl<'t> Assembly<'t> {
         }
         // A straight or round edge of a swept wall that the file's rounding leaves off it: its
         // closed form is taken as far off as the edge lies, and `raise_edges` covers the gap.
-        let loosened = form.is_none() && is_swept_wall(&surface) && self.loose_forms(&surface, &edge_loops, &mut exact)?;
+        // Only on the second read of a refused body ([`Assembly::finish`]).
+        let loosened = self.loose_walls && form.is_none() && is_swept_wall(&surface) && self.loose_forms(&surface, &edge_loops, &mut exact)?;
         // A form ends on the quarter line its face's boundary runs past by up to the tolerance,
         // so an edge that lies wholly past that line (a few µm of a tube circle beyond it) has no
         // closed form on it, and the kernel's trims are made for an edge off their surface. Its
