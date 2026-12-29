@@ -967,9 +967,9 @@ fn build_to(
     }
     // Break Link leaves the design's configurations behind, and a placement the active one
     // suppresses would show without them.
-    let left_out = if into.is_some() { LeftOut::of(source) } else { LeftOut::default() };
+    let staying = if into.is_some() { LeftOut::of(source) } else { LeftOut::default() };
     let owned_feats: Vec<Feature> =
-        source.features.iter().filter(|f| selected.contains(&f.component) && !left_out.patterns.contains(&f.id)).cloned().collect();
+        source.features.iter().filter(|f| selected.contains(&f.component) && !staying.patterns.contains(&f.id)).cloned().collect();
     if owned_feats.len() + source.features.len() > MAX_WORK {
         return Err(bad(CMD, "too many features to copy"));
     }
@@ -1080,7 +1080,7 @@ fn build_to(
     if component == 0 && into.is_some() {
         occurrences.insert(0, root_occurrence);
     }
-    let comes = |o: &&Occurrence| selected.contains(&o.parent) && !left_out.placements.contains(&o.id) && !left_out.unseen.contains(&o.id);
+    let comes = |o: &&Occurrence| selected.contains(&o.parent) && !staying.placements.contains(&o.id) && !staying.unseen.contains(&o.id);
     for old in source.occurrences.iter().filter(comes) {
         let child = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing child definition"))?;
         let owner = *components.get(&old.parent).ok_or_else(|| bad(CMD, "missing parent definition"))?;
@@ -1983,10 +1983,10 @@ fn build_to(
             )?;
         }
     }
-    notices.extend(source.occurrences.iter().filter(|o| left_out.placements.contains(&o.id)).map(|o| {
+    notices.extend(source.occurrences.iter().filter(|o| staying.placements.contains(&o.id)).map(|o| {
         format!("placement {} was left out: the linked design's configuration suppresses it, and its configurations don't come in", o.name)
     }));
-    notices.extend(source.features.iter().filter(|f| left_out.patterns.contains(&f.id)).map(|f| {
+    notices.extend(source.features.iter().filter(|f| staying.patterns.contains(&f.id)).map(|f| {
         format!(
             "pattern {} was left out: it can't place its copies without a placement that was left out, so those shown are placed on their own",
             f.name
