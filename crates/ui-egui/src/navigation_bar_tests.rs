@@ -158,12 +158,13 @@ fn the_drag_scope_slot_shows_each_choices_icon() {
     use solidcraft_engine::schema::drag_scope::DragScope;
     crate::navigation_slots::install();
     let slot = find(crate::navigation_slots::DRAG_SCOPE).unwrap();
+    let mut h = crate::scenario::Harness::new();
     for scope in DragScope::ALL {
         let icon = crate::drag_scope::bar_icon(scope);
         let resolved = crate::icon_svg::resolve(icon);
         assert!(!resolved.placeholder, "{scope:?}: {icon}");
-        let ui = crate::UiState { drag_scope: scope, ..Default::default() };
-        assert_eq!(slot.current_icon(crate::navigation_slots::value(&ui, slot)), icon);
+        h.app.ui.drag_scope = scope;
+        assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app, slot)), icon);
     }
     assert!(slot.available(false, true) && !slot.available(true, false), "where a click picks from the model, flat canvases too");
     let caps = crate::navigation::NavCaps::MODEL;
@@ -189,9 +190,10 @@ fn the_selection_mode_slot_shows_each_modes_icon_and_name() {
     crate::navigation_slots::install();
     let slot = find("selection_mode").unwrap();
     assert_eq!(selection_mode_icons().map(|(mode, _)| mode).collect::<Vec<_>>(), solidcraft_engine::PickMode::ALL);
+    let mut h = crate::scenario::Harness::new();
     for (mode, icon) in selection_mode_icons() {
-        let ui = crate::UiState { pick_mode: mode, ..Default::default() };
-        assert_eq!(slot.current_icon(crate::navigation_slots::value(&ui, slot)), icon);
+        h.app.ui.pick_mode = mode;
+        assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app, slot)), icon);
     }
     // The menus whose icon shows the setting they hold offer "Shows: Icon and value / Icon only".
     let holds_value = |id| !find(id).unwrap().value_icons.is_empty();
