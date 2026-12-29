@@ -7829,6 +7829,9 @@ mod tests {
     /// 7000 - 2 * 2 * 50 + 50 pi mm² of the 7000. That release kept 2400 + 50 pi: B less its strip
     /// and the round, with W2, A and W1 gone. It opens as saved and the note names the fillet. The
     /// rebuild, and an edit, find the edge and refuse for the trim, with the four sheets whole.
+    ///
+    /// Test change (decision 116): solidcore's stitch gives the seam several edges, and the round of one of them
+    /// leaks. scx makes one edge of the sheets that meet on it, and the refusal says that it joins three faces.
     #[test]
     fn a_fillet_that_lost_stitched_sheets_in_0_70_is_kept_as_saved_and_refused_when_rebuilt() {
         let pi = std::f64::consts::PI;
@@ -7841,7 +7844,7 @@ mod tests {
 
         let refused_whole = |s: &Session, when: &str| {
             let errors: Vec<&str> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
-            assert!(errors.len() == 1 && errors[0].contains("(the trim leaks)"), "{when}: {errors:?}");
+            assert!(errors.len() == 1 && errors[0].contains("This edge joins three faces."), "{when}: {errors:?}");
             assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 4, "{when}");
             assert!((area(s, "A") - 7000.0).abs() < 1e-6, "{when}: {}", area(s, "A"));
         };
@@ -21537,6 +21540,9 @@ mod tests {
     /// must not silently delete unrelated sheets when one rail's trim leaks past the other rail's
     /// kept face; both refuse with a reason and leave the 5-face body intact. An ordinary corner
     /// of two walls and one floor still fillets cleanly to 4 faces (`3116 + 21 * pi mm^2`).
+    ///
+    /// Test change (decision 116): the three walls share one edge on scx, so the reason is that the edge joins
+    /// three faces, not that a trim of two of them leaks. Both are refused, and the five faces stay.
     #[test]
     fn fillet_and_chamfer_on_three_sheet_surface_refuse_instead_of_dropping_sheets() {
         let build = |include_extra: bool| {
@@ -21566,7 +21572,7 @@ mod tests {
         {
             let mut s = build(true);
             let err = s.execute(cmd, &params).unwrap_err().to_string();
-            assert!(err.contains("trim_leaks") || err.contains("reach past its rails"), "{cmd}: expected trim-leak refusal, got {err}");
+            assert!(err.contains("This edge joins three faces."), "{cmd}: {err}");
             let st = s.world_state().unwrap();
             assert_eq!(st.body("A").unwrap().body.face_count(), 5, "{cmd}: body must keep all 5 faces on refusal");
             assert!((area(&s, "A") - 4800.0).abs() < 1e-4, "{cmd}: area must stay 4800 mm^2");

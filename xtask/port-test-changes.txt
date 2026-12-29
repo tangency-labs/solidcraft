@@ -194,6 +194,7 @@ crates/engine/src/cmd/sketch_project_tests.rs::offset_curve_from_an_imported_ell
 crates/engine/src/cmd/sketch_project_tests.rs::project_to_surface_lands_a_fitted_spline_across_a_sphere unknown main evaluates the piece through solidcore's record curve (record_curve, CurveEval::point)
 crates/engine/src/cmd/sketch_project_tests.rs::projected_curve_pieces_keep_no_joint_they_run_through_smoothly unknown a curve projected onto a sphere has no closed form, so both kernels fit it, and the fit's kind is not a...
 crates/engine/src/cmd/surface.rs::a_certified_spline_shell_saved_by_0_69_0_opens_the_same unknown main also reads from the record that an offset wall is stored by its definition; the port has no record
+crates/engine/src/cmd/surface.rs::a_fillet_that_lost_stitched_sheets_in_0_70_is_kept_as_saved_and_refused_when_rebuilt D116 one edge joins the three sheets, and the refusal says so
 crates/engine/src/cmd/surface.rs::a_large_patch_saved_by_0_64_0_is_made_again_and_thickens D97 a vertex splits the trimmed edge: the same sheet, opened as rebuilt
 crates/engine/src/cmd/surface.rs::a_square_lofts_to_a_round_edge_the_same_however_it_is_drawn D217 the loft is through the square's own sides, so its corners are exact and nothing...
 crates/engine/src/cmd/surface.rs::a_stitch_of_three_sheets_saved_by_0_69_2_opens_the_same PF6623 main's added sentence on the sheet left apart is never said; the saved count is kept, open
@@ -204,6 +205,7 @@ crates/engine/src/cmd/surface.rs::a_trim_that_meets_a_seam_stitches_as_a_stitch_
 crates/engine/src/cmd/surface.rs::extend_at_the_middle_only_says_why_the_offset_is_too_far unknown scx's reason is the true one (ruling 2026-12-23): 20 mm towards a centre 10 mm away folds over itself
 crates/engine/src/cmd/surface.rs::extend_both_sloping_tops_of_two_whole_box_flat_walls D124 each top moves exactly the 5 typed, so the walls end at different heights and the crease has a step
 crates/engine/src/cmd/surface.rs::extend_refuses_a_face_that_must_move_on_with_a_second_pick D124 no edge moves on past the 5 typed, so nothing refuses; areas and step derived
+crates/engine/src/cmd/surface.rs::fillet_and_chamfer_on_three_sheet_surface_refuse_instead_of_dropping_sheets D116 one edge joins the three walls, and the refusal says so
 crates/engine/src/cmd/surface.rs::mutual_trim_says_what_its_stitch_and_its_extension_leave PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::patch_continuity_and_points_cap_a_tube unknown the cap's height was read off a coarse display mesh; its face passes through the point to scx's resolution
 crates/engine/src/cmd/surface.rs::stitch_says_where_a_third_face_is_left_at_a_curved_edge PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
