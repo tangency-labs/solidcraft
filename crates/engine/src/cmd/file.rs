@@ -2086,7 +2086,7 @@ fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io:
             if e.kind() != std::io::ErrorKind::PermissionDenied {
                 return format!("{resolved}: {e}");
             }
-            if e.to_string().contains("outside the folders this agent may use")
+            if solidcraft_io::vfs::outside_scope(&e)
                 && let Some(folder) = std::path::Path::new(&resolved).parent()
                 && let Ok(mut folders) = refused_folders.try_borrow_mut()
             {
