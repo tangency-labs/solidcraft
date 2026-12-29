@@ -168,6 +168,135 @@ fn an_extracted_file_has_the_components_own_annotations_notes_and_selections() {
     at(&part.doc.named_selections[0].items[0]["point"], TOP);
 }
 
+/// Where the assembly has the annotation plane `id` now, in the design's frame.
+fn frame_of(s: &Session, id: u64) -> cad_values::Plane {
+    let plane = s.doc.annotations.plane(id).unwrap();
+    s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).unwrap()
+}
+
+/// A datum of a subcomponent's plane that is on another part stays in the assembly, as the reply says: on a plane of
+/// the design's own, where the plane was, as the subcomponent is gone from it. The rest of the plane is in the file. A
+/// frame there that names this datum goes along with its face, and the reply says that its datum doesn't.
+#[test]
+fn what_is_not_on_a_subcomponent_stays_when_its_plane_goes() {
+    let dir = crate::tests::Folder::new("extract-annotations-left");
+    let (mut s, unit, pin) = assembly();
+    let side = s.doc.annotations.planes.iter().find(|p| p.name == "Pin side").unwrap().id;
+    datum(&mut s, side, "C", json!([5, -45, 10]));
+    let p = json!({
+        "plane": side, "controls": {"face": placed(PIN_TOP, 0.0)}, "at": [30, 40],
+        "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "C"}],
+    });
+    run(&mut s, "annotation.frame.add", p);
+    let (before, at) = (s.doc.annotations.clone(), frame_of(&s, side));
+    let kept = before.plane(side).unwrap().datums.iter().find(|d| d.letters == "C").unwrap().clone();
+
+    let file = dir.path("unit.sc");
+    let out = run(&mut s, "component.extract", json!({"component": unit, "path": file}));
+    let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    for said in [
+        "datum C on Pin side stays in this design: what it is on is not in unit",
+        "the parallelism frame on Pin side goes into unit without its datum C, which stays in this design",
+    ] {
+        assert!(notices.contains(&said), "{said}: {notices:?}");
+    }
+    let plane = s.doc.annotations.plane(side).unwrap().clone();
+    assert_eq!((plane.component, &plane.datums, plane.frames.len()), (0, &vec![kept], 0));
+    let now = frame_of(&s, side);
+    assert!(now.origin.dist(at.origin) < 1e-9 && now.x.dist(at.x) < 1e-9 && now.y.dist(at.y) < 1e-9, "{now:?} is not {at:?}");
+    let rows = read(&mut s);
+    assert!(rows.iter().filter(|row| row.0 == "Pin side").eq(&ok(&[("Pin side", 0)])), "{rows:?}");
+    assert!(rows.iter().filter(|row| row.0 == "datum" && row.1 == 0).eq(&ok(&[("datum", 0), ("datum", 0)])), "{rows:?}");
+
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file}));
+    let there = part.doc.annotations.plane(side).unwrap();
+    let letters: Vec<&str> = there.datums.iter().map(|d| d.letters.as_str()).collect();
+    assert_eq!((there.component, letters, there.frames.len()), (pin, vec!["A"], 1));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.annotations, before);
+}
+
+/// What is projected onto a plane of the part from a sketch of the assembly stays out of the file, like what is projected
+/// from another part.
+#[test]
+fn a_projection_of_a_sketch_outside_the_part_is_not_in_the_file() {
+    let dir = crate::tests::Folder::new("extract-annotations-sketch");
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Outside"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 5]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let unit = id(&run(&mut s, "component.create", json!({"name": "Unit", "grounded": false})), "component");
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 8, "operation": "new", "body_name": "UnitBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let side = plane(&mut s, unit, "Side", json!({"view": "front"}));
+    datum(&mut s, side, "A", json!(TOP));
+    run(&mut s, "sketch.project", json!({"sketch": side, "refs": [{"sketch": "Outside", "curve": "l1"}]}));
+    let before = s.doc.annotations.clone();
+    let file = dir.path("unit.sc");
+    let out = run(&mut s, "component.extract", json!({"component": unit, "path": file}));
+    assert_eq!(out["notices"], json!(["what is projected onto Side, with its dimensions, stays in this design: what it is on is not in unit"]));
+    assert_eq!(s.doc.annotations.plane(side).unwrap().sketch, before.plane(side).unwrap().sketch, "it stays in the assembly");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file}));
+    let there = part.doc.annotations.plane(side).unwrap();
+    assert_eq!((there.sketch.links.len(), there.datums.len()), (0, 1));
+}
+
+/// A selected corner goes along with its body, and so does what is selected on a linked part that is placed in the
+/// component and elsewhere: there, on the placement in the component only.
+#[test]
+fn corners_and_shared_linked_parts_stay_in_the_named_selections() {
+    let dir = crate::tests::Folder::new("extract-annotations-shared");
+    let mut s = Session::default();
+    let block = id(&run(&mut s, "component.create", json!({"name": "Block"})), "component");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BlockBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let holder = run(&mut s, "component.create", json!({"name": "Holder", "grounded": false}));
+    let (holder, placed_at) = (id(&holder, "component"), id(&holder, "occurrence"));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 2, "body_name": "HolderBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = id(&run(&mut s, "occurrence.copy", json!({"component": block, "translate": [30, 0, 0]})), "occurrence");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": copy, "parent": holder}));
+    run(&mut s, "occurrence.move", json!({"occurrence": placed_at, "translate": [0, 100, 0]}));
+    run(&mut s, "file.save", json!({"path": dir.path("assembly.sc")}));
+    run(&mut s, "component.extract", json!({"component": block, "path": dir.path("block.sc")}));
+    let inner = {
+        let world = s.world_state().unwrap();
+        let at = |b: &&solidcraft_doc::ModelBody| b.definition_name() == "BlockBody" && b.body.exact_bounds().unwrap().min.y > 50.0;
+        world.bodies.iter().find(at).unwrap().name.clone()
+    };
+    let save = |s: &mut Session, name: &str, items: Value| {
+        run(s, "named_selection.save", json!({"name": name, "items": items}));
+    };
+    save(&mut s, "Corner", json!([{"type": "vertex", "body": "HolderBody", "point": [60, 105, 2]}]));
+    save(
+        &mut s,
+        "Shared",
+        json!([{"type": "face", "body": inner, "point": [35, 105, 10]}, {"type": "vertex", "body": inner, "point": [30, 100, 10]}]),
+    );
+    save(&mut s, "Elsewhere", json!([{"type": "body", "name": "BlockBody"}]));
+    let file = dir.path("holder.sc");
+    run(&mut s, "component.extract", json!({"component": holder, "path": file}));
+
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file}));
+    let kept: Vec<_> = part.doc.named_selections.iter().map(|x| (x.name.as_str(), x.items.len())).collect();
+    assert_eq!(kept, [("Corner", 1), ("Shared", 2)]);
+    let corner = part.doc.named_selections[0].items[0].clone();
+    assert_eq!(corner["body"], "HolderBody");
+    at(&corner["point"], [60.0, 5.0, 2.0]);
+    let [face, vertex] = &part.doc.named_selections[1].items[..] else { panic!("two items") };
+    assert_eq!(face["body"], vertex["body"]);
+    at(&face["point"], [35.0, 5.0, 10.0]);
+    at(&vertex["point"], [30.0, 0.0, 10.0]);
+    for (name, items) in [("Corner", 1), ("Shared", 2)] {
+        let applied = run(&mut part, "named_selection.apply", json!({"selection": name}));
+        assert_eq!((id(&applied, "selected"), id(&applied, "skipped")), (items, 0), "{name}");
+    }
+}
+
 /// In the assembly the unit keeps what it had, once: a link brings in no annotations. The pin is not a component
 /// there any more, and what it had is in the file; Break Link brings it in with the pin, and Undo brings it back.
 #[test]

@@ -198,7 +198,8 @@ go to the new `.sc` file at its origin, with the parameters they use, and the co
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
 rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
 of its own bodies. The new file has its annotations, notes and named selections too, and its
-subcomponents' go there with them. Components whose own history builds the same bodies are offered to
+subcomponents' go there with them. What a subcomponent's annotation plane has on another part stays, on a
+plane of the design's own. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,

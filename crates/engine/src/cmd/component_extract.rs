@@ -1688,7 +1688,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         }
     }
     let before = Before::take(s)?;
-    annotations::leave(s.doc_mut(), sc, &part.doc);
+    annotations::leave(s, sc, &part.doc);
     // The bodies the link has in the same frame, for what the design keeps on their faces: the component's own,
     // not its subcomponents'. (One whose offset moves it is refused below: the design would look different.)
     let in_frame = |b: &&ModelBody| sc.bodies.contains(&b.name) && s.doc.model_body_component(b) == comp;

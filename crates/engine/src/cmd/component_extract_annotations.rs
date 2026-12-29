@@ -9,7 +9,8 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::annotations::{ModelControls, PlaneSource};
 use solidcraft_doc::model_ref::Status;
-use solidcraft_doc::{Document, Mat, NamedSelection, WorldNames, apply_point, map_plane, mat_inverse};
+use solidcraft_doc::{Document, Mat, NamedSelection, PlaneRef, WorldNames, apply_point, map_plane, mat_inverse};
+use solidcraft_sketch::{LinkSource, Sketch};
 
 use super::{Scope, local_path};
 use crate::Session;
@@ -46,6 +47,19 @@ impl Along<'_> {
         let inward = self.inward(path).filter(|_| goes && part.feature(maker).is_some())?;
         local_path(path, &self.sc.own);
         Some(inward)
+    }
+
+    /// Whether all that `source` is projected from goes along: its bodies, and the sketch or construction geometry.
+    fn projects(&self, part: &Document, source: &LinkSource) -> bool {
+        let there = |feature: u64| part.feature(feature).is_some();
+        let made_by = match source {
+            LinkSource::ConstructionPoint { feature }
+            | LinkSource::ConstructionAxis { feature }
+            | LinkSource::ConstructionPlane { feature }
+            | LinkSource::FeatureBodies { feature } => there(*feature),
+            _ => solidcraft_doc::project::source_sketches(source).is_ok_and(|sketches| sketches.into_iter().all(there)),
+        };
+        made_by && source.bodies().into_iter().all(|body| self.sc.bodies.contains(body) || self.sc.along_bodies.contains(body))
     }
 
     fn take_controls(&self, part: &Document, controls: &mut ModelControls) -> bool {
@@ -88,8 +102,7 @@ impl Along<'_> {
                     Some(inward)
                 }
             };
-            let goes = |body: &str| self.sc.bodies.contains(body) || self.sc.along_bodies.contains(body);
-            let projected = plane.sketch.links.iter().all(|link| link.source.bodies().into_iter().all(goes));
+            let projected = plane.sketch.links.iter().all(|link| self.projects(part, &link.source));
             if projected {
                 for placement in plane.sketch.links.iter_mut().filter_map(|link| link.placement.as_mut()) {
                     local_path(&mut placement.source, &self.sc.own);
@@ -97,7 +110,7 @@ impl Along<'_> {
                 }
             } else {
                 left.push(self.stays(&format!("what is projected onto {}, with its dimensions,", plane.name)));
-                plane.sketch = solidcraft_sketch::Sketch::new();
+                plane.sketch = Sketch::new();
             }
             let keeps = |controls: &mut ModelControls| {
                 (projected || !matches!(controls, ModelControls::Dimension { .. })) && self.take_controls(part, controls)
@@ -165,6 +178,25 @@ impl Along<'_> {
                 });
                 true
             });
+            // A tolerance stays on its feature, also where the datum it names is on another part.
+            for plane in &annotations.planes {
+                let was = if plane.component == 0 { self.sc.comp } else { plane.component };
+                for frame in &plane.frames {
+                    let missing = |letters: &str| {
+                        annotations.datum_lettered(plane.component, letters).is_none()
+                            && self.s.doc.annotations.datum_lettered(was, letters).is_some()
+                    };
+                    for datum in frame.datums.iter().filter(|datum| missing(&datum.identifier)) {
+                        left.push(format!(
+                            "the {} frame on {} goes into {} without its datum {}, which stays in this design",
+                            frame.characteristic.text(),
+                            plane.name,
+                            self.stem,
+                            datum.identifier
+                        ));
+                    }
+                }
+            }
             if annotations != part.doc.annotations {
                 let doc = part.doc_mut();
                 doc.annotations = annotations;
@@ -189,7 +221,9 @@ impl Along<'_> {
         // the way inward from there.
         let mut placed: HashMap<String, (String, Option<Mat>)> = HashMap::new();
         for (component, path, _) in doc.placements() {
-            let Some(to) = self.to(component).filter(|_| path.iter().any(|o| self.sc.own.contains(o))) else { continue };
+            // A linked part placed elsewhere too is in both designs.
+            let to = self.to(component).or_else(|| self.sc.along.contains(&component).then_some(component));
+            let Some(to) = to.filter(|_| path.iter().any(|o| self.sc.own.contains(o))) else { continue };
             let mut local = path.clone();
             local_path(&mut local, &self.sc.own);
             for b in state.bodies.iter().filter(|b| doc.model_body_component(b) == component) {
@@ -202,7 +236,7 @@ impl Along<'_> {
             let feature = |key: &str| item.get(key).and_then(Value::as_u64).is_some_and(|id| part.doc.feature(id).is_some());
             let key = match item.get("type").and_then(Value::as_str)? {
                 "body" => "name",
-                "face" | "edge" => "body",
+                "face" | "edge" | "vertex" => "body",
                 "feature" => return feature("id").then_some(item),
                 "plane" | "construction_point" | "axis" => return feature("feature").then_some(item),
                 "occurrence" => {
@@ -246,12 +280,51 @@ impl Along<'_> {
     }
 }
 
-/// The subcomponents' annotations and notes that `part` has now go from the design they came from, `doc`: the
-/// subcomponents are not in it any more, and what was on them would read lost.
-pub(super) fn leave(doc: &mut Document, sc: &Scope, part: &Document) {
+/// The subcomponents' annotations and notes that `part` has now go from the design they came from, `s`: the
+/// subcomponents are not in it any more, and what was on them would read lost. What stays of theirs, on other parts,
+/// is the design's own from now on, where it is.
+pub(super) fn leave(s: &mut Session, sc: &Scope, part: &Document) {
     let gone = |component: u64| sc.children.contains(&component);
-    doc.annotations.standards.retain(|component, _| !gone(*component));
-    doc.annotations.planes.retain(|plane| !(gone(plane.component) && part.annotations.plane(plane.id).is_some()));
+    let mut annotations = s.doc.annotations.clone();
+    annotations.standards.retain(|component, _| !gone(*component));
+    if annotations.planes.iter().any(|plane| gone(plane.component)) {
+        let (values, state) = (s.doc.evaluation_values(), s.model.state());
+        annotations.planes.retain_mut(|plane| {
+            if !gone(plane.component) {
+                return true;
+            }
+            let at = s.doc.annotation_plane_frame(&values, &state, plane);
+            if let Some(taken) = part.annotations.plane(plane.id) {
+                plane.datums.retain(|datum| !taken.datums.iter().any(|x| x.id == datum.id));
+                plane.frames.retain(|frame| !taken.frames.iter().any(|x| x.id == frame.id));
+                if plane.sketch.links.is_empty() || !taken.sketch.links.is_empty() {
+                    plane.sketch = Sketch::new();
+                }
+                if plane.datums.is_empty() && plane.frames.is_empty() && plane.sketch.links.is_empty() {
+                    return false;
+                }
+            }
+            plane.component = 0;
+            // One on a face of another part lies on it as before.
+            let on_other = matches!(&plane.on, PlaneSource::Face { face, .. } if !sc.bodies.contains(&face.body));
+            if let Ok(plane_now) = at
+                && !on_other
+            {
+                plane.on = PlaneSource::Plane { plane: PlaneRef::Custom { plane: plane_now } };
+            }
+            // Its projections were read from where the subcomponent was placed.
+            for link in &mut plane.sketch.links {
+                link.sketch_placements.clear();
+                if let Some(placement) = &mut link.placement {
+                    placement.author.clear();
+                    placement.seen = None;
+                }
+            }
+            true
+        });
+    }
+    let doc = s.doc_mut();
+    doc.annotations = annotations;
     doc.notes.retain(|note| !(gone(note.component) && part.notes.iter().any(|kept| kept.id == note.id)));
 }
 
