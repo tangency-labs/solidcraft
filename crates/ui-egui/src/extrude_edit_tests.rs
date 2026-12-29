@@ -3571,7 +3571,7 @@ fn an_extrude_can_follow_what_is_drawn_in_its_sketch_later() {
         dialog.pick(&h.app.session, first);
         h.app.dialog = Some(dialog);
         assert!(!ticked(&h));
-        h.app.dialog = None;
+        h.step(&json!({"widget":"Cancel"})).unwrap();
         // Unticked, it stays with what is drawn now.
         open(&mut h);
         tick(&mut h);
