@@ -3207,6 +3207,15 @@ impl FilletCorner {
             }
             let c = curve_of(e)?;
             let ivl = c.natural_interval();
+            // a seam that meets the cap at an edge's end splits it between two edges (below): its
+            // drop there can round to inside the edge and cut a piece of no length off it
+            let ends = [
+                c.evaluate_point(env.k, ivl.min())?,
+                c.evaluate_point(env.k, ivl.max())?,
+            ];
+            if ends.iter().any(|p| p.distance(cap.seam_point) <= tol) {
+                continue;
+            }
             let d = c.drop_point(
                 env.k,
                 &ivl,
@@ -3225,8 +3234,9 @@ impl FilletCorner {
                 break;
             }
         }
-        // Not upstream (#34108): W is the corner's vertex, where a side edge ends (a notch
-        // between two end faces): the cap is split there, the side edge whole on W's one side
+        // Not upstream (#34108): W is where a side edge ends, the corner's vertex (a notch
+        // between two end faces) or the end of the first of two side edges (an end face that runs
+        // on into the next, `nx1_end::run_on`): the cap is split there, that edge whole on one side
         if cut.is_none() {
             for (i, &e) in loop_edges.iter().enumerate() {
                 if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
