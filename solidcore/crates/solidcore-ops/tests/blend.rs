@@ -15050,6 +15050,68 @@ fn an_inside_and_an_outside_edge_opposite_at_a_corner_round_together() {
     }
 }
 
+/// A plate 4 thick with a notch cut into its front beside x = 15, and a wall 17.5 high standing on
+/// it flush with the notch (#23148): at V = (15, 4, 4) the notch's inside corner below runs on into
+/// the wall's upright edge above.
+fn wall_flush_with_a_notch() -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let plate = make_box([0.0; 3], [30.0, 14.0, 4.0]).unwrap();
+    let notch = make_box([15.0, -1.0, -1.0], [20.0, 5.0, 6.0]).unwrap();
+    let plate = boolean(plate, notch, BooleanOp::Subtract).unwrap().unwrap();
+    let wall = make_box([0.0, 0.0, 4.0], [15.0, 4.0, 17.5]).unwrap();
+    boolean(plate, wall, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// An inside and an outside edge opposite each other at a corner of four, chamfered together
+/// (#12925): on [`wall_flush_with_a_notch`] the notch's inside corner, 4 high, and the wall's upright
+/// edge above it, 17.5 high. They were refused at every size, where two chamfers built them in
+/// either order. The one below fills a triangle of legs `d` and the one above takes the same
+/// triangle off, so together they take `d^2 / 2` over 13.5.
+#[test]
+fn an_inside_and_an_outside_edge_opposite_at_a_corner_chamfer_together() {
+    all_fixes();
+    for d in [0.5, 2.0, 3.5] {
+        for picks in [
+            [[15.0, 4.0, 2.0], [15.0, 4.0, 12.75]],
+            [[15.0, 4.0, 12.75], [15.0, 4.0, 2.0]],
+        ] {
+            let b = wall_flush_with_a_notch();
+            let before = b.volume(1e-12).unwrap();
+            let edges = picks.map(|at| edge_at(&b, at));
+            blend(&b, Blend::Chamfer, &edges, &[d; 2], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{picks:?} d {d}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{picks:?} d {d}: {}", report.text);
+            let taken = before - b.volume(1e-12).unwrap();
+            let want = d * d / 2.0 * 13.5;
+            assert!(
+                (taken - want).abs() < 1e-9,
+                "{picks:?} d {d}: taken {taken}, {want}"
+            );
+        }
+    }
+}
+
+/// On [`kinked_bar`] the two edges lean, and the first chamfer moves the second one's bevel: the
+/// two orders do not make the same part, so the two together stay refused and the bar stays as
+/// it was (#12925).
+#[test]
+fn chamfers_whose_order_shows_stay_refused_together() {
+    all_fixes();
+    for d in [0.5, 2.0] {
+        let b = kinked_bar(25.0, 30.0, 0.0);
+        let before = b.volume(1e-12).unwrap();
+        let edges = [[20.0, 0.0, 14.0], [20.0, 10.0, 0.0]].map(|at| edge_at(&b, at));
+        let got = blend(&b, Blend::Chamfer, &edges, &[d; 2], &[], Corners::Filled);
+        assert!(
+            matches!(&got, Err(Error::Unsupported(r)) if r.contains("vertex of four edges")),
+            "d {d}: {:?}",
+            got.err()
+        );
+        assert!(rel(b.volume(1e-12).unwrap(), before) < 1e-12, "d {d}");
+    }
+}
+
 /// A round of r, or a chamfer of 2, on the concave edge E between the box's side y = -25 and
 /// the block's tapered side T above it, alone (solidcore#3330). The air between them is a
 /// wedge of 180° - 52°, so a round's rails lie t = r tan 26° from E and its section is the

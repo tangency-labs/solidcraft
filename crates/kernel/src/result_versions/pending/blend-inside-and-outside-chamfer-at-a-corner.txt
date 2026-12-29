@@ -1,0 +1,1 @@
+blend: chamfers on an inside and an outside edge that run straight on into each other at a corner of four edges are built where the order of the two does not matter; they were refused together at every size (#12925)
