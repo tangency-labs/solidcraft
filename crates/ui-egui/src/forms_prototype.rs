@@ -338,12 +338,13 @@ pub(crate) fn enter(app: &mut SolveApp, id: u64) {
         app.forms_prototype.repair_offer = Some((id, error.clone()));
     }
 }
-/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude` or
-/// `form.surface`.
+/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude`,
+/// `form.revolve` or `form.surface`.
 pub(crate) fn start_source(app: &mut SolveApp, command: &str) {
     let mode = match command {
         "form.pipe" => tool_panel::Mode::Pipe,
         "form.extrude" => tool_panel::Mode::Extrude,
+        "form.revolve" => tool_panel::Mode::Revolve,
         _ => tool_panel::Mode::Surface,
     };
     let pipe = mode != tool_panel::Mode::Surface;
@@ -489,6 +490,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.surface"
             | "form.pipe"
             | "form.extrude"
+            | "form.revolve"
             | "form.blend.import"
     ) {
         app.forms_prototype.elements.clear();
@@ -1271,6 +1273,7 @@ fn oriented_triad(app: &SolveApp) -> Option<crate::gizmo::Triad> {
 pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
     app.session.forms_prototype.is_some()
         && (face_press::owns_pointer(app)
+            || tool_panel::owns_pointer(app, proj, pos)
             || surface::nearest(app, proj, pos).is_some()
             || oriented_triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, pos)))
 }

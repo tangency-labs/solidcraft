@@ -357,6 +357,7 @@ fn thread_round_trims_in_domain(
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
 use crate::offset::offset_geometry_creation::make_edges_on_analytics_exact;
+use crate::offset::screw_reach;
 use crate::offset::shell_seams::SeamReport;
 use crate::sweep::topology_sweep::store::SweepIdentities;
 use crate::topology::edge::{NotificationStores, NotifyState};
@@ -1263,16 +1264,6 @@ fn spend_steps(left: &mut usize) -> bool {
     true
 }
 
-/// `result`'s value, or `None` where the query failed: a failed witness query finds no
-/// witness. A cancellation or an unported step is passed on.
-fn witness_query<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
 /// The edges of face `f` of `b`, each its curve over its interval (an edge without a curve
 /// is left out).
 fn face_boundary(
@@ -1325,7 +1316,7 @@ fn boundary_samples(
             if !spend_steps(left) {
                 return Ok(None);
             }
-            let found = witness_query(curve_crossings(
+            let found = crate::error::ignored(curve_crossings(
                 kernel,
                 c1,
                 i1,
@@ -1358,7 +1349,7 @@ fn boundary_samples(
                 _ => None,
             }));
             for t in ts {
-                if let Some(p) = witness_query(curve.evaluate_point(kernel, t))? {
+                if let Some(p) = crate::error::ignored(curve.evaluate_point(kernel, t))? {
                     out.push(p);
                 }
             }
@@ -1395,7 +1386,8 @@ fn crossing_witness(
     // the offset face's box: past the limit from a's plane all along, or apart from a's
     // box seen along a's normal (on either axis of the plane, by more than the tolerance),
     // it has no witness
-    let Some(extent) = witness_query(face_bounding_box(kernel, built, offset_face, false))? else {
+    let Some(extent) = crate::error::ignored(face_bounding_box(kernel, built, offset_face, false))?
+    else {
         return Ok(Witness::None);
     };
     let [low, high] = extent.span_along(a.at, n);
@@ -1436,7 +1428,7 @@ fn crossing_witness(
     };
     // points of the offset face (its interior point, its vertices, the middles of its
     // edges' pieces) over a's interior
-    let interior = witness_query(face_internal_point(kernel, built, offset_face))?;
+    let interior = crate::error::ignored(face_internal_point(kernel, built, offset_face))?;
     for x in interior.into_iter().chain(on_offset) {
         if (x - a.at).dot(n).abs() >= limit {
             continue;
@@ -1449,7 +1441,7 @@ fn crossing_witness(
             return Ok(Witness::OutOfSteps);
         }
         if let Some(PointClassType::Face) =
-            witness_query(face_classify_uv(kernel, input, a.face, uv))?
+            crate::error::ignored(face_classify_uv(kernel, input, a.face, uv))?
         {
             return Ok(Witness::Found);
         }
@@ -1463,7 +1455,7 @@ fn crossing_witness(
         let Some(surface) = built.face(offset_face)?.surface.as_ref() else {
             continue;
         };
-        let Some(x) = witness_query(surface.evaluate_point(kernel, uv))? else {
+        let Some(x) = crate::error::ignored(surface.evaluate_point(kernel, uv))? else {
             continue;
         };
         if (x - p).length() >= limit {
@@ -1474,7 +1466,7 @@ fn crossing_witness(
             return Ok(Witness::OutOfSteps);
         }
         if let Some(PointClassType::Face) =
-            witness_query(face_classify_uv(kernel, built, offset_face, uv))?
+            crate::error::ignored(face_classify_uv(kernel, built, offset_face, uv))?
         {
             return Ok(Witness::Found);
         }
@@ -4907,9 +4899,11 @@ impl OffsetExecutive {
                 )? {
                     self.collapsed_faces.push(id);
                     self.eliminated_strips.insert(id, mitred.rails);
-                    for v in mitred.ends {
-                        self.known_ends.insert(v, mitred.foot);
+                    for (floor, upright) in mitred.ends {
+                        self.known_ends.insert(floor, mitred.foot);
+                        self.known_ends.insert(upright, mitred.top);
                     }
+                    self.mitre_feet.push(mitred.foot);
                     return Ok(());
                 }
             }
@@ -6090,6 +6084,24 @@ fn offset_brep_plain(
     result
 }
 
+/// (not upstream) [`seamed_faces_onto_nets`](super::p1::seamed_faces_onto_nets) with notification
+/// identities of its own, preserving `brep`'s own attributes: for a caller that keeps no
+/// notification stores.
+///
+/// # Errors
+///
+/// Those of [`seamed_faces_onto_nets`](super::p1::seamed_faces_onto_nets) and of carrying the
+/// attributes.
+pub fn seamed_faces_onto_nets_simple(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    nets: Vec<(FaceId, crate::surface::surface::Surface)>,
+) -> Result<()> {
+    crate::offset::construction::extract::with_simple_notification_stores(brep, |brep, stores| {
+        super::p1::seamed_faces_onto_nets(kernel, brep, nets, stores)
+    })
+}
+
 /// Whether [`offset_brep_simple`] by `distance`, its convex edges extended, leaves out a face of
 /// `original` whose surface has no offset there: a bend moved in by its radius or more. The
 /// sheet it makes no longer shows where that face was, so nothing built from it can bring
@@ -6322,8 +6334,7 @@ pub fn shell_brep_simple_reporting(
         return shell_trying_splits(kernel, original, options, faces);
     }
     kernel.closed_ledges.leave_out(false);
-    // (a shell with no face open is refused past the upright rounds either way)
-    if options.offset.extend_convex_edges && !faces.is_empty() {
+    if options.offset.extend_convex_edges {
         let mut seams = SeamReport::default();
         let mitred =
             with_foot_corners(kernel, original, options.offset.distance, faces, |k, b| {
@@ -7047,12 +7058,19 @@ fn run_shell_offset_closing(
         }
         // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
         // cavity is its core's
-        let clipped =
-            match crate::offset::screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?
-            {
-                Some(core) => Some(core),
-                None => super::consumed::regularize(kernel, &attributed, faces, t)?,
-            };
+        let core = screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?;
+        let clipped = if core.is_some() {
+            core
+        } else {
+            // (not upstream, solidcraft#22792) nor does the wall keep a thread on a foot, or one
+            // with a chamfered end: the cavity is that of the body with the thread's core in its
+            // place
+            let cored = screw_reach::thread_off::threads_off(kernel, &attributed, faces, t)?;
+            let (from, kept) = cored
+                .as_ref()
+                .map_or((&attributed, faces), |(b, open)| (b, open.as_slice()));
+            super::consumed::regularize(kernel, from, kept, t)?.or(cored)
+        };
         let was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
@@ -8317,6 +8335,84 @@ mod tests {
         assert!(foot_arcs(&mut k, &b, 3.5, &[]).unwrap().is_empty());
         let leaning = turned(b, &mut k);
         assert!(foot_arcs(&mut k, &leaning, 3.6, &[]).unwrap().is_empty());
+    }
+
+    /// solidcraft#33240: how the first corner of that boss (its upright's axis at 16, 15) is taken
+    /// out for a wall of 3.5. Its tube has the radius 2 + 3.5 = 5.5 about an arc of radius 5, 12 up.
+    /// The axes of its foot's cylinders cross 5 outside the axis both ways, at (11, 10), so the
+    /// mitre ends at (11, 10, 12 - 5.5). The walls' insets stand 3.5 - 3 = 0.5 past the axis, so
+    /// it starts at (16.5, 15.5, 12).
+    #[test]
+    fn a_boss_foots_corner_is_mitred_between_its_walls_and_its_floor() {
+        use crate::math::Point3;
+        use crate::offset::offset_executive::foot_corner::mitred;
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let b = boss_with_a_rounded_foot(&mut k, None);
+        let (foot, top) = (Point3::new(11.0, 10.0, 6.5), Point3::new(16.5, 15.5, 12.0));
+        let (mut found, mut first) = (0, 0);
+        for f in crate::topology::brep::p1::faces(&b, None).unwrap() {
+            let Some(m) = mitred(&k, &b, f, 3.5, &[]).unwrap() else {
+                continue;
+            };
+            found += 1;
+            if m.foot.distance(foot) > 1e-9 {
+                continue;
+            }
+            first += 1;
+            assert!(m.top.distance(top) < 1e-9, "{:?}", m.top);
+            for (floor, upright) in m.ends {
+                let [low, high] = [floor, upright].map(|v| vertex::point(&b, v).unwrap());
+                assert!((low.z - 10.0).abs() < 1e-9 && (high.z - 12.0).abs() < 1e-9);
+            }
+        }
+        assert_eq!((found, first), (4, 1));
+    }
+
+    /// solidcraft#33240: that boss shelled by 3.5, past its uprights' radius of 3, and by 5.5,
+    /// past 3 + 2, with its bottom open and with no face open. The body has 6 faces of the plate, 8
+    /// walls, 8 foot faces and a top, 23. The hollow has no upright rounds, 19: 42 faces, one fewer
+    /// where the bottom is open. Closed, the hollow is a region of its own: the outside, the wall
+    /// and the hollow. (5.5 twice is more than the plate's 10, so that wall is asked open only.)
+    #[test]
+    fn a_boss_with_a_rounded_foot_shells_past_its_uprights_closed_too() {
+        use crate::math::Point3;
+        use crate::topology::brep::p1::{faces, regions};
+        use crate::topology::brep::p2::is_manifold_solid;
+        let mut k = Kernel::default();
+        let b = boss_with_a_rounded_foot(&mut k, None);
+        let bottom = faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let at = crate::query::api_queries::face_bounding_box(&k, &b, f, true).unwrap();
+                at.max().distance(Point3::new(50.0, 40.0, 0.0)) < 0.1
+            })
+            .unwrap();
+        for (wall, open) in [(3.5, true), (3.5, false), (5.5, true)] {
+            let options = ShellOptions {
+                offset: OffsetOptions {
+                    distance: -wall,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            };
+            let opened = if open { vec![bottom] } else { Vec::new() };
+            let made = shell_brep_simple(&mut k, &b, options, &opened)
+                .unwrap_or_else(|e| panic!("wall {wall}, open {open}: {e:?}"));
+            assert!(
+                is_manifold_solid(&made).unwrap(),
+                "wall {wall}, open {open}"
+            );
+            let counts = (
+                faces(&made, None).unwrap().len(),
+                regions(&made, None).unwrap().len(),
+            );
+            let want = if open { (41, 2) } else { (42, 3) };
+            assert_eq!(counts, want, "wall {wall}, open {open}");
+        }
     }
 
     /// check-once: the fold test of a face's offset is proved once. A cylinder's side offset by
