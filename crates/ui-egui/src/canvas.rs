@@ -156,6 +156,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
                 }
                 // A thin extrude's curves extrude along their sketch's normal.
                 Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => Some(ss.plane.normal()),
+                // A contour flange is as wide as its Distance along its sketch's normal, or the
+                // other way with Other side (#41265).
+                Kind::Sheet(crate::dialogs_sheet::Sm::Flange { ty: 2, reverse, .. }) => {
+                    Some(if *reverse { -ss.plane.normal() } else { ss.plane.normal() })
+                }
                 _ => None,
             };
             (ss.plane.to_world(mid), dir)
@@ -243,6 +248,10 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::Fillet { .. } | Kind::Shell { .. } => (at, normal.map(|n| -n)),
         // A hem's handle starts on the centre line of its layer and runs to its tip (#5828).
         Kind::Sheet(crate::dialogs_sheet::Sm::Hem { .. }) => match crate::dialogs_sheet::hem_handle(app, d) {
+            Some((start, dir)) => (start, Some(dir)),
+            None => (at, normal),
+        },
+        Kind::Sheet(crate::dialogs_sheet::Sm::Jog { .. }) => match crate::dialogs_sheet::jog_handle(app, d, at) {
             Some((start, dir)) => (start, Some(dir)),
             None => (at, normal),
         },
@@ -1404,12 +1413,15 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         _ => None,
     }
     .filter(|(_, behind)| *behind > 0.0);
+    // A symmetric contour flange runs its whole Distance to each side of its sketch.
+    let whole_each_side = matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Flange { ty: 2, symmetric: true, .. }));
     let symmetric = pattern_split.is_some()
+        || whole_each_side
         || (to_span.is_none()
             && matches!(d.kind, Kind::Extrude { direction: 2, .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { direction: 1, .. })));
     let symmetric_scale = if let Some((ahead, _)) = pattern_split {
         ahead
-    } else if symmetric {
+    } else if symmetric && !whole_each_side {
         d.extra
             .get("convention")
             .cloned()

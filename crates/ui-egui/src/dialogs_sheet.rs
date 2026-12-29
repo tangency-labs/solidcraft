@@ -3278,6 +3278,55 @@ pub fn hem_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     Some((start, -end))
 }
 
+/// The face of a sheet a jog's line lies on: where it was asked for, and its unit normal out of the
+/// sheet with the sheet's thickness.
+type JogFace = (std::sync::Weak<ModelState>, Vec3, Option<(Vec3, f64)>);
+
+thread_local! {
+    static JOG_FACE: std::cell::RefCell<Option<JogFace>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The normal, out of the sheet, of the sheet metal face `at` lies on, and the sheet's thickness.
+/// Kept until the model or the point changes, as it is asked for several times in every frame.
+fn sheet_face_at(app: &SolveApp, at: Vec3) -> Option<(Vec3, f64)> {
+    let world = crate::open_meshing::session_world(&app.session);
+    let key = std::sync::Arc::downgrade(&world);
+    JOG_FACE.with(|slot| {
+        if let Some((known, point, face)) = slot.borrow().as_ref()
+            && std::sync::Weak::ptr_eq(known, &key)
+            && *point == at
+        {
+            return *face;
+        }
+        let state = app.session.model.state();
+        let face = world.bodies.iter().find_map(|b| {
+            let name = b.source_name.as_deref().unwrap_or(&b.name);
+            let thickness = state.surface_sheets.iter().find(|sheet| sheet.body == name)?.sheet.thickness;
+            let normal = (0..b.body.face_count()).find_map(|i| b.body.face_normal_at(i, at).ok().flatten())?;
+            (thickness.is_finite() && thickness > 0.0).then_some((normal, thickness))
+        });
+        *slot.borrow_mut() = Some((key, at, face));
+        face
+    })
+}
+
+/// Where a jog's handle starts and where it points (#41265), with `at` the middle of the jog line:
+/// square to the sheet, to the side the jog steps to. It starts on the face of the side that stays
+/// from which the Offset is measured, so the handle's tip lies on the face it is measured to.
+pub fn jog_handle(app: &SolveApp, d: &Dialog, at: Vec3) -> Option<(Vec3, Vec3)> {
+    let Kind::Sheet(Sm::Jog { measure, flip, .. }) = &d.kind else { return None };
+    let (normal, thickness) = sheet_face_at(app, at)?;
+    // From the line's own face, or from the sheet's other face: Outside takes the one the jog
+    // steps away from, Inside the one it steps past.
+    let from_other_face = match JOG_MEASURES.get(*measure) {
+        Some(&"inside") => *flip,
+        Some(&"faces") => false,
+        _ => !*flip,
+    };
+    let start = if from_other_face { at - normal * thickness } else { at };
+    Some((start, if *flip { -normal } else { normal }))
+}
+
 /// Bend line colours: up and down (theme tokens, legible on either theme and in every colour
 /// vision mode).
 fn bend_colors() -> (Color32, Color32) {

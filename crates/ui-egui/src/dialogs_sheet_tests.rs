@@ -2678,6 +2678,120 @@ fn an_edited_jog_from_points_follows_a_sketch_line_picked_instead() {
     assert!(c[0].1["params"].get("points").is_none(), "{}", c[0].1);
 }
 
+/// The Jog's Offset is pulled at an arrow square to the sheet on the jog line, for a new jog and in
+/// Edit Feature. Its tip lies on the face the Offset is measured to, whatever Measure and Flip
+/// say: the jogged sheet reaches exactly that far (#41265).
+#[test]
+fn a_jogs_offset_is_pulled_at_an_arrow_that_ends_on_the_jogged_face() {
+    let mut h = crate::scenario::Harness::new();
+    h.app = plate(crate::ui_kit::LayoutMode::Floating);
+    h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    let t = h.app.session.model.state().surface_sheets[0].thickness;
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": t, "name": "JogLine"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[40, 0], [40, 60]], "ids": ["jl"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    let line = Sel::SketchCurve { id: "jl".into(), sketch: Some(h.app.session.doc.features.last().unwrap().id) };
+    for flipped in [false, true] {
+        for measured in 0..JOG_MEASURES.len() {
+            h.app.session.selection = vec![line.clone()];
+            h.app.start("sheet.jog");
+            if let Kind::Sheet(Sm::Jog { offset, measure, flip, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+                *offset = "20 mm".into();
+                *measure = measured;
+                *flip = flipped;
+            } else {
+                panic!("the Jog dialog");
+            }
+            let d = h.app.dialog.clone().unwrap();
+            let (start, dir) = crate::canvas::anchor(&h.app, &d).unwrap();
+            let tip = start + dir.unwrap() * 20.0;
+            assert!((tip.x - 40.0).abs() < 1e-9 && (tip.y - 30.0).abs() < 1e-9, "on the middle of the line: {tip:?}");
+            let commands = apply_commands(&h.app, &d).unwrap();
+            run_all(&mut h.app, commands);
+            h.app.dialog = None;
+            let body = h.app.session.model.state().bodies[0].body.clone();
+            // The faces of the side that moved, square to the sheet: the tip is on one of them.
+            let on_moved = (0..body.face_count()).any(|i| {
+                let at = Vec3::new(5.0, 30.0, tip.z);
+                let far = Vec3::new(95.0, 30.0, tip.z);
+                [at, far].into_iter().any(|p| body.face_normal_at(i, p).ok().flatten().is_some_and(|n| n.z.abs() > 0.999))
+            });
+            assert!(on_moved, "flip {flipped}, {}: the tip at z = {} is on no face", JOG_MEASURES[measured], tip.z);
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+    }
+
+    h.app.session.selection = vec![line];
+    h.app.start("sheet.jog");
+    h.frames(3);
+    let offset = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Sheet(Sm::Jog { offset, .. }) => crate::length_input::eval(&h.app.session.doc, offset, ValueKind::Length).unwrap(),
+        _ => panic!("the Jog dialog"),
+    };
+    let pull = |h: &mut crate::scenario::Harness, mm: f64| {
+        let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let to = at + dir.expect("a direction to pull along") * mm;
+        h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+    };
+    pull(&mut h, 18.0);
+    let made = offset(&h);
+    assert!((made - 18.0).abs() < 0.5, "pulled to 18 mm: {made}");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(3);
+    pull(&mut h, 25.0);
+    let edited = offset(&h);
+    assert!((edited - 25.0).abs() < 0.5, "pulled to 25 mm in Edit Feature: {edited}");
+}
+
+/// A contour flange's Distance is pulled at an arrow along its sketch's normal, to the side the
+/// flange lies on: the other one with Other side, and its whole length each way with Symmetric
+/// (#41265).
+#[test]
+fn a_contour_flanges_distance_is_pulled_at_an_arrow_along_its_width() {
+    let mut h = crate::scenario::Harness::new();
+    h.app = plate(crate::ui_kit::LayoutMode::Floating);
+    h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "name": "Contour"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, -30]], "ids": ["l1", "l2"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    let sketch = h.app.session.doc.features.last().unwrap().id;
+    let lines: Vec<Sel> = ["l1", "l2"].into_iter().map(|id| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) }).collect();
+    for (other_side, both) in [(false, false), (true, false), (false, true)] {
+        h.app.session.selection = lines.clone();
+        h.app.start("sheet.flange");
+        h.frames(3);
+        if let Kind::Sheet(Sm::Flange { distance, reverse, symmetric, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+            *distance = "20 mm".into();
+            *reverse = other_side;
+            *symmetric = both;
+        } else {
+            panic!("the Flange dialog");
+        }
+        h.frames(3);
+        let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let dir = dir.expect("a direction to pull along");
+        let to = at + dir * 35.0;
+        h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+        let Kind::Sheet(Sm::Flange { distance, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Flange dialog") };
+        let pulled = crate::length_input::eval(&h.app.session.doc, distance, ValueKind::Length).unwrap();
+        assert!((pulled - 35.0).abs() < 0.7, "other side {other_side}, symmetric {both}: pulled to 35 mm: {pulled}");
+        *distance = "35 mm".into();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+        let bbox = solidcraft_engine::kernel::measure(&h.app.session.model.state().bodies.last().unwrap().body).unwrap().bbox;
+        // The sketch lies in the plane y = 0.
+        let (lo, hi) = if both { (-35.0, 35.0) } else { (0.0_f64.min(35.0 * dir.y), 0.0_f64.max(35.0 * dir.y)) };
+        assert!((bbox.min.y - lo).abs() < 1e-6 && (bbox.max.y - hi).abs() < 1e-6, "{other_side} {both}: {bbox:?} along {dir:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+}
+
 /// The hem's handle sits on the centre line of the hem layer, at the outer face of its fold, and
 /// points along the hem toward its tip (#5828): dragging it changes the Length, which is measured
 /// from the fold's outer face to the tip, so the handle's start plus Length lands on the tip.
