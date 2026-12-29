@@ -418,6 +418,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 });
             }
             let pv_tol = proto.raw_tolerance();
+            let joined_touch = proto.joined_touch();
             let pv_pos = if one_vertex {
                 proto.position()
             } else {
@@ -443,6 +444,34 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let gap = end_pt.distance(pv_pos);
             if !(gap > EFF_ZERO * (1.0 + end_pt.max_dimension())) {
                 continue;
+            }
+            if one_vertex && joined_touch && self.end_at_pole(k, brep, ed, end_param, pv_pos)? {
+                // Not upstream (solidcraft#40889): the end may be at the crossing given up, and
+                // moving its control point from there would move the last span by up to the gap,
+                // which the edge's tolerance would grow to cover. The curves are continued first
+                // where they can be, and only what is left is moved.
+                let planned =
+                    self.plan_extend_end_to_pole(k, brep, ed, at_end, pv_pos, end_pt, gap)?;
+                if let Some(planned) = planned {
+                    let interval = planned.interval;
+                    let end_param = if at_end {
+                        interval.max()
+                    } else {
+                        interval.min()
+                    };
+                    let end = ignore_soft(planned.curve_3d.evaluate_point(k, end_param))?;
+                    self.install_end_fit(
+                        brep,
+                        ed,
+                        Some(planned.curve_3d),
+                        planned.uv_curves,
+                        interval,
+                    )?;
+                    if let Some(left) = end.map(|p| p.distance(pv_pos)) {
+                        self.move_end_to_pole(k, brep, ed, at_end, pv_pos, left, pv_tol)?;
+                    }
+                    continue;
+                }
             }
             if one_vertex && self.move_end_to_pole(k, brep, ed, at_end, pv_pos, gap, pv_tol)? {
                 continue;
@@ -551,26 +580,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let Some(dom) = ignore_soft(surface.natural_uv_domain_with_nurb(k))? else {
                 return Ok(false);
             };
-            let sides =
-                ignore_soft(surface.get_singularities(k, false, false))?.map_or(0, |r| r.singular);
-            // the end on each pole side of this surface
-            let mut target = None;
-            for (bit, uv) in [
-                (SS_UMIN, Point2::new(dom.min().x, e.y)),
-                (SS_UMAX, Point2::new(dom.max().x, e.y)),
-                (SS_VMIN, Point2::new(e.x, dom.min().y)),
-                (SS_VMAX, Point2::new(e.x, dom.max().y)),
-            ] {
-                if sides & bit == 0 || target.is_some() {
-                    continue;
-                }
-                let Some(p) = ignore_soft(surface.evaluate_point(k, uv))? else {
-                    continue;
-                };
-                if p.distance(pv_pos) <= zero {
-                    target = Some((bit, uv));
-                }
-            }
+            let target = pole_at(k, surface, &dom, Point2::new(e.x, e.y), pv_pos, zero)?;
             let (pole_bit, uv) = if let Some((bit, uv)) = target {
                 on_pole = true;
                 (Some(bit), uv)
@@ -700,7 +710,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Not upstream (#27975): whether every proto-edge curve end attached to `pv` either
     /// already lies within half of `limit` (`Test #82`'s ratio limit) of `at`, or will be
     /// extended/trimmed onto `at` by [`Self::plan_extend_end_to_proto_vertex`] or
-    /// [`Self::trim_end_to_proto_vertex`]. The proto edges `without` are left out.
+    /// [`Self::trim_end_to_proto_vertex`].
+    ///
+    /// For a `touch` (solidcraft#40889) its scraps, the proto edges given, are left out, and an
+    /// end at a pole fits only if [`Self::plan_extend_end_to_pole`] continues it there:
+    /// [`Self::move_end_to_pole`] would otherwise move the end's control point by the whole gap,
+    /// which the edge's tolerance would grow to cover.
     pub(super) fn attached_ends_fit_within_limit(
         &self,
         k: &Kernel,
@@ -708,13 +723,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pv: ProtoVertexId,
         at: Point3,
         limit: f64,
-        without: &[ProtoEdgeId],
+        touch: Option<&[ProtoEdgeId]>,
     ) -> Result<bool> {
         let Some(p) = self.proto_vertex(pv) else {
             return Ok(false);
         };
         for &pe in p.proto_edges() {
-            if without.contains(&pe) {
+            if touch.is_some_and(|scraps| scraps.contains(&pe)) {
                 continue;
             }
             let Some(e) = self.proto_edge(pe) else {
@@ -745,6 +760,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     }
                     if crate::geom::tol::vertex_tol_covering_gap(gap, at) < limit {
                         continue;
+                    }
+                    if touch.is_some() && self.end_at_pole(k, brep, ed, end_param, at)? {
+                        let planned =
+                            self.plan_extend_end_to_pole(k, brep, ed, is_end, at, end_pt, gap);
+                        match planned {
+                            Ok(Some(_)) => continue,
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Ok(None) | Err(_) => return Ok(false),
+                        }
                     }
                     let can_extend = match self
                         .plan_extend_end_to_proto_vertex(k, brep, ed, is_end, at, end_pt, gap)
@@ -778,6 +802,91 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok(true)
+    }
+
+    /// Whether `at` is a pole of one of the surfaces of the edge definition's faces, beside its
+    /// UV curve there at `end_param`. A surface whose domain or curve point cannot be computed is
+    /// taken as having one there.
+    fn end_at_pole(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        end_param: f64,
+        at: Point3,
+    ) -> Result<bool> {
+        let d = self.ed_ref(ed)?;
+        let zero = EFF_ZERO * (1.0 + at.max_dimension());
+        for which in [1, 2] {
+            let surface = d
+                .src_topo(which)
+                .filter(|_| d.src_topo_type(which) == PointClassType::Face)
+                .and_then(|f| brep.face_surface(f))
+                .flatten()
+                .and_then(|s| brep.surface(s));
+            let (Some(surface), Some(uv)) = (surface, d.xsect_uv_curve(which)) else {
+                continue;
+            };
+            let end = ignore_soft(curve_of(brep, Some(uv))?.evaluate_point(k, end_param))?;
+            let dom = ignore_soft(surface.natural_uv_domain_with_nurb(k))?;
+            let (Some(e), Some(dom)) = (end, dom) else {
+                return Ok(true);
+            };
+            if pole_at(k, surface, &dom, Point2::new(e.x, e.y), at, zero)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (solidcraft#40889): [`Self::plan_extend_end_to_proto_vertex`] for a vertex at
+    /// a pole, where each UV curve's new end must also be inside its surface's domain. There a
+    /// curve that passes a hair beside the pole can cross the seam just before it, and continued
+    /// to the pole it runs on past the seam, where its end is no point of the face.
+    #[allow(clippy::too_many_arguments)] // matches `plan_extend_end_to_proto_vertex`
+    fn plan_extend_end_to_pole(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        at_end: bool,
+        pv_pos: Point3,
+        end_pt: Point3,
+        gap: f64,
+    ) -> Result<Option<PlannedExtension>> {
+        let planned =
+            self.plan_extend_end_to_proto_vertex(k, brep, ed, at_end, pv_pos, end_pt, gap)?;
+        let Some(planned) = planned else {
+            return Ok(None);
+        };
+        let end_param = if at_end {
+            planned.interval.max()
+        } else {
+            planned.interval.min()
+        };
+        let d = self.ed_ref(ed)?;
+        for (uv, which) in planned.uv_curves.iter().zip([1, 2]) {
+            let Some(uv) = uv else { continue };
+            let surface = d
+                .src_topo(which)
+                .and_then(|f| brep.face_surface(f))
+                .flatten()
+                .and_then(|s| brep.surface(s));
+            let Some(surface) = surface else {
+                return Ok(None);
+            };
+            let end = ignore_soft(uv.evaluate_point(k, end_param))?;
+            let dom = ignore_soft(surface.natural_uv_domain_with_nurb(k))?;
+            let (Some(e), Some(dom)) = (end, dom) else {
+                return Ok(None);
+            };
+            let zero = EFF_ZERO * (1.0 + dom.max_dimension());
+            let inside = |x: f64, lo: f64, hi: f64| x >= lo - zero && x <= hi + zero;
+            if !inside(e.x, dom.min().x, dom.max().x) || !inside(e.y, dom.min().y, dom.max().y) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(planned))
     }
 
     /// WR-453 (a8caccd, `SmEdgeDefinition::ExtendEndToProtoVertex`): continues the 3d
@@ -1142,6 +1251,36 @@ fn curve_with_end_point_tapered(curve: &Curve, at_end: bool, point: Vec3) -> Opt
     })
     .ok()?;
     Some(Curve::from(moved))
+}
+
+/// Not upstream: the pole side of `surface` (over `dom`) that lies within `zero` of `at`, and the
+/// parameters of `uv` moved onto that side.
+fn pole_at(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+    dom: &crate::geom::extent2d::Extent2d,
+    uv: Point2,
+    at: Point3,
+    zero: f64,
+) -> Result<Option<(u32, Point2)>> {
+    let sides = ignore_soft(surface.get_singularities(k, false, false))?.map_or(0, |r| r.singular);
+    for (bit, uv) in [
+        (SS_UMIN, Point2::new(dom.min().x, uv.y)),
+        (SS_UMAX, Point2::new(dom.max().x, uv.y)),
+        (SS_VMIN, Point2::new(uv.x, dom.min().y)),
+        (SS_VMAX, Point2::new(uv.x, dom.max().y)),
+    ] {
+        if sides & bit == 0 {
+            continue;
+        }
+        let Some(p) = ignore_soft(surface.evaluate_point(k, uv))? else {
+            continue;
+        };
+        if p.distance(at) <= zero {
+            return Ok(Some((bit, uv)));
+        }
+    }
+    Ok(None)
 }
 
 /// Not upstream (#29959): [`curve_with_end_point`] for a UV curve in [`move_end_to_pole`].

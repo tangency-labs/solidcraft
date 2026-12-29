@@ -975,6 +975,12 @@ dome's circle of radius 20 at the circle's own vertex was computed 3.8e-4 along 
 two are 1.5e-8 apart, and an edge that long was left there. It is done only where every curve that
 ends there is at the vertex already or can be carried to it within the vertex's tolerance, or is a
 scrap between the two, which goes with the crossing given up; both definitions stay otherwise.
+Where that vertex is a pole of one of the faces, a curve is continued to it first and only what is
+then left of the gap, within the edge's tolerance, is closed by moving the curve's end control point
+(`fit_edge_def_ends_to_proto_vertices`): a ball of radius 6 whose pole lies on the wall of a post of
+radius 3 has a second crossing 0.0048 along its seam, and moving the control point by that much left
+the edge 1.2e-5 off its faces, which its tolerance grew to cover.
+Where the continued curve would run past the seam beside the pole, both definitions stay.
 
 Two straight edges that cross within the coincidence rule of each other touch at one point.
 Each also crosses the two faces beside the other, a little way along itself, and the face pairs'

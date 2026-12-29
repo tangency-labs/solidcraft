@@ -4808,6 +4808,20 @@ fn ball_on_wall_inside(r: f64, h: f64, big: f64, z: f64) -> f64 {
         .sum()
 }
 
+/// A round post of radius `r` and height `h` on z = 0 about the Z axis.
+fn post_on_floor(r: f64, h: f64) -> Body {
+    let circle = [Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    }];
+    let up = [0.0, 0.0, 1.0];
+    extrude(&circle, up, h, 0.0, DraftCorner::Curvature, true).unwrap()
+}
+
 /// The cases of the r `r` post of height `h` about the z axis, extruded from a whole circle that
 /// starts 0.6131 rad past +x (as SolidCraft makes a cylinder), with the r `big` ball about
 /// (0, `y`, `big` + 1), for each of `ops` (with `true`, the ball first), that do not give a
@@ -4822,18 +4836,7 @@ fn ball_on_wall_failures(
     counts: Option<[usize; 3]>,
 ) -> Vec<String> {
     let z = big + 1.0;
-    let post = || {
-        let circle = [Curve::Arc {
-            center: [0.0; 3],
-            axis: [0.0, 0.0, 1.0],
-            reference: [1.0, 0.0, 0.0],
-            radius: r,
-            start: 0.6131,
-            end: 0.6131 + TAU,
-        }];
-        let up = [0.0, 0.0, 1.0];
-        extrude(&circle, up, h, 0.0, DraftCorner::Curvature, true).unwrap()
-    };
+    let post = || post_on_floor(r, h);
     let shared = ball_on_wall_inside(r, h, big, z);
     let (post_volume, ball_volume) = (PI * r * r * h, 4.0 / 3.0 * PI * big * big * big);
     ops.iter()
@@ -4901,11 +4904,11 @@ fn a_ball_whose_pole_lies_on_a_posts_wall_joins_it_at_every_size() {
         (5.0, 2.0, [3, 6, 5]),
         (5.0, 2.5, [4, 8, 6]),
         (5.0, 3.0, [4, 8, 6]),
-        (6.0, 1.0, [3, 6, 5]),
+        (6.0, 1.0, [3, 5, 4]),
         (6.0, 1.5, [3, 5, 4]),
         (6.0, 2.0, [3, 6, 5]),
         (6.0, 2.5, [3, 5, 4]),
-        (6.0, 3.0, [4, 9, 7]),
+        (6.0, 3.0, [4, 8, 6]),
         (8.0, 1.0, [3, 5, 4]),
         (8.0, 1.5, [3, 6, 5]),
         (8.0, 2.0, [3, 6, 5]),
@@ -4913,6 +4916,27 @@ fn a_ball_whose_pole_lies_on_a_posts_wall_joins_it_at_every_size() {
         (8.0, 3.0, [3, 5, 4]),
     ] {
         failed.extend(ball_on_wall_failures(r, 5.0, big, r, &join, Some(counts)));
+        // solidcraft#40889: the ball's seam meets the post's wall at the pole and, computed, again
+        // up to 0.005 mm along it; where that is one touch (r 1 and r 3 on r 6), the curve of the
+        // join is carried on to the pole, and no tolerance grows to cover the distance
+        if [(6.0, 1.0), (6.0, 3.0), (8.0, 1.5)].contains(&(big, r)) {
+            let (post, ball) = (
+                post_on_floor(r, 5.0),
+                make_sphere([0.0, r, big + 1.0], big).unwrap(),
+            );
+            let joined = boolean(post, ball, BooleanOp::Union).unwrap().unwrap();
+            let joined = joined.lock();
+            for e in solidcore::query::api_queries::get_edges(&joined).unwrap() {
+                for v in solidcore::query::edge::edge_vertices(&joined, e).unwrap() {
+                    let tol = solidcore::topology::vertex::tolerance(&joined, v).unwrap();
+                    if tol > 1.1e-5 {
+                        failed.push(format!(
+                            "post r {r}, ball r {big}: a vertex's tolerance is {tol}"
+                        ));
+                    }
+                }
+            }
+        }
     }
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
 }

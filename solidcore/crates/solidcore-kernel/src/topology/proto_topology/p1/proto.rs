@@ -2376,9 +2376,25 @@ pub struct ProtoVertex {
     /// attached curve end) could not be computed, so `absorbed_points` is incomplete and
     /// `resolve_proto_vertex` leaves the position where upstream puts it.
     absorbed_unbounded: bool,
+    /// Not upstream (solidcraft#40889): a second crossing of an edge that only touches a face
+    /// was given up for a vertex here.
+    joined_touch: bool,
 }
 
 impl ProtoVertex {
+    /// Not upstream (solidcraft#40889): whether a second crossing of an edge that only touches a
+    /// face was given up for a vertex here ([`ProtoVertex::set_joined_touch`]). The curves that
+    /// ended there are then continued to the vertex.
+    #[must_use]
+    pub const fn joined_touch(&self) -> bool {
+        self.joined_touch
+    }
+
+    /// Records it ([`ProtoVertex::joined_touch`]).
+    pub fn set_joined_touch(&mut self) {
+        self.joined_touch = true;
+    }
+
     /// Whether a degenerate proto edge of this proto vertex was dropped (the fork's
     /// `AbsorbedProtoEdge`, WR-306).
     #[must_use]
@@ -5183,6 +5199,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 absorbed_proto_edge: false,
                 absorbed_points: Vec::new(),
                 absorbed_unbounded: false,
+                joined_touch: false,
             },
         )
         .map(ProtoVertexId)
@@ -5219,6 +5236,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 absorbed_proto_edge: false,
                 absorbed_points: Vec::new(),
                 absorbed_unbounded: false,
+                joined_touch: false,
             },
         )
         .map(ProtoVertexId)
@@ -5929,6 +5947,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let this = self.pv_mut(pv)?;
         this.tol = max2(this.tol, o.tol);
         this.absorbed_proto_edge = this.absorbed_proto_edge || o.absorbed_proto_edge;
+        this.joined_touch = this.joined_touch || o.joined_touch;
         // Not upstream (#16637): the definitions `other` combined away are this one's
         // (covered where the position is written below).
         this.absorb(&o.absorbed_points, !o.absorbed_unbounded);

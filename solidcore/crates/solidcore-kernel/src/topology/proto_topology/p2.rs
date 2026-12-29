@@ -2466,7 +2466,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             let (keep, drop) = if which == 1 { (vd2, vd1) } else { (vd1, vd2) };
                             if self.touch_at_edge_end(k, brep, vd1, vd2)? {
                                 let moves = self.ends_move_to_touch(k, brep, pv, keep, drop)?;
-                                return Ok(if moves { which } else { 0 });
+                                if !moves {
+                                    return Ok(0);
+                                }
+                                self.pv_meta_mut(pv).ok_or(dangling("proto vertex is deleted"))?.set_joined_touch();
+                                return Ok(which);
                             }
                             let (old_pts, _) = self.absorbed_points_of(k, brep, keep);
                             let old_tol = self.vd_ref(keep).map_or(f64::NAN, |d| d.tolerance(k));
@@ -2940,7 +2944,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let ok_pos = finite_point(found.position)
                     && reach.is_finite()
                     && crate::geom::tol::vertex_tol_covering_gap(reach, found.position) < ceiling
-                    && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit, &[])?;
+                    && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit, None)?;
                 if ok_pos
                     && !self.growth_reaches_another(
                         k,
@@ -2965,7 +2969,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let pv_after = projected_pv_pos(keep_pos).unwrap_or(keep_pos);
         Ok(
             crate::geom::tol::vertex_tol_covering_gap(dist, keep_pos) < ceiling
-                && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit, &[])?,
+                && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit, None)?,
         )
     }
 
@@ -5535,7 +5539,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// end at `pv` traces to a definition there ([`Self::attached_curve_ends`]), so that the
     /// placement is made, and is at the vertex or can be carried to it within the vertex's
     /// tolerance, or belongs to a scrap of a curve between the two. No tolerance then grows to
-    /// cover the crossing given up.
+    /// cover the crossing given up: `fit_edge_def_ends_to_proto_vertices` continues the curve to
+    /// the vertex, also where that is a pole, before it moves an end there.
     ///
     /// # Errors
     ///
@@ -5579,7 +5584,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 scraps.push(pe);
             }
         }
-        self.attached_ends_fit_within_limit(k, brep, pv, at, tol, &scraps)
+        self.attached_ends_fit_within_limit(k, brep, pv, at, tol, Some(&scraps))
     }
 
     /// Whether two vertex definitions can be combined, and which to delete
