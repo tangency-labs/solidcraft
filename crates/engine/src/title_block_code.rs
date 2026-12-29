@@ -19,23 +19,29 @@ pub const LEAST_MODULE_MM: f64 = 0.33;
 /// have more outlines than a sheet can hold.
 const VANISHING_MM: f64 = 0.1;
 
+/// The records a title block's codes may count, together: half a sheet's, so that no text of any length
+/// takes the room its lines need. The largest code there is counts about 32,000, a drawing number's 400.
+pub const MOST_RECORDS: usize = solidcraft_geom::paper::MAX_RECORDS / 2;
+
 /// A code placed in a cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Code {
     /// Its dark squares, on paper.
     pub regions: Vec<Region2>,
+    /// The records those count toward a sheet's ([`solidcraft_geom::paper::MAX_RECORDS`]).
+    pub records: usize,
     /// How large one of its squares is.
     pub module_mm: f64,
     /// Where the cell's text goes: beside the code, or under it.
     pub text_box: Aabb2,
 }
 
-/// How far a code beside its text stands in from the cell's lines, in millimetres: clear of a thick one.
+/// How far a code beside its text stands in from the cell's lines, in millimetres.
 const INSET_MM: f64 = 0.35;
 
 /// Where a code can stand.
 pub struct Room {
-    /// The cell.
+    /// The cell inside its lines.
     pub cell: Aabb2,
     /// Where its value goes, under its label.
     pub value: Aabb2,
@@ -89,5 +95,6 @@ pub fn place(text: &str, room: &Room, cap_mm: f64, side: HAlign, right_to_left: 
     let dark = |x: usize, y: usize| code.get_module(x as i32, code.size() - 1 - y as i32);
     let quiet = f64::from(QUIET) * module_mm;
     let regions = grid_regions(size, size, corner + Vec2::new(quiet, quiet), module_mm, dark);
-    Ok(Some(Code { regions, module_mm, text_box }))
+    let records = regions.iter().flat_map(Region2::loops).fold(regions.len(), |n, one| n.saturating_add(1).saturating_add(one.segs.len()));
+    Ok(Some(Code { regions, records, module_mm, text_box }))
 }

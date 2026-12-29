@@ -352,6 +352,7 @@ pub fn lay(
     let mut out = Laid::default();
     let right_to_left = right_to_left(language);
     let shown_in = |name: &str| shown.iter().find(|shown| shown.name == name).map(|shown| shown.text.as_str());
+    let mut code_records_left = title_block_code::MOST_RECORDS;
     for (cell, placed) in block.cells.iter().zip(&layout.cells) {
         let mut notes = Vec::new();
         let label = cell.label.as_ref().zip(placed.label_at);
@@ -390,8 +391,15 @@ pub fn lay(
                     };
                     [at.x - before, at.x - before + width]
                 });
-                let room = Room { cell: placed.rect, value: value_box, label };
-                title_block_code::place(value, &room, text.cap_mm, text.align.on_paper(right_to_left), right_to_left)
+                let room = Room { cell: placed.inside, value: value_box, label };
+                title_block_code::place(value, &room, text.cap_mm, text.align.on_paper(right_to_left), right_to_left).and_then(|code| {
+                    let records = code.as_ref().map_or(0, |code| code.records);
+                    if records > code_records_left {
+                        return Err("the sheet has no room left for a code of so long a text".to_string());
+                    }
+                    code_records_left -= records;
+                    Ok(code)
+                })
             }
             _ => Ok(None),
         };

@@ -8,10 +8,11 @@ use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::cell::{MAX_TEXT_BYTES, PaperText};
+use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet};
 use solidcraft_geom::paper::text::{TextRun, font_in};
 use solidcraft_geom::paper::{Item, ObjectKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::title_block::CellLayout;
+use solidcraft_geom::title_block::{Cell, CellLayout};
 use solidcraft_sketch::paper_lines;
 
 use super::*;
@@ -445,7 +446,7 @@ fn a_cells_qr_code_stands_clear_of_its_text_and_follows_it() {
         assert!(reply["no_qr_code"].is_null() && s.undo.len() == undo + 1, "{reply}");
         let shown = codes(&s);
         let (low, high) = ends(&shown[other_fills..]);
-        let within = placed(&s, cell).rect;
+        let within = placed(&s, cell).inside;
         assert!(within.min.x < low.x && within.min.y < low.y && high.x < within.max.x && high.y < within.max.y, "{low:?} {high:?} {within:?}");
         assert!((high.x - low.x - (high.y - low.y)).abs() < 1e-9 && high.y - low.y > 5.0, "a square: {low:?} {high:?}");
         let (run, cap_mm) = value_caps(&s, sheet, cell).into_iter().find(|(run, _)| run.text == text).unwrap();
@@ -469,6 +470,40 @@ fn a_cells_qr_code_stands_clear_of_its_text_and_follows_it() {
         let reply = code(&mut s, "general_tolerances", true);
         assert!(reply["no_qr_code"].as_str().is_some_and(|said| said.contains(why)) && codes(&s).len() == other_fills, "{reply}");
     }
+}
+
+/// #25100: codes keep off lines of any thickness, and long texts never take the sheet past what it can
+/// hold. A 180 x 40 mm block of four cells 45 mm wide, their lines 6 mm wide: inside those a cell has 39 x 34 mm
+/// (the block's outline is as wide). A code of the longest text counts about a third of the records a sheet
+/// can have, so one stands and the others are their text alone.
+#[test]
+fn qr_codes_keep_off_wide_lines_and_leave_the_sheet_its_records() {
+    let mut block = solidcraft_geom::title_block::iso_7200_block();
+    let mut one = block.cells.iter().find(|cell| cell.name == "general_tolerances").unwrap().clone();
+    one.label = None;
+    let CellKind::Text(text) = &mut one.kind else { panic!("a text cell") };
+    text.qr_code = true;
+    (block.size_mm, block.outline_line_mm, block.cell_line_mm) = (Vec2::new(180.0, 40.0), 6.0, 6.0);
+    block.cells = (0..4u8)
+        .map(|k| Cell { name: format!("cell_{k}"), rect_mm: [f64::from(k) * 45.0 - 180.0, 0.0, f64::from(k) * 45.0 - 135.0, 40.0], ..one.clone() })
+        .collect();
+    let sheet = Sheet::standard(PaperSize::A2, Orientation::Landscape);
+    let layout = block.layout(&DrawingBorderProfile::iso().layout(&sheet).unwrap()).unwrap();
+    let laid = |text: &dyn Fn(usize) -> String| {
+        let shown: Vec<_> = (0..4).map(|k| CellText { name: format!("cell_{k}"), text: text(k), replaced: None }).collect();
+        lay(&block, &layout, &PaperFonts::new("", "en", true), &shown, "en", DateFormat::default(), false)
+    };
+    let short = laid(&|k| format!("SC-{k}"));
+    assert!(!short.notes.iter().any(|(_, note)| matches!(note, Note::NoCode(_))), "{:?}", short.notes);
+    for at in short.codes.iter().flat_map(|region| &region.outer.segs).map(|seg| seg.start()) {
+        let clear = |cell: &CellLayout| cell.inside.min.x < at.x && at.x < cell.inside.max.x && cell.inside.min.y < at.y && at.y < cell.inside.max.y;
+        assert!(layout.cells.iter().any(clear), "{at:?} is on a line");
+    }
+    let long = laid(&|k| (0..2300usize).map(|n| char::from(b'a' + ((n * n + k * 7 + n / 26) % 26) as u8)).collect());
+    let refused = long.notes.iter().filter(|(_, note)| matches!(note, Note::NoCode(why) if why.contains("no room left"))).count();
+    let fills: Vec<_> = long.codes.iter().cloned().map(|region| Item::Fill { region }).collect();
+    let group = solidcraft_geom::paper::Group { object: 1, kind: ObjectKind::TitleBlock, items: fills };
+    assert!(refused == 3 && group.records() <= title_block_code::MOST_RECORDS + 1, "{refused} refused, {} records", group.records());
 }
 
 /// A value that wraps breaks between words to its box's width, its lines running down a pitch apart
