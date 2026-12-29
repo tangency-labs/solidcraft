@@ -831,6 +831,17 @@ fn a_labelled_frame_prints_each_zones_number_and_letter_in_its_strip() {
     assert_eq!(seen, ["1", "2", "3", "4", "5", "6", "7", "8", "A", "B", "C", "D", "E", "F"]);
 }
 
+#[test]
+fn a_zone_at_a_paper_point_uses_only_labels_the_frame_prints() {
+    let mut layout = iso_layout(PaperSize::A3, Orientation::Landscape);
+    assert_eq!(layout.zone_at(Vec2::new(150.0, 150.0)).as_deref(), Some("C3"));
+    assert_eq!(layout.zone_at(Vec2::new(60.0, 287.0)).as_deref(), Some("A1"));
+    assert_eq!(layout.zone_at(Vec2::new(60.1, 287.0)).as_deref(), Some("A2"));
+    assert_eq!(layout.zone_at(Vec2::ZERO), None);
+    layout.zone_labels = false;
+    assert_eq!(layout.zone_at(Vec2::new(150.0, 150.0)), None);
+}
+
 /// ISO 5457 labels the top and right of an A4 sheet only: numbers above, letters on the right.
 #[test]
 fn a_labelled_a4_sheet_prints_its_numbers_on_top_and_its_letters_on_the_right() {
