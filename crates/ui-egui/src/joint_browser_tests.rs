@@ -2916,7 +2916,16 @@ fn a_weld_symbol_is_picked_and_dragged_in_each_of_two_tiles() {
         uncovered(&h, at, tile);
         h.step(&json!({"click": [at.x, at.y]})).unwrap();
         h.frames(2);
-        assert_eq!(h.app.tree.selected_weld, Some(id), "tile {tile}: the click selects the weld");
+        assert_eq!(
+            h.app.tree.selected_weld,
+            Some(id),
+            "tile {tile}: the click selects the weld: at {at:?} in {:?}, camera moving {}, symbol now {:?}, axis view {:?}, picked {:?}",
+            h.app.viewport.rect,
+            h.app.cam_anim.is_some(),
+            crate::model_weld_symbols::drawn_rect(id),
+            h.app.viewport.layout.as_ref().map(|layout| (layout.axis_view, layout.navigation)),
+            h.app.session.selection,
+        );
 
         h.step(&json!({"drag": [[at.x, at.y], [at.x + 30.0, at.y - 30.0]], "steps": 6})).unwrap();
         h.frames(2);

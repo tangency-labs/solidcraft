@@ -6722,6 +6722,9 @@ fn a_sketchs_values_and_glyphs_are_picked_beside_a_second_tile() {
     h.step(&json!({"click": [at.x, at.y]})).unwrap();
     h.frames(2);
     assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::SketchConstraint { id: value.clone() }], "{:?}", picked(&h));
+    // Past the double-click time: else the click above counts as the first of three, the second
+    // opens the value and the third, outside its box, accepts and closes it.
+    h.frames(40);
     h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
     h.frames(2);
     assert!(crate::dim_view::editing(), "a double-click opens the value");
