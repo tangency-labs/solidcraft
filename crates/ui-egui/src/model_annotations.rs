@@ -286,7 +286,7 @@ pub(crate) fn paint_box(
 
 /// The panel margin around a box at `scale` points per paper mm, which also counts as the box
 /// for picking: 3 points at the smallest size.
-fn pad(scale: f32) -> f32 {
+pub(crate) fn pad(scale: f32) -> f32 {
     3.0 * scale / BASE_PIXELS_PER_MM
 }
 
