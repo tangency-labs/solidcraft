@@ -872,7 +872,7 @@ impl<'de> Deserialize<'de> for TwoTangentCircleParams {
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "diameter" } else { "radius" });
         }
-        serde_path_to_error::deserialize(&value).map(TwoTangentCircleParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TwoTangentCircleParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1048,7 +1048,7 @@ impl<'de> Deserialize<'de> for ArcSlotCenterParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.contains_key("sweep")) {
             keys.remove("end");
         }
-        serde_path_to_error::deserialize(&value).map(ArcSlotCenterParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ArcSlotCenterParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1200,7 +1200,7 @@ impl<'de> Deserialize<'de> for EllipseParams {
         if let Some(keys) = value.as_object_mut() {
             keys.remove(if radius { "minor" } else { "minor_radius" });
         }
-        serde_path_to_error::deserialize(&value).map(EllipseParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(EllipseParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1866,7 +1866,7 @@ fn read_text_keys<E: serde::de::Error>(value: &Value) -> Result<TextKeys, E> {
     if given("text") && given("text_expression") {
         return Err(E::custom(whole("give `text` or `text_expression`, not both")));
     }
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// Make text in the sketch being edited: outlines that stay linked to their words and style, so a
@@ -1990,7 +1990,7 @@ impl<'de> Deserialize<'de> for EditTextParams {
                 }
                 let edits = edits
                     .iter()
-                    .map(|e| serde_path_to_error::deserialize::<_, TextEdit>(e).map_err(|e| D::Error::custom(whole(parse_issue(&e).message))))
+                    .map(|e| super::path_de::deserialize_value::<TextEdit>(e).map_err(|e| D::Error::custom(whole(parse_issue(&e).message))))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(EditTextParams { edits: Some(edits), single: None, live })
             }

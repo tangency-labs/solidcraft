@@ -1388,15 +1388,21 @@ pub(crate) fn split_apart_if_crossed(
     split_or_none(body, faces, tool, Continued::Where(Some(apart)))
 }
 
-/// [`split_counted_if_crossed`] with a face tool just as [`split_apart_if_crossed`] takes it to cut
-/// the faces `cut` of another body: for what that cut takes of `body`, a part of the other.
-pub(crate) fn split_as_cut_if_crossed(
+/// [`split_if_crossed`] of faces that are a part of `whole`'s faces `whole_faces`, just as
+/// [`split_apart_if_crossed`] cuts those: a face tool reaches as far and is continued as there, so
+/// the lines on `body` are the ones that split makes. A tool that ends inside the faces of `body`
+/// parts nothing of it: `None`, as where it misses them.
+pub(crate) fn split_as_within(
     body: &Body,
     faces: &[usize],
     tool: &SplitTool,
-    (other, cut, apart): (&Body, &[usize], &FarPoints),
-) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
-    split_or_none(body, faces, tool, Continued::AsInto { other, cut, apart })
+    (whole, whole_faces, apart): (&Body, &[usize], &FarPoints),
+) -> Result<Option<(Body, Vec<usize>)>> {
+    match split_or_none(body, faces, tool, Continued::AsInto { other: whole, cut: whole_faces, apart }) {
+        Ok(split) => Ok(split.map(|(b, map, _)| (b, map))),
+        Err(KernelError::Invalid(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// How a split takes a face tool ([`split_or_none`]).
@@ -1461,7 +1467,10 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: Con
     if faces.iter().enumerate().any(|(i, f)| faces.get(..i).is_some_and(|before| before.contains(f))) {
         return Err(invalid("a face is listed twice"));
     }
-    let reach = reach_of(body);
+    let reach = match continued {
+        Continued::AsInto { other, .. } => reach_of(other),
+        Continued::AsItIs | Continued::Where(_) => reach_of(body),
+    };
     let against = match continued {
         Continued::AsItIs => Against::AsItIs,
         Continued::Where(apart) => Against::Faces { body, faces, solid: false, apart },
