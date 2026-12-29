@@ -226,6 +226,42 @@ impl Document {
         self.remove_configuration_columns(|c| matches!(c, Column::SuppressJoint(id) if ids.contains(id)));
     }
 
+    /// Takes out what the table keeps for `inputs`, the names of feature inputs an edit took away, as deleting
+    /// their feature does: their columns, and the rules that name one. Says what went, and which cells still read
+    /// one; `None` when the table has nothing to do with them.
+    pub fn remove_configuration_inputs(&mut self, inputs: &[String]) -> Option<String> {
+        let rule_reads = |rule: &ConfigRule| rule.parameter_references().iter().any(|name| inputs.contains(name));
+        let mut went = Vec::new();
+        let mut readers = Vec::new();
+        for (i, column) in self.configs.columns.iter().enumerate() {
+            let Column::Param(target) = column else { continue };
+            let key = self.config_key(column);
+            if inputs.contains(target) {
+                went.push(format!("the column `{key}`"));
+                continue;
+            }
+            for row in &self.configs.rows {
+                let reads = match row.cells.get(i) {
+                    Some(cell) if self.text_param(target).is_none() => crate::expr::references(cell),
+                    Some(cell) if self.builds_text(cell) => crate::text_params::references(cell),
+                    _ => Vec::new(),
+                };
+                if reads.iter().any(|name| inputs.contains(name)) {
+                    readers.push(format!("`{key}` of `{}`", row.name));
+                }
+            }
+        }
+        went.extend(self.configs.rules.iter().filter(|rule| rule_reads(rule)).map(|rule| format!("the rule `{}`", rule.name)));
+        self.configs.rules.retain(|rule| !rule_reads(rule));
+        self.remove_configuration_columns(|c| matches!(c, Column::Param(name) if inputs.contains(name)));
+        let went = (!went.is_empty())
+            .then(|| format!("this edit takes an input away, so the configuration table no longer has {} (Undo brings it back)", went.join(", ")));
+        let readers = (!readers.is_empty()).then(|| {
+            format!("a cell of the configuration table still reads an input that is gone, so its row can't be activated: {}", readers.join(", "))
+        });
+        went.into_iter().chain(readers).reduce(|a, b| format!("{a}. {b}"))
+    }
+
     /// Removes the columns `gone` picks and their cells from every row.
     fn remove_configuration_columns(&mut self, gone: impl Fn(&Column) -> bool) {
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !gone(c)).collect();
@@ -537,6 +573,11 @@ impl Document {
                 _ => None,
             })
             .collect();
+        if let Some((name, _)) = changes.iter().find(|(name, _)| !next.has_parameter(name)) {
+            return Err(DocError::Invalid(format!(
+                "configuration `{row}`: the column `param:{name}` sets `{name}`, which the design has no more: delete that column"
+            )));
+        }
         next.change_params_atomic(&changes).map_err(|e| DocError::Invalid(format!("configuration `{row}`: {e}")))?;
         for (c, v) in self.configs.columns.iter().zip(&r.cells) {
             if v.len() > 4096 {

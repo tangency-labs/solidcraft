@@ -3827,10 +3827,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.doc_mut().name_feature_inputs(id);
     }
+    let table = drop_columns_of_lost_inputs(s, &f);
+    let note = |s: &Session| {
+        let note = note.or_else(|| moved_onto_its_rails(s, id, on_its_rails));
+        note.into_iter().chain(table).reduce(|a, b| format!("{a}. {b}"))
+    };
     if defer && copy_sources.is_none() {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
         s.defer_edit(id);
-        let note = note.or_else(|| moved_onto_its_rails(s, id, on_its_rails));
+        let note = note(s);
         return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
     s.refresh();
@@ -3854,7 +3859,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
-            note: note.or_else(|| moved_onto_its_rails(s, id, on_its_rails)),
+            note: note(s),
             param_warnings: Vec::new(),
         },
     )
@@ -5655,6 +5660,16 @@ fn input_names_read_model(f: &Feature) -> bool {
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => missing(references),
         _ => false,
     }
+}
+
+/// Take out of the configuration table what is about inputs feature `old` had before its edit and has no more
+/// (#43992): no row could be activated with their columns. Says what went.
+fn drop_columns_of_lost_inputs(s: &mut Session, old: &Feature) -> Option<String> {
+    let lost: Vec<String> = old.param_names.iter().filter(|name| !name.is_empty() && !s.doc.has_parameter(name)).cloned().collect();
+    if lost.is_empty() || s.doc.configs.columns.is_empty() && s.doc.configs.rules.is_empty() {
+        return None;
+    }
+    s.doc_mut().remove_configuration_inputs(&lost)
 }
 
 /// Carry names to the same inputs through a timeline edit or redefine. Empty slots need fresh names.
@@ -7686,6 +7701,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
     s.doc = trial.doc;
+    let table = drop_columns_of_lost_inputs(s, &old);
     if !shown_by_join.is_empty() {
         s.visibility.hidden_bodies.retain(|n| !shown_by_join.contains(n));
         s.refresh_display();
@@ -7737,7 +7753,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let unbuilt = rolled_back.then(|| format!("{name} is after the history marker, so it is not built: move the marker past it to build it"));
     let resized = resized.then(|| saved_radii_dropped_note(&name));
     let moved = moved_onto_its_rails(s, id, on_its_rails);
-    let note = [unbuilt, resized, moved].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
+    let note = [unbuilt, resized, moved, table].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,
         recomputed: rebuilt + s.model.last_recomputed,
