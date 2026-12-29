@@ -1171,8 +1171,8 @@ fn poll_install(app: &mut SolveApp) {
     };
     app.updater.job = None;
     // Cancel already cleared the job in the UI; ignore a late "cancelled" result so Offer returns
-    // without an error banner (#8908).
-    if matches!(&result, Err(e) if e.contains("cancelled")) {
+    // without an error banner (#8908). One that names files left behind is always shown.
+    if matches!(&result, Err(e) if e.left.is_empty() && e.contains("cancelled")) {
         app.updater.installed = None;
         return;
     }

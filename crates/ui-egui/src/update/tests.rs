@@ -143,6 +143,21 @@ fn a_failed_update_names_the_files_it_could_not_put_back() {
     assert!(!part.contains("Nothing was changed"), "{part}");
 }
 
+/// A folder's name may hold the word: a cancelled update says nothing, one that left files says which.
+#[test]
+fn an_update_that_left_files_is_no_cancelled_one() {
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    let mut kept = |why: &str, left: &[&str]| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.updater.job = Some((rx, Arc::new(install::Progress::default())));
+        tx.send(Err(install::Stopped { why: why.into(), left: left.iter().map(|f| f.to_string()).collect() })).unwrap();
+        h.frames(2);
+        h.app.updater.installed.take().is_some()
+    };
+    assert!(!kept("cancelled", &[]));
+    assert!(kept("putting the new C:\\cancelled\\solidcraft-cli.exe in place: in use", &["solidcraft-cli.exe.old → solidcraft-cli.exe"]));
+}
+
 #[test]
 fn portable_windows_layout_is_recognised() {
     let exe = PathBuf::from("/portable/solidcraft.exe");
