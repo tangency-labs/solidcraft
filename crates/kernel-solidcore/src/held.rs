@@ -82,6 +82,18 @@ impl HeldCell {
         self.walked().as_ref().ok()?.as_ref().map(|(_, n)| n)
     }
 
+    /// [`HeldCell::numbering`], for work that has no other way to number the body.
+    ///
+    /// # Errors
+    /// The kernel said it was stopped each time it was asked for the topology. That is the answer
+    /// for good, so it is no stop of the work that asks here.
+    pub(crate) fn numbering_or_why(&self) -> crate::Result<Option<&crate::topology::Numbering>> {
+        match self.walked() {
+            Ok(walked) => Ok(walked.as_ref().map(|(_, n)| n)),
+            Err(why) => Err(crate::KernelError::Invalid(format!("the kernel gives no topology of the body: it says it was stopped ({why})"))),
+        }
+    }
+
     /// What [`HeldCell::topology`] keeps. The kernel is asked under no stop ([`unstopped`]): a
     /// body numbered by its record for the work that was stopped, and by its kernel for the next,
     /// could be numbered two ways, since nothing checks that the two list a body alike. The error is

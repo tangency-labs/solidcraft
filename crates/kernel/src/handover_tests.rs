@@ -438,13 +438,19 @@ fn a_body_whose_kernel_says_it_was_stopped_is_asked_for_again() {
         let own = got.held_body().unwrap().as_any().downcast_ref::<NoRecord>().unwrap().body.clone();
         Body::held(Arc::new(NoRecord { body: Stopped::new(own, topology, model), export: no_records(), change: |_| (), written }))
     };
-    for (what, topology, model) in [("its topology", 1, 0), ("the model", 0, 1), ("both", 1, 1)] {
+    // The first ask for its topology is for the size of the body that is taken in, the next for its record.
+    for (what, topology, model) in [("its topology", 2, 0), ("the model", 0, 1), ("both", 2, 1)] {
         let got = body(topology, model);
         got.require_brep(what).unwrap_or_else(|e| panic!("{what}: {e}"));
         is_the_round(&got);
     }
-    let refused = body(0, u32::MAX).require_brep("a fillet").expect_err("stopped each time").to_string();
-    assert!(refused.contains("gives no record") && refused.contains("writing it cancelled"), "{refused}");
+    for (what, topology, model) in [("its topology", 3, 0), ("writing it", 0, u32::MAX)] {
+        let got = body(topology, model);
+        for _ in 0..2 {
+            let refused = got.require_brep("a fillet").expect_err("stopped each time").to_string();
+            assert!(refused.contains("gives no record") && refused.contains(&format!("{what} cancelled")), "{refused}");
+        }
+    }
 }
 
 /// Cancelled work may be the first to read a body's record. The work stops, and the body has its
