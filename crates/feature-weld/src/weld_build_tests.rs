@@ -19742,7 +19742,7 @@ fn a_tack_goes_on_its_piece_of_an_end_kept_as_a_revolution_w684() {
         let at = |s: f64, t: f64| [0, 1, 2].map(|i: usize| origin[i] + s * u_axis[i] + t * v_axis[i]);
         let knots = |[a, b]: [f64; 2]| vec![a, a, b, b];
         let points = u.map(|s| v.map(|t| at(s, t)).to_vec()).to_vec();
-        face.nurbs = Some(Surface::Spline { u_knots: knots(u), v_knots: knots(v), points });
+        face.nurbs = Some(Surface::Spline { u_knots: knots(u), v_knots: knots(v), points }.into());
         face.surface = Surface::PlacedRevolution {
             profile: Box::new(Line::Line { start: at(u[0], v[0]), end: at(u[1], v[0]) }),
             origin: at(u[0], v[0]),
