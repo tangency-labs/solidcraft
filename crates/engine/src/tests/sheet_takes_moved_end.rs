@@ -98,7 +98,9 @@ fn size(s: &mut Session) -> [f64; 2] {
 }
 
 /// Designs saved by SolidCraft 0.72.0 with a wrong last flange open as saved and say so; built again they
-/// are the part drawn at the length the end was cut to, from the two tests above.
+/// are the part drawn at the length the end was cut to, from the two tests above. The rounded-end file's
+/// second flange stays on the straight edge beside the round (#28979), as
+/// [`a_flange_past_a_rounded_corner_of_the_moved_end_stops_at_the_end`] does now.
 ///
 /// `flange-past-rounded-end-0.72.0.sc`: a 100 x 60 x 2.5 sheet with a flange, its end cut off at x = 98 across
 /// the bend, the corner there rounded, and a second flange that ran on to the old end at x = 100.
@@ -108,10 +110,22 @@ fn size(s: &mut Session) -> [f64; 2] {
 /// sheet.
 #[test]
 fn flanges_at_a_cut_end_saved_by_0_72_0_open_as_saved_and_are_right_when_rebuilt() {
-    for (file, saved, rebuilt) in [
-        ("flange-past-rounded-end-0.72.0.sc", 20089.749014717858, [20036.324490942938, 98.0]),
-        ("flange-on-cut-end-0.72.0.sc", 24449.297, [24695.215, 118.0]),
-    ] {
+    // Same construction as `a_flange_past_a_rounded_corner_of_the_moved_end_stops_at_the_end` with d = 2.
+    let rounded_end_want = {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[40, 0, 2.5]], "height": 15}));
+        run(&mut s, "solid.offset_face", json!({"distance": -2.0, "faces": [[100, 30, 1.25]]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[98, 60, 1.25]], "radius": 3}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[40, 60, 2.5]], "height": 15}));
+        size(&mut s)
+    };
+    for (file, saved, rebuilt) in
+        [("flange-past-rounded-end-0.72.0.sc", 20089.749014717858, rounded_end_want), ("flange-on-cut-end-0.72.0.sc", 24449.297, [24695.215, 118.0])]
+    {
         let path = format!("{}/src/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));

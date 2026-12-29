@@ -118,8 +118,10 @@ fn a_side_moved_beside_a_rounded_corner_stays_part_of_the_sheet() {
 }
 
 /// `offset-face-rounded-corner-sheet-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run
-/// --save`): that sheet with its end moved 1 mm in and the flange made after. Computed again, the
-/// end is still moved: 80 - 1 mm long, not 80.
+/// --save`): that sheet with its end moved 1 mm in and the flange made after. 0.70.0's flange ran onto
+/// the round at the top of the left edge; rebuilt, the flange stays on the straight edge (#28979) as
+/// [`a_side_moved_beside_a_rounded_corner_stays_part_of_the_sheet`] does now. The end is still moved:
+/// 80 − 1 mm long, not 80.
 #[test]
 fn a_saved_flange_after_a_side_moved_beside_a_rounded_corner_keeps_the_move() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-rounded-corner-sheet-0.70.0.sc");
@@ -128,7 +130,18 @@ fn a_saved_flange_after_a_side_moved_beside_a_rounded_corner_keeps_the_move() {
     let (_, saved) = bends(&mut s);
     run(&mut s, "timeline.compute_all", json!({}));
     let (_, rebuilt) = bends(&mut s);
-    assert!((rebuilt - saved).abs() < 1e-6 * saved, "{rebuilt}, not {saved}");
+    // Fresh build with the end moved 1 mm in: plate 79 × 50 less two R6 corners, flange 12 high on
+    // the left edge of length 44 (the top round kept for bend relief).
+    let mut fresh = Session::default();
+    run(&mut fresh, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut fresh, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut fresh, "sketch.finish", json!({}));
+    run(&mut fresh, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[80, 50, 1.25], [0, 50, 1.25]], "radius": 6}));
+    run(&mut fresh, "solid.offset_face", json!({"distance": -1.0, "faces": [[80, 12, 1.25]]}));
+    run(&mut fresh, "sheet.flange", json!({"type": "edge", "edges": [[0, 25, 2.5]], "height": 12}));
+    let (_, want) = bends(&mut fresh);
+    assert!(rebuilt < saved && (rebuilt - want).abs() < 1e-6 * want, "{rebuilt}, not {want} (saved {saved})");
     run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": "-3"}}));
     let (_, shorter) = bends(&mut s);
     let less = 2.0 * 50.0 * 2.5;

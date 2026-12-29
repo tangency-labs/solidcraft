@@ -1317,13 +1317,13 @@ impl SurfaceSheet {
     /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts.
     /// An outside round that meets the bend-start line past the edge end keeps the flange on the
     /// straight edge (#28979): extending onto the round would cut the corner down, and bend relief
-    /// is cut where the plate runs on through the round instead. A slanted straight side past the
-    /// end is still followed (see the shallow-side case). On a hole's edge, the hole's loop is
-    /// followed (see [`edge_loop`]). The outline is followed only while it runs into the panel:
-    /// where it turns along the edge or back out before the line, the end is as far along as it
-    /// got, which at an inside corner is the edge's own end (#43317). `None` at an end beside a
-    /// straight edge, where the bend starts on the edge, or where the outline doesn't cross the
-    /// line on lines and arcs.
+    /// is cut where the plate runs on through the round instead. A side wall past the round (mostly
+    /// across the edge) is treated the same. A slanted straight side past the end is still followed
+    /// (see the shallow-side case). On a hole's edge, the hole's loop is followed (see
+    /// [`edge_loop`]). The outline is followed only while it runs into the panel: where it turns
+    /// along the edge or back out before the line, the end is as far along as it got, which at an
+    /// inside corner is the edge's own end (#43317). `None` at an end beside a straight edge, where
+    /// the bend starts on the edge, or where the outline doesn't cross the line on lines and arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
@@ -1363,6 +1363,24 @@ impl SurfaceSheet {
                 _ => Vec::new(),
             }
         };
+        // How far along from `end` lands past the edge end (off the straight stretch).
+        let past_end = |along: f64, back: bool| if back { along < -1e-9 } else { along > 1e-9 };
+        // A crossing past the edge end on an outside round, or on a side wall that only steps
+        // across the edge (mostly square to it), stays on the straight edge (#28979). A slant that
+        // runs on past the end is followed.
+        let keep_on_edge = |seg: &Seg2, along: f64, back: bool| -> bool {
+            if !past_end(along, back) {
+                return false;
+            }
+            match *seg {
+                Seg2::Arc { .. } => true,
+                Seg2::Line { a: x, b: y } => {
+                    let dir = y - x;
+                    dir.dot(inward).abs() > 2.0 * dir.dot(d).abs()
+                }
+                _ => false,
+            }
+        };
         // From the end round the outline: back along the segments before the edge, or on along
         // those after it; the first crossing as walked.
         let walk = |end: Vec2, back: bool| -> Option<f64> {
@@ -1370,35 +1388,31 @@ impl SurfaceSheet {
             if matches!(at(1)?, Seg2::Line { .. }) {
                 return None;
             }
-            let along = |p: Vec2| Some((p - end).dot(d));
+            let along = |p: Vec2| (p - end).dot(d);
             let mut deepest = end;
             for m in 1..n {
-                let s = at(m)?;
-                if !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
+                let seg = at(m)?;
+                if !matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }) {
                     return None;
                 }
                 // An arc that bends out from the edge is an inside corner: the panel runs on beside
                 // the edge, and the outline would be followed round all of it to the line on its
                 // far side.
-                if matches!(s, Seg2::Arc { .. }) && depth(s.point_at(0.5)) < -1e-9 {
-                    return along(deepest);
+                if matches!(seg, Seg2::Arc { .. }) && depth(seg.point_at(0.5)) < -1e-9 {
+                    return Some(along(deepest));
                 }
-                let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
+                let hit = meets(seg).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
-                    let s = (p - end).dot(d);
-                    // An outside round past the edge end: keep the flange on the straight edge
-                    // (#28979). Extending onto the round cuts the corner down; bend relief is cut
-                    // where the plate runs on through the round instead.
-                    let past_end = if back { s < -1e-9 } else { s > 1e-9 };
-                    return Some(if past_end { 0.0 } else { s });
+                    let s = along(p);
+                    return Some(if keep_on_edge(seg, s, back) { 0.0 } else { s });
                 }
                 // However shallow its slant, a line that runs into the panel is followed to the
                 // bend's start; one that runs along the edge (to 1e-7 mm) or back out is not.
-                let to = s.point_at(if back { 0.0 } else { 1.0 });
+                let to = seg.point_at(if back { 0.0 } else { 1.0 });
                 if depth(to) <= depth(deepest) + 1e-7 {
-                    let s = (deepest - end).dot(d);
-                    let past_end = if back { s < -1e-9 } else { s > 1e-9 };
-                    return Some(if past_end { 0.0 } else { s });
+                    let s = along(deepest);
+                    // Stopped on an outside round short of the bend start: stay on the straight edge.
+                    return Some(if past_end(s, back) { 0.0 } else { s });
                 }
                 deepest = to;
             }
