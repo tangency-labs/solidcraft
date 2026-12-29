@@ -230,6 +230,9 @@ impl Walk<'_> {
     /// step from where the slope predicts, or in halves where that lies too far off the part of
     /// the surface the edge is on.
     fn advance(&self, prev: Node, t: f64, depth: u32) -> Option<Vec<Node>> {
+        if self.steps.get() == 0 {
+            return None;
+        }
         let h = t - prev.t;
         let hint = [prev.q[0] + h * prev.m[0], prev.q[1] + h * prev.m[1]];
         let reach = REACH_SHARE * self.curve.point(prev.t)?.dist(self.curve.point(t)?) + REACH_MORE;
@@ -494,7 +497,9 @@ fn jumps(periods: [Option<f64>; 2], l: &[(u32, bool)], pcs: &[Curve2]) -> R<Vec<
 fn install(periods: [Option<f64>; 2], l: &[(u32, bool)], pcs: &mut [Curve2], k: usize, again: Curve2) -> R<bool> {
     let kept = pcs.to_vec();
     let was = jumps(periods, l, pcs)?;
-    let Some(slot) = pcs.get_mut(k) else { return Ok(false) };
+    let Some(slot) = pcs.get_mut(k) else {
+        return Ok(false);
+    };
     *slot = again;
     align(periods, l, pcs, k)?;
     if jumps(periods, l, pcs)?.iter().zip(&was).any(|(now, before)| *now && !*before) {
@@ -512,13 +517,23 @@ fn install(periods: [Option<f64>; 2], l: &[(u32, bool)], pcs: &mut [Curve2], k: 
 fn valid_followed(pc: &Curve2, kernel: &solidcore::Kernel) -> bool {
     use solidcore::geom::assert_array::{AssertArray, ObjectKey};
     use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
-    use solidcore::nurbs::math::{CPoint, NOZ, NOW};
-    let Curve2::Spline { knots, points } = pc else { return false };
-    let Some(n) = points.len().checked_sub(1) else { return false };
-    let Some(m) = knots.len().checked_sub(1) else { return false };
-    let Some(degree) = m.checked_sub(n + 1) else { return false };
+    use solidcore::nurbs::math::{CPoint, NOW, NOZ};
+    let Curve2::Spline { knots, points } = pc else {
+        return false;
+    };
+    let Some(n) = points.len().checked_sub(1) else {
+        return false;
+    };
+    let Some(m) = knots.len().checked_sub(1) else {
+        return false;
+    };
+    let Some(degree) = m.checked_sub(n + 1) else {
+        return false;
+    };
     let control: Vec<_> = points.iter().map(|p| CPoint::new(p[0], p[1], NOZ, NOW)).collect();
-    let Ok(curve) = BSplineCurve::from_data(2, n, m, degree, &control, knots) else { return false };
+    let Ok(curve) = BSplineCurve::from_data(2, n, m, degree, &control, knots) else {
+        return false;
+    };
     let mut reports = AssertArray::new();
     matches!(curve.assert_valid(kernel, Some(&mut reports), true, ObjectKey(0)), Ok(true)) && reports.is_empty()
 }
@@ -666,7 +681,13 @@ mod tests {
         let curve = BCurve::Spline { knots, points: (0..=count).map(|i| [i as f64 / count as f64, 0.0, 0.0]).collect() };
         let seed = Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5, 0.4], [1.0, 0.0]] };
         let edge = EdgeB {
-            curve: curve.clone(), interval: [0.0, 1.0], vertices: [0, 1], tolerance: 0.0001, pcurve_tolerance: 0.0001, form: None, origin: None,
+            curve: curve.clone(),
+            interval: [0.0, 1.0],
+            vertices: [0, 1],
+            tolerance: 0.0001,
+            pcurve_tolerance: 0.0001,
+            form: None,
+            origin: None,
         };
         let mut pcs = vec![vec![seed]];
         assert_eq!(retrack(&surface, &[edge], &[vec![(0, true)]], &mut pcs).unwrap(), 1);
