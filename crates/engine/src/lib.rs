@@ -1942,6 +1942,9 @@ pub struct Session {
     /// Opened read-only (`doc.open {read_only}`, the "open elsewhere" notice): saving to its own
     /// file is refused; Save As to another file is how its changes are kept.
     pub read_only: bool,
+    /// `read_only` is set only because the file was read-only on disk, not because the open asked
+    /// for it: the design can be saved again once the file can ([`Session::recheck_read_only`]).
+    pub read_only_on_disk: bool,
     /// The provenance records the open file carries; a signed save appends one to them.
     pub provenance_chain: Option<solidcraft_io::ProvenanceChain>,
     /// The last provenance verification of this design, when one was asked for.
@@ -2238,6 +2241,13 @@ pub struct Session {
     /// For each join in [`Self::clipboard`], the pieces it had split off its targets as it was
     /// copied (`cmd::component_clone::split_off`).
     pub(crate) clipboard_splits: std::collections::BTreeMap<u64, Vec<(String, String)>>,
+    /// For each feature in [`Self::clipboard`] that picks faces or edges by name, the names of those
+    /// on bodies the copied features made on their own, as they were copied: a paste gives the copy
+    /// these names, pointed at the pasted features (#43004).
+    pub(crate) clipboard_names: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
+    /// The copied features that split a body the copied features made on their own: only there does a
+    /// copy's order of the pieces go by the same names as its original's.
+    pub(crate) clipboard_splits_own: std::collections::BTreeSet<u64>,
     /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
     /// renamed to since is read from the two designs (#39383).
     pub(crate) clipboard_doc: Option<Arc<Document>>,
@@ -2418,6 +2428,10 @@ pub(crate) struct Checkpoint {
     file: Option<Arc<DesignFile>>,
     /// What a batch or a tool goes back to while it runs ([`Session::held_checkpoint`]).
     held: bool,
+    /// The recovery copies to delete once what was done since stands ([`Session::discard_recovery_copy`]).
+    discards: Vec<recovery::Discard>,
+    /// A dry run's: nothing done since is to stay, though the checkpoint is only dropped.
+    dry: bool,
 }
 
 /// Which file a design belongs to and what that file holds of it: what goes with a design that
@@ -2429,6 +2443,7 @@ struct DesignFile {
     source_path: Option<String>,
     disk: Option<solidcraft_io::design_lock::FileStamp>,
     read_only: bool,
+    read_only_on_disk: bool,
     provenance_chain: Option<solidcraft_io::ProvenanceChain>,
     provenance: Option<solidcraft_io::ProvenanceReport>,
     user_named: bool,
@@ -2488,6 +2503,7 @@ impl DesignFile {
             source_path: s.source_path.clone(),
             disk: s.disk,
             read_only: s.read_only,
+            read_only_on_disk: s.read_only_on_disk,
             provenance_chain: s.provenance_chain.clone(),
             provenance: s.provenance.clone(),
             user_named: s.user_named,
@@ -2516,6 +2532,7 @@ impl DesignFile {
         s.source_path = self.source_path;
         s.disk = self.disk;
         s.read_only = self.read_only;
+        s.read_only_on_disk = self.read_only_on_disk;
         s.provenance_chain = self.provenance_chain;
         s.provenance = self.provenance;
         s.user_named = self.user_named;
@@ -3380,9 +3397,15 @@ impl Session {
 
     /// A session on `doc` evaluated as `model`, with what it hides. A design opened from before
     /// folds kept which side stays, or before a feature found its sheet by its pick, has those
-    /// settled first ([`Self::with_sheet_choices`]).
+    /// settled first ([`Self::with_sheet_choices`]), and one from before patterns kept their copies'
+    /// places stores them, before a count changes ([`Self::keep_copy_places`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
-        let (doc, model) = Self::with_sheet_choices(doc, model);
+        let (mut doc, mut model) = Self::with_sheet_choices(doc, model);
+        let places = pattern_names::places_to_keep(&doc, &model);
+        if !places.is_empty() {
+            let keep = model.pinned_prefix(&doc, &[]);
+            pattern_names::store_places(&mut doc, &mut model, places, keep);
+        }
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
         let issued_ids = doc.next_id;
@@ -3443,6 +3466,7 @@ impl Session {
             checkpoint_list: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
             read_only: false,
+            read_only_on_disk: false,
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
@@ -3533,6 +3557,8 @@ impl Session {
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
+            clipboard_names: Default::default(),
+            clipboard_splits_own: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -7012,6 +7038,8 @@ impl Session {
                 self.refresh();
                 if finished {
                     self.settle_pattern_names();
+                } else {
+                    self.keep_copy_places();
                 }
                 self.hide_split_pieces();
                 self.background_checks = background;
@@ -7787,6 +7815,8 @@ impl Session {
             internal,
             file: None,
             held,
+            discards: Vec::new(),
+            dry: false,
         });
         self.keep_last_checkpoints(|c| c.held == held && c.internal == internal);
         id
@@ -7847,6 +7877,7 @@ impl Session {
             // A kept checkpoint with no Form of its own yet was taken with the editor as it is
             // now: it gets that one, before this restore puts another in its place.
             self.remember_form_at_checkpoints();
+            self.checkpoints.iter_mut().skip(i).for_each(|c| c.discards.clear());
             self.checkpoints.get(i).cloned()
         } else {
             self.checkpoints.drain(i..).next()
@@ -7926,8 +7957,52 @@ impl Session {
 
     /// Forget checkpoint `id` without going back. Later checkpoints stay: a batch forgets the
     /// checkpoint it took before its first step, and one a step of it took outlives the batch.
-    pub fn drop_checkpoint(&mut self, id: u64) {
-        self.checkpoints.retain(|c| c.id != id);
+    /// What was done since stands with that, unless an earlier checkpoint is still held: the recovery
+    /// copies it discarded are deleted then. Returns what it says of those that are still there.
+    pub fn drop_checkpoint(&mut self, id: u64) -> Vec<String> {
+        let Some(i) = self.checkpoints.iter().position(|c| c.id == id) else { return Vec::new() };
+        let dropped = self.checkpoints.remove(i);
+        let mut discards = dropped.discards;
+        if dropped.held {
+            for later in self.checkpoints.iter_mut().skip(i).take_while(|c| !c.held) {
+                discards.append(&mut later.discards);
+            }
+        }
+        if dropped.dry {
+            return Vec::new();
+        }
+        if self.checkpoints.iter().take(i).any(|c| c.held) {
+            if let Some(before) = i.checked_sub(1).and_then(|before| self.checkpoints.get_mut(before)) {
+                before.discards.append(&mut discards);
+            }
+            return Vec::new();
+        }
+        // (Its batch's checkpoint was pushed out: whether the batch stands is not known.)
+        if !dropped.held {
+            return Vec::new();
+        }
+        discards.iter().filter_map(recovery::Discard::run).collect()
+    }
+
+    /// The checkpoint `id` is a dry run's: its client puts the design back after it is dropped.
+    pub fn dry_checkpoint(&mut self, id: u64) {
+        if let Some(checkpoint) = self.checkpoints.iter_mut().find(|c| c.id == id) {
+            checkpoint.dry = true;
+        }
+    }
+
+    /// Delete a recovery copy. While a batch or a tool holds a checkpoint it is deleted only once
+    /// that is dropped: going back would leave the work in it in no design and in no copy (#43621).
+    /// The latest checkpoint keeps it, so going back to any before this forgets it. Whether it is
+    /// deleted now.
+    pub(crate) fn discard_recovery_copy(&mut self, copy: recovery::Discard) -> Result<bool> {
+        if self.checkpoints.iter().any(|c| c.held)
+            && let Some(last) = self.checkpoints.last_mut()
+        {
+            last.discards.push(copy);
+            return Ok(false);
+        }
+        copy.remove().map(|()| true)
     }
 
     /// The file of this design, or of the design this scratch copy was taken from (read-only).
@@ -8020,6 +8095,7 @@ impl Session {
             checkpoint_list: self.checkpoint_list,
             disk: self.disk,
             read_only: self.read_only,
+            read_only_on_disk: self.read_only_on_disk,
             provenance_chain: self.provenance_chain.clone(),
             provenance: self.provenance.clone(),
             signing_allowed: false,
@@ -8119,6 +8195,8 @@ impl Session {
             clipboard_ups: self.clipboard_ups.clone(),
             clipboard_picks: self.clipboard_picks.clone(),
             clipboard_splits: self.clipboard_splits.clone(),
+            clipboard_names: self.clipboard_names.clone(),
+            clipboard_splits_own: self.clipboard_splits_own.clone(),
             clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
@@ -8328,6 +8406,7 @@ impl Session {
             checkpoint_list: self.checkpoint_list,
             disk: None,
             read_only: self.read_only,
+            read_only_on_disk: self.read_only_on_disk,
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
@@ -8423,6 +8502,8 @@ impl Session {
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
+            clipboard_names: Default::default(),
+            clipboard_splits_own: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -9510,6 +9591,13 @@ impl Session {
     pub fn preview_visible_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
         let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
         Preview::visible_world(self, &after, replies)
+    }
+
+    /// The id the next command gives the first item it makes: past the design's counter and past
+    /// every id this session gave out, which after an undo is further on. For a preview that names
+    /// an item before the command that makes it has run.
+    pub fn next_item_id(&self) -> Result<u64> {
+        Ok(self.doc.next_item_id()?.max(self.issued_ids))
     }
 
     /// The scratch copy a live preview runs on (T-4536), so each pick and typed value shows the

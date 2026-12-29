@@ -67,7 +67,7 @@ use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
 use super::step_gaps::LoopGaps;
 use super::{isolated, reach};
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
-use crate::error::Result;
+use crate::error::{ignored, Result};
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -305,7 +305,10 @@ fn passes_opening(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Op
 /// Runs `f` and hands the kernel's `doing_boolean` back as it came: a Boolean leaves it set
 /// on its error exits (`OffsetExecutive::shell_brep` in `p2.rs` hands it back for that), and a
 /// declined construction must leave the ordinary offset the kernel it would have had.
-pub(super) fn as_it_came<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Result<T> {
+pub(in crate::offset) fn as_it_came<T>(
+    k: &mut Kernel,
+    f: impl FnOnce(&mut Kernel) -> Result<T>,
+) -> Result<T> {
     let doing_boolean = k.context.doing_boolean();
     let result = f(k);
     k.context.set_doing_boolean(doing_boolean);
@@ -460,7 +463,7 @@ pub(super) fn cavity(
         united = match united {
             None => Some(made),
             Some(first) => {
-                let Some(both) = declined(as_it_came(k, |k| {
+                let Some(both) = ignored(as_it_came(k, |k| {
                     privately(k, |k| boolean_union(k, first, made))
                 }))?
                 else {
