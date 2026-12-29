@@ -39,9 +39,12 @@ fn a_boss_0_70_0_raised_from_a_leaning_hole_opens_as_saved_and_rebuilds_without_
 }
 
 /// A plug 1.1e-5 thinner than the blind hole it stands in, or 1.3e-5 thinner and leaning, joined to
-/// the block. Taken as one, the two walls give a body the check refuses, and kept apart one that
-/// touches itself in a way no record holds. The refusal names what is wrong with the two walls, not
-/// how handing the second body on failed, and the block stays as it was.
+/// the block. The two walls stay apart, so the block keeps the gap round the plug: the block less the
+/// hole, and the plug from the hole's floor at 4 up. The hole's walls are `lean` off upright, which
+/// changes its volume by less than a part in 1e12 (`lean^2 / 2`).
+///
+/// Test change: main refuses both, naming coincident edges, for it can't hold such a body. scx builds
+/// it, with the gap as thin as it was asked for.
 #[test]
 fn a_plug_a_hair_thinner_than_its_hole_is_refused_for_its_walls() {
     let turn = 1.873_384_168_375_521_f64;
@@ -60,9 +63,10 @@ fn a_plug_a_hair_thinner_than_its_hole_is_refused_for_its_walls() {
             "solid.cylinder",
             json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": radius - thinner, "height": height, "operation": "new", "body_name": "T"}),
         );
-        let before = volume(&mut s);
-        let refused = s.execute("solid.combine", &json!({"target": "A", "tools": ["T"], "operation": "join"})).unwrap_err().to_string();
-        assert!(refused.contains("Coincident Edges") && !refused.contains("export"), "{radius}: {refused}");
-        assert!((volume(&mut s) - before).abs() < 1e-9, "{radius}: the parts are as they were");
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["T"], "operation": "join"}));
+        let plug = radius - thinner;
+        let want = 8100.0 + std::f64::consts::PI * (plug * plug * (height - 4.0) - radius * radius * 5.0);
+        // the gap is 6.9e-4 mm3 at 2 and 2e-3 at 5
+        assert!((volume(&mut s) - want).abs() < 1e-6, "{radius}: {} against {want}", volume(&mut s));
     }
 }

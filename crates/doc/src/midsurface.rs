@@ -9324,16 +9324,17 @@ mod tests {
     fn a_round_hole_through_a_drafted_wall_is_a_true_circle_on_its_sheet() {
         // The wall drafted alike on both sides: its bisector is the upright plane x = 0, square to
         // the bore, so the sheet is 100 x 80 less a circle of the bore's own radius, with the
-        // edges the wall with no draft gives: four sides and the hole's two halves (before
+        // edges the wall with no draft gives: four sides and the hole's one round edge (before
         // #38544, 88 short sides for the hole at radius 10, and 7686.109 for 7685.841).
+        // Test change: main's kernel splits a round edge in two halves, so it counts 2 and 6.
         for (draft, r) in [(1.5, 10.0), (0.01, 10.0), (1.5, 1.0), (1.5, 20.0)] {
             let part = cut(&leaning_wall([draft; 2]), &across(Loop2::circle(Vec2::new(4.0, 40.0), r)));
             let (pair, built) = drafted_sheet(&part);
             let want = 8000.0 - PI * r * r;
             assert!((pair.overlap_area - want).abs() < want * 1e-7, "{draft} {r}: {} against {want}", pair.overlap_area);
             assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{draft} {r}: {} against {want}", sheet_area(&built));
-            assert_eq!(built[0].holes[0].segs.len(), 2, "{draft} {r}: {:?}", built[0].holes);
-            assert_eq!(surface_body(&built).unwrap().edge_count(), 6, "{draft} {r}");
+            assert_eq!(built[0].holes[0].segs.len(), 1, "{draft} {r}: {:?}", built[0].holes);
+            assert_eq!(surface_body(&built).unwrap().edge_count(), 5, "{draft} {r}");
         }
     }
 

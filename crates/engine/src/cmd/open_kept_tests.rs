@@ -346,7 +346,9 @@ fn a_design_saved_with_the_double_mirror_of_a_hole_says_it_came_out_differently(
 /// through it, and its Midsurface `Mid`. 0.70.0 made the sheet's hole of many short straight edges
 /// inside the circle, so it left the sheet a little too large. It opens as saved, says that Mid came
 /// out differently, and Undo shows this build's sheet: 100 x 80 less a true circle of radius 10,
-/// with the wall's four sides and the hole's two halves for edges.
+/// with the wall's four sides and the hole's round edge for edges.
+///
+/// Test change: main's kernel splits a round edge in two halves, so it counts 6 edges, not 5.
 #[test]
 fn a_drafted_midsurface_0_70_0_saved_with_a_straight_edged_hole_is_kept_and_told() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/midsurface-drafted-round-hole-0.70.0.sc");
@@ -365,7 +367,7 @@ fn a_drafted_midsurface_0_70_0_saved_with_a_straight_edged_hole_is_kept_and_told
     assert_eq!(sheet(&window).1, saved.1, "kept as saved");
     window.execute("edit.undo", &json!({})).unwrap();
     let rebuilt = sheet(&window);
-    assert!((rebuilt.0 - circle).abs() < 1e-3 && rebuilt.1 == 6, "Undo shows the true circle: {rebuilt:?}");
+    assert!((rebuilt.0 - circle).abs() < 1e-3 && rebuilt.1 == 5, "Undo shows the true circle: {rebuilt:?}");
     crate::wait_for_kept_designs();
 }
 

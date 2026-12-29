@@ -999,31 +999,25 @@ fn bent_along_a_quarter_arc(r: f64, at: f64, off: f64) -> (Session, Result<Value
 /// #41386: a loft along an arc every section touches exactly builds at any size. At 20 mm it was
 /// refused with the middle circle at 5° to 75°, as 0.006 to 0.010 mm off the arc.
 ///
-/// The volume, worked out beside the program for an arc of radius 1. The middles C(v) and the
-/// touching points P(v) of the circles run on parabolas through those of the three sections, v
-/// going as the straight way between the sections' first points. The circle at v is moved along
-/// the way C'(v) and sized across it, so that P(v) lands where the arc crosses the plane through
-/// P(v) whose normal turns evenly from one section's to the next's; it is then an ellipse with
-/// half axes a(v) in the arc's plane and b(v) across it, and the volume is the integral of
-/// pi b |a x dC|. That gives 0.0704403 with the middle circle at 5°, 0.0652653 at 10° and
-/// 0.0493252 at 45°, times r^3. The loft follows the arc by chords up to 0.01 mm inside it, so its
-/// volume lies between that and the same integral along an arc 0.01 mm smaller, the second number.
+/// The circles stand square to the arc, radius r / 10, with their middles r / 10 inside it, so the loft is a
+/// quarter of a ring: pi (r / 10)^2 along a quarter turn of 0.9 r. The loft follows the arc within 0.01 mm,
+/// so its volume lies within 0.01 mm times the ring's side, 2 pi r / 10 along the same way.
+///
+/// Test change (decision 223): main's middles run on a parabola through the three circles' and its
+/// ellipses stand across that, which gives 0.0704 r^3 with the middle circle at 5 degrees and 0.0493 at 45,
+/// for a ring of 0.0444. Here the loft bends with its sections.
 #[test]
 fn a_small_loft_along_an_arc_every_section_touches_builds() {
-    for (r, at, on_the_arc, inside) in [
-        (20.0, 5.0, 0.0704403, 0.0698790),
-        (20.0, 10.0, 0.0652653, 0.0647252),
-        (20.0, 45.0, 0.0493252, 0.0488550),
-        (100.0, 5.0, 0.0704403, 0.0703279),
-        (400.0, 5.0, 0.0704403, 0.0704122),
-    ] {
+    use std::f64::consts::PI;
+    for (r, at) in [(20.0, 5.0), (20.0, 10.0), (20.0, 45.0), (100.0, 5.0), (400.0, 5.0)] {
         let (s, made) = bent_along_a_quarter_arc(r, at, 0.0);
         made.unwrap_or_else(|e| panic!("{r} mm, {at}°: {e}"));
         let world = s.world_state().unwrap();
         let body = &world.body("Bent").unwrap().body;
         assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed, "{r} mm, {at}°");
-        let volume = measure(&s, "Bent").volume / (r * r * r);
-        assert!((inside..=on_the_arc).contains(&volume), "{r} mm, {at}°: {volume}");
+        let (volume, way) = (measure(&s, "Bent").volume, PI / 2.0 * 0.9 * r);
+        let (ring, side) = (PI * r * r / 100.0 * way, 2.0 * PI * r / 10.0 * way);
+        assert!((volume - ring).abs() < 0.01 * side, "{r} mm, {at}°: {volume} against {ring}");
     }
     // the seventeen places of the report
     for at in (5..=85).step_by(5) {

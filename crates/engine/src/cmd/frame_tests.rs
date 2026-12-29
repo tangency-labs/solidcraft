@@ -14097,8 +14097,14 @@ fn a_spline_section_frame_saved_by_0_66_0_keeps_a_face_per_segment() {
     run(&mut s, "frame.member", json!({"sketch": "Path", "profile_sketch": "Section"}));
     let made = faces_and_volumes(&s);
     let [(_, made_volume, made_faces)] = made.as_slice() else { panic!("one member: {made:?}") };
-    // Measured on the display mesh, which follows one smooth wall otherwise than a face per segment.
-    assert!(rel(*made_volume, *volume) < 1e-3, "{made_volume} vs {volume}");
+    // Test change: main compares the display meshes within 1e-3. Here one smooth wall is drawn finer than a
+    // face per segment, 0.27 % apart, both inside the section; so the bodies themselves are measured, to 1e-6.
+    let exact = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+    let mut opened = Session::default();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/frame-spline-section-0.66.0.sc");
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (made, saved) = (exact(&s), exact(&opened));
+    assert!(rel(made, saved) < 1e-6 && *made_volume < made && *volume < saved, "{made} vs {saved}");
     assert!(made_faces.len() < faces.len(), "made now: {made_faces:?}; saved: {faces:?}");
 }
 

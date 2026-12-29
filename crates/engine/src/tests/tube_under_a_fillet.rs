@@ -1650,59 +1650,65 @@ fn blended_step_by_hand(past: f64, r: f64, straight: bool) -> (f64, f64) {
     (part + 30.0 * (before + over) - hole, ((deep + foot) * (deep + foot) + high * high).sqrt())
 }
 
-/// A fillet or chamfer at the foot of a low step that runs past the end of the flat wall is refused
-/// where a hole in the wall is in its way. The refusal says so, for every kind, and names no size: the
-/// chamfer once said the largest that fits is 3.399 mm, the largest under the hole, though 4.995 mm
-/// builds (#42428). What it says to do is done here: the blend first and the hole after it builds.
+/// A fillet or chamfer at the foot of a low step that runs past the end of the flat wall rolls on over
+/// a hole in the wall and leaves it open: the hole first or the blend first is the same part (#42428).
+///
+/// Test change (decision 222): main refuses the blend where the hole is there first, and says to make the
+/// hole after it. Here both build. The fillet's volume is [`blended_step_by_hand`]'s. The chamfer of 5.5
+/// has its size along both faces (decision 99): [`rolled_chamfer_section`] times 30, less the hole's
+/// column out to the straight line from 5.5 out on the plate to the top round.
 #[test]
 fn a_blend_a_hole_in_a_low_wall_stops_says_to_make_the_hole_after_it() {
-    let chamfer = |more: serde_json::Value| {
-        let mut p = json!({"edges": [[5, 0, 0]], "distance": 5.5});
-        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        ("solid.chamfer", p)
-    };
+    let chamfer = |distance2: f64| ("solid.chamfer", json!({"edges": [[5, 0, 0]], "distance": 5.5, "distance2": distance2}));
     let fillet = |kind: &str, size: f64| ("solid.fillet", json!({"edges": [[5, 0, 0]], "radius": size, "type": kind}));
-    // the chord fillet as wide as the ball of 5.5 mm is from contact to contact
-    let (_, chord) = blended_step_by_hand(0.0, 5.5, false);
-    // whether the section is straight, where it is known by hand
-    for (past, what, blend, straight) in [
-        (0.0, "chamfer", chamfer(json!({})), Some(true)),
-        (3.0, "chamfer", chamfer(json!({})), Some(true)),
-        (0.0, "chamfer", chamfer(json!({"distance2": 5.4})), None),
-        (0.0, "fillet", fillet("curvature", 5.5), None),
-        (0.0, "fillet", fillet("chord", chord), Some(false)),
-        (3.0, "fillet", fillet("constant", 5.5), Some(false)),
-        (3.0, "fillet", fillet("chord", chord), Some(false)),
-    ] {
-        let refused = built(&[step_with_a_flat_wall(past, true), vec![blend.clone()]].concat()).unwrap_err().to_string();
-        assert!(refused.contains("the hole at (17.000, 0.000, 3.000) is in the way"), "{past} {blend:?}: {refused}");
-        assert!(refused.contains(&format!("make the hole after the {what}")), "{past} {blend:?}: {refused}");
-        for size in ["that fits", "it builds at", "limits the"] {
-            assert!(!refused.contains(size), "{past} {blend:?}: {refused}");
-        }
-        let after = built(&[step_with_a_flat_wall(past, false), vec![blend.clone(), through_the_wall()]].concat())
-            .unwrap_or_else(|e| panic!("{past} {blend:?}: {e}"));
-        if let Some(straight) = straight {
-            let (right, _) = blended_step_by_hand(past, 5.5, straight);
-            assert!((after - right).abs() < 1e-3, "{past} {blend:?}: {after} against {right}");
-        }
-    }
-    // so for a hole that widens to its mouth
-    let widened = (
-        "solid.cone",
-        json!({"radius": 0.8, "top_radius": 0.4, "height": 0.4, "base": [17, 0, 3], "axis": [0, 1, 0], "operation": "cut", "targets": ["B"]}),
-    );
-    let refused = built(&[step_with_a_flat_wall(0.0, true), vec![widened, chamfer(json!({}))]].concat()).unwrap_err().to_string();
-    assert!(refused.contains("the hole at (17.000, 0.000, 3.000) is in the way"), "{refused}");
-    // and for two holes, which it counts
+    let (ball, chord) = blended_step_by_hand(0.0, 5.5, false);
+    // the line ends 0.5 along the round of 3 above the wall's flat 5; the hole's column to it is the hole's
+    // area times how far out the line is at the hole's middle, for it is straight
+    let (back, high) = (3.0 - 3.0 * (0.5_f64 / 3.0).det_cos(), 5.0 + 3.0 * (0.5_f64 / 3.0).det_sin());
+    let out = 5.5 - 3.0 / high * (5.5 + back);
+    let bare = 9000.0 + 30.0 * (128.0 - 9.0 * (1.0 - PI / 4.0)) - PI * 0.16 * 16.0;
+    let straight = bare + 30.0 * rolled_chamfer_section(5.5) - PI * 0.16 * out;
     let second =
         ("solid.cylinder", json!({"radius": 0.4, "height": 40, "base": [9, -13, 3], "axis": [0, 1, 0], "operation": "cut", "targets": ["B"]}));
-    let refused = built(&[step_with_a_flat_wall(0.0, true), vec![second, chamfer(json!({}))]].concat()).unwrap_err().to_string();
-    assert!(refused.contains("builds without the 2 holes near its edge") && refused.contains("make them after the chamfer"), "{refused}");
-    // under the end of the flat wall the chamfer is built over the hole, at a size the old words ruled out
-    let mut under = chamfer(json!({}));
-    under.1["distance"] = json!(4.995);
-    built(&[step_with_a_flat_wall(0.0, true), vec![under]].concat()).unwrap();
+    for (blend, right) in [
+        (chamfer(5.5), Some(straight)),
+        (chamfer(5.4), None),
+        (fillet("constant", 5.5), Some(ball)),
+        (fillet("curvature", 5.5), None),
+        (fillet("chord", chord), Some(ball)),
+    ] {
+        let made = |steps: &[(&'static str, serde_json::Value)]| {
+            built(&[step_with_a_flat_wall(0.0, false), steps.to_vec()].concat()).unwrap_or_else(|e| panic!("{blend:?}: {e}"))
+        };
+        let (before, after) = (made(&[through_the_wall(), blend.clone()]), made(&[blend.clone(), through_the_wall()]));
+        assert!((before - after).abs() < 1e-6, "{blend:?}: the hole first {before}, after {after}");
+        if let Some(right) = right {
+            assert!((before - right).abs() < 1e-3, "{blend:?}: {before} against {right}");
+        }
+        let (before, after) =
+            (made(&[through_the_wall(), second.clone(), blend.clone()]), made(&[blend.clone(), through_the_wall(), second.clone()]));
+        assert!((before - after).abs() < 1e-6, "{blend:?}: two holes first {before}, after {after}");
+    }
+}
+
+/// The same on a step that runs past its plate at both ends: refused, and told to make the hole after it,
+/// which builds (#42428).
+#[test]
+fn a_blend_a_hole_stops_on_a_step_past_its_plate_says_to_make_the_hole_after_it() {
+    let (_, chord) = blended_step_by_hand(0.0, 5.5, false);
+    for (what, blend, straight) in [
+        ("chamfer", ("solid.chamfer", json!({"edges": [[5, 0, 0]], "distance": 5.5})), true),
+        ("fillet", ("solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 5.5, "type": "constant"})), false),
+        ("fillet", ("solid.fillet", json!({"edges": [[5, 0, 0]], "radius": chord, "type": "chord"})), false),
+    ] {
+        let refused = built(&[step_with_a_flat_wall(3.0, true), vec![blend.clone()]].concat()).unwrap_err().to_string();
+        assert!(refused.contains("the hole at (17.000, 0.000, 3.000) is in the way"), "{blend:?}: {refused}");
+        assert!(refused.contains(&format!("make the hole after the {what}")), "{blend:?}: {refused}");
+        let after = built(&[step_with_a_flat_wall(3.0, false), vec![blend.clone(), through_the_wall()]].concat())
+            .unwrap_or_else(|e| panic!("{blend:?}: {e}"));
+        let (right, _) = blended_step_by_hand(3.0, 5.5, straight);
+        assert!((after - right).abs() < 1e-3, "{blend:?}: {after} against {right}");
+    }
 }
 
 /// Where no hole is in the way of such a blend, its refusal is the one it was: a pin on the plate is no

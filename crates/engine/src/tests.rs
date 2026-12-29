@@ -19789,8 +19789,10 @@ fn two_spline_edges_cut_short_by_a_wide_notch_are_rounded() {
 /// #32866's second point: a round the kernel refuses as larger than its faces allow without
 /// finding a size that fits said only "the fillet is larger than the faces beside its edges
 /// allow", the kernel's reason and the place it noted dropped on the way. It now says both, as a
-/// refusal with a size does. Two such refusals, both of rounds the kernel does not build yet
+/// refusal with a size does. Two such refusals were of rounds main's kernel does not build yet
 /// (#22150, #29651): a fix that builds one replaces its check here with the round's volume.
+///
+/// Test change: scx builds both, so each check is the round's volume, as main's note above asks.
 #[test]
 fn a_round_refused_with_no_size_that_fits_says_why_and_where() {
     // #22150: a block with a step at its back, the step's crease rounded 5 (the knuckle) and the
@@ -19806,11 +19808,15 @@ fn a_round_refused_with_no_size_that_fits_says_why_and_where() {
     run(&mut s, "sketch.line", json!({"points": [[26, -4], [36, -4], [36, 2]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 100, "direction": "symmetric", "operation": "cut"}));
-    let e = s.execute("solid.fillet", &json!({"edges": [[40, 25, 6]], "radius": 2})).unwrap_err().to_string();
-    let said = "the fillet is larger than the faces beside its edges allow, at (40.000, 25.000, 5.000): the blend's contact line runs past \
-                the end of its end face's edge, where the end face runs on smoothly into the next face, and an end across both faces is not \
-                built yet";
-    assert!(e.contains(said), "{e}");
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 25, 6]], "radius": 2}));
+    // The round takes (1 - pi/4) 2^2 along the way of its centroid, `inside` from the edge both ways: 22 on
+    // the top, a quarter turn of 3 - inside, 2 down, a quarter turn of 5 + inside, and 8/3 on the step
+    // to the slanted cut (z = -4 + 0.6 (y - 26)), which is inside / 0.6 nearer that deep under it.
+    let pi = std::f64::consts::PI;
+    let inside = 2.0 * (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
+    let taken = (4.0 - pi) * (22.0 + pi / 2.0 * 8.0 + 2.0 + 8.0 / 3.0 - inside / 0.6);
+    assert!((before - volume(&mut s) - taken).abs() < 1e-4, "{} against {taken}", before - volume(&mut s));
     // #29651: a 4.8 mm square slot cut down into a block's back edge, its three top edges rounded
     // with a variable radius of 0.28 at both ends. The round's contact line on the top beside the
     // slot's front edge (y = 17.6 - 0.28) reaches the slot's side (x = -2.4), where the top face
@@ -19819,10 +19825,14 @@ fn a_round_refused_with_no_size_that_fits_says_why_and_where() {
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
     run(&mut s, "solid.box", json!({"length": 4.8, "width": 4.8, "height": 12.5, "corner": [-2.4, 17.6, 12.5], "operation": "cut"}));
     let round = json!({"edges": [[0, 17.6, 25], [-2.4, 18.8, 25], [2.4, 18.8, 25]], "radius": 0.28, "type": "variable", "radius2": 0.28, "start": [-2.4, 20, 25]});
-    let e = s.execute("solid.fillet", &round).unwrap_err().to_string();
-    let said = "the variable fillet is larger than the faces beside its edges allow, at (-2.400, 17.320, 25.000): the blend's band runs \
-                off its face, which comes to a point at the vertex (a side edge leaves it along the blended edge)";
-    assert!(e.contains(said), "{e}");
+    run(&mut s, "solid.fillet", round);
+    // The section (1 - pi/4) r^2 along the slot's three edges, 4.8 and twice 2.4, and round each of its two
+    // upright corners the ball's turn of 90 degrees about the corner: pi/4 times the integral over the
+    // height of the round's width squared, (5/3 - pi/2) r^3.
+    let r = 0.28_f64;
+    let taken = (1.0 - pi / 4.0) * r * r * 9.6 + pi / 2.0 * (5.0 / 3.0 - pi / 2.0) * r * r * r;
+    let want = 60.0 * 40.0 * 25.0 - 4.8 * 2.4 * 12.5 - taken;
+    assert!((volume(&mut s) - want).abs() < 1e-4, "{} against {want}", volume(&mut s));
 }
 
 /// #14965: a rectangular frame with a 0.75 mm wall, 4.5 mm tall (a sketch of two nested
