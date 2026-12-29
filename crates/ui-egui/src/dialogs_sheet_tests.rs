@@ -2680,20 +2680,24 @@ fn an_edited_jog_from_points_follows_a_sketch_line_picked_instead() {
 
 /// The Jog's Offset is pulled at an arrow square to the sheet on the jog line, for a new jog and in
 /// Edit Feature. Its tip lies on the face the Offset is measured to, whatever Measure and Flip
-/// say: the jogged sheet reaches exactly that far (#41265).
+/// say and on whichever face of the sheet the line is: the jogged sheet reaches exactly that far
+/// (#41265).
 #[test]
 fn a_jogs_offset_is_pulled_at_an_arrow_that_ends_on_the_jogged_face() {
     let mut h = crate::scenario::Harness::new();
     *h.app = plate(crate::ui_kit::LayoutMode::Floating);
     h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
     let t = h.app.session.model.state().surface_sheets[0].thickness;
-    h.app.run("sketch.create", json!({"plane": "XY", "offset": t, "name": "JogLine"})).unwrap();
-    h.app.run("sketch.line", json!({"points": [[40, 0], [40, 60]], "ids": ["jl"]})).unwrap();
-    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut line_at = |z: f64, name: &str| {
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": z, "name": name})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[40, 0], [40, 60]], "ids": ["jl"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        Sel::SketchCurve { id: "jl".into(), sketch: Some(h.app.session.doc.features.last().unwrap().id) }
+    };
+    let (below, line) = (line_at(0.0, "JogLineBelow"), line_at(t, "JogLine"));
     h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
-    let line = Sel::SketchCurve { id: "jl".into(), sketch: Some(h.app.session.doc.features.last().unwrap().id) };
-    for flipped in [false, true] {
+    for (flipped, (line, out)) in [false, true].into_iter().flat_map(|f| [(&line, 1.0), (&below, -1.0)].map(|l| (f, l))) {
         for (measured, name) in JOG_MEASURES.into_iter().enumerate() {
             h.app.session.selection = vec![line.clone()];
             h.app.start("sheet.jog");
@@ -2706,17 +2710,24 @@ fn a_jogs_offset_is_pulled_at_an_arrow_that_ends_on_the_jogged_face() {
             }
             let d = h.app.dialog.clone().unwrap();
             let (start, dir) = crate::canvas::anchor(&h.app, &d).unwrap();
-            let tip = start + dir.unwrap() * 20.0;
+            let dir = dir.unwrap();
+            let tip = start + dir * 20.0;
             assert!((tip.x - 40.0).abs() < 1e-9 && (tip.y - 30.0).abs() < 1e-9, "on the middle of the line: {tip:?}");
             let commands = apply_commands(&h.app, &d).unwrap();
             run_all(&mut h.app, commands);
             h.app.dialog = None;
             let body = h.app.session.model.state().bodies[0].body.clone();
-            // A flat face of the side that moved lies at the tip's height.
+            // The face of the side that moved the Offset is measured to: the one ahead, the one
+            // behind, or the one the line is on.
+            let faces_z = match name {
+                "outside" => dir.z,
+                "inside" => -dir.z,
+                _ => out,
+            };
             let on_moved = body.faces(1e-3).unwrap().iter().any(|f| {
-                (f.centroid.z - tip.z).abs() < 1e-6 && body.face_normal_at(f.index, f.centroid).ok().flatten().is_some_and(|n| n.z.abs() > 0.999)
+                (f.centroid.z - tip.z).abs() < 1e-6 && body.face_normal_at(f.index, f.centroid).ok().flatten().is_some_and(|n| n.z * faces_z > 0.999)
             });
-            assert!(on_moved, "flip {flipped}, {name}: the tip at z = {} is on no face", tip.z);
+            assert!(on_moved, "flip {flipped}, {name}, line facing {out}: the tip at z = {} is on no face", tip.z);
             h.app.run("edit.undo", json!({})).unwrap();
         }
     }

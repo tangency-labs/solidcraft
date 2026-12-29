@@ -3963,6 +3963,27 @@ impl SurfaceSheet {
         runs.max_by(f64::total_cmp)
     }
 
+    /// Whether the flat face through `p` with the unit normal `n` out of the sheet is the sheet's
+    /// top, the one folds and jogs rise from unless they are flipped, or its other face. `None`
+    /// where no flat panel has a face there.
+    pub fn is_top_face(&self, p: Vec3, n: Vec3) -> Option<bool> {
+        let t = self.sheet.thickness;
+        let places = self.folded_places().ok()?;
+        self.sheet.panels.iter().zip(&places).find_map(|(panel, place)| {
+            let (Surface::Plane, Some(place)) = (&panel.surface, place) else { return None };
+            let back = place.inverse();
+            let (z, out) = (back.point(p).z, back.point(p + n).z);
+            // The panel's material lies from its surface, the top at 0, up to `t`.
+            if z.abs() < 1e-4 && (out + 1.0).abs() < 1e-4 {
+                Some(true)
+            } else if (z - t).abs() < 1e-4 && (out - t - 1.0).abs() < 1e-4 {
+                Some(false)
+            } else {
+                None
+            }
+        })
+    }
+
     /// The place of the flat panel whose material holds `p` (a point on or in the folded sheet),
     /// for [`Self::flat`]: where that panel lies, so an unfold keeps it where it is. `None` where
     /// no flat panel the maker placed holds it.
