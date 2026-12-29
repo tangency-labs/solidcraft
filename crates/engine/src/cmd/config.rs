@@ -682,6 +682,14 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                 }
+                // A saved clash check names the row each finding was made in.
+                let review = &mut s.doc_mut().assembly.clash_review;
+                let found = review.findings.iter_mut().map(|f| &mut f.configuration);
+                for saved in review.check.iter_mut().map(|c| &mut c.configuration).chain(found) {
+                    if saved.as_deref() == Some(old_name.as_str()) {
+                        *saved = Some(new_name.clone());
+                    }
+                }
             }
         }
         None => {
@@ -1770,6 +1778,30 @@ mod tests {
         run(&mut s, "parameters.change", json!({"name": "extra", "expression": "6 mm"}));
         let res = run(&mut s, "config.update_from_design", json!({}));
         assert_eq!(res["not_captured"], json!(["param:extra"]), "{res}");
+    }
+
+    /// A saved clash check names the row it was made in, so a rename takes the check with it: a
+    /// clash fixed afterwards is still reported fixed.
+    #[test]
+    fn renaming_a_row_keeps_its_saved_clash_findings() {
+        let mut s = Session::default();
+        for (name, x) in [("Plate", 0), ("Clash", 5)] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"body_name": name, "length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body"}),
+            );
+        }
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["w"]}));
+        run(&mut s, "assembly.clash_review.save_check", json!({"clearance": 0.5}));
+        run(&mut s, "config.row", json!({"name": "Default", "rename": "Base"}));
+        let saved = &s.doc.assembly.clash_review;
+        assert_eq!(saved.check.as_ref().and_then(|c| c.configuration.as_deref()), Some("Base"));
+        assert!(saved.findings.iter().all(|f| f.configuration.as_deref() == Some("Base")), "{saved:?}");
+        run(&mut s, "solid.move", json!({"bodies": ["Clash"], "translate": [40, 0, 0]}));
+        let r = run(&mut s, "inspect.clearance", json!({"clearance": 0.5, "review": true}));
+        assert_eq!(r["review"]["counts"]["fixed"], 1, "{r}");
     }
 
     #[test]
