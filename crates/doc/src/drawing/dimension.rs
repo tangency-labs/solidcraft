@@ -1374,6 +1374,16 @@ pub enum EdgePick {
     Index { body: String, index: usize },
 }
 
+impl EdgePick {
+    /// The point picked, in the design's frame.
+    fn point(&self) -> Option<Vec3> {
+        match self {
+            EdgePick::Point(p) => Some(*p),
+            EdgePick::Index { .. } => None,
+        }
+    }
+}
+
 /// How a command names a line for a virtual sharp intersection: a straight edge (or round edge
 /// seen edge-on) or the axis of a cylinder or cone face, each with its own occurrence path.
 #[derive(Clone, Debug, PartialEq)]
@@ -1417,7 +1427,7 @@ impl Document {
     pub fn edge_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelEdge> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+        let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
         Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
     }
 
@@ -1447,7 +1457,7 @@ impl Document {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-        let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+        let name = picker.face_name(b, face, pick);
         let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
         Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
     }
@@ -1628,7 +1638,7 @@ impl Document {
     /// draws it: the test `radial` reads it by ([`Lookup::whole_arc`]), one for the engine and the
     /// drawing UI alike.
     fn round_in_view(&self, model: &Model, picker: &Picker<'_>, body: usize, edge: usize, path: &[u64], basis: &Plane) -> bool {
-        let Ok((name, feature, names)) = picker.names(body, &[edge]) else { return false };
+        let Ok((name, feature, names)) = picker.names(body, &[(edge, None)]) else { return false };
         names.into_iter().next().is_some_and(|name_of_edge| {
             let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
             Lookup::new(self, model).whole_arc(&edge, basis).is_ok()
@@ -1649,7 +1659,7 @@ impl Document {
     fn extreme_of(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Result<BodyPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge])?;
+        let (body, origin_feature, edges) = picker.names(body, &[(edge, pick.point())])?;
         Ok(BodyPoint {
             body,
             origin_feature,
@@ -1858,7 +1868,9 @@ impl Document {
     /// are, and says so when `body` is the name of a feature rather than of a body.
     fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
         if bodies.iter().any(|b| b.name == body) {
-            return DocError::Invalid(format!("body `{body}` is a mesh body, which has no exact faces to measure"));
+            return DocError::Invalid(format!(
+                "body `{body}` is a mesh body, which has no exact faces to measure; use Convert Mesh to make it a solid first"
+            ));
         }
         const SHOWN: usize = 8;
         let mut names: Vec<String> = bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| format!("`{}`", b.name)).collect();
@@ -2234,12 +2246,13 @@ impl Document {
     /// kernel finds the face in, out of the material, and the middle its area's centroid, never its
     /// mesh. What a tolerance zone is described on (#36626). A blend or a revolution the kernel finds
     /// flat is flat too. `None` for a face that isn't; an error says why it isn't found as one face.
+    /// [`FlatFace::exact`] says whether it is surely the face the name was given to.
     pub fn flat_face(&self, model: &Model, face: &ModelFace) -> std::result::Result<Option<FlatFace>, Status> {
         let mut lookup = Lookup::new(self, model);
         let (body, own_place) = lookup.body(&face.body, face.origin_feature, &face.path)?;
         let state = Arc::clone(&lookup.state);
         let b = state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let (found, _) = faces_named(b, &face.name);
+        let (found, exact) = faces_named(b, &face.name);
         let index = match *found.as_slice() {
             [index] => index,
             [] => return Err(lookup.lost_face(body, &face.name)),
@@ -2266,7 +2279,9 @@ impl Document {
         Ok(Some(FlatFace {
             middle: apply_point(&frame, plane.to_world(plane.to_local(centroid))),
             normal: apply_vector(&frame, plane.normal()),
+            exact,
             part: (body, face.path.clone(), index),
+            own: (plane, frame),
         }))
     }
 
@@ -2328,7 +2343,7 @@ impl Document {
                         "edge {edge} of `{body_name}` isn't straight or circular: give a straight edge or a cylinder or cone axis"
                     )));
                 }
-                let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+                let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
                 let name = names.drain(..).next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
                 Ok(ModelLine::Edge(ModelEdge { body, origin_feature, name, path: path.clone() }))
             }
@@ -2343,7 +2358,7 @@ impl Document {
                         b.name
                     )));
                 }
-                let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+                let name = picker.face_name(b, face, pick);
                 let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
                 Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
             }
@@ -2412,7 +2427,7 @@ impl Document {
                     return Ok(crossing);
                 }
                 match picker.corner_among(*p, found)? {
-                    Some(corner) => corner,
+                    Some((body, edges)) => (body, edges.into_iter().map(|e| (e, Some(*p))).collect()),
                     // No corner of the model: on a section, where an edge crosses its cut.
                     None => {
                         let no_corner = format!("no corner at {}", at(&EdgePick::Point(*p)));
@@ -2432,7 +2447,7 @@ impl Document {
                 if edges.len() != 1 {
                     picker.meeting(body, &edges)?;
                 }
-                (body, edges)
+                (body, edges.into_iter().zip(picks.iter().map(EdgePick::point)).collect())
             }
             CornerPick::Centre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
@@ -2443,12 +2458,12 @@ impl Document {
                         return Err(refused);
                     }
                 }
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             // Its edge is checked below, as the midpoint will be read.
             CornerPick::Midpoint(pick) => {
                 let (body, edge) = picker.edge(pick)?;
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             CornerPick::SlotCentre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
@@ -2456,7 +2471,7 @@ impl Document {
                 let other = other.ok_or_else(|| {
                     DocError::Invalid(format!("edge {edge} isn't a round end of a slot: two equal arcs joined by two straight edges on one face"))
                 })?;
-                (body, vec![edge, other])
+                (body, vec![(edge, pick.point()), (other, None)])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
             CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
@@ -2551,7 +2566,7 @@ impl Document {
         let near = picker.edges_drawn(&EdgePick::Point(at), drawn).ok()?;
         let mut lookup = Lookup::new(self, model);
         let mut outermost = near.into_iter().filter_map(|(body, edge)| {
-            let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+            let (body, origin_feature, edges) = picker.names(body, &[(edge, Some(at))]).ok()?;
             [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
                 let point = BodyPoint {
                     body: body.clone(),
@@ -2610,7 +2625,7 @@ impl Document {
                 return Err(DocError::Invalid(format!("{} is where {} edges cross the section's cut", at(&EdgePick::Point(p)), several.len())));
             }
         };
-        let (name, origin_feature, mut names) = picker.names(body, &[e])?;
+        let (name, origin_feature, mut names) = picker.names(body, &[(e, Some(p))])?;
         let edge = ModelEdge { body: name, origin_feature, name: names.remove(0), path: path.to_vec() };
         // It must be found again from its name, as the dimension will read it.
         let point = EdgeCrossing { edge, near: p };
@@ -2865,8 +2880,13 @@ pub struct FlatFace {
     pub middle: Vec3,
     /// Its unit normal, out of the material.
     pub normal: Vec3,
+    /// Its name was found by exact history. Otherwise it may be another face: one named from
+    /// geometry, or the piece that is left of a split face when the one named is gone.
+    pub exact: bool,
     /// Which face it is: its body, the occurrences that place it, and its index.
-    part: (usize, Vec<u64>, usize),
+    pub(crate) part: (usize, Vec<u64>, usize),
+    /// Its plane in the body's own frame, and where that frame is in the design's.
+    pub(crate) own: (Plane, Mat),
 }
 
 impl FlatFace {
@@ -5357,12 +5377,16 @@ impl<'a> Picker<'a> {
     }
 
     /// The one body called `body` that the path places here, for a pick of its `what` (edge or
-    /// face) by index.
+    /// face) by index. A mesh body placed here is refused as one, with the way out (#41170).
     fn named(&mut self, body: &str, what: &str) -> Result<usize> {
         let named: Vec<usize> = (0..self.state.bodies.len()).filter(|i| self.state.bodies.get(*i).is_some_and(|b| b.name == *body)).collect();
-        let placed: Vec<usize> = named.into_iter().filter(|i| self.placed(*i).is_some()).collect();
+        let placed: Vec<usize> = named.iter().copied().filter(|i| self.placed(*i).is_some()).collect();
+        let mesh_here = |i: &usize| self.state.bodies.get(*i).is_some_and(|b| b.body.is_mesh() && self.doc.body_frame_at(b, self.path).is_ok());
         match placed.as_slice() {
             [b] => Ok(*b),
+            [] if named.iter().any(mesh_here) => Err(DocError::Invalid(format!(
+                "`{body}` is a mesh body, which has no edges or faces to pick; use Convert Mesh to make it a solid first"
+            ))),
             [] => Err(DocError::Invalid(format!("no body `{body}` with edges is placed here"))),
             _ => Err(DocError::Invalid(format!("more than one body is called `{body}`: give a point on the {what}"))),
         }
@@ -5494,12 +5518,29 @@ impl<'a> Picker<'a> {
     }
 
     /// Body `body`'s `edges` as a reference names them: the body's name, the feature that made
-    /// it, and each edge's persistent name.
-    fn names(&self, body: usize, edges: &[usize]) -> Result<(String, u64, Vec<String>)> {
+    /// it, and each edge's persistent name: where the point it was picked at is given, by the
+    /// sketch line under it ([`crate::merged_side_names::named_by_line_at`]).
+    fn names(&self, body: usize, edges: &[(usize, Option<Vec3>)]) -> Result<(String, u64, Vec<String>)> {
         let b = self.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let named = BodyEdges::new(b);
-        let names = edges.iter().map(|e| named.name(*e).map(str::to_string).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name"))));
+        let names = edges.iter().map(|(e, at)| {
+            let name = named.name(*e).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name")))?;
+            Ok(at.and_then(|at| self.on_body(b, at)).map_or_else(|| name.into(), |p| crate::merged_side_names::named_by_line_at(b, name, p)))
+        });
         Ok((b.name.clone(), b.feature, names.collect::<Result<_>>()?))
+    }
+
+    /// The name of face `face` of `b`, which `pick` picks, as [`Picker::names`] names an edge.
+    fn face_name(&self, b: &ModelBody, face: usize, pick: &EdgePick) -> Option<String> {
+        match pick.point().and_then(|at| self.on_body(b, at)) {
+            Some(p) => b.picked_face_name(face, p),
+            None => face_names(b).get(face).filter(|n| !n.is_empty()).cloned(),
+        }
+    }
+
+    /// `at`, a point in the design's frame, in the own coordinates of `b`.
+    fn on_body(&self, b: &ModelBody, at: Vec3) -> Option<Vec3> {
+        Some(apply_point(&crate::mat_inverse(&self.doc.body_frame_at(b, self.path).ok()?)?, at))
     }
 }
 

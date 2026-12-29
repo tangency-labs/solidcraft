@@ -185,6 +185,12 @@ pub(crate) fn hold_line_radii(body: &Body, edges: &[Vec3], start: Vec3, hold: &[
     imp::hold_line_radii(body, edges, start, hold, on)
 }
 
+/// Each of `chains`, the edges of one tangent chain, rounded with the radius `spline` (checked by
+/// the caller) along it, all in one blend ([`crate::fillet_variable_spline_chains`]).
+pub(crate) fn fillet_variable_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    imp::variable_chains(body, chains, start, spline)
+}
+
 /// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
 /// that takes that miss as "not on this body" ([`crate::bead::edge_near`]).
 pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
@@ -252,6 +258,23 @@ mod imp {
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
         crate::smlib_error(format!("SMLib {what}: {step}"), e)
+    }
+
+    /// Where and why a blend has no room, as its refusal says it after "larger than the faces
+    /// beside its edges allow": the edge it was refused on (`at`, a point at its middle), the
+    /// face that limits it (`face`, a point on it) and the reason in words, each where known.
+    fn room_beside(at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<&str>) -> String {
+        let mut beside = match at {
+            Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
+            None => String::new(),
+        };
+        if let Some([x, y, z]) = face {
+            beside = format!("{beside}, limited by the face containing ({x:.3}, {y:.3}, {z:.3})");
+        }
+        if let Some(why) = why {
+            beside = format!("{beside}: {why}");
+        }
+        beside
     }
 
     /// How far a pick may lie from its edge.
@@ -392,7 +415,7 @@ mod imp {
         }
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_deref().unwrap_or(&e.curve)).ok()?;
         Some((eval, e.interval))
     }
 
@@ -943,6 +966,27 @@ mod imp {
         })
     }
 
+    pub(super) fn variable_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+        body.require_brep("fillet")?;
+        let (mut edges, mut counts, mut points) = (Vec::new(), Vec::with_capacity(chains.len()), Vec::with_capacity(chains.len()));
+        for chain in chains {
+            let picked = resolve(body, chain)?;
+            counts.push(picked.edges.len());
+            edges.extend(picked.edges);
+            points.push(picked.points);
+        }
+        let tol = pick_tolerance(body);
+        run(body, "variable fillet", &edges, |b, edge_ids| match edge_ids {
+            // one index per edge, in the chains' order
+            Some(edge_ids) => {
+                let mut ids = edge_ids.iter().copied();
+                let chains: Vec<Vec<usize>> = counts.iter().map(|&n| ids.by_ref().take(n).collect()).collect();
+                b.fillet_variable_chains_edges(&chains, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii)
+            }
+            None => b.fillet_variable_chains(&points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
+        })
+    }
+
     /// Maps `edges` (in `body`'s record edge order) into SMLib's edge order for `op` when
     /// `order` is known; `None` falls back to midpoint spatial picking.
     pub(super) fn smlib_edges_for_blend(edges: &[usize], order: Option<&solidcraft_smlib::history::Order>) -> Option<Vec<usize>> {
@@ -1102,22 +1146,28 @@ mod imp {
                     ))
                 }
                 SmError::NoRoom => KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow")),
+                // #32866: no size fits, but solidcore gives its reason: said as a size's refusal
+                // says it, where and why (in solidcore's own words where it states them), with no
+                // size after it
+                SmError::Refused(solidcore_ops::Error::NoRoomBecause { kind, why, said, at, face }) => {
+                    // a point the kernel noted is no edge's: not said as one (no edge to pick)
+                    let beside = match at {
+                        Some(solidcore_ops::RefusedAt::Point([x, y, z])) => {
+                            format!(", at ({x:.3}, {y:.3}, {z:.3}){}", room_beside(None, face, None))
+                        }
+                        Some(solidcore_ops::RefusedAt::Edge(at)) => room_beside(Some(at), face, None),
+                        None => room_beside(None, face, None),
+                    };
+                    let why = said.unwrap_or_else(|| why.words_for(kind).to_owned());
+                    KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}: {why}"))
+                }
                 // Not a size a smaller radius fixes: solidcore builds no swept turn there.
                 SmError::TurnRefused { why, at, .. } => {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
                 SmError::TooLarge { size, kind, at, face, why, builds, below } => {
-                    let mut beside = match at {
-                        Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
-                        None => String::new(),
-                    };
-                    if let Some([x, y, z]) = face {
-                        beside = format!("{beside}, limited by the face containing ({x:.3}, {y:.3}, {z:.3})");
-                    }
-                    if let Some(why) = why {
-                        beside = format!("{beside}: {}", why.words_for(kind));
-                    }
+                    let beside = room_beside(at, face, why.map(|why| why.words_for(kind)));
                     // A refused estimate is only a geometric bound. Keep it out of the fit
                     // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
@@ -2141,6 +2191,51 @@ mod tests {
             let text = e.to_string();
             assert!(!text.contains("equally near to two edges"), "spatial midpoint re-pick refusal: {text}");
             assert!(!text.contains("selection point"), "spatial midpoint re-pick refusal: {text}");
+        }
+    }
+
+    /// tangency-labs/solidcore#3771: an upright inside corner of a plate is rounded or chamfered
+    /// although the plate has a hairline hole elsewhere, between a chord and an arc of radius 6
+    /// that stands 3e-5 or 6.6e-5 off it. The kept body was refused at every size ("Face has
+    /// Coincident Edges", SmFace test #33): the blend left its own tolerance, 4e-5, on an end
+    /// face, and each edge of a face is checked at the face's tolerance or above, so the hole's
+    /// two sides lay within theirs of each other.
+    ///
+    /// The outline turns by a, tan a = 4 / 30.8: a round of radius r fills r^2 (tan(a / 2) - a / 2)
+    /// of the corner, a chamfer d the triangle d^2 sin(a) / 2, each 10 high. The plate has 5 walls,
+    /// the hole's 2 and 2 end faces, with 3 edges a wall; the blend trades the corner's edge for a
+    /// face, two edges along it and one at each end.
+    #[test]
+    fn an_inside_corner_is_blended_beside_a_far_hairline_hole() {
+        use solidcore_record::Seg2;
+
+        let a = 4.0_f64.det_atan2(30.8);
+        let round = |r: f64| 10.0 * r * r * ((a / 2.0).det_tan() - a / 2.0);
+        for sagitta in [3e-5_f64, 6.6e-5] {
+            // sagitta = 12 sin^2(half / 2)
+            let half = 2.0 * (sagitta / 12.0).sqrt().det_asin();
+            let (x, y) = (6.0 * half.det_sin(), 20.0 + 6.0 * half.det_cos());
+            let hole = Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::new(20.0, 20.0), radius: 6.0, start: std::f64::consts::FRAC_PI_2 + half, sweep: -2.0 * half },
+                    Seg2::Line { a: Vec2::new(20.0 + x, y), b: Vec2::new(20.0 - x, y) },
+                ],
+            };
+            let outline = [Vec2::new(0.0, 0.0), Vec2::new(60.8, 0.0), Vec2::new(60.8, 44.0), Vec2::new(30.0, 40.0), Vec2::new(0.0, 40.0)];
+            let plate = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![hole] }], 0.0, 10.0).unwrap().remove(0);
+            crate::validation::check_kept(&plate).unwrap();
+            assert_eq!((plate.face_count(), plate.edge_count()), (9, 21), "the plate keeps its hole {sagitta} wide");
+            for (what, kind, size, want) in [
+                ("fillet", Kind::Round(FilletTurn::Mitre), 0.5, round(0.5)),
+                ("fillet", Kind::Round(FilletTurn::Mitre), 12.5, round(12.5)),
+                ("chamfer", Kind::Chamfer, 1.0, 5.0 * a.det_sin()),
+            ] {
+                let made = imp::blend(&plate, what, kind, &[Vec3::new(30.0, 40.0, 5.0)], &[size]).unwrap();
+                crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{what} {size} beside a hole {sagitta} wide: {e}"));
+                assert_eq!((made.face_count(), made.edge_count()), (10, 24), "{what} {size}");
+                let added = volume(&made) - volume(&plate);
+                assert!((added - want).abs() < 1e-6, "{what} {size}: {added} added, want {want}");
+            }
         }
     }
 }
