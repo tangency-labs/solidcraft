@@ -297,7 +297,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
-pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
+pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
@@ -500,6 +500,7 @@ pub(crate) use sketch::author_path_for_rebind;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
+pub(crate) use sketch::dimensions_holding;
 pub(crate) use sketch::fixed_in_conflict;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;

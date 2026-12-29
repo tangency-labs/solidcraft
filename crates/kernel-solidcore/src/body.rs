@@ -1712,7 +1712,13 @@ impl Body {
         let RecordCell::Held(cell) = &self.record else { return None };
         let numbering = cell.numbering()?;
         let Some(id) = crate::topology::Numbering::face_id(numbering, face) else { return Some(Ok(past)) };
-        crate::guard(what, || ask(&*cell.body, id).transpose().map_err(KernelError::from)).transpose()
+        crate::guard(what, || {
+            ask(&*cell.body, id).transpose().map_err(|e| match e {
+                solidcraft_kernel_api::BackendError::Cancelled(message) => KernelError::Stopped(message),
+                e => KernelError::from(e),
+            })
+        })
+        .transpose()
     }
 
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
@@ -5600,6 +5606,59 @@ impl Body {
             Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
             Err(e) => Err(KernelError::Failed(format!("face normal: {e}"))),
         }
+    }
+
+    /// Outward unit normals of faces at points, in `queries`'s order, under one lock and one
+    /// rollback snapshot of the body ([`solidcore_ops::Body::face_normals_at_points`]).
+    ///
+    /// A query that is off its face, out of range, non-finite, or has no defined outward normal
+    /// (a pole, apex, or material on both sides) yields `None` without aborting the batch.
+    ///
+    /// # Errors
+    ///
+    /// [`KernelError::Stopped`] when cancelled or out of fuel; [`KernelError::Failed`] for a
+    /// kernel failure.
+    pub fn face_normals_at(&self, queries: &[(usize, Vec3)]) -> Result<Vec<Option<Vec3>>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if matches!(self.record, RecordCell::Held(_)) {
+            let mut out = Vec::with_capacity(queries.len());
+            for &(face_index, point) in queries {
+                match self.face_normal_at(face_index, point) {
+                    Ok(normal) => out.push(normal),
+                    Err(e @ KernelError::Stopped(_)) => return Err(e),
+                    Err(_) => out.push(None),
+                }
+            }
+            return Ok(out);
+        }
+        let form = match self.ops_body_result("face normals", || KernelError::Invalid("face normals need an exact body".into())) {
+            Ok(form) => form,
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            Err(_) => return Ok(vec![None; queries.len()]),
+        };
+        let (body, order) = &*form;
+        let face_count = self.face_count();
+        let mut valid_indices = Vec::with_capacity(queries.len());
+        let mut ops_queries = Vec::with_capacity(queries.len());
+        for (i, &(face_index, point)) in queries.iter().enumerate() {
+            if face_index < face_count && point.x.is_finite() && point.y.is_finite() && point.z.is_finite() {
+                valid_indices.push(i);
+                ops_queries.push((face_index, [point.x, point.y, point.z]));
+            }
+        }
+        if ops_queries.is_empty() {
+            return Ok(vec![None; queries.len()]);
+        }
+        let normals = body.face_normals_at_points(order, &ops_queries).map_err(|e| ops_failure("face normals", e))?;
+        let mut out = vec![None; queries.len()];
+        for (slot, normal) in valid_indices.into_iter().zip(normals) {
+            if let Some(target) = out.get_mut(slot) {
+                *target = normal.map(|n| Vec3::from(n.value));
+            }
+        }
+        Ok(out)
     }
 
     /// The principal curvatures `[k1, k2]` (`k1 >= k2`, 1/mm) of face `face_index` at `point`, a

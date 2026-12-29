@@ -988,8 +988,15 @@ pub(super) fn eval(
                 }
                 return Ok(());
             }
-            let name = new_name(st, f, 0);
-            st.bodies.push(ModelBody::new(name, made, f.id));
+            // Its face named by its place from history, so a sketch on a flat one keeps it. One saved
+            // before that (`Feature::network_face_history`) is named from geometry, as its stored
+            // names mean.
+            if f.network_face_history {
+                push_sheet(st, f, numbered(made));
+            } else {
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::new(name, made, f.id));
+            }
             Ok(())
         }
         FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side } => {
@@ -1220,10 +1227,9 @@ pub(super) fn eval(
                 for (k, (region, corner)) in regions.chunks(1).zip(corners.chunks(1)).enumerate() {
                     each.push(walls(region, corner).map_err(|e| super::refused_draft(e, None, k, &regions))?);
                 }
-                let travel = ss.plane.normal() * reach.signum();
-                if let Some(note) =
-                    super::taper_short_note(&each, ss.plane.offset(off).origin, travel, taper, super::TaperReach::Distance(reach.abs()))
-                {
+                let drafted = super::DraftedProfiles { ss: &ss, regions: &regions, closed: &[], corner: extent.corner };
+                let distance = super::TaperReach::Distance(reach.abs());
+                for note in drafted.short_notes(&each, &ss.plane.offset(off), reach.signum(), taper, distance) {
                     append_warning(warning, note);
                 }
                 let body = match <[Body; 1]>::try_from(each) {
@@ -2218,9 +2224,9 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) {
 }
 
 /// A surface the feature built whose faces have no role of their own (a Patch, a Boundary Surface
-/// through a loop): each face named by its place in it (`face:<k>`), the name geometry gives a
-/// face that lies on no other body, but from exact history, so a sketch on a flat one finds it
-/// again when the surface is rebuilt (#5054).
+/// through a loop or a curve network): each face named by its place in it (`face:<k>`), the name
+/// geometry gives a face that lies on no other body, but from exact history, so a sketch on a flat
+/// one finds it again when the surface is rebuilt (#5054).
 fn numbered(body: kernel::Body) -> crate::lineage::Traced {
     let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
     crate::lineage::Traced::made(body, Some(roles))
@@ -5453,6 +5459,7 @@ mod tests {
             profiles: solidcraft_sketch::find_profiles(sketch),
             profiles_3d: Vec::new(),
             ends: Default::default(),
+            guessed_side_names: false,
         };
         let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
             let curves = curves.iter().map(|c| c.to_string()).collect();

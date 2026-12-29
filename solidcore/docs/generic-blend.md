@@ -1260,6 +1260,14 @@ each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner t
 (#41649). Tests: `tangent_rollover.rs`
 `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
 `a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+That margin holds unless the other side's contact lies off its own face at every section too: then
+that side rolls as well, and its roll can take the ball back off the edge. A post's foot round on a
+ledge whose rim is rounded hangs a hair past the post's top beside the flat, but rolled onto the
+rim's round it touches the post below its top. There the margin is the tangency tolerance, as it
+was, but on a flat ledge about a coaxial wall: a post's foot round too large for its ledge rolls on
+the ledge's sharp rim and is refused naming the size the post's top allows. Tests:
+`a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim`,
+`a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_allows`.
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
@@ -1326,6 +1334,15 @@ hollow within the chamfer (`ends_once_from_the_edge`). A round there is refused.
 `blend_hollow.rs` `a_chamfer_past_a_rims_inner_corner_leaves_two_walls`,
 `a_rim_that_would_fall_in_two_keeps_its_corner`,
 `a_post_behind_the_rims_corner_is_not_cut_away_with_it`.
+
+An equal chamfer of a concave edge between flat faces, one of which goes on past the edge's end (a
+tab under a wall, flush with it), whose contact line reaches the face's far edge or lies beside the
+tab, is filled between the planes square to the edge's ends after the executives refused it
+(`blend::run_out::plan_chamfer_fill_to_square_ends`): the prism between its plane and the edge,
+joined to the part, what goes on past an end left as it was. Its band must lie whole on both faces,
+nothing may stand in the prism, and a wall across an end must hold the whole of the chamfer's end.
+A tab that begins at the edge itself is refused. Test: `blend_chamfer_corner.rs`
+`a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on`.
 
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its

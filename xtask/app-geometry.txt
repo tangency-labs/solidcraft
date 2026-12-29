@@ -187,7 +187,6 @@ crates/doc/src/eval_thread.rs:taper_envelope cross=1,normalized=1
 crates/doc/src/eval_thread.rs:thread_grooves components=3,cross=2,normalized=1
 crates/doc/src/eval_thread.rs:thread_on_in dot=4
 crates/doc/src/eval_thread.rs:tip_cones cross=1,normalized=1
-crates/doc/src/face_anchor.rs:Document::capture_face_anchor dot=6
 crates/doc/src/face_anchor.rs:Document::old_cap_plane dot=2
 crates/doc/src/face_anchor.rs:Document::resolve_face_anchor_noted components=2,cross=1,dot=2
 crates/doc/src/face_anchor.rs:Document::resolve_face_anchor_saved components=1

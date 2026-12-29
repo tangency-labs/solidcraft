@@ -1011,6 +1011,14 @@ impl Body {
         refused("face normal")
     }
 
+    /// Outward normals of faces at points, in `queries`'s order.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_normals_at(&self, _queries: &[(usize, Vec3)]) -> Result<Vec<Option<Vec3>>> {
+        refused("face normals")
+    }
+
     /// The angles face `face_index`'s normals make with `direction`.
     ///
     /// # Errors
@@ -2286,6 +2294,14 @@ pub fn tangent_chain(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// # Errors
 /// Always, in the stub build: it reads no edge.
 pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("a tangent chain")
+}
+
+/// [`tangent_chain`] of each of `groups`, each point with its edge's index.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
     refused("a tangent chain")
 }
 
