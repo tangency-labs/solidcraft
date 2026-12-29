@@ -214,6 +214,11 @@ pub enum KnotLines {
     /// `CUT_MARGIN` of the step is passed by, and the search for where a step meets one can run on
     /// for all the length left. A geodesic that starts a rounding before a line reads the span
     /// behind it, and may never settle.
+    ///
+    /// `solidcore/AGENTS.md` (4b) asks for no switch that keeps an old behaviour. This one is here so
+    /// that a design saved with one of those releases keeps its shape where it is opened, rebuilt,
+    /// edited or undone: a line read otherwise moves an extension's side, an inset or an offset curve
+    /// on a face. It is for those only, never for a new one, and no default of a caller's.
     PassedBy,
 }
 
