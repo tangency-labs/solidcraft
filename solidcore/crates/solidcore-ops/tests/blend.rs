@@ -33447,16 +33447,15 @@ fn upright_between_rims(sign: f64, upright_first: bool, reverse: bool) {
                 continue;
             }
             // The sphere can also be stored as a revolution of major radius zero.
-            let (centre, major, minor) = match surface.kind() {
-                SurfaceKind::BallPatch(ball) => (ball.centre(), 0.0, ball.radius()),
-                _ => {
-                    let Some((centre, axis, major, minor)) = circle_round_torus(surface).unwrap()
-                    else {
-                        continue;
-                    };
-                    assert!((axis.z.abs() - 1.0).abs() < 1e-12);
-                    (centre, major, minor)
-                }
+            let (centre, major, minor) = if let SurfaceKind::BallPatch(ball) = surface.kind() {
+                (ball.centre(), 0.0, ball.radius())
+            } else {
+                let Some((centre, axis, major, minor)) = circle_round_torus(surface).unwrap()
+                else {
+                    continue;
+                };
+                assert!((axis.z.abs() - 1.0).abs() < 1e-12);
+                (centre, major, minor)
             };
             let sides = solidcore::topology::face::p4::edges(&b, f, None, false, None).unwrap();
             let (radius, z) = if sides.len() == 3 {
