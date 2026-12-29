@@ -14572,8 +14572,8 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
         .add_feature(
             FeatureKind::SurfaceLoft {
                 sections: vec![
-                    SheetSection { sketch: SketchId(s0), profiles: None, curves: vec!["c0".into()], body: None, edges: Vec::new() },
-                    SheetSection { sketch: SketchId(s1), profiles: None, curves: vec!["c1".into()], body: None, edges: Vec::new() },
+                    SheetSection { sketch: SketchId(s0), profiles: None, curves: vec!["c0".into()], body: None, edges: Vec::new(), point: None, tip: Default::default() },
+                    SheetSection { sketch: SketchId(s1), profiles: None, curves: vec!["c1".into()], body: None, edges: Vec::new(), point: None, tip: Default::default() },
                 ],
                 continuity: [kernel::Continuity::G0, kernel::Continuity::G0],
                 crown: [0.0, 0.0],

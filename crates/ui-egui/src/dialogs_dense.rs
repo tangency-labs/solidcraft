@@ -2561,9 +2561,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             enter |= crate::dialogs_new_component::name_row(d, host);
             if let Kind::Loft { rail_fit, rail_type, tip, continuity, .. } = &mut d.kind {
                 // How the loft closes at a sketch point, once one is among the profiles (#12195).
-                if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
-                    render(host, [Field::choice("lf_tip", "ui.loft_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"])]);
-                }
+                crate::dialogs_surface::loft_tip_row(host, "lf", &d.inputs, tip);
                 crate::dialogs_sweep::rail_type_row(host, "lf", rail_type);
                 // A centerline carries the sections as they are: it has no fit.
                 if !crate::dialogs_sweep::is_centerline(*rail_type) {

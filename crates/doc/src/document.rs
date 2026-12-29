@@ -6199,7 +6199,7 @@ pub struct LoftSection {
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves
-/// meeting end to end).
+/// meeting end to end) or of a body's edges, or a sketch point the walls close at.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct SheetSection {
     pub sketch: SketchId,
@@ -6214,6 +6214,14 @@ pub struct SheetSection {
     pub body: Option<BodyName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<Position>,
+    /// A point of `sketch` instead of a chain (#26416): the walls close there, as a solid loft's
+    /// do. The first or the last section only, and then `profiles`, `curves` and `edges` say
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
+    /// How the walls close at `point`. Without a point it says nothing.
+    #[serde(default, skip_serializing_if = "LoftTip::is_pointed")]
+    pub tip: LoftTip,
 }
 
 /// A connector of a loft (#16528): one point on every section, in the feature's section order,

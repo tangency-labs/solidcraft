@@ -2453,7 +2453,7 @@ impl Dialog {
             // the plane or axis picked next. Loft's sections never take a sketch's own origin.
             let not_taken = match (&d.kind, selected) {
                 (Kind::ScanAlign(_), _) => true,
-                (Kind::Loft { .. }, Sel::ExternalSketchPoint { id, .. }) => id == "origin",
+                (Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. }), Sel::ExternalSketchPoint { id, .. }) => id == "origin",
                 _ => false,
             };
             let as_clicked = (!not_taken && !d.inputs.iter().any(|i| fits(i.accept, selected)))
@@ -3188,7 +3188,7 @@ impl Dialog {
     /// Does the active input take sketch points, but not the origin of a finished sketch, which
     /// isn't drawn? The view then offers a point drawn on that origin first (#40483).
     pub(crate) fn refuses_sketch_origins(&self) -> bool {
-        self.active == 0 && matches!(self.kind, Kind::Loft { .. })
+        self.active == 0 && matches!(self.kind, Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. }))
     }
 
     /// Does the active input pick component occurrences rather than bodies?

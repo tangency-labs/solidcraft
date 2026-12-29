@@ -558,6 +558,70 @@ fn the_loft_dialogs_tip_row_makes_a_tangent_tip_and_keeps_it_through_an_edit() {
     assert_eq!(tips(&h), [LoftTip::Pointed, LoftTip::Pointed]);
 }
 
+/// #26416: a sketch point picked in the Surface Loft dialog is a section of its own, listed so, that
+/// the walls close at, without a base. The Tip row shows with it; what it says is saved on that
+/// section, and both come back when the loft is edited.
+#[test]
+fn the_surface_loft_dialog_takes_a_sketch_point_and_keeps_it_through_an_edit() {
+    use solidcraft_engine::doc::LoftTip;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"name": "Apex", "plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0], "id": "p1"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let (base, apex) = (id(&h, "Base"), id(&h, "Apex"));
+
+    h.step(&json!({"call": "ui.start", "params": {"command": "surface.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Tip").is_none(), "no Tip row before a sketch point is picked");
+    let picks = vec![Sel::Profile { sketch: base, index: 0 }, Sel::SketchPoint { id: format!("{apex}:p1") }];
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.inputs[0].accept & crate::selection::POINTS != 0, "the sections take a sketch point");
+    d.inputs[0].items.clone_from(&picks);
+    h.frames(3);
+    assert!(h.widget("Tip").is_some(), "the Tip row shows with a sketch point among the sections");
+    let listed = crate::loft_sections::listed(&h.app.session, &h.app.dialog.as_ref().unwrap().kind, &picks);
+    assert_eq!(listed.iter().map(|l| l.what.as_str()).collect::<Vec<_>>(), ["Base, 1 profile", "Apex, point"]);
+    ok(&mut h);
+
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let saved = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceLoft { sections, .. } => sections.iter().map(|s| (s.point.clone(), s.tip)).collect::<Vec<_>>(),
+        k => panic!("{k:?}"),
+    };
+    let walls = |h: &Harness| {
+        let body = h.app.session.model.state().bodies[0].body.clone();
+        assert!(body.is_surface() && body.face_count() == 1);
+        solidcraft_kernel::measure(&body).unwrap().area
+    };
+    let point = Some("p1".to_string());
+    assert_eq!(saved(&h), [(None, LoftTip::Pointed), (point.clone(), LoftTip::Pointed)]);
+    // A cone's wall, πr√(r² + h²).
+    let cone = std::f64::consts::PI * 10.0 * 200f64.sqrt();
+    assert!((walls(&h) - cone).abs() < 1e-6 * cone, "{}, wanted {cone}", walls(&h));
+
+    let edit = |h: &mut Harness, was: usize, now: usize| {
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+        h.frames(8);
+        let d = h.app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs[0].items, picks);
+        let Kind::Surface(Surf::Loft { tip, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+        assert_eq!(*tip, was);
+        *tip = now;
+        ok(h);
+    };
+    edit(&mut h, 0, 1);
+    assert_eq!(saved(&h), [(None, LoftTip::Pointed), (point.clone(), LoftTip::Tangent)]);
+    // Half a sphere, 2πr².
+    let dome = 2.0 * std::f64::consts::PI * 100.0;
+    assert!((walls(&h) - dome).abs() < 1e-6 * dome, "{}, wanted {dome}", walls(&h));
+    edit(&mut h, 1, 0);
+    assert_eq!(saved(&h), [(None, LoftTip::Pointed), (point, LoftTip::Pointed)]);
+}
+
 /// Keep circle start points, saved ticked, is ticked when the loft is edited; unticked there, the
 /// loft is saved without it and the box is empty the next time.
 #[test]

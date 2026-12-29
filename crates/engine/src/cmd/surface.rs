@@ -109,7 +109,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; a planar sketch's open curves are taken only where `curves` lists them, its closed profile by default; all open or all closed (closed ones with a 3D sketch curve: no rails, and both ends g0 unless a section is a body's edges; sketches' closed ones all in one plane, each inside the next or outside it, make the flat ring between them: both ends g0, no rails, no leave); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); omit_construction?: bool (default true: a construction curve is not part of a section, alone or with other curves, and a section of only those says why nothing was built; false: construction curves are lofted, as surface lofts saved before this keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; where every section is a sketch's, closed sections are always exact, and so is a loft with connectors, which is never blended; a loft with a body's edges, open or closed, is always blended through points sampled along each section, whatever this says, and may round their corners); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep); keep_between?: [first, last] (two section indices counted from 0 in `sections` order, first before last: the loft still runs through every section, shaped by all of them, but keeps only its part between those two, each wall cut back exactly to where they lie on it; not where the sections are blended through sampled points or follow a centerline). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
+        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {sketch, point: id, tip?: pointed|tangent} | {body, edges: [[x,y,z]]}] (2…50 in order; `point`, the first or the last section only, closes the walls at that sketch point: the walls of the solid.loft to it, without the base, facing out; `tip` as solid.loft; the other sections closed chains of planar sketches, both ends g0, rails? as solid.loft, no centerline, connectors, leave or keep_between; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; a planar sketch's open curves are taken only where `curves` lists them, its closed profile by default; all open or all closed (closed ones with a 3D sketch curve: no rails, and both ends g0 unless a section is a body's edges; sketches' closed ones all in one plane, each inside the next or outside it, make the flat ring between them: both ends g0, no rails, no leave); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); omit_construction?: bool (default true: a construction curve is not part of a section, alone or with other curves, and a section of only those says why nothing was built; false: construction curves are lofted, as surface lofts saved before this keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; where every section is a sketch's, closed sections are always exact, and so is a loft with connectors, which is never blended; a loft with a body's edges, open or closed, is always blended through points sampled along each section, whatever this says, and may round their corners); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep); keep_between?: [first, last] (two section indices counted from 0 in `sections` order, first before last: the loft still runs through every section, shaped by all of them, but keeps only its part between those two, each wall cut back exactly to where they lie on it; not where the sections are blended through sampled points or follow a centerline). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -777,16 +777,34 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
                 curves: Vec::new(),
                 body: Some(BodyName::from(body.to_string())),
                 edges: edges.into_iter().map(Position).collect(),
+                point: None,
+                tip: Default::default(),
             });
             continue;
         }
         let sketch = sketch_id(s, sec.get("sketch"), cmd, "sections.sketch")?;
+        // A sketch point closes the walls there, as it does a solid loft (#26416).
+        if let Some((point, tip)) = super::features::loft_point_section(s, sec, sketch, cmd)? {
+            if ["curves", "profiles"].iter().any(|k| sec.get(*k).is_some_and(|v| !v.is_null())) {
+                return Err(bad(cmd, "a section takes `point`, or `curves` and `profiles`, not both"));
+            }
+            sections.push(solidcraft_doc::SheetSection {
+                sketch: SketchId(sketch),
+                profiles: None,
+                curves: Vec::new(),
+                body: None,
+                edges: Vec::new(),
+                point: Some(point),
+                tip,
+            });
+            continue;
+        }
         let curves = string_list(cmd, sec, "curves")?;
         if curves.len() > 1000 {
             return Err(bad(cmd, "at most 1000 curves a section"));
         }
         let profiles = if sec.get("profiles").is_some() { Some(super::feature_sketch_profiles(s, sec, sketch, cmd)?) } else { None };
-        sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new() });
+        sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new(), point: None, tip: Default::default() });
     }
     let continuity = super::features::loft_continuity_param(p, cmd)?;
     let crown = match p.get("crown") {
@@ -9553,6 +9571,155 @@ mod tests {
         assert!(
             s.execute("surface.loft", &json!({"sections": [{"sketch": "A", "curves": ["a", "apart"]}, {"sketch": "B", "curves": ["b"]}]})).is_err()
         );
+    }
+
+    /// The sketches of the lofts to a point (#26416): `Round`, a circle of radius 10, and `Square`,
+    /// 20 × 20, on XY round the origin; `Ring`, a circle of radius 15 there; `Mid`, a circle of
+    /// radius 10 at z = 10; `Tip`, with the points `low`, `mid` and `high` 10, 20 and 30 over the
+    /// origin, each in a sketch of its own height; and `Side` on XZ, the line `edge` from the
+    /// circle at x = 10 up to `mid`, with an open `Open` line on XY.
+    fn point_loft_sketches() -> Session {
+        let mut s = Session::default();
+        let at = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        for (name, z, r) in [("Round", 0.0, 10.0), ("Ring", 0.0, 15.0), ("Mid", 10.0, 10.0)] {
+            run(&mut s, "sketch.create", json!({"plane": at(z), "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r, "id": "c"}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Open"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, z) in [("Low", 10.0), ("Tip", 20.0), ("High", 30.0)] {
+            run(&mut s, "sketch.create", json!({"plane": at(z), "name": name}));
+            run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));
+        // The XZ sketch's y runs down world Z.
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [0, -20]], "ids": ["edge"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    }
+
+    /// #26416: a Surface Loft's first or last section can be a sketch point. It is the walls of the
+    /// solid loft to that point without its base: open, one face per drawn curve, named as the
+    /// solid's walls are and facing away from its inside. A circle of radius r to a point h over its
+    /// centre is a cone's wall, πr√(r² + h²), the same with the point first, along a straight rail,
+    /// and through a circle on that cone between them; a square of side a is four triangles,
+    /// 2a√(h² + a²/4); and a tangent tip at h = r is half a sphere, 2πr².
+    #[test]
+    fn a_surface_loft_closes_at_a_sketch_point() {
+        use std::f64::consts::PI;
+        let mut s = point_loft_sketches();
+        let tip = |sketch: &str| json!({"sketch": sketch, "point": "apex"});
+        let dome = json!({"sketch": "Low", "point": "apex", "tip": "Tangent"});
+        let of = |sketch: &str| json!({"sketch": sketch, "profiles": [0]});
+        let rails = json!([{"sketch": "Side", "curves": ["edge"]}]);
+        let cone = PI * 10.0 * 500f64.sqrt();
+        let long = PI * 15.0 * 1125f64.sqrt();
+        for (name, sections, rails, faces, want) in [
+            ("Cone", json!([of("Round"), tip("Tip")]), Value::Null, 1, cone),
+            ("First", json!([tip("Tip"), of("Round")]), Value::Null, 1, cone),
+            ("Railed", json!([of("Round"), tip("Tip")]), rails, 1, cone),
+            ("Through", json!([of("Ring"), of("Mid"), tip("High")]), Value::Null, 1, long),
+            ("Back", json!([tip("High"), of("Mid"), of("Ring")]), Value::Null, 1, long),
+            ("Pyramid", json!([of("Square"), tip("High")]), Value::Null, 4, 40.0 * 1000f64.sqrt()),
+            ("Dome", json!([of("Round"), dome]), Value::Null, 1, 2.0 * PI * 100.0),
+        ] {
+            run(&mut s, "surface.loft", json!({"sections": sections, "rails": rails, "body_name": name}));
+            run(&mut s, "solid.loft", json!({"sections": sections, "rails": rails, "operation": "new", "body_name": format!("{name}Solid")}));
+            let found = area(&s, name);
+            assert!((found - want).abs() < want * 1e-6, "{name}: {found} vs {want}");
+            let st = s.world_state().unwrap();
+            let body = &st.body(name).unwrap().body;
+            assert!(body.is_surface(), "{name}");
+            assert_eq!(body.face_count(), faces, "{name}");
+            // Round the base's rim, each wall faces away from the axis.
+            let q = solidcraft_kernel::query::Query::of(body);
+            let mut seen = std::collections::BTreeSet::new();
+            for p in body.edges().into_iter().flat_map(|e| e.points).filter(|p| p.z.abs() < 1e-6) {
+                for (_, f) in q.faces_at(p, 1e-4) {
+                    let n = q.face_uv(f, p, 1e-4).and_then(|uv| q.face_normal(f, uv)).unwrap();
+                    assert!(n.dot(p) > 0.0, "{name}: face {f} at {p} faces {n}");
+                    seen.insert(f);
+                }
+            }
+            assert_eq!(seen.len(), faces, "{name}");
+            let names = |s: &mut Session, body: &str| -> Vec<String> {
+                let faces = run(s, "model.faces", json!({ "body": body }));
+                let mut names: Vec<String> = faces["faces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| f["name"].as_str().unwrap().split_once(':').unwrap().1.to_string())
+                    .collect();
+                names.sort();
+                names
+            };
+            let (walls, solid) = (names(&mut s, name), names(&mut s, &format!("{name}Solid")));
+            assert_eq!(walls.len() + 1, solid.len(), "{name}");
+            assert!(walls.iter().all(|w| solid.contains(w)), "{name}: {walls:?} are not all in {solid:?}");
+        }
+        // The point is saved with its section, a pointed tip is not, and the design reopens as it was.
+        let saved = s.doc.to_json();
+        let cold = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        for name in ["Cone", "Through", "Pyramid", "Dome"] {
+            assert!((area(&cold, name) - area(&s, name)).abs() < 1e-9, "{name}");
+        }
+        let sections = |s: &Session, body: &str| {
+            let made = s.doc.features.iter().find(|f| match &f.kind {
+                FeatureKind::SurfaceLoft { .. } => s.world_state().unwrap().body(body).is_some_and(|b| b.feature == f.id),
+                _ => false,
+            });
+            match &made.unwrap().kind {
+                FeatureKind::SurfaceLoft { sections, .. } => serde_json::to_value(sections).unwrap(),
+                _ => Value::Null,
+            }
+        };
+        let (cone, dome) = (sections(&cold, "Cone"), sections(&cold, "Dome"));
+        assert_eq!((&cone[1]["point"], &cone[1]["tip"], &cone[0]["point"]), (&json!("apex"), &Value::Null, &Value::Null));
+        assert_eq!((&dome[1]["point"], &dome[1]["tip"]), (&json!("apex"), &json!("tangent")));
+    }
+
+    /// #26416: what a Surface Loft to a point does not take is refused with its reason, and the
+    /// design stays as it was.
+    #[test]
+    fn a_surface_loft_to_a_point_refuses_what_it_cannot_close() {
+        let mut s = point_loft_sketches();
+        run(&mut s, "solid.box", json!({"corner": [40, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        let (round, tip) = (json!({"sketch": "Round", "profiles": [0]}), json!({"sketch": "Tip", "point": "apex"}));
+        let mid = json!({"sketch": "Mid", "profiles": [0]});
+        let dome = json!({"sketch": "High", "point": "apex", "tip": "tangent"});
+        let edges = json!({"body": "Block", "edges": [[45, 0, 10], [50, 5, 10], [45, 10, 10], [40, 5, 10]]});
+        let line = json!({"sketch": "Side", "curves": ["edge"]});
+        let ends = json!([round, tip]);
+        let before = s.doc.to_json();
+        for (p, why) in [
+            (json!({"sections": [round, tip, {"sketch": "High", "point": "apex"}]}), "only one"),
+            (json!({"sections": [round, {"sketch": "Low", "point": "apex"}, {"sketch": "Mid", "profiles": [0]}]}), "first or last"),
+            (json!({"sections": [tip, {"sketch": "High", "point": "apex"}]}), "only one"),
+            (json!({"sections": [{"sketch": "Open", "curves": ["l"]}, tip]}), "loft section 1 (sketch `Open`)"),
+            (json!({"sections": [edges, tip]}), "a body's edges"),
+            (json!({"sections": [round, mid, dome]}), "three or more sections"),
+            (json!({"sections": [round, {"sketch": "Round", "point": "c.center"}]}), "plane"),
+            (json!({"sections": ends, "continuity": ["g1", "g0"]}), "above g0"),
+            (json!({"sections": ends, "centerline": line}), "centerline"),
+            (json!({"sections": ends, "leave": [{"angle": 80}, null]}), "end angle"),
+            (json!({"sections": ends, "keep_between": [0, 1]}), "keeping the part"),
+            (json!({"sections": [round, {"sketch": "Tip", "point": "nope"}]}), "no point `nope`"),
+            (json!({"sections": [round, {"sketch": "Tip", "point": "apex", "tip": "round"}]}), "tip"),
+            (json!({"sections": [{"sketch": "Round", "profiles": [0], "tip": "tangent"}, tip]}), "goes with a section's `point`"),
+            (json!({"sections": [round, {"sketch": "Tip", "point": "apex", "curves": ["c"]}]}), "not both"),
+        ] {
+            let e = s.execute("surface.loft", &p).unwrap_err().to_string();
+            assert!(e.contains(why), "{p}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{p}");
+        }
+        let e = s.loft_handles("surface.loft", &json!({"sections": ends})).unwrap_err().to_string();
+        assert!(e.contains("no connectors or end arrows"), "{e}");
     }
 
     /// #36011: a Surface Loft section that is refused is named by its place in the list and its

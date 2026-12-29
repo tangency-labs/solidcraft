@@ -17002,20 +17002,73 @@ fn loft_sections_to_point(
             base = Some((ss.clone(), r.clone()));
         }
     }
-    let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
-    let ps = sketch_in_feature_frame(doc, ps, f.component)?;
-    let id = pt.point.as_deref().unwrap_or_default();
-    let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
-    let apex = ps.plane.to_world(q.pos);
+    let apex = loft_apex(doc, st, f, pt.sketch, pt.point.as_deref())?;
     let Some((ss, r)) = base else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
+    let body = loft_through_to_point(doc, st, f, &secs, &joins, apex, rails, rail_fit, point_first)?;
+    Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
+}
+
+/// The place of a loft's point section, the sketch point `id` of `sketch`, in the loft's frame.
+fn loft_apex(doc: &Document, st: &ModelState, f: &Feature, sketch: crate::SketchId, id: Option<&str>) -> Result<Vec3> {
+    let ps = require_sketch(doc, st, sketch.0, "sketch")?;
+    let ps = sketch_in_feature_frame(doc, ps, f.component)?;
+    let id = id.unwrap_or_default();
+    let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
+    Ok(ps.plane.to_world(q.pos))
+}
+
+/// The solid through two or more closed sections `secs`, the one farthest from the point first,
+/// on to `apex` ([`kernel::loft_sections_to_point`]).
+#[allow(clippy::too_many_arguments)]
+fn loft_through_to_point(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    secs: &[(Plane, Loop2)],
+    joins: &[bool],
+    apex: Vec3,
+    rails: &[crate::SweepRail],
+    rail_fit: crate::RailFit,
+    point_first: bool,
+) -> Result<Body> {
     // the rails run from the end at the base, through every section on to the point (the boat
     // hull of #15860)
-    let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
+    let start = secs.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
     let planes: Vec<_> = secs.iter().map(|(p, _)| rail_plane(p)).collect();
-    let body = along_rails(doc, st, rails, f.component, start, &planes, |rails| {
-        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit), point_first)?)
-    })?;
-    Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
+    along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+        Ok(kernel::loft_sections_to_point(secs, joins, apex, &rails, kernel_rail_fit(rail_fit), point_first)?)
+    })
+}
+
+/// The solid from one closed section `lp` on `plane` to `apex`, closing there as `tip` says and
+/// following the guide `rails`, if any, as `fit` says.
+#[allow(clippy::too_many_arguments)]
+fn loft_one_to_point(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    plane: &Plane,
+    lp: &Loop2,
+    apex: Vec3,
+    tip: crate::LoftTip,
+    rails: &[crate::SweepRail],
+    fit: kernel::RailFit,
+) -> Result<Body> {
+    if tip == crate::LoftTip::Tangent {
+        // A dome instead of a point (#12195).
+        if !rails.is_empty() {
+            return Err(DocError::Invalid("not supported yet: a tangent tip on a loft that follows guide rails".into()));
+        }
+        return Ok(kernel::loft_to_point_tangent(plane, lp, apex)?);
+    }
+    if rails.is_empty() {
+        return Ok(kernel::loft_to_point(plane, lp, apex)?);
+    }
+    // The rails run from the end at the section.
+    let start = lp.segs.first().map(|seg| plane.to_world(seg.start())).unwrap_or_default();
+    along_rails(doc, st, rails, f.component, start, &[rail_plane(plane)], |rails| {
+        Ok(kernel::loft_to_point_with_rails(plane, lp, apex, &rails, fit)?)
+    })
 }
 
 /// Collapsing the outline and its holes onto one apex cannot make a manifold solid.
@@ -28215,28 +28268,9 @@ fn feature_tools_with_constructor(
             let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &prof.profiles)?);
             let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
             refuse_loft_holes(r)?;
-            let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
-            let ps_framed = sketch_in_feature_frame(doc, ps, f.component)?;
-            let ps = &ps_framed;
-            let id = pt.point.as_deref().unwrap_or_default();
-            let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
-            let apex = ps.plane.to_world(q.pos);
-            let body = if pt.tip == crate::LoftTip::Tangent {
-                // A dome instead of a point (#12195).
-                if !rails.is_empty() {
-                    return Err(DocError::Invalid("not supported yet: a tangent tip on a loft that follows guide rails".into()));
-                }
-                kernel::loft_to_point_tangent(&ss.plane, &r.outer, apex)?
-            } else if rails.is_empty() {
-                kernel::loft_to_point(&ss.plane, &r.outer, apex)?
-            } else {
-                // The rails run from the end at the section.
-                let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
-                let fit = loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
-                along_rails(doc, st, rails, f.component, start, &[rail_plane(&ss.plane)], |rails| {
-                    Ok(kernel::loft_to_point_with_rails(&ss.plane, &r.outer, apex, &rails, fit)?)
-                })?
-            };
+            let apex = loft_apex(doc, st, f, pt.sketch, pt.point.as_deref())?;
+            let fit = loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+            let body = loft_one_to_point(doc, st, f, &ss.plane, &r.outer, apex, pt.tip, rails, fit)?;
             // Its sides are named by the profile's curves, its base `start`.
             Ok(vec![crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None)])
         }

@@ -11093,6 +11093,27 @@ pub(super) fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 
+/// The point of `sketch` a loft section closes at, with how it closes there; `None` for a section
+/// without a `point`, which takes no `tip`.
+pub(super) fn loft_point_section(s: &Session, sec: &Value, sketch: u64, cmd: &str) -> Result<Option<(String, LoftTip)>> {
+    let tip = sec.get("tip").filter(|v| !v.is_null());
+    let Some(pt) = str_(sec, "point") else {
+        return if tip.is_some() { Err(bad(cmd, "`tip` goes with a section's `point`")) } else { Ok(None) };
+    };
+    let st = s.model.state();
+    // A sketch that is not built here (a redefined loft reads the design at its own place in the
+    // timeline, where a later sketch has no points yet) is refused for that, in the words a
+    // profile section's sketch is (#32220), not as a point it lacks.
+    let Some(ss) = st.sketch(sketch) else {
+        return Err(bad(cmd, format!("unknown sketch `{}` (it must come earlier in the timeline)", s.doc.feature_label(sketch))));
+    };
+    if ss.sketch.point_by_ref(pt).is_none() {
+        return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
+    }
+    let tip = tip.map_or(Ok(LoftTip::Pointed), loft_tip_form).map_err(|e| bad(cmd, e))?;
+    Ok(Some((pt.to_string(), tip)))
+}
+
 /// A point section's `tip` as given (not `null`): pointed or tangent, in any case. The error is
 /// the message without the command's name.
 pub(crate) fn loft_tip_form(v: &Value) -> std::result::Result<LoftTip, &'static str> {
@@ -11210,32 +11231,15 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         }
         let sketch = sketch_id(s, sec.get("sketch"), cmd, "sections[].sketch")?;
         // A sketch point closes the loft to an apex.
-        if let Some(pt) = str_(sec, "point") {
-            let st = s.model.state();
-            // A sketch that is not built here (a redefined loft reads the design at its own place
-            // in the timeline, where a later sketch has no points yet) is refused for that, in the
-            // words a profile section's sketch is (#32220), not as a point it lacks.
-            let Some(ss) = st.sketch(sketch) else {
-                return Err(bad(cmd, format!("unknown sketch `{}` (it must come earlier in the timeline)", s.doc.feature_label(sketch))));
-            };
-            if ss.sketch.point_by_ref(pt).is_none() {
-                return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
-            }
-            let tip = match sec.get("tip") {
-                None | Some(Value::Null) => LoftTip::Pointed,
-                Some(v) => loft_tip_form(v).map_err(|e| bad(cmd, e))?,
-            };
+        if let Some((pt, tip)) = loft_point_section(s, sec, sketch, cmd)? {
             sections.push(solidcraft_doc::LoftSection {
                 sketch: SketchId(sketch),
                 profiles: solidcraft_doc::ProfileSel::All,
-                point: Some(pt.to_string()),
+                point: Some(pt),
                 tip,
                 loop_3d: Vec::new(),
             });
             continue;
-        }
-        if sec.get("tip").is_some_and(|v| !v.is_null()) {
-            return Err(bad(cmd, "`tip` goes with a section's `point`"));
         }
         // A flat loop of a 3D sketch (#32026): picked by `profiles_3d`, or the sketch's only one
         // where it has no profile of its own plane. It is kept by its outline's curves, which

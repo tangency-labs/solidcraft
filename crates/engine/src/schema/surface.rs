@@ -887,7 +887,21 @@ fn loft_section_problem(section: &Value, index: usize) -> Option<String> {
         if body.is_some() {
             return Some("`sections.body` must name a body".to_string());
         }
-        &["sketch", "curves", "profiles"]
+        let given = |key: &str| section.get(key).filter(|v| !v.is_null());
+        if let Some(point) = given("point") {
+            if !point.is_string() {
+                return Some(whole("`sections.point` must be a sketch point id"));
+            }
+            if given("curves").is_some() || given("profiles").is_some() {
+                return Some(whole("a section takes `point`, or `curves` and `profiles`, not both"));
+            }
+            if let Some(Err(e)) = given("tip").map(crate::cmd::loft_tip_form) {
+                return Some(whole(e));
+            }
+        } else if given("tip").is_some() {
+            return Some(whole("`tip` goes with a section's `point`"));
+        }
+        &["sketch", "curves", "profiles", "point", "tip"]
     };
     let key = section.as_object()?.keys().find(|k| !known.contains(&k.as_str()))?;
     let key = truncate(key, 64);
@@ -927,8 +941,9 @@ impl JsonSchema for LoftSections {
         let sketch = generator.subschema_for::<SketchRef>();
         let profiles = generator.subschema_for::<ProfilesParam>();
         let point = point_schema(generator);
+        let absent = json!({"type": "null"});
         json_schema!({
-            "description": "The sections in order, 2 to 50, all open or all closed. Each is one chain: {\"sketch\", \"curves\"?, \"profiles\"?} (a profile without holes, or curves meeting end to end; a planar sketch's open curves are taken only where `curves` lists them) or {\"body\", \"edges\"} (points on a chain of a body's edges; the face the chain bounds is the surface that end repeats).",
+            "description": "The sections in order, 2 to 50, all open or all closed. Each is one chain: {\"sketch\", \"curves\"?, \"profiles\"?} (a profile without holes, or curves meeting end to end; a planar sketch's open curves are taken only where `curves` lists them) or {\"body\", \"edges\"} (points on a chain of a body's edges; the face the chain bounds is the surface that end repeats). The first or the last can be a sketch point instead, {\"sketch\", \"point\", \"tip\"?}: the walls close there, and the other sections are then closed chains of planar sketches.",
             "type": "array",
             "minItems": 2,
             "maxItems": 50,
@@ -939,9 +954,24 @@ impl JsonSchema for LoftSections {
                         "properties": {
                             "sketch": sketch,
                             "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": 1000}, {"type": "null"}]},
-                            "profiles": profiles
+                            "profiles": profiles,
+                            "point": absent,
+                            "tip": absent
                         },
                         "required": ["sketch"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "description": "A point of a sketch the walls close at. The default pointed tip makes an apex. A tangent tip makes a dome and takes no rails.",
+                        "type": "object",
+                        "properties": {
+                            "sketch": sketch,
+                            "point": {"type": "string"},
+                            "tip": {"type": ["string", "null"], "pattern": "^([pP][oO][iI][nN][tT][eE][dD]|[tT][aA][nN][gG][eE][nN][tT])$"},
+                            "curves": absent,
+                            "profiles": absent
+                        },
+                        "required": ["sketch", "point"],
                         "additionalProperties": false
                     },
                     {

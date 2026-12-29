@@ -1484,6 +1484,28 @@ pub(super) fn eval(
             let homogeneous_spacing = !*measured_spacing;
             use kernel::Continuity::{G0, G1};
             let keep_between = loft_keep_between(*keep_between, sections.len())?;
+            // One end closes at a sketch point (#26416).
+            if sections.iter().any(|s| s.point.is_some()) {
+                let refused = if centerline.is_some() {
+                    Some("not supported yet: a centerline on a surface loft to a point")
+                } else if *continuity != [G0, G0] {
+                    Some("not supported yet: a surface loft to a point whose ends are above g0")
+                } else if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
+                    Some("a surface loft to a point takes no connectors, end angle or strength: remove them, or end the loft on a section")
+                } else if keep_between.is_some() {
+                    Some("not supported yet: keeping the part between two sections of a surface loft to a point")
+                } else {
+                    None
+                };
+                if let Some(why) = refused {
+                    return Err(DocError::Invalid(why.into()));
+                }
+                let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                let traced = surface_loft_to_point(doc, st, f, sections, rails, *rail_fit, fit, *omit_construction)?;
+                push_sheet(st, f, traced);
+                stays_a_surface(st, *stays_surface);
+                return Ok(());
+            }
             // Kept between two sections: only where the walls are skinned through the sections
             // exactly, each section a line of its walls' surfaces.
             let blended = |why: &str| -> Result<()> {
@@ -4421,6 +4443,78 @@ fn space_connected_failure(e: kernel::KernelError) -> DocError {
     })
 }
 
+/// A Surface Loft whose first or last section is a sketch point (#26416): the walls of the solid
+/// loft through the other sections to that point ([`FeatureKind::Loft`] builds it the same way),
+/// without its base. The walls keep the solid's names and face out of it. The sections are closed
+/// chains of planar sketches; anything else is refused, saying which. `fit` is `rail_fit` for the
+/// loft of one section.
+#[allow(clippy::too_many_arguments)]
+fn surface_loft_to_point(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    rails: &[crate::SweepRail],
+    rail_fit: crate::RailFit,
+    fit: kernel::RailFit,
+    omit_construction: bool,
+) -> Result<crate::lineage::Traced> {
+    let points = sections.iter().filter(|s| s.point.is_some()).count();
+    let point_first = sections.first().is_some_and(|s| s.point.is_some());
+    if points != 1 || !(point_first || sections.last().is_some_and(|s| s.point.is_some())) {
+        return Err(DocError::Invalid("a loft's point section must be its first or last section, and only one".into()));
+    }
+    // The sections from the one farthest from the point on, then the point.
+    let mut ordered: Vec<(usize, &SheetSection)> = sections.iter().enumerate().collect();
+    if point_first {
+        ordered.reverse();
+    }
+    let Some(((_, pt), chains)) = ordered.split_last() else {
+        return Err(DocError::Invalid("a loft to a point needs another section".into()));
+    };
+    if pt.tip == crate::LoftTip::Tangent && chains.len() > 1 {
+        return Err(DocError::Invalid("not supported yet: a tangent tip on a loft of three or more sections".into()));
+    }
+    let mut secs: Vec<(Plane, cad_values::Loop2)> = Vec::with_capacity(chains.len());
+    let mut joins: Vec<bool> = Vec::new();
+    let mut base = None;
+    for &(i, sec) in chains {
+        if sec.body.is_some() || section_in_space(st, sec) {
+            return Err(DocError::Invalid("not supported yet: a surface loft to a point through 3D sketch curves or a body's edges".into()));
+        }
+        let raw = loft_section_sketch(doc, st, sec)?;
+        let (ss, chain) = planar_loft_section(doc, raw, f, sec, omit_construction).map_err(|e| in_loft_section(e, i, raw))?;
+        if !kernel::loft_section_closed(&chain) {
+            let open = DocError::Invalid("not supported yet: an open section in a surface loft to a point: close the section".into());
+            return Err(in_loft_section(open, i, raw));
+        }
+        joins.extend(section_joins(&ss, &chain));
+        secs.push((ss.plane, cad_values::Loop2 { segs: chain }));
+        base.get_or_insert(ss);
+    }
+    let apex = super::loft_apex(doc, st, f, pt.sketch, pt.point.as_deref())?;
+    let solid = match secs.as_slice() {
+        [(plane, lp)] => super::loft_one_to_point(doc, st, f, plane, lp, apex, pt.tip, rails, fit)?,
+        _ => super::loft_through_to_point(doc, st, f, &secs, &joins, apex, rails, rail_fit, point_first)?,
+    };
+    let region = secs.first().map(|(_, lp)| cad_values::Region2 { outer: lp.clone(), holes: Vec::new() });
+    let solid = crate::lineage::ProfileRoles::swept(base.as_ref(), region.as_ref()).tool(solid, None);
+    // The base is the loft's only cap.
+    let caps: Vec<usize> = solid
+        .body
+        .history()
+        .map(|h| {
+            let cap = |face: &kernel::history::FaceProv| face.origins.iter().any(|o| matches!(o, kernel::history::FaceOrigin::Cap { .. }));
+            h.faces.iter().enumerate().filter(|(_, face)| cap(face)).map(|(i, _)| i).collect()
+        })
+        .unwrap_or_default();
+    if caps.is_empty() {
+        return Err(DocError::Invalid("the base of the loft to a point could not be found, so its walls cannot be kept alone".into()));
+    }
+    let walls = kernel::remove_faces(&solid.body, &caps)?;
+    Ok(crate::lineage::Traced::step(walls, &[&solid]))
+}
+
 /// A Surface Loft along a centerline (#7754): the walls of the solid loft through `sections`
 /// along the centerline `line` (as [`FeatureKind::Loft`]'s centerline builds it, #20229), without
 /// its two ends, each wall named as a loft's. The sections are closed planar sketch chains and
@@ -5563,7 +5657,7 @@ mod tests {
         };
         let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
             let curves = curves.iter().map(|c| c.to_string()).collect();
-            let sec = SheetSection { sketch: crate::SketchId(1), profiles, curves, body: None, edges: Vec::new() };
+            let sec = SheetSection { sketch: crate::SketchId(1), profiles, curves, body: None, edges: Vec::new(), point: None, tip: Default::default() };
             let chains = sheet_chains(ss, section_profiles(&sec), &sec.curves, false).unwrap();
             section_chords(ss, &sec, &chains[0], false).unwrap().into_iter().filter(|c| *c).count()
         };

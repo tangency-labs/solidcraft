@@ -532,9 +532,9 @@ fn moves(kind: &FeatureKind, body: &ModelBody) -> bool {
 /// feature of several sketches that isn't known to name its sides after one of them.
 fn profile_sketches(kind: &FeatureKind) -> Vec<u64> {
     match kind {
-        // One that closes to a point names its sides after its other section.
+        // One that closes to a point names its sides after its other sections.
         FeatureKind::Loft { sections, .. } => sections.iter().filter(|s| s.point.is_none()).map(|s| s.sketch.0).collect(),
-        FeatureKind::SurfaceLoft { sections, .. } => sections.iter().map(|s| s.sketch.0).collect(),
+        FeatureKind::SurfaceLoft { sections, .. } => sections.iter().filter(|s| s.point.is_none()).map(|s| s.sketch.0).collect(),
         FeatureKind::SurfaceSweep { sketch, .. } => vec![sketch.0],
         _ => match kind.constructor_profile_sketch() {
             Some(sketch) => vec![sketch],
