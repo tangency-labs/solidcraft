@@ -3494,7 +3494,9 @@ impl SolveApp {
                     self.editing_state = None;
                     self.pending_feature_edit = None;
                     self.pre_edit_component = None;
-                    // So does what it had computing: none of it may land in the new design.
+                    // So does what it had computing: none of it may land in the new design, nor is
+                    // that one told what was pasted into the old.
+                    self.pastes.clear();
                     self.cancel_computing();
                     self.tool = None;
                     self.preview.reset();

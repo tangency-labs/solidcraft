@@ -4303,6 +4303,23 @@ fn a_paste_cancelled_midway_names_the_copies_that_are_in() {
     assert_eq!(status(&h), Some(("Pasted a new copy of Left:1".into(), false)));
 }
 
+/// A new design takes the place of one in which the first of two copies is in and the second computes:
+/// nothing is said of a copy in it (#42177 review).
+#[test]
+fn a_new_design_is_not_told_of_a_paste_into_the_old_one() {
+    let mut h = two_copied_parts();
+    h.app.status = None;
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (before + 1, 1), "the second computes");
+    h.app.run("file.new", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (0, 0));
+    let said = status(&h);
+    assert!(said.as_ref().is_none_or(|(text, _)| !text.contains("Pasted")), "{said:?}");
+}
+
 /// The first of two copies is taken out again while the second computes: the second is selected. With
 /// one that is gone in the list, nothing was (#42177 review).
 #[test]
