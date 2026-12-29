@@ -2846,10 +2846,10 @@ impl Default for Slider {
     }
 }
 
-/// The static display suffix a slider's formatter appends to an unscaled value (such as `"×"`,
-/// `"pt"` or `"°"`), or `None` when the formatter has no suffix or scales the number (such as
-/// `"100%"` for `1.0`).
-fn format_suffix(format: fn(f64) -> String) -> Option<String> {
+/// The static display suffix a slider's formatter appends (such as `"×"`, `"pt"` or `"°"`), and
+/// how many times the value the number before it is: 100 for a value shown in percent (`"100%"`
+/// for `1.0`), else 1. `None` when the formatter has no suffix or scales the number otherwise.
+fn format_suffix(format: fn(f64) -> String) -> Option<(f64, String)> {
     let split = |v: f64| -> Option<(f64, String)> {
         let s: String = format(v).chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
         let num_end = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(s.len());
@@ -2859,15 +2859,25 @@ fn format_suffix(format: fn(f64) -> String) -> Option<String> {
     };
     let (n1, s1) = split(1.0)?;
     let (n2, s2) = split(2.0)?;
-    if !s1.is_empty() && s1 == s2 && (n1 - 1.0).abs() < 1e-6 && (n2 - 2.0).abs() < 1e-6 { Some(s1) } else { None }
+    let shown_as = |scale: f64| (n1 - scale).abs() < 1e-6 && (n2 - 2.0 * scale).abs() < 1e-6;
+    let scale = if shown_as(1.0) {
+        1.0
+    } else if s1 == "%" && shown_as(100.0) {
+        100.0
+    } else {
+        return None;
+    };
+    (!s1.is_empty() && s1 == s2).then_some((scale, s1))
 }
 
 /// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
-/// ignored, "−" is a minus, and an unscaled display suffix (such as `"×"` or `"pt"`) is stripped.
-fn typed_number(text: &str, suffix: Option<&str>) -> Option<f64> {
+/// ignored, "−" is a minus, and a display suffix (such as `"×"` or `"pt"`) is stripped. A value
+/// shown in percent is typed in percent, with or without the `%`: `150` is 1.5.
+fn typed_number(text: &str, suffix: Option<&(f64, String)>) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
-    let trimmed = suffix.and_then(|s| text.strip_suffix(s)).unwrap_or(&text);
-    trimmed.parse().ok()
+    let trimmed = suffix.and_then(|(_, s)| text.strip_suffix(s.as_str())).unwrap_or(&text);
+    let typed: f64 = trimmed.parse().ok()?;
+    Some(typed / suffix.map_or(1.0, |(scale, _)| *scale))
 }
 
 /// Whether `event` changes the text of a focused editor.
@@ -2964,7 +2974,7 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
                         }
                     }
                     ctx.data_mut(|data| data.insert_temp(edited, true));
-                    let mut parsed = typed_number(text, suffix.as_deref())?;
+                    let mut parsed = typed_number(text, suffix.as_ref())?;
                     // Quantize to the stored representation (clamping, step grid, integer and `T`)
                     // so `DragValue`'s `EditState::value` equals what `Slider::get_value` reads
                     // back on the next frame instead of clobbering typed text mid-edit on `f32`
