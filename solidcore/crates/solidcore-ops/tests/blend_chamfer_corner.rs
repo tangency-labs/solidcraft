@@ -4446,3 +4446,133 @@ fn an_inside_corner_s_round_leaves_a_duct_between_its_foot_chamfers_open() {
     let added = b.volume(1e-12).unwrap() - before;
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
+
+/// Requesting `ChamferCorner::Facet` on a 6x6x6 cube's 12 edges at `d = 3.0` (the limit that
+/// consumes all 6 original faces) must never silently return the 12-face mitred rhombic
+/// dodecahedron via `taken_whole::at_limit_apart` — at `d = 3.0`, the eight facet planes
+/// `|x| + |y| + |z| <= 3` collapse the 12 chamfer strips to edges, leaving an octahedron
+/// (8 faces, volume 36), so it must either build that faceted octahedron or refuse leaving
+/// the body unchanged.
+#[test]
+fn taken_whole_chamfer_never_silently_drops_facet_corners() {
+    all_fixes();
+    let body = make_box([0.0; 3], [6.0; 3]).unwrap();
+    let edges: Vec<usize> = (0..body.counts().unwrap()[1]).collect();
+    let (before, _) = body.to_record().unwrap();
+    let options = BlendOptions {
+        chamfer_corner: ChamferCorner::Facet,
+        ..BlendOptions::default()
+    };
+    match blend_with(
+        &body,
+        Blend::Chamfer,
+        &edges,
+        &[3.0],
+        &[],
+        Corners::Filled,
+        options,
+    ) {
+        Ok(_) => {
+            let faces = body.counts().unwrap()[0];
+            let vol = body.volume(1e-9).unwrap();
+            assert_eq!(
+                faces, 8,
+                "ChamferCorner::Facet silently returned {faces} faces (vol {vol}) instead of 8 faceted octahedron faces"
+            );
+            assert!((vol - 36.0).abs() < 1e-6, "expected volume 36.0, got {vol}");
+        }
+        Err(_) => {
+            assert_eq!(body.to_record().unwrap().0, before);
+        }
+    }
+}
+
+/// When no vertex has three or more incident edges all picked, `ChamferCorner::Facet` has no
+/// facet corner to build and must behave identically to `ChamferCorner::Mitre` — including on a
+/// boss rim wider than the boss is high and on a 4-edge roof at half the block's width.
+#[test]
+fn facet_chamfer_without_all_picked_corner_matches_mitre_on_boss_rim_and_roof() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::make_cylinder;
+    all_fixes();
+    let facet = BlendOptions {
+        chamfer_corner: ChamferCorner::Facet,
+        ..BlendOptions::default()
+    };
+
+    // 1. Boss rim wider than the boss is high (no 3-edge all-picked vertex).
+    let make_boss = || {
+        let base = make_box([0.0, 0.0, 0.0], [46.424, 18.289, 13.015]).unwrap();
+        let boss = make_cylinder([23.212, 9.1445, 13.015], 3.052, 0.895).unwrap();
+        let body = boolean(base, boss, BooleanOp::Union).unwrap().unwrap();
+        let rim = edge_at(&body, [23.212, 9.1445 + 3.052, 13.91]);
+        (body, rim)
+    };
+    let (b_mitre, rim_m) = make_boss();
+    blend(
+        &b_mitre,
+        Blend::Chamfer,
+        &[rim_m],
+        &[1.291],
+        &[],
+        Corners::Filled,
+    )
+    .expect("boss rim mitre should build");
+    let (b_facet, rim_f) = make_boss();
+    blend_with(
+        &b_facet,
+        Blend::Chamfer,
+        &[rim_f],
+        &[1.291],
+        &[],
+        Corners::Filled,
+        facet,
+    )
+    .expect("boss rim facet should build identically to mitre");
+    let vol_m = b_mitre.volume(1e-9).unwrap();
+    let vol_f = b_facet.volume(1e-9).unwrap();
+    assert!(
+        (vol_f - vol_m).abs() < 1e-6,
+        "boss rim facet vol {vol_f} vs mitre {vol_m}"
+    );
+
+    // 2. Four top edges of a 30 x 20 x 15 block at half its width (d = 10, a roof): each top
+    // corner has 3 edges, only 2 picked, so Facet must match Mitre.
+    let make_roof = || {
+        let body = make_box([0.0, 0.0, 0.0], [30.0, 20.0, 15.0]).unwrap();
+        let picks = [
+            edge_at(&body, [15.0, 0.0, 15.0]),
+            edge_at(&body, [15.0, 20.0, 15.0]),
+            edge_at(&body, [0.0, 10.0, 15.0]),
+            edge_at(&body, [30.0, 10.0, 15.0]),
+        ];
+        (body, picks)
+    };
+    let (r_mitre, picks_m) = make_roof();
+    blend(
+        &r_mitre,
+        Blend::Chamfer,
+        &picks_m,
+        &[10.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("roof mitre should build");
+    let (r_facet, picks_f) = make_roof();
+    blend_with(
+        &r_facet,
+        Blend::Chamfer,
+        &picks_f,
+        &[10.0],
+        &[],
+        Corners::Filled,
+        facet,
+    )
+    .expect("roof facet should build identically to mitre");
+    let rvol_m = r_mitre.volume(1e-9).unwrap();
+    let rvol_f = r_facet.volume(1e-9).unwrap();
+    assert!(
+        (rvol_f - rvol_m).abs() < 1e-6,
+        "roof facet vol {rvol_f} vs mitre {rvol_m}"
+    );
+}

@@ -1332,7 +1332,8 @@ pub(super) fn eval(
         FeatureKind::ReverseNormal { body, faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let turned = mb.traced().then(kernel::reverse_faces(&mb.body, &crate::plain(faces))?);
+            // A closed surface made in the design has a record that holds material (#40402).
+            let turned = mb.traced().then(kernel::reverse_faces(mb.exchange_body()?.as_ref(), &crate::plain(faces))?);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(turned);
             }
@@ -2645,6 +2646,9 @@ pub(super) struct SeamSides {
     let_go: std::cell::Cell<bool>,
     /// The gap measured beside a side the last trim extended ([`extension_gap`]).
     gap: std::cell::RefCell<Option<ExtensionGap>>,
+    /// What is said of the ends that a trim of several surfaces kept and could not extend
+    /// ([`meet_with_kept_ends`]).
+    kept_short: std::cell::RefCell<Vec<String>>,
 }
 
 /// An extended side of a surface that ends on nothing of the other ([`extension_gap`]).
@@ -2673,7 +2677,35 @@ impl ExtensionGap {
 
 impl SeamSides {
     pub(super) fn new(take: kernel::ShortSides) -> Self {
-        Self { take, further: std::cell::RefCell::default(), let_go: std::cell::Cell::default(), gap: std::cell::RefCell::default() }
+        Self {
+            take,
+            further: std::cell::RefCell::default(),
+            let_go: std::cell::Cell::default(),
+            gap: std::cell::RefCell::default(),
+            kept_short: std::cell::RefCell::default(),
+        }
+    }
+
+    /// Forgets the sides a step of a trim of several surfaces left short that are not in what it
+    /// kept (`kept`): extended by a later step ([`meet_with_kept_ends`]), or cut away.
+    fn only_left_in(&self, kept: &[KeptCells]) -> Result<()> {
+        let mut still = Vec::new();
+        for side in self.further.borrow().iter() {
+            let gone = match side.at.filter(|_| side.left_short.is_some()) {
+                Some(at) => !on_a_free_edge(kept, at)?,
+                None => false,
+            };
+            if !gone {
+                still.push(side.clone());
+            }
+        }
+        *self.further.borrow_mut() = still;
+        Ok(())
+    }
+
+    /// Keeps what is said of the kept ends a trim of several surfaces left short.
+    fn kept_short(&self, notes: Vec<String>) {
+        *self.kept_short.borrow_mut() = notes;
     }
 
     /// Keeps what a trim made of the further sides, in place of an earlier try's.
@@ -2716,7 +2748,7 @@ impl SeamSides {
             None => side.note(),
         };
         let measured = gap.iter().flat_map(|gap| gap.notes.iter().cloned());
-        measured.chain(self.further.borrow().iter().filter_map(short)).collect()
+        measured.chain(self.further.borrow().iter().filter_map(short)).chain(self.kept_short.borrow().iter().cloned()).collect()
     }
 
     /// What the feature says where it is built with the nearest side alone because `refused`
@@ -3474,7 +3506,8 @@ fn keep_of(picks: &[Vec3]) -> kernel::TrimKeep<'_> {
 /// cut in turn by each other surface as it was before the feature, never by one already cut, so
 /// no order between them is chosen: three sheets meeting at a corner each keep their quarter.
 /// One point keeps its side of every cut. Several keep the regions they are in after all the
-/// cuts ([`kept_cells`]), not after each one alone. With `stitch`, the kept pieces are sewn
+/// cuts ([`kept_cells`]), not after each one alone. With `extend`, what the cuts left that no longer
+/// reaches another surface is then extended to it ([`meet_with_kept_ends`]). With `stitch`, the kept pieces are sewn
 /// into the first, and the others are then gone; refused unless every surface joins the rest
 /// along an edge ([`all_joined`]). Each other surface is cut where it is shown from the first's
 /// body, and its kept piece goes back where it was. Gives the distance the pieces' edges were
@@ -3515,6 +3548,14 @@ fn several_trim(
         let tools: Vec<(&Traced, &[Vec3])> = members.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, m)| (&m.3, m.4)).collect();
         trimmed.push(kept_cells(shown, picks, &tools, extend, sides)?);
     }
+    if extend && sides.take == kernel::ShortSides::Every {
+        let names: Vec<&str> = members.iter().map(|m| m.1.name.as_str()).collect();
+        let picks: Vec<&[Vec3]> = members.iter().map(|m| m.4).collect();
+        cut_by_further_ends(&mut trimmed, &picks)?;
+        meet_with_kept_ends(&mut trimmed, &names, sides)?;
+        sides.only_left_in(&trimmed)?;
+    }
+    let trimmed = trimmed.into_iter().map(KeptCells::sewn).collect::<Result<Vec<Traced>>>()?;
     if stitch {
         if !all_joined(&trimmed)? {
             return Err(DocError::Invalid("the trimmed surfaces don't all meet along edges: they can't be stitched into one".into()));
@@ -3559,9 +3600,10 @@ fn several_trim(
 /// short of a tool, or a tool that stops short of it, is extended before the first cut, and the
 /// extension is cut with the rest. One that can't be extended whole is extended from the piece
 /// left, and that extension is then cut again by the tools before.
-fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool, sides: &SeamSides) -> Result<Traced> {
+fn kept_cells<'a>(shown: &Traced, picks: &'a [Vec3], tools: &[(&Traced, &'a [Vec3])], extend: bool, sides: &SeamSides) -> Result<KeptCells<'a>> {
+    let drawn = shown.clone();
     let mut shown = shown.clone();
-    let mut tools: Vec<(Traced, &[Vec3])> = tools.iter().map(|(tool, tool_picks)| ((*tool).clone(), *tool_picks)).collect();
+    let mut tools: Vec<(Traced, &'a [Vec3])> = tools.iter().map(|(tool, tool_picks)| ((*tool).clone(), *tool_picks)).collect();
     if extend {
         for (tool, tool_picks) in &mut tools {
             let ([own, other], further) = kernel::extended_to_meet(&shown.body, &tool.body, keep_of(picks), keep_of(tool_picks), sides.take)?;
@@ -3589,27 +3631,215 @@ fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], exte
         Ok(cut)
     };
     if picks.len() <= 1 {
-        return cut_through(keep_of(picks));
+        let cells = vec![(cut_through(keep_of(picks))?, keep_of(picks))];
+        return Ok(KeptCells { drawn, shown, tools, cells });
     }
     // Within a few millionths of the surface's size, a point lies on a piece already kept.
     let tolerance = 4e-6 * shown.body.size().max(1e-9);
-    let mut cells: Vec<Traced> = Vec::new();
+    let mut cells: Vec<(Traced, kernel::TrimKeep<'a>)> = Vec::new();
     for p in picks {
-        let on_a_cell = cells.iter().any(|c| (0..c.body.face_count()).any(|f| matches!(c.body.point_lies_on_face(f, *p, tolerance), Ok(Some(_)))));
+        let on_a_cell =
+            cells.iter().any(|(c, _)| (0..c.body.face_count()).any(|f| matches!(c.body.point_lies_on_face(f, *p, tolerance), Ok(Some(_)))));
         if !on_a_cell {
-            cells.push(cut_through(kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
+            let keep = kernel::TrimKeep::Regions(std::slice::from_ref(p));
+            cells.push((cut_through(keep)?, keep));
         }
     }
-    match cells.len() {
-        0 => Err(DocError::Invalid("pick the side of the surface to keep".into())),
-        1 => cells.pop().ok_or_else(|| DocError::Invalid("pick the side of the surface to keep".into())),
-        _ => {
-            let bodies: Vec<&kernel::Body> = cells.iter().map(|c| &c.body).collect();
-            let sewn = kernel::stitch(&bodies, 0.0)?;
-            let parts: Vec<&Traced> = cells.iter().collect();
-            Ok(Traced::step(sewn, &parts))
+    Ok(KeptCells { drawn, shown, tools, cells })
+}
+
+/// What the cuts of a [`several_trim`] kept of one of its surfaces ([`kept_cells`]).
+struct KeptCells<'a> {
+    /// The surface as it was before the trim.
+    drawn: Traced,
+    /// The surface as it was cut: with `extend`, extended.
+    shown: Traced,
+    /// The others as they cut it, in the order of the trim, each with the points it keeps.
+    tools: Vec<(Traced, &'a [Vec3])>,
+    /// The pieces, each with what it was kept by.
+    cells: Vec<(Traced, kernel::TrimKeep<'a>)>,
+}
+
+impl KeptCells<'_> {
+    /// The pieces sewn into one body.
+    fn sewn(mut self) -> Result<Traced> {
+        match self.cells.len() {
+            0 | 1 => self.cells.pop().map(|(cell, _)| cell).ok_or_else(|| DocError::Invalid("pick the side of the surface to keep".into())),
+            _ => {
+                let bodies: Vec<&kernel::Body> = self.cells.iter().map(|(c, _)| &c.body).collect();
+                let sewn = kernel::stitch(&bodies, 0.0)?;
+                let parts: Vec<&Traced> = self.cells.iter().map(|(c, _)| c).collect();
+                Ok(Traced::step(sewn, &parts))
+            }
         }
     }
+
+    /// Cuts each piece again by `tool`, which keeps `keep`, where it can: gives the last refusal.
+    fn cut_again(&mut self, tool: &kernel::Body, keep: kernel::TrimKeep<'_>) -> Result<Option<DocError>> {
+        let mut refused = None;
+        for (cell, own) in &mut self.cells {
+            let again = kernel::mutual_trim_part(&cell.body, &self.shown.body, tool, *own, keep, false, kernel::ShortSides::Nearest);
+            match again.map_err(DocError::from) {
+                Ok((made, ..)) => *cell = Traced::step(made, &[&*cell]),
+                Err(e) if stopped(&e) => return Err(e),
+                Err(e) => refused = Some(e),
+            }
+        }
+        Ok(refused)
+    }
+
+    /// Takes `grown`, the piece `cell` extended to meet the tool `met`, cut again by every other
+    /// tool, which it can have run through; or (`of_drawn`) the surface as drawn extended there, cut
+    /// by them all for that piece. Gives why where that can't be done: the piece then stays as it was.
+    fn take(&mut self, cell: usize, (grown, of_drawn): (kernel::Body, bool), met: usize) -> Result<Option<String>> {
+        let Some((was, keep)) = self.cells.get(cell).cloned() else { return Ok(None) };
+        let mut cut = Traced::step(grown, &[if of_drawn { &self.drawn } else { &was }]);
+        let sheet = if of_drawn { cut.clone() } else { self.shown.clone() };
+        for (tool, tool_picks) in self.tools.iter().enumerate().filter(|(k, _)| of_drawn || *k != met).map(|(_, tool)| tool) {
+            let again = kernel::mutual_trim_part(&cut.body, &sheet.body, &tool.body, keep, keep_of(tool_picks), false, kernel::ShortSides::Nearest);
+            match again.map_err(DocError::from) {
+                Ok((kept, ..)) => cut = Traced::step(kept, &[&cut]),
+                Err(e) if stopped(&e) => return Err(e),
+                Err(e) => return Ok(Some(format!("extended there, it can't be cut again: {e}"))),
+            }
+        }
+        if let Some(slot) = self.cells.get_mut(cell) {
+            slot.0 = cut;
+        }
+        Ok(None)
+    }
+}
+
+/// Extends what the cuts kept of each surface of a [`several_trim`] (`kept`, the bodies `names`)
+/// to each other surface it no longer reaches ([`kernel::kept_ends_to_meet`], #42906): the whole
+/// surface reached it, by an end that was cut away, and the end that is kept stops short. Each pair
+/// of pieces is asked, and once more while pieces are still extended, as one extended can be what
+/// another comes down on. An end that can't be extended is said, not left short in silence.
+fn meet_with_kept_ends(kept: &mut [KeptCells], names: &[&str], sides: &SeamSides) -> Result<()> {
+    for turn in 1..=kept.len() {
+        let (mut extended, mut short) = (false, Vec::new());
+        for a in 0..kept.len() {
+            for b in a + 1..kept.len() {
+                extended |= pair_with_kept_ends(kept, [a, b], names, &mut short)?;
+            }
+        }
+        if !extended || turn == kept.len() {
+            sides.kept_short(short);
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Cuts the pieces of every other surface of `kept` again by piece `cell` of `own`, extended to meet
+/// `met`: a surface whose faces lie on several surfaces cuts only where it reaches, so what the
+/// extension reaches is not cut there yet. One on a single surface cuts with all of it, extended,
+/// and has. Gives why where a piece of `met` can't be cut; any other the extension need not reach.
+fn cut_by_the_extended(kept: &mut [KeptCells], own: usize, cell: usize, met: usize) -> Result<Option<String>> {
+    let Some(of) = kept.get(own).filter(|of| of.shown.body.face_count() > 1) else { return Ok(None) };
+    let Some((by, keep)) = of.cells.get(cell).cloned() else { return Ok(None) };
+    let mut why = None;
+    for (k, x) in kept.iter_mut().enumerate().filter(|(k, _)| *k != own) {
+        let refused = x.cut_again(&by.body, keep)?;
+        if k == met {
+            why = refused.map(|e| format!("it can't be cut where the other is extended to it: {e}"));
+        }
+    }
+    Ok(why)
+}
+
+/// Cuts the pieces of each surface of `kept` by the further ends of every other one of several faces
+/// ([`kernel::further_ends`]), before any piece is asked what it reaches. An end cut away counts as
+/// well: it cuts the others all the same.
+fn cut_by_further_ends(kept: &mut [KeptCells], picks: &[&[Vec3]]) -> Result<()> {
+    for own in 0..kept.len() {
+        for other in (0..kept.len()).filter(|other| *other != own) {
+            let (Some(of), Some(cut)) = (kept.get(own), kept.get(other)) else { continue };
+            if of.shown.body.face_count() == 1 {
+                continue;
+            }
+            let ends = match kernel::further_ends(&of.shown.body, &of.drawn.body, &cut.shown.body).map_err(DocError::from) {
+                Ok(ends) => ends,
+                Err(e) if stopped(&e) => return Err(e),
+                // The trim is made without them.
+                Err(_) => continue,
+            };
+            for end in ends {
+                if let Some(cut) = kept.get_mut(other) {
+                    cut.cut_again(&end, keep_of(picks.get(own).copied().unwrap_or_default()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `at` lies on a free edge of one of the pieces of `kept`.
+fn on_a_free_edge(kept: &[KeptCells], at: Vec3) -> Result<bool> {
+    for (cell, _) in kept.iter().flat_map(|x| &x.cells) {
+        let topology = cell.body.topology();
+        for edge in (0..topology.edge_count()).filter(|e| topology.edge_faces(*e).len() == 1) {
+            // (where the kernel can't tell, the side stays told)
+            let gap = unless_stopped(kernel::edge_distance(&cell.body, edge, at).map_err(DocError::from))?;
+            if gap.is_none_or(|gap| gap.is_some_and(|d| d <= 4e-6 * cell.body.size().max(1e-9))) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// One pair of surfaces of [`meet_with_kept_ends`]: whether a piece of one was extended. `short` is
+/// given what is said of each end that can't be.
+fn pair_with_kept_ends(kept: &mut [KeptCells], [a, b]: [usize; 2], names: &[&str], short: &mut Vec<String>) -> Result<bool> {
+    let count = |kept: &[KeptCells], k: usize| kept.get(k).map_or(0, |x| x.cells.len());
+    let mut any = false;
+    for cell_a in 0..count(kept, a) {
+        for cell_b in 0..count(kept, b) {
+            let (Some(of_a), Some(of_b)) = (kept.get(a), kept.get(b)) else { continue };
+            let (Some((part_a, _)), Some((part_b, _))) = (of_a.cells.get(cell_a), of_b.cells.get(cell_b)) else { continue };
+            let met =
+                kernel::kept_ends_to_meet([&part_a.body, &of_a.shown.body, &of_a.drawn.body], [&part_b.body, &of_b.shown.body, &of_b.drawn.body])
+                    .map_err(DocError::from);
+            let mut say = |own: usize, other: usize, at: Option<Vec3>, why: String| {
+                let (Some(own), Some(other)) = (names.get(own), names.get(other)) else { return };
+                let at = at.map_or_else(|| "an end of it".to_string(), |p| format!("its end at {}", seam_point(p)));
+                let note = format!("`{own}` is not extended to meet `{other}`: {at} is left short: {why}");
+                if !short.contains(&note) {
+                    short.push(note);
+                }
+            };
+            let (grown, told) = match met {
+                Ok(met) => met,
+                Err(e) if stopped(&e) => return Err(e),
+                // The trim is made: only how these two pieces lie can't be told.
+                Err(e) => {
+                    say(a, b, None, format!("how the two lie can't be measured: {e}"));
+                    continue;
+                }
+            };
+            for side in told {
+                let (own, other) = if side.surface == "first" { (a, b) } else { (b, a) };
+                if let Some(why) = side.left_short {
+                    say(own, other, side.at, why);
+                }
+            }
+            for (body, own, cell, other) in grown.into_iter().zip([(a, cell_a, b), (b, cell_b, a)]).filter_map(|(g, (o, c, x))| Some((g?, o, c, x))) {
+                // A surface's tools are the others in order, itself left out.
+                let met = if other > own { other - 1 } else { other };
+                match kept.get_mut(own).map(|x| x.take(cell, body, met)).transpose()?.flatten() {
+                    None => {
+                        any = true;
+                        if let Some(why) = cut_by_the_extended(kept, own, cell, other)? {
+                            say(other, own, None, why);
+                        }
+                    }
+                    Some(why) => say(own, other, None, why),
+                }
+            }
+        }
+    }
+    Ok(any)
 }
 
 /// Adds to a Stitch's warning, which has just said that `sewn` is open, the faces left apart where
