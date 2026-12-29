@@ -1360,3 +1360,4 @@ crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) /
 crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1
 crates/solidcore-kernel/src/eval/agreement.rs	walk	with_capacity	1	proven	Vec::with_capacity(brep.edges.len())	the length of a collection already in memory
+crates/solidcore-faceted/src/mesh_pieces.rs	separate_pieces	step_by	1	proven	step_by((shell.len() / TRIES).max(1))	.max(1) keeps the step at one or more
