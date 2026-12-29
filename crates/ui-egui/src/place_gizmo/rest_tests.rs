@@ -186,6 +186,9 @@ fn rest_angle_reading_takes_the_keyboard_from_height_and_leaves_width_alone() {
     let mut h = plate();
     let made = h.app.run("plastic.rest", json!({"position":[40,25,10],"width":6,"length":16,"height":2})).unwrap();
     h.step(&json!({"call":"ui.editFeature","params":{"feature":made["name"]}})).unwrap();
+    // In the top view Height is end-on and deliberately uses the fallback field.
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.camera", "params": {"target": [48,25,10], "distance": 95}})).unwrap();
     h.settle();
     let sizes = |h: &Harness| {
         let crate::dialogs::Kind::Plastic(crate::dialogs_plastic::Pl::Rest { width, height, .. }) = &h.app.dialog.as_ref().unwrap().kind else {
