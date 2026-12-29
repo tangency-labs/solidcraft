@@ -9648,7 +9648,7 @@ mod tests {
             // Round the base's rim, each wall faces away from the axis.
             let q = solidcraft_kernel::query::Query::of(body);
             let mut seen = std::collections::BTreeSet::new();
-            for p in body.edges().into_iter().flat_map(|e| e.points).filter(|p| p.z.abs() < 1e-6) {
+            for p in body.edges(0.1).unwrap().into_iter().flat_map(|e| e.points).filter(|p| p.z.abs() < 1e-6) {
                 for (_, f) in q.faces_at(p, 1e-4) {
                     let n = q.face_uv(f, p, 1e-4).and_then(|uv| q.face_normal(f, uv)).unwrap();
                     assert!(n.dot(p) > 0.0, "{name}: face {f} at {p} faces {n}");
