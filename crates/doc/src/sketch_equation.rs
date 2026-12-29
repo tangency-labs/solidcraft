@@ -902,7 +902,6 @@ mod tests {
         assert!(fit.points.iter().all(|p| (p.z - 5.0).abs() < 1e-9), "a flat circle at z = 5");
     }
 
-    /// The explicit form is a plane curve: it takes no `z`, which `check` refuses.
     /// Cylindrical and spherical formulas (#35574) draw what the same curve written out in x, y and
     /// z draws, a plain angle in degrees as in `sin()`.
     #[test]
@@ -955,6 +954,7 @@ mod tests {
         }
     }
 
+    /// The explicit form is a plane curve: it takes no `z`, which `check` refuses.
     #[test]
     fn the_explicit_form_takes_no_z() {
         let vals = BTreeMap::new();
