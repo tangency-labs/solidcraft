@@ -130,10 +130,10 @@ fn model_part_prompt(part: Option<&str>, material: Option<&str>) -> String {
     };
     out.push_str(&format!(
         "Workflow:\n\
-         1. Load `solidcraft://skill/solidcraft-modeling/reference.md` (or `skill_reference {{\"skill\":\"solidcraft-modeling\"}}`){sheet_hint} and run `inspect_design {{\"measure\":false,\"sketches\":false}}`. If connected to the desktop app and the open design already has features, ask before calling `new_design`.\n\
+         1. Load `solidcraft://skill/solidcraft-modeling/reference.md` (or `skill_reference {{\"skill\":\"solidcraft-modeling\"}}`){sheet_hint} and run `inspect_design {{\"measure\":false,\"sketches\":false}}`. If connected to the desktop app and the open design already has features, ask before starting a new one (`file.new`).\n\
          2. Plan in numbers first: user parameters (mm/deg, Z up), origin-centered placement, feature order (use `solid.box`/`solid.cylinder`/`solid.hole` when no custom profile is needed; fillet outside edges before `solid.shell`; place interior features after the shell and wall cuts last), exact midpoint picks, and expected volume and bounding box per stage.\n\
          3. Build in 2-4 `batch` calls with `\"verbose\": false`, naming every feature and using expression strings (not bare numbers) wherever geometry must follow parameters. End every sketch at `dof: 0`.\n\
-         4. Verify each stage with `measure {{}}` against your computed volume and bbox, check round holes/bosses with `body_topology {{\"faces\":\"cylinders\"}}`, test parametric rebuilds with `check_parameters`, and finish with `screenshot {{\"source\":\"model\",\"view\":\"iso\",\"width\":480,\"height\":320}}`."
+         4. Verify each stage with `measure {{}}` against your computed volume and bbox, check round holes/bosses with `body_topology {{\"faces\":\"cylinders\"}}`, test parametric rebuilds with `inspect.parameter_variants`, which leaves the design unchanged, and finish with `screenshot {{\"source\":\"model\",\"view\":\"iso\",\"width\":480,\"height\":320}}`."
     ));
     out
 }
@@ -151,10 +151,10 @@ fn edit_design_prompt(goal: Option<&str>, target: Option<&str>) -> String {
     }
     out.push_str(
         "Workflow:\n\
-         1. Map the design without rebuilding: call `inspect_design {\"measure\":false,\"sketches\":false}`, `execute parameters.list {\"filter\":\"feature\"}`, and `measure {}` for a baseline. Use `solidcraft://body/{name}`, `solidcraft://sketch/{name}`, or `solidcraft://feature/{id}` to inspect only the specific targets involved.\n\
-         2. Prefer editing existing parameters (`set_parameter` / `parameters.change`) or feature definitions (`timeline.edit`) rather than deleting and remodeling so downstream picks and history stay intact. Check `timeline.dependents` before deleting any feature, and take `edit.checkpoint` before risky or multi-step edits.\n\
+         1. Map the design without rebuilding: call `inspect_design {\"measure\":false,\"sketches\":false}`, `call_command {\"id\":\"parameters.list\",\"params\":{\"filter\":\"feature\"}}`, and `measure {}` for a baseline. Use `solidcraft://body/{name}`, `solidcraft://sketch/{name}`, or `solidcraft://feature/{id}` to inspect only the specific targets involved.\n\
+         2. Prefer editing existing parameters (`parameters.change`) or feature definitions (`timeline.edit`), through `call_command` or `batch`, rather than deleting and remodeling so downstream picks and history stay intact. Check `timeline.dependents` before deleting any feature, and take `edit.checkpoint` before risky or multi-step edits.\n\
          3. Send independent edits in one `batch`, predict the expected volume or centre-of-mass delta, then verify with `measure {}` and confirm `inspect_design {\"measure\":false,\"sketches\":false}` reports no feature errors or warnings.\n\
-         4. If the edit must remain parametric, verify with `check_parameters`, and take a top-view model render if interior features changed.",
+         4. If the edit must remain parametric, try low and high values with `inspect.parameter_variants`, which leaves the design unchanged, and take a top-view model render if interior features changed.",
     );
     out
 }
@@ -174,8 +174,8 @@ fn check_parameters_prompt(parameters: Option<&str>, ranges: Option<&str>) -> St
         "Workflow:\n\
          1. Run `inspect_design {\"measure\":false,\"sketches\":false}` to list all user parameters, sketch DOFs, and baseline timeline health. Flag any sketch with `dof > 0`.\n\
          2. Record baseline measurements with `measure {\"summary\":true}` and round-feature axes with `body_topology {\"faces\":\"cylinders\"}` where relevant.\n\
-         3. Sweep each driving parameter across its low and high bounds using `check_parameters {\"set\": {...}}` (or `execute inspect.parameter_variants` for multi-parameter combinations) so the open design is left unchanged. Check for `errors: []`, boolean-retry warnings, valid closed volumes, expected bbox shifts, and zero-distance sign flips.\n\
-         4. Summarize every tested state (values, volume, bbox, errors/warnings) and call out any fragile expressions, hard-coded numbers that failed to follow parameters, or under-constrained sketches.",
+         3. Try the low and high bounds of each driving parameter, and combinations of them: `call_command {\"id\":\"inspect.parameter_variants\",\"params\":{\"variants\":[{\"name\":\"low\",\"set\":{\"width\":\"40 mm\"}},{\"name\":\"high\",\"set\":{\"width\":\"120 mm\"}}]}}`. Each variant is rebuilt in a copy, so the open design is never changed. The reply compares it with the design as it is now: features that newly fail or warn, joints and sketches that flip or fail, and, when nothing breaks, the volume and body counts. Check for `ok: true`, no open bodies, and the volume change you expect, also where a distance crosses zero.\n\
+         4. Summarize every tested state (values, volume, what newly fails or warns) and call out any fragile expressions, hard-coded numbers that failed to follow parameters, or under-constrained sketches.",
     );
     out
 }
@@ -188,7 +188,7 @@ fn diagnose_feature_prompt(feature: Option<&str>) -> String {
     out.push_str(
         "Workflow:\n\
          1. Run `inspect_design {\"measure\":false,\"sketches\":false}` to identify every feature with a non-null `error` or `warning` in timeline order.\n\
-         2. Inspect the first root-cause feature via `solidcraft://feature/{id}` (`timeline.inspect`), check its downstream impact with `execute timeline.dependents`, and inspect any referenced sketch via `solidcraft://sketch/{name}` (`sketch.inspect`).\n\
+         2. Inspect the first root-cause feature via `solidcraft://feature/{id}` (`timeline.inspect`), check its downstream impact with `timeline.dependents` (through `call_command`), and inspect any referenced sketch via `solidcraft://sketch/{name}` (`sketch.inspect`).\n\
          3. Identify the root cause (e.g. unresolved edge/face pick, degenerate zero dimension, under-constrained sketch, shell/fillet ordering, boolean coincidence, or bad parameter expression). Use `solidcraft://command/{id}` if you need the exact parameter schema for an edit command.\n\
          4. Take `edit.checkpoint`, apply the smallest in-place fix (`parameters.change` or `timeline.edit`), confirm every timeline feature now has `error: null` and `warning: null`, and verify the resulting geometry with `measure {}`.",
     );
@@ -208,10 +208,10 @@ fn assembly_clearance_prompt(occurrences: Option<&str>, joint: Option<&str>) -> 
     }
     out.push_str(
         "Workflow:\n\
-         1. Read `solidcraft://skill/solidcraft-mechanisms/reference.md` if needed, then map the assembly with `inspect_design {\"measure\":false,\"sketches\":false,\"joints\":\"summary\"}` and `execute joint.list {\"moving_only\":true,\"dof_free_only\":true,\"summary\":true}`.\n\
-         2. Verify grounding (`fixed` vs `floating`), unexpected `conflicts`, and per-occurrence `dof`. Inspect individual parts with `solidcraft://body/{name}` or `execute occurrence.properties` rather than dumping full `component.list`.\n\
-         3. Check static overlaps and gaps (`execute contact.check`, `execute inspect.interference`, `execute inspect.clearance`).\n\
-         4. For moving joints or motion studies, run `execute joint.sweep {\"report_gaps\":true, ...}`, `execute joint.find_limits`, or `execute motion.interference` without leaving the assembly out of its nominal pose. Report colliding pairs, minimum clearance in mm, stop angles/positions, and actionable clearance fixes.",
+         1. Read `solidcraft://skill/solidcraft-mechanisms/reference.md` if needed, then map the assembly with `inspect_design {\"measure\":false,\"sketches\":false,\"joints\":\"summary\"}` and `call_command {\"id\":\"joint.list\",\"params\":{\"moving_only\":true,\"dof_free_only\":true,\"summary\":true}}`.\n\
+         2. Verify grounding (`fixed` vs `floating`), unexpected `conflicts`, and per-occurrence `dof`. Inspect individual parts with `solidcraft://body/{name}` or `occurrence.properties` (through `call_command`) rather than dumping full `component.list`.\n\
+         3. Check static overlaps and gaps with `call_command`: `contact.check`, `inspect.interference`, `inspect.clearance`.\n\
+         4. For moving joints or motion studies, run `joint.sweep` (`\"report_gaps\": true`), `joint.find_limits` or `motion.interference` through `call_command`, without leaving the assembly out of its nominal pose. Report colliding pairs, minimum clearance in mm, stop angles/positions, and actionable clearance fixes.",
     );
     out
 }

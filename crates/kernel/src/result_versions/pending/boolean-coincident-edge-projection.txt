@@ -1,1 +1,0 @@
-boolean: coincident curved faces refuse a boundary edge whose projection cannot be certified (#35013)

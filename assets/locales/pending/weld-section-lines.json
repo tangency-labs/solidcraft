@@ -28,5 +28,10 @@
     "prefs.appearance.weld_lines": "焊缝上的线",
     "prefs.appearance.weld_lines_shown": "显示截面",
     "prefs.appearance.weld_lines_hidden": "仅轮廓"
+  },
+  "de": {
+    "prefs.appearance.weld_lines": "Linien auf Schweißnähten",
+    "prefs.appearance.weld_lines_hidden": "Nur Umriss",
+    "prefs.appearance.weld_lines_shown": "Schnittlinien anzeigen"
   }
 }

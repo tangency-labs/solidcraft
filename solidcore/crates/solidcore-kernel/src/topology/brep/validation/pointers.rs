@@ -28,7 +28,7 @@
 use super::spatial::SpatialIndex;
 use super::{invalid, required, Object, Reports};
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{EntityRef, Result};
+use crate::error::{ignored, EntityRef, Result};
 use crate::geom::assert_array::{AssertArray, AssertReport, ReportSpec};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -1032,7 +1032,72 @@ fn check_edges(
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     repair_ends: bool,
 ) -> Result<()> {
-    for e in p1::edges(b, None)? {
+    let edges = p1::edges(b, None)?;
+    let mut prechecked: BTreeMap<EdgeId, (bool, bool)> = BTreeMap::new();
+    if !repair_ends && edges.len() >= 8 && !crate::beside::declines(k) {
+        let mut work: Vec<(EdgeId, EdgeuseId, crate::geom::object::ObjectRef)> = Vec::new();
+        for &e in &edges {
+            if crate::geom::check_memo::edge_clean(k, e) {
+                continue;
+            }
+            let Ok(Some(primary)) = b.edge(e).map(|rec| rec.edgeuses.first().copied()) else {
+                continue;
+            };
+            let Ok(orient) = b.edgeuse(primary).map(|rec| rec.orientation) else {
+                continue;
+            };
+            let eu = if orient == OrientType::Same {
+                primary
+            } else {
+                let Ok(Some(m)) = cache.mate(b, primary, false) else {
+                    continue;
+                };
+                m
+            };
+            work.push((e, eu, keys(EntityRef::Edge(e))));
+        }
+        if work.len() >= 4 {
+            let b_ref: &Brep = b;
+            if let Some(made) = crate::beside::work_beside(
+                k,
+                work.len(),
+                |wk, idx| -> Result<(EdgeId, bool, bool)> {
+                    let Some(&(e, eu, owner)) = work.get(idx) else {
+                        return Err(invalid("precheck edge index out of bounds"));
+                    };
+                    let (good, turned_back) = match edge_geometry(
+                        wk,
+                        EdgePass::Check {
+                            body: b_ref,
+                            clean: false,
+                        },
+                        e,
+                        eu,
+                        owner,
+                    ) {
+                        Ok(turned_back) => (true, turned_back),
+                        Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                        Err(_) => (false, false),
+                    };
+                    Ok((e, good, turned_back))
+                },
+            ) {
+                for (res, counted) in made {
+                    k.work_counters.add_counted(&counted);
+                    match res {
+                        Ok((e, good, turned_back)) => {
+                            prechecked.insert(e, (good, turned_back));
+                        }
+                        Err(err) if err.is_cancelled() => return Err(err),
+                        // (an unported step: the walk meets it at its edge, after what it
+                        // reports or stops on before)
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    for e in edges {
         r.check(b, 57, true, EntityRef::Edge(e))?;
         let primary = required(b.edge(e)?.edgeuses.first().copied())?;
         let orientation = b.edgeuse(primary)?.orientation;
@@ -1061,10 +1126,13 @@ fn check_edges(
             b.tolerance() * 0.99,
             tol,
         )?;
-        let (good, turned_back) = match check_edge_geometry(k, b, e, cache, keys, repair_ends) {
-            Ok(turned_back) => (true, turned_back),
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            Err(_) => (false, false),
+        let (good, turned_back) = match prechecked.get(&e).copied() {
+            Some(pair) => pair,
+            None => match check_edge_geometry(k, b, e, cache, keys, repair_ends) {
+                Ok(turned_back) => (true, turned_back),
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Err(_) => (false, false),
+            },
         };
         r.check(b, 61, good, EntityRef::Edge(e))?;
         // Not upstream (#21105): an end that turns back is reported, not repaired
@@ -1310,7 +1378,7 @@ fn vertex_neighbourhood_edges(k: &Kernel, b: &Brep, v: VertexId) -> Result<Verte
         let Some(curve) = data.curve.as_ref() else {
             continue;
         };
-        let bbox = exclusion_probe(crate::query::edge::calculate_bounding_box(
+        let bbox = ignored(crate::query::edge::calculate_bounding_box(
             k,
             b,
             e,
@@ -1347,16 +1415,6 @@ fn vertex_neighbourhood_edges(k: &Kernel, b: &Brep, v: VertexId) -> Result<Verte
         edges: local,
         anchors,
     })
-}
-
-/// An unsuccessful geometric query cannot prove clearance. Keep operational
-/// cancellation and unavailable implementation errors distinct from a finding.
-fn exclusion_probe<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
 }
 
 /// A geometric refusal remains a normal numbered pointer report. In particular,
@@ -1507,7 +1565,7 @@ fn surface_cell_hull(
                 }
             })
         }
-        _ => exclusion_probe(surface.certified_hull(k, cell))?.flatten(),
+        _ => ignored(surface.certified_hull(k, cell))?.flatten(),
     }
     .filter(|(rows, slack)| {
         let columns = rows.first().map_or(0, Vec::len);
@@ -1563,7 +1621,7 @@ fn surface_clears(
         box_distance(&bounds, point) >= radius
     };
     let Some(whole) =
-        exclusion_probe(surface.calculate_bounding_box(k, domain, [true, false, false], true))?
+        ignored(surface.calculate_bounding_box(k, domain, [true, false, false], true))?
             .and_then(|boxes| boxes.normal_box)
             .filter(Extent3d::is_defined)
     else {
@@ -1620,8 +1678,7 @@ pub(crate) fn curve_clears(
         }
         asked += 1;
         // only a box that bounds the curve proves anything: a sampled one counts as reaching
-        let Some(mut cell_box) = exclusion_probe(curve.certified_bounding_box(k, &cell))?.flatten()
-        else {
+        let Some(mut cell_box) = ignored(curve.certified_bounding_box(k, &cell))?.flatten() else {
             return Ok(false);
         };
         cell_box.expand_absolute(zone);
@@ -1653,6 +1710,33 @@ pub fn vertex_ball_reaches(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool
         failed: false,
     };
     check_vertex_clearance(k, b, &mut r, &[v])?;
+    Ok(r.failed)
+}
+
+/// Whether the check refuses a face, edge or vertex of `b` for a tolerance too wide for the
+/// body's: Test #5, #59 or #82, the last with its excuse for a vertex whose ball reaches no
+/// topology it does not bound ([`check_vertex_exclusion`]).
+///
+/// # Errors
+///
+/// Those of [`vertex_ball_reaches`].
+pub fn tolerance_too_wide(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let limit = wide_vertex_limit(b);
+    for &f in b.face_list() {
+        if b.face(f)?.tolerance >= limit {
+            return Ok(true);
+        }
+    }
+    for e in p1::edges(b, None)? {
+        if b.edge(e)?.tolerance >= limit {
+            return Ok(true);
+        }
+    }
+    let mut r = Reports {
+        array: None,
+        failed: false,
+    };
+    check_vertex_exclusion(k, b, &mut r)?;
     Ok(r.failed)
 }
 
@@ -1711,20 +1795,15 @@ impl Obstacle<'_> {
                     }
                 } else {
                     (
-                        exclusion_probe(surface.calculate_bounding_box(
-                            k,
-                            c,
-                            [true, false, false],
-                            true,
-                        ))?
-                        .and_then(|boxes| boxes.normal_box),
+                        ignored(surface.calculate_bounding_box(k, c, [true, false, false], true))?
+                            .and_then(|boxes| boxes.normal_box),
                         None,
                         *zone,
                     )
                 }
             }
             (Self::Edge { curve, zone, .. }, Cell::Curve(c)) => (
-                exclusion_probe(curve.certified_bounding_box(k, c))?.flatten(),
+                ignored(curve.certified_bounding_box(k, c))?.flatten(),
                 None,
                 *zone,
             ),
@@ -1753,7 +1832,7 @@ fn plane_cell_corners(
         Point2::new(lo.x, hi.y),
         Point2::new(hi.x, hi.y),
     ] {
-        match exclusion_probe(surface.evaluate_point(k, uv))? {
+        match ignored(surface.evaluate_point(k, uv))? {
             Some(p) if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() => corners.push(p),
             _ => return Ok(None),
         }
@@ -1814,14 +1893,10 @@ fn tube_clears_with(
             zone,
         } = obstacle
         {
-            if let Some(mut whole) = exclusion_probe(surface.calculate_bounding_box(
-                k,
-                domain,
-                [true, false, false],
-                true,
-            ))?
-            .and_then(|boxes| boxes.normal_box)
-            .filter(Extent3d::is_defined)
+            if let Some(mut whole) =
+                ignored(surface.calculate_bounding_box(k, domain, [true, false, false], true))?
+                    .and_then(|boxes| boxes.normal_box)
+                    .filter(Extent3d::is_defined)
             {
                 whole.expand_absolute(*zone);
                 if tube_whole.min_distance(&whole) >= radius {
@@ -1906,7 +1981,7 @@ fn uv_box_clears_trims(
                 return Ok(false);
             }
             asked += 1;
-            let Some(b3) = exclusion_probe(trim_curve.certified_bounding_box(k, &cell))?
+            let Some(b3) = ignored(trim_curve.certified_bounding_box(k, &cell))?
                 .flatten()
                 .filter(Extent3d::is_defined)
             else {
@@ -2042,13 +2117,13 @@ fn planar_trimmed_face_clears(
         };
         let mut prev_eu = last_eu;
         for &curr_eu in &eus {
-            let Some(prev_eval) = exclusion_probe(eu3::normalized_evaluate(
+            let Some(prev_eval) = ignored(eu3::normalized_evaluate(
                 k, b, prev_eu, 1.0, true, false, false,
             ))?
             else {
                 return Ok(false);
             };
-            let Some(curr_eval) = exclusion_probe(eu3::normalized_evaluate(
+            let Some(curr_eval) = ignored(eu3::normalized_evaluate(
                 k, b, curr_eu, 0.0, true, false, false,
             ))?
             else {
@@ -2133,7 +2208,7 @@ fn planar_trimmed_face_clears(
             return Ok(false);
         }
         asked += 1;
-        let Some(box_c) = exclusion_probe(curve.certified_bounding_box(k, &cell))?
+        let Some(box_c) = ignored(curve.certified_bounding_box(k, &cell))?
             .flatten()
             .filter(Extent3d::is_defined)
         else {
@@ -2163,7 +2238,7 @@ fn planar_trimmed_face_clears(
             );
             let mut pc = PointClassification::<EntityRef>::new(face_tol);
             let classified = k.with_held_trim_raise_ref(|k| {
-                exclusion_probe(crate::query::face::p2::point_classify(
+                ignored(crate::query::face::p2::point_classify(
                     k,
                     b,
                     f,
@@ -2250,7 +2325,7 @@ fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) ->
         let Some(surface) = face.surface.as_ref() else {
             return Ok(true);
         };
-        let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
+        let Some(surface) = ignored(surface.clone_for_evaluation())? else {
             return Ok(true);
         };
         let obstacle = Obstacle::Face {
@@ -2327,7 +2402,7 @@ fn face_contact(
         &mut services,
     );
     *caches = services.into_caches();
-    let Some(drop) = exclusion_probe(drop)?.filter(|drop| {
+    let Some(drop) = ignored(drop)?.filter(|drop| {
         drop.success
             && drop.gap.is_finite()
             && drop.result_uv.x.is_finite()
@@ -2349,7 +2424,7 @@ fn face_contact(
         return proven(k, b);
     }
     let mut classification = PointClassification::<EntityRef>::new(b.face(f)?.tolerance);
-    let classified = exclusion_probe(crate::query::face::p2::point_classify(
+    let classified = ignored(crate::query::face::p2::point_classify(
         k,
         b,
         f,
@@ -2448,7 +2523,7 @@ fn check_vertex_clearance(
             // The missing surface has already been reported by the pointer check.
             continue;
         }
-        let bbox = exclusion_probe(crate::query::face::p1::calculate_bounding_box(
+        let bbox = ignored(crate::query::face::p1::calculate_bounding_box(
             k, &mut *b, f, false,
         ))?
         .filter(Extent3d::is_defined);
@@ -2494,7 +2569,7 @@ fn check_vertex_clearance(
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             continue;
         };
-        let surface = exclusion_probe(surface.clone_for_evaluation())?;
+        let surface = ignored(surface.clone_for_evaluation())?;
         for idx in active {
             k.check_cancelled("topology::brep::validation::vertex_exclusion")?;
             let (Some(&v), Some(&(point, radius))) = (vertices.get(idx), vertex_balls.get(idx))
@@ -2505,7 +2580,7 @@ fn check_vertex_clearance(
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = neighbourhoods.entry(v) {
-                let Some(local) = exclusion_probe(vertex_neighbourhood_edges(k, b, v))? else {
+                let Some(local) = ignored(vertex_neighbourhood_edges(k, b, v))? else {
                     report_vertex_exclusion(b, r, v, EntityRef::Face(f), None)?;
                     excluded.insert(v);
                     continue;
@@ -2584,7 +2659,7 @@ fn check_vertex_clearance(
             continue;
         };
         // a box that bounds the edge's curve and its zone; none proves nothing here
-        let bbox = exclusion_probe(curve.certified_bounding_box(k, &data.interval))?
+        let bbox = ignored(curve.certified_bounding_box(k, &data.interval))?
             .flatten()
             .map(|mut bbox| {
                 bbox.expand_absolute(tol::zone_tol3d(k, data.tolerance));
@@ -2621,7 +2696,7 @@ fn check_vertex_clearance(
             if Some(v) == first || Some(v) == last || excluded.contains(&v) {
                 continue;
             }
-            let drop = exclusion_probe(curve.drop_point(
+            let drop = ignored(curve.drop_point(
                 k,
                 &data.interval,
                 point,
@@ -2637,7 +2712,7 @@ fn check_vertex_clearance(
             };
             if drop.distance <= radius {
                 if let std::collections::btree_map::Entry::Vacant(entry) = neighbourhoods.entry(v) {
-                    let Some(local) = exclusion_probe(vertex_neighbourhood_edges(k, b, v))? else {
+                    let Some(local) = ignored(vertex_neighbourhood_edges(k, b, v))? else {
                         report_vertex_exclusion(b, r, v, EntityRef::Edge(e), None)?;
                         excluded.insert(v);
                         continue;
@@ -2956,7 +3031,18 @@ fn check_edge_geometry(
     } else {
         required(cache.mate(b, primary, false)?)?
     };
-    edge_geometry(k, b, e, eu, false, repair_ends, keys)
+    let pass = if repair_ends {
+        EdgePass::Repair {
+            body: b,
+            fix_tolerances: false,
+        }
+    } else {
+        EdgePass::Check {
+            body: b,
+            clean: crate::geom::check_memo::edge_clean(k, e),
+        }
+    };
+    edge_geometry(k, pass, e, eu, keys(EntityRef::Edge(e)))
 }
 
 /// `SmEdge::ValidateGeometry(bFixTolerances)` (CO-PORTED by unit
@@ -2980,7 +3066,38 @@ pub fn validate_geometry(
     } else {
         required(eu1::mate(b, primary)?)?
     };
-    edge_geometry(k, b, e, eu, fix_tolerances, true, keys).map(|_| ())
+    edge_geometry(
+        k,
+        EdgePass::Repair {
+            body: b,
+            fix_tolerances,
+        },
+        e,
+        eu,
+        keys(EntityRef::Edge(e)),
+    )
+    .map(|_| ())
+}
+
+/// Only repair passes have mutable access. Parallel checks borrow the original body.
+enum EdgePass<'a> {
+    Check {
+        body: &'a Brep,
+        clean: bool,
+    },
+    Repair {
+        body: &'a mut Brep,
+        fix_tolerances: bool,
+    },
+}
+
+impl EdgePass<'_> {
+    fn body(&self) -> &Brep {
+        match self {
+            Self::Check { body, .. } => body,
+            Self::Repair { body, .. } => body,
+        }
+    }
 }
 
 /// The body of `SmEdge::ValidateGeometry(bFixTolerances)` from the edge use `eu` the
@@ -2997,169 +3114,142 @@ pub fn validate_geometry(
 /// returns success either way).
 fn edge_geometry(
     k: &Kernel,
-    b: &mut Brep,
+    mut pass: EdgePass<'_>,
     e: EdgeId,
     eu: EdgeuseId,
-    fix_tolerances: bool,
-    repair_ends: bool,
-    keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+    expected_owner: crate::geom::object::ObjectRef,
 ) -> Result<bool> {
+    let b = pass.body();
     let vu = required(b.edgeuse(eu)?.vertexuse)?;
     let start = required(b.vertexuse(vu)?.vertex)?;
     let end = required(edge::other_vertex(b, e, Some(start))?)?;
-    // not upstream: an edge whose neighbourhood passed this check on a body before, with
-    // no report and no warning, gives the same geometry answers and has no end that turns
-    // back ([`crate::geom::check_memo`]); only its curve's owner is checked again
-    if !fix_tolerances && !repair_ends && crate::geom::check_memo::edge_clean(k, e) {
-        let curve = required(b.edge(e)?.curve.as_ref())?;
-        if curve.owner() != Some(keys(EntityRef::Edge(e))) {
-            return Err(crate::SolidError::topology(
-                super::OP,
-                crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
-            ));
-        }
-        return Ok(false);
-    }
     let mut turned_back = false;
-    if !repair_ends {
-        turned_back |= ends_turned_back(k, required(b.edge(e)?.curve.as_ref())?, None)?;
-    } else if reversed_needs_fix(k, required(b.edge(e)?.curve.as_ref())?, None)? {
-        fix_reversed(k, required(b.edge_mut(e)?.curve.as_mut())?)?;
+    match &mut pass {
+        EdgePass::Check { body, clean: false } => {
+            turned_back = ends_turned_back(k, required(body.edge(e)?.curve.as_ref())?, None)?;
+        }
+        EdgePass::Repair { body, .. } => {
+            if reversed_needs_fix(k, required(body.edge(e)?.curve.as_ref())?, None)? {
+                fix_reversed(k, required(body.edge_mut(e)?.curve.as_mut())?)?;
+            }
+        }
+        EdgePass::Check { clean: true, .. } => {}
     }
+    let b = pass.body();
     let curve = required(b.edge(e)?.curve.as_ref())?;
     // The owner naming scheme belongs to the caller; the type and edge-owner
     // identity resolved by that caller are kept by the curve itself.
-    if curve.owner() != Some(keys(EntityRef::Edge(e))) {
+    if curve.owner() != Some(expected_owner) {
         return Err(crate::SolidError::topology(
             super::OP,
             crate::error::topology::TopologyFailure::CurveNotOwnedByEdge,
         ));
     }
+    // A clean neighbourhood still needs the caller's ownership check above.
+    if matches!(pass, EdgePass::Check { clean: true, .. }) {
+        return Ok(false);
+    }
     let ivl = b.edge(e)?.interval;
     let p0 = curve.evaluate_point(k, ivl.min())?;
     let p1 = curve.evaluate_point(k, ivl.max())?;
     for (point, v) in [(p0, start), (p1, end)] {
+        let b = pass.body();
         let dist = point.distance(b.vertex(v)?.point);
         let v_tol = b.vertex(v)?.tolerance;
-        if dist > v_tol + b.edge(e)?.tolerance {
-            if fix_tolerances && dist < v_tol * 100.0 {
-                let zone = tol::zone_tol3d(k, dist * 2.0);
-                crate::topology::vertex::set_tolerance(b, v, zone, true, true)?;
-            } else {
-                return Err(crate::SolidError::topology(
-                    super::OP,
-                    crate::error::topology::TopologyFailure::EdgeEndOffVertex {
-                        distance: dist,
-                        tolerance: v_tol + b.edge(e)?.tolerance,
-                    },
-                ));
+        let tolerance = v_tol + b.edge(e)?.tolerance;
+        if dist > tolerance {
+            if let EdgePass::Repair {
+                body,
+                fix_tolerances: true,
+            } = &mut pass
+            {
+                if dist < v_tol * 100.0 {
+                    crate::topology::vertex::set_tolerance(
+                        body,
+                        v,
+                        tol::zone_tol3d(k, dist * 2.0),
+                        true,
+                        true,
+                    )?;
+                    continue;
+                }
             }
+            return Err(crate::SolidError::topology(
+                super::OP,
+                crate::error::topology::TopologyFailure::EdgeEndOffVertex {
+                    distance: dist,
+                    tolerance,
+                },
+            ));
         }
     }
     // Interval and UV-distance mismatches only log warnings; they do not change
     // this function's status. Retain their actual evaluations and reversal edits.
-    if !fix_tolerances && !repair_ends {
-        for &eu in &b.edge(e)?.edgeuses {
-            if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
-                let f = required(eu1::face(b, eu)?)?;
-                let s = required(b.face(f)?.surface.as_ref())?;
-                let domain = trim.natural_interval();
-                // not upstream: the gap below is only measured for the errors it can stop on;
-                // a straight trim on a plane against a line edge is two lines, which raise none
-                let straight = matches!(
-                    required(b.edge(e)?.curve.as_ref())?.kind(),
-                    CurveKind::Line(_)
-                ) && matches!(s.kind(), SurfaceKind::Plane(_))
-                    && trim.degree()? == 1
-                    && trim.number_natural_knots(k)? == 4;
-                if !straight {
-                    let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-                        k,
-                        trim.clone_for_evaluation()?,
-                        s.clone_for_evaluation()?,
-                        None,
-                        0,
-                    )?;
-                    let on_surface = Curve::from(on_surface);
-                    if let Err(err) = required(b.edge(e)?.curve.as_ref())?
-                        .curve_max_distance_between(
-                            k,
-                            &ivl,
-                            &on_surface,
-                            domain.min(),
-                            domain.max(),
-                            51,
-                            None,
-                        )
-                    {
-                        if err.is_unported_or_cancelled() {
-                            return Err(err);
-                        }
-                    }
+    // Curve repairs never change the list of uses. Read one id at a time to
+    // avoid copying the list or holding it borrowed during a repair.
+    for i in 0..pass.body().edge(e)?.edgeuses.len() {
+        let eu = required(pass.body().edge(e)?.edgeuses.get(i).copied())?;
+        if let EdgePass::Repair {
+            body: b,
+            fix_tolerances: true,
+        } = &mut pass
+        {
+            if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+                let uv_ivl = trim.natural_interval();
+                // (statuses ignored upstream)
+                if !tol::are_same(uv_ivl.min(), ivl.min()) {
+                    crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
                 }
-                // not upstream (WR-406, #891): the turn judged on the face's surface
-                turned_back |= ends_turned_back(k, trim, Some(s))?;
+                if !tol::are_same(uv_ivl.max(), ivl.max()) {
+                    crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
+                }
             }
         }
-    } else {
-        for eu in b.edge(e)?.edgeuses.clone() {
-            if fix_tolerances {
-                if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
-                    let uv_ivl = trim.natural_interval();
-                    // (statuses ignored upstream)
-                    if !tol::are_same(uv_ivl.min(), ivl.min()) {
-                        crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
-                    }
-                    if !tol::are_same(uv_ivl.max(), ivl.max()) {
-                        crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
+        let b = pass.body();
+        if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+            let f = required(eu1::face(b, eu)?)?;
+            let s = required(b.face(f)?.surface.as_ref())?;
+            let domain = trim.natural_interval();
+            // not upstream: the gap below is only measured for the errors it can stop on;
+            // a straight trim on a plane against a line edge is two lines, which raise none
+            let straight = matches!(
+                required(b.edge(e)?.curve.as_ref())?.kind(),
+                CurveKind::Line(_)
+            ) && matches!(s.kind(), SurfaceKind::Plane(_))
+                && trim.degree()? == 1
+                && trim.number_natural_knots(k)? == 4;
+            if !straight {
+                let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
+                    k,
+                    trim.clone_for_evaluation()?,
+                    s.clone_for_evaluation()?,
+                    None,
+                    0,
+                )?;
+                let on_surface = Curve::from(on_surface);
+                if let Err(err) = required(b.edge(e)?.curve.as_ref())?.curve_max_distance_between(
+                    k,
+                    &ivl,
+                    &on_surface,
+                    domain.min(),
+                    domain.max(),
+                    51,
+                    None,
+                ) {
+                    if err.is_unported_or_cancelled() {
+                        return Err(err);
                     }
                 }
             }
-            if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
-                let f = required(eu1::face(b, eu)?)?;
-                let s = required(b.face(f)?.surface.as_ref())?;
-                let domain = trim.natural_interval();
-                // not upstream: the gap below is only measured for the errors it can stop on;
-                // a straight trim on a plane against a line edge is two lines, which raise none
-                let straight = matches!(
-                    required(b.edge(e)?.curve.as_ref())?.kind(),
-                    CurveKind::Line(_)
-                ) && matches!(s.kind(), SurfaceKind::Plane(_))
-                    && trim.degree()? == 1
-                    && trim.number_natural_knots(k)? == 4;
-                if !straight {
-                    let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-                        k,
-                        trim.clone_for_evaluation()?,
-                        s.clone_for_evaluation()?,
-                        None,
-                        0,
-                    )?;
-                    let on_surface = Curve::from(on_surface);
-                    if let Err(err) = required(b.edge(e)?.curve.as_ref())?
-                        .curve_max_distance_between(
-                            k,
-                            &ivl,
-                            &on_surface,
-                            domain.min(),
-                            domain.max(),
-                            51,
-                            None,
-                        )
-                    {
-                        if err.is_unported_or_cancelled() {
-                            return Err(err);
-                        }
-                    }
-                }
-                // not upstream (WR-406, #891): the turn judged on the face's surface
-                if !repair_ends {
-                    turned_back |= ends_turned_back(k, trim, Some(s))?;
-                } else if reversed_needs_fix(k, trim, Some(s))? {
-                    let surface = s.clone_for_evaluation()?;
+            // not upstream (WR-406, #891): the turn judged on the face's surface
+            if matches!(pass, EdgePass::Check { .. }) {
+                turned_back |= ends_turned_back(k, trim, Some(s))?;
+            } else if reversed_needs_fix(k, trim, Some(s))? {
+                let surface = s.clone_for_evaluation()?;
+                if let EdgePass::Repair { body, .. } = &mut pass {
                     fix_reversed_on(
                         k,
-                        required(b.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
+                        required(body.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
                         Some(&surface),
                     )?;
                 }
@@ -3411,17 +3501,15 @@ mod issue_891_tests {
             "vertex exclusion test",
             "the geometric query cannot evaluate its curve",
         ));
-        assert_eq!(exclusion_probe(failed).unwrap(), None);
-        assert_eq!(exclusion_probe(Ok(7)).unwrap(), Some(7));
+        assert_eq!(ignored(failed).unwrap(), None);
+        assert_eq!(ignored(Ok(7)).unwrap(), Some(7));
         let cancelled: Result<()> = Err(crate::SolidError::cancelled("vertex exclusion test"));
-        assert!(exclusion_probe(cancelled).unwrap_err().is_cancelled());
+        assert!(ignored(cancelled).unwrap_err().is_cancelled());
         let unported: Result<()> = Err(crate::SolidError::unported(
             "vertex exclusion test",
             "topology.brep.validation",
         ));
-        assert!(exclusion_probe(unported)
-            .unwrap_err()
-            .is_unported_or_cancelled());
+        assert!(ignored(unported).unwrap_err().is_unported_or_cancelled());
     }
 
     #[test]
