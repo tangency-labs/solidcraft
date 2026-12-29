@@ -565,8 +565,12 @@ impl<'m> Reader<'m> {
             // One of a line's parameter goes the direction's length, in the model's unit; the
             // record's runs 0 to 1.
             Carried::Line { origin, direction } => {
-                let line = Curve::Line { start: along(origin, direction, a * self.mm), end: along(origin, direction, b * self.mm) };
-                (line, [0.0, 1.0], Some(Param { scale: 1.0 / (b - a), shift: -a / (b - a) }))
+                let [start, end] = [a, b].map(|t| along(origin, direction, t * self.mm));
+                let param = Param { scale: 1.0 / (b - a), shift: -a / (b - a) };
+                if !start.iter().chain(&end).chain([&param.scale, &param.shift]).all(|x| x.is_finite()) {
+                    return Err(refused(format!("an edge from {a} to {b} on a line of direction {direction:?}, which is not finite")));
+                }
+                (Curve::Line { start, end }, [0.0, 1.0], Some(param))
             }
             Carried::Curve { curve, periodic: true } => {
                 let (curve, i) = periodic_edge(curve, i).map_err(refused)?;
