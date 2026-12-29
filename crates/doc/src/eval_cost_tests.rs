@@ -3926,6 +3926,7 @@ fn a_mirror_of_a_round_with_nothing_placed_measures_no_box() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        keeps_alone: false,
         ends: crate::BlendEnd::NEW,
         end_styles: Vec::new(),
         saved_radii: Vec::new(),
@@ -3965,6 +3966,7 @@ fn the_first_edit_after_opening_keeps_the_features_of_other_bodies() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        keeps_alone: false,
         ends: crate::BlendEnd::NEW,
         end_styles: Vec::new(),
         saved_radii: Vec::new(),
@@ -8676,6 +8678,7 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        keeps_alone: false,
         ends: crate::BlendEnd::NEW,
         end_styles: Vec::new(),
         saved_radii: Vec::new(),
@@ -8720,6 +8723,7 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            keeps_alone: false,
             ends: crate::BlendEnd::NEW,
             end_styles: Vec::new(),
             saved_radii: Vec::new(),
@@ -8797,6 +8801,7 @@ fn a_fast_round_its_check_refuses_beside_the_evaluation_is_run_again_certified()
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            keeps_alone: false,
             ends: crate::BlendEnd::NEW,
             end_styles: Vec::new(),
             saved_radii: Vec::new(),
@@ -8884,6 +8889,7 @@ fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        keeps_alone: false,
         ends: crate::BlendEnd::NEW,
         end_styles: Vec::new(),
         saved_radii: Vec::new(),
@@ -9006,6 +9012,7 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        keeps_alone: false,
         ends: crate::BlendEnd::NEW,
         end_styles: Vec::new(),
         saved_radii: Vec::new(),
@@ -9076,6 +9083,7 @@ fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() 
             edge_radii: Vec::new(),
             overflow,
             curved_end: crate::FilletEnd::NEW,
+            keeps_alone: false,
             ends: crate::BlendEnd::NEW,
             end_styles: Vec::new(),
             saved_radii: Vec::new(),
@@ -10139,6 +10147,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                keeps_alone: false,
                 ends: crate::BlendEnd::NEW,
                 end_styles: Vec::new(),
                 saved_radii: Vec::new(),
@@ -11479,6 +11488,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
             curved_end: crate::FilletEnd::NEW,
+            keeps_alone: false,
             ends: crate::BlendEnd::NEW,
             end_styles: Vec::new(),
             saved_radii: Vec::new(),
@@ -13069,6 +13079,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                keeps_alone: false,
                 ends: crate::BlendEnd::NEW,
                 end_styles: Vec::new(),
                 saved_radii: Vec::new(),
@@ -13207,6 +13218,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                keeps_alone: false,
                 ends: crate::BlendEnd::NEW,
                 end_styles: Vec::new(),
                 saved_radii: Vec::new(),
@@ -13533,6 +13545,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
                     curved_end: crate::FilletEnd::NEW,
+                    keeps_alone: false,
                     ends: crate::BlendEnd::NEW,
                     end_styles: Vec::new(),
                     saved_radii: Vec::new(),
@@ -13848,6 +13861,7 @@ fn bench_placement_reuse_parametric() {
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
                     curved_end: crate::FilletEnd::NEW,
+                    keeps_alone: false,
                     ends: crate::BlendEnd::NEW,
                     end_styles: Vec::new(),
                     saved_radii: Vec::new(),
@@ -16032,6 +16046,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
                     curved_end: crate::FilletEnd::NEW,
+                    keeps_alone: false,
                     ends: crate::BlendEnd::NEW,
                     end_styles: Vec::new(),
                     saved_radii: Vec::new(),
@@ -17596,6 +17611,7 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
                 // As the port built it before the per-fillet setting: the edge kept first.
                 overflow: crate::FilletOverflow::KeepEdges,
                 curved_end: crate::FilletEnd::NEW,
+                keeps_alone: false,
                 ends: crate::BlendEnd::NEW,
                 end_styles: Vec::new(),
                 saved_radii: Vec::new(),
@@ -18454,6 +18470,7 @@ fn filleted_plate_with_lugs(lug_centers: &[[f64; 2]]) -> Document {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        keeps_alone: false,
         ends: crate::BlendEnd::NEW,
         end_styles: Vec::new(),
         saved_radii: Vec::new(),
@@ -19352,6 +19369,7 @@ fn plate_of_rounded_holes(count: usize) -> Document {
         edge_radii: Vec::new(),
         overflow: crate::FilletOverflow::RollPast,
         curved_end: crate::FilletEnd::NEW,
+        keeps_alone: false,
         ends: crate::BlendEnd::NEW,
         end_styles: Vec::new(),
         saved_radii: Vec::new(),
@@ -20262,6 +20280,7 @@ mod placement_component_table {
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
                 curved_end: crate::FilletEnd::NEW,
+                keeps_alone: false,
                 ends: crate::BlendEnd::NEW,
                 end_styles: Vec::new(),
                 saved_radii: Vec::new(),
@@ -23561,5 +23580,28 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
             let salt = if side != 0 && !suppressed && !rolled_back { super::exact_face_lookup_salt() } else { 0 };
             assert_eq!(now, old ^ salt, "side {side}, suppressed {suppressed}, rolled back {rolled_back}");
         }
+    }
+}
+
+/// A copy of a fillet that keeps its edges, refused after it kept one, is built rolling past, which is
+/// noted (decision 214), as the fillet itself is; refused both ways, it gives the first refusal; refused
+/// where nothing was kept, it isn't asked again. A bar 3 wide rounded 5 keeps its far edge.
+#[test]
+fn a_copied_fillet_refused_keeping_an_edge_rolls_past_it() {
+    let bar = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 20.0, 40.0)).unwrap();
+    let mut doc = Document::new("a bar");
+    let fillet = round_of_every_edge(&mut doc, &bar, "5");
+    let mut kind = doc.feature(fillet).unwrap().kind.clone();
+    let FeatureKind::Fillet { overflow, .. } = &mut kind else { panic!("{kind:?}") };
+    *overflow = crate::FilletOverflow::KeepEdges;
+    for (r, both, want) in [(5.0, false, Ok(2)), (5.0, true, Err(1)), (1.0, false, Err(1))] {
+        let (asked, rolled) = (std::cell::Cell::new(0_u32), std::cell::Cell::new(false));
+        let made = crate::eval::copied_blend(&kind, &rolled, || {
+            asked.set(asked.get() + 1);
+            kernel::fillet_each(&bar, &[Vec3::new(0.0, 10.0, 40.0)], &[r], kernel::FilletTurn::Mitre)?;
+            if asked.get() == 1 || both { Err(DocError::Invalid(format!("refusal {}", asked.get()))) } else { Ok(asked.get()) }
+        });
+        assert_eq!(made.map_err(|e| e.to_string()), want.map_err(|n| DocError::Invalid(format!("refusal {n}")).to_string()), "{r} {both}");
+        assert_eq!((asked.get(), rolled.get()), (if r == 5.0 { 2 } else { 1 }, want.is_ok()), "{r} {both}");
     }
 }

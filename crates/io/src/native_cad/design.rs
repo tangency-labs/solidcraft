@@ -982,6 +982,7 @@ impl Builder {
                     // As a new fillet: keep the edges past a face the round is bigger than.
                     overflow: solidcraft_doc::FilletOverflow::NEW,
                     curved_end: solidcraft_doc::FilletEnd::NEW,
+                    keeps_alone: false,
                     ends: solidcraft_doc::BlendEnd::NEW,
                     end_styles: Vec::new(),
                     saved_radii: Vec::new(),

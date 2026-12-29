@@ -793,16 +793,23 @@ fn a_blend_that_cuts_through_an_edge_nobody_picked_names_both_places() {
 }
 
 /// A round that scx itself rolled past the edge it was asked to keep (`EdgeRolledPast`, PF9256)
-/// says so in the words of a round we ask again rolling past.
+/// says so in the words of a round we ask again rolling past, once for all its edges, and names them:
+/// the middles of the cube's upright edge at (0, 0) and of its top edge y = 0.
 #[test]
 fn a_round_scx_rolls_past_the_edge_says_so_in_the_same_words() {
     use scx_brep::op::{NotHonoured, Warning, WarningKind};
     let b = cube();
-    let id = b.ids().expect("scx ids").edges[0];
+    let [upright, top] = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(10.0, 0.0, 20.0)].map(|p| b.ids().expect("scx ids").edges[edge_at(&b, p)]);
     let _ = crate::take_feature_notices();
-    let warning = Warning { entity: scx_brep::Entity::Edge(id), kind: WarningKind::PickNotHonoured { why: NotHonoured::EdgeRolledPast } };
-    assert!(super::unhonoured(b.scx().unwrap(), &b, "fillet", &[warning]).is_empty());
-    assert_eq!(crate::take_feature_notices(), vec![super::KEEP_EDGES_ROLLED_PAST.to_string()]);
+    let warn = |id| Warning { entity: scx_brep::Entity::Edge(id), kind: WarningKind::PickNotHonoured { why: NotHonoured::EdgeRolledPast } };
+    let warning = warn(upright);
+    for (warnings, place) in [
+        (vec![warning], "It is beside the edge at (0.000, 0.000, 10.000)."),
+        (vec![warning, warn(top)], "They are beside the edges at (0.000, 0.000, 10.000) and (10.000, 0.000, 20.000)."),
+    ] {
+        assert!(super::unhonoured(b.scx().unwrap(), &b, "fillet", &warnings).is_empty());
+        assert_eq!(crate::take_feature_notices(), vec![format!("{} {place}", super::KEEP_EDGES_ROLLED_PAST)]);
+    }
     // A chamfer in a chamfer's, once for all its edges.
     assert!(super::unhonoured(b.scx().unwrap(), &b, "chamfer", &[warning, warning]).is_empty());
     assert_eq!(crate::take_feature_notices(), vec![super::KEEP_EDGES_CHAMFER_CUT_PAST.to_string()]);
@@ -820,4 +827,162 @@ fn a_blend_not_read_for_cut_edges_says_so() {
     assert!(super::unhonoured(b.scx().unwrap(), &b, "fillet", &[warning]).is_empty());
     let said = crate::take_feature_notices();
     assert!(matches!(said.as_slice(), [s] if s.contains("the fillet is complete") && s.contains("no room left to look")), "{said:?}");
+}
+
+/// `r` on the edge of a face `wide` across, the other face deeper than the round: the area its section
+/// loses keeping the face's far edge, and rolling past it. The ball is tangent to the deep face. Kept, it
+/// passes through the far edge, its centre `c = sqrt(r^2 - (r - wide)^2)` along the deep face from the
+/// picked edge, and `x` across the face it takes `c - sqrt(r^2 - (r - x)^2)`. Rolled past, it is tangent to
+/// the face's plane, and takes `r - sqrt(r^2 - (r - x)^2)`.
+fn wide_round(r: f64, wide: f64) -> (f64, f64) {
+    let under = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin());
+    let chords = under(r) - under(r - wide);
+    let c = (r * r - (r - wide) * (r - wide)).sqrt();
+    (c * wide - chords, r * wide - chords)
+}
+
+/// What a round takes off a body, and what the feature says of it, by `overflow`.
+fn taken(b: &Body, picks: &[Vec3], sizes: &[f64], overflow: FilletOverflow) -> Result<(f64, Vec<String>)> {
+    let _scope = fillet_overflow_scope(overflow);
+    let _ = crate::take_feature_notices();
+    let made = crate::fillet_each(b, picks, sizes, FilletTurn::Mitre)?;
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
+    Ok((volume(b) - volume(&made), crate::take_feature_notices()))
+}
+
+/// Behaviour decision 214 (scx PF7336): a bar 3 wide, 20 long and 40 deep, a top edge rounded 5 with and
+/// without the opposite bottom edge rounded 1. A round of 5 on the 3 mm top keeps the top's far edge
+/// whatever else is picked (3.8393 mm2 of section). A fillet from before keeps it only alone, and
+/// otherwise rolls past it (5.0916 mm2) and says so, naming the edge. An edge picked twice is one edge.
+#[test]
+fn a_wide_round_keeps_the_far_edge_beside_others_and_an_older_one_only_alone() {
+    let bar = box_solid(Vec3::ZERO, Vec3::new(3.0, 20.0, 40.0)).unwrap();
+    let (kept, rolled) = wide_round(5.0, 3.0);
+    assert!((kept - 3.8393).abs() < 5e-5 && (rolled - 5.0916).abs() < 5e-5, "{kept} {rolled}");
+    let (top, other) = (Vec3::new(0.0, 10.0, 40.0), Vec3::new(3.0, 10.0, 0.0));
+    let small = QUARTER * 20.0;
+    for (picks, sizes, overflow, want, says) in [
+        (vec![top], vec![5.0], FilletOverflow::KeepEdges, 20.0 * kept, false),
+        (vec![top], vec![5.0], FilletOverflow::KeepAlone, 20.0 * kept, false),
+        (vec![top, top], vec![5.0, 5.0], FilletOverflow::KeepAlone, 20.0 * kept, false),
+        (vec![top], vec![5.0], FilletOverflow::RollPast, 20.0 * rolled, false),
+        (vec![top, other], vec![5.0, 1.0], FilletOverflow::KeepEdges, 20.0 * kept + small, false),
+        (vec![top, other], vec![5.0, 1.0], FilletOverflow::KeepAlone, 20.0 * rolled + small, true),
+        (vec![top, other], vec![5.0, 1.0], FilletOverflow::RollPast, 20.0 * rolled + small, false),
+    ] {
+        let (got, said) = taken(&bar, &picks, &sizes, overflow).unwrap();
+        assert!((got - want).abs() < 1e-6, "{overflow:?} {sizes:?}: {got}, not {want}");
+        match said.as_slice() {
+            [] => assert!(!says, "{overflow:?} {sizes:?}"),
+            [one] => assert!(
+                says && one.contains("still rolls past that edge beside the edge at (0.000, 10.000, 40.000).")
+                    && one.contains("Keep Edges off and on"),
+                "{overflow:?} {sizes:?}: {one}"
+            ),
+            more => panic!("{more:?}"),
+        }
+    }
+}
+
+/// The same bar with its top edge in two pieces of one line, both picked. scx joins them, so it is a
+/// blend of one edge before and after decision 214, and an older fillet keeps the far edge there too.
+/// Beside another pick it rolls past.
+#[test]
+fn an_older_fillet_of_an_edge_in_pieces_keeps_the_far_edge_as_of_one() {
+    let bar = box_solid(Vec3::ZERO, Vec3::new(3.0, 20.0, 40.0)).unwrap();
+    let edge = bar.ids().unwrap().edges[edge_at(&bar, Vec3::new(0.0, 10.0, 40.0))];
+    let brep = bar.scx().unwrap();
+    let scx_brep::EdgeShape::Curve { interval, .. } = brep.edge(edge).unwrap().shape() else { panic!("a line") };
+    let t = 0.5 * (interval.min() + interval.max());
+    let halves = crate::scx::with_cx(|cx| scx_local::split_edge(brep, edge, t, cx)).unwrap();
+    let bar = Body::of_scx(ScxBody::hold_with(halves.done.body, None));
+    let (kept, rolled) = wide_round(5.0, 3.0);
+    let pieces = [Vec3::new(0.0, 5.0, 40.0), Vec3::new(0.0, 15.0, 40.0)];
+    assert_ne!(edge_at(&bar, pieces[0]), edge_at(&bar, pieces[1]));
+    let (got, said) = taken(&bar, &pieces, &[5.0, 5.0], FilletOverflow::KeepAlone).unwrap();
+    assert!((got - 20.0 * kept).abs() < 1e-6 && said.is_empty(), "{got}: {said:?}");
+    let picks = [pieces[0], pieces[1], Vec3::new(3.0, 10.0, 0.0)];
+    let (got, said) = taken(&bar, &picks, &[5.0, 5.0, 1.0], FilletOverflow::KeepAlone).unwrap();
+    assert!((got - 20.0 * (rolled + QUARTER)).abs() < 1e-6 && said.len() == 1, "{got}: {said:?}");
+}
+
+/// A step 0.2 high on a block, its 10 mm top edge rounded 1 beside another edge rounded 1. A round of
+/// several edges kept the step's foot before decision 214 too (179), so an older fillet does, and has
+/// nothing to say. Rolling past, which its outside edges ask for, would cross the foot.
+#[test]
+fn an_older_fillet_of_several_edges_keeps_a_steps_foot_as_it_did() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 20.0)).unwrap();
+    let step = box_solid(Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0, 10.0, 20.2)).unwrap();
+    let part = crate::boolean(&block, &step, crate::BoolOp::Union).unwrap().unwrap();
+    let foot = 10.0 * wide_round(1.0, 0.2).0;
+    let past = 10.0 * wide_round(1.0, 0.2).1;
+    let picks = [Vec3::new(10.0, 2.0, 20.2), Vec3::new(20.0, 5.0, 0.0)];
+    for (overflow, want) in [(FilletOverflow::KeepEdges, foot), (FilletOverflow::KeepAlone, foot), (FilletOverflow::RollPast, past)] {
+        let (got, said) = taken(&part, &picks, &[1.0, 1.0], overflow).unwrap();
+        assert!((got - (want + 10.0 * QUARTER)).abs() < 1e-6, "{overflow:?}: {got}, not {want} and the other");
+        assert!(said.is_empty(), "{overflow:?}: {said:?}");
+    }
+}
+
+/// The exception decision 214 states: a ball of radius 10 in the ring groove (12, 5) of a turned cube, the
+/// round of 1.25 between them kept on the groove's rim (scx's `past_the_rim_the_ball_rolls_on_it`: it adds
+/// 15.561031532 mm3, by quadrature of the region), with a bar 3 wide on top whose edge is rounded 5 in
+/// the same fillet. An older fillet rolled past the bar's far edge and kept the groove's rim, which no one
+/// setting of scx gives. It keeps both now and says that its shape changed, naming the bar's edge. With a
+/// narrow round on the bar instead there is nothing to choose, and nothing to say.
+#[test]
+fn an_older_fillet_with_a_grooves_rim_and_a_wide_round_says_that_its_shape_changed() {
+    let join = |a: &Body, b: &Body, op| crate::boolean(a, b, op).unwrap().unwrap();
+    let cube = box_solid(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let turned = crate::cylinder(Vec3::new(0.0, 0.0, -11.0), Vec3::new(0.0, 0.0, 1.0), 11.0, 22.0).unwrap();
+    let waist = join(&cube, &turned, crate::BoolOp::Intersect);
+    let groove = join(&waist, &crate::torus(Vec3::ZERO, 12.0, 5.0).unwrap(), crate::BoolOp::Cut);
+    let ball = join(&groove, &crate::sphere(Vec3::ZERO, 10.0).unwrap(), crate::BoolOp::Union);
+    let bar = box_solid(Vec3::new(-1.5, -4.0, 9.0), Vec3::new(1.5, 4.0, 50.0)).unwrap();
+    let part = join(&ball, &bar, crate::BoolOp::Union);
+    // where the ball meets the groove above z = 0, four points of the circle
+    let rho = 219.0 / 24.0;
+    let z = (100.0_f64 - rho * rho).sqrt();
+    let d = rho * std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [[d, d], [-d, d], [-d, -d], [d, -d]].map(|[x, y]| Vec3::new(x, y, z));
+    let picks: Vec<Vec3> = ring.into_iter().chain([Vec3::new(-1.5, 0.0, 50.0)]).collect();
+    let added = 15.561_031_532;
+    let (kept, _) = wide_round(5.0, 3.0);
+    for (size, off, says) in [(5.0, 8.0 * kept, true), (1.0, 8.0 * QUARTER, false)] {
+        let sizes = [1.25, 1.25, 1.25, 1.25, size];
+        let (got, said) = taken(&part, &picks, &sizes, FilletOverflow::KeepAlone).unwrap();
+        assert!((got - (off - added)).abs() < 2e-5, "{size}: {got}, not {}", off - added);
+        match said.as_slice() {
+            [] => assert!(!says),
+            [one] => assert!(says && one.contains("its shape changed") && one.contains("(-1.500, 0.000, 50.000)"), "{one}"),
+            more => panic!("{more:?}"),
+        }
+    }
+}
+
+/// A pattern's or mirror's copy of an older fillet (decision 214) rolls past every edge, as copies did, and
+/// names the edges where keeping them would have changed it: the 3 mm wide bar's far edge, alone or not,
+/// and the 0.2 high step's foot. Where the round fits its faces it says nothing.
+#[test]
+fn a_copy_of_an_older_fillet_rolls_past_and_names_the_edges() {
+    let bar = box_solid(Vec3::ZERO, Vec3::new(3.0, 20.0, 40.0)).unwrap();
+    let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 20.0)).unwrap();
+    let step = box_solid(Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0, 10.0, 20.2)).unwrap();
+    let part = crate::boolean(&block, &step, crate::BoolOp::Union).unwrap().unwrap();
+    let (top, other) = (Vec3::new(0.0, 10.0, 40.0), Vec3::new(3.0, 10.0, 0.0));
+    let past = 20.0 * wide_round(5.0, 3.0).1;
+    for (body, picks, sizes, want, names) in [
+        (&bar, vec![top], vec![5.0], past, Some("beside the edge at (0.000, 10.000, 40.000).")),
+        (&bar, vec![top, other], vec![5.0, 1.0], past + 20.0 * QUARTER, Some("beside the edge at (0.000, 10.000, 40.000).")),
+        (&bar, vec![top, other], vec![1.0, 1.0], 40.0 * QUARTER, None),
+        (&part, vec![Vec3::new(10.0, 2.0, 20.2)], vec![1.0], 10.0 * wide_round(1.0, 0.2).1, Some("beside the edge at (10.000, 5.000, 20.200).")),
+    ] {
+        let (got, said) = taken(body, &picks, &sizes, FilletOverflow::CopyRollsPast).unwrap();
+        assert!((got - want).abs() < 1e-6, "{sizes:?}: {got}, not {want}");
+        match (said.as_slice(), names) {
+            ([], None) => {}
+            ([one], Some(names)) => assert!(one.contains("its copy still rolls past that edge") && one.contains(names), "{one}"),
+            other => panic!("{other:?}"),
+        }
+    }
 }

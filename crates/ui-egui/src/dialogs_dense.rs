@@ -481,12 +481,10 @@ pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool
         && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
 }
 
-fn lone_fillet_edge(s: &Session, items: &[Sel], between: bool) -> bool {
-    if !between {
-        return items.len() <= 1;
-    }
-    let [Sel::Face { body, index: a, .. }, Sel::Face { body: other, index: b, .. }] = items else { return false };
-    body == other && a != b && crate::open_meshing::session_world(s).body(body).is_some_and(|bdy| bdy.shared_edges(*a, *b).len() == 1)
+/// Whether `kind` is a fillet from before a round of several edges could keep the far edge of a face it is
+/// wider than, which keeps its shape until its Keep Edges is changed (behaviour decision 214).
+pub(super) fn keeps_alone(kind: &solidcraft_engine::doc::FeatureKind) -> bool {
+    matches!(kind, solidcraft_engine::doc::FeatureKind::Fillet { keeps_alone: true, .. })
 }
 
 /// A fillet's Corners row (`corner`) and, with a smooth patch, its Setback (`setbacks`, one
@@ -1833,13 +1831,19 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if !*chamfer && !full_round {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
-                // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
-                // still saves `keep_edges`, so the fillet keeps the edge once those land.
+                // radius asked rolls past (#30612). It still saves `keep_edges`, so the fillet keeps
+                // the edge once those land. Several edges picked at once keep theirs too, but for a
+                // fillet from before they did (decision 214) while nothing is sent.
                 // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
                 // always sent, so editing it never changes its choice)
-                let lone = lone_fillet_edge(&app.session, selection::items(&d.inputs, 0), between);
-                let applies = keep_edges_applies(&d.extra) && lone;
-                let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
+                let applies = keep_edges_applies(&d.extra);
+                let as_saved = !d.extra.contains_key("overflow")
+                    && d.editing.and_then(|(id, _)| app.session.doc.feature(id)).is_some_and(|f| keeps_alone(&f.kind));
+                let help = match (applies, as_saved) {
+                    (false, _) => tr!("ui.fillet_keep_edges_not_here"),
+                    (true, true) => tr!("ui.fillet_keep_edges_as_saved"),
+                    (true, false) => tr!("ui.fillet_keep_edges_tip"),
+                };
                 options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
             }
             // How its rounds end on a curved face that stops at the wall: on its tangent plane, as a new
@@ -4430,8 +4434,6 @@ mod tests {
         let top = face_sel(&h.app.session, Vec3::new(5., 5., 5.)).unwrap();
         let front = face_sel(&h.app.session, Vec3::new(5., 0., 2.)).unwrap();
         let picked = [top, front];
-        assert!(!lone_fillet_edge(&h.app.session, &picked, false));
-        assert!(lone_fillet_edge(&h.app.session, &picked, true));
         h.app.session.selection = picked.to_vec();
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
@@ -5258,6 +5260,45 @@ mod tests {
             h.frames(2);
             h.app.run("timeline.delete", json!({"features": [saved]})).unwrap();
         }
+    }
+
+    /// Decision 214: Keep Edges is live for several edges too. Editing a fillet from before that sends no
+    /// `overflow`, so OK alone leaves it marked; its toggle shows on, and off and on again asks for today's
+    /// rule.
+    #[test]
+    fn a_fillet_of_several_edges_can_keep_edges_and_an_older_one_only_when_asked() {
+        let mut h = fillet_harness();
+        let sent = |h: &Harness| {
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let p = commands.first().unwrap().1.clone();
+            p.get("params").unwrap_or(&p).get("overflow").cloned()
+        };
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        h.app.run("solid.fillet", json!({"edges": [[5.0, 0.0, 5.0], [5.0, 10.0, 5.0]], "radius": "1"})).unwrap();
+        let saved = h.app.session.doc.features.last().unwrap().id;
+        let mark = |h: &Harness| super::keeps_alone(&h.app.session.doc.features.last().unwrap().kind);
+        assert!(!mark(&h));
+        // as a design saved before reads
+        let f = h.app.session.doc_mut().features.last_mut().unwrap();
+        let FeatureKind::Fillet { keeps_alone, .. } = &mut f.kind else { panic!("{f:?}") };
+        *keeps_alone = true;
+        h.app.edit_feature(saved);
+        h.frames(4);
+        assert_eq!(sent(&h), None);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(4);
+        assert!(mark(&h), "OK alone keeps the mark");
+        h.app.edit_feature(saved);
+        h.frames(4);
+        for word in ["roll_past", "keep_edges"] {
+            h.step(&json!({"widget":"Keep Edges"})).unwrap();
+            h.frames(2);
+            assert_eq!(sent(&h), Some(json!(word)));
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(4);
+        assert!(!mark(&h), "chosen afresh");
     }
 
     /// Decision 182: a fillet's Round's End row sends nothing for a new fillet, whose rounds end on the tangent

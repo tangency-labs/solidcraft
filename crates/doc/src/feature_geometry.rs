@@ -60,6 +60,31 @@ impl FeatureKind {
         v
     }
 
+    /// The faces of a feature that works on each face of a list alike, so that a face now in several
+    /// pieces can stand in it as all of them. They come first among its face points.
+    pub(crate) fn face_list(&self) -> Option<&Vec<crate::FacePick>> {
+        match self {
+            FeatureKind::Shell { faces, .. }
+            | FeatureKind::Draft { faces, .. }
+            | FeatureKind::OffsetFace { faces, .. }
+            | FeatureKind::DeleteFace { faces, .. }
+            | FeatureKind::SurfaceOffset { faces, .. } => Some(faces),
+            _ => None,
+        }
+    }
+
+    /// [`FeatureKind::face_list`], to change it.
+    pub(crate) fn face_list_mut(&mut self) -> Option<&mut Vec<crate::FacePick>> {
+        match self {
+            FeatureKind::Shell { faces, .. }
+            | FeatureKind::Draft { faces, .. }
+            | FeatureKind::OffsetFace { faces, .. }
+            | FeatureKind::DeleteFace { faces, .. }
+            | FeatureKind::SurfaceOffset { faces, .. } => Some(faces),
+            _ => None,
+        }
+    }
+
     /// Whether the faces picked only say where a surface lies (an extrude's From or To face, a hole's
     /// start or To face): how such a face is cut elsewhere does not matter to the feature.
     pub(crate) fn asks_where_a_face_lies(&self) -> bool {

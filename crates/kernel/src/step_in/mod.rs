@@ -1616,8 +1616,9 @@ impl Reading {
         }
         let b = built.get(&item).ok_or_else(|| "the body could not be built".to_string())?;
         // A solid whose shell lists no face is no body: it is not imported, naming its shell
-        // (as main's reader says it).
-        if b.faces.is_empty() && b.surfaces.as_ref().is_none_or(|s| s.left_out.is_empty()) {
+        // (as main's reader says it). One the file gives by a rule (a disc swept along a curve) has
+        // faces the file doesn't list.
+        if b.faces.is_empty() && b.body.faces().next().is_none() && b.surfaces.as_ref().is_none_or(|s| s.left_out.is_empty()) {
             return Err(format!("shell #{} has no faces", empty_shell(&self.ex, item)));
         }
         let face_origin = part::origins(&b.body, b.faces.iter().map(|&(entity, f)| (f, entity)));
@@ -1705,6 +1706,13 @@ fn build_error(why: &scx_step::BuildError) -> String {
         scx_step::BuildError::Stitch(StitchError::Refused(StitchRefusal::NotSolid { why: SolidFault::Open, .. })) => {
             format!("the shell is not closed ({why})")
         }
+        scx_step::BuildError::Directrix { entity, cause: cause @ scx_step::DirectrixFault::Wall } => format!(
+            "the pipe along curve #{entity} could not be made as near to the file's as the design asks, which happens with paths about a metre long and with very flat ellipses ({})",
+            cause.name()
+        ),
+        scx_step::BuildError::LocalSpline { face, surface, cause, .. } => {
+            format!("the locally refined spline surface #{surface} of face #{face} can't be read as an ordinary one: {cause}")
+        }
         other => other.to_string(),
     }
 }
@@ -1736,6 +1744,7 @@ fn notes_said(b: &scx_step::Built) -> Vec<String> {
     use scx_step::Note;
     let (mut faces, mut edges, mut loops, mut joined, mut collapsed, mut slivers, mut coarse, mut unproven) = (0, 0, 0, 0, 0, 0, 0, 0);
     let mut healed = None;
+    let (mut refined, mut rounded, mut swept) = (HashSet::new(), 0.0_f64, None);
     for n in &b.notes {
         match n {
             Note::TurnedFace { .. } => faces += 1,
@@ -1747,6 +1756,11 @@ fn notes_said(b: &scx_step::Built) -> Vec<String> {
             Note::PastRatio { .. } => coarse += 1,
             Note::Fitted { proved: false, .. } => unproven += 1,
             Note::Healed { before, after } => healed = Some((*before, *after)),
+            Note::LocalRefinementLost { face, moved, .. } => {
+                refined.insert(*face);
+                rounded = rounded.max(*moved);
+            }
+            Note::DirectrixMoved { by, .. } => swept = Some(swept.map_or(*by, |most: f64| most.max(*by))),
             _ => {}
         }
     }
@@ -1786,6 +1800,15 @@ fn notes_said(b: &scx_step::Built) -> Vec<String> {
     say(n, &format!("edges lie off their faces' surfaces, by up to {most:.3e} mm: read with that as their tolerance"));
     let (n, most) = raised(scx_step::GapKind::VertexToEdge);
     say(n, &format!("vertices lie off their edges' ends, by up to {most:.3e} mm: read with that as their tolerance"));
+    say(
+        refined.len(),
+        &format!(
+            "faces on a locally refined spline read as an ordinary one of the same shape, within {rounded:.1e} mm: the local refinement was given up"
+        ),
+    );
+    if let Some(by) = swept {
+        out.push(format!("the pipe swept along its path lies within {by:.1e} mm of the one the file describes"));
+    }
     if let Some((before, after)) = healed {
         out.push(format!("healed: the check found {before} fault(s), {after} after"));
     }

@@ -775,6 +775,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             edge_radii: _,
             overflow: _,
             curved_end: _,
+            keeps_alone: _,
             ends: _,
             end_styles: _,
             saved_radii: _,

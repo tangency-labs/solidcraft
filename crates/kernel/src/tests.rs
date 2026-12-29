@@ -434,7 +434,7 @@ fn hostile_inputs_are_errors() {
     assert!(box_solid(Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0)).is_err());
     // Two sides nearer than scx resolves are one; a box twice as thick is one. Test change: main
     // (#42630) refuses a side of exactly 1e-5 mm too, as solidcore takes two points that far apart for
-    // one. Behaviour decision 214 keeps that length a box: scx tells points 1e-5 mm apart from each
+    // one. Behaviour decision 218 keeps that length a box: scx tells points 1e-5 mm apart from each
     // other, and only nearer ones are one. So the app's check refuses 2e-6 and 9.9e-6 and lets 1e-5
     // through to the kernel.
     for thin in [2e-6, 9.9e-6] {

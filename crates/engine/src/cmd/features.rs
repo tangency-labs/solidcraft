@@ -5175,6 +5175,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         edge_radii,
         overflow,
         curved_end,
+        keeps_alone: false,
         ends,
         end_styles,
         saved_radii: Vec::new(),

@@ -522,7 +522,7 @@ pub(crate) fn box_size_ok(a: Vec3, b: Vec3) -> Result<()> {
         return Err(KernelError::Invalid("box needs a positive size in x, y and z".into()));
     }
     // Two sides nearer than scx resolves (1e-5 mm) are one side, so no box is left (main's #42630).
-    // A side of exactly that length is a box (behaviour decision 214).
+    // A side of exactly that length is a box (behaviour decision 218).
     if s.x.min(s.y).min(s.z) < THINNEST_BOX {
         return Err(KernelError::Invalid("the box is too thin: each side must be at least 0.00001 mm".into()));
     }

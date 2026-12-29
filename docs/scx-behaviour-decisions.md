@@ -1812,7 +1812,35 @@ Each entry says:
 - **Why:** there is no steady order to match. scx keeps its own where solidcore's follows rounding (scx's D28, PF11367, closed on that finding).
 - **Tests:** engine `a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes`.
 
-### 214. A box with a side of exactly 0.00001 mm is a box (main #42630)
+### 214. A round wider than the face beside it keeps that face's far edge for every edge of a fillet
+- **Before:** with Keep Edges on, only a fillet of one edge kept the far edge of a face it is wider than. One of several edges rolled past it. It did keep a wall's foot and a groove's rim (179).
+- **Now:** every edge of the fillet keeps its far edge. A radius of 5 on a face 3 wide takes 3.8393 mm2 of section instead of 5.0916, and both long top edges of a 60 x 40 x 25 block round at 30, leaving 38761.0189 mm3, where that was refused. Edges that join smoothly into a longer run still roll past; scx does those next.
+- **Saved designs:** a fillet saved with Keep Edges before this build is marked (`keeps_alone`) by a format step, and keeps its shape: of several edges, it rolls past the outside far edges, and says so naming the edges. The mark also holds for the smooth runs to come. Editing its size, redefining it without choosing Keep Edges, or a script of it keeps the mark. Choosing Keep Edges, off or on, takes it off.
+- **Where one setting can't give the old shape:** a fillet that has both an outside far edge and a groove's rim or a wall's foot that it kept. It keeps all of them now, and says that its shape changed.
+- **Chamfers:** not affected; they keep no outside far edge.
+- **Copies:** a pattern's or a mirror's copies of a fillet do at a far edge what the fillet does. Before, every copy rolled past, whatever its fillet kept, and said nothing: 5.0916 mm2 of section beside 3.8393 of the original. The copies of a marked fillet still roll past, all of them, and say so naming the edges; choosing Keep Edges on the fillet changes them too. A chamfer's copies already did as the chamfer.
+- **Why:** one rule for one edge and for several; the shape of an edge no longer hangs on what else is picked.
+- **Decided:** the owner, as D123 (scx PF7336).
+- **Tests:** engine `a_fillet_of_several_edges_keeps_far_edges_and_an_older_one_keeps_its_shape`, `a_chamfer_wider_than_its_face_is_the_same_as_before`, `copies_of_a_fillet_keep_far_edges_as_it_does_and_an_older_ones_roll_past`, `a_copy_that_cannot_keep_an_edge_rolls_past_it_and_says_so`, `a_fillet_keeps_the_round_of_an_edge_its_larger_overflowing_round_removes`, `rounds_wider_than_a_wedges_walls_keep_their_far_edges_and_an_older_fillet_rolls_past`; kernel `a_wide_round_keeps_the_far_edge_beside_others_and_an_older_one_only_alone`, `an_older_fillet_of_an_edge_in_pieces_keeps_the_far_edge_as_of_one`, `an_older_fillet_of_several_edges_keeps_a_steps_foot_as_it_did`, `an_older_fillet_with_a_grooves_rim_and_a_wide_round_says_that_its_shape_changed`, `two_rounds_too_large_to_roll_past_build_keeping_the_sides_far_edges`, `a_copy_of_an_older_fillet_rolls_past_and_names_the_edges`; doc `only_older_fillets_that_keep_edges_are_marked`, `a_copied_fillet_refused_keeping_an_edge_rolls_past_it`; ui-egui `a_fillet_of_several_edges_can_keep_edges_and_an_older_one_only_when_asked`.
+
+### 215. A pick saved on a round of one face is the whole round, however many faces it has here
+- **The case:** a radius that varies along a closed rim gave one face on solidcore. scx makes three of it: two halves and a piece of a ball of 0.0031 mm2 at the rim's start. How many faces a round has is scx's choice and can change (PF11398).
+- **Before (the port):** the ball's piece kept the round's plain name, since nothing around told it apart, so a copy of the round saved under that name became that piece, without a word.
+- **Now:** where a pick is saved under the round's own name, but its point lies nearer to another face of the same round, it was made on the round as a whole. Offset Surface, Offset Face, Delete Face, Shell and Draft take every face of the round; a feature that needs one place takes the face the point is nearest to.
+- **Not so:** the faces of the round no longer touch one another (a cut parted it), or the point is nearest to the face that has the name: that one face was picked. The pick of one half has a name of its own and stays that half.
+- **Decided:** this port, 2026-12-28 (picks carry the user's intent).
+- **Tests:** engine `a_pick_saved_on_a_round_of_one_face_is_the_whole_round_however_many_faces_it_has`.
+
+### 216. Where an opening widens behind a thin front, Stop or Run on decides (scx PF11166, D193)
+
+Decided 2026-12-28; not built yet. Where an opening widens behind a thin front, each end of a fillet or
+chamfer follows its own setting, at every size. Stop ends it on the front plane, and a warning names the
+piece of ceiling that stays. Run on follows the opening to the real wall behind, and a warning names the
+edge, the end and the distance. New fillets and chamfers start with Stop. Those saved before keep the rule
+they were made with (`as_before`), whether or not the design has the word. This changes decision 206 at
+these ends only, where Run on was refused.
+
+### 218. A box with a side of exactly 0.00001 mm is a box (main #42630)
 - **SolidCraft on solidcore:** refuses a side of 0.00001 mm or less ("the box is too thin: each side must be longer than 0.00001 mm"), as solidcore takes two points that far apart for one.
 - **Now:** only a thinner side is refused: "the box is too thin: each side must be at least 0.00001 mm". A side of exactly 0.00001 mm passes the app's check.
 - **Until scx builds it:** scx itself still refuses that one length today (PF11202), with its own words.
@@ -1820,14 +1848,14 @@ Each entry says:
 - **Decided:** Brett (scx's list, D190).
 - **Tests:** kernel `hostile_inputs_are_errors`.
 
-### 215. A surface loft between closed sections in one plane is refused by name for now (main #40389)
+### 219. A surface loft between closed sections in one plane is refused by name for now (main #40389)
 - **SolidCraft on solidcore:** builds the ring between them, a face for each side.
 - **Now:** refused, as not ported yet, and so are its connector handles. scx's loft takes no two neighbouring sections in one plane (PF11209). With guide rails or an end above g0 it is refused on both.
 - **Ends when:** scx builds the ring. The app makes no ring of its own meanwhile: a flat face with a hole has one face where the loft has one for each side, and names would follow it.
 - **Decided:** this port, 2026-12-28.
 - **Tests:** main's in kernel `loft_rails_tests.rs`, red until then.
 
-### 216. A stopped distance search says how much nearer the true distance may be (main #42521)
+### 220. A stopped distance search says how much nearer the true distance may be (main #42521)
 - **SolidCraft on solidcore:** says so for two picked edges, in words about edges.
 - **Now:** for faces, edges and whole bodies alike: "approximate: the search stopped before it could prove this distance the least; the true distance is at most … mm less". Where the search proved nothing, the last part is left out.
 - **Why:** scx searches them all the same way and gives the same bound for each.

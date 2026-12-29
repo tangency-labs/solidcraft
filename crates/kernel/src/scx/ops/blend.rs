@@ -13,6 +13,7 @@
 pub(crate) mod ends;
 pub(crate) mod held;
 mod imp;
+mod kept_alone;
 mod refusal;
 mod site;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use crate::body::Body;
 use crate::scx::ScxBody;
 use crate::scx::gaps::{Gap, unported};
 use crate::{FilletTurn, KernelError, Result};
+use kept_alone::blend_by_rule;
 use solidcraft_kernel_api::modelling::{ChamferCorner, ChamfersMeet, FilletOverflow, RoundEnd};
 
 /// The feature notice of a lone round that could not keep the far edge of a face beside its
@@ -72,7 +74,7 @@ pub(crate) fn blend_keeping_or_rolling_past(
 fn keeping_or_rolling_past(brep: &scx_brep::Brep, asks: &[BlendAsk], opts: &BlendOptions) -> std::result::Result<scx_blend::Blended, InsertError> {
     let first = match kept_edge_fails_for_test(opts) {
         Some(forced) => Err(forced),
-        None => crate::scx::with_cx(|cx| scx_blend::blend_with(brep, asks, opts, cx)),
+        None => blend_by_rule(brep, asks, opts),
     };
     if let Ok(done) = &first
         && opts.edge_overflow == scx_blend::EdgeOverflow::KeepEdges
@@ -139,8 +141,9 @@ pub(crate) fn within_voids<T>(kept: bool, f: impl FnOnce() -> T) -> T {
 pub(crate) fn scoped_options(opts: &BlendOptions) -> std::borrow::Cow<'_, BlendOptions> {
     let overflow = match OVERFLOW.with(std::cell::Cell::get) {
         // Riding a sharp edge part way (main's #35264) is not in scx yet (PF8066): it keeps edges.
-        Some(FilletOverflow::KeepEdges | FilletOverflow::RideEdges) => scx_blend::EdgeOverflow::KeepEdges,
-        Some(FilletOverflow::RollPast) | None => scx_blend::EdgeOverflow::RollPast,
+        // What an older fillet of several edges does is decided at its blend ([`blend_by_rule`]).
+        Some(FilletOverflow::KeepEdges | FilletOverflow::KeepAlone | FilletOverflow::RideEdges) => scx_blend::EdgeOverflow::KeepEdges,
+        Some(FilletOverflow::RollPast | FilletOverflow::CopyRollsPast) | None => scx_blend::EdgeOverflow::RollPast,
     };
     let voids = if voids_kept() { scx_blend::Voids::Keep } else { opts.voids };
     let surface_extension = round_end();
@@ -189,7 +192,7 @@ impl Drop for FilletOverflowScope {
 }
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
-/// lone constant round bigger than a face beside its edge does at that face's far edge (#30466),
+/// constant round bigger than a face beside its edge does at that face's far edge (#30466),
 /// as scx's `BlendOptions::edge_overflow`. With no scope held a round rolls past, as the pin's
 /// kernel does; a Fillet feature holds one keeping the edge by default (decision 48), and a
 /// round keeping it rolls past where scx refuses keeping it (decision 51).
@@ -441,7 +444,7 @@ pub(crate) fn unhonoured(before: &scx_brep::Brep, on: &Body, what: &str, warning
             ..Default::default()
         }
     };
-    let mut taken = Vec::new();
+    let (mut taken, mut rolled_past) = (Vec::new(), Vec::new());
     for w in warnings {
         let why = match w.kind {
             WarningKind::PickNotHonoured { why } => why,
@@ -496,8 +499,12 @@ pub(crate) fn unhonoured(before: &scx_brep::Brep, on: &Body, what: &str, warning
                 chamfer_built_at(edge.as_deref().unwrap_or("an edge"), &chamfer_size(built), &chamfer_size(asked))
             }
             // Asked to keep the far edge, scx rolled past it itself: said as where we ask again
-            // ([`blend_keeping_or_rolling_past`]).
+            // ([`blend_keeping_or_rolling_past`]), a round with its edges, all at once.
             NotHonoured::EdgeRolledPast => {
+                if let (false, scx_brep::Entity::Edge(e)) = (what == "chamfer", w.entity) {
+                    rolled_past.push(e);
+                    continue;
+                }
                 crate::validation::notice_once(went_past(what == "chamfer"), Vec::new());
                 continue;
             }
@@ -515,6 +522,11 @@ pub(crate) fn unhonoured(before: &scx_brep::Brep, on: &Body, what: &str, warning
             _ => continue,
         };
         crate::validation::notice(said);
+    }
+    if !rolled_past.is_empty() {
+        let places = kept_alone::places(before, Some(on), &rolled_past);
+        let which = if rolled_past.len() == 1 { "It is beside the edge" } else { "They are beside the edges" };
+        crate::validation::notice_once(format!("{KEEP_EDGES_ROLLED_PAST} {which} at {places}."), Vec::new());
     }
     crate::scx::warned::say(what, Some(on), warnings, |k| match k {
         WarningKind::BlendCutEdge { .. } | WarningKind::BlendCutsUnread => true,

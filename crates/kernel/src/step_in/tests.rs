@@ -13321,3 +13321,29 @@ fn a_sound_narrow_side_stays() {
         assert_eq!(bodies[0].body.face_count(), 7, "{leg} {off}");
     }
 }
+
+/// A pipe of radius 1 along an ellipse of 10 by 6 (`SWEPT_DISK_SOLID`, scx PF10944): its wall is no exact
+/// surface, so the import says how far off it is, within the file's millimetre accuracy. By Pappus it
+/// holds the disc times the ellipse's length, `int sqrt(100 sin^2 t + 36 cos^2 t)`, which the trapezoid
+/// rule gives to rounding over a period.
+#[test]
+fn a_pipe_along_an_ellipse_says_how_near_it_is() {
+    let pipe = "#10=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#11=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
+        #12=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
+        #13=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#10,'distance_accuracy_value','');\n\
+        #14=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#13))GLOBAL_UNIT_ASSIGNED_CONTEXT((#10,#11,#12))REPRESENTATION_CONTEXT('',''));\n\
+        #20=CARTESIAN_POINT('',(0.,0.,0.));\n#21=DIRECTION('',(0.,0.,1.));\n#22=DIRECTION('',(1.,0.,0.));\n#23=AXIS2_PLACEMENT_3D('',#20,#21,#22);\n\
+        #24=ELLIPSE('',#23,10.,6.);\n#25=SWEPT_DISK_SOLID('pipe',#24,1.,$,0.,6.283185307179586);\n#26=SHAPE_REPRESENTATION('',(#23,#25),#14);\n";
+    let imp = step_import(&format!("{HEAD}{pipe}{TAIL}")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let steps = 256_u32;
+    let speed = |i: u32| {
+        let t = std::f64::consts::TAU * f64::from(i) / f64::from(steps);
+        (100.0 * t.det_sin() * t.det_sin() + 36.0 * t.det_cos() * t.det_cos()).sqrt()
+    };
+    let length = std::f64::consts::TAU / f64::from(steps) * (0..steps).map(speed).sum::<f64>();
+    let (got, want) = (crate::measure(&imp.bodies[0].body).unwrap().volume, std::f64::consts::PI * length);
+    assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+    let said: Vec<_> = imp.warnings.iter().filter(|w| w.contains("the pipe swept along its path lies within")).collect();
+    assert_eq!(said.len(), 1, "{:?}", imp.warnings);
+}

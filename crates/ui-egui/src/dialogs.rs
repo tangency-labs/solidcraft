@@ -16482,7 +16482,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             // the fillet's or chamfer's own overflow, so editing it keeps it (a fillet saved before the option
             // rolls past, #30466)
-            if let FeatureKind::Fillet { overflow, .. } | FeatureKind::Chamfer { overflow, .. } = &f.kind {
+            // One saved before a round of several edges could keep the edge (decision 214) sends nothing, so
+            // OK alone keeps its shape.
+            if !dense::keeps_alone(&f.kind)
+                && let FeatureKind::Fillet { overflow, .. } | FeatureKind::Chamfer { overflow, .. } = &f.kind
+            {
                 d.extra.insert("overflow".into(), json!(overflow.word()));
             }
             // And how the fillet's rounds end on a curved face, where someone chose (decision 182). One
