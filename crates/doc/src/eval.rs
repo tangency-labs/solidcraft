@@ -41202,14 +41202,16 @@ fn trim_to_plane(tools: Vec<Traced>, face_plane: &Plane, plane: &Plane, start: f
 }
 
 /// `b` with every face but those in `open` moved by `distance`, the walls of an outward shell: by
-/// number, so no point has to name a face. With `by_point`, and for a body another kernel holds or
-/// whose face order the kernel doesn't know, by an exact point inside each.
+/// number, so no point has to name a face. With `by_point`, for a body another kernel holds or whose
+/// face order the kernel doesn't know, and for one wall alone, whose second try in the kernel picks it
+/// again by its point, by an exact point inside each.
 ///
 /// # Errors
 /// The kernel's refusal; with points, a wall it can place none in: no wall is left behind unsaid.
 fn walls_moved(b: &ModelBody, open: &std::collections::HashSet<Option<usize>>, by_point: bool, distance: f64) -> kernel::Result<Body> {
     let walls: Vec<usize> = (0..b.body.face_count()).filter(|f| !open.contains(&Some(*f))).collect();
     if !by_point
+        && walls.len() != 1
         && b.body.held_body().is_none()
         && let Some(moved) = kernel::offset_faces_numbered(&b.body, &walls, distance)?
     {
@@ -41250,13 +41252,14 @@ pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize
 }
 
 /// An exact point of face `f` of `b` that a pick there names it by: one inside it, or, where another
-/// face lies as near (the inside point of a small corner patch can lie at its edge), one clear of its
-/// edges.
+/// face lies as near (the inside point of a small corner patch can lie at its edge), one as clear of
+/// its edges as a face found again by its name is picked (`FaceHit::pick_point`).
 ///
 /// # Errors
 /// The kernel's, for a face it can place no point in; a face no such point names.
 fn point_naming(b: &ModelBody, f: usize) -> kernel::Result<Vec3> {
-    let names = |p: &Vec3| b.body.nearest_face(*p).is_some_and(|(_, g)| g == f);
+    // (the kernel takes the nearest exact face, the document's lookup a display triangle's first)
+    let names = |p: &Vec3| b.body.nearest_face(*p).is_some_and(|(_, g)| g == f) && crate::appearance::face_index_at(b, *p) == Some(f);
     let p = b.body.point_inside_face(f)?;
     if names(&p) {
         return Ok(p);

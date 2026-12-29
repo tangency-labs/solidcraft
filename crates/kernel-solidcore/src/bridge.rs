@@ -196,12 +196,16 @@ pub fn curve_chain_of_edges(body: &Body, edges: &[usize], angle: f64) -> Result<
 /// all along it), and so on (`solidcore_ops::tangent::tangent_face_chain_ordered`): a part's side
 /// of flats and rounds tangent to each other, from any one of them.
 pub fn tangent_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> Result<Vec<usize>> {
-    check_picked(body, faces)?;
+    body.require_brep("a face chain")?;
+    let count = body.record().faces.len();
+    if faces.is_empty() || faces.len() > 10_000 || faces.iter().any(|&f| f >= count) {
+        return Err(KernelError::Invalid("pick 1 to 10000 faces of the body".into()));
+    }
     let form = body.ops_body().ok_or_else(|| KernelError::Failed("a face chain: the body is no SMLib body".into()))?;
     let (ops, order) = &*form;
     solidcore_ops::tangent::tangent_face_chain_ordered(ops, order, faces, angle)
         .map(|chain| chain.members)
-        .map_err(|e| crate::body::ops_failure("a face chain", e))
+        .map_err(|e| KernelError::Failed(format!("a face chain: {e}")))
 }
 
 /// The faces a tangent chain of a feature takes from `faces`: these (each once, in order), then every
@@ -210,7 +214,10 @@ pub fn tangent_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> 
 /// rolls on a curved face, after tens of seconds spent on its edges: here a pipe, the round at its
 /// foot and the pipe below it are one chain.
 pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> Result<Vec<usize>> {
-    check_picked(body, faces)?;
+    body.require_brep("a face chain")?;
+    if faces.is_empty() || faces.len() > 10_000 || faces.iter().any(|&f| f >= body.face_count()) {
+        return Err(KernelError::Invalid("pick 1 to 10000 faces of the body".into()));
+    }
     let topology = body.topology();
     let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); body.face_count()];
     for e in 0..topology.edge_count() {
@@ -229,6 +236,9 @@ pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> R
     let mut next = 0;
     // The faces found last, all their edges asked together: the body is read once for them.
     while next < chain.len() {
+        if crate::blend::cancelled() {
+            return Err(KernelError::Stopped("a face chain: cancelled".into()));
+        }
         let last = chain.split_off(next);
         let beside: Vec<(usize, usize)> =
             last.iter().filter_map(|&f| around.get(f)).flatten().copied().filter(|(_, to)| !joined.contains(to)).collect();
@@ -264,16 +274,6 @@ fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::col
     let found = crate::blend::found_smooth(body, &tested)?;
     smooth.extend(tested.into_iter().zip(found).filter(|(_, smooth)| *smooth).map(|(e, _)| e));
     Ok(smooth)
-}
-
-/// Refuses picked faces the chains can't start from: none, too many, or one the body doesn't have.
-fn check_picked(body: &Body, faces: &[usize]) -> Result<()> {
-    body.require_brep("a face chain")?;
-    let count = body.record().faces.len();
-    if faces.is_empty() || faces.len() > 10_000 || faces.iter().any(|&f| f >= count) {
-        return Err(KernelError::Invalid("pick 1 to 10000 faces of the body".into()));
-    }
-    Ok(())
 }
 
 /// Whether a chain of `body`'s edges closes back on itself.
