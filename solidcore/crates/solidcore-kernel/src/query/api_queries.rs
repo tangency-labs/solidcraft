@@ -946,7 +946,7 @@ pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
     Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
 }
 
-/// The reach boxes of all of a body's faces ([`face_reach_box`]), read once to ask of many edges
+/// The boxes no point of a body's faces is outside ([`whole_face_box`]), read once to ask of many edges
 /// which faces each could meet, before any exact question.
 #[derive(Debug, Clone)]
 pub struct FaceReach {
@@ -958,12 +958,12 @@ impl FaceReach {
     /// The boxes of the faces of `brep`, and the box round them all.
     ///
     /// # Errors
-    /// Those of [`face_reach_box`].
+    /// Those of [`whole_face_box`].
     pub fn of(k: &Kernel, brep: &Brep) -> Result<FaceReach> {
         let faces = brep
             .face_list()
             .iter()
-            .map(|&f| Ok((f, face_reach_box(k, brep, f)?)))
+            .map(|&f| Ok((f, whole_face_box(k, brep, f)?)))
             .collect::<Result<Vec<_>>>()?;
         let whole = faces.iter().map(|f| f.1).reduce(|a, b| a.union(&b));
         Ok(FaceReach { faces, whole })
