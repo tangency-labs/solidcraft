@@ -25,6 +25,7 @@
 //! | [`create_end_cap_patch`]          | `SmBlendCorner::CreateEndPatchOfEnd`'s `SM_BEND_AT_SMOOTH` branch |
 //! | [`end_awaits_rollover`], [`end_can_await_rollover`], [`end_past_tangent_edge`], `end_rolls_over`, `ends_in_tangent_edge` (private) | none (#2406: the End's rail rolls over a tangent edge first) |
 //! | [`side_edgeuse_across_rolled_edge`] | none (solidcore-native tangent rollover: a rail rolled over a tangent edge the whole length ends on the next side edge) |
+//! | `seam_edgeuse_across_rolled_edge`, `leaves_vertex` (private) | none (#43033: the same where the side edge is a closed wall's seam) |
 //! | `rail_rolls_on_past_side_edge` (private) | none (#15767: a rail past a side edge's end that rolls on over a smooth edge there) |
 //! | `end_section_rolls_over` (private) | none (#15767: the roll-over lies wholly before the end face) |
 //! | [`place_rolled_rail_end`]         | none (#2406: a rail end not reached on the End's plane before the rollover) |
@@ -79,6 +80,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::certificate::{on_circle, OnCircle};
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
@@ -2057,6 +2059,8 @@ fn side_edgeuse_across_vertex(
 ///   tangent edges T0 (F0/X0) and T1 (F1/X1) leave `at`, and the fourth edge N lies between X0
 ///   and X1 (as where two adjacent chain rounds both roll over narrow strips onto adjacent
 ///   smooth faces). Returns N's edge use on X1 (so its radial is on X0 = `rolled`).
+/// - At a closed wall's seam (when `rolled` is given): E is the seam of F, T F's closed rim and N
+///   the seam of X ([`seam_edgeuse_across_rolled_edge`]).
 ///
 /// A rail rolled over T onto X the whole length ends on N, not on F's side edge, as a rail
 /// continues across a seam's vertex ([`side_edgeuse_across_seam_vertex`]). Given `rolled`, X must
@@ -2082,6 +2086,17 @@ pub fn side_edgeuse_across_rolled_edge(
     }
     let e_faces = edge::faces(target, e, None)?;
     let edges = vertex::edges(target, at, None)?;
+    if let (&[wall], Some(rolled_face)) = (e_faces.as_slice(), rolled) {
+        return seam_edgeuse_across_rolled_edge(
+            k,
+            target,
+            eu,
+            at,
+            wall,
+            rolled_face,
+            tangency_tol_rad,
+        );
+    }
     if e_faces.len() != 2 {
         return Ok(None);
     }
@@ -2214,6 +2229,87 @@ pub fn side_edgeuse_across_rolled_edge(
         }
     }
     Ok(None)
+}
+
+/// Not the fork's (SolidCraft #43033): [`side_edgeuse_across_rolled_edge`] where the side edge
+/// of `eu` is the seam of a closed face, `wall` (a boss's wall), which lies on both its sides. At
+/// the seam's end `at` the wall's closed rim runs smoothly onto `rolled_face` (the round on the
+/// boss's top edge), whose own seam starts there. A round on the closed edge at the wall's other
+/// end, rolled over the rim onto `rolled_face`, ends on that next seam: the wall seam's parameters
+/// are the wall's, and those past its end name no point of `rolled_face`.
+///
+/// Both uses of the next seam lie on `rolled_face`, one at each end of its period, so the face
+/// does not tell which one continues `eu`: it is the one in `eu`'s shell that leaves `at` where
+/// `eu` arrives there, or arrives where `eu` leaves. Returns that use's radial, as the callers
+/// take the radial. `None` where the edges at `at` are not those three.
+///
+/// # Errors
+/// Those of the topology walks and the tangency test.
+fn seam_edgeuse_across_rolled_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    at: VertexId,
+    wall: FaceId,
+    rolled_face: FaceId,
+    tangency_tol_rad: f64,
+) -> Result<Option<EdgeuseId>> {
+    let Some(wall_seam) = eu1::edge(target, eu)? else {
+        return Ok(None);
+    };
+    if wall == rolled_face {
+        return Ok(None);
+    }
+    let mut other_edges = vertex::edges(target, at, None)?;
+    other_edges.retain(|&edge| edge != wall_seam);
+    let &[first, second] = other_edges.as_slice() else {
+        return Ok(None);
+    };
+    // the rim is the closed one of the two
+    let first_is_closed = edge::is_closed(target, first)?;
+    let second_is_closed = edge::is_closed(target, second)?;
+    if first_is_closed == second_is_closed {
+        return Ok(None);
+    }
+    let rim = if first_is_closed { first } else { second };
+    let next_seam = if first_is_closed { second } else { first };
+
+    let rim_faces = edge::faces(target, rim, None)?;
+    let rim_joins_them = rim_faces.contains(&wall) && rim_faces.contains(&rolled_face);
+    let next_seam_faces = edge::faces(target, next_seam, None)?;
+    if !rim_joins_them || next_seam_faces != [rolled_face] {
+        return Ok(None);
+    }
+    let (rim_is_smooth, _) = crate::blend::fillet_solver::p1::test_manifold_tangent_rollover(
+        k,
+        target,
+        rim,
+        tangency_tol_rad,
+    )?;
+    if !rim_is_smooth {
+        return Ok(None);
+    }
+
+    let shell = eu1::shell(target, eu)?;
+    let wall_use_leaves = leaves_vertex(target, eu, wall_seam, at)?;
+    for next_use in edge::edgeuses(target, next_seam, None, None)? {
+        let same_shell = eu1::shell(target, next_use)? == shell;
+        let next_use_leaves = leaves_vertex(target, next_use, next_seam, at)?;
+        if same_shell && next_use_leaves != wall_use_leaves {
+            return eu1::radial(target, next_use);
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the use `eu` of the open edge `edge` starts at `vertex`, one of the edge's ends.
+///
+/// # Errors
+/// Those of the topology queries.
+fn leaves_vertex(target: &Brep, eu: EdgeuseId, edge: EdgeId, vertex: VertexId) -> Result<bool> {
+    let edge_starts_here = edge::start_vertex(target, edge)? == Some(vertex);
+    let runs_with_edge = eu1::orientation(target, eu)? == OrientType::Same;
+    Ok(edge_starts_here == runs_with_edge)
 }
 
 /// Not the fork's (#23834): the side edge of `eu` continued across its end `at` where the end
