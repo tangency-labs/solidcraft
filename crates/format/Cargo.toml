@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 # The CRC-32 a part copied from another container must carry.
 crc32fast = { workspace = true }
+# Finds the headers of a ZIP's list in a file held in memory.
+memchr = { workspace = true }
 serde_json = { workspace = true }
 # The container: content-addressed blobs (SHA-256) in a ZIP package. 0.11 hashes with the
 # processor's SHA instructions on ARM too (Apple silicon, Windows and Linux on ARM), about six

@@ -154,6 +154,7 @@ fn listed<'a>(files: impl Iterator<Item = &'a safe_zip::File>) -> String {
 pub(crate) fn stated_size(bytes: &[u8]) -> Option<u64> {
     match Packing::of(bytes)? {
         Packing::Zip => {
+            solidcraft_format::zip_list::check_bytes(bytes).ok()?;
             let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
             let sizes = (0..archive.len().min(MAX_ENTRIES)).map(|index| archive.by_index_raw(index).map_or(0, |entry| entry.size()));
             Some(sizes.fold(0, u64::saturating_add))

@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _, Write as _};
 
+use solidcraft_format::zip_list;
 use unicode_normalization::UnicodeNormalization as _;
+
+pub use solidcraft_format::zip_list::check;
 
 /// Ceilings for [`read`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,12 +126,14 @@ impl Names {
 /// is inflated and the file is not read whole, so it suits a file too large to [`read`]. The names
 /// are as stored, unchecked: for telling what the archive is, never for unpacking it.
 pub fn entry_names(reader: &mut dyn crate::vfs::ReadSeek) -> Result<Vec<String>, Error> {
+    zip_list::check(reader).map_err(Error::NotAZip)?;
     let archive = zip::ZipArchive::new(reader).map_err(|e| Error::NotAZip(e.to_string()))?;
     archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|e| Error::NotAZip(e.to_string()))).collect()
 }
 
 /// Every file of `zip`, after the checks above. Directory entries are checked and left out.
 pub fn read(zip: &[u8], limits: Limits) -> Result<Vec<File>, Error> {
+    zip_list::check_bytes(zip).map_err(Error::NotAZip)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(|e| Error::NotAZip(e.to_string()))?;
     if archive.has_duplicate_names() {
         return Err(Error::UnsafeEntry { entry: String::new(), reason: "duplicate entry names" });

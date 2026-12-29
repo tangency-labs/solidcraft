@@ -24,6 +24,8 @@ cadir = ["dep:solidcore-cadir"]
 cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-doc = { workspace = true }
+# The check of an archive's list of entries, before cadmpeg reads one.
+solidcraft-format = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }

@@ -1,4 +1,4 @@
-use std::io::{Cursor, Write};
+use std::io::Write;
 
 use zip::write::SimpleFileOptions;
 
@@ -165,4 +165,40 @@ fn zip_reads_the_list_that_was_checked() {
         }
     }
     assert!(allowed > 500 && refused > 500, "{allowed} allowed, {refused} refused");
+}
+
+/// An archive of another program is never refused for its form: with a program in front, with a
+/// comment or other data after its end, with more after the list, as ZIP64, or no ZIP at all.
+#[test]
+fn every_form_of_another_programs_archive_is_let_through() {
+    let two = package(&[("a", b"1"), ("b", b"2")]);
+    let in_front = [&[7; 5000], two.as_slice()].concat();
+    let behind = [two.as_slice(), &[7; 5000]].concat();
+    for (name, file, entries) in [
+        ("plain", two.clone(), 2),
+        ("empty", package(&[]), 0),
+        ("a program in front", in_front, 2),
+        ("data after the end", behind, 2),
+        ("more after the list", with_more_after_the_list(&two, &[0; 76]), 2),
+        ("ZIP64", as_zip64(&two), 2),
+        ("ZIP64, a program in front", [&[7; 5000], as_zip64(&two).as_slice()].concat(), 2),
+    ] {
+        assert_eq!(zip::ZipArchive::new(Cursor::new(&file)).unwrap().len(), entries, "{name}");
+        assert_eq!((check_bytes(&file), super::check(&mut Cursor::new(&file))), (Ok(()), Ok(())), "{name}");
+    }
+    assert_eq!((check_bytes(b"text"), super::check(&mut Cursor::new(b"text"))), (Ok(()), Ok(())));
+}
+
+/// One entry more than the most, or a list that takes more bytes than the most, is refused.
+#[test]
+fn another_programs_archive_is_bounded() {
+    let three = package(&[("a", b"1"), ("b", b"2"), ("c", b"3")]);
+    assert_eq!((within(&three, 3), within(&three, 2)), (Ok(()), Err(DAMAGED.into())));
+    let zip64 = as_zip64(&three);
+    let stated = |most| stated_within(&mut Cursor::new(&zip64), most);
+    assert_eq!((stated(3), stated(2)), (Ok(()), Err(DAMAGED.into())));
+    // The end record is looked for in all of this small file, and then the list is read.
+    let needed = 2 * three.len() as u64;
+    assert_eq!(opens_from(&mut Cursor::new(&three), needed), Ok(()));
+    assert_eq!(opens_from(&mut Cursor::new(&three), three.len() as u64), Err(DAMAGED.into()));
 }

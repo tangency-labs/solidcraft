@@ -1489,7 +1489,9 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     if let Err(e) = crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64) {
         return bad(e);
     }
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| IoError::Invalid(format!("3MF is not a zip package: {e}")))?;
+    let no_package = |e: String| IoError::Invalid(format!("3MF is not a zip package: {e}"));
+    solidcraft_format::zip_list::check_bytes(bytes).map_err(no_package)?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| no_package(e.to_string()))?;
     if zip.len() > MAX_ENTRIES {
         return bad(format!("{} zip entries", zip.len()));
     }

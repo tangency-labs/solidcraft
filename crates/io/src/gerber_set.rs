@@ -427,7 +427,9 @@ pub fn zip_entries(bytes: &[u8]) -> std::io::Result<Vec<(String, Vec<u8>)>> {
 /// The files in a zip's bytes, each at most [`MAX_DRAWING_BYTES`] whatever the zip says it holds, and the
 /// board files that were larger.
 fn zip_entries_within(bytes: &[u8]) -> std::io::Result<(Vec<(String, Vec<u8>)>, LeftOut)> {
-    let bad = |e: zip::result::ZipError| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("not a zip that can be read: {e}"));
+    let unreadable = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("not a zip that can be read: {e}"));
+    let bad = |e: zip::result::ZipError| unreadable(e.to_string());
+    solidcraft_format::zip_list::check_bytes(bytes).map_err(unreadable)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad)?;
     if zip.len() > MAX_SET_FILES {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the zip holds more than {MAX_SET_FILES} files")));

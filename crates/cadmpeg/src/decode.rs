@@ -37,8 +37,10 @@ pub(crate) fn policy(limit: u64) -> DecodePolicy {
 
 /// The native codec that reads `bytes`: the format the contents state, else the one `ext`
 /// names when the contents are not recognised (an empty `ext` asks the contents alone).
-/// `None` when neither names a native codec.
+/// `None` when neither names a native codec. An archive whose list is damaged is refused here,
+/// before cadmpeg reads it: every file it decodes comes through this.
 fn detect<'a>(catalog: &'a InputCatalog, policy: &DecodePolicy, ext: &str, bytes: &[u8]) -> Result<Option<&'a dyn Codec>, String> {
+    solidcraft_format::zip_list::check_bytes(bytes)?;
     let arena = DecodeArena::new();
     let (ctx, _) = DecodeContext::from_root_bytes(&[], &arena, policy).map_err(|e| e.to_string())?;
     let prefix = bytes.get(..DETECTION_PREFIX_LEN).unwrap_or(bytes);

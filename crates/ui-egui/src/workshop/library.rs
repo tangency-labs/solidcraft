@@ -36,7 +36,7 @@ pub fn install(zip: &Path, root: &Path, id: &str, version: &str) -> Result<PathB
 
 /// [`install`] from the open file whose sha256 was checked, so nothing can stand in for it
 /// between the check and the unpacking.
-pub fn install_file(file: std::fs::File, root: &Path, id: &str, version: &str) -> Result<PathBuf, Refusal> {
+pub fn install_file(mut file: std::fs::File, root: &Path, id: &str, version: &str) -> Result<PathBuf, Refusal> {
     if !super::link::segment(id) || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Err(Refusal::BadItem(format!("library id {id} {version}")));
     }
@@ -45,6 +45,7 @@ pub fn install_file(file: std::fs::File, root: &Path, id: &str, version: &str) -
         return Ok(shown_folder(&dest));
     }
     let bad = |e: String| Refusal::LibraryContents(e);
+    solidcraft_engine::io::safe_zip::check(&mut file).map_err(bad)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| bad(e.to_string()))?;
     if archive.len() > MAX_ENTRIES {
         return Err(bad(format!("{} entries", archive.len())));

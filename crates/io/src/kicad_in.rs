@@ -2573,6 +2573,7 @@ fn refused_model(error: &crate::step_package::Error) -> &'static str {
 /// The first file of a zip archive, when it unpacks to at most `limit` bytes.
 fn first_file(bytes: &[u8], limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
+    solidcraft_format::zip_list::check_bytes(bytes).ok()?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     let mut out = Vec::new();
     archive.by_index(0).ok()?.take(limit.saturating_add(1)).read_to_end(&mut out).ok()?;
