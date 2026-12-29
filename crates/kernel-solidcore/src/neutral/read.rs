@@ -365,7 +365,7 @@ pub(super) struct Reader<'m> {
     recipes: Recipes<'m>,
 }
 
-/// A curve as the record takes it, or a conic without end that needs its edge's interval.
+/// A curve as the record takes it, or one without end that needs its edge's interval.
 #[derive(Clone, Debug)]
 pub(super) enum Carried {
     Curve {
@@ -376,6 +376,12 @@ pub(super) enum Carried {
     Form {
         curve: Curve,
         net: Curve,
+    },
+    /// `origin + t direction`, `t` in the model's unit: the direction's length is the distance
+    /// one of `t` goes.
+    Line {
+        origin: P3,
+        direction: P3,
     },
     Parabola {
         vertex: P3,
@@ -389,6 +395,18 @@ pub(super) enum Carried {
         x: P3,
         radii: [f64; 2],
     },
+}
+
+impl Carried {
+    /// The curve where it is wanted without an interval: of a line, the piece 1 mm long from its
+    /// origin. `None` for a parabola or hyperbola.
+    fn whole(self) -> Option<Curve> {
+        match self {
+            Carried::Curve { curve, .. } | Carried::Form { curve, .. } => Some(curve),
+            Carried::Line { origin, direction } => Some(Curve::Line { start: origin, end: along(origin, unit(direction)?, 1.0) }),
+            Carried::Parabola { .. } | Carried::Hyperbola { .. } => None,
+        }
+    }
 }
 
 /// A surface as the record takes it, or one whose record form depends on the face it carries.
@@ -648,7 +666,7 @@ impl<'m> Reader<'m> {
     /// What a net said to be the curve `id` was said to be.
     fn form_kind(&self, id: &str) -> DefinitionKind {
         match self.curve(id, 1) {
-            Ok(Some(Carried::Curve { curve: Curve::Line { .. }, .. })) => DefinitionKind::Line,
+            Ok(Some(Carried::Line { .. })) => DefinitionKind::Line,
             _ => DefinitionKind::Conic,
         }
     }
@@ -663,7 +681,7 @@ impl<'m> Reader<'m> {
             return Ok(Err("its net is periodic".into()));
         }
         let net = self.spline(&f.net, f.weighted)?;
-        let Some(Carried::Curve { curve, .. }) = self.curve(&f.exact, 1)? else {
+        let Some(curve) = self.curve(&f.exact, 1)?.and_then(Carried::whole) else {
             return Ok(Err(format!("{} is no line, circle or ellipse", f.exact)));
         };
         // One run the other way is the same curve turned over.
@@ -729,9 +747,8 @@ impl<'m> Reader<'m> {
         let whole = |curve| Some(Carried::Curve { curve, periodic: false });
         Ok(match &c.carrier {
             From::Line { origin, direction } => {
-                let start = self.point(*origin)?;
-                let d = unit(*direction).ok_or_else(|| refused(format!("line {id} has no direction")))?;
-                whole(Curve::Line { start, end: along(start, d, 1.0) })
+                unit(*direction).ok_or_else(|| refused(format!("line {id} has no direction")))?;
+                Some(Carried::Line { origin: self.point(*origin)?, direction: *direction })
             }
             From::Circle { frame, radius } => whole(Curve::Circle { frame: self.frame(frame)?, radius: self.size(*radius, "a circle's radius")? }),
             From::Ellipse { frame, major, minor } => whole(Curve::Ellipse {
@@ -771,6 +788,9 @@ impl<'m> Reader<'m> {
                     Some(Carried::Form { curve, net }) => {
                         Some(Carried::Form { curve: placed_curve(&motion, &curve)?, net: placed_curve(&motion, &net)? })
                     }
+                    Some(Carried::Line { origin, direction }) => {
+                        Some(Carried::Line { origin: motion.point(origin), direction: motion.direction(direction) })
+                    }
                     Some(Carried::Parabola { vertex, axis, x, focal }) => {
                         Some(Carried::Parabola { vertex: motion.point(vertex), axis: motion.direction(axis), x: motion.direction(x), focal })
                     }
@@ -791,10 +811,10 @@ impl<'m> Reader<'m> {
         }
         let (i, same) = ([a, b], Some(Param { scale: 1.0, shift: 0.0 }));
         Ok(match carried {
-            // A line's parameter is its length in the model's unit; the record's runs 0 to 1.
-            Carried::Curve { curve: Curve::Line { start, end }, .. } => {
-                let d = super::sub(end, start);
-                let line = Curve::Line { start: along(start, d, a * self.mm), end: along(start, d, b * self.mm) };
+            // One of a line's parameter goes the direction's length, in the model's unit; the
+            // record's runs 0 to 1.
+            Carried::Line { origin, direction } => {
+                let line = Curve::Line { start: along(origin, direction, a * self.mm), end: along(origin, direction, b * self.mm) };
                 (line, [0.0, 1.0], Some(Param { scale: 1.0 / (b - a), shift: -a / (b - a) }))
             }
             Carried::Form { curve, net } => {
@@ -822,11 +842,8 @@ impl<'m> Reader<'m> {
 
     /// The profile of a swept surface.
     fn profile(&self, id: &str) -> Result<Curve> {
-        match self.curve(id, 0)? {
-            Some(Carried::Curve { curve, .. } | Carried::Form { curve, .. }) => Ok(curve),
-            Some(_) => Err(refused(format!("the profile {id} is a parabola or hyperbola without its extent"))),
-            None => Err(refused(format!("the profile {id} has no length"))),
-        }
+        let carried = self.curve(id, 0)?.ok_or_else(|| refused(format!("the profile {id} has no length")))?;
+        carried.whole().ok_or_else(|| refused(format!("the profile {id} is a parabola or hyperbola without its extent")))
     }
 
     /// Surface `id`, and whether it is an extrusion.
@@ -1107,9 +1124,7 @@ impl<'m> Builder<'_, 'm, '_> {
     ) -> Result<(u32, bool, Option<(Param, [f64; 2])>)> {
         let Some(interval) = interval else {
             // Where the model gives no parameters, the vertices say where the edge is.
-            let (Carried::Curve { curve, .. } | Carried::Form { curve, .. }) = carried else {
-                return Err(refused("an edge on a parabola or hyperbola without its parameters"));
-            };
+            let curve = carried.whole().ok_or_else(|| refused("an edge on a parabola or hyperbola without its parameters"))?;
             let (e, along) = self.asm.add_edge_on(origin, curve, ends).map_err(refused)?;
             return Ok((e, along, None));
         };

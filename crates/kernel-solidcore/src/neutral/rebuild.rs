@@ -327,9 +327,9 @@ impl<'m> Recipes<'m> {
     /// A wall's profile over the parameters it is carried by.
     fn profile(&self, scope: &Scope<'m>, w: &ScrewWall) -> Stated<Curve> {
         if let model::CurveCarrier::Line { origin, direction } = scope.curve(&w.profile)? {
-            let d = unit(*direction).ok_or_else(|| "its profile has no direction".to_owned())?;
+            unit(*direction).ok_or_else(|| "its profile has no direction".to_owned())?;
             let [a, b] = w.range;
-            let points = [a, b].map(|t| along(*origin, d, t).map(|x| x * scope.mm)).to_vec();
+            let points = [a, b].map(|t| along(*origin, *direction, t).map(|x| x * scope.mm)).to_vec();
             return Ok(Curve::Spline { knots: vec![a, a, b, b], points });
         }
         let c = self.space_curve(scope, &w.profile)?;
