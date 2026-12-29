@@ -140,6 +140,7 @@ const NO_KERNEL: &[&str] = &[
     "of_body",
     "inertia_tensor",
     "is_valid",
+    "is_stopped",
     "failed_tests",
     "native",
     "arrays_keeping_splines",
