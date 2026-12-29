@@ -7804,8 +7804,11 @@ fn normal_plane_groove_in_app(shape: [f64; 7], frame: [f64; 3]) -> (Session, f64
 
 /// The reported refused radii, both written frames at 35 mm, and the reflected 32 mm part
 /// must build through the command, not only a direct call of `screw_sweep`. The volume
-/// derivation is in `normal_plane_groove_in_app`. Without the shared second reading the
-/// original boolean leaves its intersection loop open; the review reproduced that refusal.
+/// derivation is in `normal_plane_groove_in_app`: at radii 32, 32.5, 34 and 35 it gives
+/// 7875.8770, 7989.2909, 8329.5325 and 8556.3598 mm³ (rounded to four decimals).
+/// The diagnostic run refuses the 32 mm command with an unplaced intersection edge, while
+/// the primitive ops control builds a different cylinder seam. A native boundary proved
+/// clear of the bore must remain excluded during imprint reuse. Reopening rebuilds the cut.
 #[test]
 fn normal_plane_coil_grooves_build_through_the_command() {
     let h = 4.0 / std::f64::consts::TAU;
@@ -7816,19 +7819,46 @@ fn normal_plane_coil_grooves_build_through_the_command() {
             35.0 => (0.9998346186948722, 0.018186128210250202),
             _ => (radius / hypotenuse, h / hypotenuse),
         };
-        normal_plane_groove_in_app([radius, radius + 5.0, 8.0, 4.0, 1.3, 1.5, 0.5], [c, s, 1.0]);
+        let (session, got) = normal_plane_groove_in_app([radius, radius + 5.0, 8.0, 4.0, 1.3, 1.5, 0.5], [c, s, 1.0]);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+        let errors: Vec<_> = reopened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "r={radius}: {errors:?}");
+        assert!(rel(volume(&mut reopened), got) < 1e-8, "r={radius}: rebuilt volume");
     }
     normal_plane_groove_in_app([32.0, 37.0, 8.0, 4.0, 1.3, 1.5, 0.5], [0.9998021657862524, 0.01989043209985809, -1.0]);
     normal_plane_groove_in_app([35.0, 40.0, 8.0, 4.0, 1.3, 1.5, 0.5], [0.9998346186948721, 0.018186128210250202, 1.0]);
 }
 
-/// A first construction that already builds keeps its six faces, so its outer wall can
+/// Reflection across y=0 preserves volume. With h=4/(2π), section
+/// P=(r+u,-s v,-2+c v), the screw Jacobian is c(r+u)+s h. Integrating over
+/// -b<=v<=b, sqrt(r²-s²v²)-r<=u<=a(1-|v|/b), and 8/h radians gives the removed
+/// volume derived in `normal_plane_groove_in_app`: the 32 mm bore leaves 7875.8770 mm³.
+/// The 31 mm neighbour must retain its nine faces. Run the reflected refusal separately:
+/// the plain issue regression stops before reaching it when the first cut fails.
+/// Without the repair, the supplied run refuses this exact axis/pitch pair as empty
+/// despite a vertex proving material. Accepting a nonincident endpoint did not repair it;
+/// whether preserving the boundary exclusion removes the empty result needs measurement.
+#[test]
+fn a_mirrored_normal_plane_coil_groove_builds_and_reopens_beside_a_working_neighbour() {
+    let h = 4.0 / std::f64::consts::TAU;
+    let hypotenuse = 31.0_f64.det_hypot(h);
+    let (neighbour, _) = normal_plane_groove_in_app([31.0, 36.0, 8.0, 4.0, 1.3, 1.5, 0.5], [31.0 / hypotenuse, h / hypotenuse, 1.0]);
+    assert_eq!(neighbour.model.state().body("Cap").unwrap().body.face_count(), 9);
+    let (session, got) = normal_plane_groove_in_app([32.0, 37.0, 8.0, 4.0, 1.3, 1.5, 0.5], [0.9998021657862524, 0.01989043209985809, -1.0]);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+    let errors: Vec<_> = reopened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(rel(volume(&mut reopened), got) < 1e-8, "reflected rebuilt volume");
+}
+
+/// A first construction that already builds keeps its nine kernel faces (six as the app
+/// counts them, which joins the parts of one wall), so its outer wall can
 /// still move. Replay the reviewed part and an independently sized neighbour. Their groove
 /// volumes follow `normal_plane_groove_in_app`; moving only the outer wall by d adds exactly
 /// π((R+d)²-R²)H, since the groove lies entirely inside the old outer wall. The previous
 /// unconditional separation proof retained two extra mouth strips and refused the offset.
 #[test]
-fn normal_plane_coil_keeps_the_six_faces_and_the_outer_wall_can_be_offset() {
+fn normal_plane_coil_keeps_its_faces_and_the_outer_wall_can_be_offset() {
     let h = 3.6 / std::f64::consts::TAU;
     let hypotenuse = 28.0_f64.det_hypot(h);
     for (shape, frame) in [
@@ -7836,21 +7866,21 @@ fn normal_plane_coil_keeps_the_six_faces_and_the_outer_wall_can_be_offset() {
         ([28.0, 31.0, 7.2, 3.6, 1.0, 1.2, 0.37], [28.0 / hypotenuse, h / hypotenuse, 1.0]),
     ] {
         let (mut session, before) = normal_plane_groove_in_app(shape, frame);
-        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 6);
+        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 9);
         let [_, outside, height, ..] = shape;
         run(&mut session, "solid.offset_face", json!({"body": "Cap", "faces": [[0, -outside, 0.45 * height]], "distance": 0.5}));
-        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 6);
+        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 9);
         let gain = std::f64::consts::PI * ((outside + 0.5) * (outside + 0.5) - outside * outside) * height;
         let after = volume(&mut session);
         assert!((after - before - gain).abs() < 1e-6 * gain, "{after} - {before} vs {gain}");
     }
-    // These two issue neighbours already built on main. Keep its six faces, as well as its
+    // These two issue neighbours already built on main. Keep its nine faces, as well as its
     // hand-derived volume; they are controls alongside the failing offset cases above.
     let h = 4.0 / std::f64::consts::TAU;
     for radius in [31.0_f64, 33.0] {
         let hypotenuse = radius.det_hypot(h);
         let (session, _) = normal_plane_groove_in_app([radius, radius + 5.0, 8.0, 4.0, 1.3, 1.5, 0.5], [radius / hypotenuse, h / hypotenuse, 1.0]);
-        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 6);
+        assert_eq!(session.model.state().body("Cap").unwrap().body.face_count(), 9);
     }
 }
 

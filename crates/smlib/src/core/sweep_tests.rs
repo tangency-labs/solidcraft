@@ -485,6 +485,95 @@ fn a_closed_path_of_lines_and_arcs_sweeps_planes_and_cylinders() {
     assert!(rel(v, pappus) < 1e-9, "{v} against {pappus}");
 }
 
+/// Build the groove with the application adapter's actual native export and flat-array
+/// import, then hand those bodies to ops. `Body::from_record` in the standalone ops test
+/// exercises solidcore-convert instead; it is not a substitute for this boundary.
+///
+/// By hand, h=4/(2π), a=1.3, b=1.5, and P=(r+u,-s v,-2+c v). The screw Jacobian
+/// is c(r+u)+s h. For each point the cap clips an angle 8/h; the bore clips u at
+/// L=sqrt(r²-s²v²)-r and the outer section at U=a(1-|v|/b). Integrating from L to U,
+/// -b to b gives the expression below. Subtract from π((r+5)²-r²)8. At r=32 it
+/// leaves 7875.8770 mm³; reflection preserves it. Only the approximated tool walls
+/// contribute error, bounded by their area times the requested 4e-4 mm tolerance.
+fn command_normal_plane_groove(radius: f64, hand: f64) {
+    use cad_geom::plane_geom::PlaneGeom;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::{CheckLevel, session};
+    use solidcore_record::{Plane, Vec2, Vec3};
+
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let import = |body: Body| {
+        let record = native(&to_arrays(&body).unwrap()).unwrap().0;
+        let imported = crate::Brep::from_round_shaft_record(&record, true, &[]).unwrap()
+            .unwrap_or_else(|| crate::Brep::from_record(&record, true).unwrap());
+        imported.body
+    };
+    let cylinder = |r, z, height| import(extrude(&[Curve::Arc {
+        center: [0.0, 0.0, z], axis: Z, reference: [1.0, 0.0, 0.0], radius: r,
+        start: 0.6131, end: 0.6131 + TAU,
+    }], Z, height, 0.0, DraftCorner::default(), true).unwrap());
+    let cut = |stock: &Body, tool: &Body| {
+        session::settling_cylinder_boundaries(
+            || session::settling_contacts(
+                || boolean(stock.copy()?, tool.copy()?, BooleanOp::Subtract),
+                |made| match made {
+                    Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+                    Ok(None) => true,
+                    Err(_) => false,
+                },
+            ),
+            Result::is_ok,
+        ).unwrap().unwrap()
+    };
+    let stock = cylinder(radius + 5.0, 0.0, 8.0);
+    let bore = cylinder(radius, -1.0, 10.0);
+    let ring = import(cut(&stock, &bore));
+    let h = 4.0 / TAU;
+    let (c, s) = if radius == 32.0 {
+        (0.9998021657862524, 0.01989043209985809)
+    } else {
+        let hypotenuse = radius.det_hypot(h);
+        (radius / hypotenuse, h / hypotenuse)
+    };
+    let plane = Plane::new(Vec3::new(radius, 0.0, -2.0), Vec3::X, Vec3::new(0.0, -hand * s, c)).unwrap();
+    let (c, s) = (plane.y.z, -hand * plane.y.y);
+    let (a, b) = (1.3, 1.5);
+    let points = [[0.0, -b], [a, 0.0], [0.0, b], [-0.5, b], [-0.5, -b]].map(|[u, v]| {
+        let p = plane.to_world(Vec2::new(u, v));
+        [p.x, p.y, p.z]
+    });
+    let tool = screw_sweep(&polygon(&points), [0.0; 3], [0.0, 0.0, hand], hand * 4.0, 3.0, None, 4e-4, false).unwrap();
+    let bound = tool.area(1e-8).unwrap() * 4e-4;
+    let tool = import(tool);
+    let result = cut(&ring, &tool);
+    let d = (radius * radius - s * s * b * b).sqrt();
+    let removed = 8.0 / h * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)
+        + s * h * (a * b + 2.0 * radius * b - b * d - radius * radius / s * (s * b / radius).det_asin()));
+    let want = 8.0 * PI * ((radius + 5.0).powi(2) - radius * radius) - removed;
+    let got = result.volume(1e-9).unwrap();
+    assert!((got - want).abs() <= bound, "r={radius}, hand={hand}: {got} vs {want}");
+    assert!(result.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(result.solid_count().unwrap(), 1);
+    if radius == 31.0 {
+        assert_eq!(result.counts().unwrap()[0], 9);
+    }
+}
+
+/// The measured command refuses the r=32 cut at endpoint placement. Use its actual
+/// serialized operands; the r=31 control retains its nine faces and analytic volume.
+#[test]
+fn a_normal_plane_groove_passes_the_command_operands_to_ops() {
+    command_normal_plane_groove(32.0, 1.0);
+    command_normal_plane_groove(31.0, 1.0);
+}
+
+/// The mirrored command is separately measured as an empty-result refusal. Its
+/// remaining volume is the reflection-invariant integral in `command_normal_plane_groove`.
+#[test]
+fn a_mirrored_normal_plane_groove_passes_the_command_operands_to_ops() {
+    command_normal_plane_groove(32.0, -1.0);
+}
+
 fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9)
 }

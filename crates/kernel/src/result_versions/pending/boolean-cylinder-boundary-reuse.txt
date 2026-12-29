@@ -1,0 +1,1 @@
+boolean: a refused cut keeps native spline boundaries proved clear of the other defining cylinder excluded during imprint edge reuse (#39486)

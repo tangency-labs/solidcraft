@@ -1958,7 +1958,61 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
         }
+        // The interval classifier and this later reuse must agree. In the second
+        // construction an SSI boundary proved clear of the other defining surface
+        // is a different edge, even if a two-curve proximity proof accepts it. Apply
+        // this after every reuse route, on either operand, including WR-580.
+        if let Some((edge, _)) = found {
+            if self.edge_clears_crossing(k, brep, ed, which, edge)? {
+                return Ok(None);
+            }
+        }
         Ok(found)
+    }
+
+    /// Whether the native boundary `edge` is proved clear of the other surface
+    /// defining the face/face intersection `ed`. This is the same exclusion as in
+    /// SSI interval classification; no surface definition means no such proof.
+    fn edge_clears_crossing(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        which: i32,
+        edge: O,
+    ) -> Result<bool> {
+        if !k.clears_cylinder_boundaries() {
+            return Ok(false);
+        }
+        let d = self.ed_ref(ed)?;
+        let across = 3 - which;
+        if d.src_topo_type(across) != PointClassType::Face {
+            return Ok(false);
+        }
+        let Some(face) = as_kind(d.src_topo(across), ClassObjectKind::Face) else {
+            return Ok(false);
+        };
+        let Some(surface) = brep
+            .face_surface(face)
+            .flatten()
+            .and_then(|s| brep.surface(s))
+        else {
+            return Ok(false);
+        };
+        let Some(support) =
+            crate::surface::implicit::AnalyticSupport::for_boundary_classification(k, surface)?
+        else {
+            return Ok(false);
+        };
+        let zone = zone_tol_of(k, brep, Some(edge))?;
+        let surface_zone = max2(zone_tol_of(k, brep, Some(face))?, d.raw_tolerance());
+        crate::curve::contact::spline_outside_surface(
+            k,
+            curve_of(brep, Some(edge_curve_of(brep, edge)?))?,
+            zone,
+            &support,
+            surface_zone,
+        )
     }
 
     /// Not upstream (tangency-labs/solidcraft#35263): keeps a mirror pair of edge-vs-face

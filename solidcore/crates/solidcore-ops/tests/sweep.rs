@@ -839,56 +839,9 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
 /// neighbouring measured volumes is only interpolation, not this test's oracle.
 #[test]
 fn a_normal_plane_coil_grooves_a_bore_and_keeps_working_neighbours_unchanged() {
-    use solidcore_ops::boolean::{boolean, BooleanOp};
-
     common::all_fixes();
-    let (a, b, height, h) = (1.3, 1.5, 8.0, 4.0 / TAU);
-    let run = |radius: f64, c: f64, s: f64, mirror: f64| {
-        let section = [[0.0, -b], [a, 0.0], [0.0, b], [-0.5, b], [-0.5, -b]];
-        let points: Vec<_> = section
-            .iter()
-            .map(|[u, v]| [radius + u, -mirror * s * v, -2.0 + c * v])
-            .collect();
-        let coil = screw_sweep(
-            &polygon(&points),
-            [0.0; 3],
-            [0.0, 0.0, mirror],
-            mirror * 4.0,
-            3.0,
-            None,
-            4e-4,
-        )
-        .unwrap();
-        // Only the tool's approximated walls can move; this bounds the volume of their
-        // tolerance band, as in the other screw-sweep boolean tests.
-        let bound = coil.area(1e-8).unwrap() * 4e-4;
-        let cap = solidcore_ops::make_cylinder([0.0; 3], radius + 5.0, height).unwrap();
-        let bore = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], radius, 10.0).unwrap();
-        let ring = boolean(cap, bore, BooleanOp::Subtract).unwrap().unwrap();
-        let result = boolean(ring, coil, BooleanOp::Subtract)
-            .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
-            .unwrap();
-        let d = (radius * radius - s * s * b * b).sqrt();
-        let removed = height / h
-            * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)
-                + s * h
-                    * (a * b + 2.0 * radius * b
-                        - b * d
-                        - radius * radius / s * det::asin(s * b / radius)));
-        let want = height * PI * ((radius + 5.0).powi(2) - radius * radius) - removed;
-        let got = result.volume(1e-9).unwrap();
-        assert!((got - want).abs() <= bound, "R={radius}: {got} != {want}");
-        let report = result.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "R={radius}: {}", report.text);
-        assert_eq!(result.solid_count().unwrap(), 1);
-        // Main already builds these neighbours as six faces. They must keep that topology,
-        // so subsequent face operations see the same wall, even though an exact second
-        // construction of a refused neighbour can retain the two thin mouth strips.
-        if radius == 31.0 || radius == 33.0 {
-            assert_eq!(result.counts().unwrap()[0], 6, "R={radius}");
-        }
-        result.counts().unwrap()
-    };
+    let h = 4.0 / TAU;
+    let run = |radius, c, s, mirror| normal_plane_groove_case(radius, c, s, mirror, false);
     let hypotenuse = 31.0_f64.hypot(h);
     run(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0);
     // The issue's exact frame and its reflection, including the reversed screw axis.
@@ -902,6 +855,149 @@ fn a_normal_plane_coil_grooves_a_bore_and_keeps_working_neighbours_unchanged() {
     for radius in [32.5_f64, 33.0, 34.0] {
         let hypotenuse = radius.hypot(h);
         run(radius, radius / hypotenuse, h / hypotenuse, 1.0);
+    }
+    // Also exercise the command's normalized sketch and turned cylinder seam. Keep the
+    // original primitive-cylinder matrix above as the measured compatibility control.
+    // The adapter's sweep tests additionally run native export / flat import: the pure
+    // record conversion here must not be mistaken for that other input path.
+    for mirror in [1.0, -1.0] {
+        normal_plane_groove_case(32.0, 0.9998021657862524, 0.01989043209985809, mirror, true);
+    }
+    let hypotenuse = det::hypot(31.0, h);
+    normal_plane_groove_case(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0, true);
+}
+
+/// Exercise the measured refused command-shaped input without waiting for the primitive
+/// matrix. The integral derived above gives the remaining volume; the 31 mm neighbour
+/// must retain its nine faces. Without the repair the supplied run stops at R=32 with
+/// an open loop (face 1, edge 15), before the volume or neighbour assertions.
+#[test]
+fn a_normal_plane_groove_keeps_the_strip_beside_the_bore() {
+    common::all_fixes();
+    normal_plane_groove_case(32.0, 0.9998021657862524, 0.01989043209985809, 1.0, true);
+    let h = 4.0 / TAU;
+    let hypotenuse = det::hypot(31.0, h);
+    normal_plane_groove_case(31.0, 31.0 / hypotenuse, h / hypotenuse, 1.0, true);
+}
+
+/// Reflection across y=0 preserves the screw Jacobian integral above. The command's
+/// axis -Z and pitch -4 therefore leave the same volume. The measured engine result
+/// without the repair is empty and refuted by an operand vertex; this direct ops
+/// counterpart also checks validity. Its standalone pre-fix refusal is unmeasured.
+#[test]
+fn a_mirrored_normal_plane_groove_keeps_the_strip_beside_the_bore() {
+    common::all_fixes();
+    normal_plane_groove_case(32.0, 0.9998021657862524, 0.01989043209985809, -1.0, true);
+}
+
+/// The normal-plane case above, optionally using the command's cylinder and sketch recipe.
+/// The stock seam is at 0.6131 radians (`cylinder_circle` in the application adapter), the
+/// sketch axes are re-orthonormalised by `Plane::new`, and records separate the operations.
+/// The stock is always the first operand of subtraction. The sweep has no start rotation,
+/// three turns, signed axis/pitch, separate walls and the command's 4e-4 mm wall tolerance.
+fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: bool) {
+    use cad_geom::plane_geom::PlaneGeom;
+    use solidcore_record::{Plane, Vec2, Vec3};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let (a, b, height, h) = (1.3, 1.5, 8.0, 4.0 / TAU);
+    let section = [[0.0, -b], [a, 0.0], [0.0, b], [-0.5, b], [-0.5, -b]];
+    let plane = Plane::new(
+        Vec3::new(radius, 0.0, -2.0),
+        Vec3::X,
+        Vec3::new(0.0, -mirror * s, c),
+    )
+    .unwrap();
+    let points: Vec<_> = section
+        .iter()
+        .map(|&[u, v]| {
+            if command {
+                let p = plane.to_world(Vec2::new(u, v));
+                [p.x, p.y, p.z]
+            } else {
+                [radius + u, -mirror * s * v, -2.0 + c * v]
+            }
+        })
+        .collect();
+    let (c, s) = if command {
+        (plane.y.z, -mirror * plane.y.y)
+    } else {
+        (c, s)
+    };
+    let imported = |body: Body| {
+        if command {
+            Body::from_record(&body.to_record().unwrap().0, true).unwrap().0
+        } else {
+            body
+        }
+    };
+    let coil = screw_sweep(
+        &polygon(&points),
+        [0.0; 3],
+        [0.0, 0.0, mirror],
+        mirror * 4.0,
+        3.0,
+        None,
+        4e-4,
+    )
+    .unwrap();
+    // Only the tool's approximated walls can move; this bounds the volume of their
+    // tolerance band, as in the other screw-sweep boolean tests.
+    let bound = coil.area(1e-8).unwrap() * 4e-4;
+    let cylinder = |r, z, height| {
+        if command {
+            extrude(
+                &[Curve::Arc {
+                    center: [0.0, 0.0, z],
+                    axis: Z,
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: 0.6131,
+                    end: 0.6131 + TAU,
+                }],
+                Z,
+                height,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        } else {
+            solidcore_ops::make_cylinder([0.0, 0.0, z], r, height).unwrap()
+        }
+    };
+    let cap = imported(cylinder(radius + 5.0, 0.0, height));
+    let bore = imported(cylinder(radius, -1.0, 10.0));
+    let ring = boolean(cap, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let ring = imported(ring);
+    let coil = imported(coil);
+    let result = if command {
+        solidcore_ops::session::settling_cylinder_boundaries(
+            || settled(&ring, &coil, BooleanOp::Subtract),
+            Result::is_ok,
+        )
+    } else {
+        boolean(ring, coil, BooleanOp::Subtract)
+    }
+    .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
+    .unwrap();
+    let d = (radius * radius - s * s * b * b).sqrt();
+    let removed = height / h
+        * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)
+            + s * h
+                * (a * b + 2.0 * radius * b
+                    - b * d
+                    - radius * radius / s * det::asin(s * b / radius)));
+    let want = height * PI * ((radius + 5.0).powi(2) - radius * radius) - removed;
+    let got = result.volume(1e-9).unwrap();
+    assert!((got - want).abs() <= bound, "R={radius}: {got} != {want}");
+    let report = result.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "R={radius}: {}", report.text);
+    assert_eq!(result.solid_count().unwrap(), 1);
+    // These neighbours already built, as nine faces. They must keep that topology,
+    // so subsequent face operations see the same wall.
+    if radius == 31.0 || radius == 33.0 {
+        assert_eq!(result.counts().unwrap()[0], 9, "R={radius}");
     }
 }
 
