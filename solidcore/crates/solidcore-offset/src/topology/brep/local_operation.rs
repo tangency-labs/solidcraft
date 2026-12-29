@@ -2635,9 +2635,16 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
     use crate::error::offset::Unsoundness;
     let (mut copy, mut found, mut added) = measure_result(k, b, input)?;
     // (not upstream, #37554) a vertex that misses its tolerance by the rounding of a second
-    // measure only is covered and the body measured again
-    if !added.is_empty() && validation::cover_rounding_gaps(k, b)? {
-        (copy, found, added) = measure_result(k, b, input)?;
+    // measure only is covered, (not upstream) and so is a vertex past half its tolerance from an
+    // edge's end where the edge ends there within their two tolerances
+    // (`validation::cover_vertex_edge_gaps`, as a blend's result held to its input's validity);
+    // the body is then measured again
+    if !added.is_empty() {
+        let rounding = validation::cover_rounding_gaps(k, b)?;
+        let ends = validation::cover_vertex_edge_gaps(k, b)?;
+        if rounding || ends {
+            (copy, found, added) = measure_result(k, b, input)?;
+        }
     }
     let what = if let Some(&(class, _)) = added.first() {
         Unsoundness::Check {

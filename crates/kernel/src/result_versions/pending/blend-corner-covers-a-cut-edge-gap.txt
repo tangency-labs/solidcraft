@@ -1,1 +1,1 @@
-blend: a vertex a blend puts on an edge it cuts back covers the gap to the edge's curve that the edge's own tolerance admits (#43272)
+blend: a blend's result covers each vertex's gap to the end of an edge it bounds where the edge ends there within their two tolerances: on an input that passes the check where the result fails it (but for a first try that left a corner short), on one that fails it always (#43272)

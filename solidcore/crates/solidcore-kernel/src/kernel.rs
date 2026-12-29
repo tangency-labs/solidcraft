@@ -4919,6 +4919,14 @@ impl Kernel {
         self.caches.trace_ends.note_left_short();
     }
 
+    /// Not upstream (#43272): whether something was left short so far in the run
+    /// [`Self::with_trace_ends_closed`] makes, as it will say at its end
+    /// ([`Self::note_left_short`]).
+    #[must_use]
+    pub fn left_short_so_far(&self) -> bool {
+        self.caches.trace_ends.left_short.load(Ordering::Relaxed)
+    }
+
     /// How this kernel's intersections read a contact that could be a touching line or a
     /// narrow coincident strip, and where they note what they read ([`ContactReadings`]).
     #[must_use]

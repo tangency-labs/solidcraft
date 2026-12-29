@@ -198,22 +198,22 @@ pub fn cover_rounding_gaps(k: &Kernel, b: &mut Brep) -> Result<bool> {
     Ok(grew)
 }
 
-/// (not upstream) Covers each vertex of `b` whose gap to the curve of an edge it bounds lies
-/// past half the vertex's tolerance but within the edge's own: the vertex grows to
-/// [`vertex_tol_covering_gap`](crate::geom::tol::vertex_tol_covering_gap) of that gap. The edge's
-/// tolerance says the exact edge lies within it of the curve, and the vertex lies on the exact
-/// edge, so the gap is the edge's own deviation at the vertex, which the vertex must cover (the
-/// check passes a vertex/edge gap up to half the vertex tolerance). A gap past the edge's
-/// tolerance is left as it is, for the check to report. The gaps are measured afresh and not
-/// cached on `b`. Returns whether any grew.
+/// (not upstream) Covers each vertex of `b` whose gap to the end of an edge it bounds lies past
+/// half the vertex's tolerance but within the edge's and the vertex's tolerances together: the
+/// vertex grows to [`vertex_tol_covering_gap`](crate::geom::tol::vertex_tol_covering_gap) of
+/// that gap. Within the two tolerances the edge ends at its vertex (Edge tests 16 and 17); the
+/// tolerance pass reads the same gap against half the vertex's tolerance alone, so the end lies
+/// in the vertex's ball only once the vertex is twice the gap. A gap past the two tolerances is
+/// left as it is, for the check to report. The gaps are measured afresh and not cached on `b`.
+/// Returns whether any grew.
 ///
 /// # Errors
 ///
 /// Those of the topology queries and the gap measurement; cancellation.
-pub fn cover_vertex_gaps_within_edges(k: &Kernel, b: &mut Brep) -> Result<bool> {
+pub fn cover_vertex_edge_gaps(k: &Kernel, b: &mut Brep) -> Result<bool> {
     let mut grew = false;
     for f in crate::topology::brep::p1::faces(b, None)? {
-        k.check_cancelled("topology::brep::validation::soundness::cover_vertex_gaps_within_edges")?;
+        k.check_cancelled("topology::brep::validation::soundness::cover_vertex_edge_gaps")?;
         let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
             continue;
         };
@@ -230,7 +230,7 @@ pub fn cover_vertex_gaps_within_edges(k: &Kernel, b: &mut Brep) -> Result<bool> 
                     continue;
                 };
                 let (at, tolerance) = (b.vertex(v)?.point, b.vertex(v)?.tolerance);
-                if gap > tolerance / 2.0 && gap <= b.edge(e)?.tolerance {
+                if gap > tolerance / 2.0 && gap <= b.edge(e)?.tolerance + tolerance {
                     let cover = tol::vertex_tol_covering_gap(gap, at);
                     crate::topology::vertex::set_tolerance(b, v, cover, true, true)?;
                     grew = true;

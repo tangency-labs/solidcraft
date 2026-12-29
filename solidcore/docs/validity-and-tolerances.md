@@ -126,11 +126,22 @@ along an edge or at a vertex, and the boolean returns `None` for an empty result
 A blend is the one exception: where the body it is given is a solid that passes the check at
 level 2, its result must pass it too, else it is `Error::NotSolidBecause` naming the failed check
 (`Expect::with_valid`, `solidcore-ops/src/body.rs`). A blend that opens corners into holes
-returns a sheet and is not held to it. Before that check, each vertex of the result covers the gap
-to the curve of an edge it bounds where the edge's own tolerance admits it
-(`cover_vertex_gaps_within_edges`, `brep/validation/soundness.rs`): a blend that cuts back an
-imported edge, whose curve lies off its faces within its tolerance, puts the new vertex on the
-faces, off the curve by the edge's own gap there.
+returns a sheet and is not held to it.
+A result that fails that check has each vertex cover its gap to the end of an edge it bounds
+where the edge ends at it within their two tolerances, as Edge tests 16 and 17 ask, and is checked
+again (`cover_vertex_edge_gaps`, `brep/validation/soundness.rs`): the tolerance pass reads that gap
+against half the vertex's tolerance alone, so the vertex grows to twice the gap. A blend that cuts
+back an imported edge, whose curve lies off its faces within its tolerance, puts the new vertex on
+the faces, off the curve by the edge's own gap there. A blend's first try that left a corner or
+a trace short is not covered: refused, it is tried again with them grown and closed, as before
+(`first_try_left_short`). A blend on a body that already fails the check covers its result's
+gaps without checking it, as the application holds that result to its input's failures. A local
+operation (a draft, an offset or moved face) covers them in its last gate where its result fails
+a test its input passed, and measures it again (`refuse_unsound`, `solidcore-offset`), and a
+taper extrusion covers its result before it returns it (`create_taper_extrude_matching`, `solidcore-sweep`): a top tapered almost to a point ends its
+walls' edges at one vertex from up to twice the tolerance away. A result that passes keeps its
+tolerances. The check's copy no longer raises an edge while it builds the edge's trims
+(`Kernel::with_held_trim_raise`), so these results cover their gaps themselves.
 
 The tests that decide each property, by the test numbers the check reports:
 
@@ -450,7 +461,9 @@ no growth is valid whatever the gap.
 **Where the code stands.** `Fix_TolSizes` and `validate_and_update_tolerances` take 20-sample gaps, and
 the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
 error. So is the gap a blend's new vertex takes over from an edge it cuts back (§4): the vertex lies
-on the exact edge, and the edge's tolerance already claims its curve lies within it there. A record whose pcurves lie off their edges, as a body an earlier version saved can, has
+on the exact edge, and the edge's tolerance already claims its curve lies within it there. A
+result's vertex grows to twice its gap to an edge's end only where Edge tests 16 and 17 already
+take that end at the vertex (within the two tolerances together). A record whose pcurves lie off their edges, as a body an earlier version saved can, has
 each edge the record check finds off (it looks at the start, the middle and the end of each use)
 given a bound of its gap proved over the whole edge as its tolerance, with the edge's vertices
 raised to it, or is left as it was where a bound is not proved or a vertex would reach its limit

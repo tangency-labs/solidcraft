@@ -6345,6 +6345,19 @@ fn trace_try() -> TraceTry {
         .unwrap_or(TraceTry::Outside)
 }
 
+/// (not upstream, #43272) Whether this thread is in the first try of a blend
+/// ([`or_with_trace_ends_closed`]) that left something short: a corner whose tolerance was not
+/// grown, or a trace not closed, in a pass that ended ([`TraceTry::LeftShort`]) or in `k`'s pass
+/// so far. Refused, the blend is tried again with those grown and closed, so its result is not
+/// covered in their place ([`crate::body::finish_under`]).
+pub(crate) fn first_try_left_short(k: &Kernel) -> bool {
+    match trace_try() {
+        TraceTry::LeftShort => true,
+        TraceTry::First => k.left_short_so_far(),
+        TraceTry::Outside | TraceTry::Closed => false,
+    }
+}
+
 /// `run` in the try `state`, the state before put back after it; the state `run` left.
 fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
     let was = TRACE_TRY

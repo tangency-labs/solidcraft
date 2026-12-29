@@ -1042,7 +1042,7 @@ pub fn create_taper_extrude_matching(
                 let mut brep = brep;
                 crate::topology::brep::p5::transform(k, &mut brep, &frame, None, false)?;
                 brep.refresh_cached_topology();
-                return Ok(TaperExtrude::Solid(brep));
+                return covered(k, brep);
             }
             Squared::AsGiven(curves) => curves,
         }
@@ -1067,6 +1067,21 @@ pub fn create_taper_extrude_matching(
     }
     // (not upstream: the port's cached topology fields, true for the caller)
     brep.refresh_cached_topology();
+    covered(k, brep)
+}
+
+/// Not upstream (#43272): the taper extrusion `brep`, each vertex covering its gap to the end of
+/// an edge it bounds where the edge ends there within their two tolerances
+/// ([`cover_vertex_edge_gaps`](crate::topology::brep::validation::cover_vertex_edge_gaps)). A top
+/// tapered almost to a point meets its walls' edges off their ends by more than half its
+/// vertices' tolerance; the check's copy used to cover that by raising the edges while it built
+/// their trims, and it now judges the body's own tolerances.
+///
+/// # Errors
+///
+/// Those of the gap measurement.
+fn covered(k: &Kernel, mut brep: Brep) -> Result<TaperExtrude> {
+    crate::topology::brep::validation::cover_vertex_edge_gaps(k, &mut brep)?;
     Ok(TaperExtrude::Solid(brep))
 }
 

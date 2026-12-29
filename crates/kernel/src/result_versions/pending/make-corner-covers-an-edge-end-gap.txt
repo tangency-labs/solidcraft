@@ -1,0 +1,1 @@
+make: a taper extrusion's vertices cover their gaps to the ends of its edges where each edge ends there within their two tolerances, as at a top tapered almost to a point (#43272)
