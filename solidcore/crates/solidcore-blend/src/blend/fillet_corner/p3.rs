@@ -1150,6 +1150,7 @@ impl FilletCorner {
                             use crate::blend::blend_corner::join_within_xsect_tolerance_deg;
                             use crate::blend::fillet_executive::session::{
                                 closed_rim_joins, note_closed_rim_join, ClosedRimJoins,
+                                LEAST_CLOSED_RIM_CORNER_DEG,
                             };
                             // Keep the plain Join wherever the whole blend builds with it.
                             // Only its refused attempt may ask for the tighter section test.
@@ -1161,7 +1162,8 @@ impl FilletCorner {
                                         round_size(solver_of(eu0)?)?,
                                         crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, b),
                                         tan_tol_deg,
-                                    );
+                                    )
+                                    .max(LEAST_CLOSED_RIM_CORNER_DEG);
                                     test_g1_continuity(k, b, vertex, e, e, join_deg)
                                 })();
                                 match within {

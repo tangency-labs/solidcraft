@@ -752,7 +752,8 @@ fn a_refused_almost_smooth_rim_keeps_its_first_refusal() {
         )
         .unwrap_err()
     });
-    assert_eq!(observed, ClosedRimJoins::Watching(true));
+    // 0.1 degrees is too little for a corner, so no second attempt is asked for
+    assert_eq!(observed, ClosedRimJoins::Watching(false));
     assert!(
         matches!(
             first,

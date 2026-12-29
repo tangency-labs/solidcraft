@@ -1049,44 +1049,23 @@ fn a_closed_rim_retry_keeps_its_built_body_bits() {
     assert!((body.volume(1e-10).unwrap() - expected).abs() < 1e-6);
 }
 
-/// The supplied refused near-smooth rim must keep the complete plain refusal, including
-/// the kernel's text and stable code, when its optional `Tight` attempt is refused or spent.
+/// The rim with the 8.8-degree seam, whose plain attempt is refused, must keep that whole refusal,
+/// including the kernel's text and stable code, when its one `Tight` attempt is refused or spent.
+/// The `Tight` attempt would build here, so the test refuses it itself.
 #[test]
 fn a_budgeted_closed_rim_retry_keeps_the_first_refusal_and_text() {
     use solidcore::blend::fillet_executive::session::{with_closed_rim_joins, ClosedRimJoins};
     use solidcore_ops::session;
     all_fixes();
-    let points = [
-        [40.0, 0.0],
-        [42.0363998, 28.1164195],
-        [-8.0187321, 41.573499],
-        [-34.2985843, 17.710145],
-        [-36.7500713, -17.2870498],
-        [-8.7563626, -39.2599536],
-        [38.0126757, -28.1199308],
-        [40.0, 0.0],
-    ];
-    let body = extrude(
-        &[Curve::Nurbs {
-            degree: 3,
-            points: points.map(|[x, y]| [x, y, 0.0, 1.0]).to_vec(),
-            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0],
-        }],
-        [0.0, 0.0, 1.0],
-        16.68042,
-        0.0,
-        DraftCorner::default(),
-        true,
-    )
-    .unwrap();
-    let picked = closed_budget_top(&body, 16.68042);
+    let distance = 0.020000000000000004_f64;
+    let (body, picked, _) = closed_budget_rim(1.0, distance);
     let plain = body.copy().unwrap();
     let (first, watched) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
         blend(
             &plain,
-            Blend::Round,
+            Blend::Chamfer,
             &[picked],
-            &[0.5],
+            &[distance],
             &[],
             Corners::Filled,
         )
@@ -1109,8 +1088,16 @@ fn a_budgeted_closed_rim_retry_keeps_the_first_refusal_and_text() {
                 == ClosedRimJoins::Tight
             {
                 saw_total.set(solidcore_ops::fuel::current().counts_polls());
+                return Err(Error::NoRoom);
             }
-            blend(&body, Blend::Round, &[picked], &[0.5], &[], Corners::Filled)
+            blend(
+                &body,
+                Blend::Chamfer,
+                &[picked],
+                &[distance],
+                &[],
+                Corners::Filled,
+            )
         },
         stops,
     )
@@ -1140,7 +1127,15 @@ fn a_budgeted_closed_rim_retry_keeps_the_first_refusal_and_text() {
                 assert!(matches!(spent, Err(Error::OutOfFuel { .. })));
                 return spent;
             }
-            blend(&body, Blend::Round, &[picked], &[0.5], &[], Corners::Filled).map(drop)
+            blend(
+                &body,
+                Blend::Chamfer,
+                &[picked],
+                &[distance],
+                &[],
+                Corners::Filled,
+            )
+            .map(drop)
         },
         stops,
     )

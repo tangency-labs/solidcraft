@@ -145,6 +145,12 @@ thread_local! {
     static CLOSED_RIM_JOINS: std::cell::Cell<ClosedRimJoins> = const { std::cell::Cell::new(ClosedRimJoins::Outside) };
 }
 
+/// The least angle between the two ends of a closed edge, in degrees, that a second attempt makes
+/// a corner of. The corner's faces get thinner with the angle. Of 220 random closed spline rims the
+/// plain Join refused 195: the corner built all 78 whose ends meet at 1 degree or more and none of
+/// the 117 at half a degree or less, which took up to 45 s to be refused again.
+pub(in crate::blend) const LEAST_CLOSED_RIM_CORNER_DEG: f64 = 0.75;
+
 /// How a whole blend treats the two ends of one closed edge at their common vertex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClosedRimJoins {
