@@ -3779,6 +3779,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Bend allowance")]
         bend_allowance: Option<Expr>,
+        /// Which of `edges`, by place, were picked since a pick on an edge that a corner closes is
+        /// refused (#34762): the edge is refused so on every rebuild, so a later change of the
+        /// corner can't move its flange to the other wall. False or absent: the edge is read as
+        /// designs saved before had it, some with the flange built on that other wall.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        open_picks: Vec<bool>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -4829,6 +4835,13 @@ pub enum FeatureKind {
         /// Designs saved before have none, and keep the side of the target's surface.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         turned_side: bool,
+        /// The body's other faces stay, joined to the rebuilt one, and of several faces on one
+        /// surface the picked one is rebuilt (#36287), as in every match made since. Off in a match
+        /// saved before, also once it is edited, unless the edit asks for it: the body is left with
+        /// the rebuilt face alone, as it was then, so what was made on it later still fits
+        /// (`format/pending/match-keeps-other-faces.rs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_other_faces: bool,
     },
     /// The B-spline faces at `faces` of `body` faired (`surface.fair`): each face's interior
     /// control vertices move to flatten the thin-plate (curvature-variation) energy of the face,

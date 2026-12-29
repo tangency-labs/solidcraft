@@ -2146,7 +2146,11 @@ fn sides_wholly_off(
     // whether a section is the ball only by reading past a face's end, as `alone` lets it
     let mut past_a_wall = false;
     let last = ts.len().saturating_sub(1);
-    for (index, &t) in ts.iter().enumerate() {
+    // a piece of an edge split at a tangent seam has no ball to be read on its own face where the
+    // contact lies past the end of a face whose surface is not carried on ([`read_past`]): the
+    // trials say whether it lies on the face beyond all along
+    let mut left_to_the_trials = false;
+    'stations: for (index, &t) in ts.iter().enumerate() {
         k.check_cancelled(OP)?;
         let on: &mut Brep = if over_smooth {
             &mut *target
@@ -2198,6 +2202,10 @@ fn sides_wholly_off(
                 }
             }
             if !may_reach {
+                if inputs.seam_split && over_smooth {
+                    left_to_the_trials = true;
+                    break 'stations;
+                }
                 return Ok(None);
             }
             may_reach = false;
@@ -2238,21 +2246,23 @@ fn sides_wholly_off(
         }
         previous = Some(section);
     }
-    clear_rails_entering_face_past_ends(
-        k,
-        target,
-        &mut copy,
-        solver,
-        inputs,
-        &curve,
-        ivl,
-        onto,
-        over_smooth,
-        tolerance,
-        first_section.as_ref(),
-        previous.as_ref(),
-        &mut wholly_off,
-    )?;
+    if !left_to_the_trials {
+        clear_rails_entering_face_past_ends(
+            k,
+            target,
+            &mut copy,
+            solver,
+            inputs,
+            &curve,
+            ivl,
+            onto,
+            over_smooth,
+            tolerance,
+            first_section.as_ref(),
+            previous.as_ref(),
+            &mut wholly_off,
+        )?;
+    }
     if wholly_off.iter().all(|&w| !w) {
         return Ok(None);
     }
@@ -4026,9 +4036,11 @@ fn is_shared_section(pseudo: &FilletBrep, vertex: VertexId) -> Result<bool> {
 }
 
 /// Whether the fillet vertex `vertex` in `pseudo` is an end of a Join's shared section
-/// classified on a face other than `face` that shares an edge with it: the section where an
+/// classified on face `face` or on one that shares an edge with it: the section where an
 /// edge split at a tangent seam its ball's contact crosses ([`crate::blend::contact_crossings`])
-/// passes from one round to the next, the seam between the face it is classified on and `face`.
+/// passes from one round to the next. The section's end is on the seam between the two rounds'
+/// faces and is classified on the first round's (`fillet_corner::topology::join`), so on
+/// `face` itself where the round before this one rolls on it.
 ///
 /// # Errors
 /// Those of the topology lookups.
@@ -4038,13 +4050,12 @@ fn seam_section_end(
     vertex: VertexId,
     face: FaceId,
 ) -> Result<bool> {
-    if !is_shared_section(pseudo, vertex)? {
-        return Ok(false);
-    }
-    let Some(EntityRef::Face(f)) = pseudo.fillet_vertex(vertex)?.point_class_object() else {
-        return Ok(false);
-    };
-    if f == face {
+    if !is_shared_section(pseudo, vertex)?
+        || !matches!(
+            pseudo.fillet_vertex(vertex)?.point_class_object(),
+            Some(EntityRef::Face(_))
+        )
+    {
         return Ok(false);
     }
     rail_end_touches_face(target, pseudo, vertex, face, true)
