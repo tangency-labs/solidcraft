@@ -1103,3 +1103,28 @@ fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
         close(a.area(), b.area());
     }
 }
+
+#[test]
+fn a_walls_guide_is_its_longest_piece_with_the_inside_to_the_left() {
+    // The bottom side runs along +x whichever way it was drawn: a closed chain is walked
+    // counter-clockwise. The 40 x 20 rectangle is full at half its short side.
+    let backwards =
+        vec![line([40.0, 0.0], [0.0, 0.0]), line([40.0, 20.0], [0.0, 20.0]), line([40.0, 0.0], [40.0, 20.0]), line([0.0, 0.0], [0.0, 20.0])];
+    for curves in [rectangle(), backwards] {
+        let guide = crate::thin_wall_guide(&curves).unwrap();
+        close(guide.longest.length(), 40.0);
+        let (at, left) = cad_geom::wall_stand::beside_middle(&guide.longest, 0.0).unwrap();
+        close(at.x, 20.0);
+        close((Vec2::new(20.0, 10.0) - at).normalized().unwrap().dist(left), 0.0);
+        assert!((guide.closes - 10.0).abs() < 1e-2, "{}", guide.closes);
+    }
+}
+
+#[test]
+fn an_open_walls_guide_never_closes_and_bad_curves_have_none() {
+    let guide = crate::thin_wall_guide(&[line([0.0, 0.0], [30.0, 0.0]), line([30.0, 0.0], [30.0, 5.0])]).unwrap();
+    close(guide.longest.length(), 30.0);
+    assert_eq!(guide.closes, f64::INFINITY);
+    assert_eq!(crate::thin_wall_guide(&[]), None);
+    assert_eq!(crate::thin_wall_guide(&[line([0.0, 0.0], [f64::NAN, 0.0])]), None);
+}

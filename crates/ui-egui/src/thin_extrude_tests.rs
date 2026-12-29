@@ -250,3 +250,85 @@ fn an_outline_wall_of_every_area_stays_every_area_when_edited() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
     assert_eq!(h.app.session.doc.find_feature("Wall").unwrap().kind, before);
 }
+
+fn walls(h: &Harness) -> [String; 2] {
+    let crate::dialogs::Kind::Extrude { wall, wall2, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("extrude") };
+    [wall.clone(), wall2.clone()]
+}
+
+/// A new thin extrude of a 20 × 20 square, and the same in Edit Feature. `side`: the Wall Location.
+fn thin_squares(side: usize, name: &str) -> [Harness; 2] {
+    let new = crate::extrude_edit_tests::new_square_extrude(|kind| {
+        let crate::dialogs::Kind::Extrude { thin, wall, wall2, wall_side, .. } = kind else { panic!("extrude") };
+        (*thin, *wall, *wall2, *wall_side) = (true, "2 mm".into(), "1 mm".into(), side);
+    });
+    let mut params = json!({"thin":true,"thickness":"2 mm","side":name});
+    if side == 3 {
+        params["thickness2"] = json!("1 mm");
+    }
+    [new, crate::extrude_edit_tests::edited_square_extrude(params)]
+}
+
+/// The way into the square from the middle of the side the wall's arrows stand on.
+fn inward(h: &Harness, name: &str, outward: bool) -> [f64; 3] {
+    let at = h.at(&json!({"handle":name})).unwrap();
+    // The arrow's head is `2` or `1` mm from its side: the side it is nearest to.
+    let ways = [([10.0, 0.0], [0.0, 1.0]), ([20.0, 10.0], [-1.0, 0.0]), ([10.0, 20.0], [0.0, -1.0]), ([0.0, 10.0], [1.0, 0.0])];
+    let far = |(middle, _): &([f64; 2], [f64; 2])| {
+        let p = h.at(&json!({"world":[middle[0], middle[1], 0]})).unwrap();
+        (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2)
+    };
+    let way = ways.into_iter().min_by(|a, b| far(a).total_cmp(&far(b))).unwrap().1;
+    let sign = if outward { -1.0 } else { 1.0 };
+    [way[0] * sign, way[1] * sign, 0.0]
+}
+
+/// #41270: the arrow across the wall sets Wall Thickness the way Wall Location says, and stops
+/// before the inside closes.
+#[test]
+fn the_wall_arrow_sets_the_thickness() {
+    use crate::extrude_edit_tests::{esc_takes_back, press_ok, pull};
+    // Inside: a 20 × 20 outline with a hole of 20 less twice the wall; Outside: the hole is 20 × 20;
+    // Center: half each way, so 1 mm of pull is 2 mm of wall.
+    for (side, name, wall, volume_now) in [
+        (1, "inside", "3 mm", (400.0 - 196.0) * 10.0),
+        (2, "outside", "3 mm", (26.0 * 26.0 - 400.0) * 10.0),
+        (0, "center", "4 mm", (24.0 * 24.0 - 16.0 * 16.0) * 10.0),
+    ] {
+        for mut h in thin_squares(side, name) {
+            let way = inward(&h, "wall", side == 2);
+            esc_takes_back(&mut h, "wall", way, |h| walls(h)[0].clone());
+            pull(&mut h, "wall", way);
+            assert_eq!(walls(&h)[0], wall, "{name}");
+            let steps = h.app.session.undo.len();
+            press_ok(&mut h);
+            assert!((volume(&h) - volume_now).abs() < 1e-6, "{name}: {}", volume(&h));
+            assert_eq!(h.app.session.undo.len(), steps + 1);
+        }
+    }
+    let [mut h, _] = thin_squares(1, "inside");
+    let way = inward(&h, "wall", false);
+    pull(&mut h, "wall", way.map(|v| v * 15.0));
+    // The square is full at 10 mm.
+    assert_eq!(walls(&h)[0], "9.9 mm");
+    press_ok(&mut h);
+    assert!((volume(&h) - (400.0 - 0.04) * 10.0).abs() < 1e-6, "{}", volume(&h));
+}
+
+/// #41270: with Two Sides each way has its arrow, and each sets its own thickness.
+#[test]
+fn each_way_of_a_two_sided_wall_has_its_arrow() {
+    use crate::extrude_edit_tests::{esc_takes_back, press_ok, pull};
+    for (handle, field, now, volume_now) in
+        [("wall", 0, ["3 mm", "1 mm"], (22.0 * 22.0 - 14.0 * 14.0) * 10.0), ("wall2", 1, ["2 mm", "2 mm"], (24.0 * 24.0 - 16.0 * 16.0) * 10.0)]
+    {
+        for mut h in thin_squares(3, "two_sides") {
+            let way = inward(&h, handle, field == 1);
+            esc_takes_back(&mut h, handle, way, |h| walls(h)[field].clone());
+            pull(&mut h, handle, way);
+            assert_eq!(walls(&h), now, "{handle}");
+            press_ok(&mut h);
+            assert!((volume(&h) - volume_now).abs() < 1e-6, "{handle}: {}", volume(&h));
+        }
+    }
+}

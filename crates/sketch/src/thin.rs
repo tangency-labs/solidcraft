@@ -189,6 +189,33 @@ pub fn thin_wall_regions_closed(curves: &[Vec<Seg2>], inside: f64, outside: f64)
     Ok(regions.into_iter().map(|(_, region, closed)| (region, closed)).collect())
 }
 
+/// What a handle for a thin wall's thickness needs of the curves the wall runs along
+/// ([`thin_wall_guide`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThinWallGuide {
+    /// The longest piece the wall runs along, in the way the wall walks it: its inside is to the
+    /// left.
+    pub longest: Seg2,
+    /// The thickness inside at which the wall fills the smallest closed chain; infinite when no
+    /// chain is closed.
+    pub closes: f64,
+}
+
+/// The guide of a wall along `curves`, listed as [`thin_wall_regions`] takes them. `None` where
+/// that refuses the curves themselves, whatever the thickness.
+pub fn thin_wall_guide(curves: &[Vec<Seg2>]) -> Option<ThinWallGuide> {
+    let segs: Vec<(usize, Seg2)> =
+        curves.iter().enumerate().flat_map(|(k, curve)| curve.iter().map(move |s| (k, *s))).take(MAX_THIN_SEGMENTS + 1).collect();
+    if segs.len() > MAX_THIN_SEGMENTS || !segs.iter().all(|(_, s)| seg_is_finite(s)) {
+        return None;
+    }
+    let segs: Vec<(usize, Seg2)> = segs.into_iter().filter(|(_, s)| s.length() > 1e-9).collect();
+    let chains = chains(&segs).ok()?;
+    let longest = cad_geom::wall_stand::longest(chains.iter().flat_map(|c| c.segs.iter().copied()))?;
+    let closes = chains.iter().filter(|c| c.closed).map(|c| cad_geom::wall_stand::room_inside(&c.segs)).fold(f64::INFINITY, f64::min);
+    Some(ThinWallGuide { longest, closes })
+}
+
 /// The wall as the union alone builds it, no chain from its own sides: what the order of
 /// [`thin_wall_regions`]' regions is tested against.
 #[cfg(test)]

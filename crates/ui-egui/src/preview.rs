@@ -1200,7 +1200,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     if cmds.is_empty() || as_new_body(cmds).is_some() {
         return None;
     }
-    let renames_an_edit = cmds.len() > 1;
+    let several = cmds.len() > 1;
     let mut setup = cmds.to_vec();
     for (command, params) in &mut setup {
         let (command, params) = if command == "timeline.redefine" {
@@ -1210,7 +1210,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             (command.clone(), params)
         };
         let fields: &[&str] = match command.as_str() {
-            "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
+            "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2", "start_offset", "thickness", "thickness2", "taper", "taper2"],
             "solid.offset_face" => &["distance"],
             "solid.transform_face" => &["translate", "angle"],
             // Each size change can show its result while the next computes. A side
@@ -1252,7 +1252,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
-            "timeline.rename" if renames_an_edit => &[],
+            "timeline.rename" if several => &[],
+            // The parameter an extrude's handle pulls, before the extrude that uses it (#41270).
+            "parameters.change" if several => &["expression"],
             _ => return None,
         };
         let params = params.as_object_mut()?;

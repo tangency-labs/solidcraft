@@ -52,6 +52,9 @@ pub struct Smart {
     pub auto: Option<(u64, Option<&'static str>)>,
     /// Cut was just chosen by hand: the direction turns into the body if it points away (#18243).
     pub point_cut: bool,
+    /// The parameters whose values the canvas handles set in this window (#41270): the fields
+    /// then read `name = value`, which OK and the preview run as a change of the parameter.
+    pub pulled: Vec<String>,
 }
 
 /// One-side direction for a new pick: 0 (along the normal) or 1 (reversed). `ray` is the view

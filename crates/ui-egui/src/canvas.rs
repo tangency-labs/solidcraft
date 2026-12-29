@@ -21,6 +21,8 @@ use crate::dialogs::{Dialog, Kind};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod extrude_handles;
+
 /// The offset handle's exact normal, kept for the one face and model currently drawn.
 struct OffsetHandleNormal {
     model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
@@ -1712,42 +1714,25 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Holes: the depth arrow points into the material (empty depth: through all); the
     // diameter is typed in the box.
     let mut dir = dir;
-    // Extrude taper: a handle beside the arrow tip; dragging it sideways tilts the walls.
+    // Extrude's other values: the taper rings beside the arrows' tips (dragged sideways they tilt
+    // the walls), the start's offset and a thin wall's thickness (#41270).
     let mut taper_grabbed = false;
-    let cam_right = app.cam.basis().0;
-    if let (Kind::Extrude { direction: 0 | 1, distance, taper, taper_present, to_offset, smart, .. }, Some(n)) = (&mut d.kind, dir) {
-        let n = n * sign;
-        let span =
-            to_span.map(|span| span.abs() + crate::length_input::eval(&app.session.doc, to_offset, ValueKind::Length).unwrap_or(0.0)).or(all_span);
-        if let Ok(l) = span.map(Ok).unwrap_or_else(|| crate::length_input::eval(&app.session.doc, distance, ValueKind::Length))
-            && l.is_finite()
-            && l.abs() > 1e-9
-            && let Some(e) = (cam_right - n * cam_right.dot(n)).normalized()
-        {
-            let px = 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
-            let ang = crate::length_input::eval(&app.session.doc, taper, ValueKind::Angle).ok().filter(|v| v.is_finite()).unwrap_or(0.0);
-            let before = taper.clone();
-            let st = crate::open_meshing::session_world(&app.session);
-            let regions: Vec<&cad_values::Region2> = d
-                .inputs
-                .first()
-                .map(|i| &i.items[..])
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|x| match x {
-                    Sel::Profile { sketch, index } => st.sketch(*sketch).and_then(|ss| ss.profiles.get(*index)).map(|pr| &pr.region),
-                    _ => None,
-                })
-                .collect();
-            let limits = taper_limits(taper_radii_kept(&mut smart.taper_radii, &regions), l.abs());
-            taper_grabbed = taper_handle(ui, painter, proj, base - e * (40.0 * px), n * l, -e, ang, limits, taper, &mut handles);
-            if taper_grabbed {
-                ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
-            }
-            if *taper != before {
-                *taper_present = true;
-            }
-        }
+    if let (Kind::Extrude { direction, distance, distance2, to_offset, .. }, Some(n)) = (&d.kind, dir) {
+        let length = |text: &str| crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| v.is_finite());
+        let first = match to_span.map(|span| span.abs() + length(to_offset).unwrap_or(0.0)).or(all_span) {
+            Some(span) => Some(span).filter(|v| v.is_finite()),
+            None => length(distance).map(|l| l * symmetric_scale),
+        };
+        let second = second_dir.filter(|_| second_is_distance && crate::dialogs::two_sided(*direction));
+        let stand = extrude_handles::Stand {
+            base,
+            bs,
+            n,
+            first: first.map(|l| n * (sign * l)),
+            second: second.zip(length(distance2)).map(|(n2, l2)| n2 * l2),
+            grid_ctx,
+        };
+        taper_grabbed = extrude_handles::show(app, ui, painter, proj, d, &stand, &mut handles);
     }
     if let (Kind::Hole { depth, opts, .. }, Some(n)) = (&mut d.kind, dir) {
         let l = if opts.all {
@@ -1908,13 +1893,12 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Read before `primary` borrows the dialog. Extrude, and Section which already did this, put
     // the box past the arrow. Other tools keep the old step up and to the right (#25902).
     let along_arrow = matches!(d.kind, Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) | Kind::Section { .. });
-    // The taper handle grabbed after the distance arrow: the box shows and edits Taper Angle (a
-    // copy, written back below) until the arrow is grabbed again (#31135).
-    let taper_box = taper_box_id(d.opened);
-    let taper_before = match &d.kind {
-        Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
-        _ => None,
-    };
+    // Another of an extrude's handles grabbed after the distance arrow (a taper's, the start's, the
+    // wall's): the box shows and edits that value (a copy, written back below) until the arrow is
+    // grabbed again (#31135).
+    let boxed = extrude_handles::boxed(ui.ctx(), d);
+    let taper_before = boxed.and_then(|b| b.field.text(&d.kind).cloned());
+    let opened = d.opened;
     let keep_clear = matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }));
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
@@ -2029,12 +2013,19 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // The distance arrow grabbed or moved: the box goes back to Distance.
     let arrow_moved = crate::motion::primary_dragging(ui.ctx(), arrow_id) || *value != before;
     if arrow_moved {
-        ui.ctx().data_mut(|m| m.remove::<bool>(taper_box));
+        extrude_handles::unbox(ui.ctx(), opened);
     }
     let taper_before = taper_before.filter(|_| !arrow_moved);
     let mut taper_shown = taper_before.clone();
-    if taper_shown.is_some() {
-        label = "Taper Angle";
+    if taper_shown.is_some()
+        && let Some(boxed) = boxed
+    {
+        label = boxed.field.label();
+        if let Some(tip) = boxed.tip.filter(|tip| proj.rect.contains(*tip)) {
+            box_at = tip + vec2(14.0, -12.0);
+            anchor = tip;
+            past_tip = None;
+        }
     }
     if on_second && let Some(t2) = tip2 {
         box_at = t2 + vec2(14.0, -12.0);
@@ -2107,12 +2098,10 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     {
         *distance2 = text;
     }
-    if let (Some(text), Some(was)) = (taper_shown, taper_before)
+    if let (Some(text), Some(was), Some(boxed)) = (taper_shown, taper_before, boxed)
         && text != was
-        && let Kind::Extrude { taper, taper_present, .. } = &mut d.kind
     {
-        *taper = text;
-        *taper_present = true;
+        boxed.field.set(&mut d.kind, text);
     }
     if let Some(k) = editing_now {
         set_chamfer_editing(d, k);
@@ -3794,7 +3783,7 @@ fn drag_arrow_to(
     } else if id == egui::Id::unique("sc_manipulator2_extent") {
         "arrow2_extent"
     } else {
-        "arrow2"
+        extrude_handles::handle_of(id).unwrap_or("arrow2")
     };
     crate::scenario::publish_handle(handle, ts);
     let hot = r.hovered() || r.dragged();
@@ -4467,14 +4456,15 @@ pub(crate) fn taper_radii_worked_out() -> usize {
     TAPER_RADII_WORKED_OUT.with(std::cell::Cell::get)
 }
 
-/// The taper handle: a line from `foot` along the extrude (`span`) leaning by `angle` towards
-/// `e`, with a ring at its end; dragging the ring sideways sets the angle (1° steps, Alt/Ctrl:
-/// free), within `limits` ([`taper_limits`]).
+/// A taper handle, with its id and the name it is published under (`ring`): a line from `foot`
+/// along the extrude (`span`) leaning by `angle` towards `e`, with a ring at its end; dragging the
+/// ring sideways sets the angle (1° steps, Alt/Ctrl: free), within `limits` ([`taper_limits`]).
 #[allow(clippy::too_many_arguments)]
 fn taper_handle(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     proj: &Proj,
+    ring: (egui::Id, &'static str),
     foot: Vec3,
     span: Vec3,
     e: Vec3,
@@ -4487,9 +4477,9 @@ fn taper_handle(
     let l = span.len();
     let end = foot + span + e * (l * angle.det_tan().clamp(-10.0, 10.0));
     let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return false };
-    let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
+    let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), ring.0, egui::Sense::DRAG);
     handles.push(r.rect);
-    crate::scenario::publish_handle("taper", es);
+    crate::scenario::publish_handle(ring.1, es);
     let hot = r.hovered() || r.dragged();
     let col = if hot { t.accent } else { t.manipulator };
     painter.extend(crate::ui_kit::dashed_line(&[fs, es], painter.clip_rect(), Stroke::new(1.2, col), 5.0, 3.0));
@@ -4515,12 +4505,6 @@ fn taper_handle(
     }
     // A press by another button is the view's (its menu, the camera), not a grab.
     (r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())) || r.dragged()
-}
-
-/// Whether the extrude window opened as `opened` ([`Dialog::opened`]) shows Taper Angle in the
-/// view's box: its taper handle was grabbed after its distance arrow (#31135).
-fn taper_box_id(opened: u64) -> egui::Id {
-    egui::Id::unique("sc_taper_in_box").with(opened)
 }
 
 /// The revolve axis (a point on it and its unit direction).

@@ -282,6 +282,12 @@ second, which takes the taper when `taper2` is left out. A taper of 6 deg with `
 makes one slope through the profile. A thin wall on two sides or symmetric, and a symmetric
 extrude with Symmetric Offset, are not tapered yet and say so.
 
+In the dialog the start offset, a thin wall's thickness and the tapers have handles in the view
+beside the distance arrows, for a new extrude and in Edit Feature: an arrow from the sketch or the
+From Object to the start, an arrow across the wall (two for Two Sides), and a taper ring at the end
+of each side. A field that names a parameter pulls the parameter, set with the extrude in one Undo
+step; a formula has no handle.
+
 **Thin Extrude** (`thin: true` on `solid.extrude`, the Thin Extrude box in its dialog) builds a
 wall of constant thickness along sketch curves instead of filling profiles: open chains (a single
 wall) and closed loops (a ring), lines, arcs, circles, ellipses and splines. In the dialog, a

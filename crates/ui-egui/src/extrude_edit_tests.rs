@@ -3506,3 +3506,324 @@ fn an_unchanged_edit_keeps_the_default_profile_rule() {
     let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
     assert!(commands[0].1["params"]["profiles"].is_array(), "{:?}", commands[0]);
 }
+
+/// A new extrude of a 20 × 20 square, 10 mm up, in a view without perspective: `set` puts values in
+/// its window.
+pub(crate) fn new_square_extrude(set: impl FnOnce(&mut crate::dialogs::Kind)) -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames(4);
+    set(&mut h.app.dialog.as_mut().unwrap().kind);
+    flat_view(&mut h);
+    h
+}
+
+/// The same extrude made with `params` and opened in Edit Feature.
+pub(crate) fn edited_square_extrude(params: Value) -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut p = json!({"sketch":"Base","distance":"10 mm","operation":"new","name":"Depth","body_name":"Main"});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    h.app.run("solid.extrude", p).unwrap();
+    open(&mut h);
+    flat_view(&mut h);
+    h
+}
+
+fn flat_view(h: &mut Harness) {
+    h.app.ui.perspective = false;
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.camera","params":{"target":[10,10,5],"distance":100}})).unwrap();
+    h.frames_after_preview(4);
+}
+
+/// Where `handle` is on screen, and where it is `by` (mm in the model) further.
+fn pulled_to(h: &Harness, handle: &str, by: [f64; 3]) -> [[f64; 2]; 2] {
+    let at = h.at(&json!({"handle":handle})).unwrap_or_else(|e| panic!("the {handle} handle: {e}"));
+    let (from, to) = (h.at(&json!({"world":[0,0,0]})).unwrap(), h.at(&json!({"world":by})).unwrap());
+    [[at[0], at[1]], [at[0] + to[0] - from[0], at[1] + to[1] - from[1]]]
+}
+
+/// Pull `handle` by `by`, mm in the model.
+pub(crate) fn pull(h: &mut Harness, handle: &str, by: [f64; 3]) {
+    let ends = pulled_to(h, handle, by);
+    h.step(&json!({"drag": ends, "steps": 6})).unwrap();
+    h.frames_after_preview(3);
+}
+
+/// The same, with the button still down.
+pub(crate) fn pull_and_hold(h: &mut Harness, handle: &str, by: [f64; 3]) {
+    let [from, to] = pulled_to(h, handle, by).map(|[x, y]| egui::pos2(x as f32, y as f32));
+    h.frame_with(vec![egui::Event::PointerMoved(from)]);
+    let button = egui::PointerButton::Primary;
+    h.frame_with(vec![egui::Event::PointerButton { pos: from, button, pressed: true, modifiers: Default::default() }]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+    }
+}
+
+/// Esc in the middle of a pull of `handle` puts `text` back; the window stays, and the rest of the
+/// press changes nothing.
+pub(crate) fn esc_takes_back(h: &mut Harness, handle: &str, by: [f64; 3], text: impl Fn(&Harness) -> String) {
+    let before = text(h);
+    pull_and_hold(h, handle, by);
+    assert_ne!(text(h), before, "{handle}: the pull changes the value");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.dialog.is_some(), "{handle}: Esc during a pull keeps the window");
+    assert_eq!(text(h), before, "{handle}: Esc puts the value back");
+    let at = h.ctx.input(|i| i.pointer.hover_pos()).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(at + egui::vec2(15.0, -15.0))]);
+    assert_eq!(text(h), before, "{handle}: the rest of the press changes nothing");
+    let button = egui::PointerButton::Primary;
+    h.frame_with(vec![egui::Event::PointerButton { pos: at, button, pressed: false, modifiers: Default::default() }]);
+    h.frames_after_preview(3);
+    assert_eq!(text(h), before);
+}
+
+pub(crate) fn press_ok(h: &mut Harness) {
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+}
+
+/// The volume and the middle's height of the only body.
+fn solid(h: &Harness) -> (f64, f64) {
+    let state = h.app.session.world_state().unwrap();
+    assert_eq!(state.bodies.len(), 1);
+    let m = solidcraft_engine::doc::kernel::measure(&state.bodies[0].body).unwrap();
+    (m.volume, m.centroid.z)
+}
+
+/// The window's Offset, Taper Angle and Taper Angle 2.
+fn start_and_tapers(h: &Harness) -> [String; 3] {
+    let crate::dialogs::Kind::Extrude { start, taper, taper2, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("extrude") };
+    [start.clone(), taper.clone(), taper2.clone()]
+}
+
+fn is_drawn(name: &str) -> bool {
+    crate::scenario::handle_at(name).is_some()
+}
+
+/// #41270: the arrow at the start sets Offset, through zero too, in a new extrude and an edited one.
+#[test]
+fn the_start_arrow_sets_the_offset() {
+    let new = || {
+        new_square_extrude(|kind| {
+            let crate::dialogs::Kind::Extrude { offset_start, start, .. } = kind else { panic!("extrude") };
+            (*offset_start, *start) = (true, "1 mm".into());
+        })
+    };
+    let edited = || edited_square_extrude(json!({"start_offset":"1 mm"}));
+    let offset = |h: &Harness| start_and_tapers(h)[0].clone();
+    for mut h in [new(), edited()] {
+        esc_takes_back(&mut h, "start_offset", [0.0, 0.0, 4.0], offset);
+        pull(&mut h, "start_offset", [0.0, 0.0, 4.0]);
+        assert_eq!(offset(&h), "5 mm");
+        assert!(view_box_texts(&h).contains(&"5 mm".to_owned()), "the value box shows it: {:?}", view_box_texts(&h));
+        let (steps, features) = (h.app.session.undo.len(), h.app.session.doc.features.len());
+        let was = h.app.editing_state.is_some();
+        press_ok(&mut h);
+        // 20 × 20 × 10 from 5 mm to 15 mm.
+        let (volume, middle) = solid(&h);
+        assert!((volume - 4000.0).abs() < 1e-6 && (middle - 10.0).abs() < 1e-6, "{volume} {middle}");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one step for Undo");
+        h.app.run("edit.undo", json!({})).unwrap();
+        if was {
+            assert_eq!(extent(&h).start_offset.as_deref(), Some("1 mm"));
+        } else {
+            assert_eq!(h.app.session.doc.features.len(), features, "one Undo removes the feature");
+        }
+    }
+    let mut h = new();
+    pull(&mut h, "start_offset", [0.0, 0.0, -4.0]);
+    assert_eq!(offset(&h), "-3 mm", "the arrow passes through zero");
+    pull(&mut h, "start_offset", [0.0, 0.0, 3.0]);
+    assert_eq!(offset(&h), "0 mm");
+    assert!(is_drawn("start_offset"), "an offset of zero can be pulled again");
+}
+
+/// #41270: with Two Sides each side has its taper handle; an empty Taper Angle 2 follows the first.
+#[test]
+fn each_of_two_sides_has_its_taper_handle() {
+    let two_sides = |second: &'static str| {
+        move |kind: &mut crate::dialogs::Kind| {
+            let crate::dialogs::Kind::Extrude { direction, distance2, taper2, .. } = kind else { panic!("extrude") };
+            (*direction, *distance2, *taper2) = (crate::dialogs::TWO_SIDES, "10 mm".into(), second.into());
+        }
+    };
+    let new = || new_square_extrude(two_sides("0 deg"));
+    let edited = || edited_square_extrude(json!({"distance2":"10 mm","taper2":"0 deg","taper":"0 deg"}));
+    // The first side's handle to 5°, then the second's: 10 mm long, so 10·tan 5° across.
+    let five = 10.0 * 5f64.to_radians().det_tan();
+    for (handle, field, other) in [("taper", 1, 2), ("taper2", 2, 1)] {
+        for mut h in [new(), edited()] {
+            let right = h.app.cam.basis().0;
+            // The handles lean to the left as the taper grows.
+            let by = [-right.x * five, -right.y * five, -right.z * five];
+            esc_takes_back(&mut h, handle, by, |h| start_and_tapers(h)[field].clone());
+            let was = start_and_tapers(&h);
+            pull(&mut h, handle, by);
+            let now = start_and_tapers(&h);
+            assert_eq!(h.app.session.doc.eval(&now[field], solidcraft_engine::doc::expr::Kind::Angle).unwrap(), 5.0, "{handle}: {now:?}");
+            assert_eq!(now[other], was[other], "{handle}: the other side stays");
+            let steps = h.app.session.undo.len();
+            press_ok(&mut h);
+            // A frustum growing from 20 to 20 + 2·10·tan 5° and a straight side.
+            let wide = 20.0 + 2.0 * five;
+            let expected = 4000.0 + 10.0 / 3.0 * (400.0 + 20.0 * wide + wide * wide);
+            assert!((solid(&h).0 - expected).abs() < 1e-6 * expected, "{handle}: {} {expected}", solid(&h).0);
+            assert_eq!(h.app.session.undo.len(), steps + 1);
+        }
+    }
+    let mut h = new_square_extrude(two_sides(""));
+    let apart = |h: &Harness| h.at(&json!({"handle":"taper2"})).unwrap()[0];
+    let before = apart(&h);
+    let right = h.app.cam.basis().0;
+    pull(&mut h, "taper", [-right.x * five, -right.y * five, -right.z * five]);
+    assert_eq!(start_and_tapers(&h)[2], "", "Taper Angle 2 stays empty");
+    assert!(apart(&h) < before - 1.0, "and its handle follows the first taper");
+}
+
+/// #41270: Symmetric has one taper handle, for both ends.
+#[test]
+fn the_symmetric_taper_handle_tilts_both_ends() {
+    let new = new_square_extrude(|kind| {
+        let crate::dialogs::Kind::Extrude { direction, .. } = kind else { panic!("extrude") };
+        *direction = 2;
+    });
+    for mut h in [new, edited_square_extrude(json!({"direction":"symmetric"}))] {
+        let right = h.app.cam.basis().0;
+        // Each end is 5 mm from the sketch.
+        let five = 5.0 * 5f64.to_radians().det_tan();
+        let by = [-right.x * five, -right.y * five, -right.z * five];
+        assert!(!is_drawn("taper2"));
+        esc_takes_back(&mut h, "taper", by, |h| start_and_tapers(h)[1].clone());
+        pull(&mut h, "taper", by);
+        let angle = h.app.session.doc.eval(&start_and_tapers(&h)[1], solidcraft_engine::doc::expr::Kind::Angle).unwrap();
+        assert_eq!(angle, 5.0);
+        press_ok(&mut h);
+        let (volume, middle) = solid(&h);
+        let wide = 20.0 + 2.0 * five;
+        let expected = 2.0 * 5.0 / 3.0 * (400.0 + 20.0 * wide + wide * wide);
+        assert!((volume - expected).abs() < 1e-6 * expected && middle.abs() < 1e-6, "{volume} {expected} {middle}");
+    }
+}
+
+/// #41270: a plain extrude keeps the handles it had, and no handle stands for a value the window
+/// does not offer.
+#[test]
+fn an_extrude_shows_only_the_handles_of_its_fields() {
+    use crate::dialogs::Kind::Extrude;
+    let shown = |set: &dyn Fn(&mut crate::dialogs::Kind)| {
+        let _h = new_square_extrude(|kind| set(kind));
+        ["arrow", "arrow2", "taper", "taper2", "start_offset", "wall", "wall2"].into_iter().filter(|name| is_drawn(name)).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&|_| {}), ["arrow", "taper"]);
+    // The build drafts neither side beside one Through All.
+    let two_sides_all = |kind: &mut crate::dialogs::Kind| {
+        if let Extrude { direction, all2, .. } = kind {
+            (*direction, *all2) = (crate::dialogs::TWO_SIDES, true);
+        }
+    };
+    let handles = shown(&two_sides_all);
+    assert!(!handles.contains(&"taper") && !handles.contains(&"taper2"), "{handles:?}");
+    let symmetric_offset = |kind: &mut crate::dialogs::Kind| {
+        if let Extrude { direction, offset_start, symmetric_offset, start, .. } = kind {
+            (*direction, *offset_start, *symmetric_offset, *start) = (2, true, true, "2 mm".into());
+        }
+    };
+    assert_eq!(shown(&symmetric_offset), ["arrow", "start_offset"]);
+    let thin_two_sides = |kind: &mut crate::dialogs::Kind| {
+        if let Extrude { direction, distance2, thin, .. } = kind {
+            (*direction, *distance2, *thin) = (crate::dialogs::TWO_SIDES, "10 mm".into(), true);
+        }
+    };
+    assert_eq!(shown(&thin_two_sides), ["arrow", "arrow2", "wall"]);
+}
+
+/// #41270: a field that names a parameter pulls the parameter, with one Undo for it and the
+/// extrude; a formula is left alone.
+#[test]
+fn a_handle_pulls_the_parameter_its_field_names() {
+    let with = |text: &'static str| {
+        let mut h = new_square_extrude(|_| {});
+        h.app.run("parameters.add", json!({"name":"lift","expression":"1 mm"})).unwrap();
+        let Some(crate::dialogs::Kind::Extrude { offset_start, start, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("extrude") };
+        (*offset_start, *start) = (true, text.into());
+        h.frames_after_preview(4);
+        h
+    };
+    let lift = |h: &Harness| h.app.session.doc.param("lift").unwrap().expr.clone();
+    assert!(
+        !{
+            with("lift * 2");
+            is_drawn("start_offset")
+        },
+        "a formula has no arrow"
+    );
+    let mut h = with("lift");
+    let steps = h.app.session.undo.len();
+    esc_takes_back(&mut h, "start_offset", [0.0, 0.0, 4.0], |h| start_and_tapers(h)[0].clone());
+    assert_eq!(start_and_tapers(&h)[0], "lift");
+    pull(&mut h, "start_offset", [0.0, 0.0, 4.0]);
+    assert_eq!(start_and_tapers(&h)[0], "lift = 5 mm");
+    assert_eq!(lift(&h), "1 mm", "the design changes with OK");
+    press_ok(&mut h);
+    assert_eq!(lift(&h), "5 mm");
+    let FeatureKind::Extrude { extent, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("extrude") };
+    assert_eq!(extent.start_offset.as_deref(), Some("lift"), "the extrude keeps the parameter's name");
+    assert!((solid(&h).1 - 10.0).abs() < 1e-6);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one step for the parameter and the extrude");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(lift(&h), "1 mm");
+    assert!(h.app.session.world_state().unwrap().bodies.is_empty());
+}
+
+/// #41270: every handle at once in small windows: none lies on another, and each pulls its own value.
+#[test]
+fn all_the_extrude_handles_at_once_can_each_be_pulled_in_a_small_window() {
+    let names = ["arrow", "arrow2", "taper", "taper2", "start_offset"];
+    for size in [[1280, 720], [960, 600]] {
+        let mut h = new_square_extrude(|kind| {
+            let crate::dialogs::Kind::Extrude { direction, distance2, taper2, offset_start, start, .. } = kind else { panic!("extrude") };
+            (*direction, *distance2, *taper2) = (crate::dialogs::TWO_SIDES, "10 mm".into(), "0 deg".into());
+            (*offset_start, *start) = (true, "3 mm".into());
+        });
+        h.step(&json!({"size": size})).unwrap();
+        h.frames_after_preview(4);
+        let at = names.map(|name| h.at(&json!({"handle":name})).unwrap_or_else(|e| panic!("{size:?} {name}: {e}")));
+        for (i, a) in at.iter().enumerate() {
+            for (j, b) in at.iter().enumerate().skip(i + 1) {
+                assert!((a[0] - b[0]).det_hypot(a[1] - b[1]) > 16.0, "{size:?}: {} lies on {}", names[i], names[j]);
+            }
+        }
+        let values = |h: &Harness| {
+            let [start, taper, taper2] = start_and_tapers(h);
+            let crate::dialogs::Kind::Extrude { distance, distance2, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("extrude") };
+            [distance.clone(), distance2.clone(), taper, taper2, start]
+        };
+        let right = h.app.cam.basis().0;
+        for (i, name) in names.into_iter().enumerate() {
+            let by = match name {
+                "arrow" | "start_offset" => [0.0, 0.0, 3.0],
+                "arrow2" => [0.0, 0.0, -3.0],
+                _ => [-right.x, -right.y, -right.z],
+            };
+            let before = values(&h);
+            pull(&mut h, name, by);
+            let after = values(&h);
+            for k in 0..names.len() {
+                assert_eq!(before[k] != after[k], k == i, "{size:?}: pulling {name}: {before:?} {after:?}");
+            }
+        }
+    }
+}
