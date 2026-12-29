@@ -1193,7 +1193,7 @@ mod tests {
         let ctx = crate::fonts::test_context();
         let mut draft = Draft::new(Kind::Frame);
         let given = Given { standard: Standard::Iso1101_2017Iso5459_2024, letters: &[], own: None, naming: 0, on_model: false, old_zones: false };
-        let mut frame = |draft: &mut Draft, events: Vec<egui::Event>| {
+        let frame = |draft: &mut Draft, events: Vec<egui::Event>| {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0));
             let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
             let _ = ui_kit::test_support::raw_frame(&ctx, input, |ui| {
