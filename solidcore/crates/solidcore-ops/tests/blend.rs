@@ -46229,6 +46229,23 @@ fn a_round_ending_at_a_mitre_of_two_cylinders_runs_to_both() {
         let (got, want) = (before - volume(&b), taken(r0, r1));
         assert!(rel(got, want) < 3e-4, "r {r0} to {r1}: {got} vs {want}");
     }
+    // a chamfer `d` wide takes `u + v < d` over the same lengths: `2 min(u, d - u)` wide at `u`
+    for d in [1.0, 2.0, 3.0] {
+        let b = body();
+        let before = volume(&b);
+        let e = nearest_edge(&b, [-20.0, a, a]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("chamfer {d}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "chamfer {d}");
+        let n = 20_000;
+        let step = d / f64::from(n);
+        let want: f64 = (0..n)
+            .map(|i| (f64::from(i) + 0.5) * step)
+            .map(|u| 2.0 * u.min(d - u) * (28.0 - stem_at(a + u)) * step)
+            .sum();
+        let got = before - volume(&b);
+        assert!(rel(got, want) < 1e-6, "chamfer {d}: {got} vs {want}");
+    }
 }
 
 /// A hole inside a rim round's band that the round keeps: a cylinder of radius 20 and height 10
