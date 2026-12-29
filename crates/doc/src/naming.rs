@@ -2805,11 +2805,11 @@ mod tests {
         let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap();
         let round = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4., 9.).unwrap();
         let cases = [
-            (block, 6, 1., [Vec3::new(2., 0., 0.5), Vec3::new(2., 1., 0.), Vec3::new(2., 1., 1.)]),
-            (round, 3, 9., [Vec3::new(4., 0., 4.5), Vec3::new(1., 0., 0.), Vec3::new(1., 0., 9.)]),
+            (block, [6, 12, 8], 1., [Vec3::new(2., 0., 0.5), Vec3::new(2., 1., 0.), Vec3::new(2., 1., 1.)]),
+            (round, [3, 3, 2], 9., [Vec3::new(4., 0., 4.5), Vec3::new(1., 0., 0.), Vec3::new(1., 0., 9.)]),
         ];
-        for (body, faces, height, points) in cases {
-            assert_eq!(body.face_count(), faces);
+        for (body, [faces, edges, vertices], height, points) in cases {
+            assert_eq!([body.face_count(), body.edge_count(), body.vertex_count()], [faces, edges, vertices]);
             let [blend, bottom, top] = points.map(|p| body.face_at_point(p).unwrap().unwrap());
             let mut names: Vec<String> = (0..faces).map(|f| format!("F2:side:l{f}")).collect();
             names[blend] = "F5:blend(F2:bottom|F2:top)".into();
@@ -2818,6 +2818,8 @@ mod tests {
             let mut body = ModelBody::new("Part".into(), body, 1);
             body.names = NameCell::known(Arc::new(names));
             let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
+            assert!(!body.mesh().triangles.is_empty() && bare.mesh().triangles.is_empty());
+            assert_eq!(blend_seams(&bare), blend_seams(&body), "the same edges, in the same order");
             for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
                 let seams = blend_seams(body);
                 assert!(seams.iter().all(|s| s.kind == BlendSeamKind::Contact && !s.corner), "{what}: {seams:?}");
