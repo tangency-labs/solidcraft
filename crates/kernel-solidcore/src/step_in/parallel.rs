@@ -935,10 +935,10 @@ const MAX_LEFT_OUT_ROUNDS: usize = 8;
 /// 2. Where a refusal names no face of the solid: the faces that read alone, stitched by SMLib
 ///    into one surface body (their edges sewn at ten times their tolerance).
 ///
-/// Where SMLib cannot stitch them either, whatever the solid was refused for, the faces no stitch
-/// takes are set aside ([`unsewn_part`]). Where that makes no body, or there is no face to import,
-/// the solid stays refused with the reason it was: a B-rep SMLib refuses is never kept as a mesh of
-/// its faces.
+/// Where SMLib cannot stitch them either, the faces no stitch takes are set aside
+/// ([`unsewn_part`]), unless the solid is over the record's size limit. Where that makes no body, or
+/// there is no face to import, the solid stays refused with the reason it was: a B-rep SMLib refuses
+/// is never kept as a mesh of its faces.
 ///
 /// Where a read is over the record's size limit, the faces of more than [`MAX_LOOPS_OVER_LIMIT`]
 /// loops (the top and bottom of a perforated plate) are left out of the next (#8873).
@@ -1288,10 +1288,10 @@ pub(super) fn why_in_pieces(refused: &str, loose: &[u64], all: usize, sewn: usiz
     format!("{refused}; faces joined to no other: {} of {all} ({}{more})", loose.len(), named.join(", "))
 }
 
-/// Whether the read was stopped, by the stitch's error `e` or its token: a stitch that did not end
-/// says nothing of the faces.
+/// Whether the read was stopped, by the stitch's error `e`, its token or the import's watch: a
+/// stitch that did not end says nothing of the faces.
 fn stopped(e: &KernelError) -> bool {
-    matches!(e, KernelError::Stopped(_)) || solidcore_ops::cancel::is_cancelled()
+    matches!(e, KernelError::Stopped(_)) || solidcore_ops::cancel::is_cancelled() || crate::blend::cancelled()
 }
 
 /// Distinct parts each thread weighing an assembly's parts on its first fill is given at least.
