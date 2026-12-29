@@ -6539,6 +6539,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
         Purpose::Other => None,
         Purpose::Axis | Purpose::Direction => Some(selection::AXIS_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
+        Purpose::PlaneOrCylinder => Some(selection::PLANES | selection::FACES),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();

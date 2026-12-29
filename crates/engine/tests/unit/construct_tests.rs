@@ -1371,6 +1371,45 @@ fn a_tangent_plane_refuses_an_at_it_cannot_read() {
     assert!(near(plane(&s, "O").origin, Vec3::new(65.0, 0.0, 9.0)), "an x/y/z `at`: {:?}", plane(&s, "O"));
 }
 
+/// #12563: with another cylinder as the reference, the plane touches both on the picked sides and
+/// follows both when they change.
+#[test]
+fn plane_tangent_to_two_cylinders() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "4 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "body_name": "Big"}));
+    run(&mut s, "solid.cylinder", json!({"radius": "r", "height": 20, "base": [30, 0, 0], "body_name": "Small"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 9, "base": [60, 0, 0], "axis": "x", "body_name": "Lying"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 10, 5]}, "reference": {"face": [30, 4, 12]}, "name": "Beside"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 10, 5]}, "reference": {"face": [30, -4, 12]}, "name": "Between"}));
+    // A plane `r` from an axis at x = 30 and 10 from one at x = 0, its normal leaning `lean` to +X:
+    // beside both, lean = (10 - r) / 30; between them, (10 + r) / 30.
+    let touches = |s: &Session, name: &str, lean: f64, r: f64| {
+        let p = plane(s, name);
+        let n = Vec3::new(lean, (1.0 - lean * lean).sqrt(), 0.0);
+        assert!(parallel(p.normal(), n) && on_plane(&p, n * 10.0), "{name}: {p:?}");
+        let off = (Vec3::new(30.0, 0.0, 0.0) - p.origin).dot(n);
+        assert!((off.abs() - r).abs() < 1e-9 && (p.origin.z - 5.0).abs() < 1e-9, "{name}: {off} {p:?}");
+    };
+    touches(&s, "Beside", 0.2, 4.0);
+    touches(&s, "Between", 14.0 / 30.0, 4.0);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "7 mm"}));
+    touches(&s, "Beside", 0.1, 7.0);
+    touches(&s, "Between", 17.0 / 30.0, 7.0);
+
+    let count = construction_planes(&s).len();
+    let face = json!({"face": [0, 10, 5]});
+    for (p, says) in [
+        (json!({"face": face, "reference": {"face": [30, 7, 12]}, "angle": "10 deg"}), "can't be turned"),
+        (json!({"face": face, "reference": {"face": [64, 0, 2]}}), "not parallel"),
+        (json!({"face": face, "reference": {"face": [0, -10, 5]}}), "same axis"),
+    ] {
+        let e = s.execute("construct.plane.tangent", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+    assert_eq!(construction_planes(&s).len(), count);
+}
+
 /// #8822: with a reference plane or planar face, the plane touches where the face turns towards
 /// the reference (parallel to it, on the side of the pick), turned by an angle about the axis,
 /// and follows the reference when it moves.

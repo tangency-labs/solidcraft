@@ -10,6 +10,7 @@
 //! | [`centre_of`]        | (none)   |
 //! | [`foot_and_normal`]  | (none)   |
 //! | [`facing_point`]     | (none)   |
+//! | [`shared_tangent`]   | (none)   |
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
@@ -342,6 +343,84 @@ pub fn facing_point(
             Ok(centre + t * radius)
         }
     }
+}
+
+/// The point on cylinder `a` where a plane that touches cylinder `b` as well touches it, at
+/// `at_a`'s height along the axis. Two cylinders side by side have up to four such planes, two
+/// with both on one side and two between them: the one whose touching lines turn least from
+/// `at_a` and `at_b` about their axes is taken. Refuses `AxesNotParallel`, `NoSharedTangent`
+/// where one cylinder lies inside the other or the two share an axis (within `tol.linear`), and
+/// `invalid_input` for a surface that is no cylinder or a non-finite input.
+pub fn shared_tangent(
+    a: &Analytic,
+    at_a: Point3,
+    b: &Analytic,
+    at_b: Point3,
+    tol: &Tolerances,
+) -> Result<Point3> {
+    ensure_finite(&[at_a, at_b])?;
+    let (
+        Analytic::Cylinder {
+            origin: oa,
+            axis,
+            radius: ra,
+        },
+        Analytic::Cylinder {
+            origin: ob,
+            axis: axis_b,
+            radius: rb,
+        },
+    ) = (*a, *b)
+    else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a shared tangent plane needs two cylinders",
+        ));
+    };
+    let reach = extent(&[at_a, at_b, oa, ob], tol);
+    if !tilt_within(axis.cross(axis_b).length(), reach, tol) {
+        return Err(SolidError::datum(OP, DatumFailure::AxesNotParallel));
+    }
+    let square = |w: Vec3| w - axis * w.dot(axis);
+    let apart = square(ob - oa);
+    let distance = apart.length();
+    if distance <= tol.linear {
+        return Err(SolidError::datum(OP, DatumFailure::NoSharedTangent));
+    }
+    let along = unit(apart)?;
+    let across = axis.cross(along);
+    // The way each pick lies from its axis; one on the axis says nothing.
+    let way = |at: Point3, origin: Point3| {
+        let r = square(at - origin);
+        if r.length() > tol.linear {
+            unit(r)
+        } else {
+            Ok(r * 0.0)
+        }
+    };
+    let (way_a, way_b) = (way(at_a, oa)?, way(at_b, ob)?);
+    let mut best: Option<(f64, Vec3)> = None;
+    // `side`: 1 where both cylinders lie on one side of the plane, -1 where it runs between them.
+    // A normal `n` from `a`'s axis has n . apart = ra - side rb.
+    for side in [1.0, -1.0] {
+        let reach_along = ra - side * rb;
+        if reach_along.abs() > distance + tol.linear {
+            continue;
+        }
+        let cos = (reach_along / distance).clamp(-1.0, 1.0);
+        let sin = (1.0 - cos * cos).max(0.0).sqrt();
+        for turn in [1.0, -1.0] {
+            let n = along * cos + across * (sin * turn);
+            let score = n.dot(way_a) + side * n.dot(way_b);
+            if best.is_none_or(|(least, _)| score > least) {
+                best = Some((score, n));
+            }
+        }
+    }
+    let Some((_, n)) = best else {
+        return Err(SolidError::datum(OP, DatumFailure::NoSharedTangent));
+    };
+    Ok(oa + axis * (at_a - oa).dot(axis) + unit(n)? * ra)
 }
 
 /// The direction round `axis` through `anchor` that `towards` picks out, turned `angle` about

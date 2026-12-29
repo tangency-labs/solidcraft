@@ -90,6 +90,9 @@ pub trait Datums: Backend {
     fn surface_foot_and_normal(&self, s: FaceSurface, p: Vec3) -> Result<Line, DatumRefused>;
     /// The point where an analytic surface turns towards `towards`, `angle` about its axis.
     fn facing_point(&self, s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Result<Vec3, DatumRefused>;
+    /// The point on cylinder `a`, at `at_a`'s height, where a plane that touches cylinder `b` as
+    /// well touches it: the plane nearest the two picks.
+    fn shared_tangent(&self, a: FaceSurface, at_a: Vec3, b: FaceSurface, at_b: Vec3) -> Result<Vec3, DatumRefused>;
     /// The axis of a cylinder, cone or torus.
     fn surface_axis(&self, s: FaceSurface) -> Result<Line, DatumRefused>;
     /// The centre of a sphere or torus.

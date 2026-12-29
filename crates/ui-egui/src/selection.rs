@@ -169,6 +169,8 @@ pub enum Purpose {
     Direction,
     /// One point of the model ([`SelInput::point`]).
     Point,
+    /// A plane, a flat face or a cylinder ([`SelInput::plane_or_cylinder`]).
+    PlaneOrCylinder,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -266,6 +268,13 @@ impl SelInput {
     /// what was picked, or that says it keeps the place alone.
     pub fn point(label: &'static str) -> SelInput {
         SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
+    }
+
+    /// A field for what a Tangent Plane is lined up with: a plane, a flat face, or the round face
+    /// of a second cylinder, which the plane then touches too. Of the curved faces it takes
+    /// cylinders only (`dialogs::takes_as_plane_or_cylinder`).
+    pub fn plane_or_cylinder(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::PlaneOrCylinder, ..SelInput::new(label, PLANES | FACES, false) }
     }
 
     /// Is this a field for an axis ([`SelInput::axis`]), or for a direction, which takes every axis?

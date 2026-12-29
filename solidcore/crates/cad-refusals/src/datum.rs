@@ -35,6 +35,10 @@ pub enum DatumRefusal {
     },
     /// A reference direction is parallel to the axis it turns about.
     ReferenceAlongAxis,
+    /// Two cylinders' axes are not parallel.
+    AxesNotParallel,
+    /// No plane touches both cylinders: one lies inside the other, or they share an axis.
+    NoSharedTangent,
     /// A point lies behind a cone's apex: the cone has no surface at its height.
     BehindApex,
     /// An arc-length solve did not converge.
@@ -96,6 +100,10 @@ impl std::fmt::Display for DatumRefusal {
             Self::NotCircular { edge: None } => f.write_str("the curve is not circular"),
             Self::ReferenceAlongAxis => {
                 f.write_str("the reference direction is parallel to the axis")
+            }
+            Self::AxesNotParallel => f.write_str("the cylinders' axes are not parallel"),
+            Self::NoSharedTangent => {
+                f.write_str("no plane touches both cylinders: one lies inside the other")
             }
             Self::BehindApex => f.write_str("the point is behind the cone's apex"),
             Self::ArcLengthNotSolved => f.write_str("the arc-length solve did not converge"),

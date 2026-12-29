@@ -317,8 +317,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             through_axis: bool = false => *through_axis,
         } => json!({"angle": angle, "direction_only": direction_only});
         // With a reference plane, the plane touches where the face turns towards it (#8822); with
+        // a second cylinder there, it touches both (#12563); with
         // a point, where the point is, following it round a smooth side (#26900).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), (SelInput::plane_or_cylinder("ui.tangent_plane.reference").tip("ui.tangent_plane.reference_tip")), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
         } => json!({"angle": angle});
@@ -2495,6 +2496,7 @@ impl Dialog {
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (!i.is_axis() || axis_input_takes(s, i, sel))
+                    && takes_as_plane_or_cylinder(s, i, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -3528,6 +3530,16 @@ impl Dialog {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
+        if !takes_as_plane_or_cylinder(s, inp, &sel) {
+            return None;
+        }
+        // The cylinder a Tangent Plane is made on is not a second one beside it.
+        if matches!(self.kind, Kind::TangentPlane { .. })
+            && self.active == 1
+            && self.inputs.first().is_some_and(|face| face.items.iter().any(|picked| same_face(picked, &sel)))
+        {
+            return None;
+        }
         (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { axis_input_takes(s, inp, &sel) })
             .then_some(sel)
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
@@ -5787,6 +5799,8 @@ pub(crate) fn hint(inp: &SelInput) -> &'static str {
         "click profiles in the view"
     } else if inp.is_axis() {
         "click an axis, a sketch line, a straight or circular edge, or a cylinder face"
+    } else if inp.purpose == selection::Purpose::PlaneOrCylinder {
+        "ui.tangent_plane.reference_hint"
     } else if a & EDGES != 0 {
         "click edges or faces"
     } else if a & PLANES != 0 && a & CURVES != 0 {
@@ -13336,6 +13350,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "a curved face")?;
             let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
             let mut p = match sels(d, 1).first() {
+                Some(Sel::Face { body, index, point }) if planar_face(&app.session, body, *index).is_none() => {
+                    json!({"face": face, "reference": clicked_face_ref(app, body, *index, *point)})
+                }
                 Some(reference) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
                 // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
                 None => json!({"face": face, "angle": null}),
@@ -14893,6 +14910,21 @@ pub(crate) fn takes_as_axis(s: &Session, sel: &Sel) -> bool {
 pub(crate) fn axis_input_takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
     takes_as_axis(s, sel)
         || (inp.purpose == selection::Purpose::Direction && matches!(sel, Sel::Face { body, index, .. } if planar_face(s, body, *index).is_some()))
+}
+
+/// What a field for a plane or a cylinder takes of the picks its kinds let in: a curved face only
+/// where it is a cylinder. True for every other field.
+pub(crate) fn takes_as_plane_or_cylinder(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
+    use solidcraft_engine::kernel::{self, FaceSurface};
+    let Sel::Face { body, index, .. } = sel else { return true };
+    if inp.purpose != selection::Purpose::PlaneOrCylinder || planar_face(s, body, *index).is_some() {
+        return true;
+    }
+    let st = crate::open_meshing::session_world(s);
+    st.body(body).is_some_and(|b| {
+        let surface = kernel::guard("cylinder picked as a reference", || Ok(kernel::face_surface(&b.body, *index)));
+        matches!(surface, Ok(Some(FaceSurface::Cylinder { .. })))
+    })
 }
 
 /// What the Coil's Axis takes: any axis, and a flat end face, which starts the coil at the face's
@@ -20927,7 +20959,7 @@ mod construct_ask_tests {
         h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
         h.frames(2);
         let d = h.app.dialog.as_mut().expect("the dialog opens");
-        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane", "At point"]);
+        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "ui.tangent_plane.reference", "At point"]);
         d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         if let Kind::TangentPlane { angle } = &mut d.kind {
             *angle = "30 deg".into();
@@ -20944,6 +20976,49 @@ mod construct_ask_tests {
         assert!(matches!(&reopened.kind, Kind::TangentPlane { angle } if angle == "30 deg"), "{:?}", reopened.kind);
         assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: "XZ".into(), feature: None }]);
         assert_eq!(reopened.inputs[0].items.len(), 1, "the face is picked again");
+    }
+
+    /// #12563: a second cylinder in Reference makes the plane that touches both, on the sides that
+    /// were clicked. A cone, or the first cylinder again, is not taken there.
+    #[test]
+    fn tangent_plane_touches_two_cylinders() {
+        let mut h = Harness::new();
+        for (x, radius, name) in [(0, 10, "Big"), (30, 4, "Small")] {
+            h.app.run("solid.cylinder", json!({"radius": radius, "height": 20, "base": [x, 0, 0], "body_name": name})).unwrap();
+        }
+        h.app.run("solid.cone", json!({"radius": 5, "top_radius": 2, "height": 20, "base": [0, 60, 0], "body_name": "Cone"})).unwrap();
+        // The curved face of `body` near `at`.
+        let side = |app: &SolveApp, body: &str, at: Vec3| {
+            let st = crate::open_meshing::session_world(&app.session);
+            let b = &st.body(body).unwrap().body;
+            let index = (0..b.face_count()).find(|f| planar_face(&app.session, body, *f).is_none()).unwrap();
+            Hit::Face { body: body.into(), index, point: at }
+        };
+        h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
+        h.frames(2);
+        let big = side(&h.app, "Big", Vec3::new(0.0, 10.0, 10.0));
+        let small = side(&h.app, "Small", Vec3::new(30.0, 4.0, 10.0));
+        let cone = side(&h.app, "Cone", Vec3::new(3.5, 60.0, 10.0));
+        let d = h.app.dialog.as_mut().expect("the dialog opens");
+        d.active = 0;
+        let face = d.candidate(&h.app.session, &big).expect("Face takes a cylinder");
+        d.pick(&h.app.session, face);
+        assert_eq!(d.active, 1, "Reference is next");
+        assert_eq!(d.candidate(&h.app.session, &cone), None);
+        assert_eq!(d.candidate(&h.app.session, &big), None);
+        let reference = d.candidate(&h.app.session, &small).expect("Reference takes a second cylinder");
+        d.pick(&h.app.session, reference);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "Create closes the dialog: {:?}", status_error(&h.app));
+        let planes = solidcraft_engine::view::construction_planes(&h.app.session);
+        let (id, _, pl) = planes.last().expect("the tangent plane is created");
+        // Both cylinders on one side: the normal leans (10 - 4) / 30 = 0.2 towards the small one.
+        let n = Vec3::new(0.2, 0.96f64.sqrt(), 0.0);
+        assert!(pl.normal().cross(n).len() < 1e-9, "{pl:?}");
+        assert!((pl.origin.dot(n) - 10.0).abs() < 1e-9 && ((pl.origin - Vec3::new(30.0, 0.0, 0.0)).dot(n) - 4.0).abs() < 1e-9, "{pl:?}");
+        let reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
+        assert!(matches!(reopened.inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "Small"), "{:?}", reopened.inputs[1].items);
     }
 
     /// #26900: a construction point in At point places the tangent plane where the point is, and

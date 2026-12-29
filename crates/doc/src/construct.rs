@@ -378,6 +378,10 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         (Asked::Tangent, DatumRefusal::ReferenceAlongAxis) => {
             "the reference is square to the face's axis: every plane tangent to the face meets it at a right angle"
         }
+        (Asked::Tangent, DatumRefusal::AxesNotParallel) => {
+            "the two cylinders are not parallel: a plane touches both only when their axes run the same way"
+        }
+        (Asked::Tangent, DatumRefusal::NoSharedTangent) => "no plane touches both cylinders: one lies inside the other, or they have the same axis",
         (Asked::Tangent, DatumRefusal::NoAxis { .. }) => "a sphere has no axis to turn the plane about: leave the angle out",
         (Asked::Tangent, DatumRefusal::PointOnAxis) => "the point is on the face's axis",
         (Asked::LieAlong, DatumRefusal::NoDirection) => {
@@ -2174,6 +2178,16 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     Ok(touched_face(b, f))
 }
 
+/// The cylinder a tangent plane's reference lies on and where it was picked, found as the plane's
+/// own face is; `None` for any other reference, a flat face among them.
+fn reference_cylinder(ctx: &Ctx, g: &GeoRef) -> Option<(FaceSurface, Vec3)> {
+    let GeoRef::Face { at, .. } = g else { return None };
+    match touched_surface(ctx, g).ok()? {
+        Touched::Surface(s @ FaceSurface::Cylinder { .. }) => Some((s, *at)),
+        _ => None,
+    }
+}
+
 /// What a tangent plane says when its face was found as the one face its stem names now
 /// ([`tangent_face`]): the saved piece is gone and the saved point lies off the face. A
 /// tangent under an offset, a flip or an angle is read from that base. `None` for any other
@@ -2565,12 +2579,21 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             };
             let at = match reference {
                 Some(r) => {
-                    let towards = plane(ctx, r)?.normal();
                     let angle = angle.as_ref().map(|a| Document::eval_in(ctx.vals, a, Kind::Angle)).transpose()?.unwrap_or(0.0);
                     if !angle.is_finite() {
                         return Err(bad("the angle is not a number"));
                     }
-                    kernel::datum::facing_point(s, *at, towards, angle).map_err(|e| worded(Asked::Tangent, e))?
+                    match (s, reference_cylinder(ctx, r)) {
+                        // Another cylinder: the plane touches both, on the sides they were picked.
+                        (FaceSurface::Cylinder { .. }, Some((other, picked))) => {
+                            if angle != 0.0 {
+                                return Err(bad("a plane that touches two cylinders can't be turned: leave the angle at 0"));
+                            }
+                            kernel::datum::shared_tangent(s, *at, other, picked)
+                        }
+                        _ => kernel::datum::facing_point(s, *at, plane(ctx, r)?.normal(), angle),
+                    }
+                    .map_err(|e| worded(Asked::Tangent, e))?
                 }
                 None => *at,
             };
@@ -2978,6 +3001,8 @@ mod words_tests {
                 R::ReferenceAlongAxis,
                 "the reference is square to the face's axis: every plane tangent to the face meets it at a right angle",
             ),
+            (Asked::Tangent, R::AxesNotParallel, "the two cylinders are not parallel: a plane touches both only when their axes run the same way"),
+            (Asked::Tangent, R::NoSharedTangent, "no plane touches both cylinders: one lies inside the other, or they have the same axis"),
             (
                 Asked::Perpendicular,
                 R::LineSquareToPlane,

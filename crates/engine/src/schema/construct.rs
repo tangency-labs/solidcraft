@@ -248,11 +248,13 @@ pub struct PlaneTangentParams {
     pub at: Option<Point3>,
     /// A plane or planar face to line the plane up with: it touches where the face turns
     /// towards the reference, parallel to it, on the side of `at`. On a planar, cylindrical,
-    /// conical, spherical or toroidal face only.
+    /// conical, spherical or toroidal face only. Or, for a cylindrical face, another
+    /// cylindrical face whose axis is parallel: the plane touches both, on the sides where they
+    /// were picked.
     #[serde(default)]
     pub reference: Option<GeoRefParam>,
     /// With `reference`, how far the plane is turned from it about the face's axis. Not on a
-    /// sphere. Default: 0 deg.
+    /// sphere, nor with a cylindrical reference. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// A point to touch at, found again whenever the design changes, such as a construction

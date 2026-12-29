@@ -244,6 +244,67 @@ fn facing_on_a_cylinder() {
     );
 }
 
+fn upright(x: f64, radius: f64) -> Analytic {
+    Analytic::Cylinder {
+        origin: v([x, 0.0, 0.0]),
+        axis: v([0.0, 0.0, 1.0]),
+        radius,
+    }
+}
+
+#[test]
+fn a_plane_touches_two_cylinders_on_the_picked_sides() {
+    // Radii 5 and 3, 10 apart: a plane beside both leans (5 - 3) / 10, one between them
+    // (5 + 3) / 10.
+    let (a, b) = (upright(0.0, 5.0), upright(10.0, 3.0));
+    let beside = 0.96f64.sqrt();
+    for (at_a, at_b, normal) in [
+        ([0.0, 5.0, 2.0], [10.0, 3.0, 9.0], [0.2, beside, 0.0]),
+        ([0.0, -5.0, 2.0], [10.0, -3.0, 9.0], [0.2, -beside, 0.0]),
+        ([0.0, 5.0, 2.0], [10.0, -3.0, 9.0], [0.8, 0.6, 0.0]),
+        ([0.0, -5.0, 2.0], [10.0, 3.0, 9.0], [0.8, -0.6, 0.0]),
+    ] {
+        let p = shared_tangent(&a, v(at_a), &b, v(at_b), &tol()).unwrap();
+        assert_point(p, [5.0 * normal[0], 5.0 * normal[1], 2.0]);
+        // The plane there is 3 from the other axis too.
+        let off = (v([10.0, 0.0, 0.0]) - p).dot(v(normal)).abs();
+        assert!((off - 3.0).abs() < 1e-12, "{off}");
+    }
+    // The other axis may point the other way.
+    let down = Analytic::Cylinder {
+        origin: v([10.0, 0.0, 4.0]),
+        axis: v([0.0, 0.0, -1.0]),
+        radius: 3.0,
+    };
+    let p = shared_tangent(&a, v([0.0, 5.0, 2.0]), &down, v([10.0, 3.0, 9.0]), &tol()).unwrap();
+    assert_point(p, [1.0, 5.0 * beside, 2.0]);
+}
+
+#[test]
+fn two_cylinders_with_no_plane_between_them_are_refused() {
+    let a = upright(0.0, 5.0);
+    let (at_a, at_b) = (v([0.0, 5.0, 0.0]), v([1.0, 3.0, 0.0]));
+    // One inside the other, and one round the same axis.
+    for x in [1.0, 0.0] {
+        assert_eq!(
+            refused(shared_tangent(&a, at_a, &upright(x, 3.0), at_b, &tol())),
+            Some(DatumFailure::NoSharedTangent)
+        );
+    }
+    let lying = Analytic::Cylinder {
+        origin: v([20.0, 0.0, 0.0]),
+        axis: v([0.0, 1.0, 0.0]),
+        radius: 3.0,
+    };
+    assert_eq!(
+        refused(shared_tangent(&a, at_a, &lying, at_b, &tol())),
+        Some(DatumFailure::AxesNotParallel)
+    );
+    // Overlapping cylinders have no plane between them: picks on opposite sides take one beside.
+    let p = shared_tangent(&a, at_a, &upright(6.0, 3.0), v([6.0, -3.0, 0.0]), &tol()).unwrap();
+    assert!((p.x - 5.0 / 3.0).abs() < 1e-12, "{p:?}");
+}
+
 #[test]
 fn facing_on_a_sphere() {
     let a = Analytic::Sphere {

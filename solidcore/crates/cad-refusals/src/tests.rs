@@ -29,6 +29,11 @@ fn every_datum_refusal_keeps_its_words() {
             R::ReferenceAlongAxis,
             "the reference direction is parallel to the axis",
         ),
+        (R::AxesNotParallel, "the cylinders' axes are not parallel"),
+        (
+            R::NoSharedTangent,
+            "no plane touches both cylinders: one lies inside the other",
+        ),
         (R::BehindApex, "the point is behind the cone's apex"),
         (
             R::ArcLengthNotSolved,

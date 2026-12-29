@@ -159,6 +159,8 @@ impl DatumRefusalExt for DatumRefusal {
             kd::DatumFailure::NotAnalytic => Self::NotAnalytic { face: None },
             kd::DatumFailure::PastEnd { fraction } => Self::PastEnd { fraction },
             kd::DatumFailure::ReferenceAlongAxis => Self::ReferenceAlongAxis,
+            kd::DatumFailure::AxesNotParallel => Self::AxesNotParallel,
+            kd::DatumFailure::NoSharedTangent => Self::NoSharedTangent,
             kd::DatumFailure::BehindApex => Self::BehindApex,
             kd::DatumFailure::ArcLengthNotSolved => Self::ArcLengthNotSolved,
             kd::DatumFailure::LengthBelowFloor { asked, floor } => {
@@ -192,6 +194,8 @@ impl DatumRefusalExt for DatumRefusal {
             | Self::PointOnAxis
             | Self::NotCoplanar
             | Self::ReferenceAlongAxis
+            | Self::AxesNotParallel
+            | Self::NoSharedTangent
             | Self::BehindApex
             | Self::ArcLengthNotSolved
             | Self::LengthBelowFloor { .. }
@@ -728,6 +732,28 @@ pub fn facing_point(s: &Analytic, at: Point, towards: [f64; 3], angle: f64) -> R
             v(at),
             v(towards),
             angle,
+            &tol,
+        )?))
+    })
+}
+
+/// The point on cylinder `a`, at `at_a`'s height, where a plane that touches cylinder `b` as well
+/// touches it: of the up to four such planes, the one nearest the two picks.
+///
+/// # Errors
+/// [`DatumRefusal::AxesNotParallel`] and [`DatumRefusal::NoSharedTangent`], as the kernel gives
+/// them; a surface that is not a cylinder.
+pub fn shared_tangent(a: &Analytic, at_a: Point, b: &Analytic, at_b: Point) -> Result<Point> {
+    analytic_finite(a)?;
+    analytic_finite(b)?;
+    finite(&[at_a, at_b])?;
+    run("datum::shared_tangent", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        Ok(arr(kd::surface::shared_tangent(
+            &kanalytic(a)?,
+            v(at_a),
+            &kanalytic(b)?,
+            v(at_b),
             &tol,
         )?))
     })

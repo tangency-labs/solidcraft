@@ -12,7 +12,7 @@
 
 use super::{
     AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, axis_input_takes, finished_sketch_pick, fits,
-    one_line_angle_plane, planar_face, selection,
+    one_line_angle_plane, planar_face, selection, takes_as_plane_or_cylinder,
 };
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -311,6 +311,7 @@ fn takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
         && !inp.rejects(sel)
         && planar_ok
         && (!inp.is_axis() || axis_input_takes(s, inp, sel))
+        && takes_as_plane_or_cylinder(s, inp, sel)
 }
 
 /// Put every one of `picks` in an input of `d` that takes it, the first way `good` accepts.
