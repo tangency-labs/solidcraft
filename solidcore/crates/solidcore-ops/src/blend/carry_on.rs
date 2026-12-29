@@ -821,8 +821,9 @@ fn opened<O: CarryOnOps>(
 /// the face gives way, unless the blend has the same section there (`past_turn`) and is thinner past
 /// the end than a hair, so that the cut leaves no ledge ([`CarriedFace::ledge_at_turn`]). A contact
 /// past a straight smooth boundary onto a nonplanar face is not carried on as a plane: that would
-/// erase the support change, so that face also gives way to the next. `Ok(None)` where no face builds
-/// and none failed at a later step.
+/// erase the support change, so that face also gives way to the next. Where no face builds, the blend
+/// is made on the edge's two faces alone ([`on_bare_faces`]). `Ok(None)` where that doesn't build
+/// either and no face failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -1032,7 +1033,89 @@ pub fn carry_on<O: CarryOnOps>(
             }
         }
     }
+    for c in found {
+        if let Some(b) = on_bare_faces(ops, body, c, found, size, &blend) {
+            return Ok(Some(b));
+        }
+    }
     first.map_or(Ok(None), Err)
+}
+
+/// The blend of an edge between two flat faces, square to each other, made on those two faces
+/// alone and joined to `body`: `blend` of the block that `c`'s slab and the other face's make, and
+/// of what that adds, what stands over both faces' outlines.
+///
+/// Where a face turns away smoothly right at the edge's end (the rim of a rounded plate that a wall
+/// starts from), a small blend's contact line passes the face's outline by less than a hair. So does
+/// the slab that carries the face on, and the blend is refused beside that sliver, though it lies on
+/// both faces (solidcraft#15388). On the two faces alone there is no sliver.
+///
+/// `None` where that isn't the blend of `body`: something stands on one of the faces, more than
+/// a thousandth of the blend lies past the outline of either, or the body already holds some
+/// of what the blend adds. Also where a step fails: the caller keeps its own answer.
+fn on_bare_faces<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    c: &CarriedFace,
+    found: &[CarriedFace],
+    size: f64,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Option<Carried<O::Body>> {
+    use solidcore::blend::carried_face;
+    let other = found.iter().find(|o| o.face != c.face && !o.fills_past)?;
+    if c.fills_past {
+        return None;
+    }
+    let slab = |c: &CarriedFace| {
+        let plane = Plane {
+            origin: v(c.origin),
+            x: v(c.along),
+            y: v(c.across),
+        };
+        let region = Region2 {
+            outer: polygon(&c.outline),
+            holes: vec![],
+        };
+        let made = ops.extrude(&plane, &[region], c.depth[0], c.depth[1]);
+        made.ok()?.into_iter().next()
+    };
+    let block = ops
+        .boolean(&slab(c)?, &slab(other)?, CarryOnBool::Union)
+        .ok()??;
+    let rounded = blend(&block).ok()?;
+    let fill = ops.boolean(&rounded, &block, CarryOnBool::Cut).ok()??;
+    let whole = ops.volume(&fill).ok()?;
+    let bounds = ops.exact_bounds(&fill).ok()?;
+    let room = carried_face::keep_room(
+        [bounds.min.x, bounds.min.y, bounds.min.z],
+        [bounds.max.x, bounds.max.y, bounds.max.z],
+        size,
+    );
+    // what of `part` of the fill stands over one of the faces, where that is nearly all of the fill
+    let over = |c: &CarriedFace, part: &O::Body| {
+        let (sheet, raised) = ops.face_sheet(c).ok()?;
+        if !(raised.feet.is_empty() && raised.lids.is_empty()) {
+            return None;
+        }
+        let prism = ops.thicken_both_sides(&sheet, room.thickness).ok()?;
+        let kept = either_way(ops, part, &prism, CarryOnBool::Intersect).ok()??;
+        let volume = ops.volume(&kept).ok()?;
+        carried_face::lies_on_bare_face(volume, whole).then_some((kept, volume))
+    };
+    // over both, so that nothing hangs over the rim either face turns away at
+    let (kept, _) = over(other, &fill)?;
+    let (kept, added) = over(c, &kept)?;
+    let before = ops.volume(body).ok()?;
+    let joined = ops.boolean(body, &kept, CarryOnBool::Union).ok()??;
+    let joined = ops.closed(joined).ok()?;
+    let after = ops.volume(&joined).ok()?;
+    if !carried_face::gained_all(before, after, added) || !ops.keeps_features(&joined).ok()? {
+        return None;
+    }
+    Some(Carried {
+        body: joined,
+        history: true,
+    })
 }
 
 /// A concave blend of a closed loop of edges round a boss's foot whose contact line runs off the

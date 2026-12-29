@@ -267,6 +267,25 @@ pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom 
     }
 }
 
+/// The most of a blend that may lie past its two flat faces where it is made on those alone, as a
+/// share of the material it adds.
+const PAST_BARE_FACES: f64 = 1e-3;
+
+/// Whether a blend that adds the volume `whole` lies on a flat face it touches, where `over` of
+/// that stands over the face's outline: all but [`PAST_BARE_FACES`] of it. `false` for a NaN.
+#[must_use]
+pub fn lies_on_bare_face(over: f64, whole: f64) -> bool {
+    whole > 0.0 && over >= whole * (1.0 - PAST_BARE_FACES)
+}
+
+/// Whether a body whose volume went from `before` to `after` gained all of the volume `added` that
+/// was joined to it, to [`PAST_BARE_FACES`] of it: so the body held none of it before. `false`
+/// where nothing was added and for a NaN.
+#[must_use]
+pub fn gained_all(before: f64, after: f64, added: f64) -> bool {
+    added > 0.0 && (after - before - added).abs() <= added * PAST_BARE_FACES
+}
+
 /// The space behind the other face of a carried-on edge ([`behind_other`]): `outline` in the
 /// frame (`x`, `y`) from the edge's start, extruded along the edge from `along[0]` to `along[1]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -2338,6 +2357,16 @@ mod tests {
     use crate::primitive::api_curves::create_line_segment;
     use crate::query::api_queries::edge_closest_point;
     use crate::sweep::api_brep::create_taper_extrude;
+
+    #[test]
+    fn a_blend_on_bare_faces_is_nearly_all_over_them_and_all_gained() {
+        assert!(lies_on_bare_face(1.0, 1.0) && lies_on_bare_face(0.9995, 1.0));
+        assert!(!lies_on_bare_face(0.99, 1.0) && !lies_on_bare_face(0.0, 0.0));
+        assert!(!lies_on_bare_face(f64::NAN, 1.0) && !lies_on_bare_face(1.0, f64::NAN));
+        assert!(gained_all(100.0, 102.0, 2.0) && gained_all(100.0, 102.001, 2.0));
+        assert!(!gained_all(100.0, 101.9, 2.0) && !gained_all(100.0, 100.0, 0.0));
+        assert!(!gained_all(100.0, f64::NAN, 2.0));
+    }
 
     /// The prism of the polygon `pts` (in xy, counter-clockwise) from z = 0 to `h`.
     fn prism(k: &mut Kernel, pts: &[(f64, f64)], h: f64) -> Brep {

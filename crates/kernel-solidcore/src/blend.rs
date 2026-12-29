@@ -7819,6 +7819,51 @@ mod tests {
         assert_eq!(out.face_count(), body.face_count() + 2);
     }
 
+    /// A post on a plate with a rounded rim, its front wall starting where the plate's flat top ends
+    /// and its side wall where the rim starts to turn round the plate's corner (#15388).
+    fn post_at_a_rounded_corner() -> Body {
+        let v = Vec3::new;
+        let plate = crate::box_solid(v(-10.0, -10.0, -25.0), v(10.0, 0.0, 25.0)).unwrap();
+        let plate = fillet(&plate, &[v(10.0, -5.0, -25.0), v(-10.0, -5.0, -25.0)], 5.0).unwrap();
+        let s = 5.0 * (1.0 - 0.5_f64.sqrt());
+        let rim = [v(10.0, 0.0, 2.5), v(10.0 - s, 0.0, -25.0 + s), v(0.0, 0.0, -25.0), v(-10.0 + s, 0.0, -25.0 + s), v(-10.0, 0.0, 2.5)];
+        let plate = fillet(&plate, &rim, 2.0).unwrap();
+        let post = crate::box_solid(v(-4.0, 0.0, -23.0), v(5.0, 5.0, 42.0)).unwrap();
+        crate::boolean(&plate, &post, crate::BoolOp::Union).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_small_round_ends_where_a_rounded_rim_turns_away() {
+        let body = post_at_a_rounded_corner();
+        let volume = |b: &Body| crate::measure(b).unwrap().volume;
+        for r in [0.05, 0.1, 0.2] {
+            let (out, gone) = fillet_removing(&body, &[Vec3::new(5.0, 0.0, 1.0)], r, FilletTurn::Mitre).unwrap();
+            assert!(gone.is_empty());
+            assert!(out.validity().is_empty(), "{r}: {:?}", out.validity());
+            // the round's strip, and its end, cut off where the rim starts
+            assert_eq!(out.face_count(), body.face_count() + 2, "{r}");
+            // the square less the quarter circle, along the 48 mm of the edge
+            let strip = (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 48.0;
+            let added = volume(&out) - volume(&body);
+            assert!((added - strip).abs() < 2e-5 * strip, "{r}: {added} vs {strip}");
+        }
+    }
+
+    #[test]
+    fn a_small_round_is_not_carried_through_what_stands_beside_the_edge() {
+        let v = Vec3::new;
+        let body = post_at_a_rounded_corner();
+        let rib = crate::box_solid(v(4.0, 0.0, 5.0), v(5.05, 1.0, 6.0)).unwrap();
+        let body = crate::boolean(&body, &rib, crate::BoolOp::Union).unwrap().unwrap();
+        let volume = |b: &Body| crate::measure(b).unwrap().volume;
+        let strip = (1.0 - std::f64::consts::FRAC_PI_4) * 0.01 * 28.0;
+        // whichever way it is built or refused, the round stops at the rib
+        if let Ok((out, _)) = fillet_removing(&body, &[v(5.0, 0.0, -9.0)], 0.1, FilletTurn::Mitre) {
+            let added = volume(&out) - volume(&body);
+            assert!((added - strip).abs() < 1e-3 * strip, "{added} vs {strip}");
+        }
+    }
+
     #[test]
     fn g2_fillet_refuses_sections_crossing_a_cap_hole() {
         // The hole lies inside the setback without touching either side face.
