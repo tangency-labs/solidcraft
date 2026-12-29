@@ -146,6 +146,7 @@ pub use edit_start::SketchDomain;
 pub use edit_start::SketchFinishEvent;
 pub use solidcraft_doc as doc;
 pub use solidcraft_doc::Visibility;
+pub use solidcraft_feature_mesh_fit::ops::scan_pairs::DEFAULT_PAIR_TOL as SCAN_PAIR_TOLERANCE_MM;
 pub use solidcraft_geom as geom;
 pub use solidcraft_geom::note;
 pub use solidcraft_io as io;

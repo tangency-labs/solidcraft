@@ -4,7 +4,7 @@
 //! points or an existing plane/planar face), a secondary direction (2 points or an axis/edge),
 //! and an explicit origin (projected onto the primary plane), then preview the rigid (`det = +1`)
 //! alignment with 3D source/target axis triads and RMS/max absolute fit residuals before applying
-//! in one undo step.
+//! in one undo step. Or it aligns by pairs of matching points ([`crate::dialogs_scan_pairs`]).
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::Field;
@@ -47,6 +47,12 @@ pub struct ScanAlignForm {
     pub flip_direction: bool,
     /// Occurrences selected in mesh mode, retained when a point cloud is active.
     mesh_draft: Option<SelInput>,
+    /// Align by pairs of matching points instead of plane, direction and origin (#14354).
+    pub by_pairs: bool,
+    /// The pairs picked so far.
+    pub(crate) pairs: crate::dialogs_scan_pairs::PairDraft,
+    /// The pick boxes of the way to align that is not chosen, with their picks.
+    pub(crate) other_inputs: Vec<SelInput>,
     /// Cached non-mutating preview result keyed by `(doc_revision, input_hash)`.
     pub cached: Option<(u64, Result<ScanAlignResult, String>)>,
 }
@@ -55,12 +61,18 @@ fn plane_idx(form: &ScanAlignForm) -> usize {
     usize::from(form.target_cloud.is_none())
 }
 
+/// Whether the boxes begin with the mesh parts to move.
+fn has_mesh_input(d: &Dialog) -> bool {
+    d.inputs.first().is_some_and(|i| i.label == MESH_OCCURRENCES)
+}
+
 fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
+    let has_mesh = has_mesh_input(d);
     let Kind::ScanAlign(form) = &mut d.kind else { return };
-    if has_cloud && d.inputs.len() == 4 {
+    if has_cloud && has_mesh {
         form.mesh_draft = Some(d.inputs.remove(0));
         d.active = d.active.saturating_sub(1);
-    } else if !has_cloud && d.inputs.len() == 3 {
+    } else if !has_cloud && !has_mesh {
         d.inputs.insert(
             0,
             form.mesh_draft
@@ -69,6 +81,19 @@ fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
         );
         d.active = 0;
     }
+}
+
+/// Align the other way, with the picks made for it before.
+fn switch_method(d: &mut Dialog) {
+    let first = usize::from(has_mesh_input(d));
+    let Kind::ScanAlign(form) = &mut d.kind else { return };
+    let shown = d.inputs.split_off(first.min(d.inputs.len()));
+    d.inputs.append(&mut form.other_inputs);
+    form.other_inputs = shown;
+    form.by_pairs = !form.by_pairs;
+    d.active = d.inputs.iter().position(|i| i.items.is_empty()).unwrap_or(d.inputs.len().saturating_sub(1));
+    d.error = None;
+    d.pick_refused = None;
 }
 
 /// Start a new `scan.align` dialog targeting an explicitly clicked point cloud (e.g. from the
@@ -101,8 +126,17 @@ pub(crate) fn start(s: &Session) -> Dialog {
 }
 
 fn build_dialog(target_cloud: Option<ObjectId>) -> Dialog {
-    let form =
-        ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, mesh_draft: None, cached: None };
+    let form = ScanAlignForm {
+        target_cloud,
+        target_frame: "world".into(),
+        flip_normal: false,
+        flip_direction: false,
+        mesh_draft: None,
+        by_pairs: false,
+        pairs: Default::default(),
+        other_inputs: crate::dialogs_scan_pairs::inputs(),
+        cached: None,
+    };
     let mut inputs = Vec::with_capacity(4);
     if target_cloud.is_none() {
         inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).tip("scan_align.mesh_occurrences_tip").follows_control());
@@ -114,7 +148,7 @@ fn build_dialog(target_cloud: Option<ObjectId>) -> Dialog {
 }
 
 /// Extract a 3D world point from any point-like selection item.
-fn sel_point(app: &SolveApp, sel: &Sel) -> Option<[f64; 3]> {
+pub(crate) fn sel_point(app: &SolveApp, sel: &Sel) -> Option<[f64; 3]> {
     match sel {
         Sel::PointCloudPoint { point, .. } | Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => {
             Some([point.x, point.y, point.z])
@@ -138,7 +172,7 @@ fn sel_point(app: &SolveApp, sel: &Sel) -> Option<[f64; 3]> {
 }
 
 /// Extract occurrence paths from `inputs[0]`.
-fn occurrence_paths(s: &Session, items: &[Sel]) -> Vec<Vec<u64>> {
+pub(crate) fn occurrence_paths(s: &Session, items: &[Sel]) -> Vec<Vec<u64>> {
     let mut out = Vec::new();
     for sel in items {
         let path = match sel {
@@ -158,14 +192,7 @@ fn occurrence_paths(s: &Session, items: &[Sel]) -> Vec<Vec<u64>> {
 
 /// Build the `scan.align` command JSON from dialog state.
 pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, preview: bool) -> Result<Value, String> {
-    let mut p = json!({
-        "flip_normal": form.flip_normal,
-        "flip_direction": form.flip_direction,
-        "preview": preview,
-    });
-    if !form.target_frame.is_empty() && form.target_frame != "world" {
-        p["target"] = json!(form.target_frame);
-    }
+    let mut p = json!({"preview": preview});
 
     // Target: point cloud OR mesh occurrence(s)
     if let Some(cid) = form.target_cloud {
@@ -180,6 +207,16 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
             return Err(tr!("scan_align.err_pick_target").to_string());
         }
         p["paths"] = json!(paths);
+    }
+    if form.by_pairs {
+        crate::dialogs_scan_pairs::params(app, d, form, &mut p)?;
+        return Ok(p);
+    }
+
+    p["flip_normal"] = json!(form.flip_normal);
+    p["flip_direction"] = json!(form.flip_direction);
+    if !form.target_frame.is_empty() && form.target_frame != "world" {
+        p["target"] = json!(form.target_frame);
     }
 
     // Primary plane (existing plane / planar face OR >= 3 measured points)
@@ -255,6 +292,10 @@ fn cache_key(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> u64 {
     form.target_frame.hash(&mut h);
     form.flip_normal.hash(&mut h);
     form.flip_direction.hash(&mut h);
+    form.by_pairs.hash(&mut h);
+    if form.by_pairs {
+        crate::dialogs_scan_pairs::key(d, &form.pairs).hash(&mut h);
+    }
     for inp in &d.inputs {
         inp.items.len().hash(&mut h);
         for sel in &inp.items {
@@ -275,7 +316,7 @@ fn evaluate_preview(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> Result<
 pub(crate) fn preview_cloud_transform(app: &SolveApp, cloud_id: ObjectId) -> Option<Mat> {
     let d = app.dialog.as_ref()?;
     let Kind::ScanAlign(form) = &d.kind else { return None };
-    if form.target_cloud != Some(cloud_id) {
+    if form.target_cloud != Some(cloud_id) || crate::dialogs_scan_pairs::picking(d, form) {
         return None;
     }
     let key = cache_key(app, d, form);
@@ -326,7 +367,61 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
         switched_cloud = Some(form_box.target_cloud.is_some());
     }
 
-    // 2. Target frame selector: World Origin (XY), XZ, YZ, or any construction plane.
+    // 2. How to align: a datum frame, or pairs of matching points.
+    let mut method = usize::from(form_box.by_pairs);
+    host.show([Field::choice(
+        "scan_align_method",
+        tr!("scan_align.method_label"),
+        &mut method,
+        &[tr!("scan_align.method_datums"), tr!("scan_align.method_pairs")],
+    )
+    .reveals(&[crate::dialogs_scan_pairs::SCAN_POINT, crate::dialogs_scan_pairs::FIXED_POINT])
+    .with_help(tr!("scan_align.method_tip"))]);
+    let switched_method = (method == 1) != form_box.by_pairs;
+
+    if !form_box.by_pairs {
+        datum_fields(host, app, form_box);
+    }
+
+    // Sync the pick boxes if the target kind or the method changed.
+    if let Some(has_cloud) = switched_cloud {
+        sync_inputs(d, has_cloud);
+        crate::dialogs_scan_pairs::forget(d);
+    }
+    if switched_method {
+        switch_method(d);
+        host.request_repaint();
+        return;
+    }
+
+    let Kind::ScanAlign(form_box) = &d.kind else { return };
+    if form_box.target_cloud.is_none() && crate::dialogs::align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
+        host.show([Field::warning("shared_warning", tr!("scan_align.shared_warning"))]);
+    }
+    if form_box.by_pairs {
+        crate::dialogs_scan_pairs::fields(host, app, d);
+        return;
+    }
+    refresh_preview(app, d);
+    datum_outcome(host, app, d);
+}
+
+/// Work out the preview again when anything it hangs on changed.
+pub(crate) fn refresh_preview(app: &SolveApp, d: &mut Dialog) {
+    let Kind::ScanAlign(form) = &d.kind else { return };
+    let key = cache_key(app, d, form);
+    if form.cached.as_ref().is_some_and(|(cached, _)| *cached == key) {
+        return;
+    }
+    let res = evaluate_preview(app, d, form);
+    if let Kind::ScanAlign(form) = &mut d.kind {
+        form.cached = Some((key, res));
+    }
+}
+
+/// The target frame and the reversed axes.
+fn datum_fields(host: &mut impl ToolBody, app: &SolveApp, form_box: &mut ScanAlignForm) {
+    // Target frame selector: World Origin (XY), XZ, YZ, or any construction plane.
     let mut frames: Vec<(String, String)> =
         vec![("world".into(), tr!("scan_align.frame_world").to_string()), ("XZ".into(), "XZ".into()), ("YZ".into(), "YZ".into())];
     let st = crate::open_meshing::shown_world(app);
@@ -344,45 +439,31 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
         form_box.target_frame.clone_from(k);
     }
 
-    // 3. Axis reversal checkboxes (keep right-handed det = +1).
+    // Axis reversal checkboxes (keep right-handed det = +1).
     let flip_n_lbl = tr!("scan_align.flip_normal");
     let flip_d_lbl = tr!("scan_align.flip_direction");
     host.show([
         Field::toggle("flip_normal", flip_n_lbl, &mut form_box.flip_normal).with_help(tr!("scan_align.flip_normal_tip")),
         Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction).with_help(tr!("scan_align.flip_direction_tip")),
     ]);
+}
 
-    // 4. Sync input rows if target kind changed, then evaluate cached non-mutating preview.
-    let (form_snapshot, prev_key) = (form_box.clone(), form_box.cached.as_ref().map(|(k, _)| *k));
-    if let Some(has_cloud) = switched_cloud {
-        sync_inputs(d, has_cloud);
-    }
-    let key = cache_key(app, d, &form_snapshot);
-    if prev_key != Some(key) {
-        let res = evaluate_preview(app, d, &form_snapshot);
-        if let Kind::ScanAlign(f) = &mut d.kind {
-            f.cached = Some((key, res));
-        }
-    }
-
+/// What moves, how well the plane fits its points, and how far the origin was off it.
+fn datum_outcome(host: &mut impl ToolBody, app: &SolveApp, d: &Dialog) {
     let Kind::ScanAlign(form_box) = &d.kind else { return };
-    if form_box.target_cloud.is_none() && crate::dialogs::align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-        host.show([Field::warning("shared_warning", tr!("scan_align.shared_warning"))]);
-    }
-
     match form_box.cached.as_ref().map(|(_, r)| r) {
         Some(Ok(sol)) => {
             let moved = sol.moved_names.join(", ");
             host.show([crate::tool_form::Field::hint("scan_align.will_move", &tr!("scan_align.will_move", names = &moved))]);
-            if sol.plane.sample_count >= 3 {
-                let rms = crate::length_input::model_drag(&app.session.doc, sol.plane.rms_residual_mm, 0.001, 3);
-                let max = crate::length_input::model_drag(&app.session.doc, sol.plane.max_abs_residual_mm, 0.001, 3);
-                let residuals = tr!("scan_align.plane_residuals", count = &sol.plane.sample_count.to_string(), rms = &rms, max = &max);
-                let residual = if sol.plane.is_planar { Field::hint("residuals", &residuals) } else { Field::warning("residuals", &residuals) };
+            if let Some(plane) = sol.plane.as_ref().filter(|plane| plane.sample_count >= 3) {
+                let rms = crate::length_input::model_drag(&app.session.doc, plane.rms_residual_mm, 0.001, 3);
+                let max = crate::length_input::model_drag(&app.session.doc, plane.max_abs_residual_mm, 0.001, 3);
+                let residuals = tr!("scan_align.plane_residuals", count = &plane.sample_count.to_string(), rms = &rms, max = &max);
+                let residual = if plane.is_planar { Field::hint("residuals", &residuals) } else { Field::warning("residuals", &residuals) };
                 host.show([residual]);
             }
-            if sol.origin.off_plane_distance_mm > 1e-4 {
-                let off = crate::length_input::model_drag(&app.session.doc, sol.origin.off_plane_distance_mm, 0.001, 3);
+            if let Some(origin) = sol.origin.as_ref().filter(|origin| origin.off_plane_distance_mm > 1e-4) {
+                let off = crate::length_input::model_drag(&app.session.doc, origin.off_plane_distance_mm, 0.001, 3);
                 host.show([crate::tool_form::Field::hint("scan_align.origin_projected", &tr!("scan_align.origin_projected", offset = &off))]);
             }
         }
@@ -407,47 +488,55 @@ fn draw_triad(painter: &egui::Painter, proj: &Proj, origin: Vec3, x: Vec3, y: Ve
     painter.circle_stroke(o2, 4.5, Stroke::new(1.5, t.accent.gamma_multiply(alpha)));
 }
 
+/// Mark a pair: a dot on the scan, a ring on the reference, a line between them, and its number.
+fn draw_pair(painter: &egui::Painter, proj: &Proj, mark: &crate::dialogs_scan_pairs::Mark, t: &Tokens) {
+    let on_screen = |p: Option<Vec3>| p.and_then(|p| proj.to_screen(p)).filter(|p| p.x.is_finite() && p.y.is_finite());
+    let (scan, fixed) = (on_screen(mark.scan), on_screen(mark.fixed));
+    let (color, size) = if mark.lit { (t.accent, 4.5) } else { (t.accent.gamma_multiply(0.6), 3.5) };
+    if let (Some(a), Some(b)) = (scan, fixed) {
+        painter.extend(ui_kit::dashed_line(&[a, b], painter.clip_rect(), Stroke::new(1.25, color), 4.5, 3.5));
+    }
+    if let Some(p) = scan {
+        painter.circle(p, size, color, Stroke::new(1.25, t.text));
+    }
+    if let Some(p) = fixed {
+        painter.circle_stroke(p, size + 2.0, Stroke::new(1.75, color));
+    }
+    // One number where the two points meet, one at each while they are apart.
+    let near = |a: egui::Pos2, b: egui::Pos2| egui::Rect::from_center_size(a, egui::Vec2::splat(24.0)).contains(b);
+    let numbered = [scan.filter(|a| !fixed.is_some_and(|b| near(*a, b))), fixed];
+    for p in numbered.into_iter().flatten() {
+        let font = egui::FontId::proportional(t.font_body);
+        painter.text(p + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, mark.number.to_string(), font, t.text);
+    }
+}
+
 /// Draw 3D datum triads (source and target frames) and off-plane origin projection on the canvas.
-pub(crate) fn overlay(_app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
+pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
     let Kind::ScanAlign(form) = &d.kind else { return };
     let t = Tokens::get();
+    if form.by_pairs {
+        for mark in crate::dialogs_scan_pairs::marks(app, d, form) {
+            draw_pair(painter, proj, &mark, &t);
+        }
+        return;
+    }
     let Some((_, Ok(sol))) = form.cached.as_ref() else { return };
+    let (Some(source), Some(target), Some(origin)) = (&sol.source_frame, &sol.target_frame, &sol.origin) else { return };
 
     // Choose a readable triad axis length proportional to camera distance.
-    let src_o = arr_vec(sol.source_frame.origin);
-    let tgt_o = arr_vec(sol.target_frame.origin);
+    let src_o = arr_vec(source.origin);
+    let tgt_o = arr_vec(target.origin);
     let cam_dist = proj.cam.eye().dist(src_o).max(1.0);
     let axis_len = (cam_dist * 0.14).clamp(5.0, 200.0);
 
     // Draw target frame triad (subtle, dashed-like lower alpha) and source frame triad (bold).
-    draw_triad(
-        painter,
-        proj,
-        tgt_o,
-        arr_vec(sol.target_frame.x_axis),
-        arr_vec(sol.target_frame.y_axis),
-        arr_vec(sol.target_frame.z_axis),
-        axis_len,
-        0.55,
-        1.75,
-        &t,
-    );
-    draw_triad(
-        painter,
-        proj,
-        src_o,
-        arr_vec(sol.source_frame.x_axis),
-        arr_vec(sol.source_frame.y_axis),
-        arr_vec(sol.source_frame.z_axis),
-        axis_len,
-        1.0,
-        2.5,
-        &t,
-    );
+    draw_triad(painter, proj, tgt_o, arr_vec(target.x_axis), arr_vec(target.y_axis), arr_vec(target.z_axis), axis_len, 0.55, 1.75, &t);
+    draw_triad(painter, proj, src_o, arr_vec(source.x_axis), arr_vec(source.y_axis), arr_vec(source.z_axis), axis_len, 1.0, 2.5, &t);
 
     // If the picked origin lies off-plane, show both positions connected by a clipped dashed line.
-    if sol.origin.off_plane_distance_mm > 1e-4 {
-        let raw_o = arr_vec(sol.origin.raw_origin);
+    if origin.off_plane_distance_mm > 1e-4 {
+        let raw_o = arr_vec(origin.raw_origin);
         if let (Some(a), Some(b)) = (proj.to_screen(raw_o), proj.to_screen(src_o))
             && a.x.is_finite()
             && a.y.is_finite()
@@ -588,8 +677,8 @@ end_header
             let d = h.app.dialog.as_ref().unwrap();
             let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
             let sol = form.cached.as_ref().expect("preview cached").1.as_ref().expect("valid solution");
-            assert!(sol.plane.rms_residual_mm < 1e-4);
-            assert!((sol.origin.off_plane_distance_mm - 10.0).abs() < 1e-3);
+            assert!(sol.plane.as_ref().unwrap().rms_residual_mm < 1e-4);
+            assert!((sol.origin.as_ref().unwrap().off_plane_distance_mm - 10.0).abs() < 1e-3);
             assert!((sol.determinant - 1.0).abs() < 1e-9);
         }
 
@@ -645,6 +734,136 @@ end_header
         let _ = std::fs::remove_dir_all(tmp_dir);
     }
 
+    /// #14354: pairs are picked in the view, a point on the scan and then the same place on a solid.
+    /// Three place the scan, a fourth shows which one is wrong, and nothing is changed before OK.
+    #[test]
+    fn pairs_of_points_are_picked_in_turn_and_place_the_scan() {
+        let mut h = Harness::new();
+        // The top corners of a 40 × 24 × 10 mm block, turned by 30° about Z and moved; then a
+        // point 3 mm beside the third.
+        let scan =
+            [[100.0, 50.0, 10.0], [134.641016, 70.0, 10.0], [122.641016, 90.784610, 10.0], [88.0, 70.784610, 10.0], [125.641016, 90.784610, 10.0]];
+        let dir = unique_tmp_dir("pairs");
+        let ply = dir.join("scan.ply");
+        let rows: String = scan.iter().map(|[x, y, z]| format!("{x} {y} {z}\n")).collect();
+        let head = "ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\nproperty float z\nend_header\n";
+        std::fs::write(&ply, format!("{head}{rows}")).unwrap();
+        let ins = h.app.run("pointcloud.insert", json!({"path": ply.to_string_lossy()})).unwrap();
+        let cloud = ObjectId::from_json(&ins["cloud"]).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 24, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        let corners = [[0.0, 0.0, 10.0], [40.0, 0.0, 10.0], [40.0, 24.0, 10.0], [0.0, 24.0, 10.0]];
+        let before = h.app.session.doc.clone();
+        h.app.cam.target = Vec3::new(65.0, 45.0, 0.0);
+        h.app.cam.yaw = 0.0;
+        h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        h.app.cam.distance = 260.0;
+
+        h.app.start("scan.align");
+        h.frames(2);
+        switch_method(h.app.dialog.as_mut().unwrap());
+        h.frames(3);
+        let click = |h: &mut Harness, p: [f64; 3]| {
+            h.step(&json!({"click": {"world": p}})).unwrap();
+            h.frames(2);
+        };
+        let press = |h: &mut Harness, name: &str| {
+            h.step(&json!({"click": {"handle": name}})).unwrap();
+            h.frames(3);
+        };
+        let active = |h: &Harness| h.app.dialog.as_ref().unwrap().active_input().unwrap().label;
+        fn solved(h: &Harness) -> Result<ScanAlignResult, String> {
+            let Kind::ScanAlign(form) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected ScanAlign") };
+            form.cached.as_ref().unwrap().1.clone()
+        }
+
+        // A corner of the block is not on the scan, nor a point of the scan on the reference.
+        assert_eq!(active(&h), crate::dialogs_scan_pairs::SCAN_POINT);
+        click(&mut h, corners[0]);
+        assert_eq!(h.app.dialog.as_ref().unwrap().pick_refused, Some("scan_align.err_not_on_scan"));
+        for i in 0..3 {
+            assert_eq!(active(&h), crate::dialogs_scan_pairs::SCAN_POINT, "pair {i}");
+            assert!(solved(&h).is_err() && preview_cloud_transform(&h.app, cloud).is_none());
+            click(&mut h, scan[i]);
+            assert_eq!(active(&h), crate::dialogs_scan_pairs::FIXED_POINT, "pair {i}");
+            click(&mut h, scan[4]);
+            assert_eq!(h.app.dialog.as_ref().unwrap().pick_refused, Some("scan_align.err_on_scan"));
+            click(&mut h, corners[i]);
+        }
+        let three = solved(&h).unwrap();
+        assert!(three.max_mm.unwrap() < 1e-3 && three.check == Some(vec![]) && three.pairs[0].rms_without_mm.is_none(), "{three:?}");
+        assert!(preview_cloud_transform(&h.app, cloud).is_some(), "the scan shows in its new place");
+
+        // A fourth pair. While it is picked the scan shows where it is.
+        press(&mut h, "scan_align_pair_add");
+        assert!(preview_cloud_transform(&h.app, cloud).is_none());
+        click(&mut h, scan[3]);
+        assert!(solved(&h).unwrap_err().contains("Pair 4"), "a pair with one point is not passed over");
+        click(&mut h, corners[3]);
+        assert!(solved(&h).unwrap().max_mm.unwrap() < 1e-3);
+        // Pair 3 again, 3 mm off. Emptied, it is still one of the pairs.
+        press(&mut h, "dialog:list:pair_3");
+        press(&mut h, "scan_align_pair_again");
+        assert!(solved(&h).unwrap_err().contains("Pair 3"));
+        click(&mut h, scan[4]);
+        click(&mut h, corners[2]);
+        let off = solved(&h).unwrap();
+        assert_eq!((off.within_tolerance, off.check.clone()), (Some(false), Some(vec![3])), "{off:?}");
+        assert!(off.pairs[2].rms_without_mm.unwrap() < 1e-3 && (off.pairs[2].distance_without_mm.unwrap() - 3.0).abs() < 1e-3, "{off:?}");
+        press(&mut h, "scan_align_pair_remove");
+        assert!(solved(&h).unwrap().pairs.len() == 3 && solved(&h).unwrap().max_mm.unwrap() < 1e-3);
+        assert_eq!(h.app.session.doc, before, "nothing moves before OK");
+
+        // OK moves the scan in one step.
+        let undo = h.app.session.undo.len();
+        let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!((cmds.len(), cmds[0].0.as_str(), cmds[0].1["pairs"].as_array().map(Vec::len)), (1, "scan.align", Some(3)));
+        h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        for (i, [x, y, z]) in corners.into_iter().enumerate() {
+            let got = h.app.session.doc.point_clouds[0].world_point(i).unwrap();
+            assert!(got.dist(Vec3::new(x, y, z)) < 1e-3, "{got:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #14354: when the solid a point was picked on goes or moves, its place is no longer the one
+    /// picked: the window asks for the pair again. A scan that moves takes its points along.
+    #[test]
+    fn a_pair_picked_on_what_has_changed_since_is_asked_for_again() {
+        let mut h = Harness::new();
+        let (cloud, dir) = insert_tilted_cloud(&mut h);
+        h.app.run("solid.box", json!({"length": 40, "width": 24, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        let body = crate::open_meshing::session_world(&h.app.session).bodies[0].name.clone();
+        h.app.start("scan.align");
+        h.frames(2);
+        switch_method(h.app.dialog.as_mut().unwrap());
+        h.frames(2);
+        for (index, at) in [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [40.0, 24.0, 0.0]].into_iter().enumerate() {
+            let point = h.app.session.doc.point_clouds[0].world_point(index).unwrap();
+            let mut d = h.app.dialog.take().unwrap();
+            d.pick(&h.app.session, Sel::PointCloudPoint { cloud, index, point });
+            d.pick(&h.app.session, Sel::Vertex { body: body.clone(), point: arr_vec(at) });
+            h.app.dialog = Some(d);
+            h.frames(3);
+        }
+        let solved = |h: &Harness| {
+            let Kind::ScanAlign(form) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected ScanAlign") };
+            form.cached.as_ref().unwrap().1.clone()
+        };
+        let first = solved(&h).unwrap();
+
+        h.app.run("pointcloud.edit", json!({"cloud": cloud, "matrix": [1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]})).unwrap();
+        h.frames(2);
+        let moved = solved(&h).unwrap();
+        assert!((moved.rms_mm.unwrap() - first.rms_mm.unwrap()).abs() < 1e-9 && moved.world_transform != first.world_transform);
+
+        h.app.run("solid.move", json!({"bodies": [body], "translate": [0, 0, 5]})).unwrap();
+        h.frames(2);
+        assert!(solved(&h).unwrap_err().contains("pair 1"), "{:?}", solved(&h));
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "OK applies no stale fit");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// #32184: every pick of the dialog, for a cloud or for mesh parts, says on hover what it
     /// is for and what can be picked, and still does after the target is switched.
     #[test]
@@ -662,6 +881,10 @@ end_header
         assert_eq!(meshes.inputs.len(), 4);
         explained(&meshes);
         explained(&build_dialog(Some(ObjectId::numbered(1))));
+        let mut by_pairs = build_dialog(Some(ObjectId::numbered(1)));
+        switch_method(&mut by_pairs);
+        assert_eq!(by_pairs.inputs.len(), 2);
+        explained(&by_pairs);
         sync_inputs(&mut meshes, true);
         sync_inputs(&mut meshes, false);
         assert_eq!(meshes.inputs.len(), 4);

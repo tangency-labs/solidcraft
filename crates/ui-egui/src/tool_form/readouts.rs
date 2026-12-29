@@ -54,6 +54,7 @@ pub(super) fn show(
     ui: &mut egui::Ui,
     id: &str,
     namespace: &str,
+    heads: Option<[&str; 2]>,
     secondary_label: Option<&str>,
     wrapped: bool,
     rows: &[Readout],
@@ -64,10 +65,14 @@ pub(super) fn show(
         show_stacked(ui, namespace, wrapped, rows, chosen, hovered);
         return;
     }
+    // A table with heads of its own is narrow (numbers): no room is kept for copy buttons it lacks.
+    let copies = heads.is_none() || rows.iter().any(|entry| entry.copy);
+    let [name_label, value_label] = heads.unwrap_or_else(|| [solidcraft_ui_text::tr_label("Name"), solidcraft_ui_text::tr_label("Value")]);
+    let name_width = if heads.is_some() { ui_kit::ContentWidth::label(ui, name_label) } else { 0.0 };
     let primary_width = rows.iter().map(|entry| ui_kit::ContentWidth::label(ui, &entry.value)).fold(ui_kit::row_height(), f32::max);
     let mut columns = vec![
-        ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 1.0).flex(),
-        ui_kit::Column::new(solidcraft_ui_text::tr_label("Value"), 2.0).flex().min_content_width(primary_width),
+        ui_kit::Column::new(name_label, 1.0).flex().min_content_width(name_width),
+        ui_kit::Column::new(value_label, 2.0).flex().min_content_width(primary_width),
     ];
     if let Some(label) = secondary_label {
         let secondary_width = rows
@@ -77,12 +82,14 @@ pub(super) fn show(
             .fold(ui_kit::ContentWidth::label(ui, label).max(ui_kit::row_height()), f32::max);
         columns.push(ui_kit::Column::new(label, 2.0).flex().min_content_width(secondary_width));
     }
-    columns.push(ui_kit::Column::new("", 0.0).icon_only());
+    if copies {
+        columns.push(ui_kit::Column::new("", 0.0).icon_only());
+    }
     if secondary_label.is_some() && ui_kit::table_min_width(ui, &columns) > ui.available_width().min(ui.clip_rect().width()) {
         show_stacked(ui, namespace, wrapped, rows, chosen, hovered);
         return;
     }
-    ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
+    let mut body = |ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>| {
         for (i, entry) in rows.iter().enumerate() {
             // a flagged row is drawn in the error colour only when stacked (`wrapped`)
             let Readout { key, name, value, secondary, copy_text, selected, copy, flagged: _ } = entry;
@@ -101,6 +108,9 @@ pub(super) fn show(
                     } else {
                         row.cell(|_| {});
                     }
+                }
+                if !copies {
+                    return;
                 }
                 row.cell(|ui| {
                     if *copy {
@@ -123,5 +133,16 @@ pub(super) fn show(
                 }
             }
         }
-    });
+    };
+    if heads.is_some() {
+        // Its few rows are part of the form and scroll with it: a list of its own would shrink to
+        // one row in a short window.
+        ui_kit::table_custom(ui, id, &columns, "", |ui, table| {
+            ui.set_max_width(ui.available_width().min(ui.clip_rect().width()));
+            table.headers(ui, |_, _| false);
+            body(ui, table);
+        });
+    } else {
+        ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", body);
+    }
 }

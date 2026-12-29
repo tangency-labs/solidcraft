@@ -229,6 +229,47 @@ preview moves the point cloud, click the points where the preview shows them to 
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
 Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
+### By pairs of points
+
+**Align By** › **Pairs of points** places a scan on something that stays: a solid, another scan or
+a mesh. Pick a place on the scan, then the same place on the reference, and go on until there are
+at least three pairs that are not on one line. **Add Pair** adds more. The scan is shown where it
+is while a pair is being picked, and in its new place once every pair has both points. Nothing
+moves until OK.
+
+A point of a solid is its exact corner, edge middle or hole centre. A point of a mesh is named
+*mesh corner* or *surface point*, and a point of a cloud is one of its samples: these are as exact
+as the scan is there.
+
+The scan is turned and shifted as one rigid piece, so that the sum of the squared distances over
+all pairs is as small as it can be. It is never resized or mirrored. Every pair counts the same,
+and none is ever left out without being removed.
+
+- **Distance** is how far apart the two points of a pair stay.
+- **Without this pair** is the root mean square (RMS) distance of the other pairs when they are
+  aligned without it. It needs a fourth pair. A wrong pair pulls the others along, so its own
+  distance often doesn't stand out, but without it the others suddenly fit. The window names such a
+  pair to check; **Pick Again** picks both its points again.
+- **Tolerance** (0.1 mm unless set) only decides when the window warns.
+
+Small distances show that the pairs agree with each other. They don't prove that the pairs are the
+right places: three pairs always fit well, and a scan of a shape that looks the same from two sides
+can fit on the wrong one. If something a point was picked on moves or changes while the window is
+open, the window asks for that pair again.
+
+The command takes the same pairs, in mm:
+
+```json
+{"command": "scan.align", "params": {"cloud": "scan", "preview": true, "pairs": [
+  {"scan": [100, 50, 20], "fixed": [0, 0, 0]},
+  {"scan": [134.641, 70, 20], "fixed": [40, 0, 0]},
+  {"scan": [123.641, 90.785, 20], "fixed": [40, 24, 0]},
+  {"scan": [100, 50, 30], "fixed": [0, 0, 10]}]}}
+```
+
+It answers with `rms_mm`, `max_mm`, each pair's `distance_mm` and `rms_without_mm`, the numbers of
+the pairs to `check` (here 3, which is 1 mm off), and the move.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of

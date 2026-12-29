@@ -3843,6 +3843,13 @@ impl Dialog {
             };
             *point = source;
         }
+        // A pair's points: one on the scan, the other on what stays (#14354).
+        if let Kind::ScanAlign(form) = &self.kind
+            && let Some(why) = crate::dialogs_scan_pairs::refused(s, self, form, &sel)
+        {
+            self.pick_refused = Some(why);
+            return;
+        }
         // A body-or-feature input only takes features that can supply bodies, and while editing a
         // feature it cannot reference itself or a later timeline feature.
         if let Sel::Feature { id } = sel
@@ -6425,7 +6432,9 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         // A point of the model: a vertex, a snapped centre or middle, or the centre a round edge
         // stands for. Where it is tells two picks on one body apart.
         Sel::Vertex { body, point } if matches!(d.kind, Kind::Section { .. }) => section::saved_point(d, item, body, *point),
-        Sel::Vertex { body, point } if !body.is_empty() => format!("{body} · {}", crate::snap_wake::label(*point)),
+        Sel::Vertex { body, point } if !body.is_empty() => {
+            crate::dialogs_scan_pairs::label(d, item).unwrap_or_else(|| format!("{body} · {}", crate::snap_wake::label(*point)))
+        }
         Sel::PointCloudPoint { cloud, point, .. } => {
             let name = s.doc.point_clouds.iter().find(|c| c.id == *cloud).map(|c| c.name.as_str()).unwrap_or("Point Cloud");
             format!("{name} · {}", crate::snap_wake::label(*point))
@@ -7698,6 +7707,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                         &group.rows_id,
                         Accessory::Readouts {
                             namespace: "refused",
+                            heads: None,
                             secondary_label: None,
                             wrapped: true,
                             rows: readout,
@@ -9505,7 +9515,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // A value field clicked into: the pick field no longer waits.
         if d.value_focus.is_some() {
             let waited = std::mem::take(&mut d.awaiting_pick);
-            d.pick_refused = d.pick_refused.filter(|why| !waited && crate::cut_face::refused(why));
+            d.pick_refused = d.pick_refused.filter(|why| !waited && (crate::cut_face::refused(why) || crate::dialogs_scan_pairs::REFUSALS.contains(why)));
         }
     }
     d.had_keyboard_focus = ctx.memory(|m| m.focused()).is_some();
@@ -12252,7 +12262,8 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
         // Uncover the original part while its From direction (or a new target under the moved part) is being picked.
         return Ok(Vec::new());
     }
-    if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some()) {
+    if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some() || crate::dialogs_scan_pairs::picking(d, f)) {
+        // A scan whose pair is being picked shows where it is.
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
     }

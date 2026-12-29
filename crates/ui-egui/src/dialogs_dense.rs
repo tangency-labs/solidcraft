@@ -3207,6 +3207,7 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
             "measure_area_moment_values",
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure_moment",
+                heads: None,
                 secondary_label: dual.then(|| match crate::prefs::dual_measure_unit(app) {
                     "mm" => tr!("unit.mm.short"),
                     _ => tr!("unit.inch.short"),
@@ -3388,6 +3389,7 @@ fn measure_rows(
             "measure_results",
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure",
+                heads: None,
                 secondary_label,
                 wrapped: false,
                 rows: readouts,

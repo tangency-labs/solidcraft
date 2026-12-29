@@ -10,6 +10,10 @@ use super::types::IdOrName;
 /// plane, in-plane secondary direction, and projected origin) and mapping it rigidly (`det = +1`)
 /// onto the model origin frame or an explicit target frame.
 ///
+/// Or give `pairs` instead of `plane`, `direction` and `origin`: points of the scan and the points
+/// of a fixed reference they belong on. The scan then moves rigidly (scale one, never mirrored) so
+/// that the sum of the squared distances over all pairs is least (#14354).
+///
 /// Pass `preview: true` to compute the fit residuals, source/target frames, and rigid transform
 /// without modifying the document.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -30,22 +34,31 @@ pub struct ScanAlignParams {
     /// One or more occurrence paths `[[ids...], ...]` (1..64 paths).
     #[serde(default)]
     pub paths: Option<Vec<Vec<u64>>>,
-    /// Primary plane on the scan:
+    /// Matching points, instead of `plane`, `direction` and `origin`: three to 1,000 pairs that are
+    /// not on one line. Every pair counts the same and none is left out. A small distance shows
+    /// that the pairs agree with each other, not that they are the right places.
+    #[serde(default)]
+    pub pairs: Option<Vec<ScanPairParam>>,
+    /// Primary plane on the scan (needed without `pairs`):
     /// - `{"points": [[x,y,z], ...]}` (at least 3 noncollinear sample points for least-squares fit),
     /// - a plane name (`"XY"`, `"XZ"`, `"YZ"`, or a construction plane name),
     /// - `{"origin": [x,y,z], "normal": [x,y,z]}`, or
     /// - `{"face": [x,y,z]}` (a point on a planar face).
-    pub plane: Value,
-    /// Secondary direction (projected into the primary plane):
+    #[serde(default)]
+    pub plane: Option<Value>,
+    /// Secondary direction (projected into the primary plane; needed without `pairs`):
     /// - `{"from": [x,y,z], "to": [x,y,z]}` (two distinct points),
     /// - `{"vector": [x,y,z]}` (explicit non-zero vector),
     /// - `{"edge": [x,y,z]}` (a point on a straight model edge; curved edges are rejected), or
     /// - an axis name (`"X"`, `"Y"`, `"Z"`, `"-X"`, `"-Y"`, `"-Z"`, or a construction axis name).
-    pub direction: Value,
+    #[serde(default)]
+    pub direction: Option<Value>,
     /// Explicit source frame origin `[x, y, z]` (or `"origin"` for `[0, 0, 0]`), or
     /// `{"points": [[x,y,z], ...]}` for the average of several points (points spread evenly
     /// round a hole or a ring give its middle), projected orthogonally onto the primary plane.
-    pub origin: Value,
+    /// Needed without `pairs`.
+    #[serde(default)]
+    pub origin: Option<Value>,
     /// Target frame to align onto. Default: world origin frame (`XY` plane, `+X` direction,
     /// `[0, 0, 0]` origin). Accepts `"world"`, `"XY"|"XZ"|"YZ"`, a construction plane name, or
     /// `{"origin": [x,y,z], "x_axis": [x,y,z], "z_axis": [x,y,z]}`.
@@ -57,7 +70,8 @@ pub struct ScanAlignParams {
     /// Reverse the projected in-plane direction (`X`) while keeping a right-handed frame (`det = +1`).
     #[serde(default)]
     pub flip_direction: Option<bool>,
-    /// Planarity and degeneracy tolerance in mm. Default: `1e-6`.
+    /// Planarity and degeneracy tolerance in mm. Default: `1e-6`. With `pairs`: how far a pair may
+    /// stay apart before `within_tolerance` is false. Default then: `0.1`.
     #[serde(default)]
     pub tolerance: Option<f64>,
     /// `true` computes fit statistics and placement without changing the document. Default: `false`.
@@ -70,6 +84,31 @@ pub struct ScanAlignParams {
     /// For occurrence targets: allow aligning grounded occurrences. Default: `false`.
     #[serde(default)]
     pub move_grounded: Option<bool>,
+}
+
+/// A point of the scan and the point of the fixed reference it belongs on.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ScanPairParam {
+    /// The point on the scan, where it is now: `[x, y, z]` in mm.
+    pub scan: [f64; 3],
+    /// The same place on the reference, which stays where it is: `[x, y, z]` in mm.
+    pub fixed: [f64; 3],
+}
+
+/// How well one pair of points fits after an alignment by `pairs`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScanPairInfo {
+    /// Distance between its two points after the alignment, in mm.
+    pub distance_mm: f64,
+    /// Root-mean-square distance of the other pairs when they are aligned without this one, in mm.
+    /// A value far below `rms_mm` points at this pair. Absent when the others can't be aligned
+    /// alone, as with three pairs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rms_without_mm: Option<f64>,
+    /// Distance between this pair's own points in that alignment, in mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_without_mm: Option<f64>,
 }
 
 /// Primary plane fit and unsigned residual statistics (in mm).
@@ -138,14 +177,43 @@ pub struct ScanAlignResult {
     /// For occurrence targets: whether the move was left pending (`capture: false`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<bool>,
-    /// Primary plane fit and unsigned residuals in mm.
-    pub plane: ScanPlaneFitInfo,
-    /// Raw and projected source origin in mm.
-    pub origin: ScanOriginInfo,
-    /// Resolved right-handed source frame.
-    pub source_frame: ScanFrameInfo,
-    /// Resolved right-handed target frame.
-    pub target_frame: ScanFrameInfo,
+    /// Primary plane fit and unsigned residuals in mm. Absent with `pairs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<ScanPlaneFitInfo>,
+    /// Raw and projected source origin in mm. Absent with `pairs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ScanOriginInfo>,
+    /// Resolved right-handed source frame. Absent with `pairs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_frame: Option<ScanFrameInfo>,
+    /// Resolved right-handed target frame. Absent with `pairs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_frame: Option<ScanFrameInfo>,
+    /// With `pairs`: each pair's distances, in the order given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<ScanPairInfo>,
+    /// With `pairs`: root-mean-square of the pairs' distances, in mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rms_mm: Option<f64>,
+    /// With `pairs`: the largest of the pairs' distances, in mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_mm: Option<f64>,
+    /// With `pairs`: the tolerance `max_mm` was held against, in mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tolerance_mm: Option<f64>,
+    /// With `pairs`: how far the scan turns, in degrees (its shift is in `world_transform`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_deg: Option<f64>,
+    /// With `pairs`: whether `max_mm` is within the tolerance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub within_tolerance: Option<bool>,
+    /// With `pairs`: the numbers of the pairs worth checking, counted from 1. Without such a pair
+    /// the others fit at least twice as well. They are still part of the alignment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<Vec<usize>>,
+    /// With `pairs`: what the distances can't tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// World-space proper rigid delta (column-major 4×4 `m[col][row]`, matching `solidcraft_doc::Mat`).
     pub world_transform: [[f64; 4]; 4],
     /// World-space proper rigid delta as 16 row-major numbers.
