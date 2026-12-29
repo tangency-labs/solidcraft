@@ -7725,6 +7725,52 @@ fn offset_face_moves_one_flank_a_second_time() {
     assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
 }
 
+/// One flank of an M8x1.25 rod 3.378 long moves in by 0.0478. The Thread feature fits its helices, up to
+/// 6e-4 off; once a flank has moved, the other flank's edges on the root and on the crest are true helices
+/// too, within the part's tolerance of 1e-5. Here that flank ends at an eighth of a turn, on a knot of its
+/// surface.
+///
+/// On a true helix every point has the same `z - P a / (2 pi)`, `a` being its angle, but for whole pitches.
+#[test]
+fn offset_face_beside_a_moved_flank_leaves_exact_helices() {
+    for picked in 0..2 {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 3.378, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 1.689], "designation": "M8x1.25", "modeled": true}));
+        let flanks: Vec<String> = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let names = solidcraft_doc::naming::face_names(rod);
+            let faces = rod.body.record().faces.iter().zip(names.iter());
+            faces.filter(|(f, _)| matches!(f.surface, Surface::Sweep { .. })).map(|(_, n)| n.clone()).collect()
+        };
+        assert_eq!(flanks.len(), 2, "{flanks:?}");
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [flanks[picked]], "distance": -0.0478}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Rod"}));
+        let mut leads: Vec<(f64, f64)> = Vec::new();
+        for e in edges["edges"].as_array().unwrap() {
+            if !e["name"].as_str().unwrap().split('|').any(|n| n == flanks[1 - picked]) {
+                continue;
+            }
+            let points = ["start", "mid", "end"].map(|at| [0, 1, 2].map(|i| e[at][i].as_f64().unwrap()));
+            let radii = points.map(|[x, y, _]| x.hypot(y));
+            if radii.iter().any(|r| (r - radii[0]).abs() > 1e-6) {
+                continue; // along a flat end
+            }
+            for ([x, y, z], r) in points.into_iter().zip(radii) {
+                leads.push((r, (z - 1.25 * y.atan2(x) / std::f64::consts::TAU).rem_euclid(1.25)));
+            }
+        }
+        let lands: std::collections::BTreeSet<i64> = leads.iter().map(|(r, _)| (r * 1e4).round() as i64).collect();
+        assert_eq!(lands.len(), 2, "the root and the crest: {leads:?}");
+        for (r, lead) in &leads {
+            let (_, first) = leads.iter().find(|(of, _)| (of - r).abs() < 1e-4).unwrap();
+            let off = (lead - first + 0.625).rem_euclid(1.25) - 0.625;
+            assert!(off.abs() < 2e-5, "picked {picked}: {off} off at radius {r}");
+        }
+    }
+}
+
 /// #16875: a pattern that repeats an Offset Face moves the copied faces as Offset Face does, and
 /// says so in the same way when a copy's flank is moved approximately. An M10 rod threaded along
 /// Z is copied as a body by a first pattern. An Offset Face moves the rod's first flank exactly,

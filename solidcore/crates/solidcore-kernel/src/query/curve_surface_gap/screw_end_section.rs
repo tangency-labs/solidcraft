@@ -297,8 +297,12 @@ impl Meeting<'_> {
             };
             for &q in q_knots {
                 if (qa < q && q < qb) || (qb < q && q < qa) {
-                    let Some(p) = root(&|p| self.form(p, q, false), pa, pb)? else {
-                        return Ok(None);
+                    let p = match root(&|p| self.form(p, q, false), pa, pb)? {
+                        Some(p) => p,
+                        // (the knot line runs through one of the two points, to a rounding)
+                        None if (q - qa).abs() <= 1e-12 * (1.0 + q.abs()) => pa,
+                        None if (q - qb).abs() <= 1e-12 * (1.0 + q.abs()) => pb,
+                        None => return Ok(None),
                     };
                     stations.push((p, q));
                 }
