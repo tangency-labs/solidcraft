@@ -705,7 +705,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let shown = if built.len() == outputs.len() { built } else { outputs.clone() };
         // Each copy is named after the body as shown, numbered: `Aa` → `Aa (2)`, `Aa (2)` → `Aa (2)(2)`.
         // A slot left empty (a joint plate's far plate, not built) names no body: it stays empty.
-        let copied_names: Vec<_> = shown
+        let mut copied_names: Vec<_> = shown
             .iter()
             .map(|shown| {
                 if shown.trim().is_empty() {
@@ -719,6 +719,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         let held = held_planes(s, &f, (frame, &m), translate, (&sketches, &bodies), &renames);
         let mut dropped = Vec::new();
+        if f.body_names.is_empty() && matches!(f.kind, FeatureKind::FrameMember { .. }) {
+            // Each tube's name in its own place, past the pieces a tube left whole at a crossing doesn't make.
+            let left_out = s.model.result(f.id).map(|r| r.state.pattern_left_out(f.id).to_vec()).unwrap_or_default();
+            for slot in left_out {
+                if slot < copied_names.len() {
+                    copied_names.insert(slot, String::new());
+                }
+            }
+        }
         let body_moved = |name: &str| picked_on.get(name).copied();
         let doc = s.doc_mut();
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {

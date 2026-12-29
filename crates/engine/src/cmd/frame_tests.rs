@@ -2587,6 +2587,33 @@ fn a_pasted_frame_keeps_its_names_when_a_split_tube_becomes_whole() {
     assert_eq!((left.len(), c(&left)), (2, c(&before)), "{left:?}");
 }
 
+/// #42600: each pasted tube is named after the one it copies where a tube passes a crossing whole, and so is a copy's copy.
+#[test]
+fn a_pasted_frame_names_its_tubes_after_their_own_past_a_crossing_left_whole() {
+    for whole in ["a", "b"] {
+        let mut s = Session::default();
+        crossing_and_one_apart(&mut s);
+        let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+        let names = json!({"a": "Ta", "b": "Tb", "c": "Tc"});
+        let rest: Vec<&str> = ["a", "b", "c"].into_iter().filter(|l| *l != whole).collect();
+        let groups = json!([{"lines": [whole], "offset": [0, 60]}, {"lines": rest}]);
+        let params = json!({"sketch": "F", "profile": profile, "corner": "auto", "names": names, "groups": groups});
+        let mut fid = run(&mut s, "frame.member", params)["feature"].clone();
+        let source = feature_boxes(&mut s, fid.as_u64().unwrap());
+        assert_eq!(source.keys().collect::<Vec<_>>(), ["Ta", "Tb", "Tc"]);
+        for _ in 0..2 {
+            run(&mut s, "timeline.copy", json!({"features": [fid]}));
+            fid = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].clone();
+            let copy = feature_boxes(&mut s, fid.as_u64().unwrap());
+            assert_eq!(copy.len(), 3, "{copy:?}");
+            for (name, bb) in &copy {
+                let from = source.get(name.get(..2).unwrap()).unwrap();
+                assert!(near3(from.0, bb.0) && near3(from.1, bb.1), "{whole} whole: {name} is not its copy: {copy:#?}");
+            }
+        }
+    }
+}
+
 /// A removed pair's id is never given again: not by an Edit Feature that names a lower
 /// `next_pair`, not by a new Frame Member that names ids, and `timeline.edit` can't lower it.
 #[test]
@@ -3004,6 +3031,359 @@ fn a_crossing_cuts_a_tube_where_the_offset_tube_is() {
     for corner in ["auto", "butt"] {
         let (tubes, over) = offset_corner(corner, 40.0, [25.0, 0.0], &[a, ("b", [10.0, -200.0], [10.0, 200.0])]);
         assert!(tubes.len() == 2 && over.abs() < 1e-3, "{corner}: {tubes:?}, overlap {over}");
+    }
+}
+
+/// An end reaches an offset tube only where that one is, however short or slanted its own tube is, and past the tube on
+/// the other side of it. Lengths of wall per line, in order; the offset tube lies on the far side of the others' ends.
+#[test]
+fn an_end_reaches_the_offset_tube_where_that_one_is() {
+    let a = ("a", [0.0, 0.0], [600.0, 0.0]);
+    let up = ("b", [300.0, 0.0], [300.0, 200.0]);
+    let down = ("c", [300.0, 0.0], [300.0, -300.0]);
+    type Case<'a> = (&'a str, f64, Vec<(&'a str, [f64; 2], [f64; 2])>, Vec<f64>);
+    let cases: [Case; 10] = [
+        ("past the end of the offset tube", -100.0, vec![a, ("c", [230.0, 200.0], [30.0, 0.0])], vec![600.0, 282.8]),
+        ("partly past its end", -100.0, vec![a, ("b", [10.0, 0.0], [10.0, 200.0])], vec![600.0, 280.0]),
+        ("short and slanted", -100.0, vec![a, ("b", [300.0, 0.0], [351.9615, 30.0])], vec![600.0, 220.0]),
+        ("long and slanted", -100.0, vec![a, ("b", [300.0, 0.0], [646.4102, 200.0])], vec![600.0, 560.0]),
+        ("a post on each side", -60.0, vec![a, up, down], vec![600.0, 240.0, 220.0]),
+        ("the other side first", -60.0, vec![a, down, up], vec![600.0, 240.0, 220.0]),
+        ("the long post on the near side", -60.0, vec![a, ("b", [300.0, 0.0], [300.0, 400.0]), down], vec![600.0, 440.0, 220.0]),
+        ("offset the other way", 60.0, vec![a, up, down], vec![600.0, 340.0, 120.0]),
+        ("a slanted post on the near side", -10.0, vec![a, ("b", [300.0, 0.0], [17.1573, 282.8427]), down], vec![600.0, 385.8579, 270.0]),
+        ("a post on each side, no offset", 0.0, vec![a, up, down], vec![600.0, 280.0, 180.0]),
+    ];
+    let mut wrong = Vec::new();
+    for (name, off, lines, lengths) in &cases {
+        for corner in ["auto", "butt"] {
+            let (tubes, over) = offset_corner(corner, 40.0, [*off, 0.0], lines);
+            let mut got: Vec<f64> = tubes.iter().map(|t| t.2 / 444.0).collect();
+            got.sort_by(|p, q| q.total_cmp(p));
+            if got.len() != lengths.len() || got.iter().zip(lengths).any(|(g, l)| (g - l).abs() > 0.1) || over.abs() > 1e-3 {
+                wrong.push(format!("{name} {corner}: {got:?}, not {lengths:?}, overlap {over}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Two posts at an offset tube: each stops at that tube where it meets it, and at the other post where that one passes
+/// the tube by. `reach`: how far down the upper post comes; none: only that they don't overlap.
+#[test]
+fn two_posts_at_an_offset_tube_never_overlap() {
+    let up = ("b", [300.0, 0.0], [300.0, 200.0]);
+    let down = ("c", [300.0, 0.0], [300.0, -300.0]);
+    let rail = |to: f64| ("a", [0.0, 0.0], [to, 0.0]);
+    type Case<'a> = (&'a str, [f64; 2], Vec<(&'a str, [f64; 2], [f64; 2])>, Option<f64>);
+    let cases: [Case; 6] = [
+        ("a shallow brace above the tube", [-100.0, 0.0], vec![rail(600.0), up, ("c", [300.0, 0.0], [700.0, -50.0])], None),
+        ("a brace past the tube's end", [-60.0, 0.0], vec![rail(310.0), up, ("c", [300.0, 0.0], [700.0, -100.0])], None),
+        ("the tube ends there", [-60.0, 0.0], vec![rail(300.0), up, down], Some(-40.0)),
+        ("offset both ways", [-60.0, 10.0], vec![rail(600.0), up, down], Some(-40.0)),
+        ("a longer post beside it", [-60.0, 0.0], vec![rail(600.0), up, down, ("d", [300.0, 0.0], [500.0, 200.0])], Some(8.2843)),
+        ("two below", [-60.0, 0.0], vec![rail(600.0), up, down, ("d", [300.0, 0.0], [500.0, -200.0])], Some(-40.0)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, off, lines, reach) in &cases {
+        for corner in ["auto", "butt"] {
+            let (tubes, over) = offset_corner(corner, 40.0, *off, lines);
+            let low = tubes.iter().filter(|t| (t.1[1] - 200.0).abs() < 0.1 && (t.1[0] - 320.0).abs() < 0.1).map(|t| t.0[1]).next();
+            if tubes.len() != lines.len() || over.abs() > 1e-3 || reach.is_some_and(|r| low.is_none_or(|l| (l - r).abs() > 0.1)) {
+                wrong.push(format!("{name} {corner}: down to {low:?}, not {reach:?}, overlap {over}, {tubes:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Crowded points at an offset tube: every tube is built, none overlaps another, and each is as long as given.
+#[test]
+fn crowded_points_at_an_offset_tube_stay_built_and_apart() {
+    type Line<'a> = (&'a str, [f64; 2], [f64; 2], [f64; 2]);
+    let none = [0.0, 0.0];
+    let at = [300.0, 0.0];
+    let rail = |off: [f64; 2]| ("a", none, [600.0, 0.0], off);
+    let stub: Vec<Line> = vec![
+        ("p0", none, [-150.0, 259.808], none),
+        ("p1", none, [-60.0, 0.0], none),
+        ("p2", none, [-212.132, -212.132], [-100.0, 0.0]),
+        ("p3", none, [0.0, 300.0], [-60.0, 0.0]),
+    ];
+    let inside: Vec<Line> =
+        vec![rail([100.0, 0.0]), ("p0", at, [300.0, -150.0], none), ("p1", at, [300.0, 300.0], none), ("p2", at, [414.907, 96.418], none)];
+    let short: Vec<Line> = vec![("a", none, at, none), ("p0", at, [300.0, -60.0], [-25.0, 0.0]), ("p1", at, [512.132, 212.132], [8.0, 0.0])];
+    let three: Vec<Line> = vec![
+        rail([100.0, 10.0]),
+        ("p0", at, [225.0, -129.904], none),
+        ("p1", at, [270.0, 51.962], [-25.0, 0.0]),
+        ("p2", at, [181.843, 92.406], none),
+    ];
+    let past: Vec<Line> = vec![("a", none, at, none), ("p0", at, [375.0, 129.904], [100.0, 0.0]), ("p2", at, [181.365, -91.792], [60.0, 0.0])];
+    let on_a_rail: Vec<Line> =
+        vec![("c", [0.0, -500.0], [0.0, 500.0], [100.0, 0.0]), ("k", none, [400.0, 0.0], [-100.0, 0.0]), ("b", [50.0, 0.0], [450.0, 400.0], none)];
+    let pair: Vec<Line> = vec![("a", none, at, none), ("p0", at, [300.0, -60.0], [-25.0, 0.0])];
+    let in_line: Vec<Line> = vec![
+        ("p0", none, [-299.346, -19.799], [-25.0, 0.0]),
+        ("p1", none, [59.973, -1.802], none),
+        ("p2", none, [-233.485, 188.374], none),
+        ("p3", none, [117.673, 275.958], none),
+    ];
+    let slanted: Vec<Line> = vec![("a", [-1500.0, 0.0], [1500.0, 0.0], none), ("b", at, [351.962, 30.0], [100.0, 0.0])];
+    // Each with the corner types to try and the length of wall of one tube.
+    let cases: [(&str, &[&str], Vec<Line>, Option<(&str, f64)>); 9] = [
+        ("a short slanted post, itself offset", &["auto", "butt"], slanted, Some(("b", 193.2))),
+        ("a stub all but in line with an offset tube", &["auto"], in_line, None),
+        ("a short offset post", &["auto", "butt"], pair, Some(("p0", 40.0))),
+        ("a stub between offset tubes", &["auto"], stub, Some(("p1", 60.0))),
+        ("an end inside the offset tube", &["mitre"], inside, None),
+        ("a short post beside a corner", &["auto", "butt"], short, Some(("p0", 40.0))),
+        ("three posts", &["butt"], three, None),
+        ("a post offset past the rail", &["auto"], past, Some(("p0", 184.64))),
+        ("a rail built on to another", &["auto", "butt"], on_a_rail, Some(("b", 678.82))),
+    ];
+    let mut wrong = Vec::new();
+    for (name, corners, lines, length) in &cases {
+        for corner in *corners {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+            for (id, a, b, _) in lines {
+                run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let groups: Vec<Value> = lines.iter().map(|(id, _, _, off)| json!({"lines": [id], "offset": off})).collect();
+            let names: serde_json::Map<String, Value> = lines.iter().map(|(id, ..)| ((*id).to_string(), json!(id))).collect();
+            let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0});
+            let frame = json!({"sketch": "F", "profile": profile, "corner": corner, "groups": groups, "names": names});
+            if let Err(e) = s.execute("frame.member", &frame) {
+                wrong.push(format!("{name} {corner}: {e}"));
+                continue;
+            }
+            let over = overlap_all(&mut s);
+            if over.abs() > 1e-3 {
+                wrong.push(format!("{name} {corner}: overlap {over}"));
+            }
+            if let Some((id, length)) = length {
+                let got = bodies(&mut s).iter().find(|t| t.0 == *id).map(|t| t.1 / 444.0);
+                if got.is_none_or(|g| (g - length).abs() > 0.1) {
+                    wrong.push(format!("{name} {corner}: {id} is {got:?} long, not {length}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where a tube cut as another leaves it can't be made, or would overlap a third, the point is fitted as it was before.
+#[test]
+fn a_point_its_cut_tubes_spoil_is_built_all_the_same() {
+    let at = [300.0, 0.0];
+    let corner = [400.0, 0.0];
+    let cases = json!([
+        [
+            "offset by the tube's size",
+            "auto",
+            50,
+            50,
+            0,
+            [
+                ["a", [0, 0], corner, [-50, 0]],
+                ["p0", corner, [746.41, 200], [0, 0]],
+                ["p1", corner, [117.157, 282.843], [0, 0]],
+                ["p2", corner, [600, 346.41], [0, 0]]
+            ]
+        ],
+        [
+            "a weld gap",
+            "mitre",
+            40,
+            40,
+            3,
+            [
+                ["a", [0, 0], [600, 0], [-8, 0]],
+                ["p0", at, [150, -259.808], [-60, 0]],
+                ["p1", at, [193.934, 106.066], [0, 0]],
+                ["p3", at, [300, 60], [0, 0]]
+            ]
+        ],
+        [
+            "a weld gap, offset both ways",
+            "mitre",
+            50,
+            30,
+            3,
+            [
+                ["a", [0, 0], [600, 0], [60, 25]],
+                ["p0", at, [512.132, 212.132], [0, 0]],
+                ["p2", at, [300, 150], [0, 0]],
+                ["p3", at, [377.94, -128.161], [0, 0]]
+            ]
+        ],
+    ]);
+    for case in cases.as_array().unwrap() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        let lines = case[5].as_array().unwrap();
+        for l in lines {
+            run(&mut s, "sketch.line", json!({"points": [l[1], l[2]], "ids": [l[0]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let groups: Vec<Value> = lines.iter().map(|l| json!({"lines": [l[0]], "offset": l[3]})).collect();
+        let profile = json!({"kind": "rect_tube", "width": case[2], "height": case[3], "wall": 3, "outer_radius": 0});
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": profile, "corner": case[1], "gap": case[4], "groups": groups}));
+        assert_eq!(bodies(&mut s).len(), 4, "{}", case[0]);
+        let over = overlap_all(&mut s);
+        assert!(over.abs() < 1e-3, "{}: overlap {over}", case[0]);
+        if case[1] == "auto" {
+            // A later frame fitted to it meets the same corner.
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "G"}));
+            run(&mut s, "sketch.line", json!({"points": [corner, [400, -300]], "ids": ["b"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let profile = json!({"kind": "rect_tube", "width": 25, "height": 25, "wall": 3, "outer_radius": 0});
+            run(&mut s, "frame.member", json!({"sketch": "G", "profile": profile, "corner": "auto", "fit_ends": true, "names": {"b": "b"}}));
+            let over = overlap_all(&mut s);
+            assert!(over.abs() < 1e-3, "a later frame: overlap {over}");
+        }
+    }
+}
+
+/// A later frame's tube running into an offset tube at the very corner of one that stops there ends at it, or says why
+/// not: it never runs on through it.
+#[test]
+fn a_later_tube_never_runs_through_an_offset_tube() {
+    let mut s = Session::default();
+    let square = json!({"kind": "rect_tube", "width": 60, "height": 60, "wall": 3, "outer_radius": 0});
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+    for (id, a, b) in [
+        ("a", [0.0, 0.0], [400.0, 0.0]),
+        ("p0", [400.0, 0.0], [746.41, 200.0]),
+        ("p1", [400.0, 0.0], [117.157, 282.843]),
+        ("p2", [400.0, 0.0], [600.0, 346.41]),
+    ] {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let groups = json!([{"lines": ["a"], "offset": [-60, 0]}, {"lines": ["p0", "p1", "p2"]}]);
+    run(&mut s, "frame.member", json!({"sketch": "F", "profile": square, "corner": "auto", "groups": groups}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "G"}));
+    run(&mut s, "sketch.line", json!({"points": [[430, 0], [217.868, -212.132]], "ids": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "G", "profile": square, "corner": "auto", "fit_ends": true}));
+    let over = overlap_all(&mut s);
+    assert!(over.abs() < 1e-3, "overlap {over}");
+}
+
+/// Where a rail offset both ways leaves a strip of each post beside it, the strips keep the weld gap between them.
+#[test]
+fn two_posts_beside_an_offset_tube_keep_the_weld_gap() {
+    for corner in ["auto", "butt"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        for (id, a, b) in [("a", [0, 0], [600, 0]), ("b", [300, 0], [300, 200]), ("c", [300, 0], [300, -300])] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let groups = json!([{"lines": ["a"], "offset": [-60, 10]}, {"lines": ["b", "c"]}]);
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": square_of(40.0), "corner": corner, "gap": 3, "groups": groups}));
+        let tubes = bodies(&mut s);
+        let b = tubes.iter().find(|t| (t.3[1] - 200.0).abs() < 1e-3).unwrap();
+        let c = tubes.iter().find(|t| (t.2[1] + 300.0).abs() < 1e-3).unwrap();
+        assert!((b.2[1] - c.3[1] - 3.0).abs() < 1e-3, "{corner}: {tubes:?}");
+    }
+}
+
+/// A tube's end cut by another keeps the name of its cut face as a tube they both meet is moved off its line.
+#[test]
+fn a_cut_face_keeps_its_name_as_the_tube_beside_it_is_offset() {
+    let name = |offset: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        for (id, a, b) in [("a", [0, 0], [600, 0]), ("b", [300, 0], [300, 200]), ("c", [300, 0], [300, -300]), ("d", [300, 0], [500, 200])] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let groups = json!([{"lines": ["a"], "offset": [offset, 0]}, {"lines": ["b", "c", "d"]}]);
+        let names = json!({"a": "A", "b": "B", "c": "C", "d": "D"});
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": square_of(40.0), "corner": "auto", "names": names, "groups": groups}));
+        // b's end lies on d's upper side; its walls' names only mention that face, after a `#`.
+        let state = s.model.state();
+        let b = state.body("B").unwrap();
+        let on = solidcraft_doc::naming::face_names(b);
+        let mut fitted: Vec<String> = on.iter().filter(|n| n.split('#').next().is_some_and(|n| n.contains("corner_start:d:"))).cloned().collect();
+        fitted.sort();
+        fitted
+    };
+    let names = name(0.0);
+    assert!(!names.is_empty());
+    for offset in [-60.0, -80.0] {
+        assert_eq!(name(offset), names, "offset {offset}");
+    }
+}
+
+/// Removing a tube from a pasted frame keeps the names of a tube cut in three by one other, two of its pieces having
+/// one id.
+#[test]
+fn a_pasted_tube_cut_in_three_by_one_other_keeps_its_names() {
+    let mut s = Session::default();
+    let at = [
+        ("R0", [0.0, 0.0, 0.0]),
+        ("R1", [600.0, 0.0, 0.0]),
+        ("B0", [300.0, 15.0, -100.0]),
+        ("B1", [300.0, 15.0, 100.0]),
+        ("C0", [450.0, 60.0, -100.0]),
+        ("C1", [450.0, 60.0, 100.0]),
+    ];
+    points(&mut s, &at);
+    let beam = json!({"kind": "i_beam", "height": 100, "width": 50, "web": 6, "flange": 8, "root_radius": 0});
+    run(&mut s, "frame.member", json!({"pairs": [pair("R0", "R1")], "profile": beam, "body_name": "Rail"}));
+    let braces =
+        json!({"pairs": [pair("B0", "B1"), pair("C0", "C1")], "profile": square_of(10.0), "corner": "auto", "fit_ends": true, "body_name": "B"});
+    let fid = run(&mut s, "frame.member", braces)["feature"].clone();
+    run(&mut s, "timeline.copy", json!({"features": [fid]}));
+    run(&mut s, "timeline.delete", json!({"feature": fid}));
+    let copy = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+    let before = feature_boxes(&mut s, copy);
+    assert_eq!(before.len(), 4, "{before:?}");
+    remove(&mut s, json!([{"feature": copy, "line": "pair2"}]));
+    let after = feature_boxes(&mut s, copy);
+    assert_eq!(after.len(), 3, "{after:?}");
+    for (name, bb) in &after {
+        assert!(before.get(name).is_some_and(|b| near3(b.0, bb.0) && near3(b.1, bb.1)), "{name} was renamed: {before:#?} → {after:#?}");
+    }
+}
+
+/// A pasted frame knows each of its tubes where several cross, the tube that cuts one being another than its lines say:
+/// removing any one leaves the others their names, but for the pieces of a tube that is whole again.
+#[test]
+fn a_pasted_frame_with_several_crossings_keeps_its_names() {
+    for gone in ["a", "c"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        for (id, a, b) in [
+            ("a", [0, 0], [600, 0]),
+            ("b", [300, -200], [300, 200]),
+            ("c", [800, 0], [800, 300]),
+            ("d", [100, -200], [500, 200]),
+            ("e", [900, 0], [900, 250]),
+        ] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let profile = json!({"kind": "rect_tube", "width": 40, "height": 60, "wall": 3});
+        let fid = run(&mut s, "frame.member", json!({"sketch": "F", "profile": profile, "corner": "auto", "turns": {"a": 90}}))["feature"].clone();
+        run(&mut s, "timeline.copy", json!({"features": [fid]}));
+        let copy = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+        let before = feature_boxes(&mut s, copy);
+        assert_eq!(before.len(), 6, "{before:?}");
+        remove(&mut s, json!([{"feature": copy, "line": gone}]));
+        let after = feature_boxes(&mut s, copy);
+        assert_eq!(after.len(), 5, "{after:?}");
+        for (name, bb) in &after {
+            assert!(
+                before.get(name).is_some_and(|b| near3(b.0, bb.0) && near3(b.1, bb.1)),
+                "without {gone}, {name} moved or was renamed: {before:#?} → {after:#?}"
+            );
+        }
     }
 }
 
