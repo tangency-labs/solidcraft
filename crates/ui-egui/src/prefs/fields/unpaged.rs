@@ -119,6 +119,10 @@ macro_rules! unpaged_preferences {
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
             #[serde(default)]
             navigator_texture_migrated: bool = true;
+            /// The user's own finishes, in their order: the Finish list of every design offers them first
+            /// (#36066, [`crate::finish_field`]). Edited in that list; no page reset discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            own_finishes: Vec<String> = Vec::new();
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.

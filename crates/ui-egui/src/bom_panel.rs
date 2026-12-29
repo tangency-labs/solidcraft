@@ -251,8 +251,12 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
     if row.is_some() || d.error.is_some() {
         ui.separator();
         let max = ui.available_height().clamp(1.0, EDITOR_MAX_HEIGHT);
-        let scroll =
-            egui::ScrollArea::vertical().id_salt("editor").min_scrolled_height(0.0).max_height(max).show(ui, |ui| details(ui, d, row.is_some()));
+        let own_finishes = &mut app.preferences.own_finishes;
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("editor")
+            .min_scrolled_height(0.0)
+            .max_height(max)
+            .show(ui, |ui| details(ui, d, own_finishes, row.is_some()));
         editor_extent = scroll.content_size.y.min(EDITOR_MAX_HEIGHT) + 2.0 * ui.spacing().item_spacing.y;
     }
 
@@ -474,14 +478,14 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     });
 }
 
-fn details(ui: &mut egui::Ui, d: &mut BomPanel, selected: bool) {
+fn details(ui: &mut egui::Ui, d: &mut BomPanel, own_finishes: &mut Vec<String>, selected: bool) {
     if selected {
         for (key, field) in edit_keys().zip(d.fields.iter_mut()) {
             let label = field_label(key);
             let name = ui.label(label);
             if key == FINISH {
                 // The pick list sits beside the text, which keeps what is typed as it is.
-                crate::finish_field::editor(ui, "bom_panel", field, ui_kit::text_field);
+                crate::finish_field::editor(ui, "bom_panel", field, own_finishes, ui_kit::text_field);
                 continue;
             }
             let response = crate::ui_kit::cell_editor(ui, ui.make_persistent_id(key), field, label, false).labelled_by(name.id);
