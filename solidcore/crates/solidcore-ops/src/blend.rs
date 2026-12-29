@@ -9005,7 +9005,9 @@ fn native_places(
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Option<Vec<usize>>> {
-    with_body("blend_in_turns", body, |_, b| {
+    // (a read: it must not count as a change, which would drop the result of a later try, see
+    // [`crate::body::expecting_unchanged`])
+    read_body("blend_in_turns", body, |_, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let native = b.edge_list();
         let places: Option<Vec<usize>> = edges

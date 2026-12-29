@@ -764,8 +764,17 @@ pub(super) fn separate_square_runs(
     edges: &[usize],
     size: f64,
 ) -> Result<Option<Vec<usize>>> {
-    with_body("separate_square_runs", body, |k, b| {
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+    // on a copy: opened to change, the body itself would count as changed, and the result of a later
+    // try of this blend would not be kept ([`crate::body::expecting_unchanged`])
+    let (copy, mapped) = match order {
+        Some(o) => {
+            let (copy, mapped, _) = body.copy_counted_with_order(o)?;
+            (copy, Some(mapped))
+        }
+        None => (body.copy()?, None),
+    };
+    with_body("separate_square_runs", &copy, |k, b| {
+        let edge_order = mapped.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let mut picked = Vec::with_capacity(edges.len());
         for &i in edges {
             match edge_order.get(i) {
