@@ -178,7 +178,7 @@ pub(crate) fn navigating(ctx: &egui::Context, editor: egui::Id) -> bool {
     visible_popup(ctx, editor).is_some_and(|p| p.word.ends_with('.'))
 }
 
-#[cfg(test)]
+/// Whether the suggestions of `editor` are open.
 pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
     visible_popup(ctx, editor).is_some()
 }
