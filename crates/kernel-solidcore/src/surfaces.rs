@@ -3438,7 +3438,8 @@ fn unless_stopped(e: KernelError) -> Result<OffsetKeptApart> {
 
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in
 /// the face's plane by `distance`, their neighbours lengthened to meet them. Parallel neighbours
-/// moved different distances are joined across their moved ends. The result's history is over
+/// moved different distances are joined across their moved ends. Refused where the outline would then
+/// cross or touch itself. The result's history is over
 /// `[body]`: the face is the body's face rebuilt, each moved edge the one it was moved from,
 /// with no source edge for a new join.
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
@@ -3482,6 +3483,13 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         sources.push(Some(i));
     }
     let count = parts.vertices.len();
+    // A moved side can reach another part of the outline. One that met itself before is left as it is.
+    let meets = |outline: &[Vec3]| cad_geom::simple_region::outline_meets_itself(outline, n, r.tolerance);
+    let before: Vec<Vec3> = lines.iter().map(|([a, _], _)| *a).collect();
+    let after: Vec<Vec3> = parts.vertices.iter().map(|v| v3(v.point)).collect();
+    if meets(&after) && !meets(&before) {
+        return Err(invalid("the extended side would run into another side of the surface: use a smaller distance"));
+    }
     for i in 0..count {
         let (Some(a), Some(z)) = (parts.vertices.get(i), parts.vertices.get((i + 1) % count)) else { continue };
         let curve = b::Curve::Line { start: a.point, end: z.point };
@@ -11100,6 +11108,55 @@ mod tests {
                     assert_eq!(joins, outline.len() - 5, "{label}");
                 }
             }
+        }
+    }
+
+    /// Whole sides, none split. The upper wall of a slot 15 long and 2 wide moves towards the lower
+    /// one and fills 15 d of it, until it reaches it. A side that leaves its neighbour's line by 0.01
+    /// in 10 meets that line 1000 d back from their corner: 10 - 1000 d is past the sheet's other
+    /// end from d = 0.01 on. Up to there the piece added is a trapezium of the lengths 10 and
+    /// 10 - 1000 d.
+    #[test]
+    fn extend_a_whole_side_stops_before_the_rest_of_the_outline() {
+        let slot = [[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0], [0.0, 6.0], [15.0, 6.0], [15.0, 4.0], [0.0, 4.0]];
+        let nearly = [[0.0, 0.0], [10.0, 0.0], [20.0, 0.01], [20.0, 10.0], [0.0, 10.0]];
+        let sheet = |outline: &[[f64; 2]]| {
+            let points: Vec<Vec2> = outline.iter().copied().map(Vec2::from).collect();
+            patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&points), holes: vec![] }).unwrap()
+        };
+        let (slot, nearly) = (sheet(&slot), sheet(&nearly));
+        let wall = Vec3::new(5.0, 6.0, 0.0);
+        let side = Vec3::new(5.0, 0.0, 0.0);
+        for (body, at, d, want) in [
+            (&slot, wall, 0.5, 170.0 + 7.5),
+            (&slot, wall, 1.999, 170.0 + 29.985),
+            (&nearly, side, 0.001, 199.95 + 0.0095),
+            (&nearly, side, 0.009, 199.95 + 0.0495),
+        ] {
+            let area = measure(&extend(body, &[at], d).unwrap()).unwrap().area;
+            assert!((area - want).abs() < 1e-9, "{d}: {area}, {want}");
+        }
+        for (body, at, d) in [(&slot, wall, 2.0), (&slot, wall, 3.0), (&nearly, side, 0.02), (&nearly, side, 3.0)] {
+            let refused = extend(body, &[at], d).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(refused.contains("run into another side"), "{d}: {refused}");
+        }
+    }
+
+    /// The first half of the side y = 0 stands over a slot whose far wall is y = -2, from x = 8.
+    /// Moved out by d it adds 10 d to the area of 300, until it reaches that wall.
+    #[test]
+    fn extend_a_split_side_stops_before_the_rest_of_the_outline() {
+        let outline = [[0.0, 0.0], [10.0, 0.0], [18.0, 0.0], [18.0, -2.0], [8.0, -2.0], [8.0, -10.0], [20.0, -10.0], [20.0, 10.0], [0.0, 10.0]];
+        let region = Region2 { outer: Loop2::polygon(&outline.map(Vec2::from)), holes: vec![] };
+        let sheet = patch_region(&Plane::XY, &region).unwrap();
+        let extended = |d: f64| extend(&sheet, &[Vec3::new(5.0, 0.0, 0.0)], d);
+        for d in [0.5, 1.9, 1.999] {
+            let area = measure(&extended(d).unwrap()).unwrap().area;
+            assert!((area - (300.0 + 10.0 * d)).abs() < 1e-9, "{d}: {area}");
+        }
+        for d in [2.0, 3.0, 9.0] {
+            let refused = extended(d).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(refused.contains("run into another side"), "{d}: {refused}");
         }
     }
 

@@ -6,7 +6,7 @@
 //! any other segment (a partial arc, a conic, a Bézier) answers `false`, and the caller checks
 //! the solid instead.
 
-use cad_values::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 use crate::polyline::point_segment_distance;
 use crate::prelude::*;
@@ -174,6 +174,39 @@ fn lines_apart_within(lines: &[(Vec2, Vec2)], gap: f64) -> bool {
     })
 }
 
+/// Whether the closed outline of straight edges through `points`, in one plane of unit `normal`,
+/// crosses or touches itself: two of its edges that are not consecutive come within `tol` of
+/// each other. `false` where that is not shown, as for an outline without a direction.
+#[must_use]
+pub fn outline_meets_itself(points: &[Vec3], normal: Vec3, tol: f64) -> bool {
+    let Some((&origin, rest)) = points.split_first() else {
+        return false;
+    };
+    let Some(x) = rest.iter().find_map(|p| (*p - origin).normalized()) else {
+        return false;
+    };
+    let y = normal.cross(x);
+    let flat: Vec<Vec2> = points
+        .iter()
+        .map(|p| Vec2::new((*p - origin).dot(x), (*p - origin).dot(y)))
+        .collect();
+    let lines: Vec<(Vec2, Vec2)> = flat
+        .iter()
+        .copied()
+        .zip(flat.iter().copied().cycle().skip(1))
+        .collect();
+    let n = lines.len();
+    lines.iter().enumerate().any(|(i, &(a, b))| {
+        lines
+            .iter()
+            .enumerate()
+            .skip(i + 2)
+            // the last line is consecutive to the first
+            .filter(|&(j, _)| !(i == 0 && j == n - 1))
+            .any(|(_, &(c, d))| segment_distance(a, b, c, d) <= tol)
+    })
+}
+
 /// Whether two different loops come no nearer than `gap` to each other.
 fn shapes_apart(a: &Shape, b: &Shape, gap: f64) -> bool {
     match (a, b) {
@@ -257,6 +290,41 @@ mod tests {
 
     fn region(outer: Loop2, holes: Vec<Loop2>) -> Region2 {
         Region2 { outer, holes }
+    }
+
+    /// A 10 by 6 outline whose side y = 0 has a step out to y = -d over its left half, in front of a
+    /// slot whose far wall is y = -2: clear of it at d = 1, on it at d = 2, through it at d = 3.
+    /// The same in a plane along no axis.
+    #[test]
+    fn an_outline_that_meets_itself_is_told_from_one_that_does_not() {
+        let (u, v) = (
+            Vec3::new(2.0, 1.0, 2.0) / 3.0,
+            Vec3::new(-2.0, 2.0, 1.0) / 3.0,
+        );
+        for (x, y) in [(Vec3::X, Vec3::Y), (u, v)] {
+            for (d, meets) in [(1.0, false), (2.0, true), (3.0, true)] {
+                let outline = [
+                    [0.0, -d],
+                    [5.0, -d],
+                    [5.0, 0.0],
+                    [8.0, 0.0],
+                    [8.0, -2.0],
+                    [4.0, -2.0],
+                    [4.0, -4.0],
+                    [10.0, -4.0],
+                    [10.0, 6.0],
+                    [0.0, 6.0],
+                ];
+                let points = outline.map(|[a, b]| Vec3::new(7.0, -3.0, 1.0) + x * a + y * b);
+                assert_eq!(
+                    outline_meets_itself(&points, x.cross(y), 1e-6),
+                    meets,
+                    "{d}"
+                );
+            }
+        }
+        assert!(!outline_meets_itself(&[], Vec3::Z, 1e-6));
+        assert!(!outline_meets_itself(&[Vec3::ZERO; 4], Vec3::Z, 1e-6));
     }
 
     /// Simple regions of lines and whole circles are proven; a crossing, a hole outside the
