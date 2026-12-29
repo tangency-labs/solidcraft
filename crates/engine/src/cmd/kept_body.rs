@@ -141,7 +141,6 @@ pub(crate) struct Watch {
 /// A piece split off a body in the features before a kept one.
 #[derive(Clone, Debug)]
 struct Piece {
-    name: String,
     feature: u64,
     from: String,
     /// It is a body of its own: the Remove feature does not list it.
@@ -168,7 +167,7 @@ impl Hidden {
 fn pieces_of(state: &ModelState, listed: &[&str]) -> Vec<Piece> {
     let piece = |b: &ModelBody| {
         let stands = !listed.contains(&b.name.as_str());
-        Some(Piece { name: b.name.clone(), feature: b.feature, from: b.split_from.clone()?, stands })
+        Some(Piece { feature: b.feature, from: b.split_from.clone()?, stands })
     };
     state.bodies.iter().filter_map(piece).collect()
 }
