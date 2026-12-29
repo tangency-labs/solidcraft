@@ -293,7 +293,8 @@ pub enum ExtendNote {
 }
 
 /// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
-/// that can't be the asked width out from its edge all along.
+/// that can't be the asked width out from its edge all along, or a saved side reference that could
+/// no longer be found on the chain.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum RuledNote {
@@ -307,6 +308,12 @@ pub enum RuledNote {
     /// The strip is flat and runs into itself further along: across the neck of a horseshoe.
     CrossesItself {
         /// The middle of the edge.
+        at: Vec3,
+    },
+    /// The edge saved to keep the strip's side after an edit could not be found on the chain, so
+    /// the strip fell back to its natural side (#43662).
+    SideNotFound {
+        /// The saved point that was looked for on the chain.
         at: Vec3,
     },
 }

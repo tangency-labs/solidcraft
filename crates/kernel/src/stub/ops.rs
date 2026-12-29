@@ -2012,7 +2012,7 @@ pub fn meeting_edges(
     refused("meeting edges")
 }
 
-/// One staying edge's midpoint and traversal direction on `body`'s old ruled edge chain (#43662).
+/// One staying edge's pick and traversal direction on `body`'s old ruled edge chain (#43662).
 ///
 /// # Errors
 /// Always, in the stub build.

@@ -3974,7 +3974,7 @@ fn where_shown(placed: Option<&crate::Mat>, p: Vec3) -> Vec3 {
 /// - When `edges` (and pick framing) did not change on the same body, preserves `before`'s
 ///   `chain_side` (`None` stays `None`, `Some(...)` stays `Some(...)`).
 /// - When `edges` changed on the same body and at least one edge stays, saves one staying edge's
-///   midpoint and effective chain traversal direction before the edit in `after`'s storage frame.
+///   own pick and effective chain traversal direction before the edit in `after`'s storage frame.
 /// - When `body` changed or no edge stays in common, clears `chain_side` to `None`.
 pub fn keep_ruled_chain_side(doc: &Document, st: &ModelState, before: &Feature, after: &mut Feature) {
     let next = {
@@ -5014,6 +5014,10 @@ fn ruled_note(n: &kernel::RuledNote, d: f64) -> Option<String> {
             "the strip along the edge through {} is {} mm wide and runs into itself, so it may not be that wide all along: try a shorter distance",
             at(middle),
             super::show_mm(d)
+        )),
+        kernel::RuledNote::SideNotFound { at: saved } => Some(format!(
+            "the saved side reference at {} was not found on the ruled surface's edge chain, so the strip fell back to its natural side and may have turned over",
+            at(saved)
         )),
         _ => None,
     }

@@ -139,8 +139,12 @@ struct Chosen {
 fn chosen(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Chosen> {
     let made = |follow: Follow| -> Result<(bool, Chosen)> {
         let mut plan = planned(body, at, r, handles, follow)?;
-        let (follows, notes, handles) = (plan.follows, std::mem::take(&mut plan.notes), handles_of(&plan));
-        Ok((follows, Chosen { handles, surface: built(body, r, plan), notes }))
+        let side = chain_side_state(body, &plan.chain, r.chain_side);
+        let (follows, mut notes, handles) = (plan.follows, std::mem::take(&mut plan.notes), handles_of(&plan));
+        if let ChainSideState::NotFound(at) = side {
+            notes.push(RuledNote::SideNotFound { at });
+        }
+        Ok((follows, Chosen { handles, surface: built_sheet(body, r, plan, matches!(side, ChainSideState::Flip)), notes }))
     };
     let valid = |made: &Result<Body>| made.as_ref().is_ok_and(|b| b.crossed_face_loops().is_ok_and(|n| n == 0));
     let (follows, mut first) = made(Follow::OrSmoother)?;
@@ -166,6 +170,12 @@ pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64)
 
 /// The ruled surface of `plan` (strips, joints and corner faces) as one surface body.
 fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
+    let flip_sheet = matches!(chain_side_state(body, &plan.chain, r.chain_side), ChainSideState::Flip);
+    built_sheet(body, r, plan, flip_sheet)
+}
+
+/// [`built`] with `flip_sheet` already decided from [`chain_side_state`].
+fn built_sheet(body: &Body, r: &Ruled, plan: Plan, flip_sheet: bool) -> Result<Body> {
     let Plan { chain, closed, mode, eps, strips, .. } = plan;
     let n = chain.len();
     let rec = body.record();
@@ -220,7 +230,7 @@ fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
         }
     }
     let sheet = sheet_of(pieces, true, &[body])?;
-    if !chain_side_flipped(body, &chain, r.chain_side) {
+    if !flip_sheet {
         return Ok(sheet);
     }
     let srec = sheet.record();
@@ -247,23 +257,44 @@ fn chain_edge_tangent_at(rec: &Brep, edge: usize, forward: bool, anchor: Vec3, r
     point_tangent(&base, f).map(|(_, der)| der)
 }
 
-/// Whether `chain` runs opposite to a saved `(point, tangent)` anchor on one of its edges
-/// (`Ruled::chain_side`), so the stitched sheet should be turned over to keep the side it had
-/// before an edit (#43662).
-fn chain_side_flipped(body: &Body, chain: &[(usize, bool)], chain_side: Option<(Vec3, Vec3)>) -> bool {
-    let Some((anchor_p, anchor_tan)) = chain_side else { return false };
-    let rec = body.record();
-    let reach = body.size() * 0.05 + 1e-6;
-    let Some((_, edge)) = crate::surfaces::nearest_rim_edge(rec, anchor_p, reach) else { return false };
-    let Some(&(_, forward)) = chain.iter().find(|&&(e, _)| e == edge) else { return false };
-    let Some(der) = chain_edge_tangent_at(rec, edge, forward, anchor_p, reach) else { return false };
-    solidcore_ops::ruled_strip::chain_tangent_reverses(a3(der), a3(anchor_tan))
+/// How `chain` compares with a saved `(point, tangent)` anchor on one of its edges
+/// ([`Ruled::chain_side`], #43662).
+enum ChainSideState {
+    /// No saved anchor, or the chain runs the saved way along the anchored edge.
+    Keep,
+    /// The anchored edge lies on the chain and runs opposite to the saved direction: turn the
+    /// stitched sheet over.
+    Flip,
+    /// A saved anchor was given, but its point could not be matched to an edge of the built chain
+    /// (or its tangent could not be read), so the sheet fell back to its natural side.
+    NotFound(Vec3),
 }
 
-/// One staying edge's midpoint and effective chain traversal direction before an edit changes a
+/// Compares `chain` against a saved `(point, tangent)` anchor (`Ruled::chain_side`, #43662).
+fn chain_side_state(body: &Body, chain: &[(usize, bool)], chain_side: Option<(Vec3, Vec3)>) -> ChainSideState {
+    let Some((anchor_p, anchor_tan)) = chain_side else { return ChainSideState::Keep };
+    let rec = body.record();
+    let reach = body.size() * 0.05 + 1e-6;
+    let Some((_, edge)) = crate::surfaces::nearest_rim_edge(rec, anchor_p, reach) else {
+        return ChainSideState::NotFound(anchor_p);
+    };
+    let Some(&(_, forward)) = chain.iter().find(|&&(e, _)| e == edge) else {
+        return ChainSideState::NotFound(anchor_p);
+    };
+    let Some(der) = chain_edge_tangent_at(rec, edge, forward, anchor_p, reach) else {
+        return ChainSideState::NotFound(anchor_p);
+    };
+    if solidcore_ops::ruled_strip::unit_tangent(a3(der)).is_none() || solidcore_ops::ruled_strip::unit_tangent(a3(anchor_tan)).is_none() {
+        return ChainSideState::NotFound(anchor_p);
+    }
+    if solidcore_ops::ruled_strip::chain_tangent_reverses(a3(der), a3(anchor_tan)) { ChainSideState::Flip } else { ChainSideState::Keep }
+}
+
+/// One staying edge's own pick and effective chain traversal direction before an edit changes a
 /// Ruled Surface's `edges` from `old_edges` (with `old_chain_side`) to `new_edges`, in `body`'s
-/// frame (#43662). Returns `None` if no edge from the old chain is present in `new_edges` or the
-/// old chain cannot be read.
+/// frame (#43662). Saving the staying edge's own pick (rather than its midpoint) ensures the
+/// anchor is still found whenever the edge pick itself survives a later resize. Returns `None` if
+/// no edge from the old chain is present in `new_edges` or the old chain cannot be read.
 pub fn ruled_chain_edge_direction(
     body: &Body,
     old_edges: &[Vec3],
@@ -277,18 +308,21 @@ pub fn ruled_chain_edge_direction(
     let rec = body.record();
     let reach = body.size() * 0.05 + 1e-6;
     let old_edge_ids: Vec<usize> = old_edges.iter().filter_map(|p| crate::surfaces::nearest_rim_edge(rec, *p, reach).map(|(_, e)| e)).collect();
-    let new_edge_ids: Vec<usize> = new_edges.iter().filter_map(|p| crate::surfaces::nearest_rim_edge(rec, *p, reach).map(|(_, e)| e)).collect();
-    if old_edge_ids == new_edge_ids {
-        return Ok(old_chain_side);
+    let new_edge_picks: Vec<(Vec3, usize)> =
+        new_edges.iter().filter_map(|&p| crate::surfaces::nearest_rim_edge(rec, p, reach).map(|(_, e)| (p, e))).collect();
+    let new_edge_ids: Vec<usize> = new_edge_picks.iter().map(|&(_, e)| e).collect();
+    if old_edge_ids == new_edge_ids && old_chain_side.is_none() {
+        return Ok(None);
     }
-    let Some(&(edge, forward)) = old_chain.iter().find(|&&(e, _)| new_edge_ids.contains(&e)) else {
+    let Some((edge, forward, pick)) =
+        old_chain.iter().find_map(|&(e, forward)| new_edge_picks.iter().find(|&&(_, ne)| ne == e).map(|&(p, _)| (e, forward, p)))
+    else {
         return Ok(None);
     };
-    let flipped = chain_side_flipped(body, &old_chain, old_chain_side);
-    let Ok(base) = base_curve(rec, edge, forward ^ flipped) else { return Ok(None) };
-    let Some((p, der)) = point_tangent(&base, 0.5) else { return Ok(None) };
+    let flipped = matches!(chain_side_state(body, &old_chain, old_chain_side), ChainSideState::Flip);
+    let Some(der) = chain_edge_tangent_at(rec, edge, forward ^ flipped, pick, reach) else { return Ok(None) };
     let Some([ux, uy, uz]) = solidcore_ops::ruled_strip::unit_tangent(a3(der)) else { return Ok(None) };
-    Ok(Some((p, Vec3::new(ux, uy, uz))))
+    Ok(Some((pick, Vec3::new(ux, uy, uz))))
 }
 
 /// The chain picked by `at`, each edge's rulings read, and its strips with their far edges (the

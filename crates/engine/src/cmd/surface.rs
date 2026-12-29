@@ -11516,6 +11516,104 @@ mod tests {
                 assert!((off_undo.min.x - 22.0).abs() < 1e-4 && (off_undo.max.x - 22.0).abs() < 1e-4);
             }
         }
+
+        // Parametric resize after editing `edges`: saving the staying edge's own pick keeps the
+        // wall on its side when the box shrinks past the old midpoint and grows back (#43662).
+        {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "l", "expression": "40 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "30 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+            run(&mut s, "solid.box", json!({"length": "l", "width": "w", "height": "h", "body_name": "Box"}));
+            let ruled = run(
+                &mut s,
+                "surface.ruled",
+                json!({
+                    "body": "Box",
+                    "edges": [[40, 3, 20]],
+                    "distance": 10,
+                    "mode": "direction",
+                    "direction": [0, 0, 1],
+                    "body_name": "Strip"
+                }),
+            );
+            let ruled_id = ruled["feature"].as_u64().unwrap();
+            run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+            let wall0 = bbox(&s, "Wall");
+            assert!((wall0.min.x - 40.0).abs() < 1e-4 && (wall0.max.x - 42.0).abs() < 1e-4, "before edit: {wall0:?}");
+
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"edges": [[40, 3, 20], [4, 0, 20]]}}));
+            let wall1 = bbox(&s, "Wall");
+            assert!((wall1.max.x - 42.0).abs() < 1e-4, "after edit: {wall1:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // Shrink w from 30 to 10 (the old midpoint y=15 lies 5 mm past the edge, while the
+            // staying pick y=3 stays on it): wall must stay outside x=40..42 with no warning.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "10 mm"}));
+            let wall_short = bbox(&s, "Wall");
+            assert!((wall_short.max.x - 42.0).abs() < 1e-4, "after w=10: {wall_short:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // Grow w back to 30: wall still stays outside x=40..42 with no warning.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+            let wall_back = bbox(&s, "Wall");
+            assert!((wall_back.max.x - 42.0).abs() < 1e-4, "after w=30: {wall_back:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // If a saved side reference genuinely cannot be found on the chain (e.g. a saved point
+            // off the shortened edge), the feature reports a warning instead of flipping silently.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "10 mm"}));
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"chain_side": {"point": [40, 15, 20], "tangent": [0, 1, 0]}}}));
+            let warn = s.model.result(ruled_id).unwrap().warning.clone();
+            assert_eq!(
+                warn.as_deref(),
+                Some(
+                    "the saved side reference at [40, 15, 20] was not found on the ruled surface's edge chain, so the strip fell back to its natural side and may have turned over"
+                ),
+                "missing chain_side must report a warning: {warn:?}"
+            );
+        }
+
+        // Second resize case: shrinking l from 40 to 12 keeps the wall on its side for [4, 30, 20]
+        // edited to [[0, 3, 20], [4, 30, 20]].
+        {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "l", "expression": "40 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "30 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+            run(&mut s, "solid.box", json!({"length": "l", "width": "w", "height": "h", "body_name": "Box"}));
+            let ruled = run(
+                &mut s,
+                "surface.ruled",
+                json!({
+                    "body": "Box",
+                    "edges": [[4, 30, 20]],
+                    "distance": 10,
+                    "mode": "direction",
+                    "direction": [0, 0, 1],
+                    "body_name": "Strip"
+                }),
+            );
+            let ruled_id = ruled["feature"].as_u64().unwrap();
+            run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+            let wall0 = bbox(&s, "Wall");
+            let outside_y = wall0.max.y > 31.0;
+
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"edges": [[0, 3, 20], [4, 30, 20]]}}));
+            let wall1 = bbox(&s, "Wall");
+            assert_eq!(wall1.max.y > 31.0, outside_y, "after edit: before={wall0:?}, after={wall1:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            run(&mut s, "parameters.change", json!({"name": "l", "expression": "12 mm"}));
+            let wall_short = bbox(&s, "Wall");
+            assert_eq!(wall_short.max.y > 31.0, outside_y, "after l=12: before={wall0:?}, after={wall_short:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            run(&mut s, "parameters.change", json!({"name": "l", "expression": "40 mm"}));
+            let wall_back = bbox(&s, "Wall");
+            assert_eq!(wall_back.max.y > 31.0, outside_y, "after l=40: before={wall0:?}, after={wall_back:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+        }
     }
 
     #[cfg(feature = "solidcore")]
