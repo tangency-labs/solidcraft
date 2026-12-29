@@ -17,6 +17,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
+use solidcore_record::brep::Surface;
 use solidcraft_smlib::history::Order;
 use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 
@@ -429,7 +430,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
     // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
     // certified run too.
-    let attempt = |t: f64, further: bool| {
+    let as_drawn = |t: f64, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
         let mut first = by(t, ShellRules::Usual);
         let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
@@ -454,6 +455,29 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
         let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
         solidcore_ops::session::settling_by(first, || by(t, ShellRules::TouchingWalls), stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        })
+    };
+    // Last, where a march along a crossing curve turned aside at a point where two branches meet, the
+    // shell is made once more by the usual rules with the marches going on there (#41868): neither
+    // way builds every loft's shell, so what builds without it keeps its body. Once, and not for the
+    // thinner walls a refusal tries; a fast run leaves it to the certified run, as above.
+    let attempt = |t: f64, further: bool| {
+        if !further {
+            return as_drawn(t, further);
+        }
+        let (first, turned_aside) = solidcore_ops::session::noting_meetings(|| as_drawn(t, further));
+        if !turned_aside || stands(&first) {
+            return first;
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return first;
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        let over = || solidcore_ops::session::stepping_over_meetings(|| by(t, ShellRules::Usual));
+        solidcore_ops::session::settling_by(first, over, stands).map_err(|refusal| {
             let (error, failure) = *refusal;
             Box::new((crate::failure::remember(error, code), failure))
         })
@@ -1101,10 +1125,26 @@ pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Draft<'a>>, neutral: &solidco
     b.require_brep(DRAFT)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = match faces.into() {
-        Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
+        Draft::At(at) => whole_round_walls(b, &sb, order.as_ref(), picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?)?,
         Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
     };
     draft_picked(b, &sb, order, picked, neutral, pull, normal, angle)
+}
+
+/// `picked`, with every curved face picked made whole: the pieces on its surface joined to it, as a
+/// round wall is stored split at its seam, so one point tilts the whole wall (#42979). A flat face
+/// stays as picked, and so do the pieces of a face split on purpose.
+fn whole_round_walls(b: &Body, sb: &Brep, order: Option<&Order>, picked: PickedFaces) -> Result<PickedFaces> {
+    let faces = &b.record().faces;
+    let curved: Vec<usize> = picked
+        .input
+        .iter()
+        .copied()
+        .filter(|&f| faces.get(f).is_some_and(|face| !matches!(face.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })))
+        .collect();
+    let mut whole = picked.input.clone();
+    whole.extend(crate::offset::with_same_surface(b, &curved).into_iter().filter(|f| !picked.input.contains(f)));
+    if whole.len() == picked.input.len() { Ok(picked) } else { numbered(b, sb, order, &whole) }
 }
 
 /// Which faces [`draft`] tilts.

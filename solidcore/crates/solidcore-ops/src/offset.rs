@@ -70,6 +70,7 @@ use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceM
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
+use solidcore::topology::brep::slid_face::slide_face;
 use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
@@ -802,7 +803,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
 /// refused shell of a body with a curved wall at a corner of four faces is made once more by the
 /// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
-/// too, the first refusal is the answer.
+/// too, and a march along a crossing curve turned aside where two branches meet, the shell is made
+/// once more by the usual rules with the marches going on there
+/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
+/// the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -816,16 +820,23 @@ pub fn shell_with(
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
-    let left = shells_leaving_a_closing_hair();
-    let mut first = by(ShellRules::Usual);
-    let invalid = matches!(
-        first,
-        Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
-    );
-    if invalid && shells_leaving_a_closing_hair() != left {
-        first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+    let (first, turned_aside) = crate::session::noting_meetings(|| {
+        let left = shells_leaving_a_closing_hair();
+        let mut first = by(ShellRules::Usual);
+        let invalid = matches!(
+            first,
+            Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+        );
+        if invalid && shells_leaving_a_closing_hair() != left {
+            first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+        }
+        crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+    });
+    if !turned_aside {
+        return first;
     }
-    crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+    let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
+    crate::session::settling_by(first, over, stands)
 }
 
 std::thread_local! {
@@ -1493,8 +1504,19 @@ fn transform_face_once(
                 Err(_) => {}
             }
         }
-        if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
-            return Ok(Err(status(e, &in_order(order))));
+        // (solidcraft#41254) a round face that runs smoothly into a wall the move runs along, a
+        // half ball on a pin or a slot's half-round bottom, touches that wall and does not cross
+        // it: it is moved as it is, and the wall gets longer or shorter.
+        let slid = angle == 0.0
+            && !matches!(surface.kind(), SurfaceKind::Plane(_))
+            && match slide_face(k, b, picked, Vec3::from_array(translate)) {
+                Ok(slid) => slid,
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            };
+        if !slid {
+            if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
+                return Ok(Err(status(e, &in_order(order))));
+            }
         }
         let moved = std::mem::take(b);
         Ok(match contract {

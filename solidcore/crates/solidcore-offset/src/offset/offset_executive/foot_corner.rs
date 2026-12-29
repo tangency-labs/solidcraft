@@ -55,11 +55,16 @@
 //! **How it is built.** The inset is made with `P` taken out ([`mitred`]) and `C0'`, `C1'` mated
 //! across it, the mitre running on to `F'`. `F'` only touches the two cylinders, along lines that
 //! end where they cross, `T` under `K`: no offset cuts the mitre or the lines there, so that point is
-//! given to the trims. [`restored`] then puts the piece of the tube below the
-//! apex back into the result ([`corners::cornered`]). Only a caller that does so may take the
-//! patch out ([`solidcore_kernel::kernel::FootCorners`]). The result is measured before it is
-//! given ([`crate::offset::wall_room::wall_kept`]): no point tested nearer than `t` to the body's
-//! outside.
+//! given to the trims. So is the mitre's upper end, where `W0'` and `W1'` meet at the height of `c`:
+//! they only touch the mitre there. The end of the patch's edge dropped onto the mitre is that point
+//! only for walls not too thick, at a right corner up to `r + f`: near it the drop's squared
+//! distance grows with `a^2` by `T (r + f - t)` there. With no face left open the executive takes off faces nearer the body than
+//! the wall; it leaves the mitre's, which is nearer only until its lower part is cut off here.
+//! [`restored`] then puts the piece of the tube below the apex back into the result
+//! ([`corners::cornered`]), in a closed shell into the cavity's own region. Only a caller that does
+//! so may take the patch out ([`solidcore_kernel::kernel::FootCorners`]). The result is measured
+//! before it is given ([`crate::offset::wall_room::wall_kept`]): no point tested nearer than `t` to
+//! the body's outside.
 //!
 //! **When.** Decided from the input's exact surfaces ([`foot_corner`]), and only where nothing
 //! else of the body can have an inset in the region between the mitre and the tube ([`clear`]):
@@ -113,11 +118,23 @@ struct FootCorner {
 impl FootCorner {
     /// Where the axes of the foot's cylinders cross, `K`.
     fn mitre_foot(&self) -> Option<Point3> {
+        self.crossing(self.arc.rho)
+    }
+
+    /// Where the insets of the walls meet at the height of the torus's centre, the mitre's upper
+    /// end: they stand `r - t = R - T` from the axis, on its far side.
+    fn mitre_top(&self) -> Option<Point3> {
+        self.crossing(self.arc.rho - self.arc.d)
+    }
+
+    /// The point of the centre circle's plane at the distance `s` from the axis along both
+    /// `u0` and `u1`.
+    fn crossing(&self, s: f64) -> Option<Point3> {
         let PinchedArc {
             centre, out, ends, ..
         } = self.arc;
         let (u0, u1) = (radial(ends[0], centre, out)?, radial(ends[1], centre, out)?);
-        Some(sharp_corner(centre, self.arc.rho, u0, u1))
+        Some(sharp_corner(centre, s, u0, u1))
     }
 }
 
@@ -483,10 +500,12 @@ pub(super) fn foot_arcs(
 pub(super) struct Mitred {
     /// The patch's edges across which its foot cylinders' insets are mated.
     pub(super) rails: [EdgeId; 2],
-    /// The patch's vertices on the floor.
-    pub(super) ends: [VertexId; 2],
-    /// Where the offsets of the edges at them end: `T` under `K`.
+    /// The ends of those edges: the patch's vertex on the floor, then the one on the upright.
+    pub(super) ends: [(VertexId, VertexId); 2],
+    /// Where the offsets of the edges at the floor's vertices end: `T` under `K`.
     pub(super) foot: Point3,
+    /// Where the offsets of the edges at the upright's vertices end: where the walls' insets meet.
+    pub(super) top: Point3,
 }
 
 /// How the inset by `t` is made without face `p` where `p` is the patch of a foot corner whose
@@ -506,25 +525,26 @@ pub(super) fn mitred(
         return Ok(None);
     };
     let (out, d) = (corner.arc.out, corner.arc.d);
-    let Some(foot) = corner.mitre_foot() else {
+    let (Some(foot), Some(top)) = (corner.mitre_foot(), corner.mitre_top()) else {
         return Ok(None);
     };
-    // each rail's end farther down
+    // each rail's end farther down, then the other
     let mut ends = Vec::new();
     for rail in corner.rails {
         let (Some(x), Some(y)) = edge::start_end_vertices(b, rail)? else {
             return Ok(None);
         };
         let down = (vertex::point(b, y)? - vertex::point(b, x)?).dot(out);
-        ends.push(if down > 0.0 { y } else { x });
+        ends.push(if down > 0.0 { (y, x) } else { (x, y) });
     }
-    let Ok(ends) = <[VertexId; 2]>::try_from(ends) else {
+    let Ok(ends) = <[(VertexId, VertexId); 2]>::try_from(ends) else {
         return Ok(None);
     };
     Ok(Some(Mitred {
         rails: corner.rails,
         ends,
         foot: foot + out * d,
+        top,
     }))
 }
 

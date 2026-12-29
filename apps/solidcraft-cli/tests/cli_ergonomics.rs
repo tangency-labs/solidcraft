@@ -603,6 +603,26 @@ fn a_run_leaves_the_step_import_it_converted_for_the_next_one() {
     assert_eq!(kept, 1, "the import is kept when the run has ended");
 }
 
+/// A file browser runs `thumbnail` for every design of a folder, so it leaves the kept STEP imports
+/// alone. A command that opens designs drops an entry of another build that went unused for weeks.
+#[test]
+fn thumbnail_does_not_go_through_the_kept_imports() {
+    let dir = Scratch::new("thumbnail-imports");
+    let design = parametric_design(&dir);
+    let imports = dir.0.join("imports");
+    std::fs::create_dir(&imports).unwrap();
+    let stale = imports.join(format!("{}.step-import", "0".repeat(64)));
+    std::fs::write(&stale, b"kept by another build").unwrap();
+    let weeks_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    std::fs::File::options().append(true).open(&stale).unwrap().set_modified(weeks_ago).unwrap();
+    // The clean-up runs beside the command, which may end first, so one run would prove little.
+    for i in 0..10 {
+        let out = dir.0.join(format!("picture-{i}.png"));
+        json_output(cli().arg("thumbnail").arg(&design).arg("--out").arg(&out).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &imports).output().unwrap());
+        assert!(stale.exists(), "run {i} cleaned up the kept imports");
+    }
+}
+
 fn thumbnail(design: &Path, out: &Path) -> Output {
     cli().arg("thumbnail").arg(design).arg("--out").arg(out).output().unwrap()
 }

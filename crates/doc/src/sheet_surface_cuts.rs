@@ -24,7 +24,8 @@
 //! narrower than it is at its axis. Its shadow is read in closed form, a band as wide as the bore
 //! is where it is widest within the thickness, between its ends (see [`lying`]). A cut whose
 //! walls cross a joint (a bend, a seam) is read the same way across every piece it
-//! reaches at once, its outline in the flat, and kept as a cut of the sheet's: what it leaves
+//! reaches at once, its outline in the flat, and kept as a cut of the sheet's (a cut that runs
+//! across an opening of the sheet, which parts its walls, is read from all of them): what it leaves
 //! of a bend bends, or is a tab of the one panel it still joins. Unfolded, the sheet lies in one
 //! plane, and such a cut with walls square to it is what the flat's faces lost, read over the
 //! whole flat at once, up to the sheet's outline where it reaches it. Every face the cut made
@@ -59,7 +60,9 @@ use crate::sheet::FlatWork;
 use crate::sheet_surface::{Piece, holds_clear};
 use crate::sheet_surface_convert::{COUNTERSINK_IN_BEND, reaches_bend};
 use crate::sheet_surface_fold::face_to_face;
-use crate::sheet_surface_shadow::{Carrier, Fibers, Folded, Slab, around, components, reached, same_surface, shadow, walls as made, within};
+use crate::sheet_surface_shadow::{
+    Carrier, Fibers, Folded, Slab, Unread, around, components, opens, reached, read_shadow, same_surface, shadow, walls as made, within,
+};
 use crate::sheet_surface_sides::MovedSides;
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
 
@@ -2190,7 +2193,7 @@ pub(crate) fn cut(
     named: Option<&CutSketch>,
 ) -> std::result::Result<(SurfaceSheet, Body, Vec<(f64, f64)>), String> {
     let walls = made(was, now, tolerance(was));
-    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
+    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was), None)?;
     if let Some(named) = named {
         name_cuts(sk, &mut out, named)?;
     }
@@ -2203,7 +2206,7 @@ pub(crate) fn cut(
     let moved = bends_off(sk, &out, read.bend_gone);
     if weigh {
         weighed(sk, &out, &built, now, read.shadowed, 0.0)?;
-    } else if moved > 0.0 {
+    } else if moved > 0.0 || read.joined {
         weighed(sk, &out, &built, now, read.shadowed, moved)?;
     }
     Ok((out, built, read.lost))
@@ -2311,10 +2314,11 @@ fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shad
 /// body's two faces of a panel end apart at its outline (as a bent part drawn with sharp
 /// corners has them), that is how it was drawn, not a cut. A face of `body` that Recognize read
 /// as a panel's, within ten of its tolerances (a step of the sheet's side that small), is that
-/// panel's face, no recess.
-pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body) -> Result<(SurfaceSheet, Body)> {
+/// panel's face, no recess. Where the sheet has its panels a hair off the faces they were, `drawn`
+/// says where the body has them.
+pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body, drawn: Option<&[Rigid3]>) -> Result<(SurfaceSheet, Body)> {
     let level = (body.size() * 1e-6).max(1e-6) * 10.0;
-    let (mut out, _) = onto_panels(sk, built, body, None, None, level).map_err(DocError::Invalid)?;
+    let (mut out, _) = onto_panels(sk, built, body, None, None, level, drawn).map_err(DocError::Invalid)?;
     if out.recesses.is_empty() && out.countersinks.is_empty() && out.sheet == sk.sheet {
         return Ok((out, built.clone()));
     }
@@ -2579,6 +2583,19 @@ struct Read {
     lost: Vec<(f64, f64)>,
     /// Whether the cut took a stretch of a bend whole, with no wall of its own there.
     bend_gone: bool,
+    /// Whether walls that an opening of the sheet parted were read together: such a reading is
+    /// weighed whatever the checking asked for.
+    joined: bool,
+}
+
+/// One reading of a cut's walls across joints: the walls, the cuts of the sheet it gives, and
+/// their regions in the flat.
+struct Crossed {
+    walls: Vec<usize>,
+    cuts: Vec<Cut>,
+    across: Vec<Region2>,
+    /// Whether the walls run through two panels lying face to face, read as one.
+    lapped: bool,
 }
 
 /// A piece of a panel a cut parted from it, holding none of its joints: it stays where it was, in
@@ -2994,7 +3011,8 @@ fn took(bend: &str) -> String {
 /// [`lying`]). Reading a converted body's engravings (no `walls`), a panel's walls must be
 /// square, away from its outline. The
 /// extrude `drawn` that made the cut gives the floors it made their depths. A face of `now` within
-/// `level` of a panel's face is that face (see [`on_panel`]).
+/// `level` of a panel's face is that face (see [`on_panel`]). `now` has each panel where `at` says,
+/// or where the sheet has it.
 fn onto_panels(
     sk: &SurfaceSheet,
     was: &Body,
@@ -3002,6 +3020,7 @@ fn onto_panels(
     walls: Option<&[usize]>,
     drawn: Option<&Drawn>,
     level: f64,
+    at: Option<&[Rigid3]>,
 ) -> std::result::Result<(SurfaceSheet, Read), String> {
     let strict = walls.is_some();
     let dev = sk.develop().map_err(|e| e.to_string())?;
@@ -3069,6 +3088,25 @@ fn onto_panels(
             Some(fold) => face_to_face(&sk.sheet, fold, &dev, &pieces, t, &mut FlatWork::new()).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
+        // The shadow `through` of `walls`, each region kept in the chart of the panel where it lies
+        // (see `holder`).
+        let crossed = |walls: Vec<usize>, through: &[Region2]| -> std::result::Result<Crossed, String> {
+            // A wall that lands on a panel's face merges with it, so the shadow includes that
+            // panel even though the panel is still there (#34075). The bend the shadow squared
+            // through is not a panel face, and stays.
+            let across = without_surviving_panels(sk, &dev, &frames, now, &qb, through, t, tol)?;
+            let mut cuts = Vec::with_capacity(across.len());
+            for r in &across {
+                let anchor = holder(&pieces, r).ok_or("leaves no panel of the sheet any material: not supported yet")?;
+                let back = dev.placements.get(anchor).copied().flatten().ok_or("a panel of the sheet has no place in the flat")?.inverse();
+                cuts.push(Cut { panel: anchor, region: back.region(r) });
+            }
+            Ok(Crossed { walls, cuts, across, lapped: false })
+        };
+        let mut read: Vec<Crossed> = Vec::new();
+        // Walls that don't close alone, with why, and those left to a panel's own reading.
+        let mut parted: Vec<(Vec<usize>, String)> = Vec::new();
+        let mut aside: Vec<Vec<usize>> = Vec::new();
         let groups = if flat.is_none() { wall_groups(now, &qb, &folded, &pieces, &frames, walls, t, tol, sag)? } else { Vec::new() };
         for (group, reach) in groups {
             let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
@@ -3085,6 +3123,7 @@ fn onto_panels(
             });
             let first = panels.next().flatten();
             if first.is_some() && panels.all(|i| i == first) {
+                aside.push(group);
                 continue;
             }
             // The shadow of a flared hole is a plain one as wide as its wide end: in a bend, which
@@ -3105,6 +3144,7 @@ fn onto_panels(
                 && let Some(Some(frame)) = frames.get(p)
                 && through_flat_panel(now, &qb, &group, frame, t, tol)
             {
+                aside.push(group);
                 continue;
             }
             if !sk.unfolded && coplanar_flat_panel_wall(sk, &dev, &frames, &pieces, (was, &qa), (now, &qb), &group, &reach, t, tol, sag) {
@@ -3132,6 +3172,7 @@ fn onto_panels(
                 // A cut that doesn't run through both is read as any other.
                 if let Ok(through) = shadow(now, &qb, &slab, &group, &names(sk, &pieces, &reach), 0.0, tol, sag) {
                     let onto = second.inverse();
+                    let mut lapped = Crossed { walls: group.clone(), cuts: Vec::new(), across: Vec::new(), lapped: true };
                     for r in through {
                         let other = crate::sheet_surface_convert::rigid_region(&r, |q| {
                             let w = onto.point(both.point(Vec3::new(q.x, q.y, 0.0)));
@@ -3139,10 +3180,11 @@ fn onto_panels(
                         });
                         for (panel, region) in [(i, r), (j, other)] {
                             let at = dev.placements.get(panel).copied().flatten().ok_or("a panel of the sheet has no place in the flat")?;
-                            across.push(at.region(&region));
-                            out.sheet.cuts.push(Cut { panel, region });
+                            lapped.across.push(at.region(&region));
+                            lapped.cuts.push(Cut { panel, region });
                         }
                     }
+                    read.push(lapped);
                     through_laps.extend([i, j]);
                     crossing.extend(group.iter().copied());
                     taken.claimed.extend(group);
@@ -3150,21 +3192,59 @@ fn onto_panels(
                     continue;
                 }
             }
-            let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
-            // A wall that lands on a panel's face merges with it, so the shadow includes that
-            // panel even though the panel is still there (#34075). The bend the shadow squared
-            // through is not a panel face, and stays.
-            let through = without_surviving_panels(sk, &dev, &frames, now, &qb, &through, t, tol)?;
-            // Each region is kept in the chart of the panel where it lies (see `holder`).
-            for r in &through {
-                let anchor = holder(&pieces, r).ok_or("leaves no panel of the sheet any material: not supported yet")?;
-                let back = dev.placements.get(anchor).copied().flatten().ok_or("a panel of the sheet has no place in the flat")?.inverse();
-                out.sheet.cuts.push(Cut { panel: anchor, region: back.region(r) });
-            }
-            across.extend(through);
+            let through = match read_shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag) {
+                Ok(through) => through,
+                Err(Unread::Open(why)) => {
+                    parted.push((group, why));
+                    continue;
+                }
+                Err(Unread::Refused(why)) => return Err(why),
+            };
+            read.push(crossed(group.clone(), &through)?);
             crossing.extend(group.iter().copied());
             taken.claimed.extend(group);
             taken.shadowed = true;
+        }
+        // An opening the cut runs across parts its walls, and each stretch of them ends on another
+        // outline than it starts on: the outer one and the opening's, or two openings' (#41519).
+        // They close together, with every other wall of the cut that reaches an outline: along the
+        // openings and the outer outline, on the side the cut took. A stretch between two openings
+        // of one panel is one of them, though it crosses no joint.
+        if let Some(why) = parted.first().map(|(_, why)| why.clone()) {
+            let mut groups: Vec<Vec<usize>> = parted.into_iter().map(|(group, _)| group).collect();
+            for group in aside {
+                if opens(&qb, &folded, &group, tol, sag).map_err(|e| e.to_string())? {
+                    groups.push(group);
+                }
+            }
+            let mut kept = Vec::with_capacity(read.len());
+            for c in read {
+                if !c.lapped && opens(&qb, &folded, &c.walls, tol, sag).map_err(|e| e.to_string())? {
+                    groups.push(c.walls);
+                } else {
+                    kept.push(c);
+                }
+            }
+            read = kept;
+            if groups.len() == 1 {
+                return Err(why);
+            }
+            let group = groups.concat();
+            let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
+            let through = read_shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag).map_err(|e| match e {
+                Unread::Open(_) => why,
+                Unread::Refused(reason) => reason,
+            })?;
+            read.push(crossed(group.clone(), &through)?);
+            touched.extend(reach);
+            crossing.extend(group.iter().copied());
+            taken.claimed.extend(group);
+            taken.shadowed = true;
+            taken.joined = true;
+        }
+        for c in read {
+            out.sheet.cuts.extend(c.cuts);
+            across.extend(c.across);
         }
         drop(folded);
         taken.stretches = stretches(sk, &dev, fold.as_ref(), &pieces, &across, t);
@@ -3231,8 +3311,10 @@ fn onto_panels(
         // surfaces too: a wall that leans is not square to the panel, whatever its faces show,
         // except a conical countersink opening square from either face, which the panel keeps.
         let (bands, bored) = lying(now, &qb, frame, t, &here, &panel.name, tol)?;
-        let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&sight), tol, level, drawn).map_err(|e| e.to_string());
-        let (before, after) = (read(was, &qa)?, read(now, &qb)?);
+        let read = |b: &Body, q: &Query, frame: &Rigid3| {
+            on_panel(b, q, frame, t, std::slice::from_ref(&sight), tol, level, drawn).map_err(|e| e.to_string())
+        };
+        let (before, after) = (read(was, &qa, frame)?, read(now, &qb, at.and_then(|a| a.get(p)).unwrap_or(frame))?);
         // A panel the cut left as it was, none of its walls here and each of its faces showing
         // what it showed before, stays as it is (#32780): whatever its faces show unevenly was
         // there before the cut (the end of a flange beside it standing in its slab, say), and is
