@@ -620,11 +620,13 @@ impl Lexer<'_> {
             }
         }
         let t = std::str::from_utf8(self.s.get(st..self.i).unwrap_or(&[])).unwrap_or("");
-        // A sign or decimal point can start a number. An exponent still awaiting
-        // digits needs a valid mantissa, even when the file stops after its sign.
+        // Even digits beyond i64 can still take a decimal point. Only a delimiter
+        // commits them to an integer. A sign alone can still take its first digit.
         if self.at_cut() {
+            let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
             let exponent = t.split_once(['E', 'e']);
-            if matches!(t, "+" | "-" | "." | "+." | "-.")
+            if unsigned == "."
+                || unsigned.bytes().all(|c| c.is_ascii_digit())
                 || matches!(exponent, Some((m, "" | "+" | "-")) if m.parse::<f64>().is_ok())
             {
                 return Err(Error::MissingEnd);
@@ -791,20 +793,17 @@ impl Lexer<'_> {
                 while self.peek().is_some_and(|c| c != b'.') {
                     self.i += 1;
                 }
-                // This scan can run through a broken record and into the next one.
-                // Only an unfinished enumeration name can still take a closing dot.
-                if self.at_cut() {
-                    let name = self.s.get(st..).unwrap_or_default();
-                    if name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
-                        return Err(Error::MissingEnd);
-                    }
-                    return self.fail("invalid unterminated enumeration");
+                let name = String::from_utf8_lossy(self.s.get(st..self.i).unwrap_or_default());
+                let name = name.trim();
+                // Blanks can precede the closing dot. A separator inside the name
+                // can mean the scan has already crossed into another record.
+                if self.mode == Mode::AllowEarlyEnd
+                    && !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    return self.fail("invalid enumeration name");
                 }
-                let v = String::from_utf8_lossy(self.s.get(st..self.i).unwrap_or(&[]))
-                    .trim()
-                    .to_ascii_uppercase();
                 self.expect(b'.')?;
-                Ok(Param::Enum(v))
+                Ok(Param::Enum(name.to_ascii_uppercase()))
             }
             b'(' => {
                 self.i += 1;
@@ -1688,7 +1687,10 @@ ENDSEC;END-ISO-10303-21;",
         let first = "\u{feff}ISO-10303-21;\r\nHEADER;FILE_SCHEMA(('AP242'));ENDSEC;\n\
                      DATA;\n#1=POINT_REFERENCE(#20);";
         let gap = "\r\n/* ;\n#99=A(); */\n";
-        let second = "#20=(A('it''s é;\n#98=A();',\"0AB\",.T.) B((#1,-1.E+2),LENGTH(3.)));";
+        // Cut before the closing dot after a blank and before the decimal point
+        // of a real whose integer part alone is outside the i64 range.
+        let second = "#20=(A('it''s é;\n#98=A();',\"0AB\",.T.,.T .,9223372036854775808.0) \
+                      B((#1,-1.E+2),LENGTH(3.)));";
         let text = format!("{first}{gap}{second}\nENDSEC;\nEND-ISO-10303-21;");
         let strict = parse(&text).unwrap();
         let (whole, report) = allowing_early_end(&text).unwrap();
@@ -1732,7 +1734,13 @@ ENDSEC;END-ISO-10303-21;",
             "ENDSEC;END-ISO-10303-22",
             "#2=()",
             "#2=A(.T);\n#3=A();",
+            "#2=A(.T ; ",
+            "#2=A(.T , .",
+            "#2=A(.T X ",
             "#2=A(\"0AB);\n#3=A();",
+            "#2=A(9223372036854775808);ENDSEC;END-ISO-10303-21;",
+            "#2=A(9223372036854775808 ",
+            "#2=A(9223372036854775808+",
             "#2=A(1.E--2",
             "#2=A(1E2E+",
             "#2=A(1.E+ ",
