@@ -4696,6 +4696,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Walls joined by a root fillet are carried to the sharp corner behind it, where their
+        /// sheets meet (#34068). New midsurfaces save it; in designs saved before it each wall ends
+        /// at its fillet, as it always did, so the steps made from its sheets keep them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bridge_root_fillets: bool,
         /// Two sheets that run on into each other across a seam a third ends on are joined there
         /// where the order they are picked in left them facing opposite ways (#38412). Written for
         /// every Midsurface made since. Missing in older designs, whose sheets are sewn as they were,

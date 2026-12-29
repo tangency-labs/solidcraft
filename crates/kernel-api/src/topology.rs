@@ -507,6 +507,15 @@ impl<'a> BodyTopology<'a> {
         }
     }
 
+    /// Each region, the infinite one first: its shells (positions as in [`BodyTopology::shells`])
+    /// and whether it is a void.
+    pub fn regions(self) -> Vec<TopoRegion> {
+        match self {
+            BodyTopology::Record(r) => r.regions.iter().map(|region| TopoRegion { shells: region.shells.clone(), void: region.void }).collect(),
+            BodyTopology::Held(t) => t.regions.clone(),
+        }
+    }
+
     /// The shells of faces that are not closed: each the first shell of no region past the
     /// infinite one (positions as in [`BodyTopology::shells`]). A body's validity names them.
     pub fn open_face_shells(self) -> Vec<usize> {
@@ -755,7 +764,7 @@ pub fn record_topology(r: &Brep) -> Topology {
         shells: r.shells.len(),
         face_shells: r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
         shell_members: r.shells.iter().map(record_shell).collect(),
-        regions: r.regions.iter().map(|region| TopoRegion { shells: region.shells.clone(), void: region.void }).collect(),
+        regions: BodyTopology::Record(r).regions(),
     }
 }
 

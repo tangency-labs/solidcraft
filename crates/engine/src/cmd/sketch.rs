@@ -704,6 +704,8 @@ impl EditSteps {
         if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
             sk = shown;
         }
+        // A sketch from before offsets came to rest (#6611) would creep on with this edit.
+        sk.free_restless_offset_ends();
         // The stored sketch is solved for its stored values.
         let stored = sk.driving_values();
         // The constraints the sketch has before the edit: a conflict message must not name one the
@@ -800,11 +802,30 @@ impl EditSteps {
             // Solved for the document's values, continuing from the stored solved state.
             Left::Solved | Left::Unsolved => {
                 let (vals, _) = doc.param_values_with(live_driven.as_ref());
+                let placed = offsets.then(|| sk.clone());
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
+                let mut unsolved = sk.clone();
                 #[cfg(test)]
                 solve_counts::record(analysis);
-                let rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                let mut rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                // An offset's end and its source's end that would push each other on for ever: the
+                // offset's ends slide instead (#6611), from where the edit left them, when the
+                // sketch solves that way.
+                let freed = placed.filter(|_| rep.keeps_orientation()).and_then(|mut placed| {
+                    let mut solved = sk.clone();
+                    solved.free_restless_offset_ends().then(|| {
+                        placed.offsets = solved.offsets;
+                        placed
+                    })
+                });
+                if let Some(mut slid) = freed {
+                    slid.refresh_offsets()?;
+                    let before = slid.clone();
+                    let again = doc.solve_sketch_with_analysis(&vals, &mut slid, &stored, None, analysis)?;
+                    if again.keeps_orientation() {
+                        (*sk, unsolved, rep) = (slid, before, again);
+                    }
+                }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
         };
@@ -4788,13 +4809,22 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b {
+    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
         return Err(bad(cmd, "that would over-constrain the sketch (it conflicts with what the other constraints already determine)"));
     }
     Ok(Some(determined_by(s, p, cmd, cid)))
+}
+
+/// The planar freedoms the target sketch has without constraint `cid`, when it has an offset with
+/// free ends: the edit that added `cid` may have freed them (#6611), and a count from before the
+/// edit lacks their freedoms.
+fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
+    let mut sk = sketch_store::read_for_command(s, p, cmd).ok().filter(|sk| sk.offsets.iter().any(|o| o.free_ends))?;
+    sk.constraints.retain(|c| c.id != cid);
+    Some(dof_now(&sk))
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as

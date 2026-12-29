@@ -17,6 +17,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "bridge_root_fillets",
             "carry_holes",
             "exclude",
             "faces_one_way",
@@ -1304,6 +1305,62 @@ fn a_floor_beside_a_wall_that_thickens_is_covered_once() {
     }
 }
 
+/// The same with root fillets along the wall's feet (#34068): the floor steps with the wall behind
+/// them as it does beside a sharp corner. A floor 100 x 60 x 3 (sheet at z = 1.5) and a wall 2 thick
+/// and 20 high, 4 thick from y = 19.97 to 47.88: the floor's 6000 mm² once and 60 x 21.5 = 1290 of
+/// wall. Before, its two sides lay over each other by the 1 mm the halfway plane steps, 32.09 mm².
+///
+/// On a floor 100 x 60 x 4 (z = 2) a wall 3 thick and 12 high is 6 thick from y = 45.2 on, where its
+/// span needs a decision and is not built. There the floor ends at x = 47 on one side and on the thin
+/// length's halfway plane, x = 51.5, on the other: 6000 - 14.8 x 4.5 mm², and 45.2 x 14 of wall. It
+/// thickens as the sharp one does: 0.4 of the area, less the 0.4 x 0.4 the two share along 45.2.
+#[test]
+fn a_floor_beside_a_wall_that_thickens_is_covered_once_behind_root_fillets() {
+    let box_at = |corner: Value, width: f64, thick: i32, height: i32| json!({"corner": corner, "length": thick, "width": width, "height": height, "operation": "join", "targets": ["P"]});
+    let first = (
+        3,
+        [box_at(json!([50, 0, 3]), 60.0, 2, 20), box_at(json!([48, 19.97, 3]), 27.91, 2, 20)],
+        json!([[50, 10, 3], [52, 10, 3], [48, 34, 3], [52, 34, 3], [50, 54, 3], [52, 54, 3]]),
+        0.5,
+        7_290.0,
+        None,
+    );
+    let second = (
+        4,
+        [box_at(json!([50, 0, 4]), 60.0, 3, 12), box_at(json!([47, 45.2, 4]), 14.8, 3, 12)],
+        json!([[50, 22.6, 4], [53, 22.6, 4], [47, 52.6, 4], [53, 52.6, 4]]),
+        2.0,
+        6_566.2,
+        Some(0.4 * 6_566.2 - 0.16 * 45.2),
+    );
+    for (floor, walls, edges, radius, area, thickened) in [first, second] {
+        for filleted in [false, true] {
+            let mut commands = vec![("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": floor, "body_name": "P"}))];
+            commands.extend(walls.iter().map(|wall| ("solid.box", wall.clone())));
+            if filleted {
+                commands.push(("solid.fillet", json!({"body": "P", "radius": radius, "edges": edges})));
+            }
+            let mut s = design(&commands);
+            let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 9});
+            let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+            let measured = |s: &Session, name: &str| {
+                let state = s.model.state();
+                let body = &state.body(name).unwrap_or_else(|| panic!("no {name}: {reply}")).body;
+                assert_eq!(solidcraft_kernel::failing_check(body), Ok(solidcraft_kernel::Checked::Passed), "{name}, filleted {filleted}");
+                solidcraft_kernel::measure(body).unwrap_or_else(|e| panic!("{e}"))
+            };
+            let made = measured(&s, "Mid").area;
+            assert!((made - area).abs() < 1e-6, "filleted {filleted}: {made} against {area}, {reply}");
+            if let Some(volume) = thickened {
+                let p = json!({"bodies": ["Mid"], "thickness": 0.4, "body_name": "Thick"});
+                s.execute("surface.thicken", &p).unwrap_or_else(|e| panic!("filleted {filleted}: {e}"));
+                let made = measured(&s, "Thick").volume;
+                assert!((made - volume).abs() < 1e-6, "filleted {filleted}: {made} against {volume}");
+            }
+        }
+    }
+}
+
 /// #43010: a floor 100 x 60 x 2 (sheet at z = 1) and a wall 3 thick and 20 high, 6 thick from y = 15
 /// to 45, where its span needs a decision and is not built. Each thin length stands on the seam of
 /// the floor's two sheets, at x = 51.5, and which two of the three were joined there went by the
@@ -2134,6 +2191,68 @@ fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default(
     assert!((limit - 6.0).abs() < 1e-9, "{a}");
     let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(s.model.state().body("Mid").is_some(), "{built}");
+}
+
+/// Issue #34068: a 100 x 100 x 4 floor with two 3 x 20 ribs and R2 root fillets along all four
+/// rib-floor roots bridges the fillets to sharp T-joints, matching the sharp panel's 14,400 mm²
+/// in 1 joined shell of 5 faces, recognising both end faces as covered rims, reporting the four
+/// bridged fillet faces in `completeness.bridged` and the build warning, and keeping stored face
+/// picks valid across rebuild.
+#[test]
+fn root_fillets_between_ribs_and_floor_bridge_to_sharp_t_joints() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [50, 50, 2], "body_name": "Panel"})),
+        ("solid.box", json!({"length": 3, "width": 100, "height": 20, "center": [30, 50, 14], "operation": "join", "targets": ["Panel"]})),
+        ("solid.box", json!({"length": 3, "width": 100, "height": 20, "center": [70, 50, 14], "operation": "join", "targets": ["Panel"]})),
+        ("solid.fillet", json!({"body": "Panel", "radius": "2 mm", "edges": [[28.5, 50, 4], [31.5, 50, 4], [68.5, 50, 4], [71.5, 50, 4]]})),
+    ]);
+    let (pairs, a) = analysed(&mut s, "Panel", json!({}));
+    assert_eq!(pairs.len(), 5, "{a}");
+    assert!(pairs.iter().all(|p| p.get("confidence").and_then(Value::as_str) == Some("high")), "{a}");
+    assert_eq!(leftovers_with(&a, "root_fillet"), 4, "{a}");
+    assert_eq!(a.pointer("/completeness/bridged").and_then(Value::as_u64), Some(4), "{a}");
+    assert_eq!(a.pointer("/completeness/uncovered").and_then(Value::as_array).map(Vec::len), Some(0), "{a}");
+    let tees = joints_of(&a, "t");
+    assert_eq!(tees.len(), 2, "{a}");
+
+    let (area, warning) = midsurface_area(&mut s, "Panel", json!({}));
+    assert!((area - 14400.0).abs() < 1e-3, "{area} against 14400.0");
+    assert!(warning.contains("4 root fillet faces") && warning.contains("bridged"), "{warning}");
+    let m = s.execute("inspect.measure", &json!({"bodies": ["Mid"]})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(m.pointer("/bodies/0/kernel/faces").and_then(Value::as_u64), Some(5), "{m}");
+    assert_eq!(m.pointer("/bodies/0/kernel/shells").and_then(Value::as_u64), Some(1), "{m}");
+
+    // Stored pair picks must lie on real B-rep faces so a full rebuild succeeds identically.
+    let rebuilt = s.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rebuilt.get("errors").and_then(Value::as_u64), Some(0), "{rebuilt}");
+    s.refresh();
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no Mid after refresh"));
+    let rebuilt_area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+    assert!((rebuilt_area - 14400.0).abs() < 1e-3, "{rebuilt_area}");
+}
+
+/// A root fillet whose walls are both confident, but whose sheets do not meet (here because a
+/// semicircular notch on the horizontal leg gives it a curved outline that `join_flat` does not
+/// move), must not be counted in `completeness.bridged` by `surface.midsurface_analyze` or
+/// claimed as bridged to a sharp joint in the build warning.
+#[test]
+fn root_fillet_whose_sheets_do_not_meet_is_reported_not_bridged() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 40, "width": 4, "height": 20, "center": [20, 2, 10], "body_name": "Bracket"})),
+        ("solid.box", json!({"length": 4, "width": 30, "height": 20, "center": [2, 15, 10], "operation": "join", "targets": ["Bracket"]})),
+        ("solid.fillet", json!({"body": "Bracket", "radius": "2 mm", "edges": [[4, 4, 10]]})),
+        ("solid.cylinder", json!({"radius": 3, "height": 6, "base": [40, -1, 10], "axis": [0, 1, 0], "operation": "cut", "targets": ["Bracket"]})),
+    ]);
+    let (pairs, a) = analysed(&mut s, "Bracket", json!({"max_thickness": "6 mm"}));
+    assert_eq!(pairs.len(), 2, "{a}");
+    assert_eq!(leftovers_with(&a, "root_fillet"), 1, "{a}");
+    assert_eq!(a.pointer("/completeness/bridged").and_then(Value::as_u64), None, "{a}");
+    let uncovered = a.pointer("/completeness/uncovered").and_then(Value::as_array).expect("uncovered array");
+    assert!(uncovered.iter().any(|u| u.get("why").and_then(Value::as_str).is_some_and(|w| w.contains("did not meet at a sharp joint"))), "{a}");
+    let (_, warning) = midsurface_area(&mut s, "Bracket", json!({"max_thickness": "6 mm"}));
+    assert!(!warning.contains("were bridged to sharp wall joints"), "{warning}");
+    assert!(warning.contains("did not meet at a sharp joint"), "{warning}");
 }
 
 /// #38813: a 120 x 60 x 2 floor (y = -30 to 30) with a wall on it that is `t` thick in some lengths

@@ -425,6 +425,7 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         tolerance,
         // an edit keeps them (`timeline.redefine`)
         faces_one_way: _,
+        bridge_root_fillets: _,
         straight_on: _,
     } = kind
     else {
