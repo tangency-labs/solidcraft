@@ -6563,7 +6563,7 @@ impl OffsetFacesExecutive {
         // (tangency-labs/solidcraft#41440) under a rounded rim, what a slot or a hole leaves of a
         // round beside the face hangs on it as a whole round does, and the rest of the corner,
         // past the cut, would stay behind
-        if split_rounds::leaves_a_round(k, b, face, tol)? {
+        if split_rounds::leaves_a_round(k, b, face, Some(t), tol)? {
             return Ok(None);
         }
         Ok(match self.beside(k, b, face, tol)? {
@@ -6739,7 +6739,14 @@ impl OffsetFacesExecutive {
             None => None,
         };
         let Some((plan, _)) = plan else {
-            return self.transform_with_rounds_off(k, b, face, surface, refused);
+            return self.transform_with_rounds_off(
+                k,
+                b,
+                face,
+                surface,
+                motion.translation(),
+                refused,
+            );
         };
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
@@ -6754,7 +6761,7 @@ impl OffsetFacesExecutive {
         let (refusal, reason) = (self.refusal, self.reason.clone());
         let moved = b.with_rollback(
             |b| {
-                self.transform_with_rounds_off(k, b, face, surface, refused)?;
+                self.transform_with_rounds_off(k, b, face, surface, motion.translation(), refused)?;
                 crate::topology::brep::p2::is_manifold_solid(b)
             },
             |r| matches!(r, Ok(true)),
@@ -6772,7 +6779,8 @@ impl OffsetFacesExecutive {
     }
 
     /// The last construction of [`Self::transform_following`]: [`Self::move_onto`] where rounds
-    /// follow `face`, else the move alone, or `refused` where that was tried.
+    /// follow `face`, else the move alone, or `refused` where that was tried. `t` is the move's
+    /// translation, `None` where it turns the face.
     ///
     /// # Errors
     ///
@@ -6783,6 +6791,7 @@ impl OffsetFacesExecutive {
         b: &mut Brep,
         face: FaceId,
         surface: Surface,
+        t: Option<crate::math::Vec3>,
         refused: Option<SolidError>,
     ) -> Result<()> {
         let tol = b.tolerance();
@@ -6800,7 +6809,7 @@ impl OffsetFacesExecutive {
             _ if !blends.is_empty() => {
                 // (tangency-labs/solidcraft#41440, #41611) a corner that a hole, a slot or a notch
                 // cuts through is none of the rounds that follow: the face would move without it
-                if split_rounds::leaves_a_round(k, b, face, tol)?
+                if split_rounds::leaves_a_round(k, b, face, t, tol)?
                     || cut_rounds::parted_from(k, b, face, &blends, tol)?
                 {
                     return Err(match refused {

@@ -87,6 +87,25 @@ fn slip_across(b: &Brep, f: FaceId, t: Vec3) -> Result<Option<f64>> {
     })
 }
 
+/// Whether the translation `t` changes the surface of face `f`; `None` where that is not decided.
+///
+/// # Errors
+///
+/// Those of the face's surface lookup; a cancel or the work limit spent.
+pub(super) fn changes(k: &Kernel, b: &Brep, f: FaceId, t: Vec3, tol: f64) -> Result<Option<bool>> {
+    if let Some(slips) = slip_across(b, f, t)? {
+        return Ok(Some(slips > SLIP * tol));
+    }
+    let Ok(motion) = FaceMotion::new(t, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0) else {
+        return Ok(None);
+    };
+    match transformed_face_surface(k, b, f, &motion) {
+        Ok(moved) => Ok(Some(moved.is_some())),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// What a stretch moves: found by [`plan`], applied by [`apply`].
 #[derive(Debug)]
 pub(super) struct Stretch {
@@ -126,20 +145,7 @@ pub(super) fn plan(
     let Ok(along) = t.unitize() else {
         return Ok(None);
     };
-    let Ok(motion) = FaceMotion::new(t, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0) else {
-        return Ok(None);
-    };
-    // whether a face's surface changes under the translation (`None`: not decided)
-    let changes = |b: &Brep, f: FaceId| -> Result<Option<bool>> {
-        if let Some(slips) = slip_across(b, f, t)? {
-            return Ok(Some(slips > SLIP * tol));
-        }
-        match transformed_face_surface(k, b, f, &motion) {
-            Ok(moved) => Ok(Some(moved.is_some())),
-            Err(e) if e.is_unported_or_cancelled() => Err(e),
-            Err(_) => Ok(None),
-        }
-    };
+    let changes = |b: &Brep, f: FaceId| changes(k, b, f, t, tol);
     if changes(b, face)? != Some(true) {
         return Ok(None);
     }

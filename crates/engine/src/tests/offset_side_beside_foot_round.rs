@@ -1260,10 +1260,10 @@ fn a_corner_whole_at_one_end_and_cut_through_at_the_other_is_not_left_behind() {
 /// section of what the side ends. Without the top rounds only Offset Face is asked: Transform Face
 /// moves such a side by itself. The same goes for the patch where a corner meets the top rounds, and
 /// for the end of a pin that a groove round it parts from the corner. A side that a groove ends
-/// moves, and the side set back behind the groove stays with its round. One move is left out, as main builds it wrong too:
-/// the tab's side moved in goes without its round. The block is 42 x 44 x 30 with upright rounds of
-/// 8, and top rounds of 4 (or 2) in the parts that say so, the slit 4 deep and 2 high, the slot above it to
-/// y = 4.
+/// moves, and the side set back behind the groove stays with its round. One move is left out, as main
+/// builds it wrong too: the tab's side moved in goes without its round. The block is 42 x 44 x 30 with
+/// upright rounds of 8, and top rounds of 4 (or 2) in the parts that say so, the slit 4 deep and 2 high,
+/// the slot above it to y = 4.
 #[test]
 fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
     let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.asin());
@@ -1371,6 +1371,121 @@ fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
                     }
                     run(&mut s, "edit.undo", json!({}));
                 } else if name == "groove" {
+                    wrong.push(format!("{label}: {done:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same slit, where what it cuts off does not touch the moved side's own round: a corner of two
+/// arcs that run into each other (8 beside the side, then 20), under top rounds of 4, and the patch
+/// where rounds of 8, 4 and 3 meet, on a surface with no name. Whole, both corners move with the side.
+/// The slot may also take the far arc's whole height beside the side's own arc, and the side may
+/// move along a front that leans to it. The arcs without the top rounds are left out, as main builds
+/// them wrong, cut or not. One half of a boss's top parted by a slot moves with its half of the rim,
+/// and the other half stays. The volumes are V = V0 + d A, with A the section of what the moved face ends.
+#[test]
+fn a_corner_whole_but_for_its_far_end_is_followed_to_there() {
+    let g = |t: f64| t / 2.0 * (16.0 - t * t).sqrt() + 8.0 * (t / 4.0).asin();
+    // the half of a disc of 15 past the chord at `a`
+    let past = |a: f64| 225.0 * (PI / 2.0 - (a / 15.0).asin()) - a * (225.0 - a * a).sqrt();
+    // the front's top round alone: neither corner at the back is rounded
+    let front = 1320.0 - (4.0 - PI) * 4.0;
+    let arcs_cut = vec![([15.0, -1.0, 9.0], [28.0, 5.0, 2.0]), ([15.0, 3.0, 9.0], [28.0, 1.0, 22.0])];
+    let patch_cut = vec![([21.0, -1.0, 26.5], [22.0, 5.0, 0.5]), ([21.0, 3.0, 26.5], [22.0, 1.0, 4.5])];
+    let slot = |y: f64, width: f64| vec![([-20.0, y, 22.0], [40.0, width, 10.0])];
+    // the front leans by atan(1/2), and what cuts it is turned as far
+    let lean = 1.25_f64.sqrt();
+    let lean_cut = vec![([17.0, -1.0, 26.5], [33.0, 5.0, 0.5]), ([17.0, 3.0, 26.5], [33.0, 1.0, 4.5])];
+    // (the name, whether the moves must build, the cuts, the section)
+    let parts = [
+        ("arcs", true, vec![], front),
+        ("arcs, cut", false, arcs_cut, front - 8.0 - 15.0 - g(1.0)),
+        (
+            "arcs, cut into the near one",
+            false,
+            vec![([15.0, -1.0, 9.0], [28.0, 7.0, 2.0]), ([15.0, 3.0, 9.0], [28.0, 3.0, 22.0])],
+            front - 12.0 - 45.0 - g(1.0) - 8.0,
+        ),
+        // the side ends above z = 15, and the far arc goes on below it past the slot
+        (
+            "arcs, side cut below",
+            false,
+            vec![([30.0, 10.5, -1.0], [13.0, 34.5, 16.0]), ([15.0, -1.0, 9.0], [28.0, 7.0, 2.0]), ([15.0, 3.0, -1.0], [28.0, 3.0, 10.0])],
+            front - 15.0 * 33.5 - 12.0 - 27.0,
+        ),
+        ("leaning", true, vec![], 1320.0 - lean * (4.0 - PI) * 4.0),
+        ("leaning, cut", false, lean_cut, 1320.0 - lean * ((4.0 - PI) * 4.0 + g(1.0) - g(0.5) + g(1.0) - 1.0)),
+        ("sizes", true, vec![], front),
+        ("sizes, cut", false, patch_cut, front - (g(1.0) - g(0.5) + g(1.0) - 1.0)),
+        ("boss", true, slot(-2.0, 4.0), past(2.0)),
+        ("boss, slot off centre", true, slot(-8.0, 4.0), past(-4.0)),
+        ("boss, slot near the edge", true, slot(-11.5, 2.5), past(-9.0)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, builds, cuts, section) in parts {
+        let mut s = Session::default();
+        let boss = name.starts_with("boss");
+        if name.starts_with("arcs") {
+            let h = 0.5_f64.sqrt();
+            let (near, far) = ([34.0, 20.0 - 12.0 * h], [34.0 - 12.0 * h, 20.0]);
+            let (start, joint, end) = ([42.0, near[1]], [near[0] + 8.0 * h, near[1] - 8.0 * h], [far[0], 0.0]);
+            run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [end, [0, 0], [0, 44], [42, 44], start]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": near, "start": start, "end": joint, "clockwise": true}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": far, "start": joint, "end": end, "clockwise": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "P"}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 4, "edges": [[21, 0, 30]]}));
+        } else if name.starts_with("leaning") {
+            run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [42, 21], [42, 65], [0, 44], [0, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "P"}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8, "edges": [[42, 21, 15]]}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 4, "edges": [[20, 10, 30]]}));
+        } else if boss {
+            run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 30, "base": [0, 0, 0], "axis": [0, 0, 1], "body_name": "P"}));
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": 3, "edges": [[15, 0, 30]]}));
+        } else {
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 42, "width": 44, "height": 30, "body_name": "P"}));
+            let edges = json!([[42, 0, 15], [21, 0, 30], [42, 22, 30]]);
+            run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": 4, "edge_radii": [8, 4, 3], "tangent_chain": false}));
+        }
+        for (corner, [length, width, height]) in cuts {
+            run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": "T"}));
+            if name.starts_with("leaning") {
+                let angle = format!("{} deg", 0.5_f64.atan().to_degrees());
+                run(&mut s, "solid.move", json!({"bodies": ["T"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": angle}));
+            }
+            run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+        }
+        let at = if boss { [0.0, 8.0, 30.0] } else { [42.0, 40.0, 20.0] };
+        let before = volume(&mut s);
+        for d in [2.0, 0.322, -0.4] {
+            let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+            let transform = |by: [f64; 3]| ("solid.transform_face", json!({"body": "P", "face": at, "translate": by}));
+            // along the leaning front, or straight out: the same body, but the front changes, so the
+            // second may be refused
+            let moves = if boss {
+                vec![(builds, offset), (builds, transform([0.0, 0.0, d]))]
+            } else if name.starts_with("leaning") {
+                vec![(false, offset), (builds, transform([d, d / 2.0, 0.0])), (false, transform([d, 0.0, 0.0]))]
+            } else {
+                vec![(builds, offset), (builds, transform([d, 0.0, 0.0]))]
+            };
+            for (builds, (command, params)) in moves {
+                let label = format!("{name}: {command} {params}");
+                let done = s.execute(command, &params);
+                if done.is_ok() {
+                    let (got, want) = (volume(&mut s), before + d * section);
+                    if rel(got, want) >= 1e-9 {
+                        wrong.push(format!("{label}: {got}, want {want}"));
+                    }
+                    run(&mut s, "edit.undo", json!({}));
+                } else if builds {
                     wrong.push(format!("{label}: {done:?}"));
                 }
             }
