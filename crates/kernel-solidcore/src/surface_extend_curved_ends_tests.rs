@@ -329,8 +329,9 @@ fn a_curved_side_that_runs_on_to_its_neighbour_on_a_cylinder_is_cut_all_along_or
 }
 
 /// Moved 2, the top of [`bulged`] and the straight piece that carries it on to the wall are one edge:
-/// five sides, as before. Up to the slanted plane z = 19 + 0.05 x that one edge is all on the plane, which
-/// cuts the wall's top off too: ∫ (14 + 0.05 x) ds over x −22…22, the x part nothing.
+/// five sides, as before. Up to a body over the slanted line z = 19 + 0.05 x that turns up along the wall,
+/// that one edge is all on the body, and what is left of the wall is the fifth side. The plane over that
+/// line would cut the wall's top off too: refused (#43244).
 #[test]
 fn a_curved_side_and_what_carries_it_on_are_one_edge() {
     let tool = slanted(19.0, 0.05);
@@ -338,8 +339,10 @@ fn a_curved_side_and_what_carries_it_on_are_one_edge() {
         let (sheet, pick) = bulged(side);
         let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::Distance(2.0));
         assert_eq!((sheet.edge_count(), out.edge_count()), (5, 5));
-        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpTo(&tool));
-        assert_eq!(out.edge_count(), 4);
-        assert_gained(&out, &sheet, 2800.0 * 0.22_f64.det_asin() - measure(&sheet).unwrap().area);
+        assert_cuts_the_sheet(&sheet, pick, ExtendLimit::UpTo(&tool));
+        let (bent, want) = up_along_the_wall(side, 19.0, 0.05 * side);
+        let out = extended(&sheet, &[pick], ExtendMode::Natural, ExtendLimit::UpToBody(&bent));
+        assert_eq!(out.edge_count(), 5);
+        assert_gained(&out, &sheet, want - measure(&sheet).unwrap().area);
     }
 }
