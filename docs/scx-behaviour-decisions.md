@@ -1459,6 +1459,7 @@ Each entry says:
 - **The case:** a block with a wall on it and a round at the wall's foot. The wall's top is moved down to the block. The round has nothing left to lean on.
 - **Before:** main's solidcore refuses this. The port up to round 42 built the plain block, without the round, and said nothing. A top moved down past its chamfer lost the chamfer in silence too, in main as well.
 - **Now:** the shape is the same and the feature says which face is used up, and near which point. An offset that ends short of what was asked is said in the words of decision 152.
+- **Known difference:** main says nothing where the moved face covers a flat neighbour whole, such as the other piece of a side that parted (26.67 by 6 mm in `a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts`). Here that is said too; the shape is the same.
 - **Partly backed:** where a part of the round's run still has its wall, scx keeps that part. What scx can't tell, it refuses by name.
 - **Not said:** where another feature moves faces for its own reasons (a thread's size, a shell to both sides, a weld).
 - **Existing designs:** they rebuild once to the same shape, and may show the new warning.
