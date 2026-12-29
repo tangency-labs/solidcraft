@@ -322,15 +322,15 @@ fn followed(
     stops.extend(knots.iter().copied().filter(|t| *t > t0 && *t < t1).take(MAX_KNOT_STOPS + 1));
     stops.sort_by(f64::total_cmp);
     stops.dedup();
-    if backward {
-        stops.pop();
-        stops.reverse();
-        stops.push(t0);
-    }
     // Dense knot vectors used to be followed at the even stops. Keep that
     // behavior when the additional knots would consume the walk's budget.
     if stops.len() > FIRST_PIECES + MAX_KNOT_STOPS {
         stops = even_stops;
+    }
+    if backward {
+        stops.pop();
+        stops.reverse();
+        stops.push(t0);
     }
     for t in stops {
         let more = walk.advance(prev, t, 0)?;
@@ -694,6 +694,25 @@ mod tests {
         let on = SurfaceEval::new(&surface).unwrap();
         let eval = CurveEval::new(&curve).unwrap();
         assert!(gap(&on, &eval, &curve, &pcs[0][0], [0.0, 1.0]).even < 0.0001);
+    }
+
+    #[test]
+    fn dense_edges_fall_back_to_even_stops_when_followed_backward() {
+        let surface = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+        };
+        let count = 1100;
+        let mut knots = vec![0.0];
+        knots.extend((0..=count).map(|i| i as f64 / count as f64));
+        knots.push(1.0);
+        let curve = BCurve::Spline { knots, points: (0..=count).map(|i| [i as f64 / count as f64, 0.0, 0.0]).collect() };
+        let seed = Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5, 0.4], [1.0, 0.0]] };
+        let on = SurfaceEval::new(&surface).unwrap();
+        let eval = CurveEval::new(&curve).unwrap();
+        let followed = followed(&on, &eval, [0.0, 1.0], &seed, [None, None], true, FIT, &curve, &Cell::new(MAX_WALK_STEPS)).unwrap();
+        assert!(gap(&on, &eval, &curve, &followed, [0.0, 1.0]).even < 0.0001);
     }
     /// #20575's loop: the cut's second piece followed round the tube the other way from the
     /// kernel's trim, a period up from it, and the seam's second use after it on the kernel's side.
