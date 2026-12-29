@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::Vec3Geom;
+use cad_values::Vec3;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use serde_json::Value;
@@ -1405,4 +1407,171 @@ fn a_groove_short_of_the_round_centre_saved_by_0_69_0_opens_unchanged() {
     let got = only_volume(&s);
     assert!((got - want).abs() < 1e-6, "volume {got}, expected {want}");
     assert_eq!(s.world_state().unwrap().bodies[0].body.face_count(), 13);
+}
+
+/// #14313: the wall 9 × 60 × 40 with a pocket 34 up from Z = 0, one side of it a cubic
+/// curve with its second control point at `[x, y]`, and a path `Up` 6 long from the pocket's roof to the wall's top.
+fn pocketed_wall([x, y]: [f64; 2]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 9, "width": 60, "height": 40, "body_name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[2.25, -30], [x, y], [9, -18], [9, -12]]}));
+    run(&mut s, "sketch.line", json!({"points": [[9, -12], [9, -30], [2.25, -30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "distance": 34, "operation": "cut", "targets": ["Wall"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [9, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Up"}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, 34], [-12, 40]], "ids": ["up"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The second control point as drawn, and the middle of the curve then, on the pocket's roof.
+const SECOND: [f64; 2] = [4.5, -24.0];
+const ON_CURVE: [f64; 3] = [6.46875, -21.0, 34.0];
+
+/// #14313: a body's edge picked as the profile of a surface sweep gives the sheet that the same
+/// edge projected into a sketch gives, and the sheet follows the edge when the pocket's curve is
+/// drawn differently. One Undo takes the sweep and its sketch away together.
+#[test]
+fn a_surface_sweep_takes_a_body_s_edge_as_its_profile_and_follows_it() {
+    let mut s = pocketed_wall(SECOND);
+    let before = s.doc.features.len();
+    let along = json!({"path_sketch": "Up", "path": ["up"]});
+    let sweep = |s: &mut Session, name: &str, profile: Value| {
+        let mut p = along.clone();
+        p.as_object_mut().unwrap().extend(profile.as_object().unwrap().clone());
+        p["body_name"] = json!(name);
+        run(s, "surface.sweep", p);
+    };
+    sweep(&mut s, "Sheet", json!({"profile_edges": [ON_CURVE], "profile_body": "Wall"}));
+    assert_eq!(s.doc.features.len(), before + 2, "a sketch and the sweep");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features.len(), before, "one Undo takes both away");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.active_sketch.is_none(), "no sketch is left open");
+    let st = s.world_state().unwrap();
+    assert!(st.body("Sheet").unwrap().body.is_surface() && st.body("Sheet").unwrap().body.face_count() == 1);
+    drop(st);
+    // 6 times the length of the curve.
+    let area = measure(&s, "Sheet").area;
+    assert!((area - 116.213).abs() < 0.01, "{area}");
+
+    // The same from a sketch the edge was projected into.
+    run(&mut s, "sketch.create", json!({"plane": {"face": [3, 20, 40]}, "name": "Drawn", "project_edges": false}));
+    let drawn = run(&mut s, "sketch.project", json!({"refs": [{"edge": ON_CURVE, "body": "Wall"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    sweep(&mut s, "Same", json!({"sketch": "Drawn", "curves": drawn["links"][0]["curves"], "path_sketch": "Up"}));
+    let same = measure(&s, "Same").area;
+    assert!((area - same).abs() < 1e-6, "{area} and {same}");
+
+    // The sheet follows the edge.
+    let mut moved = pocketed_wall(SECOND);
+    sweep(&mut moved, "Sheet", json!({"profile_edges": [ON_CURVE]}));
+    run(&mut moved, "sketch.edit", json!({"sketch": "Pocket"}));
+    let points =
+        moved.doc.find_feature("Pocket").map(|f| f.id).and_then(|id| moved.model.state().sketch(id).map(|k| k.sketch.points.clone())).unwrap();
+    let second = points.iter().find(|p| (p.pos.x - SECOND[0]).abs() + (p.pos.y - SECOND[1]).abs() < 1e-9).unwrap().id.clone();
+    run(&mut moved, "sketch.move_point", json!({"point": second, "to": [3.5, -22]}));
+    run(&mut moved, "sketch.finish", json!({}));
+    let followed = measure(&moved, "Sheet").area;
+    let mut fresh = pocketed_wall([3.5, -22.0]);
+    sweep(&mut fresh, "Sheet", json!({"profile_edges": [[6.09375, -20.25, 34]]}));
+    let drawn_so = measure(&fresh, "Sheet").area;
+    assert!((followed - area).abs() > 0.1, "the curve changed: {followed}");
+    assert!((followed - drawn_so).abs() < 1e-6, "{followed}, and {drawn_so} when drawn so");
+}
+
+/// #14313: a straight edge between two flat faces takes the face the path leaves, not the one it
+/// runs in; edges that lie round no one flat face are refused with what the profile takes, and so
+/// is a pick beside every edge, a second profile, and a body named without edges. A refusal
+/// leaves the design as it was.
+#[test]
+fn a_surface_sweep_s_edge_profile_lies_on_the_face_its_path_leaves() {
+    let mut s = pocketed_wall(SECOND);
+    let path = |more: Value| {
+        let mut p = json!({"path_body": "Wall", "path_edges": [[0, -30, 3]]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    // Up the wall's own upright edge, from the foot edge beside it: 40 × 60.
+    run(&mut s, "surface.sweep", path(json!({"profile_edges": [[0, 10, 0]], "body_name": "Side"})));
+    let side = measure(&s, "Side").area;
+    assert!((side - 2400.0).abs() < 1e-6, "{side}");
+    let count = s.doc.features.len();
+    for (refused, says) in [
+        (json!({"profile_edges": [[0, 10, 0], [9, 30, 20]], "profile_body": "Wall"}), "one flat face"),
+        (json!({"profile_edges": [[0, 10, 0]]}), "more than one body"),
+        (json!({"profile_edges": [[4, 10, 20]]}), "no body has an edge"),
+        (json!({"profile_edges": []}), "`profile_edges`"),
+        (json!({"profile_edges": [[0, 10, 0]], "sketch": "Pocket"}), "not both"),
+        (json!({"profile_body": "Wall"}), "`profile_edges`"),
+        (json!({"profile_edges": [[0, 10, 0]], "profile_body": "Nothing"}), "Nothing"),
+    ] {
+        let e = s.execute("surface.sweep", &path(refused.clone())).unwrap_err().to_string();
+        assert!(e.contains(says), "{refused}: {e}");
+        assert_eq!(s.doc.features.len(), count, "{refused} leaves nothing behind");
+    }
+    // Edit Feature can take other edges.
+    let side = s.doc.features.last().unwrap().id;
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": side, "command": "surface.sweep", "params": path(json!({"profile_edges": [[4.5, -30, 40]], "path_edges": [[0, 0, 40]]}))}),
+    );
+    let top = measure(&s, "Side").area;
+    assert!((top - 540.0).abs() < 1e-6, "{top}");
+}
+
+/// #14313: the edge is picked where the body is shown, whichever component is active and whether or
+/// not the part's move is captured: the wall's 60 long foot edge, swept up its 40 high upright one,
+/// gives the wall's own side where the wall stands. So does its foot, swept up the same edge by
+/// Sweep: that is the whole wall again.
+#[test]
+fn a_surface_sweep_takes_an_edge_of_a_moved_and_turned_part() {
+    for active in ["Part", "root", "Other"] {
+        for captured in [true, false] {
+            let mut s = crate::session();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 9, "width": 60, "height": 40, "body_name": "Wall"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5], "capture": captured}));
+            let turn = json!({"occurrence": "Part:1", "axis": [1, 2, 3], "angle": "30 deg", "origin": [3, 4, 5], "capture": captured});
+            run(&mut s, "occurrence.move", turn);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if active == "Other" {
+                run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [-20, 30, 7], "axis": [0, 0, 1], "angle": "45 deg"}));
+            }
+            if active != "root" {
+                run(&mut s, "component.activate", json!({"component": active}));
+            }
+            // The wall's corners as shown: its side at its own x = 0 is the one the sheet lies on.
+            let turned = |x: f64, y: f64, z: f64| {
+                let (at, k) = (Vec3::new(x + 34.0, y - 16.0, z), Vec3::new(1.0, 2.0, 3.0) * (1.0 / 14f64.sqrt()));
+                let (sin, cos) = (0.5, 0.75f64.sqrt());
+                at * cos + k.cross(at) * sin + k * (k.dot(at) * (1.0 - cos)) + Vec3::new(3.0, 4.0, 5.0)
+            };
+            let case = format!("{active} active, captured {captured}");
+            run(
+                &mut s,
+                "surface.sweep",
+                json!({"profile_edges": [turned(0.0, 25.0, 0.0)], "path_body": "Wall", "path_edges": [turned(0.0, 0.0, 15.0)], "body_name": "Side"}),
+            );
+            let area = measure(&s, "Side").area;
+            assert!((area - 2400.0).abs() < 1e-6, "{case}: {area}");
+            let world = s.world_state().unwrap();
+            let shown = world.body("Side").unwrap().mesh();
+            for corner in [turned(0.0, 0.0, 0.0), turned(0.0, 60.0, 0.0), turned(0.0, 0.0, 40.0), turned(0.0, 60.0, 40.0)] {
+                let off = shown.positions.iter().map(|q| (*q - corner).len()).fold(f64::INFINITY, f64::min);
+                assert!(off < 1e-6, "{case}: no corner of the sheet at {corner:?}, the nearest is {off} away");
+            }
+            drop(world);
+
+            // The sheet lies on the wall's side now, so Sweep starts from the design without it.
+            run(&mut s, "edit.undo", json!({}));
+            let foot = json!({"face": turned(4.0, 25.0, 0.0), "path_body": "Wall", "path_edges": [turned(0.0, 0.0, 15.0)], "operation": "new", "body_name": "Again"});
+            run(&mut s, "solid.sweep", foot);
+            let volume = measure(&s, "Again").volume;
+            assert!((volume - 21_600.0).abs() < 1e-6, "{case}: {volume}");
+        }
+    }
 }

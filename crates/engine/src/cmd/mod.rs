@@ -124,6 +124,7 @@ mod drawing_table;
 mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
+mod edge_profile;
 mod edit;
 pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;

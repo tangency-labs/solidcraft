@@ -184,16 +184,27 @@ pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
 /// The path picked as a chain of a body's edges: the body and a point on each edge (#2216).
 /// `None` when the path is the curves of a sketch, which is the other way a path is picked.
 pub fn edge_path(picks: &[Sel]) -> Result<Option<(String, Vec<Value>)>, String> {
+    body_edges(picks, "the path is either the curves of a sketch or the edges of a body", "the path's edges must be of one body")
+}
+
+/// The profile picked as edges of a body, as [`edge_path`] reads a path (#14313).
+pub fn edge_profile(picks: &[Sel]) -> Result<Option<(String, Vec<Value>)>, String> {
+    body_edges(picks, "the profile is either profiles and curves of a sketch or the edges of a body", "the profile's edges must be of one body")
+}
+
+/// The body the picked edges are on and a point on each: `mixed` when other picks are among
+/// them, `apart` when they are on several bodies. `None` when no edge is picked.
+fn body_edges(picks: &[Sel], mixed: &str, apart: &str) -> Result<Option<(String, Vec<Value>)>, String> {
     let edges: Vec<&Sel> = picks.iter().filter(|x| matches!(x, Sel::Edge { .. })).collect();
     if edges.is_empty() {
         return Ok(None);
     }
     if edges.len() != picks.len() {
-        return Err("the path is either the curves of a sketch or the edges of a body".into());
+        return Err(mixed.into());
     }
     let Some(Sel::Edge { body, .. }) = edges.first().copied() else { return Ok(None) };
     if edges.iter().any(|x| !matches!(x, Sel::Edge { body: b, .. } if b == body)) {
-        return Err("the path's edges must be of one body".into());
+        return Err(apart.into());
     }
     let points =
         edges.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(crate::selection::point_value(*point)) } else { None }).collect();

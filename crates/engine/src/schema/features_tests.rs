@@ -727,6 +727,8 @@ fn sweep_schemas_and_the_key_check_agree() {
         "path_body",
         "path_edges",
         "path_sketch",
+        "profile_body",
+        "profile_edges",
         "profiles",
         "sketch",
         "stays_surface",

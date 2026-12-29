@@ -437,11 +437,11 @@ fn pending_component_frame(s: &Session, owner: u64) -> Option<Mat> {
     (!is_identity(&m)).then_some(m)
 }
 
-/// Whether an extrude or a revolve with `params` takes a body face as its profile. It captures
-/// the positions of the face's part before it reads the points it runs to or from, so those stay
-/// where they are shown.
+/// Whether an extrude, a revolve or a sweep with `params` takes a body face, or edges round one
+/// (`surface.sweep`), as its profile. It captures the positions of the face's part before it reads
+/// the points it runs to or from, or its path, so those stay where they are shown.
 fn face_profile(params: &Map<String, Value>) -> bool {
-    ["face", "faces"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+    ["face", "faces", "profile_edges"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
 }
 
 /// The component of the sketch an extrude or a revolve with `params` takes its profile from, by
@@ -455,8 +455,8 @@ fn sketch_component(s: &Session, params: &Map<String, Value>) -> Option<u64> {
     s.doc.feature(sketch).map(|f| f.component)
 }
 
-/// World names of the bodies whose pending moves a face-profile extrude or revolve captures before
-/// reading its Object points (the face body's occurrence path and the active author path), or
+/// World names of the bodies whose pending moves a face-profile extrude, revolve or sweep captures
+/// before reading its Object points or its path (the face body's occurrence path and the active author path), or
 /// `None` when the profile is not a face. A point on another body whose move stays pending still
 /// goes through [`pending_pick_frame`].
 fn face_captured_bodies(
@@ -478,8 +478,8 @@ fn face_captured_bodies(
     let face_point = params
         .get("face")
         .and_then(crate::params::vec3)
-        .or_else(|| params.get("faces").and_then(Value::as_array).and_then(|faces| faces.first()).and_then(crate::params::vec3));
-    let face_body = params.get("face_body").and_then(Value::as_str);
+        .or_else(|| ["faces", "profile_edges"].iter().find_map(|k| params.get(*k)?.as_array()?.first().and_then(crate::params::vec3)));
+    let face_body = ["face_body", "profile_body"].iter().find_map(|k| params.get(*k)?.as_str());
     if let Some(p) = face_point {
         let mut shown = Vec::new();
         frame_at(s, world, f, p, face_body, Some(&mut shown));
@@ -774,18 +774,21 @@ impl Mapper<'_> {
         self.local_point(&m, p)
     }
 
-    /// [`K::PendingPicks`]: each point of a list.
+    /// [`K::PendingPicks`]: each point of a list. A point on a body that the capture of a face
+    /// profile clears stays where it is shown.
     fn pending_points(&mut self, v: &Value) -> Option<Value> {
         let mut any = false;
         let moved: Vec<Value> = v
             .as_array()?
             .iter()
-            .map(|x| match crate::params::vec3(x).and_then(|p| Some((p, pending_pick_frame(self.s, p)?))) {
-                Some((p, m)) => {
-                    any = true;
-                    pt(apply_point(&m, p))
+            .map(|x| {
+                match crate::params::vec3(x).filter(|p| !self.on_face_captured_body(*p)).and_then(|p| Some((p, pending_pick_frame(self.s, p)?))) {
+                    Some((p, m)) => {
+                        any = true;
+                        pt(apply_point(&m, p))
+                    }
+                    None => x.clone(),
                 }
-                None => x.clone(),
             })
             .collect();
         any.then(|| {
@@ -2469,7 +2472,11 @@ fn map_local_with_input(
     } else {
         obj
     };
-    let face_captures = if matches!(id, "solid.extrude" | "solid.revolve") { face_captured_bodies(s, world, &command_frames, obj) } else { None };
+    let face_captures = if matches!(id, "solid.extrude" | "solid.revolve" | "solid.sweep" | "surface.sweep") {
+        face_captured_bodies(s, world, &command_frames, obj)
+    } else {
+        None
+    };
     let design = if matches!(id, "solid.extrude" | "solid.revolve") && !face_profile(obj) {
         sketch_component(s, obj).and_then(|c| pending_component_frame(s, c))
     } else {
