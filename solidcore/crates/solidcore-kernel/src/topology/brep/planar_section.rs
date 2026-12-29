@@ -537,22 +537,16 @@ pub fn radial_profile(
             // Cutting all at the representative height can miss one by roundoff.
             let cuts = varying.iter().map(|span| {
                 let [start, end] = span.stations;
-                let cut = if z == lo && start == i {
-                    span.heights[0]
+                let (cut, at_rim) = if z == lo && start == i {
+                    (span.heights[0], true)
                 } else if z == hi && end == i + 1 {
-                    span.heights[1]
+                    (span.heights[1], true)
                 } else {
-                    z
+                    (z, false)
                 };
-                (*span, cut)
+                (*span, cut, at_rim)
             });
-            let mut radius = profile_section_radius(k, b, cuts, tolerance, &bi, constant)?;
-            if radius.is_none() && (z == first || z == last) {
-                let opts =
-                    radial_section_options(faces.iter().map(|span| span.face).collect(), tolerance);
-                radius = radius_of_end_contact(k, b, z, tolerance, &opts, &bi)?;
-            }
-            if let Some(radius) = radius {
+            if let Some(radius) = profile_section_radius(k, b, cuts, tolerance, &bi, constant)? {
                 let point = [z, radius];
                 if let Some(&[height, last_radius]) = run.last().filter(|p| p[0] == z) {
                     if (last_radius - radius).abs() <= tolerance {
@@ -562,7 +556,7 @@ pub fn radial_profile(
                     runs.push(vec![[height, last_radius], point]);
                 }
                 run.push(point);
-            } else if lo < z && z < hi && !run.is_empty() {
+            } else if z < hi && !run.is_empty() {
                 runs.push(std::mem::take(&mut run));
             }
         }
@@ -663,12 +657,12 @@ fn parallel_profile_span(
 fn profile_section_radius<'a>(
     k: &Kernel,
     b: &mut Brep,
-    cuts: impl Iterator<Item = (&'a ProfileSpan, f64)>,
+    cuts: impl Iterator<Item = (&'a ProfileSpan, f64, bool)>,
     tolerance: f64,
     bi: &Binomials,
     mut radius: Option<f64>,
 ) -> Result<Option<f64>> {
-    for (span, height) in cuts {
+    for (span, height, at_rim) in cuts {
         // Faces are in decreasing order of their certified upper bound. Allow the
         // section tracing tolerance on the witness before excluding an entire face.
         if radius.is_some_and(|r| r > span.radius_upper + tolerance) {
@@ -676,7 +670,13 @@ fn profile_section_radius<'a>(
         }
         k.check_cancelled(OP_SECTION)?;
         let opts = radial_section_options(vec![span.face], tolerance);
-        if let Some(r) = radius_of_section(k, b, height, &opts, bi)? {
+        let contact = if at_rim {
+            radius_of_end_contact(k, b, span.face, height, tolerance, bi)?
+        } else {
+            None
+        };
+        let section = radius_of_section(k, b, height, &opts, bi)?;
+        if let Some(r) = contact.into_iter().chain(section).reduce(f64::max) {
             radius = Some(radius.map_or(r, |previous| previous.max(r)));
         }
     }
@@ -703,35 +703,29 @@ fn radial_section_options(faces: Vec<FaceId>, tolerance: f64) -> PlanarSectionOp
 fn radius_of_end_contact(
     k: &Kernel,
     b: &Brep,
+    face: FaceId,
     z: f64,
     tolerance: f64,
-    opts: &PlanarSectionOptions,
     bi: &Binomials,
 ) -> Result<Option<f64>> {
     let mut radius: Option<f64> = None;
-    let mut seen = std::collections::HashSet::new();
-    for &face in opts.subset_faces.iter().flatten() {
-        for id in face4::edges(b, face, None, false, None)? {
-            if !seen.insert(id) {
-                continue;
-            }
-            k.check_cancelled(OP_SECTION)?;
-            let Some(curve) = edge::curve(b, id)? else {
-                continue;
-            };
-            let interval = edge::interval(b, id)?;
-            let [low, high] = curve.directional_ends(k, &interval, Vec3::Z)?;
-            let on = |p: Point3| (p.z - z).abs() <= tolerance;
-            if low.z == high.z && on(low) {
-                let r = crate::query::farthest_point::farthest_radius_on_section(
-                    k, curve, &interval, face, bi,
-                )?;
+    for id in face4::edges(b, face, None, false, None)? {
+        k.check_cancelled(OP_SECTION)?;
+        let Some(curve) = edge::curve(b, id)? else {
+            continue;
+        };
+        let interval = edge::interval(b, id)?;
+        let [low, high] = curve.directional_ends(k, &interval, Vec3::Z)?;
+        let on = |p: Point3| (p.z - z).abs() <= tolerance;
+        if on(low) && on(high) {
+            let r = crate::query::farthest_point::farthest_radius_on_section(
+                k, curve, &interval, face, bi,
+            )?;
+            radius = Some(radius.map_or(r, |previous| previous.max(r)));
+        } else {
+            for p in [low, high].into_iter().filter(|&p| on(p)) {
+                let r = crate::math::det::hypot(p.x, p.y);
                 radius = Some(radius.map_or(r, |previous| previous.max(r)));
-            } else {
-                for p in [low, high].into_iter().filter(|&p| on(p)) {
-                    let r = crate::math::det::hypot(p.x, p.y);
-                    radius = Some(radius.map_or(r, |previous| previous.max(r)));
-                }
             }
         }
     }
