@@ -54,7 +54,7 @@
 //! - **Not ported here.** The `SM_DEBUG_CODE` drawing blocks and
 //!   `SM_VALIDATE_INTERSECTORS`.
 
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
@@ -75,7 +75,7 @@ use crate::query::face::p3::{surface_bounding_box, surface_is_planar};
 use crate::surface::plane::Plane;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as brep1;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
@@ -379,6 +379,8 @@ struct ProfileSpan {
     face: FaceId,
     heights: [f64; 2],
     stations: [usize; 2],
+    radius_upper: f64,
+    parallel: bool,
 }
 
 /// Sample the outer radius of `b` at `intervals` equally spaced heights about `axis`.
@@ -455,18 +457,30 @@ pub fn radial_profile(
             .saturating_sub(1)
     };
     let mut profile_spans = Vec::new();
+    let mut scratch = None;
     for (face, heights) in spans {
         let stations = heights.map(station);
         if stations[0] == stations[1] {
             flats.push((face, heights[0]));
             continue;
         }
+        let radius_upper = crate::query::face::p1::proved_face_box(k, b, face, &mut scratch)?
+            .map_or(f64::INFINITY, |bounds| {
+                let [lo, hi] = [bounds.min(), bounds.max()];
+                let x = lo.x.abs().max(hi.x.abs());
+                let y = lo.y.abs().max(hi.y.abs());
+                crate::geom::interval_vector::norm([x, y, 0.0].map(Into::into)).hi
+            });
+        let parallel = parallel_profile_span(b, face, heights, tolerance)?;
         profile_spans.push(ProfileSpan {
             face,
             heights,
             stations,
+            radius_upper,
+            parallel,
         });
     }
+    profile_spans.sort_by(|a, b| b.radius_upper.total_cmp(&a.radius_upper));
     let flats: Vec<_> = flats
         .into_iter()
         .map(|(face, z)| (face, station(z)))
@@ -494,10 +508,26 @@ pub fn radial_profile(
             }
             continue;
         }
+        let mut constant: Option<f64> = None;
+        let mut varying = Vec::new();
+        for &span in &faces {
+            if constant.is_some_and(|r| r > span.radius_upper + tolerance) {
+                break;
+            }
+            if span.parallel {
+                let opts = radial_section_options(vec![span.face], tolerance);
+                if let Some(r) = radius_of_section(k, b, lo.midpoint(hi), &opts, &bi)? {
+                    constant = Some(constant.map_or(r, |previous| previous.max(r)));
+                    continue;
+                }
+            }
+            varying.push(span);
+        }
+        varying.retain(|span| constant.is_none_or(|r| r <= span.radius_upper + tolerance));
         let between = grid
             .iter()
             .copied()
-            .filter(|&z| z - lo > tolerance && hi - z > tolerance);
+            .filter(|&z| !varying.is_empty() && z - lo > tolerance && hi - z > tolerance);
         for z in std::iter::once(lo)
             .chain(between)
             .chain(std::iter::once(hi))
@@ -505,34 +535,18 @@ pub fn radial_profile(
             k.check_cancelled(OP)?;
             // At a shared station, cut each ending or starting face at its own rim.
             // Cutting all at the representative height can miss one by roundoff.
-            let mut cuts: Vec<_> = faces
-                .iter()
-                .map(|span| {
-                    let [start, end] = span.stations;
-                    let cut = if z == lo && start == i {
-                        span.heights[0]
-                    } else if z == hi && end == i + 1 {
-                        span.heights[1]
-                    } else {
-                        z
-                    };
-                    (span.face, cut)
-                })
-                .collect();
-            cuts.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-            let mut radius: Option<f64> = None;
-            for group in cuts.chunk_by(|a, b| a.1 == b.1) {
-                let Some(&(_, cut)) = group.first() else {
-                    continue;
+            let cuts = varying.iter().map(|span| {
+                let [start, end] = span.stations;
+                let cut = if z == lo && start == i {
+                    span.heights[0]
+                } else if z == hi && end == i + 1 {
+                    span.heights[1]
+                } else {
+                    z
                 };
-                let opts = radial_section_options(
-                    group.iter().map(|&(face, _)| face).collect(),
-                    tolerance,
-                );
-                if let Some(r) = radius_of_section(k, b, cut, &opts, &bi)? {
-                    radius = Some(radius.map_or(r, |previous| previous.max(r)));
-                }
-            }
+                (*span, cut)
+            });
+            let mut radius = profile_section_radius(k, b, cuts, tolerance, &bi, constant)?;
             if radius.is_none() && (z == first || z == last) {
                 let opts =
                     radial_section_options(faces.iter().map(|span| span.face).collect(), tolerance);
@@ -588,6 +602,85 @@ pub fn radial_profile(
         }
     }
     Ok(Some(runs))
+}
+
+/// An axially ruled surface has identical sections wherever its trim consists
+/// of vertical rulings and edges at the two ends.
+fn parallel_profile_span(
+    b: &Brep,
+    face: FaceId,
+    [lo, hi]: [f64; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(surface) = face2::surface(b, face)? else {
+        return Ok(false);
+    };
+    let along_z = |v: Vec3| v.x == 0.0 && v.y == 0.0;
+    let parallel = match surface.kind() {
+        SurfaceKind::Plane(plane) => plane.position().z_axis().z == 0.0,
+        SurfaceKind::Cone(cone) => {
+            let cylinder = cone.semi_angle_deg == 0.0 && along_z(cone.rev.position.z_axis());
+            if cylinder
+                && along_z(cone.rev.position.origin())
+                && face2::outer_loops(b, face)?.len() == 1
+            {
+                // A connected coaxial cylinder meets every height in its span at
+                // the same radius, including when a helical trim changes the arc.
+                return Ok(true);
+            }
+            cylinder
+        }
+        SurfaceKind::SurfOfExtrusion(surface) => along_z(surface.extrusion_vec),
+        _ => false,
+    };
+    if !parallel {
+        return Ok(false);
+    }
+    let at_end = |z: f64| (z - lo).abs() <= tolerance || (z - hi).abs() <= tolerance;
+    let ids = face4::edges(b, face, None, false, None)?;
+    for id in &ids {
+        let Some(curve) = edge::curve(b, *id)? else {
+            return Ok(false);
+        };
+        let proved = match curve.kind() {
+            CurveKind::Line(line) => {
+                let direction = line.line_vector();
+                along_z(direction) || (direction.z == 0.0 && at_end(line.line_point().z))
+            }
+            CurveKind::Ellipse(ellipse) => {
+                let frame = &ellipse.position;
+                frame.x_axis().z == 0.0 && frame.y_axis().z == 0.0 && at_end(frame.origin().z)
+            }
+            _ => false,
+        };
+        if !proved {
+            return Ok(false);
+        }
+    }
+    Ok(!ids.is_empty())
+}
+
+fn profile_section_radius<'a>(
+    k: &Kernel,
+    b: &mut Brep,
+    cuts: impl Iterator<Item = (&'a ProfileSpan, f64)>,
+    tolerance: f64,
+    bi: &Binomials,
+    mut radius: Option<f64>,
+) -> Result<Option<f64>> {
+    for (span, height) in cuts {
+        // Faces are in decreasing order of their certified upper bound. Allow the
+        // section tracing tolerance on the witness before excluding an entire face.
+        if radius.is_some_and(|r| r > span.radius_upper + tolerance) {
+            break;
+        }
+        k.check_cancelled(OP_SECTION)?;
+        let opts = radial_section_options(vec![span.face], tolerance);
+        if let Some(r) = radius_of_section(k, b, height, &opts, bi)? {
+            radius = Some(radius.map_or(r, |previous| previous.max(r)));
+        }
+    }
+    Ok(radius)
 }
 
 fn radial_section_options(faces: Vec<FaceId>, tolerance: f64) -> PlanarSectionOptions {
@@ -727,7 +820,16 @@ fn planar_section_curves(
     let mut touches: Vec<(Curve, Option<Curve>, FaceId, f64)> = Vec::new();
 
     // get all faces
-    let faces = brep1::faces(b, None)?;
+    let faces = if require_complete {
+        // Radial sections need the greatest distance only, so their caller can supply
+        // a single face without visiting all the faces of the body.
+        match &opts.subset_faces {
+            Some(faces) => faces.clone(),
+            None => brep1::faces(b, None)?,
+        }
+    } else {
+        brep1::faces(b, None)?
+    };
 
     // the faces asked for, sorted once so each face's check is a binary search, keeping a
     // whole-body section linear in the number of faces
