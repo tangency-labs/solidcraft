@@ -4585,7 +4585,7 @@ mod tests {
         assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "a body that did not change is not measured");
     }
 
-    /// Two half balls on opposite sides of a block, scaled 1.05 times along Y, so both are splines
+    /// Two equal half balls on one side of a block, scaled 1.05 times along Y, so both are splines
     /// of one area. In one body the first ball's trims are a tenth too wide, in the other the
     /// second's: one round's area grows by what the other's shrinks, and the sums are the same.
     /// It is said all the same.
@@ -4595,9 +4595,9 @@ mod tests {
         use solidcraft_kernel::api::record::brep::{Curve2, Loop};
         let mut s = Session::default();
         for (command, params) in [
-            ("solid.box", json!({"body_name": "P", "length": 100, "width": 70, "height": 40, "corner": [0, 0, 0]})),
+            ("solid.box", json!({"body_name": "P", "length": 100, "width": 140, "height": 40, "corner": [0, 0, 0]})),
             ("solid.sphere", json!({"center": [100, 35, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
-            ("solid.sphere", json!({"center": [0, 35, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
+            ("solid.sphere", json!({"center": [100, 105, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
             ("solid.scale", json!({"bodies": ["P"], "factor": 1, "factors": [1, 1.05, 1]})),
         ] {
             s.execute(command, &params).unwrap();
