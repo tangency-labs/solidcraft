@@ -1216,7 +1216,9 @@ pub struct BrowserVisibilityParams {
     /// also the groups inside them and every item in them, in one step. Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
-    /// Exact placements and their descendants, each by its occurrence ids.
+    /// Exact placements and their descendants, each by its occurrence ids. Hiding one and showing
+    /// it again leaves the bodies hidden one by one below it hidden. Showing one that is not
+    /// hidden itself, or whose bodies are all hidden, shows them too.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
     pub paths: Option<PlacementPaths>,
@@ -2361,6 +2363,10 @@ pub struct RedefineSketchResult {
     /// For a world plane put into a component that is moved or turned: how it was stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Features that worked before and fail with the sketch on its new plane. Absent when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<super::edit::FailingFeature>,
     /// What the session reports for every sketch command: the ids of the points, curves,
     /// constraints and dimensions the sketch gained, `{points, curves, constraints, dimensions}`.
     /// The handler leaves it out; the session adds it.
