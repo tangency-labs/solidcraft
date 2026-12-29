@@ -1584,10 +1584,20 @@ fn free_ends(look: &Look, faces: [usize; 2], thickness: f64, fit: f64, analytic:
 fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -> std::result::Result<Option<f64>, KernelError> {
     use solidcraft_kernel::api::record::brep::Surface as S;
     let mut most = 0.0_f64;
-    for (i, f) in made.try_record()?.faces.iter().enumerate() {
+    // A mesh body counts as one face, but has no exact one.
+    let faces = if made.is_mesh() { 0 } else { made.face_count() };
+    for i in 0..faces {
         if matches!(
-            f.surface,
-            S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. } | S::BallPatch { .. }
+            made.face_exact(i).map(|f| f.surface),
+            Some(
+                S::Plane { .. }
+                    | S::PlaneThrough { .. }
+                    | S::Cylinder { .. }
+                    | S::Cone { .. }
+                    | S::Sphere { .. }
+                    | S::Torus { .. }
+                    | S::BallPatch { .. }
+            )
         ) {
             continue;
         }
@@ -5542,8 +5552,7 @@ fn curved_meetings(tried: &[(Line, usize, usize)], listed: &[FlatJoint], curved:
 /// `kind`: what [`flat_joints`] lists when the build fails before it joins them, or when the
 /// joint lines it makes cannot be read.
 fn meeting_anywhere(body: &Body, pairs: &[Pair], kind: &FlatJointKind) -> Vec<FlatJoint> {
-    let Ok(record) = body.try_record() else { return Vec::new() };
-    let q = Query::new(record);
+    let q = Query::of(body);
     let mut out: Vec<FlatJoint> = Vec::new();
     for e in 0..body.edge_count() {
         let on = q.edge_faces(e);
