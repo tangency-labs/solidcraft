@@ -36,7 +36,7 @@ pub(crate) fn retried<T>(
     let mut done = run(f);
     let mut renamed_to = None;
     let mut on_copies = Vec::new();
-    while let Err(DocError::Reselect { reference, .. }) = &done {
+    while let Err(DocError::Reselect { reference, .. }) = done.as_ref().map_err(DocError::peeled) {
         let Some((next, copied)) = renamed(doc, st, renamed_to.as_ref().unwrap_or(f), reference) else { break };
         if copied {
             on_copies.push(crate::name_lookup::found_by_geometry(reference));

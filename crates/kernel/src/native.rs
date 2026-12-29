@@ -114,6 +114,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         taken: _,
         mass: _,
         volume: _,
+        said_volume: _,
         bounds: _,
         placed: _,
         topo: _,

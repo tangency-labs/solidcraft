@@ -134,6 +134,83 @@ pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
     Ok(Some(tensor))
 }
 
+/// The relative accuracy a volume is measured to for a message ([`volume_to_say`]): ten times
+/// finer than the 1e-6 two volumes have to differ by to be told apart there.
+const SAID_ACCURACY: f64 = 1e-7;
+
+/// The work a volume for a message may take (scx's budget units). Nine bodies in ten of the saved
+/// designs need less; on the walls of a thickened loft it lasts for under a second, where their
+/// whole volume took thirty.
+const SAID_WORK: u64 = 1 << 17;
+
+/// A volume measured to be said, and how far off it may be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SaidVolume {
+    /// mm³.
+    pub volume: f64,
+    /// The integration's own estimate of its error (mm³).
+    pub error: f64,
+}
+
+impl SaidVolume {
+    /// The volume in mm³ with the decimals its error leaves certain, three at most.
+    pub fn text(&self) -> String {
+        let decimals = (0..=3).rev().find(|d| self.error <= 0.5 * 10f64.powi(-d)).unwrap_or(0);
+        format!("{:.*}", usize::try_from(decimals).unwrap_or(0), self.volume)
+    }
+}
+
+/// Why a body has no volume for a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsaid {
+    /// It takes more than [`SAID_WORK`] to measure.
+    TooLong,
+    /// It cannot be measured, or not to a use, or the measuring was called off.
+    Unmeasured,
+}
+
+/// The volume of `b` for a message, measured with no more than [`SAID_WORK`]: a message is not worth
+/// more. It takes far less than [`measure_mass`], which integrates the area and the moments too, to
+/// 1e-9: that took most of the time a design with thick offset walls needed to open. What was
+/// measured already is read back, and a body is integrated for this once, refused or not. A sheet
+/// encloses nothing and costs nothing.
+///
+/// # Errors
+/// [`Unsaid`].
+pub fn volume_to_say(b: &Body) -> std::result::Result<SaidVolume, Unsaid> {
+    let _span = solidcraft_profile::span("kernel", "volume_to_say");
+    if let Some(mb) = &b.mesh {
+        return Ok(SaidVolume { volume: mb.measure().0.volume, error: 0.0 });
+    }
+    let known = b.mass.lock().ok().and_then(|m| *m).map(|(v, _, _)| v).or_else(|| b.volume.lock().ok().and_then(|v| *v));
+    if let Some(volume) = known {
+        return Ok(SaidVolume { volume, error: volume.abs() * ACCURACY });
+    }
+    if let Some(said) = b.said_volume.get() {
+        return *said;
+    }
+    let said = volume_within(b, SAID_WORK);
+    // One that was called off says nothing of the body.
+    if said.is_ok() || !crate::watch::cancelled() {
+        let _ = b.said_volume.set(said);
+    }
+    said
+}
+
+/// [`volume_to_say`], measured with `work` at most.
+fn volume_within(b: &Body, work: u64) -> std::result::Result<SaidVolume, Unsaid> {
+    let accuracy = scx_mass::RelAccuracy::new(SAID_ACCURACY).map_err(|_| Unsaid::Unmeasured)?;
+    let mut budget = scx_num::budget::Budget::new(work);
+    let mut scratch = scx_brep::op::Scratch::new();
+    let brep = b.scx().map_err(|_| Unsaid::Unmeasured)?;
+    match scx_mass::volume(brep, accuracy, &mut scratch, &mut budget, &crate::scx::call_stop()) {
+        // One whose error is a good part of it would be no volume to say.
+        Ok(found) if found.error <= 1e-3 * found.value.abs() => Ok(SaidVolume { volume: found.value, error: found.error }),
+        Err(scx_mass::MassError::Exhausted { .. }) => Err(Unsaid::TooLong),
+        _ => Err(Unsaid::Unmeasured),
+    }
+}
+
 /// scx's inertia as the tensor's rows.
 fn tensor_of(i: &scx_mass::Sym3) -> [[f64; 3]; 3] {
     [[i.xx, i.xy, i.zx], [i.xy, i.yy, i.yz], [i.zx, i.yz, i.zz]]
@@ -1189,6 +1266,36 @@ mod tests {
         assert!(moved.mass.lock().unwrap().is_none(), "moved body must compute its own centroid");
         let m = measure_mass(&moved).unwrap();
         assert!((m.centroid - (first.centroid + Vec3::new(12.0, -4.0, 3.0))).len() < 1e-9);
+    }
+
+    /// A volume for a message is measured once for a body and its clones, within the error it
+    /// states, and is said with the decimals that error leaves certain.
+    #[test]
+    fn a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain() {
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap();
+        let said = volume_to_say(&post).unwrap();
+        assert!((said.volume - 40.0 * PI).abs() <= said.error.max(1e-9) && said.error <= 1e-7 * 40.0 * PI, "{said:?}");
+        assert_eq!(said.text(), "125.664");
+        assert!(post.mass.lock().unwrap().is_none(), "the area and the moments are not integrated for it");
+        assert_eq!(post.clone().said_volume.get(), Some(&Ok(said)), "shared by clones");
+
+        // One that was measured already is read back.
+        let other = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap();
+        let exact = measure_mass(&other).unwrap().volume;
+        assert_eq!(volume_to_say(&other).unwrap().volume.to_bits(), exact.to_bits());
+        assert!(other.said_volume.get().is_none(), "not measured again");
+
+        // One that took too much work stays without, and is not tried again.
+        let hard = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap();
+        assert_eq!(volume_within(&hard, 10), Err(Unsaid::TooLong));
+        hard.said_volume.set(Err(Unsaid::TooLong)).unwrap();
+        assert_eq!(volume_to_say(&hard.clone()), Err(Unsaid::TooLong));
+
+        let text = |volume: f64, error: f64| SaidVolume { volume, error }.text();
+        assert_eq!(text(48019.0584, 0.0004), "48019.058");
+        assert_eq!(text(48019.0584, 0.004), "48019.06");
+        assert_eq!(text(48019.0584, 0.04), "48019.1");
+        assert_eq!(text(48019.0584, 3.0), "48019");
     }
 
     /// What a cut took: a block 20 mm on a side less a 4 × 6 × 8 mm box strictly inside it is a

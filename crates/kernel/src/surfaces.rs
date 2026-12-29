@@ -1970,6 +1970,13 @@ pub(crate) fn thicken_to(body: &Body, thickness: f64, symmetric: bool, side: Thi
     with_every_face(body, &|face, _| thickness * ways.get(face).copied().unwrap_or(1.0), symmetric, wall)
 }
 
+/// Whether the sheet `body`, which closes on itself, tells the space it encloses from the outside at every
+/// face, so that a thickness can go to its outside (scx's D196). One made with a single shell round both
+/// sides of its faces, as a tube swept once round is, tells nothing (scx PF11954): it grows the way the faces look.
+pub fn closed_sheet_records_its_inside(body: &Body) -> Result<bool> {
+    Ok(body.is_surface() && crate::offset_backend::closed_sides(body)?.iter().all(Option::is_some))
+}
+
 /// For each face of `body`, 1 where a positive thickness grows its wall along the face's normal, -1 where
 /// it grows against it: a face of a closed sheet that looks into it, thickened outward.
 fn growth(body: &Body, side: ThickenSide) -> Result<Vec<f64>> {

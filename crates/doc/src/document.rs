@@ -4378,8 +4378,8 @@ pub enum FeatureKind {
         #[serde(default)]
         symmetric: bool,
         /// A closed sheet grows to its outside for a positive thickness, whichever way its faces look
-        /// (scx PF11450, behaviour decision 249). Set in a Thicken made now. One saved without it goes
-        /// on growing the way the faces look (`format/pending/thicken-closed-sheet-outside.rs`).
+        /// (scx PF11450, behaviour decision 249). Set in a Thicken made now of closed sheets that all record
+        /// their inside. One saved without it goes on growing the way the faces look (`format/pending/thicken-closed-sheet-outside.rs`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         closed_outside: bool,
         /// Construction chosen at authoring, in source body order. A true slot
