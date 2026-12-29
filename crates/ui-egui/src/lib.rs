@@ -4114,6 +4114,8 @@ impl SolveApp {
             id,
             "view.fit"
                 | "view.home"
+                | "view.roll_left"
+                | "view.roll_right"
                 | "select.dimensions_on_click"
                 | "view.tool.zoom"
                 | "view.pan_mode"

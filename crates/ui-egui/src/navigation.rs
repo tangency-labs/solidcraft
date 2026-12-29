@@ -807,8 +807,8 @@ pub(crate) fn rolls_view(id: &str) -> Option<bool> {
 /// Roll the view about the line of sight, animated as the arrows' steps are.
 pub(crate) fn roll(app: &mut SolveApp, clockwise: bool, degrees: f64) {
     let action = if clockwise { "clockwise" } else { "counterclockwise" };
-    // From where a step in flight is going, so taps add up.
-    let from = app.cam_anim.map_or(app.cam, |a| a.to);
+    // From where a step in flight is going, so taps add up, with a pan or zoom made meanwhile.
+    let from = app.cam_anim.map_or(app.cam, |a| a.end());
     let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
 }
 
@@ -9446,6 +9446,34 @@ mod view_key_tests {
         h.app.run("view.roll_right", json!({})).unwrap();
         h.frames(2);
         assert!(((h.app.cam.roll - before).to_degrees().rem_euclid(360.0) - 15.0).abs() < 1e-6);
+
+        // Started from the command search, they leave the sketch tool under way too.
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.start("sketch.line");
+        assert!(h.app.tool.is_some());
+        let before = h.app.cam_anim.map_or(h.app.cam, |a| a.end()).roll;
+        h.app.start("view.roll_left");
+        let after = h.app.cam_anim.map_or(h.app.cam, |a| a.end()).roll;
+        assert!(((before - after).to_degrees().rem_euclid(360.0) - 15.0).abs() < 1e-6);
+        assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line"), "the Line tool is still there");
+    }
+
+    /// #43604: a roll during a glide goes on from where the glide ends, with the zoom made
+    /// meanwhile.
+    #[test]
+    fn a_roll_keeps_a_zoom_made_while_the_view_glides() {
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        app.run("view.roll_right", json!({})).unwrap();
+        let shown = app.cam;
+        let zoomed = Camera { distance: shown.distance / 2.0, ..shown };
+        let glide = app.cam_anim.as_mut().expect("the roll glides");
+        assert!(glide.carry(&shown, &zoomed));
+        let going = glide.end();
+        assert!((going.distance - shown.distance / 2.0).abs() < 1e-9 * shown.distance, "{going:?}");
+        app.run("view.roll_right", json!({})).unwrap();
+        let then = app.cam_anim.map_or(app.cam, |a| a.end());
+        assert_eq!((then.distance, then.target), (going.distance, going.target));
+        assert!(((then.roll - going.roll).to_degrees().rem_euclid(360.0) - 15.0).abs() < 1e-6);
     }
 
     /// #717: PageUp/PageDown and +/− zoom the view; the keys are reserved like the arrows, OS
