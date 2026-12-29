@@ -1,0 +1,1 @@
+sketch: recognize exact shared sub-runs near spline ends before joining nearby endpoints, so adjacent profiles merge without an internal seam (#39699)

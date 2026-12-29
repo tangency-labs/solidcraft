@@ -1,0 +1,1 @@
+sketch: absorb regions whose exact control hulls lie wholly inside a hole-free concave outline, preserving its notches and established shared-edge unions

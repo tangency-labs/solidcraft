@@ -1,0 +1,1 @@
+sketch: absorb exact curve hulls contained in a hole-free convex union boundary while preserving whole-edge joins that already close (#39699)

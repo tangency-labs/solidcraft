@@ -1,0 +1,1 @@
+sketch: distinguish cubic carriers from nearby corners before whole-boundary cancellation, preserving exact partial copies for selected spline partitions (#39699)

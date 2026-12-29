@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/extrude-spline-drawn-twice-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a rectangle with a spline drawn across it twice, extruded, saved by SolidCraft 0.70.0 | MIT OR Apache-2.0 |
