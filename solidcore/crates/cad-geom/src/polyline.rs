@@ -1,16 +1,92 @@
 //! Points along a polyline by length: the point a share of the way along it, and how far along
-//! it the point nearest a given one lies (a drawing leader's end on an edge, #22195). Points are
-//! [`Vec3`].
+//! it the point nearest a given one lies (a drawing leader's end on an edge, #22195). Also the
+//! stretches between its corners ([`smooth_runs`]). Points are [`Vec3`].
 
 use cad_values::{Vec2, Vec3};
 
 use crate::affine::distance_along;
+use crate::det::DetMath;
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 use crate::vector::length_and_unit;
 
 /// The polyline's pieces, each from one point to the next.
 fn pieces(line: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
     line.iter().copied().zip(line.iter().skip(1).copied())
+}
+
+/// A polyline with the arc length of each of its points from the first, measured once to find
+/// any number of points along it.
+pub(crate) struct Measured<'a> {
+    points: &'a [Vec3],
+    /// How far along the polyline each point lies.
+    marks: Vec<f64>,
+}
+
+impl<'a> Measured<'a> {
+    pub(crate) fn new(points: &'a [Vec3]) -> Self {
+        let mut walked = 0.0;
+        let further = pieces(points).map(|(a, b)| {
+            walked += (b - a).len();
+            walked
+        });
+        let first = points.first().map(|_| 0.0);
+        Self {
+            marks: first.into_iter().chain(further).collect(),
+            points,
+        }
+    }
+
+    /// The length of the polyline: zero with fewer than two points.
+    pub(crate) fn length(&self) -> f64 {
+        self.marks.last().copied().unwrap_or(0.0)
+    }
+
+    /// The point at the arc length `length` from the first point: an end beyond either of
+    /// them. `None` without points.
+    pub(crate) fn along(&self, length: f64) -> Option<Vec3> {
+        // The first piece that ends no sooner, and from there the first that has length.
+        let ends = self.marks.get(1..).unwrap_or_default();
+        let reached = ends.partition_point(|end| *end < length);
+        let rest = pieces(self.points).zip(&self.marks).skip(reached);
+        for ((from, to), start) in rest {
+            let long = (to - from).len();
+            if long > 0.0 {
+                let share = ((length - start) / long).max(0.0);
+                return Some(from + (to - from) * share);
+            }
+        }
+        self.points.last().copied()
+    }
+}
+
+/// The stretches of `line` between its corners: where it turns by more than `turn` (radians) from
+/// one piece to the next, one stretch ends and the next starts at that point. Points on top of the
+/// one before them are left out, and so is a stretch of fewer than two points. A curve known only
+/// as points is smooth between its corners, and a spline through all of them would round those off.
+#[must_use]
+pub fn smooth_runs(line: &[Vec3], turn: f64) -> Vec<Vec<Vec3>> {
+    let least = turn.det_cos();
+    let mut runs: Vec<Vec<Vec3>> = Vec::new();
+    let mut run: Vec<Vec3> = Vec::new();
+    let mut way: Option<Vec3> = None;
+    for &p in line {
+        let Some(&last) = run.last() else {
+            run.push(p);
+            continue;
+        };
+        let Some(next) = (p - last).normalized() else {
+            continue;
+        };
+        if way.is_some_and(|way| way.dot(next) < least) {
+            runs.push(std::mem::replace(&mut run, vec![last]));
+        }
+        run.push(p);
+        way = Some(next);
+    }
+    if run.len() > 1 {
+        runs.push(run);
+    }
+    runs
 }
 
 /// The distance from `p` to the segment from `a` to `b`.
@@ -284,8 +360,12 @@ pub fn square_onto(q: Vec3, p: Vec3, t: Vec3) -> Option<Vec3> {
 
 #[cfg(test)]
 mod tests {
-    use super::{point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side};
+    use super::{
+        Measured, point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side,
+        smooth_runs,
+    };
     use crate::Aabb2;
+    use crate::det::DetMath;
     use crate::vec_geom::Vec3Geom;
     use cad_values::{Vec2, Vec3};
 
@@ -310,6 +390,60 @@ mod tests {
             assert!((bounds.distance2_to(p) - distance * distance).abs() < 1e-12);
         }
         assert!((point_segment_distance(Vec2::new(3.0, 4.0), a, a) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_point_along_a_measured_polyline_is_found_by_its_arc_length() {
+        // 3 along X, a piece without length, and 4 along Y.
+        let points = [
+            Vec3::ZERO,
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(3.0, 4.0, 0.0),
+        ];
+        let measured = Measured::new(&points);
+        assert_eq!(measured.length(), 7.0);
+        let at = |length: f64| measured.along(length).unwrap();
+        assert_eq!(at(0.0), Vec3::ZERO);
+        assert_eq!(at(1.5), Vec3::new(1.5, 0.0, 0.0));
+        assert_eq!(at(3.0), Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(at(5.0), Vec3::new(3.0, 2.0, 0.0));
+        assert_eq!(at(7.0), Vec3::new(3.0, 4.0, 0.0));
+        // Beyond either end it is that end.
+        assert_eq!(at(-1.0), Vec3::ZERO);
+        assert_eq!(at(9.0), Vec3::new(3.0, 4.0, 0.0));
+        assert_eq!(Measured::new(&points[..1]).along(1.0), Some(Vec3::ZERO));
+        assert_eq!(Measured::new(&points[..1]).length(), 0.0);
+        assert_eq!(Measured::new(&[]).along(0.0), None);
+        // A piece without length at the start is passed over.
+        let stalled = [Vec3::ZERO, Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0)];
+        let measured = Measured::new(&stalled);
+        assert_eq!(measured.along(0.0), Some(Vec3::ZERO));
+        assert_eq!(measured.along(1.0), Some(Vec3::new(1.0, 0.0, 0.0)));
+        // The point a share of the way along is the one at that share of its length.
+        let share = polyline_point_at(&points, 5.0 / 7.0).unwrap();
+        assert!(share.dist(Vec3::new(3.0, 2.0, 0.0)) < 1e-12, "{share:?}");
+    }
+
+    /// #40200: a polyline of samples along an arc is one stretch, and one that turns a square
+    /// corner is two that meet there. A point given twice is no corner, and points in one place are
+    /// no stretch.
+    #[test]
+    fn a_polyline_breaks_at_its_corners_only() {
+        let arc: Vec<Vec3> = (0..=18)
+            .map(|i| {
+                let t = f64::from(i) * 5.0_f64.to_radians();
+                Vec3::new(10.0 * t.det_cos(), 10.0 * t.det_sin(), 0.0)
+            })
+            .collect();
+        let turn = 30.0_f64.to_radians();
+        assert_eq!(smooth_runs(&arc, turn), std::slice::from_ref(&arc));
+        let corner = arc.last().copied().unwrap();
+        let end = corner + Vec3::Z * 5.0;
+        let mut bent = arc.clone();
+        bent.extend([corner, end]);
+        assert_eq!(smooth_runs(&bent, turn), [arc, vec![corner, end]]);
+        assert!(smooth_runs(&[end, end], turn).is_empty());
     }
 
     /// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a
