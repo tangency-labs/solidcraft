@@ -581,6 +581,22 @@ struct HeldCalls {
     told: [usize; 2],
 }
 
+/// Puts `held` in the order in which its calls were made, and says of each how its edits stand
+/// (`standing`), the newest asked first. An edit inside another is kept only with it, and the
+/// other can be kept in another thread meanwhile: asked for first, the older call was passed over as
+/// open, and the newer one, kept by then, told before it (#39522 review). Pinned by
+/// `calls_of_an_edit_kept_as_they_are_read_are_never_passed_by_newer_ones`.
+fn standings(
+    held: &mut [HeldCalls],
+    mut standing: impl FnMut(&[Arc<HeldEdit>]) -> Standing,
+) -> Vec<Standing> {
+    held.sort_by_key(|calls| calls.since);
+    let newest_first = held.iter().rev();
+    let mut all: Vec<Standing> = newest_first.map(|calls| standing(&calls.edits)).collect();
+    all.reverse();
+    all
+}
+
 impl HeldCalls {
     /// Tells the events to both observers, one event after another, and leaves none. Each observer's
     /// place is kept: where one panics at an event, the rest stays for both, that event for the other
@@ -1280,9 +1296,9 @@ impl Context {
         let here = Arc::downgrade(&self.identities.observers);
         let tag = Arc::new(());
         let mut left = Vec::new();
-        for held in &mut self.late_notifications {
-            let kept = HeldEdit::standing(&held.edits) == Standing::Kept;
-            if !(kept && held.observers.ptr_eq(&here)) {
+        let now = standings(&mut self.late_notifications, HeldEdit::standing);
+        for (held, now) in self.late_notifications.iter_mut().zip(now) {
+            if !(now == Standing::Kept && held.observers.ptr_eq(&here)) {
                 continue;
             }
             let all = held.events.len();
@@ -1564,7 +1580,7 @@ impl Context {
             return;
         }
         let here = Arc::downgrade(&self.identities.observers);
-        self.late_notifications.sort_by_key(|held| held.since);
+        let now = standings(&mut self.late_notifications, HeldEdit::standing);
         let Self {
             late_notifications,
             replaced_observers,
@@ -1572,16 +1588,6 @@ impl Context {
             sys_notify_callback,
             ..
         } = &mut *self;
-        // How each stands, the newest asked first. An edit inside another is kept only with it, and
-        // the other can be kept in another thread meanwhile: asked for first, the older call was
-        // passed over as open, and the newer one, kept by then, told before it (#39522 review).
-        let standings = |late: &[HeldCalls]| {
-            let of = |held: &HeldCalls| HeldEdit::standing(&held.edits);
-            let mut all: Vec<Standing> = late.iter().rev().map(of).collect();
-            all.reverse();
-            all
-        };
-        let now = standings(late_notifications);
         for (held, now) in late_notifications.iter_mut().zip(now) {
             if now != Standing::Kept || std::thread::panicking() {
                 continue;
@@ -1604,8 +1610,8 @@ impl Context {
         let ours = ours.map(|at| HeldEdit::waits(&at.edits));
         // (the newest asked first here as well: an older call taken for an open one goes with the calls
         // held here, which a newer one, kept by then, would be told before, #40645 review)
-        let late = std::mem::take(&mut self.late_notifications);
-        let now = standings(&late);
+        let mut late = std::mem::take(&mut self.late_notifications);
+        let now = standings(&mut late, HeldEdit::standing);
         // Once calls for the observers here stay on their own, the older ones do too. The calls held
         // here are told as of when their queue began, so an older call put in with them was told after
         // a newer one that stayed out (#40645 review). Pinned by
@@ -3373,6 +3379,41 @@ mod tests {
             );
             assert!(context.late_notifications.is_empty() && context.replaced_observers.is_empty());
         }
+    }
+
+    /// (solidcraft#40645 review) An edit is kept in another thread between two readings of the calls
+    /// held here: those of the edit itself, the older, and those of one inside it. Whichever of them
+    /// are found kept, the older ones are among them, so neither the calls told nor those left to a
+    /// replaced observer pass an older one by.
+    #[test]
+    fn calls_of_an_edit_kept_as_they_are_read_are_never_passed_by_newer_ones() {
+        let outer = Arc::new(HeldEdit::default());
+        let inner = Arc::new(HeldEdit {
+            kept: OnceLock::from(true),
+            around: vec![Arc::clone(&outer)],
+        });
+        let calls = |edit: &Arc<HeldEdit>, since| HeldCalls {
+            edits: vec![Arc::clone(edit)],
+            since,
+            observers: Weak::new(),
+            events: Vec::new(),
+            told: [0; 2],
+        };
+        // (set aside in the other order)
+        let mut held = [calls(&inner, 2), calls(&outer, 1)];
+        let mut read = 0;
+        let now = standings(&mut held, |edits| {
+            let standing = HeldEdit::standing(edits);
+            read += 1;
+            if read == 1 {
+                outer.kept.set(true).unwrap();
+            }
+            standing
+        });
+        assert_eq!(held.each_ref().map(|calls| calls.since), [1, 2]);
+        assert!(now == [Standing::Kept, Standing::Open], "the older first");
+        let after = standings(&mut held, HeldEdit::standing);
+        assert!(after == [Standing::Kept; 2]);
     }
 
     /// (solidcraft#39522 review) A stand-in without an edit of its own gets the lease of an open trial,

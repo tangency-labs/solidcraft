@@ -150,7 +150,7 @@ impl Leaf {
         if let Some(&known) = self.regular.get() {
             return Ok(known);
         }
-        let regular = match Part::new(vec![Rc::clone(self)]) {
+        let regular = match Part::new(k, vec![Rc::clone(self)])? {
             Some(alone) => is_regular(k, (&alone, self), (above, side), binomials)?,
             None => false,
         };
@@ -227,11 +227,16 @@ pub(super) struct Part {
 
 impl Part {
     /// The part of all of `pieces`, their weights within `weight_err`; `None` for none.
-    pub(super) fn of(pieces: &[Piece], weight_err: f64) -> Result<Option<Rc<Self>>> {
-        let leaves = pieces
-            .iter()
-            .map(|p| Leaf::new(p.clone(), weight_err).map(Rc::new));
-        Ok(Self::new(leaves.collect::<Result<_>>()?))
+    ///
+    /// # Errors
+    ///
+    /// Those of the pieces' hulls; a cancellation, asked for at each piece (#40645 review).
+    pub(super) fn of(k: &Kernel, pieces: &[Piece], weight_err: f64) -> Result<Option<Rc<Self>>> {
+        let leaves = pieces.iter().map(|p| {
+            k.check_cancelled(super::clearance::OP)?;
+            Leaf::new(p.clone(), weight_err).map(Rc::new)
+        });
+        Self::new(k, leaves.collect::<Result<_>>()?)
     }
 
     /// The least rectangle that holds the parameters its pieces stand for ([`Piece::around`]).
@@ -242,13 +247,17 @@ impl Part {
         })
     }
 
-    fn new(leaves: Vec<Rc<Leaf>>) -> Option<Rc<Self>> {
+    /// The part of `leaves`; `None` for none. Its only error is a cancellation.
+    fn new(k: &Kernel, leaves: Vec<Rc<Leaf>>) -> Result<Option<Rc<Self>>> {
         let hull = |[a, b, c, d]: [f64; 4], [e, f, g, h]: [f64; 4]| {
             [a.min(e), b.max(f), c.min(g), d.max(h)]
         };
-        let uv = leaves.iter().map(|l| l.piece.uv).reduce(hull)?;
+        let Some(uv) = leaves.iter().map(|l| l.piece.uv).reduce(hull) else {
+            return Ok(None);
+        };
         let mut around = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for leaf in &leaves {
+            k.check_cancelled(super::clearance::OP)?;
             let (lo, hi) = leaf.hull.around();
             for (a, x) in around.0.iter_mut().zip(lo) {
                 *a = a.min(x);
@@ -279,6 +288,7 @@ impl Part {
         } else {
             let mut each = frame.map(|way| (way, [f64::INFINITY, f64::NEG_INFINITY]));
             for leaf in &leaves {
+                k.check_cancelled(super::clearance::OP)?;
                 for (way, [least, most]) in &mut each {
                     let (from, to) = leaf.hull.extent_along(*way);
                     *least = least.min(from);
@@ -287,7 +297,7 @@ impl Part {
             }
             each
         };
-        Some(Rc::new(Self {
+        Ok(Some(Rc::new(Self {
             leaves,
             uv,
             around,
@@ -298,7 +308,7 @@ impl Part {
             cone: OnceCell::new(),
             on: OnceCell::new(),
             halves: [OnceCell::new(), OnceCell::new()],
-        }))
+        })))
     }
 
     /// The normal in its middle; one of the axes where it has none.
@@ -378,7 +388,7 @@ impl Part {
     /// Two lines are two where their parameters differ, however short the knot spans between them are:
     /// a line passed over left a group whose halves were the group again (#39522 review,
     /// `a_group_is_cut_at_its_lines_however_short_its_spans`).
-    pub(super) fn halves(&self, along_u: bool) -> Result<Option<[Rc<Self>; 2]>> {
+    pub(super) fn halves(&self, k: &Kernel, along_u: bool) -> Result<Option<[Rc<Self>; 2]>> {
         let [by_v, by_u] = &self.halves;
         let known = if along_u { by_u } else { by_v };
         if let Some([a, b]) = known.get() {
@@ -417,12 +427,13 @@ impl Part {
                 return Ok(None);
             }
             for leaf in &self.leaves {
+                k.check_cancelled(super::clearance::OP)?;
                 let [first, second] = leaf.halves(along_u)?;
                 low.push(first);
                 high.push(second);
             }
         }
-        let (Some(low), Some(high)) = (Self::new(low), Self::new(high)) else {
+        let (Some(low), Some(high)) = (Self::new(k, low)?, Self::new(k, high)?) else {
             return Ok(None);
         };
         let [a, b] = known.get_or_init(|| [low, high]);

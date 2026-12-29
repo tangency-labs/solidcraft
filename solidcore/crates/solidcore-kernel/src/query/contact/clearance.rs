@@ -201,7 +201,7 @@ impl Grouped {
         let face = FacePieces::of(k, b, f, surface, origin, PiecesFor::Wall)?;
         Ok(Self {
             trims: Trims::of(k, b, f)?,
-            all: Part::of(&face.pieces, face.weight_err)?,
+            all: Part::of(k, &face.pieces, face.weight_err)?,
             face,
         })
     }
@@ -366,7 +366,7 @@ impl FaceClearance {
             let way = way.unitize().unwrap_or(Vec3::ZERO);
             let [along_u, along_v] = piece.sizes(way, ASIDE);
             if hull.size(way) < along_u.max(along_v) {
-                let Some(halves) = piece.halves(along_u > along_v)? else {
+                let Some(halves) = piece.halves(k, along_u > along_v)? else {
                     return Ok(false);
                 };
                 work.extend(halves.map(|half| (part, half)));
@@ -513,9 +513,9 @@ impl FaceClearance {
             }
             let of_a = a_u.max(a_v) >= s_u.max(s_v);
             let halves = if of_a {
-                a.halves(a_u > a_v)?
+                a.halves(k, a_u > a_v)?
             } else {
-                s.halves(s_u > s_v)?
+                s.halves(k, s_u > s_v)?
             };
             let Some(halves) = halves else {
                 return Ok(untold);
@@ -1494,16 +1494,22 @@ mod tests {
             at(0.125, 0.5),
         ];
         let knots = [vec![0.0; 4], vec![1.0; 4]].concat();
-        let all = Part::of(&pieces_of(&rows, 3, knots), 0.0).unwrap().unwrap();
+        let all = Part::of(&Kernel::default(), &pieces_of(&rows, 3, knots), 0.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(regular(&all), [false], "the whole");
-        for half in all.halves(true).unwrap().unwrap() {
+        for half in all.halves(&Kernel::default(), true).unwrap().unwrap() {
             assert_eq!(regular(&half), [false], "a half");
         }
         let knots = [vec![0.0; 4], vec![1.0; 4]].concat();
-        let drawn = Part::of(&pieces_of(&nearly_flat(), 3, knots), 0.0);
+        let drawn = Part::of(
+            &Kernel::default(),
+            &pieces_of(&nearly_flat(), 3, knots),
+            0.0,
+        );
         let drawn = drawn.unwrap().unwrap();
         assert_eq!(regular(&drawn), [false], "one side drawn to a point");
-        for half in drawn.halves(true).unwrap().unwrap() {
+        for half in drawn.halves(&Kernel::default(), true).unwrap().unwrap() {
             assert_eq!(regular(&half), [false], "a half of it");
         }
     }
@@ -1678,8 +1684,10 @@ mod tests {
     fn a_group_is_cut_at_its_lines_however_short_its_spans() {
         let next = 1e12_f64.next_up() - 1e12;
         for (from, span) in [(0.0, 1.0), (0.0, 5e-13), (1e12, next)] {
-            let all = Part::of(&two_sides(from, span), 0.0).unwrap().unwrap();
-            let halves = all.halves(true).unwrap().unwrap();
+            let all = Part::of(&Kernel::default(), &two_sides(from, span), 0.0)
+                .unwrap()
+                .unwrap();
+            let halves = all.halves(&Kernel::default(), true).unwrap().unwrap();
             assert_eq!(halves.map(|h| h.leaves.len()), [1, 1], "spans of {span}");
         }
         let mut one = two_sides(0.0, 1.0);
@@ -1688,8 +1696,8 @@ mod tests {
             let [u0, u1, ..] = &mut p.uv;
             [*u0, *u1] = [1.0, 1.0 + f64::EPSILON];
         }
-        let one = Part::of(&one, 0.0).unwrap().unwrap();
-        assert!(one.halves(true).unwrap().is_none());
+        let one = Part::of(&Kernel::default(), &one, 0.0).unwrap().unwrap();
+        assert!(one.halves(&Kernel::default(), true).unwrap().is_none());
     }
 
     /// #39522: a face with a crease is not told clear of its own inset by how little it bends beside
@@ -1725,7 +1733,7 @@ mod tests {
         let wall = Grouped::of(&k, &b, wall, surface_of(&b, wall).unwrap(), Point3::ZERO).unwrap();
         let mut part = wall.all.unwrap();
         for along_u in [true, false].repeat(24) {
-            let [_, half] = part.halves(along_u).unwrap().unwrap();
+            let [_, half] = part.halves(&Kernel::default(), along_u).unwrap().unwrap();
             part = half;
         }
         let cone = part.cone(&k, &Binomials::new()).unwrap();
@@ -1746,7 +1754,7 @@ mod tests {
         let mut part = wall.all.unwrap();
         for (along_u, times) in [(true, 16), (false, 21)] {
             for _ in 0..times {
-                let [_, half] = part.halves(along_u).unwrap().unwrap();
+                let [_, half] = part.halves(&Kernel::default(), along_u).unwrap().unwrap();
                 part = half;
             }
         }
@@ -1780,7 +1788,9 @@ mod tests {
             let patches = BezierPatches::of(&k, &net).unwrap().weights_apart();
             let within = Extent2d::from_bounds(0.0, 1.0, to_u, 2.0);
             let (pieces, _) = patches.pieces_about(Some(&within), Point3::ZERO).unwrap();
-            Part::of(&pieces, patches.weight_err()).unwrap().unwrap()
+            Part::of(&Kernel::default(), &pieces, patches.weight_err())
+                .unwrap()
+                .unwrap()
         };
         let apart = |a: &Rc<Part>, b: &Part| apart_at_most(&k, a, b, &Binomials::new()).unwrap();
         let (whole, cut) = (of(0.0, 1.0), of(0.0, 0.7));
