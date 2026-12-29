@@ -54,6 +54,7 @@ mod shallow_bore;
 pub use shallow_bore::shallow_bore_creases;
 
 use crate::curve::curve::Curve;
+use crate::curve::from_parameters::b_spline_part;
 use crate::error::blend::{BlendFailure, CliffInput, OverflowDrop, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
@@ -70,7 +71,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
 use crate::query::brep::{BrepFaceServices, BrepQuery, SideObject, SidedFaceServices};
 use crate::surface::cone_gap::conic_arc;
-use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::implicit::{curve_off_bound, AnalyticSupport, Implicit};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::TsectCurveType;
@@ -1128,6 +1129,63 @@ fn side_section_through(
     Ok(Some((e, foot, curve)))
 }
 
+/// Not the fork's (SolidCraft #42145): the edge that carries the boundary of the planar face `f` on
+/// past one of its vertices to `point`, in the face's own plane, and that vertex. A plate over a
+/// hole has such an edge: the hole's mouth in the plate's underside runs on from the free part of
+/// that underside round the part that stands on the block, where a blend of the hole's edge lays it
+/// open. Straight edges of the face carry on along their lines instead ([`side_lines_through`]).
+/// `None` when no edge does, or more than one.
+fn edge_run_on_through(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    point: Point3,
+    blended: &[EdgeId],
+    tol: f64,
+) -> Result<Option<(EdgeId, VertexId)>> {
+    let surface = face::p2::surface(b, f)?;
+    let Some((origin, normal)) = surface.map(|s| plane_of(k, s)).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    let plane = Implicit::Plane { origin, normal };
+    let own = face::p4::edges(b, f, None, false, None)?;
+    let mut found = None;
+    for v in face::p4::vertices(b, f, None, false, None)? {
+        for e in vertex::edges(b, v, None)? {
+            if own.contains(&e) || blended.contains(&e) {
+                continue;
+            }
+            let curve = edge_curve(k, b, e)?;
+            let dropped = curve.drop_point(
+                k,
+                &curve.natural_interval(),
+                point,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if !dropped.success || dropped.distance > tol {
+                continue;
+            }
+            let Some(piece) = edge_piece(k, b, e, vertex::point(b, v)?, point, tol)? else {
+                continue;
+            };
+            // the whole of it in the plane, not only points of it: it bounds the face laid open
+            let Some(net) = b_spline_part(k, &piece)? else {
+                continue;
+            };
+            if curve_off_bound(&net, &plane)?.is_none_or(|off| off > tol) {
+                continue;
+            }
+            if found.replace((e, v)).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// `sm_OffRun`: a run of a kept rail off its support face, in the material: its curve, and
 /// at each end the sheet vertex it ends at (where the rail ends there) or the face's edge
 /// it crosses there.
@@ -1994,12 +2052,54 @@ pub fn extend(
                     *section = Some(curve);
                 }
             }
-            if found.is_empty() {
-                return Ok(ExtendOutcome::Refused(
-                    "Fillet Error: a blend's rail past a face's boundary ends off the lines of the face's side edges",
-                ));
-            }
             *side = found.into_iter().map(Some).collect();
+        }
+        // the edge each end joins the boundary along, where it joins along one: the edge it
+        // crosses; or, where an edge carries the boundary on past a corner of the face in the
+        // face's plane, that edge and the side edge the other end lies on
+        let mut joins = crosses;
+        let [first, second] = &sides;
+        let one_corner = match [first.as_slice(), second.as_slice()] {
+            [&[Some((_, a))], &[Some((_, b))]] => a == b,
+            sides => sides.iter().any(|side| side.is_empty()),
+        };
+        if one_corner && !fills_void && matches!(ext_surf, ExtendSurface::Planar { .. }) {
+            let mut carried = sides.clone();
+            let mut along = crosses;
+            for ((&end, side), join) in ends.iter().zip(carried.iter_mut()).zip(along.iter_mut()) {
+                if join.is_some() {
+                    continue;
+                }
+                if let &[Some((e, _))] = side.as_slice() {
+                    let on = edge::curve(target, e)?
+                        .ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?
+                        .drop_point(
+                            k,
+                            &edge::interval(target, e)?,
+                            end,
+                            None,
+                            BIG_DOUBLE,
+                            None,
+                            SolverOperation::Minimize,
+                        )?;
+                    if on.success && on.distance <= 10.0 * tol {
+                        *join = Some(e);
+                        continue;
+                    }
+                }
+                if let Some(on) = edge_run_on_through(k, target, f, end, blended, 10.0 * tol)? {
+                    *join = Some(on.0);
+                    *side = vec![Some(on)];
+                }
+            }
+            if along.iter().all(Option::is_some) {
+                (sides, joins) = (carried, along);
+            }
+        }
+        if sides.iter().any(Vec::is_empty) {
+            return Ok(ExtendOutcome::Refused(
+                "Fillet Error: a blend's rail past a face's boundary ends off the lines of the face's side edges",
+            ));
         }
         // an end in the gap between two side edges on one line may join either: the ways from
         // each, of which the loop's inside picks the one below
@@ -2013,6 +2113,15 @@ pub fn extend(
                     crosses,
                     [start, end],
                 )?);
+                // both ends come back to one corner of the face, with none of its edges between
+                if let (Some((_, from)), Some((_, to))) = (start, end) {
+                    if from == to && joins.iter().all(Option::is_some) {
+                        ways.push(Way {
+                            edges: Vec::new(),
+                            verts: vec![to],
+                        });
+                    }
+                }
             }
         }
 
@@ -2116,7 +2225,7 @@ pub fn extend(
             let first_v = way.verts.first().ok_or_else(|| null_defect(WAY_VERTS))?;
             let first_p = vertex::point(target, *first_v)?;
             if here.distance(first_p) > tol {
-                let piece = if let Some(c) = crosses[1] {
+                let piece = if let Some(c) = joins[1] {
                     edge_piece(k, target, c, here, first_p, tol)?
                 } else {
                     let line = match &sections[1] {
@@ -2133,7 +2242,7 @@ pub fn extend(
                         boundary.push((c, idx));
                     }
                 }
-                if crosses[1].is_some() {
+                if joins[1].is_some() {
                     ext.along_pieces.push((here, first_p));
                 }
             }
@@ -2153,7 +2262,7 @@ pub fn extend(
             let last_v = way.verts.last().ok_or_else(|| null_defect(WAY_VERTS))?;
             let last_p = vertex::point(target, *last_v)?;
             if last_p.distance(ends[0]) > tol {
-                let piece = if let Some(c) = crosses[0] {
+                let piece = if let Some(c) = joins[0] {
                     edge_piece(k, target, c, last_p, ends[0], tol)?
                 } else {
                     let line = match &sections[0] {
@@ -2170,7 +2279,7 @@ pub fn extend(
                         boundary.push((c, idx));
                     }
                 }
-                if crosses[0].is_some() {
+                if joins[0].is_some() {
                     ext.along_pieces.push((last_p, ends[0]));
                 }
             }

@@ -228,7 +228,16 @@ fn a_variable_round_whose_balls_fold_is_refused_by_each_call() {
     let before = wedge().to_record().unwrap().0;
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     for (call, b, refused) in each_call(3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]) {
-        assert_eq!(refused, Err(Error::NoRoom), "{call}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::BallsFold,
+                    ..
+                })
+            ),
+            "{call}: {refused:?}"
+        );
         assert_eq!(b.to_record().unwrap().0, before, "{call}");
     }
 }
@@ -4978,7 +4987,16 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
     for _ in 0..2 {
         let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
-        assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::RunsIntoMaterial,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(b.volume(1e-12).unwrap(), before);
         edges.reverse();
@@ -6784,5 +6802,147 @@ fn a_round_along_a_leaning_slab_s_foot_ends_on_an_end_plate() {
             (got - want).abs() < 2e-7,
             "plate {plate}, r {r}: {got} vs {want}"
         );
+    }
+}
+
+/// The block 10 x 12 x 4 with a hole of radius `r` whose axis stands `c` inside its side x = 0, a
+/// 45 degree countersink `d` deep at its top, and a plate 4 thick on it that hangs `over` out past
+/// that side, with a hole as wide as the countersink.
+fn countersunk_under_a_plate(c: f64, r: f64, d: f64, over: f64) -> Body {
+    let cut = |b, tool| with_tool(b, tool, BooleanOp::Subtract);
+    let block = make_box([0.0; 3], [10.0, 12.0, 4.0]).unwrap();
+    let block = cut(block, make_cylinder([c, 6.0, 0.0], r, 4.0).unwrap());
+    let sink = make_cone([c, 6.0, 4.0 - d], r, r + d, d).unwrap();
+    let plate = make_box([-over, 0.0, 4.0], [10.0 + over, 12.0, 4.0]).unwrap();
+    let plate = cut(plate, make_cylinder([c, 6.0, 4.0], r + d, 4.0).unwrap());
+    with_tool(cut(block, sink), plate, BooleanOp::Union)
+}
+
+/// A round whose edge ends in a countersink under a plate runs on past the countersink's mouth
+/// straight up to the plate's underside, and lays that open round the mouth
+/// (tangency-labs/solidcraft#42145). It ended on the countersink's cone run on instead, which goes
+/// up into the plate. The plate's underside is one face round the hole, or two where the hole opens
+/// the plate's own side.
+///
+/// Seen along the edge, at `p` from the hole's axis the round of `s` takes what lies between the
+/// side and its ball, whose centre stands `s` from the side and `r + s` from the axis: an arc of the
+/// angle between the two. The column over it is 4 high, less where the countersink is over it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the volumes by hand, not ops geometry
+fn an_edge_s_round_runs_past_a_countersink_up_to_the_plate_over_it() {
+    all_fixes();
+    for (c, r, d, over, s) in [
+        (1.5, 2.0, 0.35, 3.0, 0.6),
+        (1.5, 2.0, 0.35, 3.0, 0.3),
+        (1.5, 2.0, 0.1, 3.0, 0.7),
+        (1.5, 2.0, 0.35, 0.5, 0.6),
+        (-0.5, 2.0, 0.3, 4.0, 1.0),
+    ] {
+        let what = format!("axis {c}, hole {r}, countersink {d}, plate {over}, round {s}");
+        let b = countersunk_under_a_plate(c, r, d, over);
+        let whole = volume(&b);
+        let half = det::sqrt(r * r - c * c);
+        let edges = [-half, half].map(|y| edge_at(&b, [0.0, 6.0 + y, 1.0]));
+        blend(&b, Blend::Round, &edges, &[s], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+
+        let to_ball = r + s;
+        let up = det::sqrt(to_ball * to_ball - (s - c) * (s - c));
+        let ball = det::atan2(up, s - c);
+        // the ring at `r + t * t`, for each unit of `t`
+        let ring = |t: f64| {
+            let p = r + t * t;
+            let wall = det::atan2(det::sqrt(p * p - c * c), -c);
+            let near = (to_ball * to_ball + p * p - s * s) / (2.0 * p * to_ball);
+            let near = det::atan2(det::sqrt((1.0 - near * near).max(0.0)), near);
+            p * (wall - ball - near) * (4.0 - d + d.min(t * t)) * 2.0 * t
+        };
+        let simpson = |a: f64, z: f64| {
+            let step = (z - a) / 200.0;
+            let sum = (0..=200).fold(0.0, |sum, i| {
+                let weight = match i {
+                    0 | 200 => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                sum + weight * ring(a + f64::from(i) * step)
+            });
+            sum * step / 3.0
+        };
+        let mouth = det::sqrt(d);
+        let last = det::sqrt(det::sqrt(c * c + up * up) - r);
+        let want = 2.0 * (simpson(0.0, mouth) + simpson(mouth, last));
+        let got = whole - volume(&b);
+        assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
+    }
+}
+
+/// The same with a square pocket, its mouth chamfered 1: the blend of 2 runs up past the mouth's
+/// flat to the plate's underside. Beyond `t` from the pocket's wall the chamfer takes a triangle of
+/// `2 - t`, and at each level of the mouth what lies beyond its flat.
+#[test]
+fn an_edge_s_chamfer_runs_past_a_pocket_s_chamfered_mouth_up_to_the_plate_over_it() {
+    all_fixes();
+    let cut = |b, tool| with_tool(b, tool, BooleanOp::Subtract);
+    let block = make_box([0.0; 3], [20.0, 30.0, 6.0]).unwrap();
+    let b = cut(
+        block,
+        make_box([-1.0, 10.0, 0.0], [9.0, 10.0, 6.0]).unwrap(),
+    );
+    let mouth = [[4.0, 10.0], [4.0, 20.0], [8.0, 15.0]];
+    let rims: Vec<usize> = mouth
+        .iter()
+        .map(|&[x, y]| edge_at(&b, [x, y, 6.0]))
+        .collect();
+    blend(&b, Blend::Chamfer, &rims, &[1.0], &[], Corners::Filled).unwrap();
+    let plate = make_box([-5.0, 0.0, 6.0], [25.0, 30.0, 4.0]).unwrap();
+    let plate = cut(
+        plate,
+        make_box([-1.0, 9.0, 6.0], [10.0, 12.0, 4.0]).unwrap(),
+    );
+    let b = with_tool(b, plate, BooleanOp::Union);
+    let whole = volume(&b);
+    let edges = [10.0, 20.0].map(|y| edge_at(&b, [0.0, y, 1.0]));
+    blend(&b, Blend::Chamfer, &edges, &[2.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let want = 2.0 * (2.0 * 5.0 + (8.0 - 1.0) / 6.0);
+    let got = whole - volume(&b);
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+}
+
+/// A plate on a block hangs over one side of its corner edge and stands back from the other by less
+/// than the edge's chamfer: the chamfer runs up to the block's top and takes the plain prism, `c * c /
+/// 2` by the height. The plate's underside is level with the edge's end, but may come out a rounding
+/// above it, as where a join places it, and was then taken for a face over the end, and the chamfer
+/// refused (tangency-labs/solidcraft#42145).
+#[test]
+fn a_chamfer_wider_than_a_plate_stands_back_ends_level_with_its_underside() {
+    all_fixes();
+    // the block, how far the plate hangs over and stands back, its thickness, the chamfer
+    for ([x, y, h], over, back, t, c) in [
+        ([13.2795, 9.7592, 7.1743], 3.5522, 1.2892, 3.3235, 2.1684),
+        ([12.0, 18.0, 5.0], 2.0, 1.0, 3.0, 1.5),
+    ] {
+        for swapped in [false, true] {
+            let turn = |[a, b, c]: [f64; 3]| if swapped { [b, a, c] } else { [a, b, c] };
+            for above in [-1e-14, 0.0, 1e-15, 1e-14] {
+                let what = format!("{c} on {x} x {y} x {h}, swapped {swapped}, {above} above");
+                let block = make_box([0.0; 3], turn([x, y, h])).unwrap();
+                let plate = make_box(
+                    turn([-over, back, h + above]),
+                    turn([x + over, y - back, t]),
+                )
+                .unwrap();
+                let b = with_tool(block, plate, BooleanOp::Union);
+                let whole = volume(&b);
+                let edge = edge_at(&b, [0.0, 0.0, h / 2.0]);
+                blend(&b, Blend::Chamfer, &[edge], &[c], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let got = whole - volume(&b);
+                assert!((got - c * c / 2.0 * h).abs() < 1e-6, "{what}: {got}");
+            }
+        }
     }
 }

@@ -107,7 +107,7 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     // One of its sides is now a curve the sketch no longer has.
     loops[0][0] = "gone".into();
     let state = h.app.session.world_state().unwrap();
-    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
+    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
@@ -123,7 +123,7 @@ fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
     h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
-    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sketch).unwrap();
     let mut refilled = profile_indices(ss, &selection);
@@ -168,7 +168,7 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         let feature = made["feature"].as_u64().unwrap();
         for selection in [
             ProfileSel::Points { points },
-            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() },
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() },
             ProfileSel::Indices { indices: order.clone() },
         ] {
             let kind = &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind;
@@ -981,6 +981,26 @@ fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
     }
 }
 
+#[test]
+fn extrude_help_keeps_the_full_label_and_explains_the_control() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.extrude");
+    if let Kind::Extrude { taper_present, .. } = &mut d.kind {
+        *taper_present = true;
+    }
+    draw_form(&mut h, &mut d, "solid.extrude");
+    let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+    for (label, help) in [
+        ("Extent Type", tr!("ui.extrude_extent_tip")),
+        ("Thin Extrude", tr!("ui.extrude_thin_tip")),
+        ("Reverse Direction", tr!("ui.extrude_reverse_tip")),
+        ("Taper Angle", tr!("ui.extrude_taper_tip")),
+    ] {
+        let expected = format!("{}\n{help}", solidcraft_ui_text::tr_label(label));
+        assert!(nodes.iter().any(|(_, node)| node.description() == Some(expected.as_str())), "{expected}");
+    }
+}
+
 /// A pick box a control shows opens right under that control (Extrude's To Object under its
 /// Extent Type), not in the pick list at the top of the form.
 #[test]
@@ -1222,6 +1242,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Inset By" | "Extent Type" => Role::ComboBox,
         "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
+        "ui.start" | "ui.end" if matches!(command, "solid.rib" | "solid.web") => Role::ComboBox,
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
         "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
@@ -1741,7 +1762,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -1812,7 +1833,73 @@ fn rib_and_web_send_the_new_body_option() {
     }
 }
 
-form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
+#[test]
+fn rib_path_ends_reopen_and_omit_hidden_offsets() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":60,"width":40,"height":5,"corner":[0,0,0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":15,"name":"R"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,20],[50,20]],"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let wall = h
+            .app
+            .run(
+                command,
+                json!({"sketch":"R","curves":["l1"],"direction":"normal","thickness":2,
+            "start_mode":"distance","start_offset":3,"end_mode":"distance","end_offset":"5 mm"}),
+            )
+            .unwrap();
+        h.app.edit_feature(wall["feature"].as_u64().unwrap());
+        h.frames(4);
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Rib { start_mode, start_offset, end_mode, end_offset, .. } = &mut d.kind else { panic!("expected Rib or Web") };
+        assert_eq!((*start_mode, start_offset.as_str(), *end_mode, end_offset.as_str()), (2, "3 mm", 2, "5 mm"));
+        *start_mode = 1;
+        *end_mode = 3;
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let p = &commands.last().unwrap().1["params"];
+        assert_eq!(p["start_mode"], "sketch");
+        assert!(p.get("start_offset").is_none());
+        assert_eq!(p["end_mode"], "support");
+        assert_eq!(p["end_offset"], "5 mm");
+    }
+}
+
+#[test]
+fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
+    for (command, growth) in [("solid.rib", json!([0, 3, -4])), ("solid.web", json!({"axis":"Slope"}))] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"name":"Slope","a":{"point":[0,0,10]},"b":{"point":[0,3,6]}})).unwrap();
+        h.app.run("sketch.create", json!({"name":"R","plane":"XY","offset":10})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let made =
+            h.app.run(command, json!({"sketch":"R","curves":["l1"],"direction":"custom","growth":growth,"thickness":2,"fillet":"0.5 mm","start_mode":"distance","start_offset":3})).unwrap();
+        let mut d = for_feature(&h.app, made["feature"].as_u64().unwrap(), None).unwrap();
+        let params = |dialog: &Dialog| apply_commands(&h.app, dialog).unwrap()[0].1["params"].clone();
+        let after = params(&d);
+        assert_eq!(after["direction"], "custom");
+        assert_eq!(after["fillet"], "0.5 mm");
+        assert_eq!((&after["start_mode"], &after["start_offset"]), (&json!("distance"), &json!("3 mm")));
+        assert_eq!(preview_commands(&h.app, &d).unwrap()[0].1["params"]["growth"], after["growth"]);
+        if command == "solid.rib" {
+            assert_eq!(after["growth"], json!([0.0, 3.0, -4.0]));
+        } else {
+            assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Axis { name, .. }] if name == "Slope"));
+            assert_eq!(after["growth"]["type"], "axis");
+            clear_input(&mut d, 1);
+            assert!(apply_commands(&h.app, &d).is_err());
+        }
+        let Kind::Rib { direction, .. } = &mut d.kind else { panic!("rib dialog") };
+        *direction = 1;
+        let normal = params(&d);
+        assert_eq!(normal["direction"], "normal");
+        assert!(normal.get("growth").is_none());
+    }
+}
+
+form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,
@@ -2594,6 +2681,23 @@ fn surface_chamfer_asks_for_its_reference_surface_with_two_sizes_only() {
 }
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
+/// Extend's rows per Extent Type: Back to Bounds has nothing more to choose, and Each Other its
+/// Continuity only.
+#[test]
+fn surface_extend_rows_follow_the_extent_type() {
+    use crate::dialogs_surface::Surf;
+    let own = ["Angle", "Flip", "ui.extend_target_too"];
+    let extent = |back: bool, mutual: bool| {
+        move |d: &mut Dialog| {
+            if let Kind::Surface(Surf::Extend { bounds, each_other, .. }) = &mut d.kind {
+                (*bounds, *each_other) = (back, mutual);
+            }
+        }
+    };
+    check_form_with("surface.extend", &["Extent Type", "Distance", "Type", "Continuity"], &own, extent(false, false));
+    check_form_with("surface.extend", &["Extent Type"], &[&["Distance", "Type", "Continuity"][..], &own].concat(), extent(true, false));
+    check_form_with("surface.extend", &["Extent Type", "Continuity"], &[&["Distance", "Type"][..], &own].concat(), extent(false, true));
+}
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
 form_case!(split_face, "solid.split_face", []);
@@ -3135,6 +3239,60 @@ fn surface_extend_editor_from_the_root_keeps_its_picks_on_a_moved_sheet() {
         }
         assert_eq!(shown(&mut h), before, "{target}: OK without a change moved the extension");
     }
+}
+
+/// The window filled its Edges with the point picked before a parameter raised the sheet (#38231),
+/// which lay on no edge or on another one. It shows the edge the extension follows, so OK without
+/// a change leaves the sheet as it was.
+#[test]
+fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
+    for rise in ["8 mm", "10 mm", "20 mm"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "z0", "expression": "0 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": "z0", "name": "S"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 20, "body_name": "Sheet"})).unwrap();
+        let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[20, 0, 20]], "distance": 5})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("parameters.change", json!({"name": "z0", "expression": rise})).unwrap();
+        let shown = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["bbox"].clone();
+        let before = shown(&mut h);
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("{rise}: edit extend: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{rise}: {name} {sent}: {e:?}"));
+        }
+        assert_eq!(shown(&mut h), before, "{rise}: OK without a change moved the extension");
+    }
+}
+
+/// Made higher than wide, the sheet gives its top edge's number to the right-hand edge, and the
+/// extension warns of it (#37158). The window shows the edge the extension uses, through its middle
+/// (100, 0, 70). OK takes the edge shown as picked, as picking it again would: the sheet, extended
+/// by 10 mm to x = 110, stays, and the warning goes.
+#[test]
+fn surface_extend_editor_takes_the_edge_it_shows_as_picked() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "H", "expression": "60 mm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [100, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": "H", "body_name": "Sheet"})).unwrap();
+    let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": 10})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("parameters.change", json!({"name": "H", "expression": "140 mm"})).unwrap();
+    let warning = |h: &Harness| h.app.session.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning(&h).contains("[50, 0, 60] (now the edge through [100, 0, 70])"), "{}", warning(&h));
+    h.app.edit_feature(id);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (name, sent) in commands {
+        h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+    }
+    let measured = h.app.run("inspect.measure", json!({})).unwrap();
+    let max = |axis: usize| measured["bodies"][0]["bbox"]["max"][axis].as_f64().unwrap();
+    assert!((max(0) - 110.0).abs() < 1e-6 && (max(2) - 140.0).abs() < 1e-6, "{measured}");
+    assert_eq!(warning(&h), "");
 }
 
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world
@@ -5562,7 +5720,7 @@ fn coil_reverse_direction_winds_the_coil_down_its_axis() {
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     h.app.dialog = Some(d.clone());
     h.frames(2);
-    h.step(&json!({"expect":{"shown": "Reverse Direction"}})).unwrap();
+    h.step(&json!({"expect":{"shown": "Reverse direction"}})).unwrap();
     let (id, p) = apply_commands(&h.app, &d).unwrap().remove(0);
     h.app.run(&id, p.clone()).unwrap_or_else(|e| panic!("{e}: {p}"));
     let reversed = h.app.session.doc.features.iter().rev().find_map(|f| match &f.kind {

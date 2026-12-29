@@ -1059,6 +1059,10 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
         let held = |o: u64| if o == 0 { "the root".to_string() } else { occurrence_name(s, o) };
         return Some((format!("both sides are held by grounded parts: {}, {}", held(j.a.occurrence), held(j.b.occurrence)), None));
     }
+    // Nor between two parts an import's rigid group holds together (#40329).
+    if let Some(why) = s.doc.locked_together(j.a.occurrence, j.b.occurrence) {
+        return Some((why, None));
+    }
     // The solver places what it reaches from the root and grounded occurrences, and holds one of
     // each other joined group. A pair joined to nothing grounded is a floating chain however its
     // group's joints place it (afloat, #26373): driving the joint moves nothing but its own
@@ -1404,15 +1408,27 @@ fn mesh_point_distance(body: &solidcraft_kernel::Body, p: Vec3, limit: f64) -> O
     set.closest(&probe, limit).map(|c| c.distance)
 }
 
+/// True when `outer` appears in `path` strictly before its last entry.
+fn is_strictly_inside(path: &[u64], outer: u64) -> bool {
+    path.split_last().is_some_and(|(_, ancestors)| ancestors.contains(&outer))
+}
+
 /// The placement (occurrence ids from the root; empty for the root) whose bodies are nearest a
 /// world point. Each copy of a sub-assembly placed more than once is a placement of its own; on a
 /// tie, the smaller path (the earlier occurrences) wins.
 pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
-    placement_of_body_at(s, p, None)
+    placement_of_body_at(s, p, None, None)
 }
 
-/// [`placement_at`] among the placements of the body called `body` (its own name) alone.
-fn placement_of_body_at(s: &Session, p: Vec3, body: Option<&str>) -> Option<Vec<u64>> {
+/// [`placement_at`] among the placements strictly inside occurrence `outer` (so `outer` appears
+/// in `path` before its last entry).
+fn placement_inside(s: &Session, outer: u64, p: Vec3) -> Option<Vec<u64>> {
+    placement_of_body_at(s, p, None, Some(outer))
+}
+
+/// [`placement_at`] among the placements of the body called `body` (its own name) alone, and
+/// optionally only those strictly inside occurrence `inside`.
+fn placement_of_body_at(s: &Session, p: Vec3, body: Option<&str>, inside: Option<u64>) -> Option<Vec<u64>> {
     let st = s.model.state();
     let placements = s.doc.placements_moved(&s.pending_moves);
     let mut of: BTreeMap<u64, Vec<&(u64, Vec<u64>, solidcraft_doc::Mat)>> = BTreeMap::new();
@@ -1424,7 +1440,12 @@ fn placement_of_body_at(s: &Session, p: Vec3, body: Option<&str>) -> Option<Vec<
         // Which body a pick is on is a model decision: its exact box, not its display mesh's.
         let Ok(bb) = b.body.exact_bounds() else { continue };
         let offset = s.doc.model_body_offset(b);
-        for (_, path, t) in of.get(&s.doc.model_body_component(b)).into_iter().flatten() {
+        for (_, path, t) in of
+            .get(&s.doc.model_body_component(b))
+            .into_iter()
+            .flatten()
+            .filter(|(_, path, _)| inside.is_none_or(|outer| is_strictly_inside(path, outer)))
+        {
             let bm = match offset {
                 Some(o) => solidcraft_doc::mat_mul(t, o),
                 None => *t,
@@ -1570,7 +1591,7 @@ fn picked_placement(s: &Session, v: &Value, world: Option<Vec3>, cmd: &str) -> R
             let bp = body_placement(s, name, None, cmd)?;
             // A body's own name stands for any of its placements: the one nearest the pick, as
             // before, but among that body's alone. A copy's name says which copy.
-            let near = world.filter(|_| bp.source_name == name).and_then(|world| placement_of_body_at(s, world, Some(name)));
+            let near = world.filter(|_| bp.source_name == name).and_then(|world| placement_of_body_at(s, world, Some(name), None));
             Ok(Some(PickedPlacement { path: near.unwrap_or(bp.path), source_body: Some(bp.source_name) }))
         }
         (None, None, None, Some(world)) => {
@@ -2139,11 +2160,10 @@ fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError,
     let EngineError::BadParams { msg, .. } = &e else { return e };
     let (Some(world), Some(given)) = (world, v.get("occurrence")) else { return e };
     let Ok(given) = occurrence_id(s, Some(given), cmd) else { return e };
-    let Some(path) = placement_at(s, world) else { return e };
-    let (Some(at), Some(&inner)) = (path.iter().position(|id| *id == given), path.last()) else { return e };
-    if at + 1 >= path.len() {
+    let Some(path) = placement_at(s, world).filter(|path| is_strictly_inside(path, given)).or_else(|| placement_inside(s, given, world)) else {
         return e;
-    }
+    };
+    let Some(&inner) = path.last() else { return e };
     let mut on_inner = v.clone();
     if let Some(m) = on_inner.as_object_mut() {
         m.insert("occurrence".into(), json!(inner));
@@ -2264,13 +2284,14 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             let x = x_param(s, v, component, &inv, cmd)?;
             if let Some(centre) = rim_centre {
                 let z = given_z(v, &local_dir, cmd)?;
-                if let Some(Snap::CircleCenter { pick, face, end, .. }) = joints::round_ends_at(&s.doc, &st, component, centre, z).into_iter().next()
+                if let Some(Snap::CircleCenter { pick, face, end, past_chamfer, .. }) =
+                    joints::round_ends_at(&s.doc, &st, component, centre, z).into_iter().next()
                 {
-                    Snap::CircleCenter { pick, face, end, x }
+                    Snap::CircleCenter { pick, face, end, past_chamfer, x }
                 } else if let Some(Snap::Axis { axis, pick, .. }) = joints::round_edge_axis_at(&s.doc, &st, component, centre, z) {
                     Snap::Axis { axis, pick, x }
                 } else {
-                    Snap::CircleCenter { pick: centre, face: None, end: None, x }
+                    Snap::CircleCenter { pick: centre, face: None, end: None, past_chamfer: false, x }
                 }
             } else {
                 // The face's name, which it is found by from then on (a circle's is its wall's).
@@ -2290,10 +2311,14 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                     None
                 };
                 match centred {
-                    Some(Snap::CircleCenter { pick, face, end, .. }) => Snap::CircleCenter { pick, face, end, x },
+                    Some(Snap::CircleCenter { pick, face, end, past_chamfer, .. }) => Snap::CircleCenter { pick, face, end, past_chamfer, x },
                     _ => {
                         let round = what == "circle" || face_is_round;
-                        if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } }
+                        if round {
+                            Snap::CircleCenter { pick, face, end: None, past_chamfer: false, x }
+                        } else {
+                            Snap::FaceCenter { pick, face, x, mesh_centre: false }
+                        }
                     }
                 }
             }
@@ -2369,8 +2394,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             let candidates: Vec<JointOrigin> = joints::round_ends_at(&s.doc, &st, component, at, Some(z))
                 .into_iter()
                 .filter_map(|snap| match snap {
-                    Snap::CircleCenter { pick, face: Some(face), end, .. } => {
-                        let snap = Snap::CircleCenter { pick, face: Some(face), end, x: Some(x.clone()) };
+                    Snap::CircleCenter { pick, face: Some(face), end, past_chamfer, .. } => {
+                        let snap = Snap::CircleCenter { pick, face: Some(face), end, past_chamfer, x: Some(x.clone()) };
                         settle(s, JointOrigin::new(occurrence, snap), v, cmd).ok()
                     }
                     _ => None,
@@ -2386,12 +2411,12 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             {
                 return Ok(kept);
             }
-            let Some(Snap::CircleCenter { pick, face: Some(face), end, .. }) =
+            let Some(Snap::CircleCenter { pick, face: Some(face), end, past_chamfer, .. }) =
                 joints::round_ends_at(&s.doc, &st, component, at, Some(z)).into_iter().next()
             else {
                 return Err(bad(cmd, "secondary axis alignment needs a persistent round origin"));
             };
-            let snap = Snap::CircleCenter { pick, face: Some(face), end, x: Some(x.clone()) };
+            let snap = Snap::CircleCenter { pick, face: Some(face), end, past_chamfer, x: Some(x.clone()) };
             let kept = settle(s, JointOrigin::new(occurrence, snap), v, cmd)?;
             if !same_frame(s, &kept, at, z, allow_opposite_circle_axis) {
                 return Err(bad(cmd, "the round origin does not keep the requested axis and centre"));
@@ -2406,7 +2431,9 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
         let point = Snap::Point { point: at, z: Some(z), x: None };
         let px = joints::resolve_origin(&s.doc, &st, &JointOrigin::new(occurrence, point.clone())).ok().map(|m| Vec3::new(m[0][0], m[0][1], m[0][2]));
         let turn = |snap: Snap| match (snap, px) {
-            (Snap::CircleCenter { pick, face, end, x: None }, Some(x)) => Snap::CircleCenter { pick, face, end, x: Some(XRef::Dir(x)) },
+            (Snap::CircleCenter { pick, face, end, past_chamfer, x: None }, Some(x)) => {
+                Snap::CircleCenter { pick, face, end, past_chamfer, x: Some(XRef::Dir(x)) }
+            }
             (Snap::Axis { axis, pick, x: None }, Some(x)) => Snap::Axis { axis, pick, x: Some(XRef::Dir(x)) },
             (snap, _) => snap,
         };
@@ -2447,8 +2474,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             let at = rim_centre.unwrap_or_else(|| local(world));
             let x = x_param(s, v, component, &inv, cmd)?;
             for snap in joints::round_ends_at(&s.doc, &st, component, at, None) {
-                let Snap::CircleCenter { pick, face, end, .. } = snap else { continue };
-                let candidate = Snap::CircleCenter { pick, face, end, x: x.clone() };
+                let Snap::CircleCenter { pick, face, end, past_chamfer, .. } = snap else { continue };
+                let candidate = Snap::CircleCenter { pick, face, end, past_chamfer, x: x.clone() };
                 if let Ok(settled) = settle(s, JointOrigin::new(occurrence, candidate), v, cmd) {
                     return Ok(settled);
                 }
@@ -2457,8 +2484,9 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             // so the origin follows the hole and not a point (#34468). Only when that end is the
             // circle asked for: under a curved mouth the one circle is the hole's floor.
             if let Some(face) = joints::face_name_at(&s.doc, &st, component, at, true)
-                && let Some(Snap::CircleCenter { pick, face, end, .. }) = joints::single_rim_end(&s.doc, &st, component, at, &face)
-                && let Ok(settled) = settle(s, JointOrigin::new(occurrence, Snap::CircleCenter { pick, face, end, x: x.clone() }), v, cmd)
+                && let Some(Snap::CircleCenter { pick, face, end, past_chamfer, .. }) = joints::single_rim_end(&s.doc, &st, component, at, &face)
+                && let Ok(settled) =
+                    settle(s, JointOrigin::new(occurrence, Snap::CircleCenter { pick, face, end, past_chamfer, x: x.clone() }), v, cmd)
                 && same_place(s, &settled, at)
             {
                 return Ok(settled);
@@ -2494,13 +2522,13 @@ fn given_z(v: &Value, local_dir: &dyn Fn(Vec3) -> Vec3, cmd: &str) -> Result<Opt
 /// nearer the pick, component coordinates). `None` where the pick is an end's centre already, or
 /// not on a round face.
 fn picked_end_centre(s: &Session, o: &JointOrigin, pick: Vec3, z: Vec3) -> Option<Vec3> {
-    let Snap::CircleCenter { face: Some(face), end, .. } = &o.snap else { return None };
+    let Snap::CircleCenter { face: Some(face), end, past_chamfer, .. } = &o.snap else { return None };
     let st = s.model.state();
     let component = component_of(s, o.occurrence);
     if !joints::face_is_round(&s.doc, &st, component, pick, face) || !joints::round_ends_at(&s.doc, &st, component, pick, Some(z)).is_empty() {
         return None;
     }
-    let wall = Snap::CircleCenter { pick, face: Some(face.clone()), end: end.clone(), x: None };
+    let wall = Snap::CircleCenter { pick, face: Some(face.clone()), end: end.clone(), past_chamfer: *past_chamfer, x: None };
     let m = joints::resolve_origin(&s.doc, &st, &JointOrigin::new(o.occurrence, wall)).ok()?;
     Some(Vec3::new(m[3][0], m[3][1], m[3][2]))
 }
@@ -2542,7 +2570,11 @@ fn border_pick(s: &Session, key: &str, v: Option<&Value>, o: &JointOrigin) -> Op
     others.retain(|name| {
         let (pick, face) = (*pick, Some(name.clone()));
         let round = joints::face_is_round(&s.doc, &st, component, pick, name);
-        let snap = if round { Snap::CircleCenter { pick, face, end: None, x: None } } else { Snap::FaceCenter { pick, face, x: None } };
+        let snap = if round {
+            Snap::CircleCenter { pick, face, end: None, past_chamfer: false, x: None }
+        } else {
+            Snap::FaceCenter { pick, face, x: None, mesh_centre: false }
+        };
         let other = JointOrigin { snap, ..o.clone() };
         joints::resolve_origin(&s.doc, &st, &other).is_ok() && !same_frame(s, &other, at, z, false)
     });
@@ -2602,7 +2634,11 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     let x = x_param(s, v, component, &inv, cmd)?;
     let face = Some(name.to_string());
     let round = what == "circle" || joints::face_is_round(&s.doc, &st, component, pick, name);
-    let snap = if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } };
+    let snap = if round {
+        Snap::CircleCenter { pick, face, end: None, past_chamfer: false, x }
+    } else {
+        Snap::FaceCenter { pick, face, x, mesh_centre: false }
+    };
     settle(s, JointOrigin::new(occurrence, snap), v, cmd)
 }
 
@@ -2611,6 +2647,13 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
 fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<JointOrigin> {
     let st = s.model.state();
     let component = component_of(s, o.occurrence);
+    if let Some(value) = v.get("past_chamfer") {
+        let flag = value.as_bool().ok_or_else(|| bad(cmd, "`past_chamfer` must be true or false"))?;
+        let Snap::CircleCenter { past_chamfer, .. } = &mut o.snap else {
+            return Err(bad(cmd, "`past_chamfer` is for a round origin (`circle`)"));
+        };
+        *past_chamfer = flag;
+    }
     if let Some(want) = v.get("end") {
         let want = want
             .as_str()
@@ -2629,6 +2672,11 @@ fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<Joint
         }
     }
     let m = joints::resolve_origin(&s.doc, &st, &o).map_err(|e| bad(cmd, e.to_string()))?;
+    // A named wall is initially picked at its surface spot, which can be halfway down the
+    // bore. Keep the selected flat seat as the fallback pick if its named end later goes away.
+    if let Snap::CircleCenter { pick, past_chamfer: true, .. } = &mut o.snap {
+        *pick = Vec3::new(m[3][0], m[3][1], m[3][2]);
+    }
     joints::pin_end(&s.doc, &st, component, &mut o.snap);
     // A face or circle given no `x` keeps the x it has now, so its frame doesn't turn as the face
     // tilts.
@@ -3039,6 +3087,13 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
         && let Some(why) = s.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| joints::both_held(&s.doc, j))
     {
         warnings.push(format!("{name}: {why}; unground one to let the joint place it"));
+    }
+    // Between two parts of one import it moves nothing until they are unlocked (#40329). A rigid
+    // joint asks for no motion.
+    if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id && j.kind != JointKind::Rigid)
+        && let Some(why) = s.doc.locked_together(j.a.occurrence, j.b.occurrence)
+    {
+        warnings.push(format!("{name}: {why}"));
     }
     // A joint that moved parts captures the move at once and holds from that point of the
     // timeline: the features before it keep the parts where they were (#26617).
@@ -3803,6 +3858,11 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         out.followed = followed;
     }
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
+        // The solver closes an import's rigid group as a loop. The lock is what stopped the drive,
+        // and `reason` says so: no loop the user made did (#40329).
+        if !out.moved && out.stopped_by_loop.is_some() && s.doc.locked_together(j.a.occurrence, j.b.occurrence).is_some() {
+            out.stopped_by_loop = None;
+        }
         out.requested = Some(named_value_list(j, &requested));
         if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
             out.reason = Some(why);
@@ -3978,7 +4038,8 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
         } else if r["stopped_by_contact"].is_object() {
             format!("{name} stopped at contact")
         } else if r["stopped_by_loop"].is_object() {
-            format!("{name} stopped where a closed loop can no longer close")
+            let locked = s.doc.locked_together(j.a.occurrence, j.b.occurrence);
+            locked.unwrap_or_else(|| format!("{name} stopped where a closed loop can no longer close"))
         } else if r.get("stopped_by_budget").is_some_and(Value::is_object) {
             format!("{name} stopped where the contact check ran out of budget")
         } else {
@@ -5219,19 +5280,35 @@ fn add_shift(j: &mut Joint, local: Vec3) {
 /// part carries) are left as they are and follow the part. A joint end inside the occurrence (its
 /// `inside` path) is the occurrence's. Returns the joints as they were, for [`restore_joints`].
 /// Nothing changes when a joint toward the fixed set is not a plain rigid joint. The fixed set is
-/// the solver's: the root and grounded parts, or with none involved the first joint's side a.
+/// the solver's: the root and grounded parts, or with none involved the first joint's side a (the
+/// outermost part joined to it that it sits in, if there is one).
 pub(super) fn shift_joints_of(s: &mut Session, occurrence: u64, world: Vec3, cmd: &str) -> Result<Vec<Joint>> {
     let node = |o: &JointOrigin| if o.occurrence == occurrence || o.inside.contains(&occurrence) { occurrence } else { o.occurrence };
     let live: Vec<&Joint> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
     let mut fixed: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded && o.id != occurrence).map(|o| o.id).collect();
     fixed.insert(0);
     // As the solver fixes them: the root and the grounded parts; with no joint on any of them, the
-    // first joint's side a (when that is `occurrence`, everything is carried and nothing is shifted).
+    // first joint's side a or the joined part it sits in (when that is `occurrence`, everything is
+    // carried and nothing is shifted).
     let anchored: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
     if !live.iter().any(|j| anchored.contains(&j.a.occurrence) || anchored.contains(&j.b.occurrence))
         && let Some(first) = live.first()
     {
-        let seed = node(&first.a);
+        // The one the solve held among the parts the joints join to that side: the side itself or
+        // the part it sits in. `fixed` has the grounded parts no joint reaches too.
+        let mut group = BTreeSet::from([first.a.occurrence]);
+        let mut open = vec![first.a.occurrence];
+        while let Some(at) = open.pop() {
+            for j in &live {
+                let (a, b) = (j.a.occurrence, j.b.occurrence);
+                let next = if a == at { b } else { a };
+                if (a == at || b == at) && group.insert(next) {
+                    open.push(next);
+                }
+            }
+        }
+        let held = joints::solve(&s.doc, &s.model.state()).fixed.into_iter().find(|id| group.contains(id));
+        let seed = held.filter(|&id| id != first.a.occurrence).unwrap_or_else(|| node(&first.a));
         if seed == occurrence {
             return Ok(Vec::new());
         }
