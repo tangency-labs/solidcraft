@@ -1711,9 +1711,17 @@ impl BSplineCurve {
         {
             return Ok(());
         }
+        self.transform_non_identity(rotate_n_move, scale)
+    }
 
+    /// Apply a known nonidentity transform even when its scale rounds close to one.
+    pub(crate) fn transform_non_identity(
+        &mut self,
+        rotate_n_move: &Axis2Placement,
+        scale: Option<Vec3>,
+    ) -> Result<()> {
         let mut rma = matrix_of(&rotate_n_move.matrix())?;
-        let s = scale.unwrap_or(identity_scale);
+        let s = scale.unwrap_or(Vec3::new(1.0, 1.0, 1.0));
         for i in 0..3 {
             for (j, f) in [s.x, s.y, s.z].into_iter().enumerate() {
                 let v = rma.get(i, j)?;

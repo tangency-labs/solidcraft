@@ -785,6 +785,9 @@ pub struct FilletExecutive<O> {
     /// [`crate::blend::fillet_corner::p3::FilletCorner::mitre`] is set), two by two, in
     /// corner order.
     pub mitred_edges: Vec<O>,
+    /// Fitting tangent joins for a retry after the original overflow split refuses.
+    /// These pairs never constrain the first attempt.
+    pub tangent_join_edges: Vec<[O; 2]>,
     /// Edges whose ends must stay in the same overflow pass. One section runs
     /// past the other's corner and would change its end boundary if built first.
     pub overflow_end_pairs: Vec<[O; 2]>,
@@ -988,6 +991,9 @@ pub struct OpenEnd<O> {
     /// fillet is cut off by its section through the vertex, the plane normal to the
     /// filleted edge there, not by `end_face` (then one of the filleted edge's faces).
     pub section: bool,
+    /// Not the fork's (tangency-labs/solidcraft#42145): the face that looks back at the end and
+    /// cuts the fillet off in place of `end_face`, where one does.
+    pub ceiling: Option<crate::topology::FaceId>,
 }
 
 /// Error-only corner metadata, requested only after a corner operation fails.
@@ -3127,16 +3133,26 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
         );
         Ok(false)
     }
-    /// The fork's mitred-pair test of the overflow-first stop (WR-634,
-    /// tangency-labs/smlib@9ba2b12): for an Nx2 corner whose `IsMitre` is set, the edges
-    /// of its two filleted edge uses (`GetFilletedEdgeuses`), in order; `None` for any
-    /// other corner (and a null one). Only an accessor with live corners can tell; the
-    /// default finds none.
+    /// Edges that an overflow-first pass can keep together: mitres, tight joins,
+    /// and tangent joins whose two rail sheets fit. With `fitting` empty only
+    /// mandatory mitres and tight bridges are returned, for the first attempt.
+    /// The fitting tangent joins are additional pairs for a refused split's retry.
+    /// Splitting a tangent join inserts a cap through the original vertex, which
+    /// need not contain the contact-line transition on inclined supports.
+    /// `fitting` holds the target edges whose rails
+    /// fit in the joint classification; an unfit neighbour retains its own overflow
+    /// construction instead of being forced into the first pass. A join whose side
+    /// seams lie in both square cap planes can retain the split/consume construction.
     ///
     /// # Errors
-    /// Those of `GetFilletedEdgeuses` and the edge lookups.
-    fn geometry_mitred_corner_edges(&self, corner: O) -> Result<Option<(O, O)>> {
-        let _ = corner;
+    /// Those of the corner's filleted edge uses, edge lookups and exact seam bounds.
+    fn geometry_coupled_corner_edges(
+        &self,
+        k: &Kernel,
+        corner: O,
+        fitting: &[O],
+    ) -> Result<Option<(O, O)>> {
+        let _ = (k, corner, fitting);
         Ok(None)
     }
     /// Not upstream (#20314): the target edges `corner` blends (those of its filleted edge
@@ -3691,6 +3707,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let mut rolls_over = false;
         let mut wraps = false;
         let mut overflowing = Vec::new();
+        let mut fitting = Vec::new();
         let mut overflow_end_pairs = Vec::new();
         // #20314: the overflowing rounds that are plain cliffs (they take material off, their
         // overflow neither bounded by a continued cliff nor a concave crash)
@@ -3699,6 +3716,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         while let Some(solver) = self.solvers.get(index).copied() {
             index += 1;
             let judged = access.geometry_rails_fit_judged(k, solver, self)?;
+            if judged.fit && !judged.rolls_over {
+                if let Some(edge) = access.geometry_overflow_edge(solver)? {
+                    fitting.push(edge);
+                }
+            }
             let continued = !judged.continued_cliffs.is_empty();
             self.passed_end_rim |= judged.end_rim_passed;
             if judged.concave_overflow_trim {
@@ -3844,16 +3866,28 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             self.overflow_edges = overflowing;
             self.overflow_end_pairs = overflow_end_pairs;
-            // The fork's (tangency-labs/smlib@9ba2b12): two blends mitred at a face's
-            // concave corner meet in their mitre, each run on past the corner: one corner
-            // of the two, built with both, whichever overflows.
+            // Preserve the original split first: only mitres and tight bridges
+            // are mandatory. Additional tangent pairs are for a retry, never a
+            // reason to refuse the first split or to change a result it builds.
             self.mitred_edges.clear();
+            self.tangent_join_edges.clear();
             let mut index = 0;
             while let Some(corner) = self.corners.get(index).copied() {
                 index += 1;
-                if let Some((first, second)) = access.geometry_mitred_corner_edges(corner)? {
+                if let Some((first, second)) =
+                    access.geometry_coupled_corner_edges(k, corner, &[])?
+                {
                     self.mitred_edges.push(first);
                     self.mitred_edges.push(second);
+                } else {
+                    match access.geometry_coupled_corner_edges(k, corner, &fitting) {
+                        Ok(Some((first, second))) => {
+                            self.tangent_join_edges.push([first, second]);
+                        }
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        // An optional seam query must not prevent the original split.
+                        Ok(None) | Err(_) => {}
+                    }
                 }
             }
             // The generic NoteError overload changes exactly these two members.
