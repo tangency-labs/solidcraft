@@ -671,6 +671,35 @@ fn plane_onto(
     Ok(plane)
 }
 
+/// How the parameters of a round between a wall and an edge run.
+#[derive(Clone, Copy)]
+struct Lay {
+    /// `u` runs along the axis and `v` across the round, not the other way about.
+    along_u: bool,
+    /// The parameter along the axis grows with it.
+    with_axis: bool,
+    /// The parameter across grows from the wall to the edge.
+    off_wall: bool,
+}
+
+impl Lay {
+    /// That of `surface`, a cylinder about `axis` beside a wall of the outward `normal`. From the
+    /// wall to an edge less than a radius off it, a round only ever moves away from the wall.
+    fn of(k: &Kernel, surface: &Surface, axis: Vec3, normal: Vec3) -> Result<Self> {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let at = |u: f64, v: f64| surface.evaluate_point(k, domain.evaluate(u, v));
+        let from = at(0.25, 0.25)?;
+        let (by_u, by_v) = (at(0.75, 0.25)? - from, at(0.25, 0.75)? - from);
+        let along_u = by_u.dot(axis).abs() > by_v.dot(axis).abs();
+        let (along, across) = if along_u { (by_u, by_v) } else { (by_v, by_u) };
+        Ok(Self {
+            along_u,
+            with_axis: along.dot(axis) > 0.0,
+            off_wall: across.dot(normal) > 0.0,
+        })
+    }
+}
+
 fn rebuilt(
     k: &Kernel,
     b: &mut Brep,
@@ -702,15 +731,7 @@ fn rebuilt(
     let old_centre = origin + cylinder_axis * cylinder_axis.dot(a - origin);
     let from = old_centre - a;
     let up = (from - n * from.dot(n)).unitize()?;
-    let raw_normal = old.evaluate_normal(
-        k,
-        b.face(round)?.uv_domain.evaluate(0.5, 0.5),
-        Side::Left,
-        Side::Left,
-    )?;
-    let raw_point = old.evaluate_point(k, b.face(round)?.uv_domain.evaluate(0.5, 0.5))?;
-    let raw_out =
-        raw_normal.dot(raw_point - origin - cylinder_axis * cylinder_axis.dot(raw_point - origin));
+    let old_lay = Lay::of(k, old, axis, n)?;
     let hangs = hangs_on(k, b, round, &rest, faces, None, tol)?;
     if hangs.is_empty() {
         return Err(cannot_follow());
@@ -772,12 +793,23 @@ fn rebuilt(
         .ok_or_else(cannot_follow)?;
     // Keep the exact analytic support and the section generator's parameterisation.
     surface = found.support.ok_or_else(cannot_follow)?.build(k, net)?;
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let uv = domain.evaluate(0.5, 0.5);
-    let p = surface.evaluate_point(k, uv)?;
-    let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
-    if normal.dot(p - centre - axis * axis.dot(p - centre)) * raw_out < 0.0 {
-        surface.reverse(k, SurfParamType::U)?;
+    // The move lifts the face's edges off their old parameters, which it stretches onto the
+    // new surface's domain. So the wall's rail and the edge must lie on the same sides of it as
+    // before. The same lay on the same side of the axis also keeps the normal's sense.
+    let lay = Lay::of(k, &surface, axis, n)?;
+    if lay.along_u != old_lay.along_u {
+        surface.swap_uv(k)?;
+    }
+    let (along, across) = if old_lay.along_u {
+        (SurfParamType::U, SurfParamType::V)
+    } else {
+        (SurfParamType::V, SurfParamType::U)
+    };
+    if lay.with_axis != old_lay.with_axis {
+        surface.reverse(k, along)?;
+    }
+    if lay.off_wall != old_lay.off_wall {
+        surface.reverse(k, across)?;
     }
     Ok((
         surface,

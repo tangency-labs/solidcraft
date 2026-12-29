@@ -801,9 +801,9 @@ fn a_slot_s_side_in_a_copy_of_a_copy_takes_the_round_on_its_edge_along() {
     let mut s = part.drawn(0.0, 0.0);
     part.round(&mut s, 0.0);
     run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["P"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 100}));
-    let copy = s.model.bodies.last().unwrap().name.clone();
+    let copy = s.model.state().bodies.last().unwrap().name.clone();
     run(&mut s, "solid.pattern.rectangular", json!({"bodies": [copy], "dir1": [1, 0, 0], "count1": 2, "spacing1": 100}));
-    let twice = s.model.bodies.last().unwrap().name.clone();
+    let twice = s.model.state().bodies.last().unwrap().name.clone();
     for by in [0.5, -0.5] {
         run(&mut s, "solid.offset_face", json!({"body": twice, "faces": [[205, -4, 5]], "distance": by}));
         let got = run(&mut s, "inspect.measure", json!({"bodies": [twice]}))["total"]["volume_mm3"].as_f64().unwrap();
