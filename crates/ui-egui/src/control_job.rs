@@ -254,6 +254,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.classify_points",
     // The same classification, then the closest point on every face, for each point asked.
     "inspect.distance_to_body",
+    // The nearest of every face to a point, then the values there.
+    "inspect.value_at",
     // Every hole of every body, and the screws fitted in them.
     "inspect.hole_stacks",
     "inspect.fastener_rationalize",
@@ -509,6 +511,7 @@ pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'
             | "assembly.mass_properties"
             | "inspect.compare"
             | "inspect.classify_points"
+            | "inspect.value_at"
             | "inspect.hole_stacks"
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
@@ -4016,6 +4019,7 @@ mod tests {
             "inspect.machinability",
             "inspect.undercuts",
             "inspect.center_of_mass",
+            "inspect.value_at",
             "assembly.mass_properties",
             "measurement.list",
         ] {

@@ -129,6 +129,9 @@ pub struct ModelBody {
     pub body: Body,
     /// Feature that created it.
     pub feature: u64,
+    /// The corners near which the Patch that made this body is only tangent (G1) although
+    /// curvature (G2) or more was asked ([`kernel::PatchReport::tangent_corners`]); 0 else.
+    pub tangent_corners: usize,
     /// Sketch line that produced this frame member, independent of its current body name.
     pub(crate) frame_member_line: Option<Arc<str>>,
     // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
@@ -633,6 +636,7 @@ impl ModelBody {
             support_frame: None,
             body,
             feature,
+            tangent_corners: 0,
             frame_member_line: None,
             mesh: Arc::new(MeshCell::default()),
             bounds: Arc::new(OnceLock::new()),
@@ -6235,6 +6239,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
         // And where that cut's inner corner is rounded by about the bend's size.
         "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
+        // Saved flanges predating one beside a flange set back at the corner ending square there,
+        // and no bend relief being cut into that flange's bend (#34074), rebuild once, so a design
+        // that comes out differently says so.
+        "sheet-beside-set-back-flange-34074".hash(&mut h);
         // And edge flanges that ran through a wall past the panel beside them (#41347).
         "sheet-flange-clears-walls-41347".hash(&mut h);
     }
@@ -16056,15 +16064,13 @@ impl CaptureStepper {
                     q.resize(dofs, 0.0);
                     for i in 0..dofs {
                         let expr = j.base_exprs.get(i).and_then(|e| e.clone());
-                        if let Some(e) = &expr {
-                            let kind = if j.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
-                            if let Ok(v) = crate::eval::val(vals, e, kind)
-                                && v.is_finite()
-                                && v.abs() < 1e9
-                                && let Some(slot) = q.get_mut(i)
-                            {
-                                *slot = v;
-                            }
+                        if let Some(e) = &expr
+                            && let Ok(v) = crate::assembly::recorded_joint_value(vals, j.kind, i, e)
+                            && v.is_finite()
+                            && v.abs() < 1e9
+                            && let Some(slot) = q.get_mut(i)
+                        {
+                            *slot = v;
                         }
                         j.exprs.set_value(i, expr);
                     }
@@ -36419,6 +36425,9 @@ thread_local! {
     /// The first copies this thread's tests blended on their own and then again one by one,
     /// because a check after that blend did not hold.
     static FILLET_FIRST_COPIES_REDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The blends this thread's tests asked for at a pattern's copied edges, refused ones too: the
+    /// first copy's and the joint one of [`fillet_copies_together`], and each made one by one.
+    static PATTERN_COPY_BLENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// [`KERNEL_MAX_PICKS`] for this thread's tests, so a test reaches the limit with a few
     /// copies instead of a thousand.
     static KERNEL_MAX_PICKS_FOR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(KERNEL_MAX_PICKS) };
@@ -36512,9 +36521,10 @@ fn copies_apart(body: &kernel::Body, copies: &[Vec<Vec3>]) -> bool {
 /// Whether the copies of a blend, blended together on `after` from `before`, kept to themselves
 /// (#6478), as the kernel judges it ([`kernel::Body::blends_kept_apart_from`]): every group of
 /// faces the blends changed lies near the picks of exactly one copy, `copies` holding each copy's
-/// pick points.
-fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>]) -> bool {
-    after.blends_kept_apart_from(before, copies)
+/// pick points. `reach` is the size of a blend whose copies may be told apart more closely than by
+/// their loose face boxes (an equal-distance chamfer's distance), `None` for any other blend.
+fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<Vec3>], reach: Option<f64>) -> bool {
+    after.blends_kept_apart_from(before, copies, reach)
 }
 
 /// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as
@@ -36546,6 +36556,7 @@ fn fillet_copies_together(
     preferred_body: Option<&str>,
     copied: Option<&CopiedEdges>,
     chain: bool,
+    reach: Option<f64>,
     per_seed_radii: Option<(&[f64], f64)>,
     blend: impl Fn(&ModelBody, &[Vec3], &[f64]) -> Result<Option<Traced>>,
 ) -> Result<bool> {
@@ -36675,6 +36686,8 @@ fn fillet_copies_together(
     // each copy's blend stayed apart from the others' ([`blends_kept_apart`], #6478).
     let apart = copies_apart(&before.body, &copies);
     // The first copy on its own: the faces one copy adds.
+    #[cfg(test)]
+    PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
     let Some(made) = blend(&before, first, first_r)? else { return Ok(false) };
     let one = before.remade(made);
     // The other copies together, on that result: `None` where a check below does not hold.
@@ -36696,6 +36709,8 @@ fn fillet_copies_together(
         let rs: Vec<f64> = rest_r_now.iter().flatten().copied().collect();
         let apart = apart && copies_apart(&one.body, rest_now);
         // Where this fails, the copies are blended one by one and its refusal is dropped.
+        #[cfg(test)]
+        PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
         let together = {
             let _unread = RefusalUnread::new();
             blend(&one, &pts, &rs).ok()??
@@ -36703,7 +36718,7 @@ fn fillet_copies_together(
         // A copy adds the first's faces for each of its edges: its chain can be longer or shorter.
         let per_copy = |edges: usize| added.checked_mul(edges).filter(|n| n.is_multiple_of(first.len())).and_then(|n| n.checked_div(first.len()));
         let expected = rest_now.iter().try_fold(one.body.face_count(), |sum, copy| sum.checked_add(per_copy(copy.len())?));
-        (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
+        (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies, reach)))
             .then(|| one.remade(together))
     };
     let (Some(made), Some(slot)) = (all(), st.bodies.get_mut(ti)) else {
@@ -38296,6 +38311,13 @@ fn replay_planned(
             // a joint blend would change, so every saved pick of them finds the same face.
             let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
+            // Copies are told apart by their loose face boxes, so rounds that nearly touch go one
+            // by one. An equal-distance chamfer's reach is its distance: its copies may also be
+            // told apart by tight boxes that stay that far clear of each other.
+            let reach = match &src.kind {
+                FeatureKind::Chamfer { distance2: None, angle: None, .. } => Some(r),
+                _ => None,
+            };
             let together = copies_together
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
@@ -38310,6 +38332,7 @@ fn replay_planned(
                             body.as_deref(),
                             copied.as_ref(),
                             chain,
+                            None,
                             Some((&radii, r)),
                             |mb, pts, all| Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.kernel())?))),
                         )
@@ -38326,6 +38349,7 @@ fn replay_planned(
                             body.as_deref(),
                             copied.as_ref(),
                             false,
+                            None,
                             Some((&radii, r)),
                             |mb, pts, all| Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.kernel())?))),
                         )
@@ -38335,7 +38359,7 @@ fn replay_planned(
                     // place (no radius law start, no corner setbacks), and it must keep the radius and
                     // taper nothing, as one copy alone does not either.
                     (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), chain, None, |mb, pts, _| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), chain, reach, None, |mb, pts, _| {
                             let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
                             Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
                         })
@@ -38419,6 +38443,8 @@ fn replay_planned(
                         }
                         None => (idx, moved),
                     };
+                    #[cfg(test)]
+                    PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
                         (FeatureKind::Fillet { turn, .. }, Some(used)) => {
