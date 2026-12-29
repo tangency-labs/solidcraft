@@ -432,6 +432,7 @@ inspect.undercuts                 read-only query: tested in crates/engine/tests
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
+joint.edit_rigid_group            joint bookkeeping: no geometry built (crates/engine/src/cmd/joints_rigid_group_tests.rs)
 joint.origin_frame                URDF frame flag on a joint origin: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 layout.apply                      application panel layout; no geometry (engine/UI/MCP tests)
 layout.delete                     application panel layout; no geometry (engine/UI/MCP tests)

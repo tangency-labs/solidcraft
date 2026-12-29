@@ -425,7 +425,7 @@ pub(crate) fn navigate(app: &mut SolveApp, ctx: &egui::Context, entity: &EntityR
             }
         }
         EntityTarget::Joint { id } => {
-            if app.tree.picked_joints != [*id] {
+            if !crate::joint_groups::picked_alone(app, *id) {
                 crate::dialogs_assembly::pick_joint(app, *id, false);
             }
             crate::browser::reveal_joint(app, *id);

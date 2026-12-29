@@ -678,8 +678,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         super::joints::delete_origins(s, &origins, spec.id)?;
         done = true;
     }
-    for id in &joints {
-        sub(s, "joint.delete", json!({"joint": id}))?;
+    if !joints.is_empty() {
+        // Together, so a rigid group of many parts is solved once, not once for each of its joints.
+        let spec = super::find_command("joint.delete").ok_or_else(|| EngineError::UnknownCommand("joint.delete".into()))?;
+        for id in &joints {
+            s.check_command(spec, &json!({"joint": id}))?;
+        }
+        super::joints::delete_joints_together(s, &joints, spec.id)?;
+        s.refresh();
         done = true;
     }
     if let Some(sk) = sketch_store::active(s).and_then(|id| sketch_store::read(&s.doc, id).ok()) {

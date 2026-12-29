@@ -245,8 +245,11 @@ pub(crate) fn find_within(s: &Session, pattern: Option<&Pattern>, kinds: &[Kind]
         walk.hit(Kind::Canvas, &c.name, || (c.id.to_string(), None), &[]);
     }
     walk.folders(0, &[], None);
+    let groups = s.doc.assembly.joint_group_index();
     for j in &s.doc.assembly.joints {
-        walk.hit(Kind::Joint, &j.name, || (j.id.to_string(), None), &[]);
+        // A rigid group's joints are found by the group's name too, the one the browser shows.
+        let group = groups.get(&j.id).filter(|g| pattern.is_some_and(|p| !p.matches(&j.name) && p.matches(&g.name)));
+        walk.hit(Kind::Joint, group.map_or(&j.name, |g| &g.name), || (j.id.to_string(), None), &[]);
     }
     for origin in &s.doc.assembly.origins {
         let name = &origin.name;

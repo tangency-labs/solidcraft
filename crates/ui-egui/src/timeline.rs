@@ -5381,7 +5381,9 @@ mod tests {
             let doc = &h.app.session.doc;
             let occurrences: Vec<u64> =
                 doc.occurrences.iter().filter(|o| o.component == component || doc.component_within(o.parent, component)).map(|o| o.id).collect();
-            let joints = h.app.run("joint.rigid_group", json!({"occurrences": occurrences})).unwrap()["joints"].clone();
+            let [first, others @ ..] = occurrences.as_slice() else { panic!("the import places parts") };
+            let mut hold = |other: &u64| h.app.run("joint.as_built", json!({"type": "rigid", "a": first, "b": other})).unwrap()["joint"].clone();
+            let joints: Vec<_> = others.iter().map(&mut hold).collect();
             let group = h.app.run("timeline.group", json!({"name": "Group #1", "features": [reply["feature"]], "joints": joints})).unwrap();
             h.app.run("component.activate", json!({"component": "root"})).unwrap();
             h.frames(4);

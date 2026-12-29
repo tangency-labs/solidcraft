@@ -14,8 +14,12 @@ use solidcraft_engine::doc::joints::{JointOrigin, Snap};
 use crate::SolveApp;
 
 /// The faces, edges and planes joint `id` uses, as the view lights them. Empty for a joint that
-/// is gone or whose references can't be found (a renamed face, a placement no longer shown).
+/// is gone or whose references can't be found (a renamed face, a placement no longer shown). A
+/// joint of a rigid group stands for the group: every body the group holds (#9979).
 pub(crate) fn references(app: &SolveApp, id: u64) -> Vec<Sel> {
+    if let Some(group) = app.session.doc.assembly.joint_group_of(id) {
+        return crate::joint_groups::bodies(app, group.id).into_iter().map(|name| Sel::Body { name }).collect();
+    }
     let Some(joint) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return Vec::new() };
     let mut out = Vec::new();
     for side in [&joint.a, &joint.b] {
@@ -26,6 +30,11 @@ pub(crate) fn references(app: &SolveApp, id: u64) -> Vec<Sel> {
 
 /// The references of every joint in `ids`, each once.
 pub(crate) fn references_of(app: &SolveApp, ids: impl IntoIterator<Item = u64>) -> Vec<Sel> {
+    let mut ids: Vec<u64> = ids.into_iter().collect();
+    crate::joint_groups::one_row_each(&app.session.doc, &mut ids, |id| *id);
+    if let [id] = ids.as_slice() {
+        return references(app, *id);
+    }
     let mut out: Vec<Sel> = Vec::new();
     for id in ids {
         for item in references(app, id) {

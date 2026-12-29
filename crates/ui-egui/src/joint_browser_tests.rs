@@ -1573,6 +1573,103 @@ fn f2_renames_a_picked_joint() {
     assert_eq!(id(&h, "Pivot"), hinge);
 }
 
+/// The harness's parts with a rigid group of A, B and C beside Hinge and Glue, and its joints.
+fn with_rigid_group() -> (Harness, Vec<u64>) {
+    let mut h = harness();
+    let parts = ["A:1", "B:1", "C:1"].map(|name| occurrence(&h, name));
+    let made = h.app.run("joint.rigid_group", json!({"occurrences": parts})).unwrap();
+    h.frames(3);
+    let joints = made["joints"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
+    (h, joints)
+}
+
+/// #9979: the joints one Rigid Group made are one row in the Browser and one chip in the History.
+/// The row picks, hides, suppresses, renames and deletes them together.
+#[test]
+fn a_rigid_group_is_one_row_that_acts_on_all_its_joints() {
+    let (mut h, joints) = with_rigid_group();
+    assert_eq!(joints.len(), 2);
+    let rows = crate::scenario::handles("row:Rigid Group");
+    assert!(!rows.is_empty() && rows.iter().all(|row| row.0 == "row:Rigid Group1"), "{rows:?}");
+    assert_eq!(crate::scenario::handles("timeline-joint:").len(), 3, "Hinge, Glue and the group");
+
+    click(&mut h, "row:Rigid Group1");
+    assert_eq!(h.app.tree.picked_joints, joints);
+    let lit = h.app.highlighted().iter().filter(|sel| matches!(sel, solidcraft_engine::Sel::Body { .. })).count();
+    assert_eq!(lit, 3, "the view lights every part it holds");
+    click(&mut h, "eye:Rigid Group1");
+    assert!(joints.iter().all(|j| !h.app.session.joint_visible(*j)));
+    click(&mut h, "eye:Rigid Group1");
+    assert!(joints.iter().all(|j| h.app.session.joint_visible(*j)));
+
+    let suppressed = |h: &Harness| h.app.session.doc.assembly.joints.iter().filter(|j| j.suppressed).map(|j| j.id).collect::<Vec<_>>();
+    let pick = |h: &mut Harness, label: &str| {
+        let items = context_menu::items(&h.app, &Target::Joint { id: joints[1] });
+        let item = items.iter().find(|i| i.label == label).unwrap_or_else(|| panic!("no {label} in {items:?}")).clone();
+        context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
+        h.frames(2);
+    };
+    pick(&mut h, "Suppress");
+    assert_eq!(suppressed(&h), joints);
+    pick(&mut h, "Unsuppress");
+    assert!(suppressed(&h).is_empty());
+
+    h.app.tree.picked_joints.clone_from(&joints);
+    h.step(&json!({"key": "F2"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.menu.rename.as_ref().map(|r| r.text.as_str()), Some("Rigid Group1"));
+    h.step(&json!({"text": "Frame"})).unwrap();
+    h.frames(1);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.assembly.joint_groups[0].name, "Frame");
+    assert!(crate::scenario::handle_at("row:Frame").is_some());
+
+    h.app.tree.picked_joints.clone_from(&joints);
+    crate::delete::delete_selection(&mut h.app);
+    h.frames(2);
+    assert_eq!(h.app.session.doc.assembly.joints.len(), 2, "Hinge and Glue stay");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.assembly.joint_groups.len(), 1, "one undo brings the group back");
+}
+
+/// #10553: editing a rigid group opens the window it was made with, holding its components; OK
+/// changes the group to what is picked then.
+#[test]
+fn editing_a_rigid_group_opens_the_rigid_group_window() {
+    use crate::dialogs::Kind;
+    use crate::dialogs_assembly::Asm;
+    let (mut h, joints) = with_rigid_group();
+    let items = context_menu::items(&h.app, &Target::Joint { id: joints[1] });
+    let edit = items.iter().find(|i| i.id == "ui.editJoint").unwrap().clone();
+    assert_eq!(solidcraft_ui_text::tr_label(&edit.label), "Edit Rigid Group");
+    context_menu::run_item(&mut h.app, &edit, pos2(0.0, 0.0));
+    h.frames(3);
+    let picked = |h: &Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(&d.kind, Kind::Assembly(Asm::RigidGroup { editing: Some(_), .. })), "{:?}", d.kind);
+        d.inputs[0].items.len()
+    };
+    assert_eq!(picked(&h), 3, "the bodies of A, B and C");
+
+    // C out, by a click on its row, then OK: B's joint is the one it was.
+    click(&mut h, "row:C:1");
+    assert_eq!(picked(&h), 2);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let a = &h.app.session.doc.assembly;
+    assert_eq!(a.joints_of_group(&a.joint_groups[0]).iter().map(|j| j.id).collect::<Vec<_>>(), [joints[0]]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.assembly.joint_groups[0].joints, joints, "one undo step");
+
+    // Delete while it is open takes the whole group apart.
+    h.app.dialog = crate::dialogs_assembly::open_joint(&h.app, joints[0]);
+    crate::delete::delete_selection(&mut h.app);
+    h.frames(2);
+    assert_eq!(h.app.session.doc.assembly.joints.len(), 2);
+}
+
 // Constraints in the browser (#6061): a joint made as a constraint shows its rule, not its kind,
 // and opens Constrain on it, not Edit Joint.
 

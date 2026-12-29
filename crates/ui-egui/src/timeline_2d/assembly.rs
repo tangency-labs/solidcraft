@@ -30,6 +30,8 @@ pub struct VisualJoint {
     pub a_comp_name: String,
     pub b_comp_name: String,
     pub limits: Option<String>,
+    /// Its chip's icon: a rigid group's joints share one chip.
+    pub icon: &'static str,
 }
 
 /// Resolves an occurrence ID to its containing component ID in the document.
@@ -59,11 +61,14 @@ pub fn collect_component_ids_and_names(doc: &Document) -> (Vec<u64>, BTreeMap<u6
 
 /// Discovers and builds visual joint representations for the assembly timeline track.
 pub fn build_visual_joints(doc: &Document, component_ids: &[u64], component_names: &BTreeMap<u64, String>) -> Vec<VisualJoint> {
-    doc.assembly
-        .joints
-        .iter()
+    let mut joints: Vec<&solidcraft_engine::doc::joints::Joint> = doc.assembly.joints.iter().collect();
+    crate::joint_groups::one_row_each(doc, &mut joints, |joint| joint.id);
+    joints
+        .into_iter()
         .enumerate()
         .map(|(idx, joint)| {
+            let group = doc.assembly.joint_group_of(joint.id);
+            let entry = group.and_then(|_| crate::joint_groups::entry(doc, joint.id));
             let step_num = idx + 1;
             let step_label = format!("J{:02}", step_num);
 
@@ -75,11 +80,20 @@ pub fn build_visual_joints(doc: &Document, component_ids: &[u64], component_name
 
             let default_name = "Component".to_string();
             let a_comp_name = component_names.get(&comp_a_id).unwrap_or(&default_name).clone();
-            let b_comp_name = component_names.get(&comp_b_id).unwrap_or(&default_name).clone();
+            let mut b_comp_name = component_names.get(&comp_b_id).unwrap_or(&default_name).clone();
 
             let mut secondary = Vec::new();
             if track_b != track_a && !secondary.contains(&track_b) {
                 secondary.push(track_b);
+            }
+            // A group reaches every part it holds.
+            for other in group.map(|group| doc.assembly.joints_of_group(group)).into_iter().flatten().skip(1) {
+                let comp = occurrence_to_component_id(doc, other.b.occurrence);
+                let track = component_id_to_track_idx(component_ids, comp);
+                if track != track_a && !secondary.contains(&track) {
+                    secondary.push(track);
+                    b_comp_name.push_str(&format!(", {}", component_names.get(&comp).unwrap_or(&default_name)));
+                }
             }
 
             let fmt = |i: usize, v: f64| {
@@ -91,16 +105,17 @@ pub fn build_visual_joints(doc: &Document, component_ids: &[u64], component_name
 
             VisualJoint {
                 id: joint.id,
-                name: joint.name.clone(),
+                name: entry.as_ref().map_or_else(|| joint.name.clone(), |entry| entry.name.clone()),
                 kind: joint.kind,
                 primary_track_idx: track_a,
                 secondary_track_indices: secondary,
-                suppressed: joint.suppressed,
+                suppressed: entry.as_ref().map_or(joint.suppressed, |entry| entry.suppressed),
                 step_num,
                 step_label,
                 a_comp_name,
                 b_comp_name,
                 limits,
+                icon: if entry.is_some() { "rigid_group" } else { "joint" },
             }
         })
         .collect()
@@ -403,7 +418,7 @@ pub fn paint_assembly_section(
                     // The browser's joint pick is what Delete and the joint panels act on. A
                     // plain click on the joint already picked alone keeps it picked (pick_joint
                     // would take it out).
-                    if add || app.tree.picked_joints != [joint.id] {
+                    if add || !crate::joint_groups::picked_alone(app, joint.id) {
                         crate::dialogs_assembly::pick_joint(app, joint.id, add);
                     }
                     if add {
@@ -438,7 +453,7 @@ pub fn paint_assembly_section(
                             // A chip has no name to edit in place: the Rename box F2 opens.
                             crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Joint(joint.id), chip_rect.left_bottom());
                         } else {
-                            crate::dialogs_assembly::run_joint_menu_item(app, &picked, (joint.id, joint.suppressed), &mut open, &mut run);
+                            crate::dialogs_assembly::run_joint_menu_item(app, &picked, joint.id, &mut open, &mut run);
                         }
                         if run.is_some() && run_targets.is_empty() {
                             run_targets = if state.selected_joints.contains(&joint.id) {
@@ -489,15 +504,15 @@ pub fn paint_assembly_section(
                 let icon_rect = Rect::from_center_size(chip_rect.center(), vec2(20.0, 20.0));
                 if is_suppressed {
                     if is_active {
-                        crate::icons::paint_icon(&p, icon_rect, "joint", 0.55);
+                        crate::icons::paint_icon(&p, icon_rect, joint.icon, 0.55);
                     } else {
-                        crate::icons::paint_greyscale(&p, icon_rect, "joint", None, 0.55);
+                        crate::icons::paint_greyscale(&p, icon_rect, joint.icon, None, 0.55);
                     }
                     crate::icons::paint_icon(&p, icon_rect, "suppress", 0.5);
                 } else if is_active {
-                    crate::icons::paint_icon(&p, icon_rect, "joint", 1.0);
+                    crate::icons::paint_icon(&p, icon_rect, joint.icon, 1.0);
                 } else {
-                    crate::icons::paint_greyscale(&p, icon_rect, "joint", None, 1.0);
+                    crate::icons::paint_greyscale(&p, icon_rect, joint.icon, None, 1.0);
                 }
 
                 resp.on_hover_text(format_joint_tooltip(joint, is_active));
@@ -531,7 +546,7 @@ pub fn paint_assembly_section(
 
     // Right side: Active summary and quick transport buttons
     if banner_rect.width() > 320.0 {
-        let active_joints = app.session.doc.assembly.joints.iter().take(marker_step.min(num_joints)).filter(|j| !j.suppressed).count();
+        let active_joints = visual_joints.iter().take(marker_step.min(num_joints)).filter(|j| !j.suppressed).count();
         let active_summary = tr!("ui.timeline_2d_active_summary", active = &active_joints.to_string(), total = &num_joints.to_string());
         p.text(
             pos2(banner_rect.right() - 85.0, banner_rect.center().y),
@@ -740,10 +755,14 @@ pub fn paint_assembly_section(
         match (command, suppressed) {
             ("selection.delete", _) if run_targets.len() > 1 => crate::delete::request(app, serde_json::json!({ "joints": run_targets })),
             ("selection.delete", _) => crate::delete::request(app, params),
-            // No command suppresses a list of joints, so each selected joint takes its own edit.
-            ("joint.edit", Some(want)) if run_targets.len() > 1 => {
+            // No command suppresses a list of joints, so each selected joint or group takes its own edit.
+            ("joint.edit" | "joint.edit_rigid_group", Some(want)) if run_targets.len() > 1 => {
+                crate::joint_groups::one_row_each(&app.session.doc, &mut run_targets, |id| *id);
                 for id in run_targets {
-                    let _ = app.run("joint.edit", serde_json::json!({ "joint": id, "suppressed": want }));
+                    let entry = crate::joint_groups::entry(&app.session.doc, id).filter(|entry| entry.suppressed != want);
+                    if let Some((command, params)) = entry.map(|entry| entry.suppress()) {
+                        let _ = app.run(command, params);
+                    }
                 }
             }
             _ => {

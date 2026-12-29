@@ -461,6 +461,7 @@ impl Document {
         }
         let assembly = &mut self.assembly;
         assembly.joints.retain(|j| !joints.contains(&j.id));
+        assembly.prune_joint_groups();
         assembly.links.retain(|l| !joints.contains(&l.a) && !joints.contains(&l.b));
         assembly.origins.retain(|o| !o.origin.occurrences().any(|o| occurrences.contains(&o)));
         for set in &mut assembly.contact_sets {

@@ -247,7 +247,9 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     };
 
     let has_assembly_section = true;
-    let num_joints = app.session.doc.assembly.joints.len();
+    let mut joints: Vec<u64> = app.session.doc.assembly.joints.iter().map(|j| j.id).collect();
+    crate::joint_groups::one_row_each(&app.session.doc, &mut joints, |id| *id);
+    let num_joints = joints.len();
 
     // 4. Compute layout dimensions and split sections
     let grid_origin_x = total_rect.left() + PINNED_LEFT_WIDTH;

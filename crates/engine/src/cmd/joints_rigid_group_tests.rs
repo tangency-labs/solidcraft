@@ -256,6 +256,107 @@ fn rigid_group_solves_once_without_dof_analysis() {
     assert_eq!(drive["conflicts"], json!([]), "{drive}");
 }
 
+/// The group's joints as (id, part it is joined to, part it holds), in the design's order.
+fn held(s: &Session) -> Vec<(u64, u64, u64)> {
+    let a = &s.doc.assembly;
+    a.joint_groups.iter().flat_map(|g| a.joints_of_group(g)).map(|j| (j.id, j.a.part(), j.b.part())).collect()
+}
+
+/// #9979: a rigid group is one entry. `joint.edit_rigid_group` sets its parts, keeps the joints of
+/// those that stay, moves nothing, and is one undo step.
+#[test]
+fn a_rigid_group_is_edited_as_one() {
+    let (mut s, ids) = slider_assembly(4);
+    let r = run(&mut s, "joint.rigid_group", json!({"occurrences": ids[..3]}));
+    let (group, made) = (r["group"].clone(), held(&s));
+    assert_eq!(r["joints"], json!([made[0].0, made[1].0]));
+    let listed = run(&mut s, "joint.list", json!({}));
+    assert_eq!(listed["joint_groups"], json!([{"id": group, "name": "Rigid Group1", "joints": r["joints"], "occurrences": ids[..3]}]));
+
+    // One part out, two in: the joint that stays is the same one, and every part stays where it is.
+    let placed = |s: &Session| s.doc.occurrences.iter().map(|o| mat_bits(&o.transform)).collect::<Vec<_>>();
+    let (before, places) = (s.doc.to_json(), placed(&s));
+    let wanted = [ids[4], ids[0], ids[2], ids[3], ids[3]];
+    let r = run(&mut s, "joint.edit_rigid_group", json!({"group": group, "occurrences": wanted}));
+    let now = held(&s);
+    assert_eq!(now[0], made[1], "the joint of the part that stays");
+    assert_eq!(now.iter().map(|(_, a, b)| (*a, *b)).collect::<Vec<_>>(), [(ids[0], ids[2]), (ids[0], ids[4]), (ids[0], ids[3])]);
+    assert_eq!((r["conflicts"].clone(), r["joints"].as_array().map(Vec::len)), (json!([]), Some(3)), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 4, "with the slider, and nothing left of the part taken out");
+    assert_eq!(placed(&s), places);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "one undo step");
+
+    // The part the others are joined to goes out: the first part listed takes its place.
+    run(&mut s, "joint.edit_rigid_group", json!({"group": "Rigid Group1", "occurrences": [ids[1], ids[2]]}));
+    assert_eq!(held(&s).iter().map(|(_, a, b)| (*a, *b)).collect::<Vec<_>>(), [(ids[1], ids[2])]);
+    assert_eq!(placed(&s), places);
+}
+
+/// #9979: a new part takes the state its group is in, the group renames and suppresses as one, and
+/// deleting its joints takes it apart with one solve.
+#[test]
+fn a_rigid_group_is_suppressed_renamed_and_deleted_as_one() {
+    let (mut s, ids) = slider_assembly(4);
+    let group = run(&mut s, "joint.rigid_group", json!({"occurrences": ids[..3]}))["group"].clone();
+    let slider = s.doc.assembly.joints[0].id;
+    let first: Vec<u64> = held(&s).iter().map(|h| h.0).collect();
+    run(&mut s, "timeline.group", json!({"name": "Fixed", "features": [s.doc.features[0].id], "joints": first}));
+    run(&mut s, "browser.visibility", json!({"joints": first, "visible": false}));
+    let r = run(&mut s, "joint.edit_rigid_group", json!({"group": group, "name": "  Frame ", "suppressed": true}));
+    assert_eq!(r["name"], json!("Frame"));
+    let suppressed = |s: &Session| s.doc.assembly.joints.iter().map(|j| j.suppressed).collect::<Vec<_>>();
+    assert_eq!(suppressed(&s), [false, true, true]);
+    run(&mut s, "joint.edit_rigid_group", json!({"group": "Frame", "occurrences": ids[..4]}));
+    assert_eq!(suppressed(&s), [false, true, true, true], "a new part's joint is suppressed with the others");
+    let all: Vec<u64> = held(&s).iter().map(|h| h.0).collect();
+    assert!(all.iter().all(|j| !s.joint_visible(*j)), "and hidden with them");
+    assert_eq!(s.doc.timeline_groups[0].joints.iter().copied().collect::<Vec<u64>>(), all, "and in their folder");
+    run(&mut s, "joint.edit_rigid_group", json!({"group": "Frame", "suppressed": false}));
+
+    // Asking for what it is makes no undo step.
+    let steps = s.revision;
+    run(&mut s, "joint.edit_rigid_group", json!({"group": "Frame", "name": "Frame", "suppressed": false, "occurrences": ids[..4]}));
+    assert_eq!(s.revision, steps);
+
+    // Saved and opened again, it is still one group.
+    let opened: Document = Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(opened.assembly.joint_groups, s.doc.assembly.joint_groups);
+
+    // A second group takes the next free name, and one joint deleted alone leaves the others.
+    let other = run(&mut s, "joint.rigid_group", json!({"occurrences": [ids[4], ids[1]]}))["joints"][0].clone();
+    assert_eq!(s.doc.assembly.joint_groups[1].name, "Rigid Group1");
+    run(&mut s, "joint.delete", json!({"joint": other}));
+    assert_eq!(s.doc.assembly.joint_groups.len(), 1, "a group goes with its last joint");
+    run(&mut s, "joint.delete", json!({"joint": all[0]}));
+    assert_eq!(held(&s).len(), 2);
+    solve_counts::take();
+    run(&mut s, "selection.delete", json!({"joints": all[1..]}));
+    assert_eq!(s.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>(), [slider]);
+    assert!(s.doc.assembly.joint_groups.is_empty());
+}
+
+#[test]
+fn editing_a_rigid_group_refuses_what_it_cannot_do() {
+    let (mut s, ids) = slider_assembly(2);
+    run(&mut s, "joint.rigid_group", json!({"occurrences": ids}));
+    let before = s.doc.to_json();
+    for p in [
+        json!({}),
+        json!({"group": 99_999_999}),
+        json!({"group": "Rail"}),
+        json!({"group": "Rigid Group1", "occurrences": [ids[0]]}),
+        json!({"group": "Rigid Group1", "occurrences": [ids[0], ids[0]]}),
+        json!({"group": "Rigid Group1", "occurrences": [ids[0], "NoSuchPart"]}),
+        json!({"group": "Rigid Group1", "occurrences": vec![ids[0]; 1001]}),
+        json!({"group": "Rigid Group1", "name": "n".repeat(129)}),
+        json!({"group": "Rigid Group1", "suppressed": "yes"}),
+    ] {
+        assert!(s.execute("joint.edit_rigid_group", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+    }
+}
+
 /// Measures `joint.rigid_group` wall time and solve counts for 50, 200, and 600 parts.
 /// Override sizes with `RIGID_GROUP_SIZES=50,200,600`.
 #[test]

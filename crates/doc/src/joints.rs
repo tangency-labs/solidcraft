@@ -1669,6 +1669,9 @@ pub struct Assembly {
     /// rigid joint per placement (`rigid-groups`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rigid_groups: Vec<RigidGroup>,
+    /// The joints each Rigid Group made, kept together as one entry (`joint-groups`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_groups: Vec<JointGroup>,
     /// The bill of materials views numbered, with their saved item numbers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub item_numbers: Vec<crate::bom::ItemNumbers>,
@@ -1836,6 +1839,7 @@ impl Assembly {
             && self.traces.is_empty()
             && self.exploded.is_empty()
             && self.rigid_groups.is_empty()
+            && self.joint_groups.is_empty()
             && self.item_numbers.is_empty()
             && self.poses.is_empty()
             && self.mirrors.is_empty()
@@ -5809,6 +5813,9 @@ pub mod combine;
 pub use reach::{FrameCarry, REACH_TOL, Reach, ReachScope, Reached, reach, reach_frame};
 pub use relations::relation_values;
 
+#[path = "joints_groups.rs"]
+mod groups;
+pub use groups::JointGroup;
 #[path = "joints_rigid_groups.rs"]
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;

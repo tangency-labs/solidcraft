@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.joint_edit_rigid_group": "Edit Rigid Group",
+    "joint.rigid_group_tip": "Rigid group of {count} components"
+  },
+  "ar": {
+    "cmd.joint_edit_rigid_group": "تحرير المجموعة الصلبة",
+    "joint.rigid_group_tip": "مجموعة صلبة من {count} مكوّنات"
+  },
+  "he": {
+    "cmd.joint_edit_rigid_group": "עריכת קבוצה קשיחה",
+    "joint.rigid_group_tip": "קבוצה קשיחה של {count} רכיבים"
+  },
+  "ja": {
+    "cmd.joint_edit_rigid_group": "リジッド グループを編集",
+    "joint.rigid_group_tip": "{count} 個のコンポーネントのリジッド グループ"
+  },
+  "vi": {
+    "cmd.joint_edit_rigid_group": "Sửa nhóm ngàm cứng (Rigid Group)",
+    "joint.rigid_group_tip": "Nhóm ngàm cứng gồm {count} cụm chi tiết"
+  },
+  "zh": {
+    "cmd.joint_edit_rigid_group": "编辑刚性组",
+    "joint.rigid_group_tip": "由 {count} 个组件组成的刚性组"
+  }
+}

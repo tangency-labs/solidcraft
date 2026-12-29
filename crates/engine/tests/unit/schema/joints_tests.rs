@@ -6,7 +6,7 @@ use solidcraft_doc::joints::JointKind;
 
 use super::{
     AsBuiltJointParams, CamParams, CamResult, CouplingResult, CreateConstraintParams, CreateJointParams, DeleteJointParams, DeleteJointResult,
-    DriveJointParams, DriveJointResult, EditConstraintParams, EditJointParams, EditJointResult, GearParams, InspectJointParams, InspectJointResult,
+    DriveJointParams, DriveJointResult, EditConstraintParams, EditJointParams, EditJointResult, EditRigidGroupParams, GearParams, InspectJointParams, InspectJointResult,
     JointAddedResult, JointKindName, JointLimitsParams, ListJointsParams, ListJointsResult, MakeJointOriginParams, MakeJointOriginResult,
     MotionLinkParams, MotionLinkResult, RackPinionParams, ReachParams, ReachResult, RigidGroupParams, RigidGroupResult, ScrewParams,
     SolveJointsParams, SolveResult,
@@ -102,6 +102,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<RigidGroupParams>(), &["occurrences"]);
+    assert_keys(input_schema_for::<EditRigidGroupParams>(), &["group", "name", "occurrences", "quiet", "suppressed"]);
     assert_keys(
         input_schema_for::<ReachParams>(),
         &["at", "axis", "continuous", "frame_checks", "from", "joints", "occurrence", "path", "point", "quiet", "scope", "z"],
@@ -279,6 +280,7 @@ fn the_commands_publish_their_schemas() {
         "joint.solve",
         "joint.origin",
         "joint.rigid_group",
+        "joint.edit_rigid_group",
         "joint.reach",
         "joint.motion_link",
         "joint.gear",
@@ -400,6 +402,11 @@ fn strict_keeps_todays_errors() {
         ("joint.rigid_group", json!({"occurrences": [0]})),
         ("joint.rigid_group", json!({"occurrences": vec![0; 1001]})),
         ("joint.rigid_group", json!({"occurrences": [0, true]})),
+        // joint.edit_rigid_group
+        ("joint.edit_rigid_group", json!({})),
+        ("joint.edit_rigid_group", json!({"group": true})),
+        ("joint.edit_rigid_group", json!({"group": 0, "occurrences": "A"})),
+        ("joint.edit_rigid_group", json!({"group": 0, "suppressed": 1})),
         // joint.reach
         ("joint.reach", json!({})),
         ("joint.reach", json!({"occurrence": null, "point": [0, 0, 0]})),

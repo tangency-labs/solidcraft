@@ -1519,6 +1519,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
         group.members.retain(|o| !inner.contains(o));
     }
     a.joints.retain(|j| !j.uses_any_occurrence(inner));
+    a.prune_joint_groups();
     a.origins.retain(|o| !o.origin.occurrences().any(|id| inner.contains(&id)));
     let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));

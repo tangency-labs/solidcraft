@@ -477,7 +477,7 @@ fn other_item(doc: &Document, id: u64) -> Option<&'static str> {
         ("a contact set", a.contact_sets.iter().any(|c| c.id == id)),
         ("a motion study", a.studies.iter().any(|s| s.id == id)),
         ("an exploded view", a.exploded.iter().any(|v| v.id == id)),
-        ("a rigid group", a.rigid_groups.iter().any(|g| g.id == id)),
+        ("a rigid group", a.rigid_groups.iter().any(|g| g.id == id) || a.joint_groups.iter().any(|g| g.id == id)),
         ("a configuration row", doc.configs.rows.iter().any(|r| r.id == id)),
     ]
     .into_iter()
