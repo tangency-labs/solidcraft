@@ -2072,6 +2072,18 @@ pub fn offset_brep(
     Ok(result)
 }
 
+/// A crease of two kept planes that a moved plane has to run into
+/// ([`OffsetExecutive::kept_creases_crossed`]), each plane a point on it and its unit normal.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CrossedCrease {
+    /// Where the moved plane's old neighbours meet it, carried on past the crease.
+    pub(crate) corner: Vec3,
+    /// The moved face's new plane.
+    pub(crate) moved: (Vec3, Vec3),
+    /// The plane across the crease, which touched the moved face only at a vertex.
+    pub(crate) kept: (Vec3, Vec3),
+}
+
 impl OffsetExecutive {
     /// Name the planar face of an unmated plane/cylinder edge when the outward offset
     /// supports are disjoint around that edge. The merge can remove an unmated edge
@@ -4139,7 +4151,9 @@ impl OffsetExecutive {
     ) -> Result<()> {
         let mut corners: Vec<(FaceId, VertexId)> = Vec::new();
         for &f in &self.local_faces {
-            if !self.moved_faces.contains(&f) || self.crosses_kept_crease(kernel, original, f)? {
+            if !self.moved_faces.contains(&f)
+                || !self.kept_creases_crossed(kernel, original, f)?.is_empty()
+            {
                 continue;
             }
             for v in crate::topology::face::p4::vertices(original, f, None, false, None)? {
@@ -4184,14 +4198,19 @@ impl OffsetExecutive {
         Ok(())
     }
 
-    /// Whether continuing the moved face's old neighbours would cross a kept plane
-    /// at a four-face vertex. In the cycle `moved, a, c, b`, `c` touches `moved` only
+    /// Where continuing the moved face's old neighbours crosses a kept plane at a
+    /// four-face vertex: the corner they would meet the moved face in, past that plane. In the cycle `moved, a, c, b`, `c` touches `moved` only
     /// at the vertex. Its crease with `a` or `b` must become a new edge of the moved
     /// face if the new intersection of `a` and `b` lies across `c` from that old edge.
     /// Joining a different corner does not construct that edge: leave this move to
     /// the operation without the join. Ordinary three-face corners and the five-face
     /// corner being joined do not have this event.
-    fn crosses_kept_crease(&self, kernel: &Kernel, original: &Brep, moved: FaceId) -> Result<bool> {
+    pub(crate) fn kept_creases_crossed(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        moved: FaceId,
+    ) -> Result<Vec<CrossedCrease>> {
         use crate::geom::expansion as exact;
         use crate::surface::surface::SurfaceKind;
 
@@ -4199,7 +4218,7 @@ impl OffsetExecutive {
             face::surface(original, moved)?.map(crate::surface::surface::Surface::kind),
             Some(SurfaceKind::Plane(_))
         ) {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let Some(SurfaceKind::Plane(new)) = self
             .local_faces
@@ -4208,9 +4227,10 @@ impl OffsetExecutive {
             .and_then(|i| self.local_surfaces.get(i))
             .map(crate::surface::surface::Surface::kind)
         else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
         let frame = new.position();
+        let mut crossed = Vec::new();
         for v in crate::topology::face::p4::vertices(original, moved, None, false, None)? {
             kernel.check_cancelled(OP_EXTENDED)?;
             let incident = crate::topology::vertex::faces(original, v)?;
@@ -4266,7 +4286,7 @@ impl OffsetExecutive {
                 continue;
             };
             // q = v + (na × nb) * h / den, where q is the new corner.
-            // Only signs are needed; no divided or rounded intersection is constructed.
+            // Only signs decide; q itself, rounded, is for the caller to look for in a result.
             let (Some(at_new), Some(at_vertex), Some(den), Some(across)) = (
                 exact::dot(frame.z_axis(), frame.origin()),
                 exact::dot(frame.z_axis(), point),
@@ -4277,16 +4297,24 @@ impl OffsetExecutive {
             };
             let h = exact::sub(&at_new, &at_vertex);
             let new_side = exact::sign(&h) * exact::sign(&den) * exact::sign(&across);
-            for far in [pa, pb] {
-                if let (Some(end), Some(start)) = (exact::dot(nc, far), exact::dot(nc, point)) {
-                    let old = exact::sub(&end, &start);
-                    if new_side * exact::sign(&old) < 0 {
-                        return Ok(true);
-                    }
-                }
+            let past = [pa, pb].into_iter().any(|far| {
+                let (Some(end), Some(start)) = (exact::dot(nc, far), exact::dot(nc, point)) else {
+                    return false;
+                };
+                new_side * exact::sign(&exact::sub(&end, &start)) < 0
+            });
+            if past {
+                let along = na.cross(nb);
+                let reach =
+                    (frame.origin() - point).dot(frame.z_axis()) / along.dot(frame.z_axis());
+                crossed.push(CrossedCrease {
+                    corner: point + along * reach,
+                    moved: (frame.origin(), frame.z_axis()),
+                    kept: (point, nc),
+                });
             }
         }
-        Ok(false)
+        Ok(crossed)
     }
 
     /// A reading made only to find the corners to join: `None` where it has no answer there

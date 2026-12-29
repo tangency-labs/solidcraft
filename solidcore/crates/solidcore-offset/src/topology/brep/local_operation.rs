@@ -85,7 +85,7 @@ use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
-use crate::offset::offset_executive::p2::OffsetNotifications;
+use crate::offset::offset_executive::p2::{CrossedCrease, OffsetNotifications};
 use crate::offset::offset_executive::reach::{
     edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
 };
@@ -2527,6 +2527,14 @@ fn local_operation_on(
         notifications.original_key_of,
     )?;
 
+    // (not upstream, #43007) creases of kept faces that a moved face has to run into
+    let mut creases = Vec::new();
+    for &face in &moved {
+        for crossed in executive.kept_creases_crossed(k, b, face)? {
+            creases.push((face, crossed));
+        }
+    }
+
     // Build a new Brep by merging in all the faces with their new surfaces; (not upstream,
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
@@ -2610,6 +2618,14 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
+    for &(face, crossed) in &creases {
+        if crease_run_past(b, &crossed)? {
+            return Err(
+                Failure::new(OP, OffsetFailure::LoopGapUncertified { face: Some(face) })
+                    .into_error(),
+            );
+        }
+    }
     // (a run that is made again without the swallowed skins is judged then)
     if swallowed && !drop_swallowed {
         return Ok(Some(Run::SkinsNested));
@@ -2619,6 +2635,56 @@ fn local_operation_on(
         return Ok(None);
     }
     Ok(Some(Run::Built { swallowed }))
+}
+
+/// (not upstream, #43007) Whether a face of the finished body `b` was carried on past a crease it
+/// has with a kept plane. A moved wall whose corner passes such a crease meets both of its planes.
+/// Where a vertex stands instead in the corner that the wall's old neighbours make past the crease,
+/// further from the kept plane than the body's tolerance, and the wall has no edge on that plane, one
+/// of them covers what belongs to it: a closed, sound body of the wrong shape.
+fn crease_run_past(b: &Brep, crossed: &CrossedCrease) -> Result<bool> {
+    use crate::topology::{edge, vertex};
+
+    let tolerance = b.tolerance();
+    let (at, across) = crossed.kept;
+    if (crossed.corner - at).dot(across).abs() <= tolerance {
+        return Ok(false);
+    }
+    let on = |f: FaceId, (point, normal): (Vec3, Vec3)| -> Result<bool> {
+        let Some(SurfaceKind::Plane(plane)) = face_ops::surface(b, f)?.map(Surface::kind) else {
+            return Ok(false);
+        };
+        let frame = plane.position();
+        Ok(frame.z_axis().cross(normal).length() <= EFF_ZERO
+            && (frame.origin() - point).dot(normal).abs() <= tolerance)
+    };
+    let any_on = |faces: &[FaceId], plane: (Vec3, Vec3)| -> Result<bool> {
+        for &f in faces {
+            if on(f, plane)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut in_the_corner = false;
+    for v in bp1::vertices(b, None)? {
+        if (vertex::point(b, v)? - crossed.corner).length() <= tolerance
+            && any_on(&vertex::faces(b, v)?, crossed.moved)?
+        {
+            in_the_corner = true;
+            break;
+        }
+    }
+    if !in_the_corner {
+        return Ok(false);
+    }
+    for e in bp1::edges(b, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if any_on(&faces, crossed.moved)? && any_on(&faces, crossed.kept)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// (not upstream, solidcraft#40942) The offset's error `e`, or, where it says that a band of

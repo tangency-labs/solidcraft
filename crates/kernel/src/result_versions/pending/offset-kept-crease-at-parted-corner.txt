@@ -1,1 +1,1 @@
-offset: corner joining leaves a pocket wall refused when its old neighbours cross a kept floor or roof crease (#43007)
+offset: a wall whose corner passes a crease of a kept floor or roof is refused where that floor or roof would be carried on past its crease, and joins no parted corner there (#43007)
