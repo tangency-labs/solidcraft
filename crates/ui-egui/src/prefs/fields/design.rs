@@ -167,6 +167,9 @@ macro_rules! design_preferences {
             /// view (`canvas::boxes_shown`). Off: it is typed in the command window only, which takes the
             /// keyboard after a pick instead, and nothing covers the model (#9479).
             value_boxes_in_view: bool = true, PAGE_DESIGN => check_id("prefs.value_boxes_in_view");
+            /// Says so when an opened drawing's projection isn't `default_projection` (#32695). Off, as
+            /// before: such a drawing opens without a word.
+            warn_other_projection: bool = false, PAGE_DESIGN => check_id("prefs.warn_other_projection");
             /// Convention for new Weld graphics; existing weld settings keep their convention.
             weld_symbol_standard: String = "iso2553_2019_a".into(), PAGE_DESIGN;
             /// With value stepping on, require keyboard focus as well as hover for the wheel.

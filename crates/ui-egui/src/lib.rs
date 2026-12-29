@@ -5713,6 +5713,13 @@ impl SolveApp {
         self.status_sticky_at = self.status.as_ref().map(|(_, at, _)| *at);
     }
 
+    /// [`Self::set_localized_status_sticky`] for something to know that isn't an error: it stays
+    /// until it is dismissed, and offers no report.
+    pub(crate) fn set_localized_notice_sticky(&mut self, text: String) {
+        self.set_localized_status(text, false);
+        self.status_sticky_at = self.status.as_ref().map(|(_, at, _)| *at);
+    }
+
     /// Retain tool guidance while its owner is suspended, without hiding ordinary statuses.
     pub(crate) fn set_tool_hint(&mut self, text: impl Into<String>) {
         self.set_status(text, false);
@@ -7533,6 +7540,7 @@ impl SolveApp {
         if forms_prototype::open(self) {
             forms_prototype::tick(self, ui.ctx());
         }
+        drawing_workspace::say_other_projection(self);
         if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {

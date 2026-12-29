@@ -124,6 +124,9 @@ pub struct State {
     pub(crate) sheet_selection: std::collections::HashMap<(u64, u64), u64>,
     pub(crate) sheet_picks: std::collections::HashMap<(u64, u64), Vec<solidcraft_engine::Sel>>,
     selection_sheet: Option<(u64, u64)>,
+    /// The drawings, by session and id, whose projection was compared with the default since their
+    /// design was opened: each is spoken of once (#32695).
+    pub(crate) projection_seen: std::collections::HashSet<(u64, u64)>,
 }
 
 pub fn active(app: &SolveApp) -> bool {
@@ -401,7 +404,29 @@ pub fn reset_document(app: &mut SolveApp) {
     if active(app) {
         app.ui.tab = "MODEL".into();
     }
-    app.drawing_workspace = State::default();
+    let uid = app.session.uid;
+    let mut projection_seen = std::mem::take(&mut app.drawing_workspace.projection_seen);
+    projection_seen.retain(|(session, _)| *session != uid);
+    app.drawing_workspace = State { projection_seen, ..State::default() };
+}
+
+/// Says once, when a drawing is first shown after its design or drawing file is opened, that its
+/// projection isn't the one of your new drawings (`Prefs::warn_other_projection`, #32695). The
+/// message stays until it is dismissed. A drawing made here isn't spoken of.
+pub(crate) fn say_other_projection(app: &mut SolveApp) {
+    use solidcraft_engine::geom::cell::Projection;
+    if !app.preferences.warn_other_projection || !active(app) {
+        return;
+    }
+    let Some(drawing) = app.session.open_drawing.and_then(|id| app.session.doc.drawing(id)) else { return };
+    if !app.drawing_workspace.projection_seen.insert((app.session.uid, drawing.id)) || drawing.projection == app.preferences.default_projection {
+        return;
+    }
+    let text = match drawing.projection {
+        Projection::First => tr!(app, "drawing.other_projection_first", drawing = &drawing.name),
+        Projection::Third => tr!(app, "drawing.other_projection_third", drawing = &drawing.name),
+    };
+    app.set_localized_notice_sticky(text);
 }
 
 /// A command in hand, excluding the inspector that simply follows selection.
@@ -2292,6 +2317,46 @@ mod tests {
         let first = h.app.session.drawing("test").unwrap().sheets[0].id;
         assert_eq!(active_sheet(&h.app), Some(first), "on its first sheet");
         assert!(crate::scenario::handle_at("drawing:first:standard").is_none(), "not the new-drawing page");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the option on, a drawing whose projection isn't the default's is spoken of once each
+    /// time its design is opened; one made here, one that matches and any with the option off are
+    /// not (#32695).
+    #[test]
+    fn an_opened_drawing_with_the_other_projection_is_spoken_of_once() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-drawing-projection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft").to_string_lossy().into_owned();
+        let mut h = Harness::new();
+        h.app.preferences.workspace_follows_view = false;
+        h.app.preferences.warn_other_projection = true;
+        h.app.home.open = false;
+        let says = |h: &Harness| h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("uses first angle projection"));
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("drawing.create", serde_json::json!({"projection": "first"})).unwrap();
+        h.frames(2);
+        assert!(!says(&h), "a drawing just made was not opened");
+        h.app.run("file.save", serde_json::json!({"path": path})).unwrap();
+        let reopened = |h: &mut Harness| {
+            h.app.run("doc.open", serde_json::json!({"path": path})).unwrap();
+            h.app.status = None;
+            crate::workspace::enter(&mut h.app, "drawing").unwrap();
+            h.frames(2);
+            says(h)
+        };
+        assert!(reopened(&mut h), "{:?}", h.app.status);
+        h.app.status = None;
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.frames(2);
+        assert!(!says(&h), "once while the design stays open");
+        h.app.preferences.default_projection = solidcraft_engine::geom::cell::Projection::First;
+        assert!(!reopened(&mut h), "the projections match");
+        h.app.preferences.default_projection = solidcraft_engine::geom::cell::Projection::Third;
+        h.app.preferences.warn_other_projection = false;
+        assert!(!reopened(&mut h), "the option is off");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

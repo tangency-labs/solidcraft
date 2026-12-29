@@ -8512,6 +8512,7 @@ mod tests {
         let fields = [
             ("default_units", json!("ft"), PAGE_DESIGN),
             ("default_projection", json!("first"), PAGE_DESIGN),
+            ("warn_other_projection", json!(true), PAGE_DESIGN),
             ("length_decimals", json!(5), PAGE_DESIGN),
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
@@ -15274,7 +15275,7 @@ mod tests {
         for close in [Some("cancel"), Some("ok"), None] {
             h.call("ui.prefs", json!({"open": "Design"}));
             h.frames(3);
-            h.step(&json!({"widget": "Choose File…"})).unwrap();
+            h.step(&json!({"widget": "Choose File…", "near": "Template for new part drawings"})).unwrap();
             h.frames(2);
             assert!(h.app.file_picker_busy(), "the picker waits");
             if let Some(button) = close {
