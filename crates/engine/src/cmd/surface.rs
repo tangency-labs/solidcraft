@@ -9712,7 +9712,7 @@ mod tests {
             (json!({"sections": ends, "continuity": ["g1", "g0"]}), "above g0"),
             (json!({"sections": ends, "centerline": line}), "centerline"),
             (json!({"sections": ends, "leave": [{"angle": 80}, null]}), "end angle"),
-            (json!({"sections": ends, "keep_between": [0, 1]}), "keeping the part"),
+            (json!({"sections": [round, mid, tip], "keep_between": [0, 1]}), "keeping the part"),
             (json!({"sections": [round, {"sketch": "Tip", "point": "nope"}]}), "no point `nope`"),
             (json!({"sections": [round, {"sketch": "Tip", "point": "apex", "tip": "round"}]}), "tip"),
             (json!({"sections": [{"sketch": "Round", "profiles": [0], "tip": "tangent"}, tip]}), "goes with a section's `point`"),
