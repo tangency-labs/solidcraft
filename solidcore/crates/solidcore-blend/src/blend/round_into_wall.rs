@@ -2121,7 +2121,7 @@ fn turns_beside_loops(
             columns: columns.to_vec(),
         });
     }
-    let mut points = Vec::with_capacity(picked.len());
+    let mut points = Vec::new();
     for &e in picked {
         let mut of = Vec::new();
         for i in 0..=2 * SAMPLES {
@@ -2165,7 +2165,10 @@ fn turns_beside_loops(
     for c in &mut kept {
         if let Some(depth) = end_short(k, b, c, &edges, size)? {
             let up = c.up * (c.above - depth);
-            c.pieces = c.pieces.drain(..).map(|p| moved(p, up)).collect();
+            c.pieces = std::mem::take(&mut c.pieces)
+                .into_iter()
+                .map(|p| moved(p, up))
+                .collect();
             c.above = depth;
         }
     }
