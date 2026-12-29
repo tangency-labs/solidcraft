@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 21`: a new note takes `1 << 22` or above.
+/// Changes under way have taken numbers up to `1 << 23`: a new note takes `1 << 24` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -275,6 +275,8 @@ enum Note {
     /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
     /// the other's surface all over ([`ContactReadings::along_all_over`]).
     AlongInPart = 1 << 22,
+    /// Two flat faces could be one patch ([`ContactReadings::one_patch`], #40612).
+    ThinStrip = 1 << 23,
     /// A line of two faces beside an edge both bodies share was kept
     /// ([`ContactReadings::without_lines_beside`]).
     LineBeside = 1 << 24,
@@ -282,7 +284,7 @@ enum Note {
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -306,6 +308,7 @@ impl Note {
         Self::SteppedThrough,
         Self::EdgeKeptWhole,
         Self::AlongInPart,
+        Self::ThinStrip,
         Self::LineBeside,
     ];
 }
@@ -402,6 +405,8 @@ pub struct ContactReadings {
     /// Whether an offset keeps its edges whole where two faces touch
     /// ([`Self::keeping_edges_whole`]).
     edges_whole: bool,
+    /// Whether two flat faces that touch along a thin strip are one patch ([`Self::one_patch`]).
+    one_patch: bool,
     crossings: AddedCrossings,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
@@ -1005,6 +1010,37 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.has(Note::SplitAtTolerance)
+    }
+}
+
+/// Whether two flat faces that touch along a thin strip are one patch (not upstream,
+/// tangency-labs/solidcraft#40612), and whether two did.
+impl ContactReadings {
+    /// These readings with two flat faces as one patch where they have the same edges and no point
+    /// of either is farther than the intersection tolerance from the other's plane
+    /// (`boolean::wall_strips::touching_strip`). Otherwise the angles at its edges give each face's
+    /// side. They note into the same record.
+    #[must_use]
+    pub fn one_patch(&self) -> Self {
+        Self {
+            one_patch: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether two such faces are one patch ([`Self::one_patch`]). Notes that there were two, where
+    /// they are not.
+    pub(crate) fn takes_one_patch(&self) -> bool {
+        if !self.one_patch {
+            self.keep(Note::ThinStrip);
+        }
+        self.one_patch
+    }
+
+    /// Whether there were two such faces that [`Self::one_patch`] would have taken as one patch.
+    #[must_use]
+    pub fn touched_along_a_strip(&self) -> bool {
+        self.has(Note::ThinStrip)
     }
 }
 
@@ -5103,12 +5139,13 @@ mod tests {
                     readings.turned_a_pair(),
                     readings.hook_in_doubt(),
                     readings.split_at_tolerance(),
+                    readings.touched_along_a_strip(),
                     readings.along_in_part(),
                     readings.had_line_beside(),
                 ],
             )
         };
-        let none = [false; 6];
+        let none = [false; 7];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5118,11 +5155,14 @@ mod tests {
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
         );
-        let taken: [Take; 6] = [
+        let one_patch = ContactReadings::default().one_patch();
+        assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
+        let taken: [Take; 7] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
             ContactReadings::note_split_at_tolerance,
+            |r| assert!(!r.takes_one_patch()),
             |r| {
                 assert!(r.coincides_in_part());
                 assert!(!r.along_all_over().coincides_in_part());
