@@ -3366,7 +3366,11 @@ impl Body {
             return solidcore_tess::facet_inside(&m.to_mesh(), facet)
                 .ok_or_else(|| KernelError::Invalid("a point inside a face: the facet has no triangle".into()));
         }
-        crate::surface_untrim::face_point(self, face)
+        // Ask for this face alone, in canonical order. The former all-face export could
+        // lose this answer when an unrelated face had no internal point.
+        let form = self.exact_form("face internal point")?;
+        let (body, order) = &*form;
+        guard("face internal point", || body.face_internal_point(order, face).map(v3).map_err(|e| ops_failure("face internal point", e)))
     }
 
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.

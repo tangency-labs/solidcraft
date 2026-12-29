@@ -3844,6 +3844,51 @@ fn drive_slider_previews_intermediate_positions_before_release() {
     assert_eq!(h.app.session.doc, before, "cancel leaves the joint at its original angle");
 }
 
+#[test]
+fn tool_form_drive_scrub_cancel_restores_the_original_expression() {
+    use crate::{module_host::Describe, ui_intent::ModuleId};
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    h.app
+        .run(
+            "joint.create",
+            json!({"type":"revolute","a":{"occurrence":a,"face":[10,10,10]},"b":{"occurrence":b,"face":[40,10,0]},
+                "limits":[["-45 deg","45 deg"]]}),
+        )
+        .unwrap();
+    h.app.start("joint.drive");
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_mut() else { panic!("drive dialog") };
+    values[0] = "1 rad".to_owned();
+    h.frames(3);
+    let view = h.app.describe_modules(&h.ctx, Describe { module: Some(ModuleId::new("tool").unwrap()), all: false }).unwrap();
+    let panel = &view["modules"][0];
+    let node = panel["root"]["kind"]["group"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"].as_str().is_some_and(|id| id.ends_with("_slider")))
+        .unwrap();
+    let set = |h: &mut crate::scenario::Harness, phase| {
+        let p = json!({"node":node["id"],"instance":panel["instance"],"act":{"set":{"number":12.34}},"phase":phase});
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+        h.frames(3);
+        assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+    };
+    let value = |h: &crate::scenario::Harness| {
+        let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_ref() else { panic!("drive dialog") };
+        values[0].clone()
+    };
+    // The source is about 57.3 degrees, outside the slider's admissible edits.
+    assert_eq!(value(&h), "1 rad");
+    set(&mut h, "live");
+    assert_eq!(value(&h), "12.3 deg");
+    set(&mut h, "cancel");
+    assert_eq!(value(&h), "1 rad");
+}
+
 /// Dragging the slider rewrites the value box, which keeps its focus (a drag is not a click) and
 /// its selection: the rewritten text must not open the parameter suggestions over the slider.
 #[test]
