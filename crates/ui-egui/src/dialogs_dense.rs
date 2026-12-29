@@ -196,6 +196,9 @@ const FILLET_CURVATURE: usize = 3;
 /// The types the Type row lists, as indices into [`fillet_choices`]: every section type but the
 /// curvature continuous round, which is Constant radius at Curvature (G2).
 const FILLET_SHOWN_TYPES: [usize; 6] = [0, 1, 2, 4, 5, FULL_ROUND];
+/// The icons of [`FILLET_SHOWN_TYPES`], in the same order.
+const FILLET_TYPE_ICONS: [&str; FILLET_SHOWN_TYPES.len()] =
+    ["fillet_type_constant", "fillet_type_chord", "fillet_type_variable", "fillet_type_spline", "fillet_type_two_distance", "fillet_type_full_round"];
 
 /// The continuity levels of a constant round, as the active kernel builds them
 /// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
@@ -1426,7 +1429,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 // tangent (the circular round) or curvature continuous, is the Continuity row's.
                 let labels = FILLET_SHOWN_TYPES.map(|k| fillet_choices().nth(k).map_or("Constant radius", |(label, _)| label));
                 let mut shown = shown_fillet_type(rtype);
-                render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
+                render(
+                    host,
+                    [Field::choice("fi_type", "Type", &mut shown, &labels).with_icons(&FILLET_TYPE_ICONS).with_help(tr!("ui.fillet_types_tip"))],
+                );
                 let picked = FILLET_SHOWN_TYPES.get(shown).copied().unwrap_or(FILLET_CONSTANT);
                 if picked != shown_type_index(rtype) {
                     rtype = picked;
@@ -4953,6 +4959,18 @@ mod tests {
         copy.execute("solid.fillet", &p).unwrap();
         let st = crate::open_meshing::session_world(&copy);
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "a 3 mm setback on 2 mm rounds builds");
+    }
+
+    /// Every fillet type is a button in view, and one click chooses it.
+    #[test]
+    fn every_fillet_type_is_one_click_away() {
+        let mut h = fillet_harness();
+        for index in FILLET_SHOWN_TYPES {
+            let (label, key) = fillet_choices().nth(index).unwrap();
+            h.step(&json!({"click":{"handle":format!("dialog:Type:{label}")}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("type").and_then(Value::as_str).unwrap_or("constant"), key, "{label}");
+        }
     }
 
     /// The fillet's continuity choices are the shared continuity picker: the round's Continuity and
