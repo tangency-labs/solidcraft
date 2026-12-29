@@ -137,6 +137,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 
 /// Entry points that ask no kernel, so have nothing to say here.
 const NO_KERNEL: &[&str] = &[
+    "of_body",
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -169,6 +170,9 @@ const NO_KERNEL: &[&str] = &[
     "left_a_ride",
     // whether a chamfer since the scope cut past an edge it was to keep: a count too
     "cut_past",
+    // whether a round since the scope rolled past an edge it was to keep: a count too
+    "on_worker",
+    "rolled_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
     // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
