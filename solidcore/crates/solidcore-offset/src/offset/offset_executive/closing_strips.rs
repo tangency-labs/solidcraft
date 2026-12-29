@@ -792,21 +792,33 @@ impl Shape {
     }
 
     /// Whether the strip is a crest: a cylinder between two planes along its axis, as an arc between
-    /// the straight sides of an extruded section.
-    fn is_crest(&self) -> bool {
+    /// the straight sides of an extruded section, that the inset moves towards the axis. The wall of
+    /// a hole or a groove moves away from it, and the offset has its own ways for a piece of one
+    /// that the sides beside it pass. Pinned by
+    /// `a_cylinder_wall_split_beside_a_flat_shells_alike_modelled_and_read_back` and
+    /// `a_piece_of_a_hole_at_the_corner_of_another_pockets_wall_is_no_reason_to_refuse`
+    /// (solidcore-ops): split as crests, both are refused.
+    fn is_crest(&self, k: &Kernel) -> Result<bool> {
         let Some(AnalyticSupport::Cylinder { placement, .. }) =
             AnalyticSupport::of(&self.own.surface)
         else {
-            return false;
+            return Ok(false);
         };
         let axis = placement.z_axis();
-        self.beside.iter().all(|side| match side.surface.kind() {
+        let Some((at, _, inward)) = self.own.at(k, self.own.domain.mid())? else {
+            return Ok(false);
+        };
+        let out = at - placement.origin();
+        if inward.dot(out - axis * out.dot(axis)) >= 0.0 {
+            return Ok(false);
+        }
+        Ok(self.beside.iter().all(|side| match side.surface.kind() {
             SurfaceKind::Plane(p) => p
                 .evaluate_normal()
                 .unitize()
                 .is_ok_and(|n| n.dot(axis).abs() <= ALONG_AXIS),
             _ => false,
-        })
+        }))
     }
 
     /// How nearly the strip's two rails run side by side at the end of the first, or at its start:
@@ -1248,7 +1260,7 @@ pub(super) fn any(
             };
             if runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0)
                 || is_free(&b, f)
-                || shape.is_crest()
+                || shape.is_crest(k)?
                 || shape.is_askew(k, &mut b, wall)?
             {
                 return Ok(true);
