@@ -141,7 +141,7 @@ use crate::spline_space::{Cond, Interpolant, Space, embedding};
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcore_nurbs::form_fill::level::level_ends;
-use solidcore_nurbs::form_fill::ring::RingEdge;
+use solidcore_nurbs::form_fill::ring::{RingEdge, foot_gluing};
 use solidcore_nurbs::form_fill::weights_agree;
 use solidcore_nurbs::knot_cut::{gather_knots, one_point_within};
 
@@ -886,6 +886,10 @@ struct Seam {
     alpha: [f64; 2],
     beta: [f64; 2],
     ends: [SpokeEnd; 2],
+    /// Whether the foot at `t = 0` is an out-of-plane boundary kink: no G1 join across the spoke
+    /// at `t = 0` can keep the spoke in the opening, so stations within [`CLASH_SHARE`] of `t = 0`
+    /// are left free of the seam's G1 row and angle check.
+    kink_start: bool,
 }
 
 impl Seam {
@@ -904,21 +908,11 @@ impl Seam {
     fn near_inner(&self, t: f64, share: f64) -> bool {
         (matches!(self.ends[0], SpokeEnd::Inner(_)) && t < share) || (matches!(self.ends[1], SpokeEnd::Inner(_)) && t > 1.0 - share)
     }
-}
 
-/// The gluing at a spoke's foot on the loop: `(β, α)` with `D_a + β·D_b = α·L` for the two
-/// patches' derivatives across it away from themselves (there, the loop's two sides' tangents, run
-/// apart) and the spoke's own `L`, least squares in their plane. Where the loop runs straight on,
-/// `α = 0` and `β` is the ratio of the sides' speeds.
-fn foot_gluing(da: Vec3, db: Vec3, l: Vec3) -> (f64, f64) {
-    // [db, −l]·(β, α) = −da.
-    let (a11, a12, a22) = (db.dot(db), -db.dot(l), l.dot(l));
-    let (r1, r2) = (-db.dot(da), l.dot(da));
-    let det = a11 * a22 - a12 * a12;
-    if !(det.abs() > 1e-300) {
-        return (1.0, 0.0);
+    /// Whether `t` is within `share` of an out-of-plane kink foot at `t = 0`.
+    fn near_kink(&self, t: f64, share: f64) -> bool {
+        self.kink_start && t < share
     }
-    ((r1 * a22 - a12 * r2) / det, (a11 * r2 - a12 * r1) / det)
 }
 
 /// The derivative of order one along side `s` of the unit square, in its running direction:
@@ -1004,7 +998,7 @@ fn levelled_edges(edges: &[IsoEdge], sides: &[Vec<SidePiece>]) -> Option<Vec<Iso
 impl Quilt {
     #[cfg(test)]
     fn new(edges: &[IsoEdge], loop_sides: &[Vec<SidePiece>], ring: bool, extra: &[Vec<f64>; 2], degree: usize) -> SplineResult<Quilt> {
-        Quilt::laid(edges, loop_sides, ring, extra, degree, false)
+        Quilt::laid(edges, loop_sides, ring, extra, degree, false, 0.0, &[])
     }
 
     /// The fill's patches over the loop's sides at degree `degree` (at least) in spaces refined
@@ -1014,7 +1008,17 @@ impl Quilt {
     /// halves it meets those patches beside.
     /// `align` makes one of each pair of near breaks on a single patch's opposite sides
     /// ([`aligned`]).
-    fn laid(edges: &[IsoEdge], loop_sides: &[Vec<SidePiece>], ring: bool, extra: &[Vec<f64>; 2], degree: usize, align: bool) -> SplineResult<Quilt> {
+    #[allow(clippy::too_many_arguments)]
+    fn laid(
+        edges: &[IsoEdge],
+        loop_sides: &[Vec<SidePiece>],
+        ring: bool,
+        extra: &[Vec<f64>; 2],
+        degree: usize,
+        align: bool,
+        angle_tol: f64,
+        leaves: &[Option<Vec3>],
+    ) -> SplineResult<Quilt> {
         let n = loop_sides.len();
         let scales = corner_scales(edges)?;
         let whole: Vec<Curve> = loop_sides.iter().map(|side| side_curve(edges, &scales, side)).collect::<SplineResult<_>>()?;
@@ -1030,7 +1034,7 @@ impl Quilt {
             piece_on_unit(c.space.degree(), c.space.knots(), &c.points, range, reverse)
         };
         if ring {
-            return Quilt::ring(edges, loop_sides, &whole, extra, degree);
+            return Quilt::ring(edges, loop_sides, &whole, extra, degree, angle_tol, leaves);
         }
         if n <= 4 {
             // One patch: the loop's sides are its sides (side 2 and 3 run back along their rows).
@@ -1187,6 +1191,7 @@ impl Quilt {
                 alpha: [0.0, characteristic(n, true)],
                 beta: [1.0, 1.0],
                 ends: [SpokeEnd::Loop { edge, t }, SpokeEnd::Inner(0)],
+                kink_start: false,
             });
         }
         let [cu, cv] = patches.first().map(Patch::counts).ok_or_else(|| SplineError::Invalid("patch".into()))?;
@@ -1208,7 +1213,15 @@ impl Quilt {
     /// row in ring patch `k` tied to its points there ([`Quilt::tied`]: the same curve, by knot
     /// insertion), and a side's breaks stay in its own patch: in one space round the ring, the
     /// inner patch would hold every side's breaks both ways, the square of them all.
-    fn ring(edges: &[IsoEdge], loop_sides: &[Vec<SidePiece>], whole: &[Curve], extra: &[Vec<f64>; 2], degree: usize) -> SplineResult<Quilt> {
+    fn ring(
+        edges: &[IsoEdge],
+        loop_sides: &[Vec<SidePiece>],
+        whole: &[Curve],
+        extra: &[Vec<f64>; 2],
+        degree: usize,
+        angle_tol: f64,
+        leaves: &[Option<Vec3>],
+    ) -> SplineResult<Quilt> {
         let bad = || SplineError::Invalid("a ring of four sides".into());
         if whole.len() != 4 || loop_sides.len() != 4 {
             return Err(bad());
@@ -1365,14 +1378,19 @@ impl Quilt {
             let (Some(a), Some(b)) = (patches.get(prev), patches.get(k)) else { return Err(bad()) };
             let (da, db) = (a.eval(1.0, 0.0, 1, 0)?, b.eval(0.0, 0.0, 1, 0)? * -1.0);
             let l = b.eval(0.0, 0.0, 0, 1)?;
-            let (beta, alpha) = foot_gluing(da, db, l);
+            // When neighbouring faces share a tangent plane at the spoke foot (G1/G2), the solved
+            // patch leaves along their shared `leave` direction rather than along the flat Coons
+            // chord `l`, so evaluate the foot gluing against that tangent-plane direction.
+            let l_ref = leaves.get(k).copied().flatten().map_or(l, |dir| dir * l.len());
+            let gluing = foot_gluing(da, db, l_ref, angle_tol);
             let foot = loop_sides.get(k).and_then(|s| s.first()).map(|sp| SpokeEnd::Loop { edge: sp.edge, t: sp.range[0] }).ok_or_else(bad)?;
             spokes.push(Seam {
                 a: (prev, 1),
                 b: (k, 3),
-                alpha: [alpha, characteristic(3, true)],
-                beta: [beta, 1.0],
+                alpha: [gluing.alpha, characteristic(3, true)],
+                beta: [gluing.beta, 1.0],
                 ends: [foot, SpokeEnd::Inner(k)],
+                kink_start: gluing.kink,
             });
         }
         for k in 0..4 {
@@ -1383,6 +1401,7 @@ impl Quilt {
                 alpha: [-towards, towards],
                 beta: [1.0, 1.0],
                 ends: [SpokeEnd::Inner((k + 1) % 4), SpokeEnd::Inner(k)],
+                kink_start: false,
             });
         }
         let last = ci - 1;
@@ -1606,17 +1625,20 @@ fn targets(s: &Station, c: &[Vec3]) -> Vec<f64> {
 
 /// To what order the neighbours agree at each corner of the region (`[k]`: where side `k`
 /// starts), from their conditions at its two edges' ends ([`corner_agreement`]); no cap
-/// (`usize::MAX`) where either edge asks only G0.
+/// (`usize::MAX`) where either edge asks only G0. Also returns the shared unit `leave` direction
+/// at each corner where both neighbours share a tangent plane (`agreed >= 1`), so a ring spoke
+/// foot on a G1/G2 boundary evaluates its gluing in that tangent plane.
 fn corner_orders(
     edges: &[IsoEdge],
     sides: &[Vec<SidePiece>],
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     size: f64,
     angle_tol: f64,
-) -> SplineResult<Vec<usize>> {
+) -> SplineResult<(Vec<usize>, Vec<Option<Vec3>>)> {
     let n = sides.len();
     let mut out = vec![usize::MAX; n];
-    for (k, slot) in out.iter_mut().enumerate() {
+    let mut leaves = vec![None; n];
+    for (k, (slot, leave)) in out.iter_mut().zip(&mut leaves).enumerate() {
         // The corner where side k starts: the end of the side before's last edge, the start of
         // its own first.
         let (Some(last), Some(first)) = (sides.get((k + n - 1) % n).and_then(|s| s.last()), sides.get(k).and_then(|s| s.first())) else { continue };
@@ -1626,10 +1648,14 @@ fn corner_orders(
         let before = across(prev, &[end]).map_err(SplineError::Invalid)?.into_iter().next().flatten();
         let after = across(k, &[start]).map_err(SplineError::Invalid)?.into_iter().next().flatten();
         if let (Some(x), Some(y), Some(d0), Some(d1)) = (before, after, ea.tangent(end), eb.tangent(start)) {
-            *slot = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
+            let agreed = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
+            *slot = agreed;
+            if agreed >= 1 {
+                *leave = cad_geom::vector::unit((x.leave + y.leave).into()).map(Vec3::from);
+            }
         }
     }
-    Ok(out)
+    Ok((out, leaves))
 }
 
 /// To what order the neighbours `before` and `after` the loop's corner agree there (where no
@@ -1772,7 +1798,7 @@ pub fn iso_fill_until(
             sides.len()
         )));
     }
-    let corners = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
+    let (corners, leaves) = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
     // The same curves at the same parameters, so the sides and the conditions stand.
     let levelled = levelled_edges(edges, &sides);
     let edges = levelled.as_deref().unwrap_or(edges);
@@ -1786,7 +1812,7 @@ pub fn iso_fill_until(
             if stop() {
                 return Ok(None);
             }
-            let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree, align)?;
+            let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree, align, spec.angle_tol, &leaves)?;
             if align && quilt.maps.iter().all(Vec::is_empty) {
                 return invalid("no near breaks to make one");
             }
@@ -1794,9 +1820,18 @@ pub fn iso_fill_until(
             let spaces = quilt.patches.first().map(|p| p.spaces.clone()).ok_or_else(|| SplineError::Invalid("no patch".into()))?;
             let shared = !quilt.spokes.is_empty();
             // Rows enough for the conditions from opposite sides not to share control points, in
-            // every patch.
+            // every patch, and for any out-of-plane kink foot's fixed boundary row `N_0` to vanish
+            // identically before the seam G1 stations start at `CLASH_SHARE`.
             let fewest = |d: usize| quilt.patches.iter().filter_map(|p| p.spaces.get(d).map(Space::count)).min().unwrap_or(0);
-            let cramped = [fewest(0), fewest(1)].map(|c| c < 2 * (order + 1));
+            let kink_cramped = quilt.spokes.iter().any(|s| {
+                s.kink_start
+                    && quilt
+                        .patches
+                        .get(s.a.0)
+                        .and_then(|p| p.spaces.get(s.a.1 % 2))
+                        .is_some_and(|sp| breaks(sp).get(1).copied().unwrap_or(1.0) > CLASH_SHARE)
+            });
+            let cramped = [fewest(0), fewest(1)].map(|c| c < 2 * (order + 1) || kink_cramped);
             if cramped.iter().any(|c| *c) && refinable(&spans, cramped, shared, quilt.unknowns) {
                 halve(&mut extra, &mut spans, &spaces, cramped, shared);
                 continue;
@@ -2095,6 +2130,9 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64, s
             let (Some(a), Some(b)) = (quilt.patches.get(pa), quilt.patches.get(pb)) else { continue };
             for i in 0..spoke_count {
                 let t = (i as f64 + 0.5) / spoke_count as f64;
+                if seam.near_kink(t, CLASH_SHARE) {
+                    continue;
+                }
                 let (ua, ub) = seam.at(t);
                 let (alpha, beta) = seam.gluing(t);
                 // Away from each patch: against its derivative into it.
@@ -2492,7 +2530,7 @@ fn measure(
             if let (Some(na), Some(nb)) = (a.normal(ua[0], ua[1]), b.normal(ub[0], ub[1])) {
                 let a = na.dot(nb).clamp(-1.0, 1.0).det_acos();
                 r.normal_deviation_all = r.normal_deviation_all.max(a);
-                if !seam.near_inner(t, CLASH_SHARE) {
+                if !seam.near_inner(t, CLASH_SHARE) && !seam.near_kink(t, CLASH_SHARE) {
                     r.normal_deviation = r.normal_deviation.max(a);
                     r.normal_excess = r.normal_excess.max(a);
                     along.angle = along.angle.map(|x| x.max(a));
