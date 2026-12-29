@@ -13281,9 +13281,10 @@ fn planned_run_out(
     which: RunOutPlan,
 ) -> Result<Option<PlannedRunOut>> {
     use solidcore::blend::run_out::{
-        beside_outline, plan, plan_chamfer_cut, plan_chamfer_through_walls, plan_past_narrow_ends,
-        plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
-        plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
+        beside_outline, plan, plan_chamfer_cut, plan_chamfer_fill_to_square_ends,
+        plan_chamfer_through_walls, plan_past_narrow_ends, plan_past_narrow_side,
+        plan_past_overlapping_strips, plan_past_swallowed_chain, plan_past_swallowed_strip,
+        plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
     };
     let Some(kind) = run_out_kind(kind) else {
         return Ok(None);
@@ -13337,6 +13338,10 @@ fn planned_run_out(
             },
             RunOutPlan::ChamferThroughWalls => match kind {
                 RunOutKind::Chamfer => plan_chamfer_through_walls(k, b, &picked, each)?,
+                RunOutKind::Round => None,
+            },
+            RunOutPlan::ChamferFill => match kind {
+                RunOutKind::Chamfer => plan_chamfer_fill_to_square_ends(k, b, &picked, each)?,
                 RunOutKind::Round => None,
             },
             RunOutPlan::PastNarrowSide { keep_edges, rims } => {
@@ -13450,6 +13455,9 @@ fn build_run_out(
         let mut prism = Prism::of(p);
         let within = if clipped_piece.is_some() {
             clipped_piece
+        } else if which == RunOutPlan::ChamferFill {
+            // the plan shows both faces behind the whole of it, and nothing of the part in it
+            Some(prism.body(p)?)
         } else if p.concave {
             backed_fill(source, &prism, p)?
         } else {
@@ -14178,6 +14186,10 @@ enum RunOutPlan {
     /// the open air behind it, cut between the planes square to their edges' ends
     /// ([`solidcore::blend::run_out::plan_chamfer_through_walls`]).
     ChamferThroughWalls,
+    /// After [`RunOutPlan::ChamferCut`]: equal chamfers of concave edges that end at the planes
+    /// square to their edges' ends, where a face goes on past an end
+    /// ([`solidcore::blend::run_out::plan_chamfer_fill_to_square_ends`]).
+    ChamferFill,
 }
 
 /// A run-out's section carried along its edge's line, as the record's planar region.
@@ -14848,7 +14860,7 @@ fn backed_fill(
     prism: &Prism,
     p: &solidcore::blend::run_out::RunOut,
 ) -> Result<Option<Body>> {
-    match prism_slab(original, p)? {
+    match prism_slab(original, p, p.backing_slabs())? {
         // a slab fill that fails is no backing: the faces moved out are, as where there is no
         // such slab, unless the work was stopped
         Some((slab, behind)) => match slab_fill(prism, &slab, behind, p) {
@@ -14862,17 +14874,48 @@ fn backed_fill(
 
 /// [`backed_fill`]'s air within `prism` backed by each of the edge's faces moved out
 /// ([`offset_face_at`]), united: `None` where neither face could be moved or a boolean gives
-/// nothing.
+/// nothing. A face that would close an opening at the edge's end as it moves is no backing
+/// (tangency-labs/solidcraft#38494,
+/// [`solidcore::blend::run_out::RunOut::backs_close_an_opening`]): the face the opening is cut
+/// into backs the fill alone, by the part just behind it where that is a uniform prism
+/// ([`solidcore::blend::run_out::RunOut::shallow_backing_slabs`]).
 ///
 /// # Errors
-/// The kernel's errors from the moves, the prism and the booleans.
+/// The kernel's errors from the moves, the prism and the booleans; the work stopped as the ends
+/// are read.
 fn moved_faces_fill(
     out: &Body,
     prism: &Prism,
     p: &solidcore::blend::run_out::RunOut,
 ) -> Result<Option<Body>> {
+    let closes = measure_body("moved_faces_fill", out, |k, b| {
+        Ok(Ok(p.backs_close_an_opening(k, b)?))
+    });
+    // ends that cannot be read say nothing against a backing
+    let closes = match closes.and_then(|known| known) {
+        Ok(closes) => closes,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => [false; 2],
+    };
+    // the face such an opening is cut into carries its walls on: where the part just behind it is
+    // a uniform prism only as deep as the blend needs, the fill is backed by that alone
+    let [first, second] = closes;
+    if first != second {
+        let open = p.shallow_backing_slabs().into_iter().zip([second, first]);
+        let slabs = open.filter_map(|(slab, cut)| cut.then_some(slab)).collect();
+        if let Some((slab, behind)) = prism_slab(out, p, slabs)? {
+            match slab_fill(prism, &slab, behind, p) {
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(_) => {}
+                Ok(fill) => return Ok(fill),
+            }
+        }
+    }
     let mut fill: Option<Body> = None;
-    for at in p.backs {
+    for (at, closed) in p.backs.into_iter().zip(closes) {
+        if closed {
+            continue;
+        }
         let Some(backed) = offset_face_at(out, at, p.reach, p.tolerance)? else {
             continue;
         };
@@ -14890,12 +14933,12 @@ fn moved_faces_fill(
     Ok(fill)
 }
 
-/// Not upstream (tangency-labs/solidcraft#22821): the slab of [`backed_fill`]'s part
-/// behind the first of the concave edge's two faces where that slab is a uniform prism along
+/// Not upstream (tangency-labs/solidcraft#22821): the first of `slabs` (those of the part behind
+/// the concave edge's two faces, [`backed_fill`]) where the part is a uniform prism along
 /// the face's outward normal `d`, with the part within it. The slab
-/// ([`solidcore::blend::run_out::BackingSlab`]) is twice the section's reach deep, just behind
-/// the face and square to `d`; the part within it is a uniform prism along `d` where every face
-/// of it runs straight along `d` or is a cap at one of the slab's two levels, within the part's
+/// ([`solidcore::blend::run_out::BackingSlab`]) is twice the section's reach deep, or a tenth
+/// over it, just behind the face and square to `d`; the part within it is a uniform prism along
+/// `d` where every face of it runs straight along `d` or is a cap at one of the slab's two levels, within the part's
 /// own tolerance ([`solidcore::blend::run_out::slab_is_prism`]). The faces it meets (those at
 /// the edge's ends, and those they run on into, a cove split between the two faces' sides among
 /// them) are then extrusions along `d`. `None` where neither slab is such a prism, or the part
@@ -14908,14 +14951,18 @@ fn moved_faces_fill(
 fn prism_slab(
     out: &Body,
     p: &solidcore::blend::run_out::RunOut,
+    slabs: Vec<solidcore::blend::run_out::BackingSlab>,
 ) -> Result<Option<(solidcore::blend::run_out::BackingSlab, Body)>> {
     use solidcore::blend::run_out::slab_is_prism;
     use solidcore_record::{Loop2, Region2, Vec2};
     let r = |v: Vec3| solidcore_record::Vec3::new(v.x, v.y, v.z);
-    for s in p.backing_slabs() {
-        // an opening in the face too shallow for the slab to show (#38092)
+    for s in slabs {
+        // an opening in the face too shallow for the slab to show (#38092); a face with another
+        // opening beside the edge is the only one to show that, and backs the fill all the same
         let shown = measure_body("prism_slab", out, |k, b| {
-            Ok(Ok(p.slab_shows_ends(k, b, &s)?))
+            Ok(Ok(
+                p.opening_clear_of_edge(k, b, &s)? || p.slab_shows_ends(k, b, &s)?
+            ))
         });
         match shown.and_then(|known| known) {
             Ok(true) => {}
@@ -15069,6 +15116,31 @@ pub fn tangent_chain_with(
             walk(k, b, &list, edges, passed_over, angles)
         })?,
     }
+}
+
+/// [`tangent_chain_with`] from each of `starts`, one chain each, on one copy of the body: for a
+/// caller with many chains to follow on one body, where a copy for each would cost the most.
+///
+/// # Errors
+/// As [`tangent_chain_with`], for the first of `starts` that fails.
+pub fn tangent_chains_with(
+    body: &Body,
+    order: &crate::Order,
+    starts: &[Vec<usize>],
+    passed_over: &[usize],
+    angles: crate::tangent::ChainAngles,
+) -> Result<Vec<Chain>> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("tangent_chain", &copy, |k, b| {
+        let mut chains = Vec::with_capacity(starts.len());
+        for edges in starts {
+            match crate::tangent::edge_walk(k, b, &mapped.edges, edges, passed_over, angles)? {
+                Ok(chain) => chains.push(chain),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(chains))
+    })?
 }
 
 /// The edges of `body` at record indices `edges` chamfered `distance` back along the face of
@@ -15431,6 +15503,9 @@ fn chamfer_sides_tried(
 /// ([`RunOutPlan::ChamferThroughWalls`]), unless the caller keeps hollows closed
 /// ([`with_voids_kept`]).
 ///
+/// A chamfer in an inside corner takes no half-space: it is filled between its edge's ends
+/// ([`RunOutPlan::ChamferFill`]).
+///
 /// # Errors
 /// `refused`, with what was noted of it, where the cut is not made; a cancel, a spent budget or a
 /// change of the body meanwhile as it comes.
@@ -15462,36 +15537,42 @@ fn cut_where_refused(
         }
     ) && !past_voids::voids_kept();
     // no part whose chamfer breaks through a wall is convex round it, as the plane's cut asks
-    let (name, which) = if through_a_wall {
-        (
+    let ways = if through_a_wall {
+        vec![(
             "ops.blend.chamfer_through_walls",
             RunOutPlan::ChamferThroughWalls,
-        )
+        )]
     } else {
-        ("ops.blend.chamfer_cut", RunOutPlan::ChamferCut { meeting })
+        vec![
+            ("ops.blend.chamfer_cut", RunOutPlan::ChamferCut { meeting }),
+            ("ops.blend.chamfer_fill", RunOutPlan::ChamferFill),
+        ]
     };
     let note = crate::session::note();
     let code = crate::session::code_now();
-    match crate::attempts::run_opt(name, || {
-        blend_running_out(
-            body,
-            order,
-            Blend::Chamfer,
-            edges,
-            each,
-            contract,
-            judge,
-            which,
-        )
-    }) {
-        Ok(Some(made)) => Ok(made),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Ok(None) | Err(_) => {
-            crate::session::note_back(note);
-            crate::session::code_back(code);
-            Err(refused)
+    for (name, which) in ways {
+        match crate::attempts::run_opt(name, || {
+            blend_running_out(
+                body,
+                order,
+                Blend::Chamfer,
+                edges,
+                each,
+                contract,
+                judge,
+                which,
+            )
+        }) {
+            Ok(Some(made)) => return Ok(made),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Ok(None) | Err(_) => {}
         }
     }
+    crate::session::note_back(note);
+    crate::session::code_back(code);
+    Err(refused)
 }
 
 /// [`chamfer_sides_impl`] as the executives build it, built once more as [`or_with_swept_walls`]

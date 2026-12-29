@@ -620,6 +620,15 @@ impl SurfaceSheet {
         Ok((place.point(Vec3::new(at.x, at.y, z)), place.vector((edge.b - edge.a).extend(0.0))))
     }
 
+    /// The start and the end of the free edge `edge`, as [`FlangeEnds`] has them, in the body's
+    /// coordinates: each with how far in from it the edge's flat ends (see `bent_back`).
+    pub fn free_edge_ends(&self, edge: &FreeEdge) -> Result<[(Vec3, f64); 2]> {
+        let (a, b, d) = straight(edge)?;
+        let place = crate::sheet_surface_profile::panel_place(self, edge.panel)?;
+        let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
+        Ok([b, a].map(|p| (place.point(Vec3::new(p.x, p.y, z)), self.bent_back(edge.panel, d, p))))
+    }
+
     /// Where bend `joint` leaves the panel it stands on, in the folded sheet: its anchor's ends.
     fn bend_line(&self, joint: usize) -> Result<[Vec3; 2]> {
         let Some(Joint { a, kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get(joint) else {
@@ -1308,9 +1317,11 @@ impl SurfaceSheet {
     /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts:
     /// a bend set in from an edge between rounded corners starts as wide as the plate is there,
     /// the rounds the blank's outline down to it, and its sides carry on square from there. On a
-    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). `None` at an end beside a
-    /// straight edge, where the bend starts on the edge, or where the outline turns on past the
-    /// line without crossing it on lines and arcs.
+    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). The outline is followed only
+    /// while it runs into the panel: where it turns along the edge or back out before the line, the
+    /// end is as far along as it got, which at an inside corner is the edge's own end (#43317).
+    /// `None` at an end beside a straight edge, where the bend starts on the edge, or where the
+    /// outline doesn't cross the line on lines and arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
@@ -1357,15 +1368,30 @@ impl SurfaceSheet {
             if matches!(at(1)?, Seg2::Line { .. }) {
                 return None;
             }
+            let along = |p: Vec2| Some((p - end).dot(d));
+            let mut deepest = end;
             for m in 1..n {
                 let s = at(m)?;
                 if !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
                     return None;
                 }
+                // An arc that bends out from the edge is an inside corner: the panel runs on beside
+                // the edge, and the outline would be followed round all of it to the line on its
+                // far side.
+                if matches!(s, Seg2::Arc { .. }) && depth(s.point_at(0.5)) < -1e-9 {
+                    return along(deepest);
+                }
                 let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
-                    return Some((p - end).dot(d));
+                    return along(p);
                 }
+                // However shallow its slant, a line that runs into the panel is followed to the
+                // bend's start; one that runs along the edge (to 1e-7 mm) or back out is not.
+                let to = s.point_at(if back { 0.0 } else { 1.0 });
+                if depth(to) <= depth(deepest) + 1e-7 {
+                    return along(deepest);
+                }
+                deepest = to;
             }
             None
         };
@@ -1579,6 +1605,24 @@ impl SurfaceSheet {
         Ok((joint, square))
     }
 
+    /// How far in from the end `p` of an edge of panel `panel`, which runs along `d`, its flat ends:
+    /// past a bend at that end, the bend's tangent line, its setback in from the sharp the panel's
+    /// outline runs to. An edge flange's set-back counts from there.
+    fn bent_back(&self, panel: usize, d: Vec2, p: Vec2) -> f64 {
+        let t = self.sheet.thickness;
+        let joints = self.sheet.joints.iter();
+        joints
+            .filter_map(|j| match &j.kind {
+                JointKind::Bend(bend) => [&j.a, &j.b]
+                    .into_iter()
+                    .filter(|an| an.panel == panel)
+                    .find_map(|an| cad_geom::sketch::sine_onto_segment(p, d, an.origin, an.dir, bend.length, 1e-6))
+                    .map(|sine| bend.setback(t) / sine),
+                _ => None,
+            })
+            .fold(0.0, f64::max)
+    }
+
     /// Flanges on stretches of the free edge `edge`, as [`SurfaceSheet::flange_on`] makes one on
     /// all of it: `runs` tile the edge in order along it, each `(from, to, height, angle, flip)`
     /// the stretch from the fraction `from` of the edge to the fraction `to`, with its own height,
@@ -1690,27 +1734,7 @@ impl SurfaceSheet {
             _ => (false, false),
         };
         let inset = (if parted.0 { 0.0 } else { width }, if parted.1 { 0.0 } else { width });
-        // A set-back counts from where the edge's flat ends: past a bend at that end of the edge,
-        // the bend's tangent line, its setback in from the sharp the panel's outline runs to.
-        let bent_back = |p: Vec2| {
-            let joints = self.sheet.joints.iter();
-            joints
-                .filter_map(|j| match &j.kind {
-                    JointKind::Bend(bend) => [&j.a, &j.b]
-                        .into_iter()
-                        .find(|an| {
-                            let along = (p - an.origin).dot(an.dir);
-                            an.panel == edge.panel
-                                && an.dir.cross(d).abs() > 1e-6
-                                && an.dir.cross(p - an.origin).abs() <= 1e-6
-                                && along >= -1e-6
-                                && along <= bend.length + 1e-6
-                        })
-                        .map(|an| bend.setback(t) / an.dir.cross(d).abs()),
-                    _ => None,
-                })
-                .fold(0.0, f64::max)
-        };
+        let bent_back = |p: Vec2| self.bent_back(edge.panel, d, p);
         // How far in behind the edge the panel reaches at most, across its whole outline. A bend
         // starting deeper in than that would start before the sheet does: its zone would take
         // more than the panel has, and the flange would stand on a base that is not there
@@ -5084,6 +5108,20 @@ pub struct FlangeEnds {
 }
 
 impl FlangeEnds {
+    /// These ends at the edge `edge`, one of a feature's `edges`: at a corner where it meets another
+    /// of them, a flange neither stops short nor runs on, for the feature closes that corner as it
+    /// would without them.
+    pub(crate) fn at(self, edge: &FreeEdge, edges: &[FreeEdge]) -> FlangeEnds {
+        let free =
+            |p: Vec2| !edges.iter().any(|o| o.panel == edge.panel && !o.is_same_edge(edge) && (o.a.dist(p) <= AT_CORNER || o.b.dist(p) <= AT_CORNER));
+        let keep = |on: bool, v: f64| if on { v } else { 0.0 };
+        let (start, end) = (free(edge.b), free(edge.a));
+        FlangeEnds {
+            setback: (keep(start, self.setback.0), keep(end, self.setback.1)),
+            extension: (keep(start, self.extension.0), keep(end, self.extension.1)),
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         for v in [self.setback.0, self.setback.1, self.extension.0, self.extension.1] {
             if !(v.is_finite() && v >= 0.0) {
