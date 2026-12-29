@@ -3517,6 +3517,37 @@ fn intersection_curve_of_two_sketch_curves() {
     assert!(e.to_string().contains("parallel"), "{e}");
 }
 
+/// Two circles of diameter 20 about the origin, on XY and on XZ: their walls x² + y² = 100 and
+/// x² + z² = 100 meet in y = z and y = -z, two ellipses of half axes 10 and 10√2 that cross at
+/// (±10, 0, 0). Each is a closed curve of its own, 4 · 10√2 · E(1/2) = 76.40396 long.
+#[test]
+fn intersection_curve_of_two_equal_circles_is_two_whole_ellipses() {
+    use solidcraft_kernel::curves::arc_length;
+
+    let mut s = Session::default();
+    let mut circle = |plane: &str| {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": plane}));
+        let id = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        id
+    };
+    let (top, side) = (circle("XY"), circle("XZ"));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.intersection_curve", json!({"a": {"sketch": "XY", "curve": top}, "b": {"sketch": "XZ", "curve": side}}));
+
+    let st = s.model.state();
+    let wires = &st.sketch(id).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 2);
+    for side in [1.0, -1.0] {
+        let flat: Vec<_> = wires.iter().filter(|w| w.pts.iter().all(|p| (p.y - side * p.z).abs() < 1e-4)).collect();
+        let [w] = flat[..] else { panic!("{} curves in y = {side} z", flat.len()) };
+        let length: f64 = w.exact.iter().map(|c| arc_length(&c.curve, Some(c.interval)).unwrap()).sum();
+        let gap = w.pts[0].dist(w.pts[w.pts.len() - 1]);
+        assert!((length - 76.40396).abs() < 1e-3 && gap < 1e-5, "{length} long, open by {gap}");
+    }
+}
+
 #[test]
 fn isoparametric_curves_of_a_cylinder() {
     let mut s = Session::default();
@@ -4185,6 +4216,42 @@ fn project_to_surface_past_the_edge_keeps_a_hidden_part_hidden() {
         x.sort_by(f64::total_cmp);
         assert!((x[0] - want[0]).abs() < 1e-3 && (x[1] - want[1]).abs() < 1e-3, "arm {arm}: {x:?} vs {want:?}");
     }
+}
+
+/// #40721: a change to the body that cuts a curve projected past the face's edge short puts a
+/// warning on the projection's sketch, and one that gives the curve back takes it away. The wall
+/// and arm of [`project_to_surface_past_the_edge_keeps_a_hidden_part_hidden`], the arm's height
+/// a parameter: 3 leaves the line at z = 5 in sight, 10 hides its right part.
+#[test]
+fn a_projection_past_the_edge_that_a_later_edit_cuts_short_warns() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "arm", "expression": "3 mm"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 10, 0], "body_name": "W"}));
+    for (operation, corner, size) in
+        [("cut", [12, 5, 2], json!([6, 20, 6])), ("join", [30, 4, 0], json!([2, 16, 10])), ("join", [20, 4, 0], json!([10, 3, "arm"]))]
+    {
+        let params = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": operation, "targets": ["W"]});
+        run(&mut s, "solid.box", params);
+    }
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-5, -5], [35, -5]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}))["sketch"].as_u64().unwrap();
+    let curves = json!([{"sketch": src, "curve": "l"}]);
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [6, 10, 1], "past_edge": true}));
+    assert!(r.get("cut_at_edge").is_none(), "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    let mut seen = |arm: &str| {
+        run(&mut s, "parameters.change", json!({"name": "arm", "expression": arm}));
+        let state = s.model.state();
+        let wires = &state.sketch(sketch).unwrap().sketch.wires;
+        let length = wires[0].pts[0].dist(*wires[0].pts.last().unwrap());
+        (length.round(), s.model.result(sketch).and_then(|r| r.warning.clone()))
+    };
+    let cut = "projected l on a face stops at the face's edge, short of the curve's end";
+    assert_eq!(seen("4 mm"), (40.0, None));
+    assert_eq!(seen("10 mm"), (12.0, Some(cut.to_string())));
+    assert_eq!(seen("3 mm"), (40.0, None));
 }
 
 /// Project to Surface from a sketch inside the body: a circle drawn on the XZ plane through the
