@@ -2037,10 +2037,15 @@ fn notch_split(
     } else {
         let (a0, a1, q) = (p0 - c, p1 - c, split - c);
         let n = a0.cross(a1);
-        a0.cross(q).dot(n) > 0.0
-            && q.cross(a1).dot(n) > 0.0
-            && split.distance(p0) > tol
-            && split.distance(p1) > tol
+        // (N on the blend's own face only touches the round, at the contact: an error `e` of the
+        // centre or of the solve moves S along the arc by sqrt(2 r e), microns for 1e-12. So S is
+        // told from the contact by its height over the face's tangent plane there, which that
+        // error does not magnify, and not by its distance from the contact)
+        let clear = |contact: Point3, arm: Vec3| -> bool {
+            arm.unitize()
+                .is_ok_and(|up| (contact - split).dot(up) > tol)
+        };
+        a0.cross(q).dot(n) > 0.0 && q.cross(a1).dot(n) > 0.0 && clear(p0, a0) && clear(p1, a1)
     };
     let reach = if linear {
         4.0 * r.max(p0.distance(p1))

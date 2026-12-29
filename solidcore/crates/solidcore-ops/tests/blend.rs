@@ -46250,6 +46250,98 @@ fn a_round_ending_at_a_mitre_of_two_cylinders_runs_to_both() {
     }
 }
 
+/// A block's edge that ends where a flat face meets a cylinder in an upright line of the block's own
+/// front face (#43472 review): the block's faces y = 0 and z = 0 run into a piece whose end is the
+/// plane x = 0 on one side of the line x = y = 0 and a cylinder about z on the other. That line only
+/// touches the round, where the round touches the front face, so the end has one face, the one over
+/// y > 0. It was divided at the touching point as rounding fell, at some radii and not at others,
+/// and those rounds were refused.
+///
+/// The round takes off its section over the length from the block's far end to that face: a point
+/// `y = r (1 - sin t)` in from the front, `r (1 - cos t)` deep, with t from 0 to a right angle.
+/// (As the cylinders' sizes are written, that line is at x = 0 to 1e-9.)
+#[test]
+fn a_round_ending_where_a_plane_meets_a_cylinder_in_its_own_wall_keeps_one_end_face() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    struct Part {
+        block: [[f64; 3]; 2],
+        piece: [[f64; 3]; 2],
+        axis: [f64; 2],
+        cylinder: f64,
+        /// Whether the end face over y > 0 is the cylinder, not the plane.
+        round_end: bool,
+        radius: f64,
+    }
+    let parts = [
+        Part {
+            block: [[-45.4171, 0.0, 0.0], [52.9171, 36.324, 36.324]],
+            piece: [[-35.0, -14.3665, -14.3665], [52.5, 33.8534, 24.9238]],
+            axis: [48.710_361, 21.188_193],
+            cylinder: 53.119_100_062,
+            round_end: false,
+            radius: 7.4419,
+        },
+        Part {
+            block: [[-246.7191, 0.0, 0.0], [276.7191, 144.5223, 144.5223]],
+            piece: [[-140.0, -8.0025, -8.0025], [210.0, 58.4045, 88.2513]],
+            axis: [64.140_447, -66.855_478],
+            cylinder: 92.647_999_87,
+            round_end: true,
+            radius: 12.3626,
+        },
+    ];
+    for part in &parts {
+        let [corner, size] = part.block;
+        let block = make_box(corner, size).unwrap();
+        let [from, across] = part.piece;
+        let piece = make_box(from, across).unwrap();
+        let [x, y] = part.axis;
+        let cylinder = make_cylinder([x, y, -200.0], part.cylinder, 400.0).unwrap();
+        let piece = boolean(piece, cylinder, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let right = make_box([0.0, -200.0, -200.0], [200.0, 400.0, 400.0]).unwrap();
+        let piece = boolean(piece, right, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let body = boolean(block, piece, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&body);
+        let taken = |r: f64| {
+            let n = 2_000;
+            let step = std::f64::consts::FRAC_PI_2 / f64::from(n);
+            let mut sum = 0.0;
+            for i in 0..=n {
+                let t = f64::from(i) * step;
+                let weight = match i {
+                    _ if i == 0 || i == n => 1.0,
+                    _ if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                let end = if part.round_end {
+                    let h = r * (1.0 - t.sin()) - y;
+                    x - (part.cylinder * part.cylinder - h * h).sqrt()
+                } else {
+                    0.0
+                };
+                sum += weight * (end - corner[0]) * r * (1.0 - t.cos()) * r * t.cos();
+            }
+            sum * step / 3.0
+        };
+        // the radius reported, and 20 from half of it to 1.3 times it (within the piece's height)
+        let radii = (0..20).map(|i| part.radius * (0.5 + f64::from(i) / 24.0));
+        for r in std::iter::once(part.radius).chain(radii) {
+            let b = body.copy().unwrap();
+            let e = nearest_edge(&b, [0.8 * corner[0], 0.0, 0.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+            let (got, want) = (before - volume(&b), taken(r));
+            assert!(rel(got, want) < 1e-7, "r {r}: {got} vs {want}");
+        }
+    }
+}
+
 /// A hole inside a rim round's band that the round keeps: a cylinder of radius 20 and height 10
 /// with a hole of radius 0.5 at radius 17.2 down to z 8, its top rim rounded 3 (the band runs in
 /// to radius 17, so the hole's rim reaches into it). The round leaves the hole's void below its
