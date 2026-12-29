@@ -7330,7 +7330,6 @@ dependencies = [
  "png",
  "scx-cadir-model",
  "serde_json",
- "solidcraft-color",
  "solidcraft-doc",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -7602,7 +7601,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
  "solidcraft-values",
@@ -7636,7 +7634,6 @@ dependencies = [
  "scx-curve",
  "scx-num",
  "scx-surface",
- "serde",
  "solidcraft-feature-holes",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
@@ -7702,7 +7699,6 @@ dependencies = [
  "scx-interchange",
  "scx-num",
  "scx-surface",
- "serde",
  "solidcraft-kernel",
  "solidcraft-math",
  "solidcraft-values",
@@ -7724,7 +7720,6 @@ dependencies = [
  "solidcraft-kernel",
  "solidcraft-math",
  "solidcraft-values",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8327,7 +8322,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-values"
-version = "0.75.0"
+version = "0.76.0"
 dependencies = [
  "cad-values",
  "schemars",
