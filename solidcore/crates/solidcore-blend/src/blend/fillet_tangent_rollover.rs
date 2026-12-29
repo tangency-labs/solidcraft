@@ -1443,6 +1443,7 @@ fn band_within_cylinder_face(
         let Some(point) = full_span_line(
             k,
             target,
+            (face, section.filleted),
             e,
             section.d,
             section.ends,
@@ -1967,7 +1968,7 @@ mod tests {
                 .iter()
                 .copied()
                 .find(|&e| {
-                    full_span_line(&k, &b, e, Vec3::Z, ends, m, b.tolerance())
+                    full_span_line(&k, &b, (face, e), e, Vec3::Z, ends, m, b.tolerance())
                         .unwrap()
                         .is_some_and(|p| p.distance(far) < b.tolerance())
                 })
