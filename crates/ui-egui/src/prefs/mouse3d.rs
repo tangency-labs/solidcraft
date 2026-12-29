@@ -8,7 +8,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         device(app, ui);
         orbit(app, ui);
         axes(app, ui);
-        ui_kit::settings_section(ui, "space_mouse_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| space_mouse_buttons(app, ui));
+        ui_kit::settings_section(ui, "space_mouse_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| {
+            space_mouse_buttons(app, ui);
+            ring_menus_row(app, ui);
+        });
         advanced(app, ui);
     });
 }

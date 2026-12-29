@@ -40,6 +40,7 @@ A table with the columns "Axis", "Live input", "Speed" and a "Reset axes" button
 | T, held: View . Bottom ("Button N, held" on an unmeasured device; beside each button's dropdown, under the column headings "Press" and "Held") | Dropdown, half the control column, with "As a short press" first | `Prefs.space_mouse_long_buttons[device][button]` | per device (measured long jobs through smed) | "A held Shift, Ctrl or Alt stays held: it has no job of its own when held." on a disabled one | none | Through smed every button has one; read otherwise only a button with a saved long job. "As a short press" removes the long job: the button then does its short job when held. A button that holds Shift, Ctrl or Alt gets it disabled, unless a long job is saved (so it can be taken back). Not on the board. |
 | Rotation lock | Checkbox | the driver's rotation lock (smed's `set_lock`), not a preference | off | none | none | Only while the device is read through smed; the device's Lock key switches it too, and its LED shows it. Not on the board. |
 | Restore default buttons | Button | removes `space_mouse_buttons[device]` and `space_mouse_long_buttons[device]` | n/a | none | none | Shown once either map is saved for the device. |
+| Edit radial menus | Button | opens the radial menus' editor on the user's own menus, `Prefs.own_radial_menus` (`radial_context::Ring`) | n/a | none | none | The menus are listed in the buttons' dropdowns as "Radial menu: name" (the commands `ui.radial_menu.1` to `.8`). Not on the board. |
 
 ## Advanced
 

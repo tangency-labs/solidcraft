@@ -3198,6 +3198,7 @@ impl solidcraft_ui_kit::prefs_navigation_page::PrefsHost for SolveApp {
     fn open_radial_menu_editor(&mut self) {
         self.menu.radial_editor = true;
         self.menu.radial_editor_sketch = self.session.active_sketch.is_some();
+        self.menu.radial_editor_ring = None;
     }
     fn orbit_key_rows(&mut self, ui: &mut egui::Ui) {
         level_key::row(self, ui, &Tokens::get());
@@ -3612,8 +3613,17 @@ pub fn button_job_label(app: &SolveApp, long: bool, job: Option<&crate::space_mo
             ButtonKey::Space => "Space",
         }
         .to_string(),
-        Some(ButtonJob::Command(id)) => solidcraft_engine::find_command(id).map_or_else(|| id.clone(), |c| app.tr_command(c.id, c.label).to_string()),
+        Some(ButtonJob::Command(id)) => match own_ring(app, id) {
+            // A radial menu of the user's own by the name they gave it.
+            Some(ring) => tr!("radial.own_job", name = &ring.label()),
+            None => solidcraft_engine::find_command(id).map_or_else(|| id.clone(), |c| app.tr_command(c.id, c.label).to_string()),
+        },
     }
+}
+
+/// The radial menu of the user's own that the command `id` opens, if they made it.
+fn own_ring<'a>(app: &'a SolveApp, id: &str) -> Option<&'a crate::radial_context::Ring> {
+    crate::radial_context::ring(app, crate::radial_context::opened_by(id)?)
 }
 
 /// A job as the picker's value: what it is and, for a view, key or command, which.
@@ -3684,18 +3694,20 @@ impl ButtonJobLists {
 }
 
 /// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
-/// views, the keys, then any command), with each job's (value, label).
+/// user's own ring menus, the views, the keys, then any command), with each job's (value, label).
 fn button_job_entries(app: &SolveApp, long: bool) -> ButtonJobList {
     use crate::space_mouse::{ButtonJob, ButtonKey};
     #[cfg(test)]
     BUTTON_JOB_LISTS_BUILT.with(|built| built.set(built.get() + 1));
+    let command = |id: &str| ButtonJob::Command(id.into());
+    let rings = app.preferences.own_radial_menus.iter().filter_map(|ring| crate::radial_context::command(ring.id)).map(command);
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
         [ButtonKey::Esc, ButtonKey::Shift, ButtonKey::Ctrl, ButtonKey::Alt, ButtonKey::Enter, ButtonKey::Delete, ButtonKey::Tab, ButtonKey::Space]
             .map(ButtonJob::Key);
-    let commands = solidcraft_engine::command_specs().into_iter().map(|spec| ButtonJob::Command(spec.id.into()));
+    let commands = solidcraft_engine::command_specs().into_iter().filter(|spec| own_ring(app, spec.id).is_none()).map(|spec| command(spec.id));
     let jobs: Vec<Option<ButtonJob>> =
-        [None, Some(ButtonJob::Settings)].into_iter().chain(views.into_iter().chain(keys).chain(commands).map(Some)).collect();
+        [None, Some(ButtonJob::Settings)].into_iter().chain(rings.chain(views).chain(keys).chain(commands).map(Some)).collect();
     let entries = jobs.iter().map(|job| (button_job_value(job.as_ref()), button_job_label(app, long, job.as_ref()))).collect();
     (jobs, distinct_job_labels(app, entries))
 }
@@ -4095,6 +4107,20 @@ fn calibrations_that_read<'de, D: serde::Deserializer<'de>>(
 fn devices_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<std::collections::BTreeSet<String>, D::Error> {
     let saved = Vec::<serde_json::Value>::deserialize(saved)?;
     Ok(saved.into_iter().filter_map(|device| device.as_str().map(str::to_owned)).collect())
+}
+
+/// The row under the buttons that opens the ring menus' editor at the first of the user's own.
+fn ring_menus_row(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        ui_kit::row(ui, "", |ui| {
+            let open = ui_kit::button(ui, tr!("radial.own_open"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:ring_menus", open.rect);
+            if open.clicked() {
+                app.menu.radial_editor = true;
+                app.menu.radial_editor_ring = app.preferences.own_radial_menus.first().map(|ring| ring.id);
+            }
+        });
+    });
 }
 
 /// The saved button jobs that still read. A job this version doesn't know (from a newer release)
@@ -7233,6 +7259,7 @@ mod tests {
         let p = &mut h.app.preferences;
         p.space_mouse_calibrations.insert("hid 046d:c62b".into(), calibration);
         p.space_mouse_buttons.insert("hid 046d:c62b".into(), [(1, crate::space_mouse::ButtonJob::Settings)].into());
+        p.own_radial_menus.push(crate::radial_context::Ring { id: 1, name: "Views".into(), tools: vec!["edit.undo".into()] });
         p.space_mouse_offered.insert("hid 046d:c62b".into());
         p.space_mouse_adopted.insert("smed 046d:c62b".into());
         p.space_mouse_offer_never = true;
@@ -7265,6 +7292,7 @@ mod tests {
         // Kept: the calibration (dead zone too), the buttons, the offered and adopted sets, never, enabled, the rest of the page.
         assert_eq!(p.space_mouse_calibrations, before.space_mouse_calibrations);
         assert_eq!(p.space_mouse_buttons, before.space_mouse_buttons);
+        assert_eq!(p.own_radial_menus, before.own_radial_menus);
         assert_eq!(p.space_mouse_offered, before.space_mouse_offered);
         assert_eq!(p.space_mouse_adopted, before.space_mouse_adopted);
         assert!(p.space_mouse_offer_never && !p.space_mouse_enabled);
@@ -8306,6 +8334,26 @@ mod tests {
         assert_eq!(jobs["hid 046d:c62b"], [(1, ButtonJob::Key(ButtonKey::Esc)), (3, ButtonJob::Settings)].into());
         assert_eq!(jobs["hid 256f:c63a"], [(4, ButtonJob::View("top".into()))].into());
         assert!(!jobs.contains_key("spacenavd"));
+    }
+
+    /// A ring menu this build can't read (a newer release's), or one with an id already taken, costs
+    /// that menu only; the others are saved and read back with their tools, known here or not.
+    #[test]
+    fn one_unreadable_ring_menu_keeps_the_others() {
+        let saved = serde_json::json!({ "own_radial_menus": [
+            { "id": 3, "name": "Views", "tools": ["view.perspective", "a tool of a newer version"] },
+            { "id": "four" }, 7, { "id": 3, "name": "Again" }, { "id": 5 },
+        ] });
+        let prefs: super::Prefs = serde_json::from_value(saved).expect("reads");
+        let ring = |id, name: &str, tools: &[&str]| crate::radial_context::Ring {
+            id,
+            name: name.into(),
+            tools: tools.iter().map(|tool| (*tool).into()).collect(),
+        };
+        assert_eq!(prefs.own_radial_menus, [ring(3, "Views", &["view.perspective", "a tool of a newer version"]), ring(5, "", &[])]);
+        let again: super::Prefs = serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(again.own_radial_menus, prefs.own_radial_menus);
+        assert!(serde_json::from_value::<super::Prefs>(serde_json::json!({})).unwrap().own_radial_menus.is_empty());
     }
 
     /// A calibration as saved: the same text loads and is usable on 32 and 64 bits, and one saved

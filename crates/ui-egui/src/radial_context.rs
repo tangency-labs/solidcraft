@@ -1,4 +1,5 @@
-//! Custom tool orders for the existing eight-slot context ring, independent of mouse gestures.
+//! Custom tool orders for the existing eight-slot context ring, independent of mouse gestures, and
+//! rings of the user's own, each opened by a command of its own ([`Ring`]).
 use crate::SolveApp;
 use crate::ui_kit::{self, BackingTooltipExt, Item};
 use serde::{Deserialize, Serialize};
@@ -22,16 +23,7 @@ impl Config {
         let Some(custom) = custom else {
             return if sketch { SKETCH } else { MODEL }.iter().map(|id| (*id).to_string()).collect();
         };
-        let mut tools = Vec::new();
-        for id in custom.iter().take(256) {
-            if tools.len() == MAX_TOOLS {
-                break;
-            }
-            if crate::mouse_gesture::label_of(id).is_some() && !tools.contains(id) {
-                tools.push(id.clone());
-            }
-        }
-        tools
+        known_tools(custom)
     }
 
     pub(crate) fn set_tools(&mut self, sketch: bool, tools: Vec<String>) {
@@ -44,6 +36,124 @@ impl Config {
     pub(crate) fn reset(&mut self, sketch: bool) {
         *if sketch { &mut self.sketch } else { &mut self.model } = None;
     }
+}
+
+/// The tools of a saved list that this version has, each once, as many as the ring holds.
+fn known_tools(saved: &[String]) -> Vec<String> {
+    let mut tools = Vec::new();
+    for id in saved.iter().take(256) {
+        if tools.len() == MAX_TOOLS {
+            break;
+        }
+        if crate::mouse_gesture::label_of(id).is_some() && !tools.contains(id) {
+            tools.push(id.clone());
+        }
+    }
+    tools
+}
+
+/// The commands that open the rings of the user's own, the first for the ring with id 1. There can
+/// be as many rings as there are commands: any key or button that starts a command opens one.
+const COMMANDS: [&str; 8] = [
+    "ui.radial_menu.1",
+    "ui.radial_menu.2",
+    "ui.radial_menu.3",
+    "ui.radial_menu.4",
+    "ui.radial_menu.5",
+    "ui.radial_menu.6",
+    "ui.radial_menu.7",
+    "ui.radial_menu.8",
+];
+/// How long a ring's name can be.
+const MAX_NAME: usize = 40;
+
+/// The command that opens the ring `id`.
+pub(crate) fn command(id: u32) -> Option<&'static str> {
+    COMMANDS.get(usize::try_from(id).ok()?.checked_sub(1)?).copied()
+}
+
+/// The id of the ring the command `command` opens, if it opens one.
+pub(crate) fn opened_by(command: &str) -> Option<u32> {
+    (1..).zip(COMMANDS).find_map(|(id, opens)| (opens == command).then_some(id))
+}
+
+/// A ring menu of the user's own (#40381), which its [`command`] opens at the pointer, whether the
+/// radial context menu is on or not.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ring {
+    /// The number of its command, so a new name keeps the keys and buttons given to that.
+    pub id: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
+impl Ring {
+    /// Its name, or "Menu 2" while it has none.
+    pub(crate) fn label(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() { tr!("radial.own_unnamed", number = &self.id.to_string()) } else { name.to_owned() }
+    }
+}
+
+pub(crate) fn ring(app: &SolveApp, id: u32) -> Option<&Ring> {
+    app.preferences.own_radial_menus.iter().find(|ring| ring.id == id)
+}
+
+/// The ring's tools as menu items, clockwise from the top.
+pub(crate) fn ring_items(app: &SolveApp, id: u32) -> Vec<Item> {
+    ring(app, id).map(|ring| known_tools(&ring.tools)).unwrap_or_default().iter().filter_map(|id| item(app, id)).collect()
+}
+
+/// The saved rings that read, each id once and with a command; anything else is dropped, not the
+/// whole list.
+pub(crate) fn rings_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<Vec<Ring>, D::Error> {
+    let mut rings: Vec<Ring> = Vec::new();
+    for ring in Vec::<serde_json::Value>::deserialize(saved)? {
+        if let Ok(ring) = serde_json::from_value::<Ring>(ring)
+            && command(ring.id).is_some()
+            && !rings.iter().any(|other| other.id == ring.id)
+        {
+            rings.push(ring);
+        }
+    }
+    Ok(rings)
+}
+
+/// Whether a key or a button is set to `command`.
+fn in_use(app: &SolveApp, command: &str) -> bool {
+    use crate::{pen_buttons::PenJob, space_mouse::ButtonJob};
+    let opens = |job: &ButtonJob| matches!(job, ButtonJob::Command(id) if id == command);
+    let prefs = &app.preferences;
+    app.keymap.custom.get(command).is_some_and(|keys| !keys.is_empty())
+        || prefs.space_mouse_buttons.values().chain(prefs.space_mouse_long_buttons.values()).flat_map(|jobs| jobs.values()).any(opens)
+        || prefs.pen_buttons.values().any(|job| matches!(job, PenJob::Run(job) if opens(job)))
+}
+
+/// A new, empty ring: its id, one whose command nothing is set to where there is one. None once
+/// every command has its ring.
+fn add_ring(app: &mut SolveApp) -> Option<u32> {
+    let free = |app: &SolveApp, id: &u32| ring(app, *id).is_none();
+    let ids = || (1..).zip(COMMANDS);
+    let unused = ids().find(|(id, command)| free(app, id) && !in_use(app, command));
+    let (id, _) = unused.or_else(|| ids().find(|(id, _)| free(app, id)))?;
+    app.preferences.own_radial_menus.push(Ring { id, ..Ring::default() });
+    Some(id)
+}
+
+/// Delete a ring, and take its command off the keys and buttons: the next ring may get that command.
+fn delete_ring(app: &mut SolveApp, id: u32) {
+    use crate::{pen_buttons::PenJob, space_mouse::ButtonJob};
+    let prefs = &mut app.preferences;
+    prefs.own_radial_menus.retain(|ring| ring.id != id);
+    let Some(command) = command(id) else { return };
+    let opens = |job: &ButtonJob| matches!(job, ButtonJob::Command(id) if id == command);
+    for jobs in prefs.space_mouse_buttons.values_mut().chain(prefs.space_mouse_long_buttons.values_mut()) {
+        jobs.retain(|_, job| !opens(job));
+    }
+    prefs.pen_buttons.retain(|_, job| !matches!(job, PenJob::Run(job) if opens(job)));
+    crate::keymap::reset(app, Some(command));
 }
 
 pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
@@ -84,33 +194,99 @@ pub(crate) fn show_editor(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let mut sketch = app.menu.radial_editor_sketch;
+    // The ring of the user's own that is edited, or none for the model's and the sketch's.
+    let mut own = app.menu.radial_editor_ring.filter(|id| ring(app, *id).is_some());
     let mut config = app.preferences.radial_tools.clone();
+    // The command whose key is to be recorded on the Keyboard Shortcuts page, which this window covers.
+    let mut key_for = None;
     let title = tr!(app, "radial.title").to_owned();
     let tokens = solidcraft_theme::Tokens::get();
     let closed = ui_kit::Window::new(egui::Id::unique("sc_radial_editor"), "settings", &title).cards(3.0).show_body(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr!(app, "radial.context"));
-            let mut selected = usize::from(sketch);
+            // With a ring of the user's own neither is selected.
+            let before = if own.is_some() { usize::MAX } else { usize::from(sketch) };
+            let mut selected = before;
             ui_kit::segmented(
                 ui,
                 &mut selected,
                 &[tr!(app, "radial.model"), tr!(app, "radial.sketch")],
                 ui_kit::Segments { intrinsic: true, targets: &["radial:context:model", "radial:context:sketch"], ..Default::default() },
             );
-            sketch = selected == 1;
+            if selected != before {
+                (sketch, own) = (selected == 1, None);
+            }
         });
-        ui.label(tr!(app, "radial.limit"));
-        let restore = ui_kit::button(ui, tr!(app, "radial.restore"), ui_kit::Button::Normal);
-        crate::scenario::publish_target("radial:restore", restore.rect);
-        if restore.clicked() {
-            config.reset(sketch);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr!(app, "radial.own"));
+            let rings: Vec<(u32, String)> = app.preferences.own_radial_menus.iter().map(|ring| (ring.id, ring.label())).collect();
+            for (id, label) in &rings {
+                let kind = if own == Some(*id) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                let response = ui_kit::button(ui, label, kind);
+                crate::scenario::publish_target(&format!("radial:own:{id}"), response.rect);
+                if response.clicked() {
+                    own = Some(*id);
+                }
+            }
+            let new = ui_kit::button(ui, tr!(app, "radial.own_new"), ui_kit::Button::Enabled(rings.len() < COMMANDS.len()));
+            crate::scenario::publish_target("radial:own:new", new.rect);
+            if new.clicked() {
+                own = add_ring(app).or(own);
+            }
+        });
+        if let Some(id) = own {
+            let opens = command(id).unwrap_or_default();
+            let label = solidcraft_engine::find_command(opens).map_or(opens, |spec| app.tr_command(spec.id, spec.label));
+            ui.label(tr!(app, "radial.own_hint", command = label));
+            ui.horizontal_wrapped(|ui| {
+                let change = ui_kit::button(ui, tr!(app, "ui.changeKeyboardShortcut"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("radial:own:key", change.rect);
+                if change.clicked() {
+                    key_for = Some(opens);
+                }
+                if let Some(key) = crate::keymap::display_for(app, opens) {
+                    ui.label(key);
+                }
+            });
+            let mut deleted = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr!(app, "radial.own_name"));
+                if let Some(ring) = app.preferences.own_radial_menus.iter_mut().find(|ring| ring.id == id) {
+                    let hint = Ring { id, ..Ring::default() }.label();
+                    ui.scope(|ui| {
+                        ui.set_max_width(tokens.space_24 * 9.0);
+                        if ui_kit::text_field(ui, &mut ring.name, &hint).1 {
+                            ring.name = ring.name.chars().take(MAX_NAME).collect();
+                        }
+                        crate::scenario::publish_target("radial:own:name", ui.min_rect());
+                    });
+                }
+                let delete = ui_kit::button(ui, tr!(app, "radial.own_delete"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("radial:own:delete", delete.rect);
+                deleted = delete.clicked();
+            });
+            if deleted {
+                delete_ring(app, id);
+                own = None;
+            }
+        } else {
+            ui.label(tr!(app, "radial.limit"));
+            let restore = ui_kit::button(ui, tr!(app, "radial.restore"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("radial:restore", restore.rect);
+            if restore.clicked() {
+                config.reset(sketch);
+            }
         }
         ui.separator();
+        let tools = |app: &SolveApp, config: &Config| match own {
+            Some(id) => ring(app, id).map(|ring| known_tools(&ring.tools)).unwrap_or_default(),
+            None => config.tools(sketch),
+        };
+        let mut list = tools(app, &config);
         ui.horizontal(|ui| {
             ui.label(tr!(app, "radial.tools"));
-            ui.label(format!("{}/{}", config.tools(sketch).len(), MAX_TOOLS));
+            ui.label(format!("{}/{}", list.len(), MAX_TOOLS));
         });
-        let mut list = config.tools(sketch);
         let mut changed = false;
         let mut remove = None;
         let mut swap = None;
@@ -208,10 +384,17 @@ pub(crate) fn show_editor(app: &mut SolveApp, ctx: &egui::Context) {
                     changed = true;
                 }
                 if changed {
-                    config.set_tools(sketch, list.clone());
+                    match own {
+                        Some(id) => {
+                            if let Some(ring) = app.preferences.own_radial_menus.iter_mut().find(|ring| ring.id == id) {
+                                ring.tools.clone_from(&list);
+                            }
+                        }
+                        None => config.set_tools(sketch, list.clone()),
+                    }
                 }
             });
-            let items: Vec<_> = config.tools(sketch).iter().filter_map(|id| item(app, id)).collect();
+            let items: Vec<_> = tools(app, &config).iter().filter_map(|id| item(app, id)).collect();
             let size = egui::Vec2::splat(ui_kit::RADIAL_RADIUS * 2.0 + tokens.space_8);
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             crate::scenario::publish_target("radial:preview", rect);
@@ -222,5 +405,9 @@ pub(crate) fn show_editor(app: &mut SolveApp, ctx: &egui::Context) {
     ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("sc_radial_editor")));
     app.preferences.radial_tools = config;
     app.menu.radial_editor_sketch = sketch;
-    app.menu.radial_editor = !closed;
+    app.menu.radial_editor_ring = own;
+    app.menu.radial_editor = !closed && key_for.is_none();
+    if let Some(command) = key_for {
+        crate::keymap::open_for(app, command);
+    }
 }

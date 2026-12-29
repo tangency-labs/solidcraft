@@ -45,6 +45,54 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.radial_menu.1",
+            reason: "opens the user's own radial menu, which is no tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.radial_menu.2",
+            reason: "opens the user's own radial menu, which is no tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.radial_menu.3",
+            reason: "opens the user's own radial menu, which is no tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.radial_menu.4",
+            reason: "opens the user's own radial menu, which is no tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.radial_menu.5",
+            reason: "opens the user's own radial menu, which is no tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.radial_menu.6",
+            reason: "opens the user's own radial menu, which is no tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.radial_menu.7",
+            reason: "opens the user's own radial menu, which is no tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "ui.radial_menu.8",
+            reason: "opens the user's own radial menu, which is no tool",
+        })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

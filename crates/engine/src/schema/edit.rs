@@ -70,6 +70,15 @@ pub struct DialogOkParams {}
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DialogOkResult {}
 
+/// `ui.radial_menu.1` to `.8` take nothing: each opens the user's own radial menu of its number.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RadialMenuParams {}
+
+/// Never produced: headless calls are refused, and the app opens its own menu.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RadialMenuResult {}
+
 /// `edit.repeat` takes no parameters: it starts the last tool with its defaults.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -2149,6 +2158,7 @@ mod tests {
         assert_keys(input_schema_for::<PaletteParams>(), &[]);
         assert_keys(input_schema_for::<ToggleVisibilityParams>(), &[]);
         assert_keys(input_schema_for::<DialogOkParams>(), &[]);
+        assert_keys(input_schema_for::<super::RadialMenuParams>(), &[]);
         assert_keys(input_schema_for::<UndoParams>(), &[]);
         assert_keys(input_schema_for::<RedoParams>(), &[]);
         assert_keys(input_schema_for::<CheckpointParams>(), &["held", "internal"]);

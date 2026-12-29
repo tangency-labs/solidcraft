@@ -216,6 +216,10 @@ pub enum Target {
     },
     /// The quick menu at the cursor: the commands that take the selection (#5501).
     Quick,
+    /// A ring menu of the user's own, opened by its command, `ui.radial_menu.1` and on (#40381).
+    Ring {
+        id: u32,
+    },
     /// The Parts Library header's Sort by button: the card orders (#23334).
     PartsLibrarySort,
     /// A projection (link) listed under its sketch.
@@ -344,6 +348,8 @@ pub struct MenuState {
     /// The radial tools editor is open; its menu can be edited without an active sketch.
     pub(crate) radial_editor: bool,
     pub(crate) radial_editor_sketch: bool,
+    /// Which ring of the user's own the editor shows, instead of the model's or the sketch's.
+    pub(crate) radial_editor_ring: Option<u32>,
     pub target: Target,
     /// The design the menu opened on ([`solidcraft_engine::Session::uid`]): its target's ids and
     /// names mean other things in another one (see [`close_if_another_design`]).
@@ -961,6 +967,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::WorkspaceOptions => crate::workspace::options_items(app),
         Target::AppBar { id } => crate::app_bar_custom::items(app, id.as_deref()),
         Target::Quick => crate::quick_menu::items(app),
+        Target::Ring { id } => crate::radial_context::ring_items(app, *id),
         Target::HistoryControls => crate::timeline::transport_items(app),
         Target::Timeline2dOptions => crate::timeline_2d::option_items(app),
         Target::PartsLibrarySort => crate::parts_library::sort_items(app),
@@ -4267,7 +4274,8 @@ pub(crate) fn open_while_placing_radial(app: &SolveApp) -> bool {
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
     app.menu.radial = target == Target::Viewport && app.preferences.navigation.radial_context_menu && !crate::mouse_gesture::active(app);
-    app.menu.wheel = None;
+    // A ring of the user's own is drawn as the pen wheel is, and picks as it does.
+    app.menu.wheel = matches!(target, Target::Ring { .. }).then(Default::default);
     app.menu.target = target;
     app.menu.session = app.session.uid;
     app.menu.opener = None;
@@ -4338,6 +4346,27 @@ pub fn open_for(app: &mut SolveApp, at: Pos2, target: Target) {
     open_target(app, at, target);
 }
 
+/// Open a ring of the user's own at the pointer, or in the middle of the view while the pointer is
+/// elsewhere. Without tools it says so instead.
+pub(crate) fn open_ring(app: &mut SolveApp, id: u32) {
+    if crate::radial_context::ring_items(app, id).is_empty() {
+        app.set_status(tr!(app, "radial.empty").to_owned(), false);
+        return;
+    }
+    if let Some(at) = app.viewport.mouse.or(app.viewport.rect.map(|rect| rect.center())) {
+        open_target(app, at, Target::Ring { id });
+    }
+}
+
+/// Close an open ring of the user's own: whether there was one.
+pub(crate) fn close_ring(app: &mut SolveApp) -> bool {
+    let open = app.viewport.context_menu.is_some() && matches!(app.menu.target, Target::Ring { .. });
+    if open {
+        close(app);
+    }
+    open
+}
+
 /// A button's menu: a click opens it, and a click on the same button while it is open closes it.
 pub fn toggle_for(app: &mut SolveApp, opener: Rect, at: Pos2, target: Target) {
     if open_from(app, opener, &target) {
@@ -4402,6 +4431,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::NamedViews
         | Target::ViewGizmo
         | Target::Quick => true,
+        Target::Ring { id } => crate::radial_context::ring(app, *id).is_some(),
         Target::Body { name } => crate::open_meshing::session_world(&app.session).body(name).is_some(),
         Target::Sketch { id } | Target::ReplaceSketchFile { sketch: id, .. } => {
             doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
@@ -5060,6 +5090,132 @@ mod tests {
         h.frames(2);
         assert!(!h.app.menu.radial_editor, "Cancel closes the child editor");
         assert_eq!(h.app.preferences.radial_tools, crate::radial_context::Config::default());
+    }
+
+    /// #40381: a ring menu made in the radial menus' editor opens by its command, from the key or
+    /// the 3D mouse button given to that, runs the tool picked in it, and closes on the next press.
+    #[test]
+    fn a_ring_menu_of_ones_own_opens_from_a_key_and_a_3d_mouse_button() {
+        use crate::space_mouse::{ButtonJob, ButtonSet, Buttons, buttons_hook, job_runs_now};
+        let device = "hid 046d:c62b";
+        let menu = |number: u32| ButtonJob::Command(format!("ui.radial_menu.{number}"));
+        fn press(h: &mut crate::scenario::Harness, device: &str) {
+            for down in [ButtonSet::EMPTY, ButtonSet::from_mask(0b10)] {
+                let seen = Buttons { device: Some(device.into()), down, ..Default::default() };
+                buttons_hook(&mut h.app, &h.ctx, seen, &mut egui::RawInput { focused: true, ..Default::default() });
+                h.frames(2);
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.call("ui.prefs", json!({"language":"en"}));
+        h.app.preferences.navigation.radial_context_menu = false;
+        h.app.space_mouse.device = Some(device.into());
+
+        // Two new menus, the second with a name and two tools.
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        h.app.menu.radial_editor = true;
+        h.settle();
+        for handle in ["radial:own:new", "radial:own:new", "radial:own:name"] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+        }
+        h.step(&json!({"text":"Checking"})).unwrap();
+        for _ in 0..2 {
+            h.step(&json!({"click":{"handle":"radial:add"}})).unwrap();
+        }
+        let rings = h.app.preferences.own_radial_menus.clone();
+        assert_eq!(rings.iter().map(|ring| (ring.id, ring.name.as_str(), ring.tools.len())).collect::<Vec<_>>(), [(1, "", 0), (2, "Checking", 2)]);
+        assert!(h.app.preferences.radial_tools == Default::default(), "the model's and the sketch's own menus stay");
+        h.call("ui.prefs", json!({"button":"ok"}));
+        h.frames(2);
+        h.app.preferences.own_radial_menus[1].tools = vec!["view.perspective".into(), "a tool of a newer version".into(), "edit.undo".into()];
+        assert_eq!(crate::prefs::button_job_label(&h.app, false, Some(&menu(2))), "Radial menu: Checking");
+        assert_eq!(items(&h.app, &Target::Ring { id: 2 }).iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["view.perspective", "edit.undo"]);
+
+        // The button opens it at the pointer; the wedge at the top runs its tool.
+        h.app.preferences.space_mouse_buttons.insert(device.into(), [(2, menu(2))].into());
+        h.step(&json!({"move":[700, 400]})).unwrap();
+        press(&mut h, device);
+        assert_eq!(h.app.menu.target, Target::Ring { id: 2 });
+        assert!(h.app.viewport.context_menu.is_some_and(|at| at.distance(pos2(700.0, 400.0)) < 1.0), "at the pointer");
+        assert!(describe(&h.app)["radial"].as_array().is_some_and(Vec::is_empty), "not the right-click ring");
+        let before = h.app.ui.perspective;
+        h.step(&json!({"click":[700, 340]})).unwrap();
+        assert_eq!(h.app.ui.perspective, !before, "the top tool ran");
+        assert!(h.app.viewport.context_menu.is_none());
+
+        // A second press closes it, and so does Esc; neither picks anything.
+        press(&mut h, device);
+        assert!(h.app.viewport.context_menu.is_some());
+        // A right-click that the mouse's driver sends for that press is held back, also long after the last one.
+        let click = |pressed| egui::Event::PointerButton {
+            pos: pos2(700.0, 400.0),
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        buttons_hook(&mut h.app, &h.ctx, Buttons { device: Some(device.into()), ..Default::default() }, &mut egui::RawInput::default());
+        let seen = Buttons { device: Some(device.into()), down: ButtonSet::from_mask(0b10), ..Default::default() };
+        let time = Some(h.ctx.input(|i| i.time) + 1.0);
+        let mut raw = egui::RawInput { focused: true, time, events: vec![click(true), click(false)], ..Default::default() };
+        buttons_hook(&mut h.app, &h.ctx, seen, &mut raw);
+        assert_eq!(raw.events, [], "the closing press sends no click on");
+        assert!(h.app.viewport.context_menu.is_none(), "the next press closes it");
+        h.frames(2);
+        press(&mut h, device);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.viewport.context_menu.is_none());
+        assert_eq!(h.app.ui.perspective, !before);
+
+        // The command search and a script's `ui.start` open it too, and a key: again closes it, and
+        // held down it stays open. What is under way stays.
+        h.app.start("ui.radial_menu.2");
+        assert_eq!((h.app.viewport.context_menu.is_some(), &h.app.menu.target), (true, &Target::Ring { id: 2 }));
+        h.frames(2);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        crate::keymap::bind(&mut h.app, "ui.radial_menu.2", "F9", false).unwrap();
+        h.app.start("solid.box");
+        h.frames(2);
+        h.step(&json!({"move":[700, 400]})).unwrap();
+        for open in [true, false, true] {
+            h.step(&json!({"key":"F9"})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.viewport.context_menu.is_some(), open);
+            assert!(h.app.dialog.is_some(), "the Box dialog stays open");
+        }
+        crate::keymap::press(&mut h.app, "F9", true);
+        assert!(h.app.viewport.context_menu.is_some(), "a held key's repeats do nothing");
+        h.step(&json!({"click":[700, 340]})).unwrap();
+        assert_eq!(h.app.ui.perspective, before, "the top tool ran");
+        h.app.dialog = None;
+
+        // Without tools it only says so. Deleted, the button does nothing, and the editor has taken it off it.
+        assert!(job_runs_now(&h.app, &menu(2)) && !job_runs_now(&h.app, &menu(1)));
+        h.app.preferences.space_mouse_buttons.insert(device.into(), [(2, menu(1)), (3, menu(2))].into());
+        press(&mut h, device);
+        assert!(h.app.viewport.context_menu.is_none());
+        assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some("No tools selected"));
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        h.app.menu.radial_editor = true;
+        h.settle();
+        for handle in ["radial:own:1", "radial:own:delete"] {
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+        }
+        assert_eq!(h.app.preferences.own_radial_menus.iter().map(|ring| ring.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(h.app.preferences.space_mouse_buttons[device], [(3, menu(2))].into());
+        // The key goes with its menu, and the editor's button records another.
+        h.step(&json!({"click":{"handle":"radial:own:2"}})).unwrap();
+        h.step(&json!({"click":{"handle":"radial:own:key"}})).unwrap();
+        assert!(crate::keymap::capturing(&h.app) && !h.app.menu.radial_editor);
+        crate::keymap::stop_capture(&mut h.app);
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        h.app.menu.radial_editor = true;
+        h.app.menu.radial_editor_ring = Some(2);
+        h.settle();
+        h.step(&json!({"click":{"handle":"radial:own:delete"}})).unwrap();
+        assert_eq!(crate::keymap::effective(&h.app, "ui.radial_menu.2"), None);
+        assert!(h.app.preferences.own_radial_menus.is_empty() && h.app.preferences.space_mouse_buttons[device].is_empty());
     }
 
     #[test]

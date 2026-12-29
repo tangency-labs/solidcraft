@@ -416,14 +416,18 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
     }
     let keyboard = app.space_mouse.keyboard;
     let mut held = egui::Modifiers::NONE;
-    let device = seen.device.clone().filter(|_| buttons_active(app, ctx, focused));
+    // Any button closes the ring one opened, as Esc and a click beside it do; it does nothing else.
+    let any_pressed = !(pressed | long_pressed).is_empty();
+    let closed_ring = any_pressed && focused && app.preferences.space_mouse_enabled && crate::context_menu::close_ring(app);
+    let device = seen.device.clone().filter(|_| !closed_ring && buttons_active(app, ctx, focused));
     let jobs = device.as_ref().map(|device| button_jobs(app, device)).unwrap_or_default();
     let long_jobs = device.as_ref().map(|device| button_long_jobs(app, device)).unwrap_or_default();
     let before = std::mem::replace(&mut app.space_mouse.held, egui::Modifiers::NONE);
     // Each button with a job for either kind of press: its short job, and its long job (the short
     // one when it has none of its own).
     let numbers: std::collections::BTreeSet<u8> = jobs.keys().chain(long_jobs.keys()).copied().collect();
-    let mut non_modifier_active = false;
+    // A press that closes a ring does no job, but a click the driver sends for it is held back too.
+    let mut non_modifier_active = closed_ring;
     for number in numbers {
         let short = jobs.get(&number);
         let long = long_jobs.get(&number).or(short);
@@ -509,7 +513,8 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
         }
         ButtonJob::Key(_) => {}
         ButtonJob::Command(id) => {
-            if job_runs_now(app, job) {
+            // A menu without tools says so.
+            if job_runs_now(app, job) || crate::radial_context::opened_by(id).is_some() {
                 app.start(id);
             }
         }
@@ -527,9 +532,11 @@ pub fn job_runs_now(app: &SolveApp, job: &ButtonJob) -> bool {
 }
 
 /// Whether `command` would start now: the engine allows it in the current state, the check that
-/// decides whether the toolbar shows it enabled ([`solidcraft_engine::CommandSpec::allowed`]).
+/// decides whether the toolbar shows it enabled ([`solidcraft_engine::CommandSpec::allowed`]). A
+/// radial menu of the user's own opens only when it has tools.
 fn command_runs_now(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> bool {
     command.allowed(&app.session).is_ok()
+        && crate::radial_context::opened_by(command.id).is_none_or(|menu| !crate::radial_context::ring_items(app, menu).is_empty())
 }
 
 /// The commands of `watched` that would not start now, in the order given: one SolidCraft does not
