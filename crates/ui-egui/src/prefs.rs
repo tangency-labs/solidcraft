@@ -8399,7 +8399,7 @@ mod tests {
             many.borrow_mut().push(folder_many.borrow().clone());
             Box::pin(async { Vec::new() })
         }));
-        let mut ask = |h: &mut crate::scenario::Harness| {
+        let ask = |h: &mut crate::scenario::Harness| {
             for command in ["component.insert_design", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "doc.open"] {
                 h.app.start(command);
                 h.frames(2);
