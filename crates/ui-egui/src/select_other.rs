@@ -599,7 +599,7 @@ fn order(app: &SolveApp, proj: &Proj, pos: Pos2, found: Vec<(Hit, Sel)>, sketchi
 }
 
 /// The body a hit lies on (the origin point, a vertex of no body, has none).
-fn body_of(h: &Hit) -> Option<&str> {
+pub(crate) fn body_of(h: &Hit) -> Option<&str> {
     match h {
         Hit::Vertex { body, .. } | Hit::Edge { body, .. } | Hit::Face { body, .. } if !body.is_empty() => Some(body),
         Hit::CutFace { body, .. } | Hit::CutEdge { body, .. } | Hit::CutVertex { body, .. } => Some(body),
@@ -996,7 +996,7 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
     let (rows, total) = rows_capped(app, proj, at, app.preferences.select_other_hidden);
     close(app);
     if rows.is_empty() {
-        app.set_status("Nothing to select here", false);
+        app.set_status(tr!(app, "select_other.nothing"), false);
         return false;
     }
     app.viewport.select_other.popup = Some(Popup {
