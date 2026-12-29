@@ -1859,6 +1859,22 @@ impl Body {
         }
     }
 
+    /// A box `[[u0, u1], [v0, v1]]` that holds the whole of face `face` (canonical index) on the
+    /// parameters of its surface as [`Body::face_exact`] gives it (`form` where there is one,
+    /// else `surface`). It may be larger than the face, or fit it tightly; solidcore's own is the
+    /// record's `domain`. [`crate::face_parameter_span`] works out the tight one. `None` past the
+    /// body's faces. A body another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::face_domain`]) and reads its record (counted here)
+    /// only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_domain(&self, face: usize) -> Option<[[f64; 2]; 2]> {
+        match self.held_item_answer("face domain", face, crate::topology::Numbering::face_id, |b, id| b.face_domain(id)) {
+            Err(()) => None,
+            Ok(Some(domain)) => Some(domain),
+            Ok(None) => self.record().faces.get(face).map(|f| f.domain),
+        }
+    }
+
     /// Which way face `face` (canonical index) faces: `true` when its normal out of the
     /// material is the normal of its surface ([`Body::face_exact`]'s `surface`), `false` when
     /// the reverse. `None` past the body's faces, or when the side cannot be read. A body
