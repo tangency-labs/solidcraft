@@ -654,15 +654,15 @@ pub(super) fn still_named(doc: &Document, id: u64) -> bool {
         || ["origin_feature", "feature"].iter().any(|key| after(&format!("\"{key}\":{id}"), |c| !c.is_ascii_digit()))
 }
 
-/// [`Session::leave_out_doubled`] for a design linked into another one, just opened from its file's `bytes`:
-/// the assembly gets the body once, as the design has it when it is opened itself. The file is not
-/// changed. Returns what to say.
-pub(super) fn settle_linked(part: &mut Session, bytes: &[u8]) -> Vec<String> {
+/// [`Session::leave_out_doubled`] for a design linked into another one, just opened, whose file holds
+/// `stale`: the assembly gets the body once, as the design has it when it is opened itself. The file is
+/// not changed. Returns what to say.
+pub(super) fn settle_linked(part: &mut Session, stale: &solidcraft_io::StaleModel<'_>) -> Vec<String> {
     if !find_kept(&part.doc, true).iter().any(|k| rebuilt_not_removed(&part.doc, k)) {
         return Vec::new();
     }
-    let saved = solidcraft_io::read_stale_model(bytes).filter(|model| !model.is_unchecked());
-    saved.map(|saved| part.leave_out_doubled(&saved)).unwrap_or_default()
+    let saved = stale.get().filter(|model| !model.is_unchecked());
+    saved.map(|saved| part.leave_out_doubled(saved)).unwrap_or_default()
 }
 
 /// Whether two bodies have as many faces and edges and the same volume, wherever they are.

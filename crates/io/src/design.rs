@@ -1840,6 +1840,31 @@ pub fn read_stale_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
     DesignContainerReader::new(Cursor::new(bytes)).ok()?.stale_geometry()
 }
 
+/// The model of [`read_stale_model`], read from the design's bytes when it is first asked for and
+/// only then: decoding its bodies can take longer than the rest of an open, and more than one step
+/// of it asks.
+pub struct StaleModel<'a> {
+    bytes: &'a [u8],
+    read: std::cell::OnceCell<Option<solidcraft_doc::SavedModel>>,
+}
+
+impl<'a> StaleModel<'a> {
+    pub fn of(bytes: &'a [u8]) -> Self {
+        Self { bytes, read: std::cell::OnceCell::new() }
+    }
+
+    /// `None` as [`read_stale_model`] says it.
+    pub fn get(&self) -> Option<&solidcraft_doc::SavedModel> {
+        self.read.get_or_init(|| read_stale_model(self.bytes)).as_ref()
+    }
+
+    /// [`Self::get`], for a caller that keeps it.
+    pub fn take(self) -> Option<solidcraft_doc::SavedModel> {
+        self.get();
+        self.read.into_inner().flatten()
+    }
+}
+
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
 /// whether it is signed, its provenance records and, when asked, the signature check, all from
 /// one reading of the file.

@@ -1743,3 +1743,19 @@ fn run_prints_the_warning_a_parameter_change_gives_a_feature() {
         assert!(stderr.contains("`l1` and `l4` cross"), "{extra:?}: {stderr}");
     }
 }
+
+/// APP-164: a design an older build saved is rebuilt, its pieces and rounds named from the bodies that
+/// build saved, and the two compared. Those bodies are decoded once for all of it: decoding is what such
+/// an open can spend most of its time on.
+#[cfg(feature = "profile")]
+#[test]
+fn the_bodies_an_older_build_saved_are_decoded_once() {
+    let dir = Scratch::new();
+    let design = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/engine/src/tests/fixtures/sheet-lone-flange-inside-corner-0.69.1.sc");
+    // Its model holds two bodies, the plate before and after its flange.
+    let out = cli().args(["eval", design, "--quiet", "--allow-errors", "--profile-out"]).arg(dir.0.join("trace.json")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let trace: Value = serde_json::from_slice(&std::fs::read(dir.0.join("trace.json")).unwrap()).unwrap();
+    let decoded = trace["traceEvents"].as_array().unwrap().iter().filter(|e| e["ph"] == "X" && e["name"] == "decode_native_body").count();
+    assert_eq!(decoded, 2, "each of the two saved bodies once");
+}

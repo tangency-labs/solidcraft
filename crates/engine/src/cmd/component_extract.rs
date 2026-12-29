@@ -2314,7 +2314,9 @@ fn open_linked(
     let bytes = super::read_linked_file(&file, s.design_path(), false).map_err(|p| p.reason)?;
     let (doc, saved) = super::parse_design_bytes(&super::Source::File(file.clone()), &bytes).map_err(|e| e.to_string())?;
     let mut part = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), s.validation());
-    out.notices.extend(super::super::kept_body::settle_linked(&mut part, &bytes).into_iter().map(|note| format!("{shown}: {note}")));
+    out.notices.extend(
+        super::super::kept_body::settle_linked(&mut part, &solidcraft_io::StaleModel::of(&bytes)).into_iter().map(|note| format!("{shown}: {note}")),
+    );
     if !part.doc.configs.is_empty() {
         *table_in = Some(shown.clone());
     }

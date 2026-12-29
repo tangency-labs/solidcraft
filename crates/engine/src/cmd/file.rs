@@ -4503,6 +4503,18 @@ impl Session {
         validation: solidcraft_kernel::Validation,
         reuse: bool,
     ) -> solidcraft_io::Result<(Self, Vec<String>)> {
+        Self::opened_container_with(bytes, path, validation, reuse, &solidcraft_io::StaleModel::of(bytes))
+    }
+
+    /// [`Self::opened_container_at`] for a caller that asks for the model an older build saved in
+    /// `bytes` too: `stale`, read once for both.
+    pub fn opened_container_with(
+        bytes: &[u8],
+        path: &str,
+        validation: solidcraft_kernel::Validation,
+        reuse: bool,
+        stale: &solidcraft_io::StaleModel<'_>,
+    ) -> solidcraft_io::Result<(Self, Vec<String>)> {
         let reuse = reuse && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none();
         let (mut doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
         let mut warnings: Vec<String> = super::design_link::component_link_open_warning(&doc, path)
@@ -4524,13 +4536,12 @@ impl Session {
         if opened.doc.pieces_named_before || opened.doc.rounds_named_before {
             // Only the names of its pieces and of its rounds' faces are taken from an older build's
             // model (#37253, #36528).
-            let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
-            warnings.extend(super::piece_names::settle_pieces(&mut opened, stale.as_ref()));
+            warnings.extend(super::piece_names::settle_pieces(&mut opened, stale.get()));
         }
         // With a model of the older build in the file, the caller compares the two
         // ([`Session::rebuilt_differently`]), but not one saved while its checks ran.
         let moved = super::open_saved_model::stored_sketches_differing(&opened);
-        if !moved.is_empty() && solidcraft_io::read_stale_model(bytes).is_none_or(|model| model.is_unchecked()) {
+        if !moved.is_empty() && stale.get().is_none_or(|model| model.is_unchecked()) {
             warnings.extend(moved);
         }
         Ok((opened, warnings))

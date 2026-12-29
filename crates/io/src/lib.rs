@@ -49,6 +49,7 @@ pub use design::SAVED_MODEL_LEVEL;
 pub use design::SAVED_MODEL_LEVELS;
 pub use design::SignatureSource;
 pub use design::Signer;
+pub use design::StaleModel;
 pub use design::THUMBNAIL_SIZE;
 pub use design::UnreadStale;
 pub use design::design_content_sha256;

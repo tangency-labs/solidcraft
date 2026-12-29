@@ -817,8 +817,9 @@ fn read_input(
     if solidcraft_engine::io::is_design_container(&bytes) {
         // Only this command's profiling request disables reuse. A kernel case running
         // beside it can also switch on the process-wide profiler.
+        let stale = solidcraft_engine::io::StaleModel::of(&bytes);
         let (mut session, warnings) =
-            Session::opened_container_at(&bytes, path, validation, !profiling::asked()).map_err(|e| format!("{path}: {e}"))?;
+            Session::opened_container_with(&bytes, path, validation, !profiling::asked(), &stale).map_err(|e| format!("{path}: {e}"))?;
         for warning in warnings {
             warn(&warning);
         }
@@ -826,7 +827,7 @@ fn read_input(
         // was read from the file, on the command line as in the window (#30605).
         session.disk = solidcraft_engine::io::design_lock::stamp(path);
         session.param_check = check;
-        return Ok((session, solidcraft_engine::io::read_stale_model(&bytes)));
+        return Ok((session, stale.take()));
     }
     if says_design(&bytes).map_err(|e| format!("{path}: {e}"))? {
         s.set_answers_import_checks(false);

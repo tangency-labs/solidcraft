@@ -3266,14 +3266,14 @@ fn evaluate_parsed_design(
         return Err(EngineError::Other(SETTLE_NESTED_CHANGED.into()));
     }
     // The pieces a join of an older design split a body into, named as that design has them.
+    let stale = solidcraft_io::StaleModel::of(bytes);
     let mut to_check = Vec::new();
     if part.doc.has_names_to_settle() {
-        let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
-        to_check = super::piece_names::settle(&mut part, stale.as_ref());
+        to_check = super::piece_names::settle(&mut part, stale.get());
         // A body kept as one is linked as the design had it: there is nothing to check here.
         to_check.retain(|note| !note.contains(super::KEPT_AS_ONE));
     }
-    to_check.extend(super::kept_body::settle_linked(&mut part, bytes));
+    to_check.extend(super::kept_body::settle_linked(&mut part, &stale));
     // What to check is said at each read, so an evaluation that says it is not kept.
     if fresh
         && to_check.is_empty()
