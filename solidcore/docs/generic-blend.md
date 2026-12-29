@@ -1157,7 +1157,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   certifies no setback, or only one that does not fit on its edges, or no setback keeps the
   springs on, the refusal carries the corner's vertex and the test that failed, and names no
   size (`BlendRefusal::SetbackUncertified`); where a far corner's cut of a rail held the
-  growth, it names that reach instead (`BlendRefusal::SetbackUncertifiedWithinRails`). No uncertified fill is ever returned.
+  growth, it names that reach instead (`BlendRefusal::SetbackUncertifiedWithinRails`). Where
+  a rail's reach held the growth and a spring curve or a corner's piece did too, the refusal is
+  the one that the spring or the piece gives (the fill's cause where no spring curve can be
+  made), and names no size. No uncertified fill is ever returned.
 
   **Mixed convexity** (convex and concave edges at one vertex, every edge rounded with the
   curvature section between planes): the same 2n-sided hole and the same order-2 fill, with a
@@ -1271,6 +1274,10 @@ bounding planes (at a crossing it lies in one: the ball touches the face too); a
 not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`
 `a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
+A face may have several sharp edges the ball can lie on: beside a slot, the slot's near side, its end and
+its far side. The first in the face's edge order is taken whose contact no other of them lies before, in
+the round's own sections (`reaches_over_an_edge`); where one does for every edge, the first. Test: `blend.rs`
+`a_foot_round_beside_a_slot_ends_on_the_slots_near_side`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
 straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along
@@ -1286,6 +1293,10 @@ was, but on a flat ledge about a coaxial wall: a post's foot round too large for
 the ledge's sharp rim and is refused naming the size the post's top allows. Tests:
 `a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim`,
 `a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_allows`.
+Nor does it hold where the sharp edge has a vertex of the round's own edge: the face between the two
+runs out to nothing there, as a plate's slope does where its top meets a bar's round top. There too
+the margin is the tangency tolerance (#43614). Test:
+`a_foot_round_on_a_slope_that_thins_out_stays_on_the_slope`.
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.

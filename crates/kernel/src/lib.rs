@@ -133,14 +133,15 @@ pub use stub::validation::{
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, draft_corners,
-    extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, cut_to_next,
+    draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space,
     half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped,
     loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
     loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
-    mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_region, planar_regions_boolean_with_history,
-    reduce_mesh, repair, replace_matched_face, ruled_surface_noted, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts,
-    stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_sheet_keep, untrim, wall_to_next,
+    mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_path, patch_region,
+    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_noted, sew_touching_traced,
+    split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane,
+    trim_sheet_keep, untrim, wall_to_next,
 };
 
 pub mod affine;
@@ -153,7 +154,7 @@ mod blends;
 pub use blends::{
     chamfer_vertices, fillet_chord, fillet_chord_removing, fillet_g2, fillet_g2_corners, fillet_g2_corners_removing,
     fillet_g2_with_g2_corners_removing, fillet_hold_line, fillet_radii, fillet_tapered, fillet_two_distances, fillet_variable,
-    fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+    fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain, fillet_variable_spline_chains,
 };
 #[cfg(feature = "solidcore")]
 mod closest;
@@ -295,7 +296,7 @@ pub use solidcraft_kernel_api::{
     FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
 };
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
-pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{PATH_JOIN, PointPath, PointPiece};
 /// What an import made of the file's parts, over this build's check of them.
@@ -353,6 +354,28 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     {
         let _ = as_before;
         ChamfersAsBeforeScope
+    }
+}
+
+/// What [`no_other_run_ons`] holds, until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type NoOtherRunOnsScope = solidcraft_kernel_solidcore::NoOtherRunOnsScope;
+/// What [`no_other_run_ons`] holds (the stub build makes no round).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct NoOtherRunOnsScope;
+
+/// Every variable round this thread makes until the returned scope is dropped is refused where
+/// only one of the shorter ways past the ends of a nearly closed rim would build it (#29650).
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn no_other_run_ons() -> NoOtherRunOnsScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::no_other_run_ons()
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        NoOtherRunOnsScope
     }
 }
 
@@ -524,9 +547,9 @@ pub use measure::{
     measure_many, measure_mass, measure_mass_many, normals_past, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
-    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face,
+    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, FlatHoleSupport, PieceSides, comb_edge_near, cone_face,
     cylinder_between_rims, cylinder_end_at, cylinder_face, cylinder_face_at, edge_beside, edge_circle, edge_closest_point, edge_distance,
-    edge_middle, edge_middle_offset, end_opening, exact_cylinder_face, face_edge_indices, material_in_ring, split_piece_sides,
+    edge_middle, edge_middle_offset, end_opening, exact_cylinder_face, face_edge_indices, flat_hole_support, material_in_ring, split_piece_sides,
 };
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;
@@ -570,6 +593,10 @@ pub fn which(op: OpKind) -> Which {
     #[cfg(not(feature = "solidcore"))]
     return Which::Stub;
 }
+
+#[cfg(test)]
+#[cfg(feature = "backend-loopback")]
+mod handover_tests;
 
 #[cfg(all(test, feature = "solidcore"))]
 mod tests {
