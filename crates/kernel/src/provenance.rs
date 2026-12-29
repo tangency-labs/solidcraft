@@ -2,7 +2,6 @@
 
 use solidcraft_geom::prelude::*;
 
-use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_values::{Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::Result;

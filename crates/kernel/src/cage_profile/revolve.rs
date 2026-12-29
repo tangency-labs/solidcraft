@@ -26,15 +26,57 @@
 //! spacing grows from one to the next lead on to the stations the profile has anyway. How
 //! short and how fast is the caller's choice ([`TipCells`]), which goes with the tolerance it
 //! finishes the cage to.
+use crate::build::rotate_about;
+
 use super::{Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, REACH, Refused, Section, enclosed, joined, length, limit, meets_itself, stack};
 use solidcraft_math::det;
-use solidcraft_math::path::rotate_about;
-use solidcraft_math::polyline::Measured;
 use solidcraft_math::prelude::*;
 use solidcraft_math::vec_geom::line_point_distance;
 use solidcraft_values::Vec3;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
+
+/// A polyline with the arc length of each of its points from the first, measured once to find any
+/// number of points along it (main's `cad_geom::polyline::Measured`).
+struct Measured<'a> {
+    points: &'a [Vec3],
+    /// How far along the polyline each point lies.
+    marks: Vec<f64>,
+}
+
+/// The polyline's pieces, each from one point to the next.
+fn pieces(line: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+    line.iter().copied().zip(line.iter().skip(1).copied())
+}
+
+impl<'a> Measured<'a> {
+    fn new(points: &'a [Vec3]) -> Self {
+        let mut walked = 0.0;
+        let further = pieces(points).map(|(a, b)| {
+            walked += (b - a).len();
+            walked
+        });
+        let first = points.first().map(|_| 0.0);
+        Self { marks: first.into_iter().chain(further).collect(), points }
+    }
+
+    /// The point at the arc length `length` from the first point: an end beyond either of them.
+    /// `None` without points.
+    fn along(&self, length: f64) -> Option<Vec3> {
+        // The first piece that ends no sooner, and from there the first that has length.
+        let ends = self.marks.get(1..).unwrap_or_default();
+        let reached = ends.partition_point(|end| *end < length);
+        let rest = pieces(self.points).zip(&self.marks).skip(reached);
+        for ((from, to), start) in rest {
+            let long = (to - from).len();
+            if long > 0.0 {
+                let share = ((length - start) / long).max(0.0);
+                return Some(from + (to - from) * share);
+            }
+        }
+        self.points.last().copied()
+    }
+}
 
 /// The most segments around the axis.
 pub const MAX_AROUND: usize = 256;

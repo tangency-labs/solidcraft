@@ -6,8 +6,8 @@
 //! the thickness along the frame's z. A panel square to it, or a bend whose axis runs along its
 //! z, passes through that slab in one constant section.
 
+use solidcraft_math::Loop2Geom;
 use solidcraft_math::det;
-use solidcraft_math::profile::Loop2Geom;
 use solidcraft_math::rigid::Rigid3;
 use solidcraft_math::vec_geom::{Vec2Geom, Vec3Geom};
 use solidcraft_values::{Loop2, Region2, Seg2, Vec2, Vec3};
@@ -249,7 +249,7 @@ pub fn bend_line(origin: Vec2, dir: Vec2, way: Vec2, depth: f64, length: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::profile::Seg2Geom;
+    use solidcraft_math::Seg2Geom;
 
     fn area(r: &Region2) -> f64 {
         r.outer.segs.iter().map(Seg2Geom::area_term).sum::<f64>()

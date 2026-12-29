@@ -669,10 +669,12 @@ fn meets_itself(source: &[Vec3], closed: bool, normal: Vec3, tolerance: f64) -> 
         (false, sides) => sides.saturating_sub(1),
     };
     let next = around.iter().cycle().skip(1);
-    if around.iter().zip(next).take(corners_between).any(|(&(a, b), &(_, c))| {
-        solidcraft_math::profile::segment_distance(c, c, a, b) <= JOIN_TOLERANCE
-            || solidcraft_math::profile::segment_distance(a, a, b, c) <= JOIN_TOLERANCE
-    }) {
+    if around
+        .iter()
+        .zip(next)
+        .take(corners_between)
+        .any(|(&(a, b), &(_, c))| segment_distance(c, c, a, b) <= JOIN_TOLERANCE || segment_distance(a, a, b, c) <= JOIN_TOLERANCE)
+    {
         return Ok(true);
     }
     let mut sides: Vec<(usize, Vec2, Vec2)> = (0..count).zip(&around).map(|(index, &(a, b))| (index, a, b)).collect();
