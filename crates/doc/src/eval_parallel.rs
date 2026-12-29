@@ -116,7 +116,14 @@ pub(super) fn available_cores() -> usize {
 
 /// Exact [`EvalKey::reads`] cache key for a non-empty [`FeatureKind::Import`] feature whose model
 /// before it gives `depth` ([`depth_digest`]: not 0 past the naming depth limit).
-fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, shared_ctx: u64, digests: &ImportDigests, depth: u64) -> u64 {
+pub(super) fn import_reads_key(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    shared_ctx: u64,
+    digests: &ImportDigests,
+    depth: u64,
+) -> u64 {
     let local = fingerprint(doc, 0, f, vals, false, digests) ^ depth;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "import-reads".hash(&mut h);

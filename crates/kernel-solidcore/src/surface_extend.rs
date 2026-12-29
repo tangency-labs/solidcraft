@@ -174,9 +174,73 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &ExtendOpti
     Ok((out, Some(grown)))
 }
 
+/// [`extend_picked`], and where it refuses a natural or curvature extension of a rim that runs
+/// all the way round a face, stored in several pieces, the extension of the rim as one edge
+/// ([`whole_rims`]).
+///
+/// Such an extension moves the edge within its surface and carries the edges beside it on to meet
+/// it. A tube cut at a slant has none there: its rim is one ellipse, in two pieces only because
+/// the ellipse's own start lies away from the tube's seam, and a piece carried on along itself
+/// never meets the other. Tried only after a refusal, so what was built stays as it was. A tangent
+/// or law extension builds a strip off the pieces picked and needs no whole rim.
+fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Vec<ExtendNote>) -> Result<(Body, Vec<usize>)> {
+    let refused = match extend_picked(body, at, opts, notes) {
+        Err(e)
+            if matches!(opts.mode, ExtendMode::Natural | ExtendMode::Curvature)
+                && matches!(opts.limit, ExtendLimit::Distance(_) | ExtendLimit::UpTo(_) | ExtendLimit::UpToBody(_))
+                && !halts(&e) =>
+        {
+            e
+        }
+        out => return out,
+    };
+    let Some(whole) = whole_rims(body, at)? else { return Err(refused) };
+    notes.clear();
+    let (out, faces) = extend_picked(&whole, at, opts, notes)?;
+    Ok((crate::record::after(out, &whole, &crate::record::counts(&[body])), faces))
+}
+
+/// `body` with every picked rim that runs all the way round its face, from a seam back to it, in
+/// several pieces of one curve joined into one edge, its history over `[body]`. `None` where
+/// there is no such rim, or its pieces are not one curve (a corner between two of them).
+fn whole_rims(body: &Body, at: &[Vec3]) -> Result<Option<Body>> {
+    let r = crate::native::shared_brep_record(body)?;
+    let Ok(picked) = off_seams(&r, body.size(), at).and_then(|at| picked_edges(&r, body.size(), &at)) else { return Ok(None) };
+    let mut joints: BTreeSet<usize> = BTreeSet::new();
+    for (e, f) in picked {
+        joints.extend(joints_round_a_rim(&r, f, e)?);
+    }
+    if joints.is_empty() || joints.len() > solidcore_ops::stitch::MAX_JOINS {
+        return Ok(None);
+    }
+    let joined = crate::guard("Extend", || joined_in(body, &joints.into_iter().collect::<Vec<_>>()))?;
+    let Ok((record, edit)) = joined else { return Ok(None) };
+    crate::record::body_from_ops_edit(record, edit, &BTreeSet::new(), body).map(Some)
+}
+
+/// The vertices between the pieces of the rim edge `e` of face `f` is on, where the rim runs from
+/// a seam of the face all the way round and back to that seam; none for any other edge.
+fn joints_round_a_rim(r: &brep::Brep, f: usize, e: usize) -> Result<Vec<usize>> {
+    let (edges, i) = in_outer_loop(r, f, e)?;
+    // The loop from the picked edge on, once round.
+    let round: Vec<&brep::OrientedEdge> = edges.iter().cycle().skip(i).take(edges.len()).collect();
+    let on_rim = |u: &&brep::OrientedEdge| r.edges.get(u.edge as usize).is_some_and(on_an_outline);
+    let after = round.iter().take_while(|u| on_rim(u)).count();
+    let before = round.iter().rev().take_while(|u| on_rim(u)).count();
+    let ends_on = |u: Option<&&brep::OrientedEdge>| u.map(|u| u.edge);
+    // No seam at all, or two different edges bounding the rim: it does not run round to itself.
+    if after == round.len() || ends_on(round.get(after)) != ends_on(round.iter().rev().nth(before)) {
+        return Ok(Vec::new());
+    }
+    // Every piece but the last, in the rim's own order, ends at a joint.
+    let pieces = round.iter().skip(round.len() - before).chain(round.iter().take(after));
+    let count = (before + after).saturating_sub(1);
+    pieces.take(count).map(|u| ends(r, u).map(|[_, to]| to as usize)).collect()
+}
+
 /// [`extend_surface`], and the faces of the target body whose surfaces, extended, cut the
 /// extension (up to a whole body smaller than the extension, [`past_the_body`]; none otherwise).
-fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Vec<ExtendNote>) -> Result<(Body, Vec<usize>)> {
+fn extend_picked(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Vec<ExtendNote>) -> Result<(Body, Vec<usize>)> {
     body.require_brep("extend")?;
     if at.is_empty() {
         return Err(KernelError::Invalid("pick the edges to extend".into()));
@@ -555,6 +619,11 @@ fn continued(
     exact: bool,
 ) -> Attempted<(Body, GrownPast, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>)> {
     if body.face_count() == 1 {
+        // The face grows once past an edge, however many picks are on it: the picks are taken one
+        // after another below, and a second one would grow the edge already moved again.
+        let mut taken = BTreeSet::new();
+        let at: Vec<Vec3> = at.iter().enumerate().filter(|(i, _)| picked.get(*i).is_none_or(|(e, _)| taken.insert(*e))).map(|(_, p)| *p).collect();
+        let at = at.as_slice();
         if mode == ExtendMode::Natural {
             within_a_turn(body, at, distance)?;
         }
@@ -4055,6 +4124,62 @@ mod tests {
     fn tube() -> Body {
         let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
         crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap()
+    }
+
+    /// Several picks on one edge extend it once (#41769), as one pick does: a tube of radius 5,
+    /// 10 high, by 3 at its top rim is 13 high, 2π·5·13; half of it, whose rim is no closed
+    /// edge, 2π·5·13 / 2. Each pick more used to extend the edge again.
+    #[test]
+    fn picks_on_one_edge_extend_it_once() {
+        for (sweep, want) in [(2.0 * PI, 130.0 * PI), (PI, 65.0 * PI)] {
+            let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep }];
+            let wall = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 10.0).unwrap();
+            let rim = [Vec3::new(0.0, 5.0, 10.0), Vec3::new(3.0, 4.0, 10.0), Vec3::new(-3.0, 4.0, 10.0)];
+            for picks in [&rim[..1], &rim[..]] {
+                let out = extend_surface(&wall, picks, &natural(3.0)).unwrap();
+                assert!(rel(area(&out), want) < 1e-9, "{} picks: {} for {want}", picks.len(), area(&out));
+            }
+        }
+    }
+
+    /// A tube of radius 10 trimmed by the plane z = 20 - 0.3 (x cos a + y sin a), its slanted rim
+    /// extended by 2 (#41769). The rim is one ellipse: which way `a` the plane leans turns the
+    /// tube round, no more, so every direction gives the same, whichever part of the rim is
+    /// picked, also two picks on it: 400π for the tube, and 2 L for the band (L the ellipse's
+    /// length, 10 ∫ √(1 + 0.09 cos² t) dt round it; a closed band between parallel curves on a
+    /// cylinder has no more). The rim, stored in two pieces but for the plane leaning to -X, is
+    /// one edge then, and the face is still the tube's.
+    #[test]
+    fn a_tube_trimmed_at_a_slant_extends_at_its_rim_whichever_way_it_leans() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 30.0).unwrap();
+        let n = 256;
+        let length = (0..n).map(|i| (1.0 + 0.09 * (2.0 * PI * f64::from(i) / f64::from(n)).det_cos().det_powi(2)).sqrt()).sum::<f64>() * 20.0 * PI
+            / f64::from(n);
+        let want = 400.0 * PI + 2.0 * length;
+        assert!((want - 1385.08).abs() < 5e-3, "{want}");
+        for lean in [0.0f64, 90.0, 180.0, 270.0, 37.0] {
+            let (sin, cos) = lean.to_radians().det_sin_cos();
+            let l = 1.09f64.sqrt();
+            let slant = Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: Vec3::new(-sin, cos, 0.0), y: Vec3::new(-cos / l, -sin / l, 0.3 / l) };
+            let trimmed = crate::trim_keep(&tube, &SplitTool::Plane(slant), TrimKeep::Regions(&[Vec3::new(0.0, 10.0, 2.0)])).unwrap();
+            assert!(rel(area(&trimmed), 400.0 * PI) < 1e-9);
+            let on_rim = |turn: f64| {
+                let (y, x) = turn.to_radians().det_sin_cos();
+                Vec3::new(10.0 * x, 10.0 * y, 20.0 - 3.0 * (x * cos + y * sin))
+            };
+            for picks in [vec![on_rim(30.0)], vec![on_rim(200.0)], vec![on_rim(100.0), on_rim(280.0)]] {
+                for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
+                    let what = format!("leaning {lean}, {} picks from {:?}, {mode:?}", picks.len(), picks[0]);
+                    let out =
+                        extend_surface(&trimmed, &picks, &with(mode, ExtendLimit::Distance(2.0), true)).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(rel(area(&out), want) < 1e-6, "{what}: {} for {want}", area(&out));
+                    assert_eq!((out.face_count(), edges(&out)), (1, 3), "{what}");
+                    let history = out.history().unwrap_or_else(|| panic!("{what}: no history"));
+                    assert_eq!(history.faces[0].origins, [FaceOrigin::Face { operand: 0, face: 0 }], "{what}");
+                }
+            }
+        }
     }
 
     /// A pick no farther from a tube's seam than from its rim, at their corner or a little below

@@ -11,6 +11,9 @@ use solidcraft_geom::prelude::*;
 mod blend;
 #[cfg(test)]
 mod cage_check_tests;
+mod edit_curve;
+#[cfg(test)]
+mod edit_curve_tests;
 mod extrude;
 #[cfg(test)]
 mod freeze_tests;
@@ -28,6 +31,7 @@ const PROJECT: TypedContract<params::Project> = TypedContract::new();
 const PULL: TypedContract<params::Pull> = TypedContract::new();
 const SMOOTH: TypedContract<params::Smooth> = TypedContract::new();
 const INTERPOLATE: TypedContract<params::Interpolate> = TypedContract::new();
+const EDIT_CURVE: TypedContract<params::EditCurve> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
 const ISOLATE: TypedContract<params::Isolate> = TypedContract::new();
@@ -112,7 +116,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("Start an isolated tool preview. Apply keeps one action; Cancel restores source, undo and redo exactly."),
     CommandSpec::new("form.prototype.tool.preview","Update Form Tool Preview",crate::checked!("form.prototype.tool.preview",tool_preview)).icon("edit")
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
-        .params("Exactly one of topology, project, pull, smooth or interpolate: typed parameters of that Form command. Every update starts from the original tool source."),
+        .params("Exactly one of the tools in the schema: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
         .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
         .params(concat!(
@@ -154,6 +158,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.interpolate", "Interpolate Form", crate::checked!("form.prototype.interpolate", interpolate)).icon("edit")
         .noundo().doc_only().contract(&INTERPOLATE).output(output_schema_for::<params::Reply>)
         .params("vertices?: distinct indices, all points when empty. Moves these control points, and their symmetry partners, until the surface passes through where they are now, within 1e-6 mm; the other control points stay. Frozen points stay and are not solved for; a trim wall's rim is left out. The reply's interpolate gives points (solved for), held (frozen), moved, largest_move, before and deviation (mm). Any number of points on an unrefined Form, at most 256 on a refined one. Refused with Match, on a Form Surface (its guide points are on the surface), in Edit Face (its points are the control net of a CAD face), when the surface passes through the points already and when no points bring it through. One undoable edit."),
+    CommandSpec::new("form.prototype.edit_curve", "Edit Form by Curve", crate::checked!("form.prototype.edit_curve", edit_curve::edit_curve)).icon("edit")
+        .noundo().doc_only().contract(&EDIT_CURVE).output(output_schema_for::<params::Reply>)
+        .params("edges: [[a,b]] Form edges that join end to end into one chain, open or closed; handles?: 2..16 on an open chain, 3..16 on a closed one, at most the chain's points (5 open, 6 closed, fewer on a shorter chain); positions?: [[x,y,z]] mm, one per handle in the chain's order (the handles that bring the curve nearest the chain as it is); points?: surface|control; on_curve?: bool (false). The curve is the smooth spline through the handles; handle j has the place along the curve that chain point stations[j] has along the chain. Every chain point keeps its offset from the curve: it moves by as much as the curve has moved at its own place along the chain since it was fitted, so the fitted curve moves nothing; with on_curve the points go onto the curve there, which evens the chain out. The reply's edit_curve gives vertices (the chain in order), closed, handles, stations, curve (a polyline to draw) and held (frozen points and the rim of a Form Surface, which the curve does not move; a frozen point keeps its control point, and the surface there still follows the points moved beside it). Symmetry partners follow. A chain that is its own image under the Form's symmetry has handles that are images of each other: positions that are not meet at their mean, one at a point on the plane or axis goes onto it, and the handles are told as used; a chain that holds partners of its points without being its own image is refused. The handles of a chain that is its own image under the Form's symmetry: an even count where no point stays in place, a multiple of the sectors on a ring around the axis; omitted, the nearest count that has such places. One undoable edit; a chain that would not move is left as it is."),
     CommandSpec::new("form.prototype.symmetry", "Form Symmetry", crate::checked!("form.prototype.symmetry", symmetry)).icon("mirror")
         .noundo().doc_only().contract(&SYMMETRY).output(output_schema_for::<params::Reply>)
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
@@ -308,6 +315,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("pull", args.pull.is_some(), pull::pull),
         ("smooth", args.smooth.is_some(), smooth),
         ("interpolate", args.interpolate.is_some(), interpolate),
+        ("edit_curve", args.edit_curve.is_some(), edit_curve::edit_curve),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("make_circular", args.make_circular.is_some(), make_circular),
         ("unweld", args.unweld.is_some(), unweld),
@@ -338,6 +346,10 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(value) = told.get(key) {
             reply[key] = value.clone();
         }
+    }
+    // The curve of Edit by Curve, with the handles the tool shows.
+    if let Some(curve) = told.get("edit_curve") {
+        reply["edit_curve"] = curve.clone();
     }
     s.forms_prototype = Some(next);
     Ok(reply)
@@ -5285,6 +5297,44 @@ mod tests {
         assert!(!body.is_surface() && body.validity().is_empty(), "{:?}", body.validity());
         let volume = solidcraft_kernel::measure(body).unwrap().volume;
         assert!((volume - 41402.495).abs() < 0.01, "{volume}");
+    }
+
+    /// #39109: a pattern keeps the places it had through a pattern deleted since. The deleted one's
+    /// id was the smallest free one, which Weld took for its check of the references to the Form it
+    /// uses up, so it refused over a pattern that has nothing to do with that Form.
+    #[test]
+    fn weld_leaves_the_places_a_pattern_had_through_a_deleted_one() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "name": "Plate"})),
+            ("solid.cylinder", json!({"base": [15, 15, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Pocket"})),
+            ("solid.pattern.rectangular", json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "Row"})),
+            ("solid.pattern.rectangular", json!({"features": ["Pocket", "Row"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "name": "Rows"})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let [row, rows] = ["Row", "Rows"].map(|name| s.doc.features.iter().find(|f| f.name == name).unwrap().id);
+        s.execute("timeline.edit", &json!({"feature": "Rows", "set": {"features": ["Pocket"]}})).unwrap();
+        s.execute("timeline.delete", &json!({"feature": "Row"})).unwrap();
+        assert_eq!((1..).find(|id| s.doc.feature(*id).is_none()), Some(row));
+        let places = s.doc.feature(rows).unwrap().copy_places.clone();
+        assert!(places.iter().flatten().any(|level| level.0.0 == row), "{places:?}");
+
+        s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let edges = seam(&s.forms_prototype.as_ref().unwrap().cage);
+        s.execute("form.prototype.unweld", &json!({"edges":edges})).unwrap();
+        let finished = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        let first = finished["feature"].as_u64().unwrap();
+        let second = finished["parts"][0].as_u64().unwrap();
+        s.execute("form.edit", &json!({"feature":first})).unwrap();
+        let a = opening(&s.forms_prototype.as_ref().unwrap().cage);
+        let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(second).unwrap().kind else { panic!("expected donor Form") };
+        let b = opening(&definition.cage);
+        s.execute("form.prototype.weld", &json!({"other":{"kind":"feature","feature":second},"first_edge":a,"second_edge":b})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        assert!(s.doc.feature(first).is_some() && s.doc.feature(second).is_none());
+        assert_eq!(s.doc.feature(rows).unwrap().copy_places, places);
+        assert!(s.model.result(rows).unwrap().error.is_none());
     }
     #[test]
     fn weld_refuses_to_merge_distinct_body_pattern_inputs() {
