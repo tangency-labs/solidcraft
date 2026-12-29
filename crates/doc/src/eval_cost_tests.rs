@@ -14634,6 +14634,7 @@ fn planar_surface_network_in_moved_component_recomputes_and_matches_fresh() {
         point: None,
         continuity: kernel::Continuity::G0,
         strength: None,
+        mirror: None,
     };
     let net = doc
         .add_feature(

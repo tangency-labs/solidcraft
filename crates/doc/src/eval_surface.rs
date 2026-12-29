@@ -170,9 +170,18 @@ pub(super) fn eval(
                     let (held, own_held) = (Held::of(f, 0, edges.len()), Held::of(f, edges.len(), own.len()));
                     let (edges, own) = (followed(&on, held, edges, &mut doubts)?, followed(&on, own_held, &own, &mut doubts)?);
                     doubts.say(warning);
+                    let mut mirrors = Vec::new();
+                    for (e, at) in continuity.edges.iter().zip(&own) {
+                        if let Some(side) = &e.mirror {
+                            let plane =
+                                mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("an edge's mirror plane: {e}")))?;
+                            mirrors.push((*at, plane));
+                        }
+                    }
                     let spec = kernel::PatchSpec {
                         continuity: continuity.all,
-                        edges: continuity.edges.iter().zip(own).map(|(e, at)| (at, e.g)).collect(),
+                        edges: continuity.edges.iter().zip(own).filter(|(e, _)| e.mirror.is_none()).map(|(e, at)| (at, e.g)).collect(),
+                        mirrors,
                         points: crate::plain(points),
                         crown: *crown,
                     };
@@ -2391,6 +2400,8 @@ enum NetSource {
     Path(kernel::PointPath),
     Edges(kernel::Body, Vec<Vec3>),
     Point(Vec3),
+    /// A curve in a mirror plane, with the plane where one is picked.
+    Mirrored(Box<NetSource>, Option<cad_values::Plane>),
 }
 
 /// The bodies a patch's picked edges are looked for on: the body named or picked (`first`), then
@@ -2561,9 +2572,30 @@ fn network_sources(
             Some(e) => val(vals, e, Kind::Unitless).map_err(|err| DocError::Invalid(format!("{label}: tangent strength: {err}")))?,
             None => 1.0,
         };
+        let source = match &c.mirror {
+            Some(side) => {
+                let plane = mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("{label}: its mirror plane: {e}")))?;
+                NetSource::Mirrored(Box::new(source), plane)
+            }
+            None => source,
+        };
         out.push((label, source, c.continuity, strength));
     }
     Ok(out)
+}
+
+/// The plane of a mirror side in the frame of the feature's component, where its curves are; `None`
+/// for the plane the edge lies in itself.
+fn mirror_plane(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    side: &crate::MirrorSide,
+) -> Result<Option<cad_values::Plane>> {
+    let Some(plane) = &side.plane else { return Ok(None) };
+    let named = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
+    doc.resolve_plane_in(vals, &named, 0, f.component, Some(st)).map(Some)
 }
 
 /// What Boundary Surface says of a side whose tangent, at its full length, turns the surface back
@@ -2581,18 +2613,24 @@ pub fn boundary_notice(note: &kernel::BoundaryNote) -> String {
     }
 }
 
+/// The kernel's source of a resolved one (borrowing its body).
+fn curve_source(source: &NetSource) -> kernel::CurveSource<'_> {
+    match source {
+        NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
+        NetSource::Path(path) => kernel::CurveSource::Path(path),
+        NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
+        NetSource::Point(p) => kernel::CurveSource::Point(*p),
+        NetSource::Mirrored(curve, plane) => kernel::CurveSource::Mirrored { curve: Box::new(curve_source(curve)), plane: *plane },
+    }
+}
+
 /// The kernel's curves over resolved sources (borrowing their bodies).
 fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
     sources
         .iter()
         .map(|(label, src, g, strength)| kernel::BoundaryCurve {
             label: label.clone(),
-            source: match src {
-                NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
-                NetSource::Path(path) => kernel::CurveSource::Path(path),
-                NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
-                NetSource::Point(p) => kernel::CurveSource::Point(*p),
-            },
+            source: curve_source(src),
             continuity: *g,
             strength: *strength,
         })

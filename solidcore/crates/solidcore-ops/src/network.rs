@@ -6,6 +6,7 @@
 //! with the faces beside them, or a point. Ops checks the counts, converts, hands the kernel its
 //! tolerances and passes on its refusals.
 
+pub use solidcore::nurbs::network::mirror::MirrorRefusal;
 pub use solidcore::nurbs::network::sources::SourceRefusal;
 pub use solidcore::nurbs::network::{
     Continuity, CurveId, Family, Fitted, NetworkSides, NetworkSurfaceRefusal, SideNote,
@@ -16,12 +17,13 @@ use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::math::Vec3;
 use solidcore::nurbs::gordon::{gordon as kernel_gordon, NetworkRefusal, MAX_CURVES, MIN_CURVES};
-use solidcore::nurbs::network::{self as net, sources};
+use solidcore::nurbs::network::{self as net, mirror, sources};
 use solidcore::surface::face_surface::spline_record;
 use solidcore::surface::surface::assert_valid::NET_FOLD_TESTS;
 use solidcore_convert::record_surface;
 use solidcore_record::brep::{Brep as Record, Curve, Surface};
 
+use crate::curve_plane::CurvePlane;
 use crate::session::run;
 use crate::surface::{record, sheet, splines, Out};
 use crate::{Error, Result};
@@ -144,6 +146,16 @@ pub enum BoundaryCurve {
     },
     /// A side collapsed to a point (a three-sided patch).
     Point([f64; 3]),
+    /// A curve in a mirror plane, which the surface leaves square to it, so that its mirror image
+    /// carries on from it smoothly (`solidcore::nurbs::network::mirror`).
+    Mirrored {
+        /// The curve: of any other kind but a point, edges with [`Continuity::G0`].
+        curve: Box<BoundaryCurve>,
+        /// The mirror plane, `None` for the plane the curve lies in itself.
+        plane: Option<CurvePlane>,
+        /// The tangent strength, as [`BoundaryCurve::Edges`] has it.
+        strength: f64,
+    },
 }
 
 /// The refusal of the source of the curve `at`.
@@ -238,8 +250,64 @@ fn net_curve<'k>(
             ))
         }
         BoundaryCurve::Point(p) => Box::new(net::PointCurve(Vec3::new(p[0], p[1], p[2]))),
+        // its condition is set once every curve is made ([`mirrors`])
+        BoundaryCurve::Mirrored { curve, .. } => {
+            return match &**curve {
+                BoundaryCurve::Mirrored { .. } => Ok(Err(Error::Argument)),
+                BoundaryCurve::Edges { continuity, .. } if *continuity != Continuity::G0 => {
+                    Ok(Err(Error::Argument))
+                }
+                bare => net_curve(k, bare, at),
+            }
+        }
     };
     Ok(Ok(net::NetworkCurve { curve, condition }))
+}
+
+/// The unit direction square to a mirror plane in which a surface leaves it from an edge with the
+/// points `own` (`solidcore::nurbs::network::mirror::toward`): to the side the rest of its
+/// boundary, `others`, is on. With no `plane`, it is the one the edge lies in. An edge lies in a
+/// plane within `tol` (mm).
+///
+/// # Errors
+/// Why the edge has no such direction.
+pub fn mirror_direction(
+    own: &[[f64; 3]],
+    others: &[[f64; 3]],
+    plane: Option<CurvePlane>,
+    tol: f64,
+) -> std::result::Result<[f64; 3], MirrorRefusal> {
+    let points = |list: &[[f64; 3]]| -> Vec<Vec3> {
+        list.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect()
+    };
+    let beside = [points(others)];
+    mirror::toward(&points(own), &beside, plane.map(mirror_plane), tol).map(|m| [m.x, m.y, m.z])
+}
+
+/// A plane of the record as the kernel's mirror plane.
+fn mirror_plane(p: CurvePlane) -> mirror::MirrorPlane {
+    let vec = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    mirror::MirrorPlane {
+        origin: vec(p.origin),
+        normal: vec(p.normal),
+    }
+}
+
+/// The curves of `list` that lie in a mirror plane, as the kernel takes them.
+fn mirrors(family: Family, list: &[BoundaryCurve]) -> impl Iterator<Item = mirror::Mirrored> + '_ {
+    list.iter().enumerate().filter_map(move |(index, c)| {
+        let BoundaryCurve::Mirrored {
+            plane, strength, ..
+        } = c
+        else {
+            return None;
+        };
+        Some(mirror::Mirrored {
+            curve: CurveId { family, index },
+            plane: plane.map(mirror_plane),
+            strength: *strength,
+        })
+    })
 }
 
 /// The surface Boundary Surface builds through the curves `u` and the cross curves `v` (possibly
@@ -250,8 +318,8 @@ fn net_curve<'k>(
 /// # Errors
 /// [`Error::Boundary`] for a network the kernel refuses ([`NetworkSurfaceRefusal`]);
 /// [`Error::BoundarySource`] for a curve, an interval or a face it cannot make, naming the curve
-/// ([`SourceRefusal`]); [`Error::Argument`] for a G1 or G2 edge with no face beside it; the
-/// kernel's status.
+/// ([`SourceRefusal`]); [`Error::Argument`] for a G1 or G2 edge with no face beside it, or a
+/// curve in a mirror plane that has another condition too; the kernel's status.
 pub fn boundary_surface(
     u: &[BoundaryCurve],
     v: &[BoundaryCurve],
@@ -296,7 +364,11 @@ pub fn boundary_surface_noted(
                 slot.push(refused!(net_curve(k, c, CurveId { family, index })?));
             }
         }
-        let [nu, nv] = nets;
+        let [mut nu, mut nv] = nets;
+        let mirrored: Vec<_> = mirrors(Family::U, u).chain(mirrors(Family::V, v)).collect();
+        if let Err(r) = mirror::set_conditions(&mut nu, &mut nv, &mirrored, fit) {
+            return Ok(Err(Error::Boundary(r)));
+        }
         match net::network_surface_noted(
             k,
             nu,

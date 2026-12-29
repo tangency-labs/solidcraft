@@ -246,6 +246,7 @@ use crate::offset::construction::bernstein::{
 };
 use crate::query::api_queries::point_distance;
 
+pub mod mirror;
 pub mod sources;
 mod turns;
 
@@ -854,6 +855,13 @@ pub enum NetworkSurfaceRefusal {
         what: Option<Fitted>,
         /// The spline space's reason.
         failure: NurbsFailure,
+    },
+    /// A curve that is to leave its mirror plane square, and cannot ([`mirror::set_conditions`]).
+    Mirror {
+        /// The curve.
+        curve: CurveId,
+        /// Why.
+        problem: mirror::MirrorRefusal,
     },
 }
 

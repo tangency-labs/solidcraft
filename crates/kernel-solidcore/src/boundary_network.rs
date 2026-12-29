@@ -2,7 +2,8 @@
 //! directions (a loft between curves, a Coons patch inside four, a Gordon surface through a
 //! network), made from sketch curves, 3D sketch curves or a body's edges. A boundary curve that
 //! is a chain of open edges of a surface may carry a continuity condition with the face beside
-//! it: G1 (tangent) or G2 (curvature).
+//! it: G1 (tangent) or G2 (curvature). Any curve may lie in a mirror plane, which the surface
+//! then leaves square to it ([`CurveSource::Mirrored`]).
 //!
 //! The surface is solidcore's (`solidcore_ops::network::boundary_surface`, the kernel's
 //! `nurbs::network`): this module passes it the curves and the faces beside them as record data,
@@ -11,9 +12,11 @@
 //! The two-curve bridge with G0–G3 against a sketch's plane is [`crate::boundary`]; this is the
 //! general case: three or four sides, interior curves, 3D curves and edges.
 
+use solidcore_ops::curve_plane::CurvePlane;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::network::{
-    self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SideNote, SourceRefusal,
+    self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, MirrorRefusal, NetworkSurfaceRefusal, SideNote,
+    SourceRefusal,
 };
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -121,7 +124,7 @@ fn label_of(c: CurveId, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> String {
 /// it by label.
 fn describe_source(curve: CurveId, problem: SourceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
     let l = label_of(curve, u, v);
-    let edges = matches!(curve_of(curve, u, v).map(|c| &c.source), Some(CurveSource::Edges { .. }));
+    let edges = matches!(curve_of(curve, u, v).map(|c| c.source.curve()), Some(CurveSource::Edges { .. }));
     KernelError::Invalid(match problem {
         SourceRefusal::Count => format!("{l} has no curves, or too many"),
         SourceRefusal::Apart => format!("{l}: its curves don't meet end to end"),
@@ -147,6 +150,25 @@ fn ops_error(e: solidcore_ops::Error, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
     }
 }
 
+/// Why the curve `l` has no mirror plane to leave square, in words.
+pub(crate) fn describe_mirror(l: &str, problem: MirrorRefusal) -> KernelError {
+    // a distance to the micrometre, a shorter one as it is
+    let mm = |d: f64| if d < 1e-3 { format!("{d:.1e} mm") } else { format!("{d:.3} mm") };
+    KernelError::Invalid(match problem {
+        MirrorRefusal::Point => format!("{l} is a point: a mirror plane needs a curve"),
+        MirrorRefusal::NoPlane => format!("{l}: its mirror plane has no direction"),
+        MirrorRefusal::Straight => format!("{l} is straight, so it lies in many planes: pick the mirror plane it is in"),
+        MirrorRefusal::NotPlanar { off } => {
+            format!("{l} lies in no plane (it strays {} from the one that fits it), so it can't lie in a mirror plane", mm(off))
+        }
+        MirrorRefusal::OffPlane { off } => format!("{l} does not lie in its mirror plane: it is up to {} off it", mm(off)),
+        MirrorRefusal::BothSides { reach } => {
+            format!("the other curves run {} past the mirror plane of {l}: the surface would cross its own mirror image", mm(reach))
+        }
+        MirrorRefusal::AllInPlane => format!("every curve lies in the mirror plane of {l}: the surface has no side of it to leave to"),
+    })
+}
+
 /// The largest number of tenths strictly below `bound`: a strength that fits where every
 /// strength below `bound` fits and `bound` does not.
 fn below_in_tenths(bound: f64) -> f64 {
@@ -163,6 +185,7 @@ fn at_most_in_tenths(shown: f64) -> f64 {
 fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> KernelError {
     use NetworkSurfaceRefusal as R;
     let label = |c: CurveId| label_of(c, u, v);
+    let mirrored = |c: CurveId| curve_of(c, u, v).is_some_and(|x| x.source.is_mirrored());
     let invalid = KernelError::Invalid;
     let unsupported = |m: String| KernelError::Invalid(format!("not supported yet: {m}"));
     match r {
@@ -217,11 +240,19 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             label(closed),
             label(open)
         )),
+        R::ClosedConditioned { curve } if mirrored(curve) => {
+            unsupported(format!("{} is closed: a mirror plane on a closed curve; set it to Position", label(curve)))
+        }
         R::ClosedConditioned { curve } => {
             unsupported(format!("{} is closed: Tangent or Curvature continuity on a closed curve; set it to Position", label(curve)))
         }
         R::ConditionsBothWays => unsupported("continuity conditions on curves of both directions with fewer than two curves in one of them".into()),
         R::CurvatureBothWays => unsupported("curvature (G2) continuity on curves of both directions; use Tangent there".into()),
+        R::CreasedCorner { u: uc, v: vc, degrees } if mirrored(uc) || mirrored(vc) => invalid(format!(
+            "{} and {} can't both be met where they cross: a surface square to the mirror plane there is {degrees:.2}° off the other curve's; set one of the two curves to Position",
+            label(uc),
+            label(vc)
+        )),
         R::CreasedCorner { u: uc, v: vc, degrees } => invalid(format!(
             "the faces along {} and {} meet at {degrees:.2}° where the two curves cross: no surface is tangent to both faces there; set one of the two curves to Position",
             label(uc),
@@ -245,6 +276,11 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::ConditionInside { curve } => invalid(format!("{} lies inside the network: continuity applies only to a boundary curve", label(curve))),
         R::MustStartOn { v: vc, u: uc } => invalid(format!("{} must start on {}: it crosses it partway along", label(vc), label(uc))),
         R::NoDirection { v: vc, u: uc } => invalid(format!("{} has no direction where it meets {}", label(vc), label(uc))),
+        R::LeavesFace { v: vc, u: uc, degrees, .. } if mirrored(uc) => invalid(format!(
+            "{} reaches the mirror plane of {} {degrees:.2}° off the direction a surface square to the plane has there: the curve must meet the plane at a right angle",
+            label(vc),
+            label(uc)
+        )),
         R::LeavesFace { v: vc, u: uc, continuity, degrees } => invalid(format!(
             "{} meets the {} boundary {} at {degrees:.2}° to its face: it must leave the face tangent to it there",
             label(vc),
@@ -253,6 +289,11 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         )),
         R::LeansOffFace { curve, boundary, degrees, strength } => {
             let (c, b) = (label(curve), label(boundary));
+            if mirrored(boundary) {
+                return invalid(format!(
+                    "{c} reaches the mirror plane of {b} {degrees:.2}° off the direction a surface square to the plane has there: make {c} meet the plane at a right angle, or set {b} to Position"
+                ));
+            }
             // Above 1 the strength scales the lean's slope error, so lowering it can be enough.
             let lower = if strength > 1.0 { format!(", lower the tangent strength of {b} from {strength} toward 1") } else { String::new() };
             invalid(format!(
@@ -290,6 +331,7 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
         R::SamePlace => invalid("two curves cross the others at the same place".into()),
         R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
+        R::Mirror { curve, problem } => describe_mirror(&label(curve), problem),
         // a failure of the kernel's fit, not of the input: still a failure, now with its reason
         R::FitFailed { what, failure } => {
             let fit = match what {
@@ -342,7 +384,7 @@ fn side_note(n: SideNote, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> BoundaryN
 /// back over itself, or one beside which it turns back whatever the length (#37172).
 pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<BoundaryNote>)> {
     for c in u.iter().chain(v) {
-        if let CurveSource::Edges { body, .. } = &c.source {
+        if let CurveSource::Edges { body, .. } = c.source.curve() {
             body.require_brep("boundary surface")?;
         }
     }
@@ -352,13 +394,17 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
         // edges begin and end).
         let mut to_net = |c: &BoundaryCurve| -> Result<(OpsCurve, Option<Vec3>)> {
             let order = net_order(c)?;
+            let mirrored = c.source.is_mirrored();
+            if mirrored && order != ops_net::Continuity::G0 {
+                return Err(KernelError::Invalid(format!("{}: a curve in a mirror plane has no G1 or G2 of its own", c.label)));
+            }
             if order != ops_net::Continuity::G0 && !matches!(c.source, CurveSource::Edges { .. }) {
                 return Err(KernelError::Invalid(format!("{}: G1 and G2 apply only to a body's edges", c.label)));
             }
-            if c.strength != 1.0 && order == ops_net::Continuity::G0 {
+            if c.strength != 1.0 && order == ops_net::Continuity::G0 && !mirrored {
                 return Err(KernelError::Invalid(format!("{}: a tangent strength applies only to a curve with G1 or G2", c.label)));
             }
-            Ok(match &c.source {
+            let (curve, start) = match c.source.curve() {
                 CurveSource::Sketch { plane, segs } => {
                     if segs.is_empty() || segs.len() > MAX_CHAIN_CURVES {
                         return Err(KernelError::Invalid(format!("{} has no curves, or too many", c.label)));
@@ -406,7 +452,14 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
                     }
                     (OpsCurve::Edges { pieces, continuity: order, strength: c.strength }, chain_start)
                 }
-            })
+                CurveSource::Mirrored { .. } => return Err(KernelError::Internal("boundary surface: a mirrored curve names none".into())),
+            };
+            let CurveSource::Mirrored { plane, .. } = &c.source else { return Ok((curve, start)) };
+            let plane = plane.map(|p| {
+                let (o, n) = (p.origin, p.normal());
+                CurvePlane { origin: [o.x, o.y, o.z], normal: [n.x, n.y, n.z] }
+            });
+            Ok((OpsCurve::Mirrored { curve: Box::new(curve), plane, strength: c.strength }, start))
         };
         let (nu, starts_u): (Vec<OpsCurve>, Vec<Option<Vec3>>) = u.iter().map(&mut to_net).collect::<Result<Vec<_>>>()?.into_iter().unzip();
         let (nv, starts_v): (Vec<OpsCurve>, Vec<Option<Vec3>>) = v.iter().map(&mut to_net).collect::<Result<Vec<_>>>()?.into_iter().unzip();
@@ -426,7 +479,7 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
             let starts = if placed.u_ends[0].family == Family::V { &starts_v } else { &starts_u };
             corners.extend(starts.iter().flatten());
         }
-        let tube = placed.closed.then(|| [low, high].map(|c| matches!(c.source, CurveSource::Point(_))));
+        let tube = placed.closed.then(|| [low, high].map(|c| matches!(c.source.curve(), CurveSource::Point(_))));
         // The surface is fitted to its curves (a non-rational surface cannot hold an arc
         // exactly), so each side's edges carry the proved distance of its input curve from the
         // surface as their tolerance: the B-rep states the construction's real error, and a
@@ -490,7 +543,7 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
                 {
                     needed = 2.0 * border;
                 }
-                within_tolerance_limit(c, needed, u.iter().chain(v).any(|c| c.continuity != Continuity::G0))?;
+                within_tolerance_limit(c, needed, u.iter().chain(v).any(|c| c.continuity != Continuity::G0 || c.source.is_mirrored()))?;
                 inputs.push((ends, 2.0 * gap));
             }
         }
@@ -560,7 +613,7 @@ fn as_spline(c: solidcore_record::brep::Curve, [t0, t1]: [f64; 2]) -> Option<sol
 /// or with no curve at all, is refused by name.
 fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep::Curve, [f64; 2])>>> {
     let mut out = Vec::new();
-    match &c.source {
+    match c.source.curve() {
         CurveSource::Sketch { plane, segs } => {
             for curve in sketch_pieces(&c.label, plane, segs)? {
                 let Some(curve) = as_spline(curve, crate::freeform::INTERVAL) else {
@@ -601,7 +654,7 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
                 out.push((curve, edge.interval));
             }
         }
-        CurveSource::Point(_) => return Ok(None),
+        CurveSource::Point(_) | CurveSource::Mirrored { .. } => return Ok(None),
     }
     if out.is_empty() {
         return Err(unproved(&c.label, "no curve"));
@@ -954,7 +1007,7 @@ fn within_tolerance_limit(c: &BoundaryCurve, needed: f64, conditioned: bool) -> 
     if needed <= MAX_TOLERANCE {
         return Ok(());
     }
-    let has_line = matches!(&c.source, CurveSource::Path(path) if path.pieces.iter().any(|p| matches!(p, crate::PointPiece::Polyline(_))));
+    let has_line = matches!(c.source.curve(), CurveSource::Path(path) if path.pieces.iter().any(|p| matches!(p, crate::PointPiece::Polyline(_))));
     let advice = match (conditioned, has_line) {
         (true, _) => ". Try another continuity on a side (Position, Tangent or Curvature)",
         (false, true) => ". Where a straight line in it runs into a curve, draw the line as a spline with a point between its ends",

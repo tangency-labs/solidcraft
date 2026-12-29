@@ -558,6 +558,7 @@ pub use surface_tspline::{
 };
 mod surface_boundary;
 mod surface_match;
+mod surface_mirror;
 mod surface_morph;
 mod surface_offset_curve;
 mod surface_tspline;

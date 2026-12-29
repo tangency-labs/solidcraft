@@ -1234,6 +1234,9 @@ pub struct PatchSpec {
     pub continuity: crate::Continuity,
     /// Edges met otherwise: a point on the edge and its continuity.
     pub edges: Vec<(Vec3, crate::Continuity)>,
+    /// Edges in a mirror plane, which the patch leaves square to it, whatever continuity they
+    /// have otherwise: a point on the edge and the plane, `None` for the one the edge lies in.
+    pub mirrors: Vec<(Vec3, Option<crate::record::Plane>)>,
     /// Points the patch passes through.
     pub points: Vec<Vec3>,
     /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
@@ -1245,14 +1248,17 @@ pub struct PatchSpec {
 
 impl Default for PatchSpec {
     fn default() -> PatchSpec {
-        PatchSpec { continuity: crate::Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
+        PatchSpec { continuity: crate::Continuity::G0, edges: Vec::new(), mirrors: Vec::new(), points: Vec::new(), crown: 0.0 }
     }
 }
 
 impl PatchSpec {
     /// Whether this is the plain patch of `patch_edges_crowned`: G0 everywhere, no points.
     pub fn is_plain(&self) -> bool {
-        self.continuity == crate::Continuity::G0 && self.edges.iter().all(|(_, g)| *g == crate::Continuity::G0) && self.points.is_empty()
+        self.mirrors.is_empty()
+            && self.continuity == crate::Continuity::G0
+            && self.edges.iter().all(|(_, g)| *g == crate::Continuity::G0)
+            && self.points.is_empty()
     }
 }
 
@@ -1303,12 +1309,32 @@ pub enum CurveSource<'a, B> {
     /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
     /// meet.
     Point(Vec3),
+    /// A curve (any but a point) in a mirror plane: the surface leaves the plane square along it,
+    /// so that its mirror image carries on from it smoothly. With no `plane`, the one the curve
+    /// lies in itself; a straight curve lies in many, so it needs one.
+    Mirrored { curve: Box<CurveSource<'a, B>>, plane: Option<crate::record::Plane> },
+}
+
+impl<B> CurveSource<'_, B> {
+    /// The curve itself, whether or not it lies in a mirror plane.
+    pub fn curve(&self) -> &Self {
+        let mut source = self;
+        while let CurveSource::Mirrored { curve, .. } = source {
+            source = curve;
+        }
+        source
+    }
+
+    /// Whether the surface leaves this curve square to a mirror plane.
+    pub fn is_mirrored(&self) -> bool {
+        matches!(self, CurveSource::Mirrored { .. })
+    }
 }
 
 /// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
-/// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
-/// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
-/// `MIN_TANGENT_STRENGTH` to `MAX_TANGENT_STRENGTH`).
+/// surface) its continuity with the face beside it and, with G1 or G2 or in a mirror plane, its
+/// tangent strength: a factor on the length of the surface's tangent across the curve (1 for the
+/// kernel's own, `MIN_TANGENT_STRENGTH` to `MAX_TANGENT_STRENGTH`).
 pub struct BoundaryCurve<'a, B> {
     pub label: String,
     pub source: CurveSource<'a, B>,

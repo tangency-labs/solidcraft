@@ -240,6 +240,7 @@ pub mod surface_boundary;
 pub mod surface_fillet;
 pub mod surface_match;
 pub mod surface_midsurface;
+pub mod surface_mirror;
 pub mod surface_morph;
 pub mod surface_offset_curve;
 pub mod surface_profile;

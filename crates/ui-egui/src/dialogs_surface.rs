@@ -2563,8 +2563,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::SurfaceNetwork { u, v, operation, .. } => {
-            // A network with a point for a side has nothing to pick it with here.
-            if u.iter().chain(v).any(|c| c.point.is_some()) {
+            // A network with a point for a side has nothing to pick it with here, and nothing here
+            // shows a curve's mirror plane, which an edit would drop (#40202).
+            if u.iter().chain(v).any(|c| c.point.is_some() || c.mirror.is_some()) {
                 return None;
             }
             // The Continuity row shows the first edge curve's; a curve that differs from it, or has a
@@ -2685,6 +2686,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, edges, crown, continuity, points, .. } => {
+            // Nothing here shows an edge's mirror plane, which an edit would drop (#40202).
+            if continuity.edges.iter().any(|e| e.mirror.is_some()) {
+                return None;
+            }
             let mut sels: Vec<Sel> = edges.iter().filter_map(edge).collect();
             let mut loops = Vec::new();
             let mut loop_gone = None;

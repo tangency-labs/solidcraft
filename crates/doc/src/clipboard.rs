@@ -906,6 +906,16 @@ impl crate::Feature {
             K::PartingDraft { plane, .. } => checked_plane(plane, 0)?,
             K::ReplaceFace { target, .. } => checked_plane(target, 0)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => checked_plane(plane, 0)?,
+            K::Patch { continuity, .. } => {
+                for plane in continuity.edges.iter().filter_map(|e| e.mirror.as_ref()?.plane.as_ref()) {
+                    checked_plane(plane, 0)?;
+                }
+            }
+            K::SurfaceNetwork { u, v, .. } => {
+                for plane in u.iter().chain(v).filter_map(|c| c.mirror.as_ref()?.plane.as_ref()) {
+                    checked_plane(plane, 0)?;
+                }
+            }
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => checked_plane(plane, 0)?,
             K::ConstructionAxis { def, .. } => {
                 for r in def.refs() {
@@ -1105,6 +1115,16 @@ impl crate::Feature {
             K::ReplaceFace { target, .. } => remap_plane(target, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            }
+            K::Patch { continuity, .. } => {
+                for plane in continuity.edges.iter_mut().filter_map(|e| e.mirror.as_mut()?.plane.as_mut()) {
+                    remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::SurfaceNetwork { u, v, .. } => {
+                for plane in u.iter_mut().chain(v).filter_map(|c| c.mirror.as_mut()?.plane.as_mut()) {
+                    remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
             }
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
