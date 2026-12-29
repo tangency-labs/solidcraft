@@ -916,9 +916,13 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
 - **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
   that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
   read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
-  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
-  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
-  to keep your changes in another file.
+  why. Save asks for a new file, and nothing replaces the read-only one. When the file is writable
+  again, the open design is too: Save writes to it, and you don't have to close and open the
+  design. SolidCraft looks at the file when you save, when you open it again and when you come
+  back to the window. A design you opened with **Open Read-Only** or `--read-only` stays
+  read-only, and so does one that another SolidCraft has open. If the file becomes read-only after
+  you opened it, Save stops before writing anything and says so: use **Save As** to keep your
+  changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
   Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. SolidCraft
@@ -930,6 +934,7 @@ and reports `open_elsewhere` in its result (`read_only: true` opens it read-only
 read-only on disk opens read-only too, with `read_only_on_disk: true` in the result), and
 `file.save` over a file that changed on disk fails with an error until it is given
 `overwrite: true`. `file.save` and `file.save_as` never replace a file that is read-only on disk.
+`file.save` works again as soon as the file is writable.
 
 `solidcraft-cli run SCRIPT --save FILE` still saves when a fresh lock shows the design is open
 in another SolidCraft window. It prints a warning to standard error, even with `--quiet`.
