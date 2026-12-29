@@ -455,10 +455,14 @@ impl Document {
         }
         let path = if face.path.is_empty() { self.first_path(self.body_component(&face.body, face.origin_feature)) } else { face.path.clone() };
         let of_component = |id: &u64| self.occurrences.iter().any(|o| o.id == *id && o.component == component);
-        match path.iter().position(of_component).and_then(|end| path.get(..=end)) {
-            Some(path) => self.placement_frame(path),
-            None => Ok(self.component_transform(component)),
-        }
+        let (stands, placements) = match path.iter().position(of_component).and_then(|end| path.get(..=end)) {
+            Some(path) => (self.placement_frame(path)?, path.len()),
+            None => (self.component_transform(component), self.first_path(component).len()),
+        };
+        // Placements that are each within the tolerance can go beyond it together: saved, it is made exact.
+        crate::exact_placement(&stands)
+            .filter(|_| crate::is_composed_placement(&stands, placements))
+            .ok_or_else(|| DocError::Invalid(format!("component {component} has no valid placement")))
     }
 
     /// Where what `controls` names on `plane` stands with the model now, and the model point its

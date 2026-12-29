@@ -16,6 +16,7 @@ use serde_json::Value;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource, annotated_face};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::Attention;
+use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_sketch::ConstraintKind;
 
@@ -62,7 +63,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             // What is on a plane that isn't found reads as its plane does: listed once, for the plane.
             continue;
         }
-        if plane.sketch.constraints.iter().any(|c| c.kind.is_dimension()) && measures_askew(s, plane) == Some(true) {
+        if plane.sketch.constraints.iter().any(|c| c.kind.is_dimension()) && measures_askew(&s.doc, &s.model.state(), plane) == Some(true) {
             let why = "an older version put it on a face of a part that stood turned: its dimensions measure the face as if seen from another side, so their lengths can be wrong";
             let fix =
                 "add a plane on the face again with annotation.plane.add and the dimensions on it, then delete this one with annotation.plane.delete";
@@ -153,17 +154,18 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether `plane`, on a face, was saved by a version that didn't keep where its part stood (#43408), and that part is
 /// known to have stood turned: the saved plane lies as the face does in the design, and not as it does in the part, where
-/// the plane's dimensions are projected. A part turned about the face's normal can't be told: both lie alike.
-fn measures_askew(s: &Session, plane: &AnnotationPlane) -> Option<bool> {
+/// the plane's dimensions are projected. A part turned about the face's normal can't be told: both lie alike. Nor can one
+/// turned again since: a plane that lies as the face does in neither can also be on a face that an edit has tilted, and
+/// a dimension along such a face is right.
+pub(super) fn measures_askew(doc: &Document, state: &ModelState, plane: &AnnotationPlane) -> Option<bool> {
     let PlaneSource::Face { face, plane: saved, .. } = &plane.on else { return None };
     if plane.sketch.plane_placement.is_some() {
         return None;
     }
-    let state = s.model.state();
     let body = state.bodies.iter().find(|b| b.name == face.body && b.feature == face.origin_feature)?;
     let normal = body.body.planar_face(annotated_face(body, &face.name)?)?.normal();
-    let in_design = solidcraft_doc::apply_vector(&s.doc.body_frame_at(body, &face.path).ok()?, normal);
-    let into_part = solidcraft_doc::mat_inverse(&s.doc.annotated_part_placement(plane.component, face).ok()?)?;
+    let in_design = solidcraft_doc::apply_vector(&doc.body_frame_at(body, &face.path).ok()?, normal);
+    let into_part = solidcraft_doc::mat_inverse(&doc.annotated_part_placement(plane.component, face).ok()?)?;
     let in_part = solidcraft_doc::apply_vector(&into_part, in_design);
     let as_saved = |way: Vec3| directions_parallel(saved.normal().into(), way.into(), PARALLEL_ANGLE);
     Some(as_saved(in_design) && !as_saved(in_part))
