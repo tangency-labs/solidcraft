@@ -1446,3 +1446,51 @@ fn concentric_accepts_semicircular_slot_arc_and_half_cylinder() {
     let moved = place(&s, "Ring", Vec3::new(100.0, 40.0, 5.0));
     assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5, "offset torus aligned: {moved:?}");
 }
+
+/// A block made at the plate's own origin, so the two components' datums start on each other.
+fn plate_and_block_at_one_origin() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [50, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = occ(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    s
+}
+
+/// A rule that fixes no facing keeps the way the part faces between two datums (an axis or a plane
+/// on each side) too, whether the block stands upright or upside down, and `flip` turns it over.
+#[test]
+fn a_rule_between_two_datums_turns_the_part_over_only_when_flipped() {
+    let on = |component: &str, datum: &Value| {
+        let mut side = datum.clone();
+        side["occurrence"] = json!(component);
+        side
+    };
+    let (axis, plane) = (json!({"axis": "Z"}), json!({"plane": "XY"}));
+    for (kind, a, b, extra) in [
+        ("concentric", &axis, &axis, json!({})),
+        ("parallel", &axis, &axis, json!({})),
+        ("parallel", &plane, &plane, json!({})),
+        ("parallel", &plane, &axis, json!({})),
+        ("distance", &plane, &plane, json!({"offset": 5})),
+    ] {
+        for (upside_down, flip) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut s = plate_and_block_at_one_origin();
+            if upside_down {
+                let block = occ(&s, "Block");
+                run(&mut s, "occurrence.move", json!({"occurrence": block, "axis": [1, 0, 0], "angle": "180 deg", "capture": true}));
+            }
+            let mut extra = extra.clone();
+            extra["flip"] = json!(flip);
+            let r = constrain(&mut s, kind, on("Plate", a), on("Block", b), extra);
+            assert!(clean(&r), "{r}");
+            let up = place(&s, "Block", Vec3::Z) - place(&s, "Block", Vec3::ZERO);
+            let want = if upside_down == flip { Vec3::Z } else { -Vec3::Z };
+            assert!(near(up, want, 1e-9), "{kind} {a} {b}, upside down {upside_down}, flip {flip}: {up:?}");
+        }
+    }
+}
