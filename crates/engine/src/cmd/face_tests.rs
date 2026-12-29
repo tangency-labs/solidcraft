@@ -219,7 +219,7 @@ fn internal_capture_does_not_bypass_missing_ambiguous_or_invalid_path_picks() {
     assert!(s.execute("solid.extrude", &json!({"face":[5,5,20],"distance":10,"operation":"new"})).is_err());
     assert_eq!(s.doc.to_json(), before);
     for pick in [json!({"face":[5,5,20]}), json!({"face":[500,5,20]}), json!({"face":[5,5,20],"body":"A","index":0,"path":[999999]})] {
-        assert!(super::super::sketch::face::capture_internal(&s, &pick, "internal").is_err(), "{pick}");
+        assert!(super::super::sketch::face::capture_internal(&s, &pick, "internal", None).is_err(), "{pick}");
     }
 }
 
@@ -323,6 +323,7 @@ fn internal_capture_in_another_component_anchors_an_offset_face_by_its_history_n
         &s,
         &json!({"face":[40,15,25],"body":"Stock","index":end.index,"path":[occurrence]}),
         "internal",
+        None,
     )
     .unwrap();
     let anchor = super::super::sketch::face::anchor(&plane).expect("an exact attachment");
@@ -2431,6 +2432,63 @@ fn a_face_with_a_hole_extrudes_as_a_ring_picked_beside_the_hole() {
     }
 }
 
+/// The area under the circle of radius `r` about (25, 0) from 10 to 40: by Pappus the part of
+/// [`turned_under_an_arc`] is 25 times its angle times this, as what is odd about 25 cancels.
+fn under_the_arc(r: f64) -> f64 {
+    15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).det_asin()
+}
+
+/// #36371's part: an arc of radius 25 through (40, 20), (25, 25) and (10, 20), closed by three lines
+/// and turned `degrees` about Z. It hangs below the XY plane.
+fn turned_under_an_arc(degrees: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [10, 0], [40, 0], [40, 20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [25, 25], "end": [10, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": format!("{degrees} deg")}));
+    s
+}
+
+/// Moves the top of [`turned_under_an_arc`] at `pick` by `d` and checks the part: its six faces, and
+/// the volume under the arc of radius `25 + d`, which carries on round its circle to both walls. The
+/// moved face is held to 1e-5 mm over an area under 50 · 33 times the angle.
+#[track_caller]
+fn moves_the_arc_top(degrees: f64, pick: [f64; 3], d: f64) {
+    let mut s = turned_under_an_arc(degrees);
+    run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [pick], "distance": d}));
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{degrees}, {d}: {:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "{degrees}, {d}");
+    let body = &state.body("Body1").unwrap().body;
+    assert_eq!(body.face_count(), 6, "{degrees}, {d}");
+    let angle = degrees.to_radians();
+    let (v, want) = (solidcraft_kernel::measure(body).unwrap().volume, 25.0 * angle * under_the_arc(25.0 + d));
+    assert!((v - want).abs() < 0.02 * angle, "{degrees}, {d}: {v} vs {want}");
+}
+
+/// #36371: the torus-like top of a quarter turn, moved by itself, was refused at every distance,
+/// while the full turn built. The issue's part and pick, out 1 and in 1: 28834.40 and 26306.94 mm³.
+#[test]
+fn offset_face_moves_the_torus_like_top_of_a_quarter_turn() {
+    for d in [1.0, -1.0] {
+        moves_the_arc_top(90.0, [27.522139848351216, 23.31402341013513, -22.41573637096966], d);
+    }
+}
+
+/// #36371: the same top at other angles, out 1, in 1 and out 0.01, picked 35.5 from the axis in the
+/// middle of the turn.
+#[test]
+fn offset_face_moves_the_torus_like_top_of_every_part_turn() {
+    for d in [1.0, -1.0, 0.01] {
+        for degrees in [30.0_f64, 155.0, 180.0, 270.0] {
+            let (at, high) = (degrees.to_radians() / 2.0, (625.0_f64 - 110.25).sqrt());
+            moves_the_arc_top(degrees, [35.5 * at.det_cos(), 35.5 * at.det_sin(), -high], d);
+        }
+    }
+}
+
 /// #35553: a sketch authored in an assembly component on a face of one of its own child or nested
 /// descendant parts keeps its live placement relative to that assembly, so an earlier
 /// `CapturePosition` move of the part or its intermediate subassembly moves the sketch plane and
@@ -2733,4 +2791,66 @@ fn a_pin_switched_on_in_a_0_18_2_design_keeps_to_its_cap() {
             }
         }
     }
+}
+
+/// A hole through both lugs of a fork, cut by a pin that is kept: the hole's wall is two pieces, and
+/// the pin's side has the same name. Offset Face on both pieces widens the hole in the fork alone,
+/// as it does when the pin is not kept.
+#[test]
+fn offset_face_on_a_hole_through_two_lugs_works_beside_the_kept_tool() {
+    let r = |radius: f64| 6720.0 - 16.0 * std::f64::consts::PI * radius * radius;
+    for keep in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 20, "operation": "new", "body_name": "Fork"}));
+        run(&mut s, "solid.box", json!({"corner": [-6, -11, 8], "length": 17, "width": 22, "height": 4, "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"base": [2, 0, 0], "radius": 5, "height": 20, "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "solid.combine", json!({"target": "Fork", "tools": ["Pin"], "operation": "cut", "keep_tools": keep}));
+        assert!((body_volume(&mut s, "Fork") - r(5.0)).abs() < 1e-6);
+        run(&mut s, "solid.offset_face", json!({"body": "Fork", "faces": [[7, 0, 4], [7, 0, 16]], "distance": -0.2, "name": "Clearance"}));
+        assert!((body_volume(&mut s, "Fork") - r(5.2)).abs() < 1e-6, "kept {keep}: {}", body_volume(&mut s, "Fork"));
+        run(&mut s, "timeline.edit", json!({"feature": "Clearance", "set": {"distance": "-0.5"}}));
+        assert!((body_volume(&mut s, "Fork") - r(5.5)).abs() < 1e-6, "kept {keep}, edited: {}", body_volume(&mut s, "Fork"));
+        if keep {
+            assert!((body_volume(&mut s, "Pin") - 500.0 * std::f64::consts::PI).abs() < 1e-6, "the pin stays as it is");
+        }
+    }
+}
+
+/// The same hole in a fork with a long tail: a slit between them is edited to go right through, the
+/// tail keeps the name `Fork`, and both pieces of the wall are on the part that is split off. The
+/// Offset Face made before the edit still widens the hole there.
+#[test]
+fn offset_face_on_a_hole_follows_its_wall_onto_a_part_that_is_split_off() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 40, "width": 20, "height": 20, "operation": "new", "body_name": "Fork"}));
+    run(&mut s, "solid.box", json!({"corner": [-6, -11, 8], "length": 17, "width": 22, "height": 4, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [2, 0, 0], "radius": 5, "height": 20, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-8, -11, 1], "length": 1, "width": 22, "height": 30, "operation": "cut", "name": "Slit"}));
+    run(&mut s, "solid.offset_face", json!({"body": "Fork", "faces": [[7, 0, 4], [7, 0, 16]], "distance": -0.2}));
+    run(&mut s, "timeline.edit", json!({"feature": "Slit", "set": {"corner": [-8, -11, -1]}}));
+    s.refresh();
+    assert_eq!(failures(&s), Vec::<String>::new());
+    let holed = 5520.0 - 16.0 * std::f64::consts::PI * 5.2 * 5.2;
+    assert!((body_volume(&mut s, "Fork") - 8800.0).abs() < 1e-6, "the tail stays as it is");
+    let total = total_volume(&mut s);
+    assert!((total - 8800.0 - holed).abs() < 1e-6, "{total}");
+}
+
+/// A pocket cut by a block that is kept, with a ring groove round the middle of its floor: the
+/// island inside the groove keeps the floor's own name. Offset Face on the island lowers it alone,
+/// not the floor outside the groove.
+#[test]
+fn offset_face_on_an_island_in_a_pocket_leaves_the_floor_round_it_beside_the_kept_tool() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 10], "length": 40, "width": 40, "height": 10, "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true}));
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 10], "major": 10, "minor": 2, "operation": "cut", "into": "Block"}));
+    let before = body_volume(&mut s, "Block");
+    run(&mut s, "solid.offset_face", json!({"body": "Block", "faces": [[1, 1, 10]], "distance": -1}));
+    // The island's top disc, r 8, goes down 1 mm, out to the groove's wall: r(z) = 10 - sqrt(4 - z^2).
+    let taken = before - body_volume(&mut s, "Block");
+    let root = std::f64::consts::PI / 3.0 + 3f64.sqrt() / 2.0;
+    let by_hand = std::f64::consts::PI * (100.0 - 20.0 * root + 4.0 - 1.0 / 3.0);
+    assert!((taken - by_hand).abs() < 1e-3, "{taken}, by hand {by_hand}");
 }

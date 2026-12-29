@@ -90,9 +90,9 @@ impl Category {
             | Sel::ExternalSketchCurve { .. }
             | Sel::SketchConstraint { .. }
             | Sel::Profile { .. } => Category::Sketch,
-            Sel::Face { .. } | Sel::Feature { .. } => Category::Faces,
-            Sel::Edge { .. } => Category::Edges,
-            Sel::Vertex { .. } | Sel::PointCloudPoint { .. } => Category::Vertices,
+            Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => Category::Faces,
+            Sel::Edge { .. } | Sel::CutEdge { .. } => Category::Edges,
+            Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::PointCloudPoint { .. } => Category::Vertices,
             Sel::Body { .. } | Sel::Occurrence { .. } => Category::Bodies,
             Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } | Sel::JointOrigin { .. } => {
                 Category::Construction
@@ -494,7 +494,7 @@ pub fn rows(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Row> {
 
 /// [`rows`], with how many things were under the cursor in all.
 fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Row>, usize) {
-    let mut hits = if through { crate::viewport::pick_through(app, proj, pos) } else { crate::viewport::pick_all(app, proj, pos) };
+    let mut hits = crate::viewport::pick_rows(app, proj, pos, through);
     // a weld's bead is no body of the design: no face, edge or body of it can be selected
     hits.retain(|hit| match hit {
         Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } => app.session.weld_of_body(body).is_none(),
@@ -599,9 +599,10 @@ fn order(app: &SolveApp, proj: &Proj, pos: Pos2, found: Vec<(Hit, Sel)>, sketchi
 }
 
 /// The body a hit lies on (the origin point, a vertex of no body, has none).
-fn body_of(h: &Hit) -> Option<&str> {
+pub(crate) fn body_of(h: &Hit) -> Option<&str> {
     match h {
         Hit::Vertex { body, .. } | Hit::Edge { body, .. } | Hit::Face { body, .. } if !body.is_empty() => Some(body),
+        Hit::CutFace { body, .. } | Hit::CutEdge { body, .. } | Hit::CutVertex { body, .. } => Some(body),
         _ => None,
     }
 }
@@ -618,6 +619,7 @@ fn hit_depth(
     let along = |p: cad_values::Vec3| Some((p - o).dot(d)).filter(|t| t.is_finite());
     match h {
         Hit::Vertex { point, .. } | Hit::Face { point, .. } => along(*point),
+        Hit::CutFace { point, .. } | Hit::CutEdge { point, .. } | Hit::CutVertex { point, .. } => along(*point),
         Hit::Edge { body, index: ei, mid, .. } => {
             let under = index.get(body.as_str()).and_then(|i| st.bodies.get(*i)).and_then(|b| {
                 let (m, place) = b.mesh_in_place();
@@ -657,9 +659,9 @@ fn rank(s: &Sel, sketching: bool) -> (u8, u8) {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::ExternalSketchPoint { .. } | Sel::PlacedSketchPoint { .. } => 0,
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => 1,
         Sel::SketchConstraint { .. } => 2,
-        Sel::Vertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
-        Sel::Edge { .. } => 4,
-        Sel::Face { .. } | Sel::Feature { .. } => 5,
+        Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
+        Sel::Edge { .. } | Sel::CutEdge { .. } => 4,
+        Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => 5,
         Sel::Body { .. } | Sel::Occurrence { .. } => 6,
         Sel::Profile { .. } => 7,
         Sel::Plane { .. } => 8,
@@ -763,6 +765,9 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
         }
         Sel::Edge { body, index, .. } => format!("Edge {} · {body}", index + 1),
         Sel::Face { body, index, .. } => format!("Face {} · {body}", solidcraft_engine::doc::face_numbers::number(*index)),
+        Sel::CutFace { body, .. } => tr!("cut_face.of_body", body = body),
+        Sel::CutEdge { body, .. } => tr!("cut_edge.of_body", body = body),
+        Sel::CutVertex { body, .. } => tr!("cut_vertex.of_body", body = body),
         Sel::Body { name } => format!("Body · {name}"),
         Sel::JointOrigin { name } => name.clone(),
         Sel::Occurrence { path } => format!("Occurrence {path:?}"),
@@ -796,13 +801,15 @@ fn icon(app: &SolveApp, sel: &Sel) -> &'static str {
         | Sel::ExternalSketchPoint { .. }
         | Sel::PlacedSketchPoint { .. }
         | Sel::Vertex { .. }
+        | Sel::CutVertex { .. }
         | Sel::ConstructionPoint { .. }
         | Sel::PointCloudPoint { .. } => "point",
         Sel::SketchCurve { id, .. } => curve(app.session.active_sketch, id),
         Sel::ExternalSketchCurve { sketch, id } => curve(Some(*sketch), id),
         Sel::SketchConstraint { .. } => "dimension",
-        Sel::Edge { .. } => "fillet",
+        Sel::Edge { .. } | Sel::CutEdge { .. } => "fillet",
         Sel::Face { .. } | Sel::Feature { .. } => "presspull",
+        Sel::CutFace { .. } => "section",
         Sel::Body { .. } => "body",
         Sel::JointOrigin { .. } => "joint_origin",
         Sel::Occurrence { .. } | Sel::Drawing { .. } => "component",
@@ -821,6 +828,9 @@ fn short_label(app: &SolveApp, sel: &Sel) -> String {
         Sel::Vertex { .. } => "Vertex".to_string(),
         Sel::Edge { index, .. } => format!("Edge {}", index + 1),
         Sel::Face { index, .. } => format!("Face {}", solidcraft_engine::doc::face_numbers::number(*index)),
+        Sel::CutFace { .. } => tr!("cut_face.name").to_string(),
+        Sel::CutEdge { .. } => tr!("cut_edge.name").to_string(),
+        Sel::CutVertex { .. } => tr!("cut_vertex.name").to_string(),
         Sel::Body { name } => body_display_name(app, name),
         Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } => in_sketch(*sketch, &|sk| point_label(sk, id)),
         Sel::ExternalSketchCurve { sketch, id } => in_sketch(*sketch, &|sk| curve_label(sk, id)),
@@ -919,6 +929,7 @@ fn body_hierarchy(app: &SolveApp, body_name: &str) -> Vec<GroupSeg> {
 fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
     match sel {
         Sel::Vertex { body, .. } | Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Body { name: body } => body_hierarchy(app, body),
+        Sel::CutFace { body, .. } | Sel::CutEdge { body, .. } | Sel::CutVertex { body, .. } => body_hierarchy(app, body),
         Sel::Occurrence { path } => occurrence_chain(app, path),
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } => {
             let Some(sid) = app.session.active_sketch else { return Vec::new() };

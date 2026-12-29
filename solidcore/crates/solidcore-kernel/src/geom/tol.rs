@@ -11,6 +11,7 @@
 //! | [`zone_tol3d`]                         | `SmZoneTol3d(double)`                          |
 //! | [`xsect_tol3d`]                        | `SmXSectTol3d(double)`                         |
 //! | [`approx_tol3d`]                       | `SmApproxTol3d(double)`                        |
+//! | [`approximation_tolerance`]            | none (`cad_values::brep`'s, the tolerance a record's fitted net is made to) |
 //! | [`tol_mul`]                            | `operator*=(SmTol3d&, double)`                 |
 //! | (plain `f64`)                          | `operator double&`, `operator const double&` of every tolerance class |
 //! | [`SmallTopoType`]                      | `SmSmallTopoType`                              |
@@ -237,6 +238,13 @@ pub fn zone_tol3d(k: &Kernel, d: f64) -> f64 {
     })
 }
 
+/// Not upstream (#37969): ten times the tolerance `d`, how far from a boundary a point has to be
+/// to lie well off it.
+#[must_use]
+pub fn well_off_tol3d(d: f64) -> f64 {
+    10.0 * d
+}
+
 /// `SmXSectTol3d(double)`: [`USE_DEFAULT`] becomes twice the system zone tolerance,
 /// then `fabs`.
 #[must_use]
@@ -258,6 +266,10 @@ pub fn approx_tol3d(k: &Kernel, d: f64) -> f64 {
         d
     })
 }
+
+/// Not upstream: the tolerance a face's fitted net is made to, from the tolerances a record
+/// states for the face and its body (the record's own rule, for the layers above the kernel).
+pub use cad_values::brep::approximation_tolerance;
 
 /// `operator*=(SmTol3d&, double)`: `tol * d` (no `fabs`, as upstream).
 #[must_use]
@@ -562,8 +574,10 @@ pub fn contact_reach(contact: f64, size: f64) -> f64 {
 /// How far a distance read off two copies of the same geometry can stand past the true
 /// one by rounding alone: `γ_32` of `size`, the largest coordinate a point of either copy
 /// has ([`within_contact_tol`] derives it). Shared by the contact and the coincidence rule,
-/// so both read a length at their tolerance the same way.
-fn rounding_of_copies(size: f64) -> f64 {
+/// so both read a length at their tolerance the same way, and by the tolerance update, whose
+/// raise of a vertex has to cover its gap as the check reads it off another copy of the body
+/// (`topology::brep::validation::assert_valid::brep`, `validate_and_update_body`).
+pub(crate) fn rounding_of_copies(size: f64) -> f64 {
     gamma(32) * size.abs()
 }
 
