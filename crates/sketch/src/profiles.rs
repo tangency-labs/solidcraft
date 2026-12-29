@@ -1735,8 +1735,8 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
     first_turn_at(back, kt, reach, leaving, |_, _| false)
 }
 
-/// [`first_turn`] where the pieces with two tags (`None` for the arriving one) `may_touch`
-/// ([`touch_same_way`]).
+/// [`first_turn`], where `may_touch` says which two pieces, by tag (`None` = the arriving one),
+/// [`touch_same_way`] applies to.
 fn first_turn_at<T: Copy>(
     back: f64,
     kt: f64,
