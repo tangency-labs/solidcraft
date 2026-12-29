@@ -2181,6 +2181,8 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) -> Result<()> {
         // solidcore made a closed shell a solid, scx keeps a sheet a sheet until it is stitched.
         let solid = made.traced().then(kernel::stitch(&[&made.body], 0.0)?);
         *made = made.remade(solid);
+        // `remade` keeps a closed surface a surface (#40402); this one is the solid it was saved as.
+        made.sheet = false;
     }
     Ok(())
 }
@@ -2728,7 +2730,7 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
         // A refusal of what was asked (a two-sided chamfer whose reference surface changes along
         // the seam, [`one_reference_along_each_seam`]) is the answer: the pieces set apart below no
         // longer say which surface each face was sewn from, so there it would not be seen.
-        Err(e) if stopped(&e) || !does_not_fit(&e) => return Err(e),
+        Err(e) if stopped(&e) || refuses_the_request(&e) => return Err(e),
         Err(e) => {
             // The code of the blend as it is, before the try below fails with its own.
             let code = match &e {
@@ -2771,6 +2773,19 @@ fn with_seam_ends_apart(sewn: &kernel::Body, round: SeamBlend<'_>, picks: &[Vec<
     let Some(apart) = kernel::seam_ends_set_apart(sewn)? else { return Ok(None) };
     let blended = round(&apart.kept, picks, false)?;
     Ok(Some(kernel::seam_ends_rejoined(&apart, &blended)?))
+}
+
+/// Whether `e` refuses what was asked (a bad parameter, a two-sided chamfer whose reference
+/// changes along the seam) and not the blend: no other way to blend the same seam answers it.
+/// Every refusal of the blend by the kernel is another matter, whatever its kind: scx refuses an
+/// edge that ends inside a larger face by the edge ([`kernel::KernelError::Refused`]), where
+/// main's kernel failed, so main's test for this ([`does_not_fit`], #41737) would leave
+/// [`with_seam_ends_apart`] untried there.
+fn refuses_the_request(e: &DocError) -> bool {
+    match e.peeled() {
+        DocError::Kernel(k) => matches!(k.peeled(), kernel::KernelError::Invalid(_)),
+        _ => true,
+    }
 }
 
 /// Whether `e` says a blend does not build (too large, or failed in the kernel), as opposed to a
@@ -2997,7 +3012,7 @@ fn round_to_faces(
     // they do not meet along whole edges.
     let rounded = match round_the_seam(&sewn, round) {
         Ok(rounded) => rounded,
-        Err(e) if whole || stopped(&e) || !does_not_fit(&e) => return Err(e),
+        Err(e) if whole || stopped(&e) || refuses_the_request(&e) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
@@ -4651,6 +4666,12 @@ mod tests {
         assert!(err.contains("the seam through [4, 3, 0] mm does not fit (the blend failed in the kernel)"), "{err}");
         assert!(!does_not_fit(&DocError::Invalid("chamfer sizes must be positive".into())));
         assert!(!does_not_fit(&DocError::Expr("no parameter `d2`".into())));
+        // What a seam's ends set apart can still build: every refusal of the blend itself.
+        assert!(!refuses_the_request(&DocError::Kernel(kernel::KernelError::Refused("an open rim".into()))));
+        assert!(!refuses_the_request(&too_large("too large")));
+        assert!(!refuses_the_request(&wrapper()));
+        assert!(refuses_the_request(&DocError::Kernel(kernel::KernelError::Invalid("chamfer sizes must be positive".into()))));
+        assert!(refuses_the_request(&DocError::Invalid("reference swaps sides".into())));
     }
 
     /// The refusal for several seams keeps the failure code of the blend of them all, though the

@@ -42717,7 +42717,9 @@ fn eval_feature_kind(
                 } else if *operation == Operation::Cut {
                     let mut kept = left.targets_unchanged(&before_names, targets);
                     let missed = kept.clone();
-                    kept.retain(|name| families.iter().filter(|pieces| pieces.contains(name)).all(|pieces| pieces.iter().all(|p| missed.contains(p))));
+                    kept.retain(|name| {
+                        families.iter().filter(|pieces| pieces.contains(name)).all(|pieces| pieces.iter().all(|p| missed.contains(p)))
+                    });
                     if !kept.is_empty() {
                         append_warning(warning, cut_targets_unchanged_note(&kept, CHECK));
                     }
