@@ -3518,6 +3518,7 @@ fn occurrence_rows_inner(
     if let Some(p) = r.secondary {
         if !selected {
             let_go_of_picks(app);
+            app.tree.picked_components.clear();
             let _ = app.run("select.set", json!({"items": [Sel::Occurrence { path: path.to_vec() }]}));
         }
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
@@ -6363,6 +6364,7 @@ fn entry_row(
     {
         if !selected && let Some(s) = &e.sel {
             let_go_of_picks(app);
+            app.tree.picked_components.clear();
             let _ = app.run("select.set", json!({ "items": [s] }));
         }
         acts.menu = Some((p, t));

@@ -1529,3 +1529,50 @@ fn clicking_an_occurrence_reveals_its_ancestors_even_while_rows_start_closed() {
     h.frames(2);
     assert!(h.app.tree.reveal_occurrence.is_none());
 }
+
+/// A right-click on a row outside the selection acts on that row alone: the design row, picked
+/// before, lets go, so a body's Move/Copy and V, on its row or on a part's, do not reach every
+/// body of the design.
+#[test]
+fn a_right_click_on_an_unpicked_row_lets_go_of_the_picked_design_row() {
+    use crate::context_menu::{Target, entries, run_item};
+    for (part, hide) in [(false, false), (false, true), (true, true)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = true;
+        two_bodies(&mut h);
+        let row = if part {
+            h.app.run("component.from_bodies", json!({"bodies": ["Left"]})).unwrap();
+            format!("row:occurrence:{}", h.app.session.doc.occurrences.last().unwrap().id)
+        } else {
+            "row:Left".into()
+        };
+        h.frames(3);
+        click(&mut h, "row:Untitled");
+        assert_eq!(h.app.tree.picked_components, vec![0]);
+        let at = crate::scenario::handle_at(&row).unwrap_or_else(|| panic!("{row} is not drawn"));
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            h.frame_with(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        h.frames(4);
+        assert_eq!(h.app.session.selection.len(), 1, "{row}: the right-click selects the row");
+        if hide {
+            crate::context_menu::close(&mut h.app);
+            h.frames(2);
+            crate::keymap::press(&mut h.app, "V", false);
+            h.frames(2);
+            let right = h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Right");
+            assert!(!right, "{row}: V leaves the body that was not clicked: {:?}", h.app.session.visibility.hidden_bodies);
+        } else {
+            let body = entries(&h.app, &Target::Body { name: "Left".into() }).into_iter().find(|i| i.label == "Move/Copy").unwrap();
+            run_item(&mut h.app, &body, egui::pos2(0.0, 0.0));
+            assert_eq!(move_bodies(&h.app), ["Left"], "Move/Copy takes the right-clicked body only");
+        }
+    }
+}
