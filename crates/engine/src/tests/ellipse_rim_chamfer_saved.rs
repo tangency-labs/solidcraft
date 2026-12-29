@@ -70,7 +70,11 @@ fn a_round_along_an_ellipse_cut_plate_takes_off_what_it_should() {
 
 /// #39533: `ellipse-plate-round-0.71.0.sc`, saved by SolidCraft 0.71.0, is the plate of
 /// [`a_round_along_an_ellipse_cut_plate_takes_off_what_it_should`] with its 1 mm round. It opens as
-/// saved, 5.8e-6 too large, and rebuilds as the same faces and edges with the right volume.
+/// saved and rebuilds as the same faces and edges, both with the right volume.
+///
+/// Test change: main holds the saved body to 742.8152, what 0.71.0 measured, 5.8e-6 too large
+/// because its measure counted a strip at each crease of the wall twice (the comment above). Here it
+/// is held to the volume worked out from the sizes, 742.810899, as the rebuilt one is.
 #[test]
 fn a_round_along_an_ellipse_cut_plate_saved_by_0_71_0_rebuilds_with_the_right_volume() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ellipse-plate-round-0.71.0.sc");
@@ -82,7 +86,7 @@ fn a_round_along_an_ellipse_cut_plate_saved_by_0_71_0_rebuilds_with_the_right_vo
         ["faces", "edges", "vertices"].map(|what| total[what].as_u64().unwrap())
     };
     let (saved, parts) = (volume(&mut s), counts(&mut s));
-    assert!((saved - 742.8152).abs() < 1e-4, "shown as saved: {saved}");
+    assert!(rel(saved, right) < 2e-7, "shown as saved: {saved} against {right}");
     let said = s.settle_recheck(true);
     assert!(said.is_empty() && !s.is_dirty(), "the same body within its tolerance: {said:?}");
     let rebuilt = volume(&mut s);
