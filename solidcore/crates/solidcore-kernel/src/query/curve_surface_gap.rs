@@ -17971,7 +17971,7 @@ mod tests {
         for profile in profiles {
             // (a term each half has an eighth of, more on the right of the range)
             let run = |corners: &[f64], enough: f64, no_use: Option<NoUse>| {
-                let mut end = |t: f64| Ok(Some(profile(t)));
+                let mut end = |t: f64| -> Result<Option<f64>> { Ok(Some(profile(t))) };
                 bisect_core_with(
                     [0.0, 1.0],
                     32,
