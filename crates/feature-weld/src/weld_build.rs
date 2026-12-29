@@ -9714,7 +9714,7 @@ fn leg_room(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
             FilletSize::Throat(a) => (room * half - dip) / a,
         };
         if share < 1.0 && tight.as_ref().is_none_or(|t| share < t.share) {
-            tight = Some(LegRoom { share, part, rising: foot::rises(pick, parts, (part, f)), asked: legs[i], fits: room, middle: false, hole });
+            tight = Some(LegRoom { share, part, rising: foot::rises(pick, parts, (part, f)), asked: legs[i], fits: room, middle: false });
         }
     }
     let middle = vadd(c.root, vscale(c.along, 0.5 * (c.from + c.to)));
