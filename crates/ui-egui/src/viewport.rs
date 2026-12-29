@@ -11575,6 +11575,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.gpu.map(|g| g.tess).hash(&mut h);
     app.session.active_component.hash(&mut h);
     app.session.active_occurrence_path.hash(&mut h);
+    // The saved tolerance zone adds its colours to the palette kept with the feedback.
+    crate::model_gdt::zone_key(app).hash(&mut h);
     app.ui.visual_style.hash(&mut h);
     // A surface analysis colours the faces itself: a whole hovered body is then drawn again,
     // not lit in the model's draw (`hovered_in_model`).
@@ -11766,7 +11768,6 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     for (a, b) in preview_axis_segments(app) {
         [a.x, a.y, a.z, b.x, b.y, b.z].map(f64::to_bits).hash(&mut h);
     }
-    crate::model_gdt::zone_key(app).hash(&mut h);
     // The routes' centrelines follow the shown placements (a drag moves them) and the routes
     // themselves (a command makes or edits one), so both belong to the key.
     routes.len().hash(&mut h);
