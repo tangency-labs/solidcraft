@@ -10,7 +10,7 @@ use crate::kernel::PlanarPiece;
 use cad_geom::circle_points::arc_cover;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_feature_drawing::round_axes::{EdgeShape, RoundBody, RoundEdge, round_axis, side_on_axes};
+use solidcraft_feature_drawing::round_axes::{EdgeShape, NotGiven, RoundBody, RoundEdge, round_axis, side_on_axes};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::LinkGeom;
 
@@ -257,17 +257,19 @@ impl RoundBody for Asked<'_> {
     fn tolerance(&self) -> f64 {
         self.0.tolerance()
     }
-    fn axis(&self, face: usize) -> Option<(Vec3, Vec3)> {
-        round_axis(&self.0.face_exact(face)?.surface)
+    fn axis(&self, face: usize) -> std::result::Result<Option<(Vec3, Vec3)>, NotGiven> {
+        self.0.face_exact(face).map(|exact| round_axis(&exact.surface)).ok_or(NotGiven)
     }
-    fn face_edges(&self, face: usize) -> Option<Vec<u32>> {
-        Some(self.0.topology().face_edge_loops(face)?.into_iter().flatten().map(|(edge, _)| edge).collect())
+    fn face_edges(&self, face: usize) -> std::result::Result<Vec<u32>, NotGiven> {
+        let loops = self.0.topology().face_edge_loops(face).ok_or(NotGiven)?;
+        Ok(loops.into_iter().flatten().map(|(edge, _)| edge).collect())
     }
-    fn edge(&self, edge: u32) -> Option<RoundEdge> {
-        let index = usize::try_from(edge).ok()?;
-        let [start, end] = self.0.topology().edge_vertices(index)?;
-        let point = |vertex: u32| self.0.vertex_point(usize::try_from(vertex).ok()?);
-        Some(RoundEdge { ends: [point(start)?, point(end)?], shape: EdgeShape::of(&self.0.edge_exact(index)?) })
+    fn edge(&self, edge: u32) -> std::result::Result<RoundEdge, NotGiven> {
+        let index = usize::try_from(edge).map_err(|_| NotGiven)?;
+        let [start, end] = self.0.topology().edge_vertices(index).ok_or(NotGiven)?;
+        let point = |vertex: u32| usize::try_from(vertex).ok().and_then(|v| self.0.vertex_point(v)).ok_or(NotGiven);
+        let shape = EdgeShape::of(&self.0.edge_exact(index).ok_or(NotGiven)?);
+        Ok(RoundEdge { ends: [point(start)?, point(end)?], shape })
     }
 }
 

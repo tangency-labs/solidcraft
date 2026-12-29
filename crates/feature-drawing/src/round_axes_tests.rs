@@ -14,18 +14,18 @@ impl RoundBody for Brep {
     fn tolerance(&self) -> f64 {
         self.tolerance
     }
-    fn axis(&self, face: usize) -> Option<(Vec3, Vec3)> {
-        round_axis(&self.faces.get(face)?.surface)
+    fn axis(&self, face: usize) -> Result<Option<(Vec3, Vec3)>, NotGiven> {
+        self.faces.get(face).map(|f| round_axis(&f.surface)).ok_or(NotGiven)
     }
-    fn face_edges(&self, face: usize) -> Option<Vec<u32>> {
+    fn face_edges(&self, face: usize) -> Result<Vec<u32>, NotGiven> {
         let edges = |l: &Loop| if let Loop::Edges { edges } = l { edges.iter().map(|u| u.edge).collect() } else { Vec::new() };
-        Some(self.faces.get(face)?.loops.iter().flat_map(edges).collect())
+        Ok(self.faces.get(face).ok_or(NotGiven)?.loops.iter().flat_map(edges).collect())
     }
-    fn edge(&self, edge: u32) -> Option<RoundEdge> {
-        let e = self.edges.get(edge as usize)?;
-        let point = |v: u32| self.vertices.get(v as usize).map(|v| Vec3::from(v.point));
+    fn edge(&self, edge: u32) -> Result<RoundEdge, NotGiven> {
+        let e = self.edges.get(edge as usize).ok_or(NotGiven)?;
+        let point = |v: u32| self.vertices.get(v as usize).map(|v| Vec3::from(v.point)).ok_or(NotGiven);
         let exact = EdgeExact { curve: e.curve.clone(), form: e.nurbs.as_deref().cloned(), interval: e.interval };
-        Some(RoundEdge { ends: [point(e.vertices[0])?, point(e.vertices[1])?], shape: EdgeShape::of(&exact) })
+        Ok(RoundEdge { ends: [point(e.vertices[0])?, point(e.vertices[1])?], shape: EdgeShape::of(&exact) })
     }
 }
 
@@ -197,10 +197,12 @@ fn an_end_on_an_intersection_curve_reaches_past_it_by_its_tolerance() {
     }
 }
 
-/// A body that counts what it is asked, and doesn't give the edge `without`.
+/// A body that counts the edges it is asked for, and doesn't give the edge `without` or the surface of
+/// the face `blank`.
 struct Counted {
     body: Brep,
     without: Option<u32>,
+    blank: Option<usize>,
     asked: RefCell<Vec<u32>>,
 }
 
@@ -211,36 +213,38 @@ impl RoundBody for Counted {
     fn tolerance(&self) -> f64 {
         self.body.tolerance
     }
-    fn axis(&self, face: usize) -> Option<(Vec3, Vec3)> {
-        self.body.axis(face)
+    fn axis(&self, face: usize) -> Result<Option<(Vec3, Vec3)>, NotGiven> {
+        if Some(face) == self.blank { Err(NotGiven) } else { self.body.axis(face) }
     }
-    fn face_edges(&self, face: usize) -> Option<Vec<u32>> {
+    fn face_edges(&self, face: usize) -> Result<Vec<u32>, NotGiven> {
         self.body.face_edges(face)
     }
-    fn edge(&self, edge: u32) -> Option<RoundEdge> {
+    fn edge(&self, edge: u32) -> Result<RoundEdge, NotGiven> {
         self.asked.borrow_mut().push(edge);
-        self.body.edge(edge).filter(|_| Some(edge) != self.without)
+        if Some(edge) == self.without { Err(NotGiven) } else { self.body.edge(edge) }
     }
 }
 
 /// A body is asked for an edge once, also when two faces of a feature share it, and only for the edges
-/// of a feature the view sees from the side. A feature with an edge the body doesn't give is left out.
+/// of a feature the view sees from the side. Where it doesn't give an edge or a face's surface, there is
+/// no line that might end short.
 #[test]
-fn an_edge_is_asked_for_once_and_one_not_given_leaves_its_feature_out() {
+fn an_edge_is_asked_for_once_and_a_missing_answer_shortens_no_line() {
     let mut body = round(TAU);
     add_round(&mut body, L, L + 30.0, R, TAU);
     // The second face's near rim (edge 3) is the first one's far rim (edge 1).
     body.faces[1].loops = vec![uses(&[1, 5, 4, 5])];
-    let ask = |without: Option<u32>, view: Vec3| {
-        let counted = Counted { body: body.clone(), without, asked: RefCell::new(Vec::new()) };
+    let ask = |without: Option<u32>, blank: Option<usize>, view: Vec3| {
+        let counted = Counted { body: body.clone(), without, blank, asked: RefCell::new(Vec::new()) };
         let found = side_on_axes(&counted, view).unwrap();
         let mut asked = counted.asked.into_inner();
         asked.sort_unstable();
         (found.len(), asked)
     };
-    assert_eq!(ask(None, FRONT), (1, vec![0, 1, 2, 4, 5]));
-    assert_eq!(ask(None, Vec3::X), (0, vec![]));
-    assert_eq!(ask(Some(4), FRONT).0, 0);
+    assert_eq!(ask(None, None, FRONT), (1, vec![0, 1, 2, 4, 5]));
+    assert_eq!(ask(None, None, Vec3::X), (0, vec![]));
+    assert_eq!(ask(Some(4), None, FRONT).0, 0);
+    assert_eq!(ask(None, Some(1), FRONT).0, 0);
 }
 
 /// More curve points than a scan reads are refused, a shared edge's counted for each face.

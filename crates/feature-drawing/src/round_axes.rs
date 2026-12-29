@@ -28,18 +28,22 @@ const SAME_WAY: f64 = 1.0 - 1e-9;
 /// How far past half a turn the faces must go: a slot's end is exactly half a turn.
 const OVER_HALF: f64 = 1e-6;
 
+/// The body doesn't give what was asked of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotGiven;
+
 /// What the scan asks of a body. Its faces and edges go by the body's own numbers.
 pub trait RoundBody {
     /// How many faces it has.
     fn face_count(&self) -> usize;
     /// How far apart two of its points may be and still be one (mm).
     fn tolerance(&self) -> f64;
-    /// The axis of face `face` when the body gives it as a cylinder or a cone ([`round_axis`]).
-    fn axis(&self, face: usize) -> Option<(Vec3, Vec3)>;
-    /// The edges round face `face`, each as often as its loops use it. `None` when the body doesn't say.
-    fn face_edges(&self, face: usize) -> Option<Vec<u32>>;
-    /// Edge `edge`. `None` when the body doesn't give its curve or its ends.
-    fn edge(&self, edge: u32) -> Option<RoundEdge>;
+    /// The axis of face `face` when it is a cylinder or a cone ([`round_axis`]).
+    fn axis(&self, face: usize) -> Result<Option<(Vec3, Vec3)>, NotGiven>;
+    /// The edges round face `face`, each as often as its loops use it.
+    fn face_edges(&self, face: usize) -> Result<Vec<u32>, NotGiven>;
+    /// Edge `edge`: its curve and both its ends.
+    fn edge(&self, edge: u32) -> Result<RoundEdge, NotGiven>;
 }
 
 /// An edge as the scan reads it.
@@ -81,9 +85,7 @@ impl EdgeShape {
             Curve::Line { .. } => EdgeShape::Line,
             Curve::Circle { frame, radius } => conic(frame, [*radius; 2], axis_of(frame).map(|(_, normal)| normal)),
             Curve::Ellipse { frame, radii } => conic(frame, *radii, None),
-            Curve::SurfaceIntersection { leader, tolerance, .. } => {
-                EdgeShape::Hull { points: hull(leader), pad: if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 } }
-            }
+            Curve::SurfaceIntersection { leader, tolerance, .. } => EdgeShape::Hull { points: hull(leader), pad: *tolerance },
             curve => EdgeShape::Hull { points: hull(curve), pad: 0.0 },
         }
     }
@@ -107,8 +109,9 @@ pub struct Refused(pub &'static str);
 
 /// The round features of `body` whose axes a view looking along `view_normal` sees from the
 /// side, in the order of their first faces. A face whose surface or curves are not finite is left
-/// out; the bounds above are refused. A feature with an edge the body doesn't give is left out: its
-/// line might end short.
+/// out; the bounds above are refused. Where the body doesn't give one of a feature's edges, that
+/// feature is left out, and where it doesn't give a face's surface, every feature is: a line might end
+/// short.
 ///
 /// The ends are exact where the faces end on circles square to the axis or on straight sides, and
 /// a bound (the control points' hull) where they end on a spline.
@@ -124,7 +127,8 @@ pub fn side_on_axes(body: &dyn RoundBody, view_normal: Vec3) -> Result<Vec<Round
     // Each axis line: a point on it, its unit direction, and its faces in the body's order.
     let mut groups: Vec<(Vec3, Vec3, Vec<usize>)> = Vec::new();
     for face in 0..face_count {
-        let Some((point, axis)) = body.axis(face) else { continue };
+        let Ok(found) = body.axis(face) else { return Ok(Vec::new()) };
+        let Some((point, axis)) = found else { continue };
         rounds += 1;
         if rounds > MAX_ROUND_FACES {
             return Err(Refused("a body of more than 4096 cylinder and cone faces"));
@@ -176,7 +180,7 @@ fn off_line(p: Vec3, q: Vec3, axis: Vec3) -> f64 {
 /// doesn't give. `edges` keeps the edges asked for so far.
 fn reach(
     body: &dyn RoundBody,
-    edges: &mut BTreeMap<u32, Option<RoundEdge>>,
+    edges: &mut BTreeMap<u32, Result<RoundEdge, NotGiven>>,
     (point, axis): (Vec3, Vec3),
     faces: Vec<usize>,
     tol: f64,
@@ -188,7 +192,7 @@ fn reach(
     let mut whole = false;
     let mut rims = Vec::new();
     for &face in &faces {
-        let Some(used) = body.face_edges(face) else { return Ok(None) };
+        let Ok(used) = body.face_edges(face) else { return Ok(None) };
         let mut uses: BTreeMap<u32, usize> = BTreeMap::new();
         for e in used {
             *uses.entry(e).or_insert(0) += 1;
@@ -196,7 +200,7 @@ fn reach(
         // A seam, used twice by the face's loops, closes it round the axis.
         whole |= uses.values().any(|n| *n >= 2);
         for &e in uses.keys() {
-            let Some(edge) = edges.entry(e).or_insert_with(|| body.edge(e)) else { return Ok(None) };
+            let Ok(edge) = edges.entry(e).or_insert_with(|| body.edge(e)) else { return Ok(None) };
             for end in edge.ends.into_iter().filter(|p| p.is_finite()) {
                 seen.at(end, true)?;
             }
@@ -215,7 +219,9 @@ fn reach(
                     for p in points {
                         seen.at(*p, true)?;
                     }
-                    seen.span = (seen.span.0 - pad, seen.span.1 + pad);
+                    if pad.is_finite() && *pad > 0.0 {
+                        seen.span = (seen.span.0 - pad, seen.span.1 + pad);
+                    }
                 }
             }
         }
