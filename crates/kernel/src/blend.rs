@@ -924,6 +924,25 @@ fn carried_on_failure((what, why): FailedStep) -> KernelError {
     KernelError::Failed(format!("the blend runs off the flat face beside its edge, and building it with that face carried on failed {what}: {why}"))
 }
 
+/// How far from the edge's line, square to it and signed along `plane`'s y, the blend's material `fill`
+/// stands over the flat face `c` carried on (`plane` its frame along and across the edge). `None` where it
+/// could not be read.
+fn covers_as_far(c: &scx_blend::CarriedFace, plane: &solidcraft_values::Plane, fill: &Body) -> Option<f64> {
+    use scx_num::math::Affine;
+    let onto = Affine::into_plane_frame(crate::body::xp(plane.origin), crate::body::xv(plane.x), crate::body::xv(plane.y)).ok()?;
+    let (x, y, z, by) = (onto.x_axis(), onto.y_axis(), onto.z_axis(), onto.translation_part());
+    // By columns, as `place_matrix` takes it: by rows, a wall's frame turns the other way and nothing stands over it.
+    let onto = [[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [z.x, z.y, z.z, 0.0], [by.x, by.y, by.z, 1.0]];
+    let across = crate::place_matrix(fill, onto).ok()?.exact_bounds().ok()?;
+    // The face lies on the side of the edge's line away from the other face's material.
+    Some(if c.other_side > 0.0 { across.min.y } else { across.max.y })
+}
+
+/// How near a line in a carried-on face's plane counts as on it, on a body of size `size`.
+fn near_a_line(size: f64) -> f64 {
+    (size * 1e-9).max(1e-6)
+}
+
 /// Whether the slab that carries a flat face on (`c`, `plane` its frame along and across the edge) closes
 /// an opening where the blend's material `fill` stands over it: a hole, a slot, a pocket or a notch, or a
 /// bore up through a boss. What the blend covers of the face's plane between the slab's two ends and
@@ -937,13 +956,8 @@ fn closes_opening(body: &Body, c: &scx_blend::CarriedFace, plane: &solidcraft_va
         vector2d::Point2,
     };
     use solidcraft_values::{Loop2, Region2, Vec2};
-    let onto = Affine::into_plane_frame(crate::body::xp(plane.origin), crate::body::xv(plane.x), crate::body::xv(plane.y)).ok()?;
-    let (x, y, z, by) = (onto.x_axis(), onto.y_axis(), onto.z_axis(), onto.translation_part());
-    let onto = [[x.x, y.x, z.x, by.x], [x.y, y.y, z.y, by.y], [x.z, y.z, z.z, by.z], [0.0, 0.0, 0.0, 1.0]];
-    let across = crate::place_matrix(fill, onto).ok()?.exact_bounds().ok()?;
-    // The face lies on the side of the edge's line away from the other face's material.
-    let out = if c.other_side > 0.0 { across.min.y } else { across.max.y };
-    let near = (size * 1e-9).max(1e-6);
+    let out = covers_as_far(c, plane, fill)?;
+    let near = near_a_line(size);
     if out.abs() <= near {
         return Some(false);
     }
@@ -3454,6 +3468,50 @@ mod tests {
             let full = section(r) * 24.0;
             assert!(m.shells == 1 && (full - added).abs() < 0.05, "r {r}: added {added} of {full}");
             assert!(m.bbox.min.dist(before.bbox.min) < BOX_SLACK && m.bbox.max.dist(before.bbox.max) < BOX_SLACK, "r {r}: {:?}", m.bbox);
+        }
+    }
+
+    /// A plate 30 x `width` x 10 below z = 0, a step `high` on it from y = `wall` to its back, and a hole of
+    /// radius `q` right down through both at (`x`, `y`).
+    fn low_step_with_hole([width, wall, high]: [f64; 3], hole: Option<[f64; 3]>) -> Body {
+        let plate = crate::box_solid(Vec3::new(0.0, 0.0, -10.0), Vec3::new(30.0, width, 0.0)).unwrap();
+        let step = crate::box_solid(Vec3::new(0.0, wall, 0.0), Vec3::new(30.0, width, high)).unwrap();
+        drilled(crate::boolean(&plate, &step, crate::BoolOp::Union).unwrap().unwrap(), hole)
+    }
+
+    fn drilled(body: Body, hole: Option<[f64; 3]>) -> Body {
+        let Some([x, y, q]) = hole else { return body };
+        let drill = crate::cylinder(Vec3::new(x, y, -30.0), Vec3::Z, q, 80.0).unwrap();
+        crate::boolean(&body, &drill, crate::BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// Whether carrying a face on closes an opening is read in that face's own plane, a wall's as well as a
+    /// floor's. The material stands 5 out from the foot and 5 up: with nothing in the way both faces go on
+    /// under it, and a bore into the wall, or one down through the floor, is closed there.
+    #[test]
+    fn an_opening_in_a_carried_on_wall_is_seen() {
+        let fill = crate::box_solid(Vec3::new(0.0, 9.0, 0.0), Vec3::new(30.0, 14.0, 5.0)).unwrap();
+        let bore = |from: Vec3, along: Vec3| crate::cylinder(from, along, 1.0, 14.0).unwrap();
+        let (into_wall, down) = (bore(Vec3::new(15.0, 10.0, 3.0), Vec3::Y), bore(Vec3::new(15.0, 11.0, -12.0), Vec3::Z));
+        let plain = low_step_with_hole([30.0, 14.0, 8.0], None);
+        for (tool, wall_opens, floor_opens) in [(None, false, false), (Some(&into_wall), true, false), (Some(&down), false, true)] {
+            let body = tool.map_or_else(|| plain.clone(), |t| crate::boolean(&plain, t, crate::BoolOp::Cut).unwrap().unwrap());
+            let (picked, _) = crate::scx::ops::blend::picked_edges(&body, &[Vec3::new(5.0, 14.0, 0.0)]).unwrap();
+            let id = body.edge_id(picked[0]).unwrap();
+            let found = crate::scx::with_cx(|cx| scx_blend::carried_faces(body.scx().unwrap(), id, 5.0, &mut cx.budget(), cx.stop)).unwrap();
+            assert_eq!(found.len(), 2, "the wall and the floor");
+            for c in &found {
+                let plane = solidcraft_values::Plane { origin: of_point(c.origin), x: of_scx(c.along), y: of_scx(c.across) };
+                let is_wall = c.across.z.abs() > 0.5;
+                let far = covers_as_far(c, &plane, &fill).unwrap();
+                assert!((far + 5.0 * c.other_side).abs() < 1e-9, "wall {is_wall}: the material reaches {far}");
+                let opens = if is_wall { wall_opens } else { floor_opens };
+                assert_eq!(
+                    closes_opening(&body, c, &plane, &fill, body.size()),
+                    Some(opens),
+                    "wall {is_wall}, an opening in the wall {wall_opens}, in the floor {floor_opens}"
+                );
+            }
         }
     }
 
