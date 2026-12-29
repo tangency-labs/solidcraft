@@ -2948,8 +2948,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if saved.is_none() && !rebuild {
         linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
     }
-    let (reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
-    super::component_link::settle_old_links(s);
+    let (mut reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
+    if let Some(warning) = super::component_link::settle_old_links(s) {
+        match reply.get_mut("warnings").and_then(Value::as_array_mut) {
+            Some(warnings) => warnings.push(json!(warning)),
+            None => reply["warnings"] = json!([warning]),
+        }
+    }
     if let Some(keep) = keep.filter(|_| as_saved) {
         keep.write(s);
     }
