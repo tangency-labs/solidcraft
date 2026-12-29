@@ -4,10 +4,12 @@
 //! parallel planes. Anything else answers with a status and why, never with a guessed zone.
 //!
 //! The face and the datums are the body's exact planes ([`solidcraft_doc::Document::flat_face`]),
-//! found again by name each time. Nothing is saved or changed.
+//! found again by name each time, and only by the name's exact history: a face that geometry alone
+//! finds may be another one. Nothing is saved or changed.
 //!
 //! Parallelism and perpendicularity are for 0° and 90° to the first datum. A later datum at that
-//! angle doesn't make up for a first one that isn't.
+//! angle doesn't make up for a first one that isn't. The zone is at exactly that angle, however
+//! little the model's own face is off it.
 //!
 //! What the datums hold follows from their directions alone. Orientation tolerances never hold a
 //! zone's position. A flat datum lets the part turn about its normal, so on its own it holds the
@@ -22,11 +24,14 @@ use solidcraft_doc::{Document, Model};
 use solidcraft_geom::gdt::{Characteristic, DatumReference};
 use solidcraft_kernel::midsurface::{OutwardPlane, planes_angle};
 use solidcraft_math::affine::{PARALLEL_ANGLE, directions_parallel};
+use solidcraft_math::least_width::square_to;
+use solidcraft_math::vector::dot;
 
 use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation_zone::{CoveredFace, MiddlePlane, ZoneDescription, ZoneFreedom, ZoneParams, ZoneResult, ZoneShapeWord};
+use crate::schema::component::OccurrencePath;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -39,16 +44,16 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(ZONE, "Inspect Toleranc
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<ZoneResult>)
-    .params("frame: id; occurrence?: [occurrence ids from the top down] a placement of the frame's component (default: where the frame's face stands) → the tolerance zone the frame asks for, read off the exact model: {frame, status, why?, datums, shape: between_two_planes, width_mm (the whole width, half on each side of the middle), middle: {point, normal} in the design's frame, angle_deg? (angularity: the model's angle between the face and the first datum), covers: {body, face, path?}, held, free}. held and free say what the datums fix: direction (which way the zone faces), angle (only its angle to the datum), turn (about the datum's normal), position (along the zone's normal). For flatness, parallelism, perpendicularity and angularity of a flat face against flat datum faces. Otherwise there is no zone, and status and why say the reason: lost|ambiguous|suppressed|failed|unmeasurable (the face or a datum isn't found as one face), invalid (the frame can't have a zone as it is, such as perpendicularity whose first datum isn't at 90°), not_yet (not described yet). Read-only.")];
+    .params("frame: id; occurrence?: [occurrence ids from the top down] a placement of the frame's component (default: where the frame's face stands) → the tolerance zone the frame asks for, read off the exact model: {frame, status, why?, datums, shape: between_two_planes, width_mm (the whole width, half on each side of the middle), middle: {point, normal} in the design's frame, angle_deg? (angularity: the model's angle between the face and the first datum), covers: {body, face, path?}, held, free}. held and free say what the datums fix: direction (which way the zone faces), angle (only its angle to the datum), turn (about the datum's normal), position (along the zone's normal). For flatness, parallelism, perpendicularity and angularity of a flat face against flat datum faces. Otherwise there is no zone, and status and why say the reason: lost|ambiguous|suppressed|failed|unmeasurable (the face or a datum isn't found as one face, or not by its name's exact history, so it may be another face), invalid (the frame can't have a zone as it is, such as perpendicularity whose first datum isn't at 90°, or a datum on another component's face, which annotation.check lists as other_component), not_yet (not described yet). Read-only.")];
 
 /// Two directions within this angle, in degrees, are at the same angle: the kernel's own measure of
 /// parallel edges.
 const SAME_ANGLE: f64 = PARALLEL_ANGLE.to_degrees();
 
 /// Why a frame has no zone to describe, with the word its reply gives.
-struct NoZone {
-    status: &'static str,
-    why: String,
+pub(super) struct NoZone {
+    pub(super) status: &'static str,
+    pub(super) why: String,
 }
 
 impl NoZone {
@@ -73,10 +78,10 @@ impl NoZone {
 }
 
 /// Where a frame's face and datums are looked up.
-struct Place<'a> {
+pub(super) struct Place<'a> {
     /// The design, with the moves of its parts that aren't captured yet.
     doc: &'a Document,
-    model: &'a Model,
+    pub(super) model: &'a Model,
     /// The frame's component.
     component: u64,
     /// Where that component stands, for its own faces: the placement asked for, else the one the
@@ -88,46 +93,91 @@ struct Place<'a> {
 }
 
 /// A flat datum a frame names.
-struct FlatDatum<'a> {
+pub(super) struct FlatDatum<'a> {
     letters: &'a str,
-    face: FlatFace,
+    pub(super) face: FlatFace,
+}
+
+/// What a frame's zone is made from, found on the model.
+pub(super) struct ZoneParts<'a> {
+    /// The face the frame is on, by name.
+    named: &'a ModelFace,
+    /// That face where it stands.
+    pub(super) own: FlatFace,
+    /// The way the zone faces where the model puts it: a unit normal on the side of the face's own.
+    pub(super) normal: [f64; 3],
+    /// The datums, primary first.
+    pub(super) datums: Vec<FlatDatum<'a>>,
+    /// The angle between the face and its first datum, 0 to 90 degrees; `None` without a datum.
+    angle: Option<f64>,
+    pub(super) held: Vec<ZoneFreedom>,
+    pub(super) free: Vec<ZoneFreedom>,
 }
 
 fn zone(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ZoneParams = crate::schema::read(ZONE, p)?;
     let id = request.frame;
     let doc = s.design_document();
-    let (plane, frame) = doc.annotations.frame(id).ok_or_else(|| bad(ZONE, format!("no feature control frame {id}")))?;
-    let path = request.occurrence.map(|path| path.0);
-    if let Some(path) = &path {
-        match doc.path_placement(path) {
-            Some((component, _)) if component == plane.component => {}
-            Some((component, _)) => {
-                return Err(bad(
-                    ZONE,
-                    format!("that occurrence places component {component}, and the frame belongs to component {}", plane.component),
-                ));
-            }
-            None => return Err(bad(ZONE, "that occurrence path is not in the design")),
-        }
-    }
-    let picked = match &frame.controls {
-        ModelControls::Face { face, .. } if doc.body_component(&face.body, face.origin_feature) == plane.component => Some(&face.path),
-        _ => None,
-    };
-    let place =
-        Place { doc: &doc, model: &s.model, component: plane.component, path: path.as_ref().or(picked).map(Vec::as_slice), asked: path.is_some() };
+    let (frame, place) = Place::of_frame(ZONE, &doc, &s.model, id, request.occurrence.as_ref())?;
     let (status, why, zone) = match place.describe(frame) {
         Ok(zone) => ("ok", None, Some(zone)),
         Err(none) => (none.status, Some(none.why), None),
     };
-    let datums = frame.datums.iter().map(|d| d.identifier.clone()).collect();
-    serde_json::to_value(ZoneResult { frame: id, status: status.into(), why, datums, zone }).map_err(EngineError::from)
+    serde_json::to_value(ZoneResult { frame: id, status: status.into(), why, datums: letters(frame), zone }).map_err(EngineError::from)
 }
 
-impl Place<'_> {
+/// The datums `frame` names, by letters, primary first.
+pub(super) fn letters(frame: &ModelFrame) -> Vec<String> {
+    frame.datums.iter().map(|d| d.identifier.clone()).collect()
+}
+
+impl<'a> Place<'a> {
+    /// The frame `id`, and where its face and datums are looked up: at `occurrence`, a placement of
+    /// its component, when that is given. `cmd` refuses a frame or a placement that isn't there.
+    pub(super) fn of_frame(
+        cmd: &str,
+        doc: &'a Document,
+        model: &'a Model,
+        id: u64,
+        occurrence: Option<&'a OccurrencePath>,
+    ) -> Result<(&'a ModelFrame, Place<'a>)> {
+        let (plane, frame) = doc.annotations.frame(id).ok_or_else(|| bad(cmd, format!("no feature control frame {id}")))?;
+        let asked = occurrence.map(|path| path.0.as_slice());
+        if let Some(path) = asked {
+            match doc.path_placement(path) {
+                Some((component, _)) if component == plane.component => {}
+                Some((component, _)) => {
+                    return Err(bad(
+                        cmd,
+                        format!("that occurrence places component {component}, and the frame belongs to component {}", plane.component),
+                    ));
+                }
+                None => return Err(bad(cmd, "that occurrence path is not in the design")),
+            }
+        }
+        let picked = match &frame.controls {
+            ModelControls::Face { face, .. } if doc.body_component(&face.body, face.origin_feature) == plane.component => Some(face.path.as_slice()),
+            _ => None,
+        };
+        Ok((frame, Place { doc, model, component: plane.component, path: asked.or(picked), asked: asked.is_some() }))
+    }
+
     /// The zone `frame` asks for here.
     fn describe(&self, frame: &ModelFrame) -> std::result::Result<ZoneDescription, NoZone> {
+        let ZoneParts { named, own, normal, angle, held, free, .. } = self.parts(frame)?;
+        Ok(ZoneDescription {
+            shape: ZoneShapeWord::BetweenTwoPlanes,
+            width_mm: frame.zone.value_mm,
+            middle: MiddlePlane { point: own.middle.into(), normal },
+            angle_deg: angle.filter(|_| frame.characteristic == Characteristic::Angularity),
+            covers: CoveredFace { body: named.body.clone(), face: named.name.clone(), path: self.path.unwrap_or(&named.path).to_vec() },
+            held,
+            free,
+        })
+    }
+
+    /// The face and the datums of `frame` here, and what the datums hold of its zone.
+    pub(super) fn parts<'f>(&self, frame: &'f ModelFrame) -> std::result::Result<ZoneParts<'f>, NoZone> {
         use Characteristic::*;
         let standard = self.doc.annotations.standard_in_use(self.component, &self.doc.units);
         frame.frame(standard).validate().map_err(|e| NoZone::invalid(e.0))?;
@@ -161,24 +211,20 @@ impl Place<'_> {
         {
             return Err(NoZone::invalid(format!("{needs}, and {} is at {}°", first.letters, (angle * 100.0).round() / 100.0)));
         }
+        let normal = zone_normal(frame.characteristic, &own, datums.first())
+            .ok_or_else(|| NoZone { status: "unmeasurable", why: "the way the zone faces can't be told".into() })?;
         let (held, free) = freedoms(&own, &datums);
-        Ok(ZoneDescription {
-            shape: ZoneShapeWord::BetweenTwoPlanes,
-            width_mm: frame.zone.value_mm,
-            middle: MiddlePlane { point: own.middle.into(), normal: own.normal.into() },
-            angle_deg: angles.first().copied().filter(|_| frame.characteristic == Angularity),
-            covers: CoveredFace { body: face.body.clone(), face: face.name.clone(), path: self.path.unwrap_or(&face.path).to_vec() },
-            held,
-            free,
-        })
+        Ok(ZoneParts { named: face, own, normal, datums, angle: angles.first().copied(), held, free })
     }
 
     /// The flat face `face` names here; `None` when it isn't flat. `what` is what the reason calls it.
+    /// A face of another component's body, saved without a placement of it, gives no zone:
+    /// `annotation.check` lists it as `other_component`.
     fn flat(&self, face: &ModelFace, what: &str) -> std::result::Result<Option<FlatFace>, NoZone> {
         let owner = self.doc.body_component(&face.body, face.origin_feature);
         let path = match self.path {
             Some(path) if owner == self.component => path,
-            _ if self.asked => {
+            _ if self.asked && !face.path.is_empty() => {
                 return Err(NoZone::not_yet(format!(
                     "{what}: body `{}` belongs to component {owner}, and where that stands for a placement of component {} isn't worked out yet",
                     face.body, self.component
@@ -187,12 +233,24 @@ impl Place<'_> {
             _ => &face.path,
         };
         let placed = ModelFace { path: path.to_vec(), ..face.clone() };
-        self.doc.flat_face(self.model, &placed).map_err(|status| NoZone::not_found(what, status))
+        let found = self.doc.flat_face(self.model, &placed).map_err(|status| NoZone::not_found(what, status))?;
+        // Only once the body is found: one that is gone is lost, whatever component it was of.
+        if owner != self.component && face.path.is_empty() {
+            return Err(NoZone::invalid(format!(
+                "{what}: body `{}` belongs to component {owner}, and the frame to component {}",
+                face.body, self.component
+            )));
+        }
+        if found.as_ref().is_some_and(|found| !found.exact) {
+            let why = format!("{what}: face `{}` isn't found by exact history, and the one face like it may be another: pick it again", face.name);
+            return Err(NoZone { status: "unmeasurable", why });
+        }
+        Ok(found)
     }
 
     /// The flat face that the datum `named` is, for a zone along `own`. A datum of another shape, or
     /// one with a material modifier, gives a reason: what it holds isn't worked out yet.
-    fn flat_datum<'a>(&self, named: &'a DatumReference, own: &FlatFace) -> std::result::Result<FlatDatum<'a>, NoZone> {
+    fn flat_datum<'f>(&self, named: &'f DatumReference, own: &FlatFace) -> std::result::Result<FlatDatum<'f>, NoZone> {
         let letters = named.identifier.as_str();
         let unknown = |why: &str| NoZone::not_yet(format!("datum {letters} {why}: what it holds isn't worked out yet"));
         let mut found = self.doc.annotations.datums_of(self.component).filter(|d| d.letters == letters);
@@ -222,6 +280,22 @@ fn angle_to(own: &FlatFace, datum: &FlatDatum) -> std::result::Result<f64, NoZon
         .map(|between| between.angle.to_degrees())
         .filter(|angle| angle.is_finite())
         .ok_or_else(|| NoZone { status: "unmeasurable", why: format!("the angle to datum {} can't be told", datum.letters) })
+}
+
+/// The way a zone of this type faces for the face `own`, on the side of its outward normal. The 0° of
+/// a parallelism and the 90° of a perpendicularity to the first datum are exact. Any other angle is
+/// the model's.
+fn zone_normal(characteristic: Characteristic, own: &FlatFace, first: Option<&FlatDatum>) -> Option<[f64; 3]> {
+    let own = own.normal.into();
+    let datum = first.map_or(own, |d| d.face.normal.into());
+    let normal = match characteristic {
+        Characteristic::Parallelism if dot(own, datum) < 0.0 => datum.map(|c| -c),
+        Characteristic::Parallelism => datum,
+        Characteristic::Perpendicularity => square_to(own, datum)?,
+        _ => own,
+    };
+    // `+ 0.0` turns a negative zero into a plain one.
+    Some(normal.map(|c| c + 0.0))
 }
 
 /// What `datums` hold of a zone along `own`, and what they leave free (the module's list).

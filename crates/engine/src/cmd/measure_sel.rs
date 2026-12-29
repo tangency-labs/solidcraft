@@ -13,7 +13,7 @@ use solidcraft_values::Vec3;
 use solidcraft_values::wire::Arr;
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
-use crate::cut_face::StandIns;
+use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
 use crate::schema::inspect::{
     EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
@@ -165,6 +165,8 @@ fn body_edge_len(b: &solidcraft_doc::ModelBody, index: usize, pts: &[Vec3], roun
         return curve_len(&shape, true, polyline);
     }
     let exact = || -> Option<f64> {
+        #[cfg(test)]
+        crate::tests::exact_edge_lengths::record();
         let (curve, interval) = b.body.edge_exact(index)?;
         let interval = Some(interval);
         let length = solidcraft_kernel::curves::arc_length(&curve, interval).ok()?;
@@ -515,7 +517,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
             let m = b.mesh();
-            let index = edge_index(&m, Some(*index), *point)?;
+            let index = if is_stand_in(body) { *index } else { edge_index(&m, Some(*index), *point)? };
             let pts = m.edges.get(index)?;
             let rim = m.circular_rim(index);
             if rim.len() > 1 {
@@ -563,7 +565,10 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 let pts = m.edges.get(edge).map_or(&[][..], Vec::as_slice);
                 body_edge_len(b, edge, pts, edge_round_within(b, &m, edge, false, tol), tol)
             };
-            if let Some(perimeter) = super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len).filter(|_| measure) {
+            // The exact length of a spline edge is worked out step by step along it: only for a Measure
+            // that shows it. A drag in Assemble mode reads every face here for its points (#35177).
+            let perimeter = measure.then(|| super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len)).flatten();
+            if let Some(perimeter) = perimeter {
                 json["perimeter_mm"] = json!(perimeter.total);
                 if let Some((outer, inner)) = perimeter.outer_inner {
                     json["outer_perimeter_mm"] = json!(outer);
@@ -683,7 +688,7 @@ pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>
 /// (a planar face's normal, a straight edge's direction) and, for an edge, whether it is a line,
 /// a circle, an arc or another curve.
 pub(super) fn resolve(s: &Session, st: &std::sync::Arc<solidcraft_doc::ModelState>, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
-    if matches!(sel, Sel::CutFace { .. }) {
+    if sel.cut().is_some() {
         let mut cuts = StandIns::new(st.clone());
         let face = cuts.stand_in(s, sel.clone()).ok()?;
         return resolve(s, &cuts.world(), &face);
@@ -982,8 +987,8 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
 /// vertices against one another, bounded sketch lines and axes against trimmed body faces, edges and
-/// whole bodies, points against whole bodies, and two whole bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
-/// triangles are their geometry.
+/// whole bodies, points, edges and faces against whole bodies, and two whole bodies against each other.
+/// Returns `None` for unsupported pairs and mesh bodies, whose triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
     let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
@@ -1056,6 +1061,27 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
             let y = body(y)?;
             let faces: Vec<usize> = (0..y.face_count()).collect();
             point_closest(*p, y, Members::Faces(&faces))
+        }
+        // Edges or faces and a whole body, likewise.
+        (Some(Exact::Edges { body: x, edges }), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let faces: Vec<usize> = (0..y.face_count()).collect();
+            edges_closest(body(x)?, edges, y, Members::Faces(&faces))
+        }
+        (Some(Exact::Body { body: x }), Some(Exact::Edges { body: y, edges })) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            edges_closest(body(y)?, edges, x, Members::Faces(&faces)).map(swap)
+        }
+        (Some(Exact::Faces { body: x, faces }), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let to: Vec<usize> = (0..y.face_count()).collect();
+            faces_closest(body(x)?, faces, y, &to)
+        }
+        (Some(Exact::Body { body: x }), Some(Exact::Faces { body: y, faces: to })) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            faces_closest(x, &faces, body(y)?, to)
         }
         // Two whole bodies: the kernel's own minimum distance between their exact faces, edges
         // and vertices (#28236). A mesh body gives `None`, and keeps the display mesh's answer.
@@ -1243,7 +1269,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     }
     let st = s.world_state()?;
     let mut sels = Vec::new();
-    // A section's cut face is measured as the flat sheet it is.
+    // A section's cut face is measured as the flat sheet it is, and its edges and corners as
+    // that sheet's.
     let mut cuts = StandIns::new(st.clone());
     for value in list {
         let sel = match value.get("type").and_then(Value::as_str) {

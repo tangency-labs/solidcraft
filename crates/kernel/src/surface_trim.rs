@@ -581,6 +581,27 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     Ok(ToNextEnd::Stopped { body: Box::new(body), hit, inside: next.inside })
 }
 
+/// A straight wall run To Next: the solid between the planes of `wall`, cut where each part of it
+/// first meets the material of `bodies` ([`extrude_to_next`]). With `draft`, a neutral plane, a pull
+/// and an angle, its two long sides lean first; sides that meet before the travel ends close the
+/// wall in an edge there. Its start may be oblique to the travel, so which faces are its ends has
+/// to be handed on as faces, never told by an angle: scx takes them by direction only.
+///
+/// Returns the wall before it is cut, what each of its faces is, and what it found.
+///
+/// # Errors
+/// Always [`KernelError::Unported`] until scx takes the prism's ends as faces (row PF11633).
+pub fn wall_to_next(
+    _wall: &solidcraft_math::plane_geom::WallPlanes,
+    _draft: Option<(&Plane, Vec3, f64)>,
+    _bodies: &[&Body],
+) -> Result<(Body, Vec<solidcraft_math::plane_geom::WallFace>, ToNextEnd)> {
+    Err(crate::route::unported(
+        crate::scx::gaps::Gap::Helper,
+        "a rib or web along a picked direction to the next face: give it a depth, or a direction the sketch gives (PF11633)",
+    ))
+}
+
 /// `o` with its operands renumbered by `renumber` (a face's or an edge's, and both sides' of a
 /// meeting).
 fn renumber_edge(o: &mut solidcraft_kernel_api::history::EdgeOrigin, renumber: &impl Fn(&mut usize)) {
@@ -2324,6 +2345,7 @@ mod tests {
     use crate::history::{Change, FaceOrigin};
     use crate::{extrude_sheet, measure, patch_region, stitch};
     use solidcraft_math::det::DetMath;
+    use solidcraft_math::plane_geom::WallFace;
     use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
 
@@ -3018,6 +3040,62 @@ mod tests {
         // Nothing in the way: no body; a direction of no length: refused.
         assert!(matches!(extrude_to_next(&column, &[&aside], up).unwrap(), ToNextEnd::NoBody));
         assert!(extrude_to_next(&column, &[&slab], Vec3::ZERO).is_err());
+    }
+
+    /// A wall 2 thick from the line x = 0..20 along (0.6, 0.8, 0), drafted by `degrees` about the
+    /// middle of that line: s along the travel from there it is 2 (1 + s tan) thick. Up to a slab
+    /// at y = 10 its middle section is a parallelogram of 20 x 10 whose centroid lies at s = 5 / 0.8
+    /// = 6.25, so it holds 400 (1 + 6.25 tan). At -2 degrees the sides meet at s = 28.6: the wall
+    /// run on by 20 ends in its far cap, by 28.6 in part of it and an edge, by 60 in the edge alone.
+    /// A second slab behind the first adds nothing.
+    #[test]
+    #[ignore = "scx PF11633: a prism cut at the next body with its ends given as faces"]
+    fn a_drafted_wall_to_next_ends_at_the_first_body_however_far_it_would_run() {
+        let line = [Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0)];
+        let wall = solidcraft_math::plane_geom::DirectedWall::new(line, Vec3::new(3.0, 4.0, 0.0), false).unwrap();
+        let (neutral, pull) = wall.draft_section().draft_plane(&wall.plane, None).unwrap();
+        let slab = |y: f64| crate::box_solid(Vec3::new(-20.0, y, -5.0), Vec3::new(60.0, y + 2.0, 5.0)).unwrap();
+        let (near, behind) = (slab(10.0), slab(13.0));
+        for (degrees, travel, ends) in
+            [(2.0_f64, 60.0, [1, 0]), (-2.0, 20.0, [1, 0]), (-2.0, 28.6, [1, 1]), (-2.0, 60.0, [0, 1]), (0.0, 60.0, [1, 0])]
+        {
+            let angle = degrees.to_radians();
+            let lean = (angle != 0.0).then_some((&neutral, pull, angle));
+            let (prism, faces, end) = wall_to_next(&wall.planes(travel, 2.0), lean, &[&near, &behind]).unwrap();
+            let far = faces.iter().filter(|f| **f == WallFace::Far).count();
+            let sides = |f: &usize| matches!(faces[*f], WallFace::Below | WallFace::Above);
+            let tips = (0..prism.edge_count()).filter(|e| prism.topology().edge_faces(*e).iter().all(sides)).count();
+            assert_eq!([far, tips], ends, "{degrees} {travel}");
+            let ToNextEnd::Stopped { body, hit, inside } = end else { panic!("{degrees} {travel}: not stopped: {end:?}") };
+            assert!(hit == [0] && !inside, "{degrees} {travel}: {hit:?}");
+            let volume = measure(&body).unwrap().volume;
+            let expected = 400.0 * (1.0 + 6.25 * angle.det_tan());
+            assert!(rel(volume, expected) < 1e-9, "{degrees} {travel}: {volume}, not {expected}");
+        }
+    }
+
+    /// The same wall drafted by -2 degrees closes at y = 27.7 at the latest and never reaches a slab
+    /// at y = 40, whether that slab is alone or a body beside the wall's start cuts into it. The line
+    /// it starts from runs from s = -6 to 6, so at 12 degrees either way half its thickness,
+    /// 1 + s tan 12, is below nothing at one end of that line: refused, not built from the rest.
+    #[test]
+    #[ignore = "scx PF11633: a prism cut at the next body with its ends given as faces"]
+    fn a_drafted_wall_that_closes_before_a_body_or_at_its_start_is_no_wall_to_next() {
+        let line = [Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0)];
+        let wall = solidcraft_math::plane_geom::DirectedWall::new(line, Vec3::new(3.0, 4.0, 0.0), false).unwrap();
+        let (neutral, pull) = wall.draft_section().draft_plane(&wall.plane, None).unwrap();
+        let slab = |y: f64| crate::box_solid(Vec3::new(-20.0, y, -5.0), Vec3::new(80.0, y + 2.0, 5.0)).unwrap();
+        let beyond = slab(40.0);
+        let beside = crate::box_solid(Vec3::new(-20.0, 1.0, -0.1), Vec3::new(3.0, 3.0, 0.1)).unwrap();
+        let lean = |degrees: f64| Some((&neutral, pull, degrees.to_radians()));
+        let (_, _, end) = wall_to_next(&wall.planes(60.0, 2.0), lean(-2.0), &[&beyond]).unwrap();
+        assert!(matches!(end, ToNextEnd::NoBody | ToNextEnd::Missed { .. }), "{end:?}");
+        let (_, _, end) = wall_to_next(&wall.planes(60.0, 2.0), lean(-2.0), &[&beyond, &beside]).unwrap();
+        assert!(matches!(end, ToNextEnd::Missed { .. }), "{end:?}");
+        for degrees in [12.0, -12.0] {
+            let e = wall_to_next(&wall.planes(60.0, 2.0), lean(degrees), &[&slab(10.0)]).unwrap_err();
+            assert!(e.to_string().contains("closes the wall"), "{degrees}: {e}");
+        }
     }
 
     /// The normal of each face of `b`, from its display triangles' winding (each face is flat).

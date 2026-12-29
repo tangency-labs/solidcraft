@@ -895,7 +895,7 @@ pub use solidcraft_kernel_api::pull_side;
 /// An offset wall's facts.
 pub use solidcraft_kernel_api::{AxialExtent, OffsetWall, WallLimits, WallRelation, WallSide};
 /// How Surface Offset moves faces across a sharp edge, and the faces it moved apart: kernel-api's.
-pub use solidcraft_kernel_api::{OffsetCorners, OffsetKeptApart};
+pub use solidcraft_kernel_api::{OffsetCorners, OffsetKeptApart, OffsetsCross};
 /// A body's planar faces parallel to a plane ([`parallel_faces`]).
 pub use solidcraft_kernel_api::{ParallelFace, ParallelFaces};
 /// The inner loops Untrim takes away: kernel-api's.
@@ -1117,7 +1117,9 @@ pub use step_in::records::records_text;
 pub use step_in::records::scx_record_text;
 pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
+pub use step_in::PartShape;
 pub use step_in::step_import;
+pub use step_in::step_import_of_design;
 pub use step_in::step_import_selection_shared;
 pub use step_in::step_import_selection_shared_mode;
 pub use step_in::step_import_shared;
@@ -1209,7 +1211,7 @@ pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::{RimCircle, circle_edge_at, rim_circle};
-pub use surface_offset::{offset_surface, offset_surface_with};
+pub use surface_offset::{offset_surface, offset_surface_with, offsets_that_cross};
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
@@ -1221,7 +1223,7 @@ pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::UnprovedSide;
 pub use surface_trim::extended_to_meet;
-pub use surface_trim::extrude_to_next;
+pub use surface_trim::{extrude_to_next, wall_to_next};
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::mutual_trim_noted_telling;

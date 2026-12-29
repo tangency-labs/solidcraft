@@ -1,0 +1,217 @@
+//! #42642: the copy of a component has annotation planes, datums, tolerance frames and notes of its own.
+#![allow(clippy::unwrap_used)]
+use crate::Session;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
+use solidcraft_geom::prelude::*;
+use solidcraft_values::Vec3;
+
+fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
+}
+
+/// A component `name` placed at x = `x` with a plate 60 x 40 x 8 mm, `body`: its id and its placement's.
+fn plate(s: &mut Session, name: &str, body: &str, x: i32) -> (u64, u64) {
+    let made = run(s, "component.create", json!({"name": name, "parent": 0, "grounded": false}));
+    let ids = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "body_name": body, "operation": "new"}));
+    run(s, "component.activate", json!({"component": 0}));
+    if x != 0 {
+        run(s, "occurrence.move", json!({"occurrence": ids.1, "translate": [x, 0, 0]}));
+    }
+    ids
+}
+
+fn plane(s: &mut Session, component: u64, name: &str, on: Value) -> u64 {
+    run(s, "annotation.plane.add", json!({"component": component, "name": name, "on": on}))["plane"].as_u64().unwrap()
+}
+
+fn datum(s: &mut Session, plane: u64, letters: &str, on: Value) {
+    run(s, "annotation.datum.add", json!({"plane": plane, "controls": on, "at": [30, -10], "letters": letters}));
+}
+
+fn frame(s: &mut Session, plane: u64, characteristic: &str, face: [i32; 3], datums: &[&str]) {
+    let datums: Vec<Value> = datums.iter().map(|letters| json!({"letters": letters})).collect();
+    let params =
+        json!({"plane": plane, "controls": {"face": face}, "at": [30, 20], "characteristic": characteristic, "tolerance_mm": 0.05, "datums": datums});
+    run(s, "annotation.frame.add", params);
+}
+
+fn planes(s: &Session, component: u64) -> Vec<AnnotationPlane> {
+    s.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect()
+}
+
+/// Where each datum and frame on a face of `plane` was picked.
+fn picks(plane: &AnnotationPlane) -> Vec<(String, Vec3)> {
+    let on = plane.datums.iter().map(|d| &d.controls).chain(plane.frames.iter().map(|f| &f.controls));
+    let of = |controls: &ModelControls| match controls {
+        ModelControls::Face { face, at } => Some((face.body.clone(), *at)),
+        _ => None,
+    };
+    on.filter_map(of).collect()
+}
+
+fn near(a: Vec3, b: [f64; 3]) {
+    assert!(a.dist(Vec3::new(b[0], b[1], b[2])) < 1e-6, "{a:?} != {b:?}");
+}
+
+/// Every annotation of the design is found on the model, and no letter is missing or repeated.
+fn all_found(s: &mut Session, count: usize) {
+    let listed = run(s, "annotation.list", json!({}));
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), count, "{listed}");
+    assert!(items.iter().all(|i| i["status"] == "ok" && i["attention"].as_array().is_none_or(Vec::is_empty)), "{listed}");
+}
+
+/// The original stands 100 mm along x, and the copy 60 mm beside it: each annotation is on the copy's own body, and what
+/// was picked in space moved along. Deleting the original leaves the copy's as they are.
+#[test]
+fn a_copy_has_its_own_annotations_and_notes_on_its_own_faces() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 100);
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    datum(&mut s, front, "A", json!({"face": [130, 20, 0]}));
+    datum(&mut s, front, "B", json!({"edge": {"edge": [130, 0, 8]}}));
+    frame(&mut s, front, "flatness", [130, 20, 8], &[]);
+    frame(&mut s, front, "parallelism", [130, 20, 8], &["A"]);
+    plane(&mut s, part, "Top", json!({"face": [130, 20, 8]}));
+    run(&mut s, "annotation.standard", json!({"component": part, "standard": "asme"}));
+    run(&mut s, "note.add", json!({"anchor": [130, 20, 8], "text": "Deburr all edges", "component": part}));
+    run(&mut s, "note.add", json!({"anchor": [130, 0, 4], "text": "On the front", "plane": front}));
+    all_found(&mut s, 4);
+    let before = s.doc.to_json();
+    let original = planes(&s, part);
+
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    assert_eq!(planes(&s, part), original);
+    all_found(&mut s, 8);
+    let copy = planes(&s, new);
+    let names: Vec<&str> = copy.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Front", "Top"]);
+    let mut ids: Vec<u64> = s.doc.annotations.ids().chain(s.doc.notes.iter().filter_map(|n| n.id.number())).collect();
+    let all = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!((all, ids.len()), (16, 16));
+    let letters: Vec<&str> = copy[0].datums.iter().map(|d| d.letters.as_str()).collect();
+    assert_eq!(letters, ["A", "B"]);
+    assert_eq!(copy[0].frames[1].datums, original[0].frames[1].datums);
+    assert_eq!(s.doc.annotations.standards.get(&new), s.doc.annotations.standards.get(&part));
+    for ((body, at), (old, was)) in picks(&copy[0]).into_iter().zip(picks(&original[0])) {
+        assert_eq!((old.as_str(), body == old), ("P", false));
+        near(at, [was.x, was.y + 60.0, was.z]);
+    }
+    let PlaneSource::Face { plane: at, .. } = &copy[1].on else { panic!("{:?}", copy[1].on) };
+    let PlaneSource::Face { plane: was, .. } = &original[1].on else { panic!("{:?}", original[1].on) };
+    near(at.origin, [was.origin.x, was.origin.y + 60.0, was.origin.z]);
+    let notes: Vec<_> = s.doc.notes.iter().filter(|n| n.component == new).cloned().collect();
+    assert_eq!(
+        notes.iter().map(|n| (n.text.as_str(), n.plane)).collect::<Vec<_>>(),
+        [("Deburr all edges", None), ("On the front", Some(copy[0].id))]
+    );
+    near(notes[0].anchor, [130.0, 80.0, 8.0]);
+    near(notes[1].anchor, [130.0, 60.0, 4.0]);
+
+    let pasted = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), pasted);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&pasted).unwrap());
+    reopened.refresh();
+    all_found(&mut reopened, 8);
+    run(&mut s, "component.delete", json!({"component": part}));
+    all_found(&mut s, 4);
+    assert_eq!(planes(&s, new), copy);
+}
+
+/// A part inside the copied one, in a turned original; and a body that came into the part from outside, which an import
+/// stands in for in the copy.
+#[test]
+fn a_copy_takes_the_annotations_of_the_parts_inside_it_and_of_a_body_from_outside() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Unit", "parent": 0, "grounded": false}));
+    let (unit, placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let inner = run(&mut s, "component.create", json!({"name": "Inner", "parent": unit, "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": placed, "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    // Turned, the cube is in x -10 to 0 and y 0 to 10.
+    let front = plane(&mut s, inner, "Front", json!({"view": "front"}));
+    datum(&mut s, front, "A", json!({"face": [-10, 4, 5]}));
+    run(&mut s, "note.add", json!({"anchor": [-3, 4, 10], "text": "Inside", "component": inner}));
+    let reply = run(&mut s, "component.paste_new", json!({"component": unit, "translate": [0, 0, 50]}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    all_found(&mut s, 2);
+    near(picks(&s.doc.annotations.planes[1])[0].1, [-10.0, 4.0, 55.0]);
+    near(s.doc.notes[1].anchor, [-3.0, 4.0, 60.0]);
+    assert_ne!(s.doc.annotations.planes[1].component, inner);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Cube", "operation": "new"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.move_bodies", json!({"component": part, "bodies": ["Cube"]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    datum(&mut s, front, "A", json!({"face": [1, 1, 0]}));
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [20, 0, 0]}));
+    assert_eq!((&reply["frozen_bodies"], &reply["notices"]), (&json!(["Cube"]), &json!([])), "{reply}");
+    all_found(&mut s, 2);
+    near(picks(&s.doc.annotations.planes[1])[0].1, [21.0, 1.0, 0.0]);
+}
+
+/// What is on another part's body has nothing to be on in the copy, and a plane's dimensions are not copied: both stay,
+/// and the reply says so. The rest is copied.
+#[test]
+fn a_copy_names_the_annotations_that_stay_with_the_original() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 0);
+    plate(&mut s, "Other", "Far", 300);
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    datum(&mut s, front, "A", json!({"face": [30, 20, 0]}));
+    datum(&mut s, front, "B", json!({"face": [330, 20, 0]}));
+    frame(&mut s, front, "flatness", [330, 20, 8], &[]);
+    let side = plane(&mut s, part, "Far side", json!({"face": [330, 20, 8]}));
+    run(&mut s, "note.add", json!({"anchor": [30, 20, 8], "text": "Deburr", "plane": side}));
+    let corners = json!([{"vertex": [0, 0, 0], "body": "P"}, {"vertex": [0, 0, 8], "body": "P"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": front, "entities": corners, "type": "vertical", "text_at": [-20, 4]}));
+
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    let new = reply["component"].as_u64().unwrap();
+    let stays = |what: &str| format!("{what} stays with the original: what it is on could not be copied");
+    let mut want = vec![
+        stays("annotation plane Far side, with what is on it,"),
+        stays("datum B on Front"),
+        stays(&format!("the {} frame on Front", solidcraft_geom::gdt::Characteristic::Flatness.text())),
+        "the dimensions on Front stay with the original: a copy does not take them".to_string(),
+    ];
+    want.sort();
+    assert_eq!(reply["notices"], json!(want), "{reply}");
+    let copy = planes(&s, new);
+    assert_eq!((copy.len(), copy[0].datums.len(), copy[0].frames.len()), (1, 1, 0));
+    let note = s.doc.notes.iter().find(|n| n.component == new).unwrap();
+    assert_eq!((note.text.as_str(), note.plane), ("Deburr", None));
+}
+
+/// Pasted into a design in inches, which would read ASME: the part keeps the standard it was read in.
+#[test]
+fn a_part_pasted_into_another_design_keeps_its_annotations() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, "Plate", "P", 100);
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    datum(&mut s, front, "A", json!({"face": [130, 20, 0]}));
+    run(&mut s, "note.add", json!({"anchor": [130, 20, 8], "text": "Deburr", "component": part}));
+    let mut target = Session::default();
+    run(&mut target, "document.units", json!({"units": "in"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    all_found(&mut target, 1);
+    let copy = &target.doc.annotations.planes[0];
+    near(picks(copy)[0].1, [130.0, 20.0, 0.0]);
+    near(target.doc.notes[0].anchor, [130.0, 20.0, 8.0]);
+    let standard = |s: &Session, component: u64| s.doc.annotations.standard_in_use(component, &s.doc.units);
+    assert_eq!(standard(&target, copy.component), standard(&s, part));
+}

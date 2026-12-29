@@ -38,7 +38,7 @@ const DEFAULT_MODEL_H: f64 = 600.0;
 /// clips at `n·p <= n·o`; this is the same hairline `clip_segment` allows).
 pub(crate) const SECTION_EPS: f64 = 1e-6;
 
-/// Crossings one body may contribute before the section-cap walk gives up on it.
+/// Crossings one body may contribute before the section-cap walk stops counting and asks the body.
 const MAX_CROSSINGS: usize = 64;
 
 /// One input: the raw request (echoed back), its screen pixel when it came from one, and
@@ -528,8 +528,9 @@ fn cap_at(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2, include_ghost
 
 /// The body the ray `o + d·t` is inside of at `t_cap` (where it crosses the section plane): an
 /// odd number of mesh crossings before it. The walk re-raycasts each body past every crossing
-/// it finds, bounded per body. The viewport's picker asks the same, so a cut cap hides what lies
-/// behind it there too.
+/// it finds, bounded per body; past that bound the body itself says whether the place is in its
+/// material. The viewport's picker asks the same, so a cut cap hides what lies behind it there
+/// too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn body_cut_at(
     app: &SolveApp,
@@ -583,7 +584,14 @@ pub(crate) fn body_cut_at(
                 break;
             }
         }
-        if crossings % 2 == 1 {
+        // A body with more walls in front than the walk counts is asked itself, on its exact faces
+        // (a mesh body on its triangles).
+        let inside = if crossings > MAX_CROSSINGS {
+            b.body.classify_point(o + d * t_cap).is_ok_and(|at| at == solidcraft_kernel::PointClass::Inside)
+        } else {
+            crossings % 2 == 1
+        };
+        if inside {
             return Some(b.name.clone());
         }
     }

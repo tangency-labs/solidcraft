@@ -270,6 +270,8 @@ pub struct Resolved {
     pub edge_names: Vec<String>,
     /// Whether this resolution fitted a flat-shaded mesh section with [`ChainFit::Scan`].
     pub scan_fit: bool,
+    /// Whether this resolution projected a closed control-point spline in its closed mode (#41738).
+    pub closed_control_spline: bool,
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
@@ -289,6 +291,7 @@ impl Default for Resolved {
             vertex_index: None,
             edge_names: Vec::new(),
             scan_fit: false,
+            closed_control_spline: false,
             cut_at_edge: false,
         }
     }
@@ -1036,7 +1039,7 @@ pub fn resolve_at_fit(
     frame: Option<&(u64, crate::Mat)>,
     scan_fit: bool,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit, true)
 }
 
 /// [`resolve_at`] leaving out the face edges `skip` (indices in the source body's mesh): the
@@ -1052,7 +1055,7 @@ pub fn resolve_omitting(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true, true)
 }
 
 /// [`resolve_omitting`] for a link that keeps its source in 3D space (`in_space`): an Include
@@ -1072,6 +1075,7 @@ pub(crate) fn resolve_omitting_in_space(
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
     scan_fit: bool,
+    closed_control_spline: bool,
 ) -> Result<Resolved> {
     let lookup = cache_lookup(st, plane, kind, in_space, scan_fit, src, skip);
     if let Some(lookup) = &lookup
@@ -1079,7 +1083,7 @@ pub(crate) fn resolve_omitting_in_space(
     {
         return Ok(hit);
     }
-    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit)?;
+    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit, closed_control_spline)?;
     if let Some(lookup) = &lookup {
         cache_insert(lookup, r.clone());
     }
@@ -1098,10 +1102,12 @@ fn resolve_uncached(
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
     scan_fit: bool,
+    closed_control_spline: bool,
 ) -> Result<Resolved> {
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
     let mut section_mesh_faces = 0;
     let mut used_scan_fit = false;
+    let mut used_closed_control_spline = false;
     let mut moved = false;
     let mut face_index = None;
     let mut edge_index = None;
@@ -1258,10 +1264,16 @@ fn resolve_uncached(
                             exact.push(sketch_curves(ss, ci));
                             Vec::new()
                         } else {
-                            project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?
+                            used_closed_control_spline = closed_control_spline
+                                && matches!(ss.sketch.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { control: true, periodic: true, .. }));
+                            project_sketch_curve(&ss.sketch, &ss.plane, ci, plane, closed_control_spline)?
                         }
                     }
-                    _ => project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?,
+                    _ => {
+                        used_closed_control_spline = closed_control_spline
+                            && matches!(ss.sketch.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { control: true, periodic: true, .. }));
+                        project_sketch_curve(&ss.sketch, &ss.plane, ci, plane, closed_control_spline)?
+                    }
                 }
             } else if let Some(wire) = ss.sketch.wire_index(curve).and_then(|wi| ss.sketch.wires.get(wi)) {
                 match kind {
@@ -1507,6 +1519,7 @@ fn resolve_uncached(
         vertex_index,
         edge_names,
         scan_fit: used_scan_fit,
+        closed_control_spline: used_closed_control_spline,
         cut_at_edge,
     })
 }
@@ -3808,6 +3821,7 @@ pub fn resolve_face_indices(
         vertex_index: None,
         edge_names,
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
+        closed_control_spline: false,
         cut_at_edge: false,
     };
     if let Some(lookup) = &lookup {
@@ -4603,7 +4617,7 @@ pub(crate) fn refresh_sketch_links_with(
         } else if let Some((body, index, at)) = named_vertex {
             resolve_named_vertex(plane, l.kind, &body, index, at, in_space)
         } else {
-            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit)
+            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit, l.closed_control_spline)
         };
         match resolved {
             Ok(mut r) => {
@@ -4718,6 +4732,12 @@ pub(crate) fn refresh_sketch_links_with(
                             sk.recapture_group_text(&l.id);
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        if r.cut_at_edge {
+                            warn.push(format!(
+                                "projected {} stops at the face's edge, short of the curve's end",
+                                l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
+                        }
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {
@@ -5298,7 +5318,7 @@ fn merge_split_circles(geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
 // ---------------------------------------------------------------------------------------------
 // Projection
 
-fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Result<Vec<LinkGeom>> {
+fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane, closed_control_spline: bool) -> Result<Vec<LinkGeom>> {
     let map = |p: Vec2| to.to_local(from.to_world(p));
     let sampled = || {
         let pts: Vec<Vec3> = sk.polyline(ci).iter().map(|p| from.to_world(*p)).collect();
@@ -5346,7 +5366,48 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
         Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, .. }) => {
             let source: Vec<Vec2> =
                 pts.iter().map(|p| sk.point(*p).ok_or_else(|| DocError::Invalid("missing source spline point".into()))).collect::<Result<_>>()?;
-            if *control {
+            if *control && *periodic && closed_control_spline {
+                if edge_on {
+                    let Some(segs) = sk.exact_segs(ci) else {
+                        return Ok(sampled());
+                    };
+                    let pieces: Vec<solidcraft_kernel::projection::PlanarPiece> = segs
+                        .into_iter()
+                        .map(|seg| {
+                            solidcraft_kernel::projection::PlanarPiece::Seg(match seg {
+                                Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: map(p0), p1: map(p1), p2: map(p2), p3: map(p3) },
+                                Seg2::Bezier { n, mut p } => {
+                                    for q in p.iter_mut().take(usize::from(n) + 1) {
+                                        *q = map(*q);
+                                    }
+                                    Seg2::Bezier { n, p }
+                                }
+                                other => other,
+                            })
+                        })
+                        .collect();
+                    projection_links(
+                        solidcraft_kernel::projection::classify_pieces(
+                            to,
+                            &pieces,
+                            solidcraft_sketch::MAX_SPLINE_POINTS,
+                            solidcraft_sketch::MAX_COORD,
+                        )
+                        .map_err(|e| DocError::Invalid(e.to_string()))?,
+                    )?
+                } else {
+                    let projected = solidcraft_kernel::projection::project_points(from, to, &source);
+                    if projected.len() != source.len() {
+                        return Err(DocError::Invalid("exact projected spline points are unavailable without a kernel".into()));
+                    }
+                    if projected.iter().any(|p| {
+                        !p.x.is_finite() || !p.y.is_finite() || p.x.abs() >= solidcraft_sketch::MAX_COORD || p.y.abs() >= solidcraft_sketch::MAX_COORD
+                    }) {
+                        return Err(DocError::Invalid("exact projected spline coordinates exceed sketch limits".into()));
+                    }
+                    vec![LinkGeom::Spline { pts: projected, control: true, degree: *degree, periodic: true, nurbs: None }]
+                }
+            } else if *control {
                 let metadata = nurbs.as_ref().map(|n| (n.knots.as_slice(), n.weights.as_slice()));
                 projection_links(
                     solidcraft_kernel::projection::project_control(
@@ -8668,7 +8729,8 @@ mod projection_cache_tests {
             state.bodies.push(model);
             let src = LinkSource::Iso { body: "B".into(), at: Vec3::new(10., 0., 10.), dir: "v".into() };
             let iso =
-                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false).unwrap();
+                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false, false)
+                    .unwrap();
             // Angular parameter zero: the exact generator is (10,0,z), 0 ≤ z ≤ 20.
             assert_eq!(iso.wires.len(), 1);
             let wire = &iso.wires[0];

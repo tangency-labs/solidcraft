@@ -17,7 +17,7 @@ use solidcraft_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface_cuts::{holds, near_each_other, region_holds};
-use crate::{DocError, Result};
+use crate::{DocError, Result, SurfaceSheet};
 
 /// Entry `index` of `list`, the `what` (say "face") an id read from a record or from a sheet's
 /// own lists names: [`DocError::Missing`] where the list has no such entry, never a panic.
@@ -678,9 +678,26 @@ pub(crate) fn join_pieces(pieces: &[(Piece, Region2)], work: &mut FlatWork) -> R
     Ok(stage("joining the sheet's pieces", put_back(joined, carried, work))?.geometry)
 }
 
+impl SurfaceSheet {
+    /// On the shown flat, one entry per bend in bend order. A slot can split the center line
+    /// into several stretches within one box. A cut that takes the entire zone leaves `None`.
+    pub fn bend_zone_bounds(&self) -> Vec<Option<Aabb2>> {
+        // Use the same grid and exact queries as the flat. Reading its boundaries
+        // keeps even the holes carried past the booleans in `join_pieces` out of
+        // the boolean's size cap.
+        let clip = solidcraft_math::profile::RegionClip { close: CLOSE, on_grid: ON_GRID, crossings, contains: region_holds };
+        let mut boxes = Vec::with_capacity(self.bends.len());
+        for bend in &self.bends {
+            let bounds = clip.bounds(&on_grid(&bend.zone), &self.regions);
+            boxes.push((!bounds.is_empty()).then_some(bounds));
+        }
+        boxes
+    }
+}
+
 /// How long (mm) an edge two pieces of the flat share must be to join them: far longer than the
 /// booleans' rounding at the corners of a union, far shorter than any edge a sheet is drawn with.
-const SHARED: f64 = 1e-4;
+pub(crate) const SHARED: f64 = 1e-4;
 
 /// How a flange laid out in a hole meets another piece of the flat where nothing joins them (see
 /// [`refuse_overlaps`]).
@@ -999,7 +1016,7 @@ fn loop_box(l: &Loop2) -> Aabb2 {
 }
 
 /// Whether box `b` meets none of `of`.
-fn boxes_clear(b: &Aabb2, of: &[Aabb2]) -> bool {
+pub(crate) fn boxes_clear(b: &Aabb2, of: &[Aabb2]) -> bool {
     of.iter().all(|o| b.max.x < o.min.x || o.max.x < b.min.x || b.max.y < o.min.y || o.max.y < b.min.y)
 }
 

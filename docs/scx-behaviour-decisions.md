@@ -1890,3 +1890,13 @@ these ends only, where Run on was refused.
 - **Existing designs:** a body saved the other way opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
 - **Decided:** Brett, 2026-12-28 (dashboard D195, "old", after seeing pictures of both).
 - **Tests:** engine `a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours`, `a_shell_whose_opened_round_end_grew_says_so_when_opened`.
+
+### 226. A part a STEP file gives in several shapes comes in as the best of them that can be read (#40762, #36644, scx PF8669)
+- **Before (decision 177):** a new import had each part's main shape only. A part whose main shape is a mesh came in as the mesh although the file had an exact alternative, and a part whose main shape could not be read did not come in at all.
+- **Now, as in SolidCraft main:** the main shape comes in; where that is triangles only and an alternative is exact, the exact one, with a warning. Where the shape chosen gives no body, the next one does: exact before a mesh, main before an alternative. A copy of another part's shape gets that part's next shape, at the copy's place, unless one of the part's main shapes gives a body.
+- **Whose choice:** SolidCraft's. scx keeps the shapes apart and never puts an alternative in the place of a main shape.
+- **Listed:** `representations` in the replies of `file.insert_step` and `doc.open` names every shape of such a part and which came in. The warning of decision 177 with the number of bodies left out stays.
+- **An exact body and a closed mesh of one part** that the file doesn't call alternatives both come in, and a warning says that both count.
+- **Kept from decision 177, unlike main:** `body_index` counts the bodies a new import has (main counts those of every shape), and the import warns with the number of bodies left out (main has no such warning).
+- **Saved designs** keep the shapes they hold, by the items their product tree lists: every shape (saved before decision 177), the main ones (saved after it), or one chosen by main's reader, whose designs have no `main_shapes_only`.
+- **Tests:** kernel `a_part_with_alternative_shapes_comes_in_once` and the tests after it in crates/kernel/src/step_in/tests.rs, up to `a_design_saved_with_every_shape_as_a_body_keeps_them`; engine `a_part_with_an_alternative_mesh_weighs_once`, `a_part_with_an_alternative_mesh_is_placed_twice_and_listed_once`.

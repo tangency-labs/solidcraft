@@ -21,7 +21,7 @@ use solidcraft_values::{Plane, Vec2, Vec3};
 
 use crate::eval::{ModelBody, ModelState};
 use crate::expr::{Kind, Value};
-use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
+use crate::{DocError, Document, PlaneRef, Result};
 
 /// Something picked to build construction geometry from.
 #[serde_with::serde_as]
@@ -591,7 +591,7 @@ pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
 pub(crate) fn pattern_reference_edge(st: &ModelState, at: Vec3, name: Option<&str>) -> Result<(Vec3, Vec3)> {
     let (body, edge) = if let Some(name) = name {
         bodies(st)
-            .filter_map(|b| crate::naming::locate_edge(b, name, at).ok().map(|hit| (b, hit)))
+            .filter_map(|b| crate::name_lookup::locate_line_edge(b, name, at).ok().map(|hit| (b, hit)))
             .min_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)))
             .map(|(body, hit)| (body, hit.edge))
             .ok_or_else(|| DocError::reselect(name))?
@@ -676,7 +676,22 @@ fn supporting_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> R
 }
 
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
-    let mut candidates: Vec<_> = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit))).collect();
+    named_edge_by(st, at, name, crate::name_lookup::locate_edge)
+}
+
+/// [`named_edge`] for a reference that uses only the line a straight edge lies on, such as a
+/// Coil's axis: a piece of the edge across a later cut still does.
+fn named_line_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
+    named_edge_by(st, at, name, crate::name_lookup::locate_line_edge)
+}
+
+fn named_edge_by<'a>(
+    st: &'a ModelState,
+    at: Vec3,
+    name: &str,
+    locate: fn(&ModelBody, &str, Vec3) -> std::result::Result<crate::name_lookup::EdgeHit, String>,
+) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
+    let mut candidates: Vec<_> = bodies(st).filter_map(|body| locate(body, name, at).ok().map(|hit| (body, hit))).collect();
     candidates.sort_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)));
     let mut named = candidates.into_iter();
     let nearest = named.next()?;
@@ -705,7 +720,8 @@ fn placed_edge<'a>(
     let body = st.body(body).filter(|body| !body.body.is_mesh()).ok_or_else(|| DocError::reselect(name))?;
     let frame = doc.path_transform(doc.model_body_component(body), path).ok_or_else(|| DocError::reselect(name))?;
     let frame = doc.model_body_offset(body).map_or(frame, |offset| crate::mat_mul(&frame, offset));
-    let hit = crate::name_lookup::locate_edge(body, name, at).map_err(|_| crate::failure_location::reselect_at(name, at, Some(&body.body)))?;
+    // Every caller takes an axis from it, so a straight edge's line is enough.
+    let hit = crate::name_lookup::locate_line_edge(body, name, at).map_err(|_| crate::failure_location::reselect_at(name, at, Some(&body.body)))?;
     Ok((body, frame, hit))
 }
 
@@ -761,41 +777,9 @@ fn edge_point_at_pick(st: &ModelState, pick: Vec3, name: &Option<String>) -> Opt
 pub(crate) const MAX_VERTEX_EDGES: usize = 16;
 
 /// Where the edges named `names` meet: the end every one of them has, nearest `at` (two edges
-/// between the same two vertices share both). An edge that is in pieces now, as when a face beside
-/// it was split, counts with the ends of every piece. `None` when an edge is gone or they share no
-/// end.
+/// between the same two vertices share both). `None` when an edge is gone or they share no end.
 fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
-    if names.len() < 2 || names.len() > MAX_VERTEX_EDGES {
-        return None;
-    }
-    if let Some(v) = named_vertex_of(bodies(st), at, names, point_tolerance) {
-        return Some(v);
-    }
-    let ends_of = |b: &ModelBody, edge: usize| {
-        let [v0, v1] = b.body.topology().edge_vertices(edge)?;
-        Some([b.body.vertex_point(v0 as usize)?, b.body.vertex_point(v1 as usize)?])
-    };
-    let nearest = |ends: Vec<Vec<Vec3>>| shared_ends(&ends).into_iter().min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)));
-    // In pieces: the corner is where a piece of each named edge meets the others.
-    let ends_between = |lookup: fn(&ModelBody, &str) -> Vec<usize>| -> Option<Vec<Vec<Vec3>>> {
-        names
-            .iter()
-            .map(|n| {
-                let ends: Vec<Vec3> = bodies(st).flat_map(|b| lookup(b, n).into_iter().filter_map(move |e| ends_of(b, e))).flatten().collect();
-                (!ends.is_empty()).then_some(ends)
-            })
-            .collect()
-    };
-    if let Some(v) = ends_between(crate::name_lookup::edges_between).and_then(nearest) {
-        return Some(v);
-    }
-    // A face of the reference merged into another body's face, as when a join makes one face of
-    // two that lie in one plane: its edges lie beside that face now. Only when one point fits.
-    let shared = shared_ends(&ends_between(crate::name_lookup::edges_between_merged)?);
-    match shared.as_slice() {
-        [v] => Some(*v),
-        _ => None,
-    }
+    named_vertex_of(bodies(st), at, names, point_tolerance)
 }
 
 /// [`named_vertex`] among `bodies` alone, two ends within `tol` of each other being one point.
@@ -826,115 +810,6 @@ fn named_vertex_of<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, at: 
     }
     let ends: Vec<[Vec3; 2]> = found.into_iter().map(|(_, _, ends)| ends).collect();
     shared_ends_within(&ends, tol).into_iter().min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
-}
-
-/// The corner that stands in for one whose sketch sides were deleted and drawn again: the faces
-/// beside them have new names, so no edge name finds them. It is the corner nearest `at` on every
-/// face of the reference that is still there (the extrude's top, say). The flag says it is
-/// clearly the nearest, the next one at least twice as far; otherwise the step says to check it,
-/// also where two are equally near and the one with the greater x, then y, then z is taken.
-/// `None` when no face was lost to a deleted sketch curve: a corner that was rounded, bevelled or
-/// cut away keeps its faces, or loses them with the feature that made them.
-fn redrawn_corner(ctx: &Ctx, names: &[String], at: Vec3) -> Option<(Vec3, bool)> {
-    let mut faces: Vec<&str> = names.iter().flat_map(|n| crate::name_lookup::split_top_level_bars(n)).collect();
-    faces.sort_unstable();
-    faces.dedup();
-    let redrawn = |face: &str| {
-        let Some((feature, curve)) = face.strip_prefix('F').and_then(|f| f.split_once(":side:")) else { return false };
-        let Some(FeatureKind::Extrude { sketch, .. }) = feature.parse().ok().and_then(|id| ctx.doc.feature(id)).map(|f| &f.kind) else {
-            return false;
-        };
-        ctx.st.sketch(sketch.0).is_some_and(|s| s.sketch.curve_index(curve).is_none())
-    };
-    if !faces.iter().any(|f| redrawn(f)) {
-        return None;
-    }
-    let mut corners: Vec<Vec3> = Vec::new();
-    for b in bodies(ctx.st) {
-        let edges = crate::naming::edge_names(b);
-        let topology = b.body.topology();
-        // The vertices on each face of the reference this body still has.
-        let kept: Vec<std::collections::BTreeSet<u32>> = faces
-            .iter()
-            .map(|face| {
-                edges
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| crate::name_lookup::split_top_level_bars(n).contains(face))
-                    .filter_map(|(i, _)| topology.edge_vertices(i))
-                    .flatten()
-                    .collect::<std::collections::BTreeSet<u32>>()
-            })
-            .filter(|vertices| !vertices.is_empty())
-            .collect();
-        let Some((first, rest)) = kept.split_first() else { continue };
-        corners.extend(first.iter().filter(|v| rest.iter().all(|k| k.contains(v))).filter_map(|&v| b.body.vertex_point(v as usize)));
-    }
-    corners.sort_by(|p, q| p.dist(at).total_cmp(&q.dist(at)));
-    let nearest = corners.first()?.dist(at);
-    // Among equally near corners the choice goes by place, not by the order the bodies list them.
-    let best = corners
-        .iter()
-        .copied()
-        .filter(|p| p.dist(at) - nearest <= point_tolerance(*p))
-        .max_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)).then(p.z.total_cmp(&q.z)))?;
-    // The same corner of two bodies is one place.
-    let next = corners.iter().find(|p| p.dist(best) > point_tolerance(best));
-    Some((best, next.is_none_or(|p| p.dist(at) >= 2.0 * nearest)))
-}
-
-/// The edge of a vertex reference that no body has any more.
-fn lost_edge<'a>(st: &ModelState, at: Vec3, names: &'a [String]) -> Option<&'a String> {
-    names.iter().find(|n| bodies(st).all(|b| crate::name_lookup::locate_edge(b, n, at).is_err()))
-}
-
-/// What a step says when a corner it picked was taken for one whose sketch sides were drawn
-/// again, and another corner could fit ([`redrawn_corner`]).
-pub(crate) fn redrawn_corner_note(ctx: &Ctx, refs: &[&GeoRef]) -> Option<String> {
-    let corner = refs.iter().find_map(|g| {
-        let GeoRef::Vertex { at, edges: Some(names) } = g else { return None };
-        if named_vertex(ctx.st, *at, names).is_some() {
-            return None;
-        }
-        lost_edge(ctx.st, *at, names)?;
-        redrawn_corner(ctx, names, *at).filter(|(_, sure)| !sure).map(|(v, _)| v)
-    })?;
-    let mm = |x: f64| (x * 1000.0).round() / 1000.0 + 0.0;
-    Some(crate::kernel::warned_at(
-        format!(
-            "the sketch sides at a picked corner were drawn again and more than one corner could be it: took the one at ({}, {}, {}) mm, check it",
-            mm(corner.x),
-            mm(corner.y),
-            mm(corner.z)
-        ),
-        crate::kernel::failure::location::Site::point(corner),
-    ))
-}
-
-/// [`redrawn_corner_note`] for the corners a construction plane picks, its base planes' too.
-pub(crate) fn plane_redrawn_corner_note(ctx: &Ctx, plane: &PlaneRef) -> Option<String> {
-    let mut refs: Vec<&GeoRef> = Vec::new();
-    let mut plane = Some(plane);
-    let mut depth = 0;
-    while let Some(p) = plane.take().filter(|_| depth < 64) {
-        depth += 1;
-        match p {
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane = Some(base),
-            PlaneRef::ThroughPoint { base, point } => {
-                refs.push(point);
-                plane = Some(base);
-            }
-            PlaneRef::AtAngle { base, line, pivot, .. } => {
-                refs.extend(line.iter().chain(pivot).map(|g| &**g));
-                plane = Some(base);
-            }
-            PlaneRef::Midplane { a, b, .. } | PlaneRef::TwoEdges { a, b } => refs.extend([&**a, &**b]),
-            PlaneRef::AxisPoint { axis, point } => refs.extend([&**axis, &**point]),
-            PlaneRef::ThreePoints { a, b, c } => refs.extend([&**a, &**b, &**c]),
-            _ => {}
-        }
-    }
-    redrawn_corner_note(ctx, &refs)
 }
 
 /// How near two points of a body are the same point: a millionth of their distance from the
@@ -1094,26 +969,18 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             if let Some(v) = edges.as_deref().and_then(|names| named_vertex(ctx.st, *at, names)) {
                 return Ok(v);
             }
-            // An edge of the corner that is gone (its feature suppressed or deleted) takes the
-            // corner with it: only a vertex still at the pick stands in, never one elsewhere.
-            let lost = edges.as_deref().and_then(|names| lost_edge(ctx.st, *at, names));
-            if lost.is_some()
-                && let Some((v, _)) = edges.as_deref().and_then(|names| redrawn_corner(ctx, names, *at))
-            {
-                return Ok(v);
-            }
             let mut best: Option<(f64, Vec3)> = None;
             for b in bodies(ctx.st) {
                 let tol = (b.body.size() * 1e-3).max(1e-3);
                 let Ok(edges) = b.body.edge_polylines(tol) else { continue };
                 for v in edges.iter().flat_map(|e| [e.first().copied(), e.last().copied()]).flatten() {
                     let d = v.dist(*at);
-                    if (lost.is_none() || d <= tol) && best.is_none_or(|(bd, _)| d < bd) {
+                    if best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, v));
                     }
                 }
             }
-            best.map(|(_, v)| v).ok_or_else(|| lost.map_or_else(|| bad("there is no vertex"), |n| DocError::reselect(n.as_str())))
+            best.map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
         }
         GeoRef::ConstructPoint { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Point(p) => Ok(*p),
@@ -1421,7 +1288,7 @@ pub fn coil_model_axis(st: &ModelState, geo: &GeoRef) -> Result<(Vec3, Vec3)> {
         return Ok((centre, normal));
     }
     let GeoRef::Edge { at, name: Some(name) } = geo else { return model_axis(st, geo) };
-    let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+    let (body, hit) = named_line_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, hit.edge)?)
 }
 
@@ -1463,7 +1330,7 @@ fn coil_end_face_on(st: &ModelState, at: Vec3, name: &Option<String>, body: &Opt
 pub fn coil_model_diameter(st: &ModelState, geo: &GeoRef) -> Result<Option<f64>> {
     match geo {
         GeoRef::Edge { at, name: Some(name) } => {
-            let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+            let (body, hit) = named_line_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
             Ok(kernel::edge_circle(&body.body, hit.edge).map(|c| 2.0 * c.radius))
         }
         GeoRef::Edge { at, name } => {
@@ -1730,7 +1597,7 @@ pub fn straight_line(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelS
     let ctx = Ctx { doc, vals, st, depth: 0, component: 0 };
     let (p, d) = match g {
         GeoRef::Edge { at, name } => {
-            let (b, i, _) = edge_pick(st, *at, name)?;
+            let (b, i) = supporting_edge(st, *at, name)?;
             kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))?
         }
         GeoRef::Face { .. } => return Err(bad("pick a straight edge, line or axis")),
@@ -2485,7 +2352,9 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                 .map(|(b, ..)| b)
                 .or_else(|_| {
                     let (body, edge) = supporting_edge(ctx.st, *at, name)?;
-                    kernel::datum::edge_circle(&body.body, edge)?;
+                    if kernel::datum::edge_line(&body.body, edge).is_err() {
+                        kernel::datum::edge_circle(&body.body, edge)?;
+                    }
                     Ok::<_, DocError>(body)
                 })
                 .map(|b| vec![b.definition_name().to_string()])
@@ -2526,7 +2395,7 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
         AxisDef::ThroughFace { face } => line(ctx, face),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
-                let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+                let (b, i) = supporting_edge(ctx.st, *at, name)?;
                 kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))
             }
             _ => line(ctx, edge),
@@ -2838,7 +2707,7 @@ impl GeoRef {
         match self {
             GeoRef::Edge { at, name } => match name.as_deref() {
                 Some(n) => {
-                    let (body, hit) = named_edge(st, *at, n)?;
+                    let (body, hit) = named_line_edge(st, *at, n)?;
                     (hit.edge < body.body.edge_count()).then(|| ModelAxisPick::Edge { body: body.name.clone(), index: hit.edge, point: hit.point })
                 }
                 None => {

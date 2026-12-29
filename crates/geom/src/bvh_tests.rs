@@ -384,3 +384,12 @@ fn nearest_boxes_meets_the_items_as_sorting_every_gap_does() {
     let one = [Aabb3 { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) }];
     assert_eq!(Bvh::new(&one).nearest_boxes(&one, Aabb3::EMPTY).next_within(f64::INFINITY), None);
 }
+
+/// Planes at x = 1 and x = 3: after the step of the tolerance past the first, the next nearest
+/// distance is 2 less that tolerance, so its distance from the start is 3.
+#[test]
+fn indexed_crossings_keep_the_first_beyond_the_limit_and_bound_work() {
+    let nearest = |o: Vec3, _: Vec3| [1.0, 3.0].into_iter().find(|x| *x > o.x).map(|x| x - o.x);
+    assert_eq!(crossing_distances(Vec3::ZERO, Vec3::X, 2.0, 1e-7, 4096, nearest), vec![1.0, 3.0]);
+    assert_eq!(crossing_distances(Vec3::ZERO, Vec3::X, 4.0, 1e-7, 1, nearest), vec![1.0]);
+}

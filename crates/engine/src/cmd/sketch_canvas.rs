@@ -1104,8 +1104,8 @@ mod tests {
         check(&s);
     }
 
-    /// A piece split off a body is named after it, so a canvas on the piece follows the body's
-    /// rename.
+    /// A canvas on a face that a join left on a piece of its own stays on it when the body the face was on
+    /// is renamed, and when the piece is: the piece keeps its name through the first.
     ///
     /// Test change (the owner's ruling 3, scx PF2957 slice 1, gate 764): the piece was split off by
     /// shrinking the cylinder to d = 40, where it touched the slab along a line alone and the join
@@ -1114,7 +1114,7 @@ mod tests {
     /// cylinder's side, which leaves the cylinder beyond x = 55 a body of its own, its top cap (and
     /// the canvas on it) at z = 20.
     #[test]
-    fn a_canvas_on_a_piece_a_join_splits_off_follows_the_body_rename() {
+    fn a_canvas_on_a_piece_a_join_splits_off_stays_on_it_through_a_rename_of_the_body() {
         let mut s = Session::default();
         for (command, params) in [
             ("parameters.add", json!({"name": "d", "expression": "60 mm"})),
@@ -1136,7 +1136,7 @@ mod tests {
         let check = |s: &Session, body: &str| {
             let state = s.model.state();
             let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-            assert_eq!(names, [body.to_string(), format!("{body} (1)")]);
+            assert_eq!(names, [body, "Body1 (1)"]);
             let (vals, _) = s.doc.param_values();
             let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &state).unwrap_or_else(|e| panic!("{body}: {e}"));
             assert!((plane.origin.z - 20.0).abs() < 1e-9, "{body}: {:?}", plane.origin);
@@ -1146,6 +1146,10 @@ mod tests {
         check(&s, "Board");
         s.execute("edit.undo", &json!({})).unwrap();
         check(&s, "Body1");
+        s.execute("body.rename", &json!({"body": "Body1 (1)", "name": "Post"})).unwrap();
+        let (vals, _) = s.doc.param_values();
+        let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &s.model.state()).unwrap();
+        assert!((plane.origin.z - 20.0).abs() < 1e-9, "{:?}", plane.origin);
     }
 
     #[test]

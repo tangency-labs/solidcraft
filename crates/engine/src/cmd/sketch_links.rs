@@ -901,6 +901,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.auto_face = new.auto_face;
         l.scan_fit = new.scan_fit;
         l.section = new.section;
+        l.closed_control_spline = new.closed_control_spline;
         l.lost = false;
         l.frozen = false;
         // Deleted members were edges of the old source.

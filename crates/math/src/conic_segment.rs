@@ -169,6 +169,47 @@ fn mapped([a0, y1, x2, y2]: [f64; 4], a: Vec2, apex: Vec2, b: Vec2) -> [f64; 6] 
     ]
 }
 
+/// The conic arc that a rational Bézier piece of degree 2 is (a span of a rational spline, from
+/// its homogeneous controls `[x w, y w, z w, w]`): its start, its middle control point and its
+/// end, and its weight with the weights of its ends scaled to one, `w1 / sqrt(w0 w2)`. Scaling
+/// them moves only the parameter along the arc (Farin, ch. 12), so this is the arc [`moments`]
+/// takes. `None` for a piece of another degree, or one whose weights are not all positive and
+/// finite.
+#[must_use]
+pub fn arc(piece: &[[f64; 4]]) -> Option<([Vec3; 3], f64)> {
+    let &[h0, h1, h2] = piece else {
+        return None;
+    };
+    let [w0, w1, w2] = [h0, h1, h2].map(|[.., w]| w);
+    if ![w0, w1, w2].iter().all(|w| w.is_finite() && *w > 0.0) {
+        return None;
+    }
+    let point = |[x, y, z, w]: [f64; 4]| HPoint { x, y, z, w }.project();
+    let points = [point(h0)?, point(h1)?, point(h2)?];
+    // Each end's root apart, so that large weights can't overflow.
+    let w = w1 / (w0.sqrt() * w2.sqrt());
+    w.is_finite().then_some((points, w))
+}
+
+/// The signed area between a chain of conic arcs and the chord from the chain's start to its end:
+/// each arc `[a, apex, b]` with its weight starts where the one before it ends. It is the arcs'
+/// segments ([`moments`]) and the polygon of their chords, closed by that chord, positive where the
+/// arcs run counter-clockwise round it. All of it is taken from the chain's start, so far from the
+/// origin the figure loses no more digits than the arcs' own coordinates hold. 0 for no arc.
+#[must_use]
+pub fn chain_area(arcs: &[([Vec2; 3], f64)]) -> f64 {
+    let Some(&([start, ..], _)) = arcs.first() else {
+        return 0.0;
+    };
+    arcs.iter()
+        .map(|&([a, apex, b], w)| {
+            let [a, apex, b] = [a, apex, b].map(|p| p - start);
+            let [segment, ..] = moments(a, apex, b, w);
+            segment + 0.5 * a.cross(b)
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +297,48 @@ mod tests {
         for w in [-1.0, -2.0, f64::INFINITY, f64::NAN] {
             assert!(moments(a, apex, b, w).iter().all(|m| m.is_nan()), "{w}");
         }
+    }
+
+    /// A span with weights 2, 1, 1 at its start, control point and end is the conic of weight
+    /// `1 / sqrt(2 · 1)`: with the controls `(r, 0)`, `(r, r)` and `(0, r)` that is the quarter
+    /// circle of the test above, whose segment is `r²(π/4 - 1/2)` (counter-clockwise). A piece of
+    /// degree 1 or 3, or with a weight that is not positive, is no conic arc.
+    #[test]
+    fn a_rational_span_of_degree_two_is_the_conic_arc_of_its_ends_scaled_to_one() {
+        let r = 3.0_f64;
+        let piece = [[2.0 * r, 0.0, 0.0, 2.0], [r, r, 0.0, 1.0], [0.0, r, 0.0, 1.0]];
+        let ([a, apex, b], w) = arc(&piece).unwrap();
+        assert_eq!([a, apex, b], [Vec3::new(r, 0.0, 0.0), Vec3::new(r, r, 0.0), Vec3::new(0.0, r, 0.0)]);
+        // (a root, a product and a division round)
+        assert!((w - FRAC_1_SQRT_2).abs() <= 2.0 * f64::EPSILON, "{w}");
+        let flat = |p: Vec3| v(p.x, p.y);
+        let area = moments(flat(a), flat(apex), flat(b), w)[0];
+        let expected = r * r * (PI / 4.0 - 0.5);
+        assert!((area - expected).abs() <= 1e-14 * expected, "{area}");
+        let line = [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]];
+        let cubic = [[0.0, 0.0, 0.0, 1.0]; 4];
+        let unweighted = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0]];
+        for other in [&line[..], &cubic[..], &unweighted[..]] {
+            assert_eq!(arc(other), None, "{other:?}");
+        }
+    }
+
+    /// Two quarter circles of radius `r` from `(r, 0)` through `(0, r)` to `(-r, 0)` and their chord
+    /// make the half disc, `πr²/2`: the two quarters' segments, `r²(π/4 - 1/2)` each, and the
+    /// triangle of their chords, `r²`. Moved a million millimetres away (its coordinates still whole
+    /// numbers, so held exactly), the chain gives the same figure: it is taken from the chain's
+    /// start. Taken about the origin, products of a million squared would lose about 1e-5 of it. No
+    /// arc, no area.
+    #[test]
+    fn a_chain_of_arcs_is_its_segments_and_the_polygon_of_its_chords() {
+        let r = 3.0_f64;
+        let chain =
+            |o: f64| [([v(o + r, o), v(o + r, o + r), v(o, o + r)], FRAC_1_SQRT_2), ([v(o, o + r), v(o - r, o + r), v(o - r, o)], FRAC_1_SQRT_2)];
+        let half = PI * r * r / 2.0;
+        for o in [0.0, 1e6] {
+            let area = chain_area(&chain(o));
+            assert!((area - half).abs() <= 1e-14 * half, "{o}: {area}");
+        }
+        assert_eq!(chain_area(&[]), 0.0);
     }
 }

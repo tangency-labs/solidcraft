@@ -377,6 +377,7 @@ fn capture_impl(
             if anchor.target.piece {
                 anchor.target.point = local_point;
             }
+            solidcraft_doc::Document::hold_to_bend(&mut anchor, &state, body, index);
             Some(Box::new(anchor))
         }
         Err(solidcraft_doc::DocError::Invalid(message))

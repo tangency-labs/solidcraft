@@ -853,6 +853,29 @@ fn a_nested_subassembly_lists_joints_one_level_deep() {
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.frames(3);
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");
+
+    // In a group of components that is closed, the rows down to A2 show only with the group open: by
+    // editing A2 in place, and by a link to its joint.
+    let group = h.app.run("browser.group", json!({"folder": "components", "name": "Units", "items": [a1.to_string()]})).unwrap();
+    let group = format!("c0/g{}", group["group"].as_u64().unwrap());
+    let xy = id(&h, "XY");
+    for by_link in [false, true] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in keys.iter().chain([&group]) {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("Units"), rows("A1:1"), rows("XY")), (1, 0, 0), "the group is closed");
+        if by_link {
+            crate::browser::reveal_joint(&mut h.app, xy);
+        } else {
+            h.app.run("component.activate", json!({"component": "A2", "occurrence": a2, "path": [a1, a2]})).unwrap();
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (1, 1), "in the group, by a link: {by_link}");
+    }
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's

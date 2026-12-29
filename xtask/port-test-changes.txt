@@ -113,6 +113,9 @@ crates/engine/src/cmd/features_more_tests.rs::edge_at unknown the seam is left o
 crates/engine/src/cmd/features_more_tests.rs::edge_mid_at_a_floor_just_past_or_short_of_the_nearest_edge unknown the gaps were fixed around the old kernel's edge boxes, as tight as the edges, so the margin (1e-6 of the...
 crates/engine/src/cmd/features_more_tests.rs::emboss_on_a_turned_barrels_side_adds_what_it_did_before_it_was_read_as_a_torus unknown main pinned its kernel's volume, 1.4e-5 mm³ short of the closed form scx adds
 crates/engine/src/cmd/features_more_tests.rs::fillet_edges_meeting_at_the_front_corner_of_the_arc unknown what a set takes off is measured on the exact bodies, not on display meshes
+crates/engine/src/cmd/features_more_tests.rs::inclined_rib_and_web_round_both_roots_of_each_wall PF11633 the case to the next face waits for scx in a test of its own
+crates/engine/src/cmd/features_more_tests.rs::inclined_rib_checks_every_wall_and_never_substitutes_a_missing_direction PF11633 the wall to the next face waits for scx in a test of its own
+crates/engine/src/cmd/features_more_tests.rs::inclined_rib_web_with_fixed_depth_can_leave_a_wall_apart PF11633 the case to the next face waits for scx in a test of its own
 crates/engine/src/cmd/file.rs::a_part_or_an_assembly_file_is_a_design_file_under_another_name D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/src/cmd/file.rs::a_rebuild_that_differs_from_the_saved_model_keeps_the_saved_model D10 the matching rebuild opens an unstamped design, and unstamped means built on solidcore (main's rule)
 crates/engine/src/cmd/file.rs::a_refused_combine_saved_by_0_69_0_opens_without_the_tool_it_used_up unknown scx builds the Combine main refuses; the shape is proved from the two cones within the design's tolerance
@@ -159,6 +162,7 @@ crates/engine/src/cmd/open_saved_model.rs::a_divided_face_with_many_edges_is_the
 crates/engine/src/cmd/open_saved_model.rs::a_hollow_plate_with_its_faces_in_another_order_is_the_same D97 main's a_cavity_turned_inside_out_is_said_with_its_faces_in_another_order goes on with the cavity's...
 crates/engine/src/cmd/open_saved_model.rs::a_loose_tolerance_hides_no_changed_face_and_makes_none_up D97 main also asks that its finer second comparison is taken, and for its words; the one comparison here has... r45: the 0.678 mm in the file is held to 0.5 mm as the file states it; scx reads half of it; the other order of faces is made by stitching the other way round
 crates/engine/src/cmd/open_saved_model.rs::a_shell_written_inside_out_is_read_the_right_way_out D191 a shell whose faces all point in is turned right as the file is read.
+crates/engine/src/cmd/open_saved_model.rs::a_spline_face_trimmed_elsewhere_on_its_surface_is_said D97 main's words carry the area it measures of the face, and it counts what its own comparison measures; the port compares the two solids in one call
 crates/engine/src/cmd/open_saved_model.rs::an_edit_while_the_rebuild_is_pending_keeps_the_saved_shape_as_the_same_edit_after_it_does D100 the pinned gap (APP-25) is closed by main's #36535: the saved shape is kept either way
 crates/engine/src/cmd/open_saved_model.rs::domed_pads_in_a_flat_side_are_told_from_it_by_a_few_points D97 the port compares shapes geometrically, so there is no count of rim points to check
 crates/engine/src/cmd/open_saved_model.rs::reordered_faces_compare_equal D97 this also counted the old comparison's exact solves a point; that comparison is gone, the outcome stays
@@ -310,6 +314,7 @@ crates/engine/src/tests/shell_corner_slid_saved.rs::a_box_taller_by_less_than_a_
 crates/engine/src/tests/shell_lost_top_saved.rs::a_shell_that_loses_a_pocket_of_its_hollow_is_refused unknown the volume integrated again from the sizes; the old number was 0.0023 low
 crates/engine/src/tests/short_pin_under_a_blend.rs::a_blend_beside_a_hole_keeps_a_tube_s_bore_open D170 a blind bore stays open through the chamfer; its circle taken from 10.5 to the flat
 crates/engine/src/tests/step_ball_blind_hole_saved.rs::an_elliptic_ring_imported_by_0_69_0_with_its_seam_half_way_round_gets_its_volume D97 the saved ring is read whole, 3.6 pi^2; the rebuild is said to be unverified
+crates/engine/src/tests/step_import_options.rs::a_part_with_an_alternative_mesh_is_placed_twice_and_listed_once D177 the import also says how many bodies of other shapes it left out
 crates/engine/src/tests/step_loose_edge_saved.rs::an_import_with_a_loose_edge_saved_by_0_69_0_reopens_the_same unknown the face reaches the file's own edge, 0.0101 mm² past the surface's; still red for the Thicken (PF11309)
 crates/engine/src/tests/steps_fixed_since_saved.rs::a_notched_post_0_70_0_rounded_on_both_stretches_has_one_round_when_the_step_runs_again unknown 12 faces by hand: wall, top, bottom, four of each notch, one round
 crates/engine/src/tests/steps_fixed_since_saved.rs::two_pipes_0_70_0_saved_parting_from_one_circle_far_out_open_the_same D97 an edge that moved is a measured difference: the saved body is kept and said
@@ -503,9 +508,17 @@ crates/kernel/src/step_in/tests.rs::a_face_winding_two_turns_round_its_cylinder_
 crates/kernel/src/step_in/tests.rs::a_flat_that_contradicts_its_loop_is_turned_and_a_loop_run_like_the_flats_leaves_the_patch PF9330 the flat clockwise is the ball less the cap, 500pi/3 - 52pi/3, with the note of a turned face: both loops agree against the flat's normal; was a_plane_that_does_not_confirm_a_sphere_faces_loop_leaves_it_the_patch, which expected the cap
 crates/kernel/src/step_in/tests.rs::a_lone_sliver_planar_face_is_kept_whole D17 its two edges are within the document's coincidence of each other all along, so the face is thinner than...
 crates/kernel/src/step_in/tests.rs::a_mapped_item_placed_by_an_operator_with_axis1_along_y_and_no_axis2_takes_z_cross_x PF3206 scx left the cube unplaced, and the import warned that its placement was not known
+crates/kernel/src/step_in/tests.rs::a_mapping_brings_no_other_main_shape_with_it unknown scx lists a part's bodies by representation
+crates/kernel/src/step_in/tests.rs::a_mesh_two_parts_share_is_left_out_of_each_for_itself D177 the import also says how many bodies of other shapes it left out
 crates/kernel/src/step_in/tests.rs::a_part_whose_context_names_no_unit_says_what_it_is_read_in unknown it was said of the cube too until SolidCraft main's #37899, which names a missing angle unit only where...
+crates/kernel/src/step_in/tests.rs::a_part_with_alternative_shapes_comes_in_once D177 the import also says how many bodies of other shapes it left out
+crates/kernel/src/step_in/tests.rs::a_part_with_alternative_shapes_is_placed_once_at_each_place D177 a body number of a new import counts the bodies it has
 crates/kernel/src/step_in/tests.rs::a_plane_along_an_edge_tilted_inside_its_corner_tolerance_splits_the_part unknown main edits a record; here scx's own vertex takes the point and accuracy
 crates/kernel/src/step_in/tests.rs::a_refused_solid_with_a_cavity_comes_in_as_surfaces unknown the port's import words a left-out face differently, with the reason
+crates/kernel/src/step_in/tests.rs::a_shape_a_design_does_not_hold_stays_out_of_it unknown scx lists a part's exact bodies before its meshes
+crates/kernel/src/step_in/tests.rs::alternative_shapes_do_not_renumber_the_bodies D177 the old numbers are those of designs from before
+crates/kernel/src/step_in/tests.rs::an_exact_alternative_comes_in_for_a_mesh_that_is_the_main_shape D177 the import also says how many bodies of other shapes it left out
+crates/kernel/src/step_in/tests.rs::the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped unknown scx lists a part's exact bodies before its meshes
 crates/kernel/src/step_out.rs::whole_spheres_are_written_bounded_by_a_pole_and_read_back PF9170 a ball with a hole across its seam is written with its rims and one pole, not the seam's pieces; it reads back the same
 crates/kernel/src/surface_offset.rs::a_sheet_kinked_a_hair_offsets_face_by_face D7 main's last assertion here, that the stitch's own pass is not taken as the record's check...
 crates/kernel/src/surface_offset.rs::a_smooth_sheet_whose_offset_meets_itself_is_not_welded D139+PF7474 main leaves all five faces apart where one weld fails (5 shells, 20 edges); the 4 smooth seams stay now: 1 shell, 16 edges, 12 free
@@ -517,6 +530,7 @@ crates/kernel/src/surface_offset.rs::face_samples unknown main's c18 offset test
 crates/kernel/src/surface_offset.rs::faces_whose_offsets_lie_on_each_other_stay_two_faces D139+PF7474 it was faces_whose_offsets_lie_on_each_other_are_refused_by_the_stitch_as_on_main and wanted the stitch's refusal: two faces now, 2 x 100 x 60 = 12000
 crates/kernel/src/surface_offset.rs::joined_on_the_z_axis unknown main joins the walls' solidcore records by hand into a Y; the port stitches them
 crates/kernel/src/surface_offset.rs::same unknown main compares the joined and apart offsets' solidcore records; the port compares faces, edges, shells, area and box
+crates/kernel/src/surface_offset.rs::walls_that_lean_together_cross_once_moved_past_the_middle unknown scx's check compares the faces themselves, so it finds the two faces main's finds no edge through
 crates/kernel/src/surfaces.rs::a_stitch_across_too_wide_a_gap_says_so_and_what_helps unknown scx draws the upright sheet to the seam, so the strip across the gap belongs to it
 crates/kernel/src/surfaces.rs::a_tube_with_a_lid_too_far_below_it_is_refused_without_a_wrong_size unknown main refuses from 0.3 mm on (four times the gap round a closed seam); here the gap itself is judged, so 0.45 mm is sewn
 crates/kernel/src/surfaces.rs::a_wall_mitred_across_an_open_fold_names_every_edge_it_stands_on unknown main's constant Thicken leaves a wall over two edges without an origin; scx names it after the first, and all are named where asked
@@ -547,6 +561,7 @@ crates/kernel/src/thread_tests.rs::a_ring_past_the_sweeps_limits_is_refused_past
 crates/kernel/src/thread_tests.rs::material_past_the_ends_of_a_shaft_face unknown main also reads solidcore's call trace for whether a probe solid was made; only the answers are read here
 crates/kernel/src/tspline.rs::sculpted_open_subdivision_charts_sew_into_one_sheet D57+PF5388 a pole is not an edge: it counted eight of them
 crates/kernel/tests/boolean_after_measuring.rs::a_part_with_bowed_edges_combines_whether_or_not_it_was_measured_before unknown main also let the part's kernel form go first; a body here holds its scx B-rep as long as it lives
+crates/kernel/tests/boolean_after_measuring.rs::cutting_away_a_lids_local_edge_gap_remeasures_both_surviving_pieces unknown main also widens an edge in the record; the port has none to edit, the mirror image is cut as read
 crates/kernel/tests/chamfer_curved_holder.rs::expected_removed PF2094 the feet were the contacts of a rolling ball (solidcore's wedge offsets)
 crates/kernel/tests/shell_barrel.rs::barrel_shell_opens_either_or_both_caps_keeps_a_lemon_void_at_11_and_refuses_a_vanished_cavity D52 this asserted a shell of 11 opening the bottom cap is refused, as the pin refuses it (LoopGapUncertified,...
 crates/kernel/tests/vertex_chamfer.rs::what_is_not_a_plain_corner_is_refused unknown a distance as long as its edge cuts through the far vertex, and two corners whose distances sum to their...
@@ -563,6 +578,7 @@ crates/ui-egui/src/context_menu.rs::body_menu_offers_repair_part_for_a_step_part
 crates/ui-egui/src/context_menu.rs::body_menu_shows_no_repair_part_for_a_step_block_read_valid D11 on solidcore the block failed the check, so the import flagged it as needing repair and its menus offered...
 crates/ui-egui/src/control.rs::the_edit_window_of_a_kept_bodys_feature_leaves_one_body_and_says_so D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
 crates/ui-egui/src/dialogs_all_tests.rs::editing_a_coil_in_a_moved_component_uses_the_picked_world_plane unknown the coil's extent is read from its exact geometry (Body::exact_bounds, the decision-47 direction), not...
+crates/ui-egui/src/dialogs_all_tests.rs::inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick PF11633 with a depth, as to the next face waits for scx
 crates/ui-egui/src/dialogs_dense.rs::a_too_large_fillet_names_the_fit_size_and_asks_whether_to_use_it D39 the oversized fillet was the 14 x 6 x 10 bar's four uprights at 3.5 (fit 3)
 crates/ui-egui/src/dialogs_dense.rs::edit_feature_lists_the_edges_an_upstream_edit_removed_and_drops_them_on_request D182 the form has one row more, so its question scrolls into view first
 crates/ui-egui/src/dialogs_motion.rs::contact_check_lists_the_depth_in_the_designs_units D92 scx proves an upper bound of the depth, so the row says that bound

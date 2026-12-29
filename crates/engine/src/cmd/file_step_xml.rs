@@ -547,6 +547,8 @@ impl Build<'_> {
         let Self { path, name, options, structure, plan, contents, read, mut said } = self;
         let mut placed = import::add_components(s, &import::component_name(path, name), plan)?;
         let (mut features, mut surface_bodies) = (Vec::new(), Vec::new());
+        // The shapes a file names for its parts, once however many parts the file is for.
+        let (mut representations, mut told) = (Vec::new(), HashSet::new());
         // Deleting an import that made its component deletes all there is in it: not for one that
         // shares it with another file of the part, or with the parts of an assembly.
         let assemblies: HashSet<Option<usize>> = plan.places.iter().map(|place| place.parent).collect();
@@ -563,6 +565,9 @@ impl Build<'_> {
                 let layers: Vec<_> = bodies.iter().map(|b| b.layer.clone()).collect();
                 let materials: Vec<_> = bodies.iter().map(|b| b.material.clone()).collect();
                 surface_bodies.extend(super::surfaced_bodies(&sf.import, &sf.body_names));
+                if told.insert(key.as_str()) {
+                    representations.extend(sf.import.representations.iter().map(Into::into));
+                }
                 let (id, below) = import::add_into_component(
                     s,
                     component,
@@ -654,6 +659,7 @@ impl Build<'_> {
             split_root: None,
             split_files: None,
             surface_bodies,
+            representations,
             step_import: None,
             pmi: None,
         };

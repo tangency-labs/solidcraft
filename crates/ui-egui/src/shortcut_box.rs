@@ -1131,6 +1131,27 @@ mod tests {
         assert_eq!((row.1, row.3), ("Center Rectangle", Some(("SKETCH", "CREATE"))));
     }
 
+    /// New Design picked in the search opens a tab of its own, as the File menu's does: the unsaved
+    /// work in front stays. A blank design is used, as there.
+    #[test]
+    fn new_design_from_the_search_keeps_the_design_in_front() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let front = h.app.session.document_id.clone();
+        activate_command(&mut h.app, "file.new");
+        assert_eq!(h.app.docs.count(), 2);
+        assert!(h.app.session.document_id != front && h.app.session.doc.features.is_empty(), "the new design is shown");
+        activate_command(&mut h.app, "file.new");
+        assert_eq!(h.app.docs.count(), 2, "a blank design is not left beside another");
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!((&h.app.session.document_id, h.app.session.doc.features.len(), h.app.session.is_dirty()), (&front, 1, true));
+
+        // The same started over the control channel, which so needs no design named.
+        let started = h.call_queued("ui.start", json!({"command": "file.new"})).0;
+        assert_eq!((&started["ok"], h.app.docs.count()), (&json!(true), 3), "{started}");
+    }
+
     #[test]
     fn a_line_typed_with_json_parameters_runs_the_command() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());

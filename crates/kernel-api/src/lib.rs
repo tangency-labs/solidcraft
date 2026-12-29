@@ -61,8 +61,8 @@ pub use held::{
 };
 pub use modelling::{
     Axis2, BoolOp, ChamferCorner, ChamferSide, ChamfersMeet, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, FirstFace,
-    OffsetCorners, OffsetKeptApart, OneCurve, Primitive, RevolveSides, RoundEnd, SpaceSeg, SplitTool, SweptCurve, Taper, ThickWall, TrimKeep,
-    UntrimHoles, UntrimOuter,
+    FurtherSide, OffsetCorners, OffsetKeptApart, OffsetsCross, OneCurve, OtherThere, Primitive, RevolveSides, RoundEnd, ShortSides, SpaceSeg,
+    SplitTool, SweptCurve, Taper, ThickWall, TrimKeep, UntrimHoles, UntrimOuter,
 };
 pub use planar::PlanarRefused;
 pub use points::{BodyGap, ClassifiedPoint, Distance, Penetration, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
@@ -70,8 +70,8 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, SplineNet, WallQuery, WallRu
 pub use profiles::{ProfileCurve, ProfileRefused};
 pub use projection::ProjectionRefused;
 pub use query::{
-    AreaSample, AreaSamples, AxialExtent, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, QueryRefused, SurfacePoint,
-    TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
+    AreaSample, AreaSamples, AxialExtent, BodyQueries, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, PointClass,
+    QueryRefused, SurfacePoint, TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
 };
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, SectionRegion};
 pub use runtime::{ErrorClass, FailureCode};

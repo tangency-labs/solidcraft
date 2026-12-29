@@ -402,3 +402,28 @@ fn a_hovered_shape_is_the_measured_one() {
         assert_eq!(shape_of(&s, &sel), measured_shape(&s, &sel), "edge {index}");
     }
 }
+
+/// The points of a face need no edge's exact length: only a measurement shows a perimeter. The rims
+/// where two round bores cross are splines, whose length is worked out step by step along them, and a
+/// drag in Assemble mode reads up to 1,800 faces when it begins: seconds on a few threaded screws
+/// (#35177).
+#[test]
+fn the_points_of_a_face_work_out_no_edge_length() {
+    use crate::cmd::measure_sel::measured_shape;
+    use crate::tests::exact_edge_lengths::take;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40}));
+    run(&mut s, "solid.cylinder", json!({"radius": 9, "height": 50, "base": [30, 20, -5], "axis": "Z", "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 50, "base": [30, -5, 20], "axis": "Y", "operation": "cut"}));
+    let (name, faces) = {
+        let st = s.model.state();
+        (st.bodies[0].name.clone(), st.bodies[0].body.face_count())
+    };
+    let each: Vec<Sel> = (0..faces).map(|index| Sel::Face { body: name.clone(), index, point: Vec3::ZERO }).collect();
+    take();
+    let points: usize = each.iter().map(|sel| snap_points_from(&s, sel).len()).sum();
+    assert_eq!(take(), 0, "no exact length for a face's points");
+    assert!(points >= 6 * 9, "each flat face gives its centre, corners and middles: {points}");
+    assert!(each.iter().all(|sel| measured_shape(&s, sel).is_some()));
+    assert!(take() > 0, "a measurement does work out the crossing rims' lengths");
+}

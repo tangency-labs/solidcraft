@@ -1239,6 +1239,7 @@ const PIECES_STORED: &str = "join-largest-piece-keeps-name";
 fn mark_as_saved(d: &mut Document, version: u32, applied: Option<&[String]>) {
     d.rounds_named_before |= DESIGN.predates_change(version, applied, ROUNDS_NAMED);
     mark_piece_names(d, version, applied);
+    d.tangents_estimated = DESIGN.predates_change(version, applied, TANGENTS_EXACT);
     keep_mesh_parts_apart(d, version, applied);
     mark_sampled_sections(d, version, applied);
     if DESIGN.predates_change(version, applied, CAPS_NAMED_BY_END) {
@@ -1278,6 +1279,10 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
         d.pieces_never_asked = !before(PIECES_STORED);
     }
 }
+
+/// The change since which a line or circle tangent to a free-form curve touches the exact curve: see
+/// [`Document::tangents_estimated`].
+pub(crate) const TANGENTS_EXACT: &str = "tangent-to-exact-freeform-curve";
 
 /// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
 /// through each other in Convert Mesh (#37394). That changed no format of its own: a design without
@@ -2995,11 +3000,13 @@ mod tests {
         assert_eq!(feature["type"], "sheet_flange");
         assert!(feature.get("corner_relief_shape").is_none() && feature.get("corner_relief").is_none(), "{feature}");
         file["format"] = Value::from("solidcraft/23");
+        // A file of format 23 lists no pending changes: with this build's list, their steps would be left out.
+        file.as_object_mut().unwrap().remove("format_pending");
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        // It names no body, so the later step of format 104 (`sheet-found-by-its-pick`) marks it too.
-        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order) = (true, true, true));
+        // It names no body, so two later steps mark it too: `sheet-found-by-its-pick` and `box-pick-exact`.
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order, f.exact_box_pick) = (true, true, true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");

@@ -4,8 +4,10 @@
 
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
 use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{CurveKind, Sketch};
+use solidcraft_values::Vec3;
 
 use crate::Session;
 
@@ -28,6 +30,56 @@ fn new_sketch() -> Session {
     let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     s
+}
+
+#[test]
+fn named_3d_segments_keep_their_endpoints_when_the_route_grows() {
+    for extra in [false, true] {
+        let mut s = crate::schema::tests::session_at(crate::schema::ParamCheck::Strict);
+        run(&mut s, "sketch.create3d", json!({"name":"Route"}));
+        if extra {
+            run(&mut s, "sketch.line3d", json!({"points":[[-5,0,0],[0,0,0]]}));
+        }
+        let lines = run(&mut s, "sketch.line3d", json!({"points":[[0,0,0],[10,0,0],[10,0,20]],"ids":["base","post"]}));
+        assert_eq!(lines["curves"], json!(["base", "post"]));
+        assert_eq!(lines["created"]["wires"], lines["curves"]);
+        let arc = run(&mut s, "sketch.arc3d", json!({"start":[10,0,20],"through":[15,0,25],"end":[20,0,20],"id":"bend"}));
+        assert_eq!(arc["curves"], json!(["bend"]));
+        assert_eq!(arc["created"]["wires"], arc["curves"]);
+        let sk = sketch(&s);
+        let post = &sk.wires[sk.wire_index("post").unwrap()];
+        assert_eq!(post.fit, [Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 20.0)]);
+        assert!(sk.wires[sk.wire_index("bend").unwrap()].arc.is_some());
+        assert_eq!(sk.wire_point_at(&sk.wire_point("post.end").unwrap()), Some(Vec3::new(10.0, 0.0, 20.0)));
+        assert_eq!(sk.wire_point_at(&sk.wire_point("bend.through").unwrap()), Some(Vec3::new(15.0, 0.0, 25.0)));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "frame.member", json!({"sketch":"Route","lines":["post"],"profile":{"kind":"bar","width":2,"height":2}}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let bounds = state.bodies[0].body.exact_bounds().unwrap();
+        // A 2 mm square bar centred on the post runs from z = 0 to z = 20.
+        assert!(bounds.min.dist(Vec3::new(9.0, -1.0, 0.0)) < 1e-6);
+        assert!(bounds.max.dist(Vec3::new(11.0, 1.0, 20.0)) < 1e-6);
+    }
+}
+
+#[test]
+fn named_3d_lines_share_the_sketch_namespace_and_refusals_are_atomic() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({}));
+    let lines = run(&mut s, "sketch.line3d", json!({"points":[[0,0,0],[10,0,0],[10,0,20]],"ids":["w1"]}));
+    assert_eq!(lines["curves"], json!(["w1", "w2"]));
+    let before = sketch(&s);
+    for ids in [vec!["x", "x"], vec!["x", "w2"], vec!["x", "y", "z"], vec![""], vec!["x.end"], vec!["x:2"], vec!["x@1"], vec!["x|y"], vec!["x y"]] {
+        assert!(s.execute("sketch.line3d", &json!({"points":[[0,1,0],[1,1,0],[2,1,0]],"ids":ids})).is_err());
+        assert_eq!(sketch(&s), before);
+    }
+    let arc = |id: &str| json!({"start":[10,0,20],"through":[15,0,25],"end":[20,0,20],"id":id});
+    let duplicate = s.execute("sketch.arc3d", &arc("w1")).unwrap_err();
+    assert!(duplicate.to_string().contains("duplicate id"), "{duplicate}");
+    assert_eq!(sketch(&s), before);
+    assert!(s.execute("sketch.arc3d", &arc("bend.through")).is_err());
+    assert_eq!(sketch(&s), before);
 }
 
 /// The ids in `r.created` exist in the active sketch, and each curve and point takes a

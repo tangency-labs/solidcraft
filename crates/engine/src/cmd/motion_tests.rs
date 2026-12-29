@@ -2554,6 +2554,248 @@ fn export_animation_reuses_sequence_with_slot_motions_for_study_and_explode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two plates hinged about +Z through (0, 8, 4.5). The arm starts at
+/// (0, 6, 3)..(18, 10, 6), so quarter turns give (-2, 8, 3)..(2, 26, 6),
+/// (-18, 6, 3)..(0, 10, 6), then (-2, -10, 3)..(2, 8, 6).
+fn video_hinge() -> Session {
+    let mut s = Session::default();
+    for (name, size, corner) in [("Base", [28, 16, 3], [0, 0, 0]), ("Arm", [18, 4, 3], [0, 6, 3])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let side = |name: &str| json!({"occurrence": name, "point": [0, 8, 4.5], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "name": "Swing", "flip": true, "a": side("Base"), "b": side("Arm")}));
+    s
+}
+
+#[derive(Default)]
+struct AnimationSlotLog {
+    begins: usize,
+    frames: Vec<Vec<[i64; 6]>>,
+    motions: Vec<Vec<crate::capture::SlotMotion>>,
+}
+
+/// Apply the exporter's actual row-major slot matrices to its uploaded vertices, as the GPU
+/// does. Compare places in micrometres, without depending on a GPU or raster coverage.
+fn animation_slot_boxes(parts: &[(u32, Vec<Vec3>)], motions: &[crate::capture::SlotMotion]) -> Vec<[i64; 6]> {
+    let mut boxes: Vec<_> = parts
+        .iter()
+        .map(|(slot, points)| {
+            let mut delta = solidcraft_doc::IDENTITY;
+            if let Some((_, rows)) = motions.iter().find(|(s, _)| s == slot) {
+                for (c, column) in delta.iter_mut().enumerate() {
+                    for (r, row) in rows.iter().enumerate() {
+                        column[r] = f64::from(row[c]);
+                    }
+                }
+            }
+            let mut bounds = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for p in points {
+                let p = solidcraft_doc::apply_point(&delta, *p);
+                for (i, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    bounds[i] = bounds[i].min(v);
+                    bounds[i + 3] = bounds[i + 3].max(v);
+                }
+            }
+            bounds.map(|v| (v * 1e3).round() as i64)
+        })
+        .collect();
+    boxes.sort_unstable();
+    boxes
+}
+
+fn animation_slot_renderer(log: std::sync::Arc<std::sync::Mutex<AnimationSlotLog>>) -> Box<crate::capture::SequenceRenderer> {
+    struct Probe {
+        parts: Vec<(u32, Vec<Vec3>)>,
+        log: std::sync::Arc<std::sync::Mutex<AnimationSlotLog>>,
+        width: u32,
+        height: u32,
+    }
+    impl crate::capture::Sequence for Probe {
+        fn render(&mut self, _cam: &solidcraft_viewport::Camera, motions: &[crate::capture::SlotMotion]) -> Result<crate::capture::Picture, String> {
+            let mut log = self.log.lock().unwrap();
+            log.frames.push(animation_slot_boxes(&self.parts, motions));
+            log.motions.push(motions.to_vec());
+            Ok(crate::capture::Picture { rgba: vec![200; (self.width * self.height * 4) as usize], renderer: "gpu" })
+        }
+    }
+    Box::new(move |scene, width, height| {
+        log.lock().unwrap().begins += 1;
+        let parts = scene
+            .meshes
+            .iter()
+            .map(|m| {
+                assert!(m.motion_slot > 0, "the hinge must take the cached sequence path");
+                (m.motion_slot, m.mesh.positions.clone())
+            })
+            .collect();
+        Ok(Some(Box::new(Probe { parts, log: log.clone(), width, height })))
+    })
+}
+
+fn animation_view_boxes(s: &Session, cam: &solidcraft_viewport::Camera) -> Vec<[i64; 6]> {
+    let scene = crate::view::scene(s, cam).unwrap();
+    let parts: Vec<_> = scene.meshes.iter().map(|m| (0, m.mesh.positions.clone())).collect();
+    animation_slot_boxes(&parts, &[])
+}
+
+#[test]
+fn export_animation_flexible_hinge_study_matches_the_view_at_each_step() {
+    use std::sync::{Arc, Mutex};
+    let dir = out_dir("flexible-hinge-study");
+    let path = dir.join("hinge.sc");
+    run(&mut video_hinge(), "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path, "flexible": true, "translate": [11, -7, 23]}));
+    let driven = s.doc.assembly.joints[0].id;
+    run(&mut s, "component.insert_design", json!({"path": path, "reuse": true, "flexible": true, "translate": [61, -7, 23]}));
+    let held = s.doc.assembly.joints.iter().find(|j| j.id != driven).unwrap().id;
+    run(&mut s, "joint.drive", json!({"joint": driven, "value": 90}));
+    run(&mut s, "joint.drive", json!({"joint": held, "value": 180}));
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 2, "keys": [{"joint": driven, "points": [[0, 90], [2, 270]]}]}));
+    let before = s.doc.clone();
+    let cam = crate::view::home_camera(&s).unwrap();
+    let mut expected = Vec::new();
+    for step in 0..3 {
+        let mut view = s.scratch();
+        run(&mut view, "motion.play", json!({"study": "Swing", "step": step}));
+        assert_eq!(view.doc.occurrences, before.occurrences, "flexible motion changes poses, not the shared parts");
+        expected.push(animation_view_boxes(&view, &cam));
+    }
+    // Add the insertion's (11, -7, 23) to the arm's hand-derived quarter-turn boxes above.
+    // The other copy stays at 180 degrees, with x shifted by 61 instead of 11.
+    for (frame, arm) in expected.iter().zip([
+        [9000, 1000, 26000, 13000, 19000, 29000],
+        [-7000, -1000, 26000, 11000, 3000, 29000],
+        [9000, -17000, 26000, 13000, 1000, 29000],
+    ]) {
+        let mut hand = vec![
+            [11000, -7000, 23000, 39000, 9000, 26000],
+            [61000, -7000, 23000, 89000, 9000, 26000],
+            [43000, -1000, 26000, 61000, 3000, 29000],
+            arm,
+        ];
+        hand.sort_unstable();
+        assert_eq!(*frame, hand);
+    }
+    let log = Arc::new(Mutex::new(AnimationSlotLog::default()));
+    let renderer = animation_slot_renderer(log.clone());
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"study": "Swing", "path": dir.join("swing.gif"), "samples": 3, "width": 16, "height": 16}),
+        None,
+        Some(&*renderer),
+    )
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.begins, 1, "all frames must reuse the first scene");
+    // The old occurrence-only lookup returned both arms to angle zero after the upload,
+    // because neither copy's shared occurrence transform changes during the study.
+    assert_eq!(log.frames, expected);
+    assert!(log.motions[0].is_empty());
+    assert_eq!(s.doc, before, "export leaves the design and its poses alone");
+}
+
+#[test]
+fn export_animation_flexible_hinge_explode_keeps_its_shown_pose() {
+    use std::sync::{Arc, Mutex};
+    let dir = out_dir("flexible-hinge-explode");
+    let path = dir.join("hinge.sc");
+    run(&mut video_hinge(), "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path, "flexible": true, "translate": [11, -7, 23]}));
+    run(&mut s, "joint.drive", json!({"joint": "Swing", "value": 90}));
+    let arm = occ(&s, "Arm");
+    run(&mut s, "explode.create", json!({"name": "Lift", "moves": [{"occurrence": arm, "translate": [0, 0, 14]}]}));
+    let cam = crate::view::home_camera(&s).unwrap();
+    let assembled = animation_view_boxes(&s, &cam);
+    run(&mut s, "explode.show", json!({"view": "Lift"}));
+    let lifted = animation_view_boxes(&s, &cam);
+    // The arm stays at 90 degrees: x 9..13, y 1..19, with only z lifted 14 mm.
+    assert!(lifted.contains(&[9000, 1000, 40000, 13000, 19000, 43000]));
+    let log = Arc::new(Mutex::new(AnimationSlotLog::default()));
+    let renderer = animation_slot_renderer(log.clone());
+    super::animation::export_with_sequence(
+        &s,
+        &json!({"view": "Lift", "back": true, "path": dir.join("lift.gif"), "samples": 3, "width": 16, "height": 16}),
+        None,
+        Some(&*renderer),
+    )
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.begins, 1);
+    assert_eq!(log.frames, [assembled.clone(), lifted, assembled]);
+    assert!(log.motions[2].is_empty(), "returning to the posed base must not jump back to the definition");
+}
+
+/// The previous exporter's arithmetic, used only for designs with no flexible poses. Exact
+/// equality of every slot matrix means the renderer receives exactly the same frame inputs.
+fn legacy_animation_slot_motions(s: &Session, tracked: &[crate::view::TrackedOccurrence]) -> Vec<crate::capture::SlotMotion> {
+    assert!(s.doc.assembly.poses.is_empty() && s.pending_poses.is_none());
+    tracked
+        .iter()
+        .filter_map(|tr| {
+            let mut world = solidcraft_doc::IDENTITY;
+            for id in &tr.path {
+                let o = s.doc.occurrences.iter().find(|o| o.id == *id).unwrap();
+                world = solidcraft_doc::mat_mul(&world, s.pending_moves.get(id).unwrap_or(&o.transform));
+            }
+            let delta = solidcraft_doc::mat_mul(&world, &tr.inv_base);
+            if solidcraft_doc::is_identity(&delta) {
+                None
+            } else {
+                Some((tr.slot, std::array::from_fn(|r| std::array::from_fn(|c| delta[c][r] as f32))))
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn export_animation_without_flexible_components_keeps_exact_slot_motions() {
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 0]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
+    let dir = out_dir("unchanged-slot-motions");
+    for selector in [json!({"study": "Push"}), json!({"view": "Apart", "back": true})] {
+        let cam = crate::view::home_camera(&s).unwrap();
+        let (_, tracked) =
+            crate::view::scene_with_motion_slots(&s, &cam, &[], &crate::view::Palette::DEFAULT, crate::view::Guides::default()).unwrap();
+        let tracked = tracked.unwrap();
+        let mut expected = Vec::new();
+        let mut boxes = Vec::new();
+        // The study puts B at x 20, 15, 10. Explode puts the cubes 10 mm apart and back.
+        s.visit_animation_poses(
+            &selector,
+            3,
+            0..3,
+            || false,
+            |_, pose| {
+                expected.push(legacy_animation_slot_motions(pose, &tracked));
+                boxes.push(animation_view_boxes(pose, &cam));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let log = Arc::new(Mutex::new(AnimationSlotLog::default()));
+        let renderer = animation_slot_renderer(log.clone());
+        let mut params = selector;
+        params["path"] = json!(dir.join("same.gif"));
+        params["samples"] = json!(3);
+        params["width"] = json!(16);
+        params["height"] = json!(16);
+        super::animation::export_with_sequence(&s, &params, None, Some(&*renderer)).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.begins, 1);
+        assert_eq!(log.motions, expected, "every f32 matrix entry must match the previous exporter exactly");
+        assert_eq!(log.frames, boxes);
+    }
+}
+
 #[test]
 fn export_animation_falls_back_on_sequence_setup_or_frame_error() {
     use std::collections::BTreeSet;

@@ -3413,7 +3413,7 @@ fn lofted_sheet(
     })
     .map_err(|e| {
         let given: Vec<(&Plane, &[Seg2])> = sections.iter().map(|(p, segs)| (p, segs.as_slice())).collect();
-        loft_shape::rail_off_section(&e, &given, drawn).unwrap_or_else(|| sheet_loft_error(e, sections.len()))
+        loft_shape::rail_off_section(&e, &given, drawn, false).unwrap_or_else(|| sheet_loft_error(e, sections.len()))
     })?;
     capless_sheet(made, &bases, &counts, sides.as_deref())
 }

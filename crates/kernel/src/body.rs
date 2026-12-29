@@ -1000,16 +1000,7 @@ pub struct RayPick {
     pub depth: f64,
 }
 
-/// Where a point lies against a body ([`Body::classify_point`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PointClass {
-    /// In the body's material.
-    Inside,
-    /// Outside the material, or in a cavity.
-    Outside,
-    /// Within the body's tolerance of a face, an edge or a vertex.
-    OnBoundary,
-}
+pub use solidcraft_kernel_api::PointClass;
 
 /// Whether a face lies in a plane, for a sketch on it ([`Body::sketch_plane_of_face`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3899,9 +3890,25 @@ impl Body {
         hits.into_iter()
             .map(|(f, at, depth)| {
                 let face = self.face_index(f).ok_or_else(|| KernelError::Internal("a ray met a face the body does not have".into()))?;
-                Ok(solidcraft_kernel_api::FaceHit { face, point: [at.x, at.y, at.z], distance: depth })
+                Ok(solidcraft_kernel_api::FaceHit { face, point: [at.x, at.y, at.z], distance: depth, enters: None })
             })
             .collect()
+    }
+
+    /// This body asked many questions in a row, each as the body's own call answers it: scx keeps
+    /// what a body's queries set up with the body itself.
+    pub fn queries(&self) -> Box<dyn solidcraft_kernel_api::BodyQueries + '_> {
+        struct Queries<'a>(&'a Body);
+        impl solidcraft_kernel_api::BodyQueries for Queries<'_> {
+            fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<solidcraft_kernel_api::FaceHit>> {
+                self.0.face_hits_by_ray(origin, direction)
+            }
+
+            fn classify_point(&mut self, point: Vec3) -> Result<PointClass> {
+                self.0.classify_point(point)
+            }
+        }
+        Box::new(Queries(self))
     }
 
     /// A display-mesh pick on face `face` refined onto the exact face (behaviour decision 58):

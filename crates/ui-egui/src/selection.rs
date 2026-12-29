@@ -134,8 +134,13 @@ pub const OCCURRENCES: Accept = 131072;
 pub const CLOUD_POINTS: Accept = 262144;
 /// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
 pub const CURVE_PLACES: Accept = 524288;
-/// Cut faces of the section on show (#6620): no faces of a body, so only what measures takes them.
+/// Cut faces of the section on show, their edges and corners (#6620): not a body's own, so only
+/// what measures takes them.
 pub const CUT_FACES: Accept = 1_048_576;
+/// An edge and a corner of a cut face, each a kind of its own for the selection filter, which
+/// leaves them out with the model's edges and vertices. An input takes them with [`CUT_FACES`].
+pub const CUT_EDGES: Accept = 4_194_304;
+pub const CUT_VERTICES: Accept = 8_388_608;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
@@ -360,7 +365,7 @@ impl SelInput {
             Hit::PointCloudPoint { cloud, index, point, .. } if a & CLOUD_POINTS != 0 => {
                 Some(Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point })
             }
-            Hit::CutFace { body, plane, point, .. } if a & CUT_FACES != 0 => Some(Sel::CutFace { body: body.clone(), plane: *plane, point: *point }),
+            Hit::CutFace { .. } | Hit::CutEdge { .. } | Hit::CutVertex { .. } if a & CUT_FACES != 0 => crate::viewport::hit_sel(h),
             _ => None,
         }
     }
@@ -750,6 +755,8 @@ mod shared_geometry_baseline_tests {
             SNAP_POINTS,
             CURVE_PLACES,
             CUT_FACES,
+            CUT_EDGES,
+            CUT_VERTICES,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());

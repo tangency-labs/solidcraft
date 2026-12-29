@@ -123,16 +123,25 @@ fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
     h.finish()
 }
 
-enum ImportPayload {
-    Step { step: Arc<str>, digest: u64, read_as: kernel::StepReadAs },
-    Records { records: kernel::SharedRecords, digest: u64 },
+enum ImportPayload<'a> {
+    /// `saved`: the product tree the feature kept ([`kernel::step_import_of_design`]).
+    Step {
+        step: Arc<str>,
+        digest: u64,
+        read_as: kernel::StepReadAs,
+        saved: &'a [kernel::StepNode],
+    },
+    Records {
+        records: kernel::SharedRecords,
+        digest: u64,
+    },
 }
 
-impl ImportPayload {
+impl ImportPayload<'_> {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Step { step: a, digest: da, read_as: ca }, Self::Step { step: b, digest: db, read_as: cb }) => {
-                da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+            (Self::Step { step: a, digest: da, read_as: ca, saved: sa }, Self::Step { step: b, digest: db, read_as: cb, saved: sb }) => {
+                da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && sa == sb
             }
             (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && a == b,
             _ => false,
@@ -140,8 +149,8 @@ impl ImportPayload {
     }
 }
 
-struct ImportJob {
-    payload: ImportPayload,
+struct ImportJob<'a> {
+    payload: ImportPayload<'a>,
     features: Vec<u64>,
 }
 
@@ -196,7 +205,7 @@ pub(super) fn prefetch_imports(
         if f.suppressed || subset_imports.contains(&f.id) {
             continue;
         }
-        let FeatureKind::Import { step, records, body_index, .. } = &f.kind else {
+        let FeatureKind::Import { step, records, body_index, components, .. } = &f.kind else {
             continue;
         };
         // A selected read is made by the main loop, which knows the selection.
@@ -234,7 +243,7 @@ pub(super) fn prefetch_imports(
                 let tag = 2 * u8::from(read_as.closed_surface_models)
                     + 4 * u8::from(read_as.main_shapes_only)
                     + 8 * u8::from(read_as.construction_left_out);
-                ((tag, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d, read_as })
+                ((tag, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d, read_as, saved: components })
             }
         };
         let existing = by_digest.get(&bucket_key).and_then(|indices| indices.iter().copied().find(|&idx| jobs[idx].payload.same(&payload)));
@@ -262,8 +271,8 @@ pub(super) fn prefetch_imports(
             return None;
         }
         match &job.payload {
-            ImportPayload::Step { step, read_as, .. } => {
-                let imp = kernel::step_import_shared_with_workers_mode(step, inner, *read_as).ok()?;
+            ImportPayload::Step { step, read_as, saved, .. } => {
+                let imp = kernel::step_import_of_design(step, Some(inner), None, *read_as, saved).ok()?;
                 if kernel::watch::cancelled() {
                     return None;
                 }

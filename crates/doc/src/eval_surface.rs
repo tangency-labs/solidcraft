@@ -1305,7 +1305,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         FeatureKind::ReverseNormal { body, faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let turned = mb.traced().then(kernel::reverse_faces(&mb.body, &crate::plain(faces))?);
+            // A closed surface made in the design has a record that holds material (#40402).
+            let turned = mb.traced().then(kernel::reverse_faces(mb.exchange_body()?.as_ref(), &crate::plain(faces))?);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(turned);
             }
@@ -1714,7 +1715,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
             let placed = body.as_ref().filter(|_| *picks_on_bodies).map(|b| source_shown(doc, st, f, b)).transpose()?;
             let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
-            let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
+            let (made, kept_apart, cross) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
@@ -1727,11 +1728,28 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                 }
                 let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
-                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
+                // Joined, two faces that share no corner can still move through each other: said,
+                // and built as it always was (#40106). Moved apart, faces may cross as asked.
+                let cross = if d != 0.0 && corners == kernel::OffsetCorners::Extended {
+                    match kernel::offsets_that_cross(&mb.body, &moved) {
+                        Ok(cross) => cross.map(|c| offsets_cross(&c, &mb.name)),
+                        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                        Err(e) => {
+                            log::warn!("Surface Offset `{}`: its faces could not be compared for crossing each other: {e}", f.name);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart, cross))
             })?;
             // faces extended corners could not join move apart: never silently (#32027)
             for note in kept_apart {
                 append_warning(warning, format!("Offset: {note}"));
+            }
+            if let Some(cross) = cross {
+                append_warning(warning, format!("Offset: {cross}"));
             }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
@@ -2075,7 +2093,11 @@ fn sheet_to_object(
         extrude_within_reach([start, far])?;
         let long = sheet_walls(ss, chains, start.min(far), start.max(far), whole_curves)?;
         let last = tries_left == 0 || reach >= limit;
-        let kept = match kernel::trim_keep(&long, &tool, kernel::TrimKeep::Regions(&keep)) {
+        // Every wall has to be cut short of its far corners: a face as wide as one wall alone is
+        // continued to the others.
+        let far_plane = plane.offset(far);
+        let off: Vec<Vec3> = chains.iter().flatten().flat_map(|s| [s.start(), s.end()]).map(|p| far_plane.to_world(p)).collect();
+        let kept = match kernel::trim_keep(&long, &tool, kernel::TrimKeep::CutOff { at: &keep, off: &off }) {
             Ok(kept) => kept,
             Err(_) if !last => {
                 reach = (reach * SHEET_REACH_GROWTH).min(limit);
@@ -2694,11 +2716,10 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     }
     let rounded = match round(&sewn.body, &picks, true) {
         Ok(rounded) => rounded,
-        Err(e) if stopped(&e) => return Err(e),
         // A refusal of what was asked (a two-sided chamfer whose reference surface changes along
         // the seam, [`one_reference_along_each_seam`]) is the answer: the pieces set apart below no
         // longer say which surface each face was sewn from, so there it would not be seen.
-        Err(e) if matches!(e.peeled(), DocError::Invalid(_)) => return Err(e),
+        Err(e) if stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(e) => {
             // The code of the blend as it is, before the try below fails with its own.
             let code = match &e {
@@ -2967,7 +2988,7 @@ fn round_to_faces(
     // they do not meet along whole edges.
     let rounded = match round_the_seam(&sewn, round) {
         Ok(rounded) => rounded,
-        Err(e) if whole || stopped(&e) => return Err(e),
+        Err(e) if whole || stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
@@ -4314,6 +4335,20 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .collect())
 }
 
+/// What Surface Offset says of two faces of `body` it moved through each other (#40106), numbered
+/// as [`crate::face_numbers`] numbers them, with a place on the crossing to a thousandth of a mm.
+fn offsets_cross(c: &kernel::OffsetsCross, body: &str) -> String {
+    // Without a minus sign on a value that rounds to zero.
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    format!(
+        "the offsets of {} of `{body}` cross each other at [{}, {}, {}] and are not trimmed there: a shorter distance keeps them apart",
+        crate::face_numbers::faces(&c.faces),
+        mm(c.at.x),
+        mm(c.at.y),
+        mm(c.at.z)
+    )
+}
+
 /// The other sheets kept in the frame of the sheet `of` (in its component, moved as it is), which
 /// a side of it may lie on: they are read as they are. The feature's placement key reads the same
 /// ones ([`crate::eval`], `placement_digest`), for each extension of a walk that evaluates none, so
@@ -4452,6 +4487,17 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// #40106: two offsets that cross are named by the numbers a person reads and the indices a
+    /// script takes, with the body and the place.
+    #[test]
+    fn offsets_that_cross_are_named_with_the_place() {
+        let c = kernel::OffsetsCross { faces: [0, 2], at: Vec3::new(-0.0001, 40.31139, 5.0) };
+        assert_eq!(
+            offsets_cross(&c, "P"),
+            "the offsets of faces 1, 3 (indices 0, 2) of `P` cross each other at [0, 40.311, 5] and are not trimmed there: a shorter distance keeps them apart"
+        );
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.
@@ -4752,5 +4798,42 @@ mod tests {
             sketch.add_line_pts(corners[i], corners[(i + 1) % 3], Some(id)).unwrap();
         }
         assert_eq!(smooth(&solved(&sketch), None, &["first", "second", "third"]), 0);
+    }
+
+    /// #41737: `round_the_seam` tries `with_seam_ends_apart` (which skips whole-body reference
+    /// checks) only when the blend failed to fit, never when the whole-body check refused the
+    /// input as invalid (such as a two-distance chamfer whose reference swaps sides along a seam).
+    #[test]
+    fn round_the_seam_does_not_bypass_invalid_refusal_via_seam_ends_apart() {
+        let rect = |u0: f64, v0: f64, u1: f64, v1: f64| Region2 {
+            outer: solidcraft_values::Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
+            holes: Vec::new(),
+        };
+        let floor = kernel::patch_region(&Plane::XY, &rect(-10.0, -5.0, 30.0, 5.0)).unwrap();
+        let wall = kernel::patch_region(&Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, &rect(0.0, 0.0, 20.0, 10.0)).unwrap();
+        let (tf, tw) = kernel::mutual_trim(
+            &floor,
+            &wall,
+            kernel::TrimKeep::Side(Vec3::new(10.0, 3.0, 0.0)),
+            kernel::TrimKeep::Side(Vec3::new(10.0, 0.0, 5.0)),
+            false,
+        )
+        .unwrap();
+        let sewn = kernel::stitch(&[&tf, &tw], 0.0).unwrap();
+        // Confirm `seam_ends_set_apart` would actually split this sewn body if reached.
+        assert!(kernel::seam_ends_set_apart(&sewn).unwrap().is_some());
+        let traced = Traced::unnamed(sewn);
+        let called_apart = std::cell::Cell::new(false);
+        let refuse_whole = |body: &kernel::Body, _seams: &[Vec<Vec3>], whole: bool| {
+            if whole {
+                Err(DocError::Invalid("reference swaps sides".into()))
+            } else {
+                called_apart.set(true);
+                Ok(body.clone())
+            }
+        };
+        let err = round_the_seam(&traced, &refuse_whole).unwrap_err();
+        assert!(!called_apart.get(), "with_seam_ends_apart must not run on DocError::Invalid");
+        assert!(matches!(err, DocError::Invalid(ref why) if why == "reference swaps sides"), "{err:?}");
     }
 }

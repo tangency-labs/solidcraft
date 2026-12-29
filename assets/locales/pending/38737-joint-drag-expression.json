@@ -2,6 +2,9 @@
   "en": {
     "ui.joint_drag_kept_by_expression": "{joint} is set by the expression {expression}, so dragging doesn't move it. Change the parameter, or drive the joint."
   },
+  "de": {
+    "ui.joint_drag_kept_by_expression": "{joint} ist durch den Ausdruck {expression} festgelegt und lässt sich deshalb nicht durch Ziehen bewegen. Ändere den Parameter oder verwende „Gelenke antreiben“."
+  },
   "ar": {
     "ui.joint_drag_kept_by_expression": "يضبط التعبير {expression} قيمة {joint}، لذا لا يحركه السحب. غيّر المعامل، أو استخدم «تحريك المفاصل»."
   },

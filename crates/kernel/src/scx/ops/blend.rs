@@ -183,6 +183,14 @@ impl FilletOverflowScope {
     pub fn left_a_ride(&self) -> bool {
         false
     }
+
+    /// Whether a round made since the scope was made, asked to keep the edges, rolled past one
+    /// without a word (main's #41793). Never here: a round that rolls past instead says so itself
+    /// ([`keeping_or_rolling_past`]), on whichever body and thread it was made.
+    #[must_use]
+    pub fn rolled_past(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for FilletOverflowScope {

@@ -164,7 +164,13 @@ pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize)
             best = Some((score, f));
         }
     }
-    let (score, face) = best.ok_or_else(|| KernelError::Invalid("no face of the body holds the picked edges".into()))?;
+    let Some((score, face)) = best else {
+        // Main makes the loft in strips there, one along each face (its #41717).
+        return Err(crate::route::unported(
+            crate::scx::gaps::Gap::CurveSheetTools,
+            "a loft that leaves picked edges smoothly where they run along several faces: pick edges along one face, or use g0 continuity (PF11634)",
+        ));
+    };
     if score < 0.2 {
         return Err(KernelError::Invalid("the direction towards the next section lies in no face at the picked edges".into()));
     }
