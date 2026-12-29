@@ -234,6 +234,10 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// An Align's move of its bodies in the world: the preview eases them there (#21331).
     pub align_motion: Option<solidcraft_engine::doc::Mat>,
+    /// The box of each body the ground shadow lies under in place of the `replaced` ones
+    /// (#40987): the bodies the preview draws, not its ghosts. `None`: the preview doesn't say
+    /// (a tool shown alone), and the design's bodies keep their shadows.
+    pub casts: Option<Vec<Aabb3>>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
@@ -436,6 +440,8 @@ pub struct PreviewState {
     plugin_inputs: Option<(u64, f64)>,
     /// Bodies the preview stands in for (hidden in the model scene).
     pub replaced: Vec<String>,
+    /// [`Built::casts`] of the preview shown.
+    pub(crate) casts: Option<Vec<Aabb3>>,
     /// What hovering one of them outlines (see [`Built::outlines`]).
     pub outlines: Vec<(String, Arc<Mesh>)>,
     /// The preview scene for the GPU and its key (changes whenever the scene does).
@@ -595,6 +601,12 @@ impl PreviewState {
         Some(self.error.as_deref().map_or(Ok(()), Err))
     }
 
+    /// The boxes the ground shadow lies under in place of the replaced bodies ([`Built::casts`]);
+    /// `None` where the design's bodies keep their shadows, as before a rolled-back feature.
+    pub(crate) fn shadow_casts(&self) -> Option<&[Aabb3]> {
+        self.casts.as_deref().filter(|_| self.active && !self.rolled_back)
+    }
+
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
     }
@@ -705,6 +717,7 @@ impl PreviewState {
         self.plates.clear();
         self.members.clear();
         self.row_boxes.clear();
+        self.casts = None;
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -874,6 +887,7 @@ impl PreviewState {
                 self.routes = b.routes;
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
+                self.casts = b.casts;
                 self.outlines = b.outlines;
                 self.bounds = b.bounds;
                 self.plugin_view = b.plugin_view;
@@ -1908,6 +1922,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         Ok(b) => b,
         Err(e) => return WorkerResult::settled(Err(e)),
     };
+    if let Some(error) = b.error {
+        return WorkerResult::settled(Err(error));
+    }
     b.bounds = state_bounds(&p.after);
     // The radius a previewed fillet used when it reduced the one asked for (a new
     // fillet or an edited one: the feature the replies name).
@@ -2204,20 +2221,12 @@ fn compute_mirror_outcome(s: &Session, p: &Value, colors: Colors) -> WorkerResul
     WorkerResult::settled(Ok(b))
 }
 
-/// The bodies `after` has and `before` hasn't (a Mirror's copies) as green see-through ghosts,
-/// with their outlines. A copy's triangles that lie on one of the `sources` it was made from
-/// are left out: there the copy is the body's own surface (mirrored about one of its faces, or
-/// a symmetric body about its middle), and the two meshes would fight in slivers.
-fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: Colors) -> Built {
-    let mut sc = GpuScene::default();
-    let fill = sc.color(c.mirrored);
-    let edge = sc.color([c.mirrored[0], c.mirrored[1], c.mirrored[2], 255]);
-    let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
-    let was = by_name(before);
-    for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
-        let m = a.mesh();
-        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
-    }
+/// A failed edit leaves the original bodies and their pick targets in the view.
+fn failed_mesh(body: &ModelBody, error: &solidcraft_engine::kernel::KernelError) -> Built {
+    Built { error: Some(solidcraft_engine::view::tessellation_error(body, error)), ..preview_scene(GpuScene::default()) }
+}
+
+fn preview_scene(sc: GpuScene) -> Built {
     Built {
         interaction: None,
         scene: sc,
@@ -2247,10 +2256,31 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        casts: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
     }
+}
+
+/// The bodies `after` has and `before` hasn't (a Mirror's copies) as green see-through ghosts,
+/// with their outlines. A copy's triangles that lie on one of the `sources` it was made from
+/// are left out: there the copy is the body's own surface (mirrored about one of its faces, or
+/// a symmetric body about its middle), and the two meshes would fight in slivers.
+fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: Colors) -> Built {
+    let mut sc = GpuScene::default();
+    let fill = sc.color(c.mirrored);
+    let edge = sc.color([c.mirrored[0], c.mirrored[1], c.mirrored[2], 255]);
+    let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
+    let was = by_name(before);
+    for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
+        let m = match a.try_mesh() {
+            Ok(mesh) => mesh,
+            Err(e) => return failed_mesh(a, &e),
+        };
+        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
+    }
+    preview_scene(sc)
 }
 
 /// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
@@ -2300,7 +2330,10 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
     let edge = if op == "cut" { sc.color([c.removed[0], c.removed[1], c.removed[2], 255]) } else { sc.color(c.edge) };
     let was = by_name(before);
     for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
-        let m = a.mesh();
+        let m = match a.try_mesh() {
+            Ok(mesh) => mesh,
+            Err(e) => return failed_mesh(a, &e),
+        };
         for t in &m.triangles {
             for k in t {
                 let i = *k as usize;
@@ -2322,39 +2355,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
             }
         }
     }
-    Built {
-        interaction: None,
-        scene: sc,
-        sketches: Vec::new(),
-        replaced: Vec::new(),
-        outlines: Vec::new(),
-        error: None,
-        refused: None,
-        warning: None,
-        hole_past_body: None,
-        bounds: Aabb3::EMPTY,
-        applied: None,
-        tapered: Vec::new(),
-        grown: None,
-        stopped: None,
-        mirror_meets: None,
-        points: Vec::new(),
-        directions: Vec::new(),
-        axes: Vec::new(),
-        placed: None,
-        flange_corners: Vec::new(),
-        flange_faces: Vec::new(),
-        plates: Vec::new(),
-        members: Vec::new(),
-        report: None,
-        layer: None,
-        joints: Vec::new(),
-        plugin_view: None,
-        align_motion: None,
-        centrelines: Vec::new(),
-        routes: None,
-        evaluated: None,
-    }
+    preview_scene(sc)
 }
 
 /// The same commands making a new body instead of joining, cutting or intersecting, and the
@@ -2504,6 +2505,8 @@ fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str
     // Hovered, the ghost is outlined by its own shape.
     b.outlines.push((name.to_string(), m.clone()));
     b.replaced.push(name.to_string());
+    // It is still there, so its shadow is too.
+    b.casts.get_or_insert_default().push(m.bounds());
 }
 
 fn same(a: &Mesh, b: &Mesh) -> bool {
@@ -2611,6 +2614,7 @@ fn build_scene(
     // chamfer, as they are), never with a ghost of the old shape.
     let mut shrunk = Vec::new();
     let mut changed = std::collections::HashSet::new();
+    let mut casts = Vec::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
     let mut directions = Vec::new();
@@ -2650,7 +2654,10 @@ fn build_scene(
             continue;
         }
         let moved = place.is_some();
-        let am = a.mesh();
+        let am = match a.try_mesh() {
+            Ok(mesh) => mesh,
+            Err(e) => return failed_mesh(a, &e),
+        };
         let old = old_body.map(|b| b.mesh());
         if old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
@@ -2663,6 +2670,7 @@ fn build_scene(
         // shows its tools instead, as ghosts that bodies in front of them hide.
         // Not for a body only resized (Scale): smaller is not cut material, and the tint would
         // colour the whole result.
+        casts.push(am.bounds());
         let lost = !moved && combine.is_none() && old.as_ref().is_some_and(|bm| am.measure().volume < bm.measure().volume - 1e-6);
         if lost {
             shrunk.push(a.name.clone());
@@ -2841,6 +2849,9 @@ fn build_scene(
         if gone || kept_cutter {
             replaced.push(b.name.clone());
         }
+        if kept_cutter {
+            casts.push(b.mesh().bounds());
+        }
     }
     let sketches = after.sketches.iter().filter_map(|sketch| sketch_changes(before.sketch(sketch.feature), sketch)).collect();
     Built {
@@ -2872,6 +2883,7 @@ fn build_scene(
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        casts: Some(casts),
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -3619,6 +3631,7 @@ mod tests {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            casts: None,
             centrelines: Vec::new(),
             routes: None,
             evaluated: None,
