@@ -26,7 +26,8 @@ pub enum Opened {
     /// could not read the design at all, which `why` then says.
     WithOldKernel { steps: Vec<Finding>, why: String },
     /// With the new kernel, `bodies` with another shape than they were saved with. `open_old` opens
-    /// the design with the old kernel instead, and asks first where edits would be lost.
+    /// the design with the old kernel instead, and asks first where edits would be lost. It opens
+    /// it as a new session: the message belongs to the session it was said of, and stays with it.
     OtherShape { bodies: Vec<Finding>, open_old: fn(&mut SolveApp) },
 }
 
@@ -34,8 +35,14 @@ pub enum Opened {
 #[derive(Default)]
 pub struct State(BTreeMap<u64, Opened>);
 
-/// Says how the design `uid` opened, while its tab is the one shown.
+/// Says how the design `uid` opened, while its tab is the one shown. Not of a design whose bodies
+/// the app already says came out differently (`SolveApp::offers_rebuilt`): one message a design.
 pub fn say(app: &mut SolveApp, uid: u64, opened: Opened) {
+    // What was said of designs closed since goes with them.
+    let closed: Vec<u64> = app.kernel_notices.0.keys().copied().filter(|uid| crate::documents::tab_for_uid(app, *uid).is_none()).collect();
+    for uid in closed {
+        app.kernel_notices.0.remove(&uid);
+    }
     app.kernel_notices.0.insert(uid, opened);
 }
 
@@ -182,6 +189,16 @@ mod tests {
         h.step(&json!({"click": {"handle": "toast:kernel:close"}})).unwrap();
         h.frames(2);
         assert!(rect_of("toast:kernel").is_none() && current(&h.app).is_none(), "closed");
+    }
+
+    #[test]
+    fn a_message_of_a_closed_design_goes_when_the_next_is_said() {
+        let mut h = harness(old_kernel(vec![finding("Fillet2", "refused")]));
+        // Another session in its place: the first design is closed.
+        h.app.session.uid += 1;
+        let uid = h.app.session.uid;
+        say(&mut h.app, uid, other_shape(vec![finding("Bracket", "smaller")]));
+        assert!(h.app.kernel_notices.0.keys().eq([&uid]));
     }
 
     #[test]

@@ -1257,7 +1257,7 @@ mod tests {
     }
 
     /// A report about how a design opened (#42580) says which step failed and with what, and leaves
-    /// the design out until the person ticks it.
+    /// the design out until the person ticks it. As in every report, their last choice is kept.
     #[test]
     fn a_report_about_an_opened_design_is_filled_in_and_leaves_the_design_out() {
         let ctx = crate::fonts::test_context();
@@ -1271,6 +1271,10 @@ mod tests {
         assert!(ticket.form.description.contains("Fillet2: no round fits here"), "{}", ticket.form.description);
         assert_eq!(ticket.evidence.app_version, crate::help::VERSION);
         assert!(ticket.evidence.design.is_some() && !ticket.ticks.design, "offered, and not ticked");
+        app.preferences.report_include_design = true;
+        assert!(begin_opened(&mut app, &ctx, "Opened with the old geometry kernel", "Fillet2: no round fits here"));
+        let draft = app.issue_report.draft.take().unwrap();
+        assert!(ticket::new_ticket(&mut app, &draft, None).ticks.design, "ticked in the report before");
     }
 
     /// With problem reports turned off, a failed operation's toast offers no Report… (#10260).

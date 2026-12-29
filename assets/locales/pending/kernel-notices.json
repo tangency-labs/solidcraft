@@ -8,7 +8,7 @@
     "kernel_notice.other_shape": "This design came out with a different shape than it was saved with.",
     "kernel_notice.other_shape_bodies": "{name} and {count} more came out with a different shape than they were saved with.",
     "kernel_notice.other_shape_body": "{name} came out with a different shape than it was saved with.",
-    "kernel_notice.report_tip": "Opens a report with the version, the step and the error filled in. It is sent only when you send it, and your design goes with it only if you tick it."
+    "kernel_notice.report_tip": "Opens a report with the version, the step and the error filled in. Nothing is sent until you send it, and your design goes with it only if its box is ticked."
   },
   "ar": {
     "kernel_notice.old_step": "فُتح هذا التصميم بنواة الهندسة القديمة لأن النواة الجديدة لا تستطيع بناء {name}.",
@@ -19,18 +19,18 @@
     "kernel_notice.other_shape": "خرج هذا التصميم بشكل مختلف عن الشكل الذي حُفظ به.",
     "kernel_notice.other_shape_bodies": "خرج {name} و{count} غيره بشكل مختلف عن الشكل الذي حُفظت به.",
     "kernel_notice.other_shape_body": "خرج {name} بشكل مختلف عن الشكل الذي حُفظ به.",
-    "kernel_notice.report_tip": "يفتح بلاغًا مملوءًا بالإصدار والخطوة والخطأ. لا يُرسل إلا عندما ترسله، ولا يُرفق تصميمك إلا إذا حددت ذلك."
+    "kernel_notice.report_tip": "يفتح بلاغًا مملوءًا بالإصدار والخطوة والخطأ. لا يُرسل شيء قبل أن ترسله، ولا يُرفق تصميمك إلا إذا كان مربعه محددًا."
   },
   "de": {
-    "kernel_notice.old_step": "Diese Konstruktion wurde mit dem alten Geometriekernel geöffnet, weil der neue {name} nicht erstellen kann.",
-    "kernel_notice.old_steps": "Diese Konstruktion wurde mit dem alten Geometriekernel geöffnet, weil der neue {name} und {count} weitere nicht erstellen kann.",
+    "kernel_notice.old_step": "Diese Konstruktion wurde mit dem alten Geometriekernel geöffnet, weil sich {name} mit dem neuen nicht erstellen lässt.",
+    "kernel_notice.old_steps": "Diese Konstruktion wurde mit dem alten Geometriekernel geöffnet, weil sich {name} und {count} weitere mit dem neuen nicht erstellen lassen.",
     "kernel_notice.old_unread": "Diese Konstruktion wurde mit dem alten Geometriekernel geöffnet, weil der neue sie nicht lesen kann.",
     "kernel_notice.open_old": "Mit altem Kernel öffnen",
     "kernel_notice.open_old_tip": "Öffnet diese Konstruktion mit dem Geometriekernel, mit dem sie gespeichert wurde.",
     "kernel_notice.other_shape": "Diese Konstruktion hat jetzt eine andere Form als beim Speichern.",
     "kernel_notice.other_shape_bodies": "{name} und {count} weitere haben jetzt eine andere Form als beim Speichern.",
     "kernel_notice.other_shape_body": "{name} hat jetzt eine andere Form als beim Speichern.",
-    "kernel_notice.report_tip": "Öffnet eine Meldung, in der Version, Schritt und Fehler schon eingetragen sind. Sie wird erst gesendet, wenn Sie sie senden, und Ihre Konstruktion nur, wenn Sie sie ankreuzen."
+    "kernel_notice.report_tip": "Öffnet eine Meldung, in der Version, Schritt und Fehler schon eingetragen sind. Nichts wird gesendet, bevor Sie sie senden, und Ihre Konstruktion geht nur mit, wenn ihr Kästchen angekreuzt ist."
   },
   "he": {
     "kernel_notice.old_step": "העיצוב נפתח עם ליבת הגאומטריה הישנה, כי החדשה לא יכולה לבנות את {name}.",
@@ -41,7 +41,7 @@
     "kernel_notice.other_shape": "העיצוב יצא בצורה שונה מזו שבה נשמר.",
     "kernel_notice.other_shape_bodies": "{name} ועוד {count} יצאו בצורה שונה מזו שבה נשמרו.",
     "kernel_notice.other_shape_body": "{name} יצא בצורה שונה מזו שבה נשמר.",
-    "kernel_notice.report_tip": "פותח דיווח שהגרסה, השלב והשגיאה כבר מולאו בו. הוא נשלח רק כששולחים אותו, והעיצוב מצורף רק אם מסמנים זאת."
+    "kernel_notice.report_tip": "פותח דיווח שהגרסה, השלב והשגיאה כבר מולאו בו. שום דבר לא נשלח עד ששולחים אותו, והעיצוב מצורף רק אם התיבה שלו מסומנת."
   },
   "ja": {
     "kernel_notice.old_step": "新しいジオメトリカーネルで {name} を作成できないため、このデザインは以前のカーネルで開かれました。",
@@ -52,7 +52,7 @@
     "kernel_notice.other_shape": "このデザインは保存時と異なる形状になりました。",
     "kernel_notice.other_shape_bodies": "{name} とほか {count} 件は保存時と異なる形状になりました。",
     "kernel_notice.other_shape_body": "{name} は保存時と異なる形状になりました。",
-    "kernel_notice.report_tip": "バージョン、ステップ、エラーが入力された報告を開きます。送信するまで送られず、デザインはチェックを入れた場合にのみ添付されます。"
+    "kernel_notice.report_tip": "バージョン、ステップ、エラーが入力された報告を開きます。送信するまで何も送られず、デザインはそのチェックボックスがオンの場合にのみ添付されます。"
   },
   "vi": {
     "kernel_notice.old_step": "Thiết kế này được mở bằng nhân hình học cũ vì nhân mới không dựng được {name}.",
@@ -63,7 +63,7 @@
     "kernel_notice.other_shape": "Thiết kế này có hình dạng khác với khi được lưu.",
     "kernel_notice.other_shape_bodies": "{name} và {count} mục khác có hình dạng khác với khi được lưu.",
     "kernel_notice.other_shape_body": "{name} có hình dạng khác với khi được lưu.",
-    "kernel_notice.report_tip": "Mở một báo cáo đã điền sẵn phiên bản, bước và lỗi. Báo cáo chỉ được gửi khi bạn gửi, và thiết kế chỉ được đính kèm nếu bạn đánh dấu."
+    "kernel_notice.report_tip": "Mở một báo cáo đã điền sẵn phiên bản, bước và lỗi. Không có gì được gửi cho đến khi bạn gửi, và thiết kế chỉ được đính kèm nếu ô của nó được đánh dấu."
   },
   "zh": {
     "kernel_notice.old_step": "新的几何内核无法构建 {name}，因此已用旧内核打开此设计。",
@@ -74,6 +74,6 @@
     "kernel_notice.other_shape": "此设计的形状与保存时不同。",
     "kernel_notice.other_shape_bodies": "{name} 及另外 {count} 项的形状与保存时不同。",
     "kernel_notice.other_shape_body": "{name} 的形状与保存时不同。",
-    "kernel_notice.report_tip": "打开一份已填好版本、步骤和错误的报告。只有在您发送时才会发出，只有勾选后才会附上您的设计。"
+    "kernel_notice.report_tip": "打开一份已填好版本、步骤和错误的报告。在您发送之前不会发出任何内容，只有勾选了对应的复选框才会附上您的设计。"
   }
 }
