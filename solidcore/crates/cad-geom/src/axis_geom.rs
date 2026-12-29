@@ -10,6 +10,7 @@ use std::f64::consts::{PI, TAU};
 
 use cad_values::{Plane, Vec2, Vec3};
 
+use crate::UnitVec3;
 use crate::det::DetMath;
 use crate::vec_geom::{Vec2Geom, Vec3Geom, span_along};
 
@@ -72,6 +73,42 @@ pub fn span_along_axis(points: &[Vec3], on_axis: Vec3, axis: Vec3) -> Option<[f6
     let mut along = points.iter().map(|p| (*p - on_axis).dot(unit));
     let first = along.next()?;
     Some(along.fold([first, first], |[lo, hi], t| [lo.min(t), hi.max(t)]))
+}
+
+/// Closest points on the infinite axis and the segment from `a` to `b`, in that order.
+/// For a parallel segment all its points are equally near, so take the one nearest
+/// `on_axis`. A segment of zero length is a point.
+#[must_use]
+pub fn closest_axis_segment(
+    on_axis: Vec3,
+    axis: UnitVec3,
+    a: Vec3,
+    b: Vec3,
+) -> Option<(Vec3, Vec3)> {
+    // Crossing with the unit axis drops the axial component and turns the rest
+    // a quarter turn. The nearest point in that view gives the segment parameter.
+    let edge = b - a;
+    let across = edge.cross(axis);
+    let (run, offset) = if across == Vec3::ZERO {
+        (edge, on_axis - a)
+    } else {
+        (across, (on_axis - a).cross(axis))
+    };
+    let along = offset.dot(run);
+    let span = run.len2();
+    if !along.is_finite() || !span.is_finite() {
+        return None;
+    }
+    let q = if along <= 0.0 {
+        a
+    } else if along >= span {
+        b
+    } else {
+        a.lerp(b, along / span)
+    };
+    // At an end of a sloping segment the nearest point on the axis moves too.
+    let p = on_axis + axis * (q - on_axis).dot(axis);
+    (p.is_finite() && q.is_finite()).then_some((p, q))
 }
 
 /// The ends of a segment of the axis through `on_axis` along `axis` (any length but zero) that
@@ -289,6 +326,49 @@ mod tests {
             let far = corners.map(|c| (c - apex).dot(way)).fold(0.0, f64::max);
             let width = cone_radius_within(apex, axis, 0.3, on, min, max);
             assert_eq!(width.to_bits(), (far * 0.3_f64.det_tan()).to_bits());
+        }
+    }
+
+    #[test]
+    fn closest_axis_segment_keeps_both_points_level_on_a_slope() {
+        // The first edge runs away from the axis, the second passes it halfway.
+        let end = Vec3::new(3.0, 4.0, 5.0);
+        for (a, b, near) in [
+            (end, Vec3::new(6.0, 8.0, 11.0), end),
+            (
+                Vec3::new(-2.0, 3.0, 1.0),
+                Vec3::new(2.0, 3.0, 9.0),
+                Vec3::new(0.0, 3.0, 5.0),
+            ),
+        ] {
+            for (start, stop) in [(a, b), (b, a)] {
+                assert_eq!(
+                    closest_axis_segment(Vec3::ZERO, UnitVec3::Z, start, stop),
+                    Some((Vec3::new(0.0, 0.0, 5.0), near))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closest_axis_segment_finds_the_middle_of_a_nearly_parallel_edge() {
+        let a = Vec3::new(0.0, -1.0, 3.0);
+        let b = Vec3::new(1e7, 1.0, 3.0);
+        assert_eq!(
+            closest_axis_segment(Vec3::ZERO, UnitVec3::X, a, b),
+            Some((Vec3::new(5e6, 0.0, 0.0), Vec3::new(5e6, 0.0, 3.0)))
+        );
+    }
+
+    #[test]
+    fn closest_axis_segment_stays_on_a_parallel_edge() {
+        let a = Vec3::new(3.0, 4.0, 5.0);
+        let b = Vec3::new(3.0, 4.0, 9.0);
+        for (start, stop) in [(a, b), (b, a), (a, a)] {
+            assert_eq!(
+                closest_axis_segment(Vec3::ZERO, -UnitVec3::Z, start, stop),
+                Some((Vec3::new(0.0, 0.0, 5.0), a))
+            );
         }
     }
 

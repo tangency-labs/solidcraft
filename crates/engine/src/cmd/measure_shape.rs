@@ -181,15 +181,16 @@ fn rims(d: f64, ra: f64, rb: f64) -> (f64, f64) {
 /// Centre-to-centre (axis to axis, axis to plane, line or point) between two items, when one
 /// of them is round. `None` for pairs without a round item and where an axis meets the other
 /// item at an angle that gives no single distance (a cylinder crossing a plane).
-pub(crate) fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
+/// Only a picked datum axis runs past the ends of its representative line segment.
+pub(crate) fn centre_for_picks(a: &Shape, b: &Shape, line_is_axis: bool) -> Option<Centre> {
     match (a, b) {
-        (Shape::Round { .. }, _) => from_round(a, b),
-        (_, Shape::Round { .. }) => from_round(b, a).map(|c| Centre { from: c.to, to: c.from, ..c }),
+        (Shape::Round { .. }, _) => from_round(a, b, line_is_axis),
+        (_, Shape::Round { .. }) => from_round(b, a, line_is_axis).map(|c| Centre { from: c.to, to: c.from, ..c }),
         _ => None,
     }
 }
 
-fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
+fn from_round(a: &Shape, b: &Shape, line_is_axis: bool) -> Option<Centre> {
     let Shape::Round { center: ca, axis: na, radius: ra, planar: pa, lo: loa, hi: hia, .. } = *a else { return None };
     let full_a = a.full();
     let c = match *b {
@@ -249,7 +250,7 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                 let min = (full_a && across && radial >= ra).then(|| (radial - ra).det_hypot(height));
                 Centre { distance: ca.dist(to), from: ca, to, min, max: None }
             } else {
-                let (p, q) = line_line(ca, na, la, dir);
+                let (p, q) = if line_is_axis { line_line(ca, na, la, dir) } else { cad_geom::axis_geom::closest_axis_segment(ca, na, la, lb)? };
                 let d = p.dist(q);
                 let min = (full_a && across && d >= ra).then_some(d - ra);
                 Centre { distance: d, from: p, to: q, min, max: None }
@@ -390,6 +391,10 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use cad_values::Vec2;
+
+    fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
+        centre_for_picks(a, b, false)
+    }
 
     fn circle(c: Vec3, r: f64) -> Shape {
         Shape::Round { center: c, axis: UnitVec3::Z, radius: r, angle: TAU, planar: true, lo: 0.0, hi: 0.0 }

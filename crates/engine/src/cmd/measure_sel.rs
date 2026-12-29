@@ -11,7 +11,7 @@ use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
-use super::measure_shape::{Shape, Slot, add_round, centre};
+use super::measure_shape::{Shape, Slot, add_round, centre_for_picks};
 use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
 use crate::schema::inspect::{
@@ -1356,7 +1356,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             _ => closest(a, b),
         };
         let far = farthest(&a.geo, &b.geo);
-        let c = centre(&a.shape, &b.shape);
+        let c = centre_for_picks(&a.shape, &b.shape, is_axis(0) || is_axis(1));
         // An exact closest or farthest distance stands only where the mesh agrees with it to
         // within its chord error (a bounded face can end before the exact value's point).
         let radii = [a.shape, b.shape].iter().map(|x| if let Shape::Round { radius, .. } = x { *radius } else { 0.0 }).sum::<f64>();
