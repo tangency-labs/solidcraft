@@ -684,6 +684,8 @@ pub struct ViewportState {
     pub(crate) trackpad_gesture_bracketed: bool,
     /// The inertia after the fingers lift, which ends when the modifiers change (#7327).
     pub(crate) trackpad_coast: crate::navigation::TrackpadCoast,
+    /// The scroll gesture as it was before a pass's events ([`navigation::GestureStart`]).
+    pub(crate) trackpad_start: Option<crate::navigation::GestureStart>,
     /// A primary press on the axis gizmo: the pointer position used by its last orbit step.
     pub axis_drag: Option<Pos2>,
     /// The centre the gizmo drag last warped the cursor to, until the pointer next lands near
@@ -5274,11 +5276,9 @@ fn body_scene(
                     let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
-                        material.turn = turn_axis(&b.body, f);
-                        material.sphere = matches!(
-                            solidcraft_engine::kernel::face_surface(&b.body, f),
-                            Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
-                        );
+                        let turn = solidcraft_engine::view::face_turn(&b.body, f);
+                        material.turn = turn.map(|t| [t.at.to_f32(), t.along.to_f32()]);
+                        material.sphere = turn.is_some_and(|t| t.sphere);
                     }
                     arena.set_material(slot, material);
                     face_colors.push(slot);
@@ -5576,42 +5576,9 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
     })
 }
 
-/// Whether the viewport brushes a finish: a metal between polished and blasted (the shader's
-/// `brushing` strength is above zero).
+/// Whether the viewport brushes a finish.
 fn brushed(m: &crate::gpu::Material) -> bool {
-    m.pbr && m.metallic > 0.5 && m.roughness > 0.18 && m.roughness < 0.75
-}
-
-/// The axis face `face` of `body` was turned about, as `Material::turn` takes it: its cylinder's,
-/// cone's or torus's, or for a flat face bounded only by circles about one centre (a lug's end, a
-/// boss's top) the normal through that centre, or for a sphere its centre and world Z (rings of
-/// latitude, one groove direction all over). `None` for other faces.
-fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f32; 3]; 2]> {
-    use solidcraft_engine::geom::Vec3Geom;
-    use solidcraft_engine::kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
-    let (at, along) = match face_surface(body, face)? {
-        FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
-        FaceSurface::Cone { apex, axis, .. } => (apex, axis),
-        FaceSurface::Torus { center, axis, .. } => (center, axis),
-        FaceSurface::Plane { normal, .. } => {
-            let tol = (body.size() * 1e-6).max(1e-6);
-            let mut centre = None;
-            for edge in face_edge_indices(body, face) {
-                let circle = edge_circle(body, edge)?;
-                if circle.axis.dot(normal).abs() < 1.0 - 1e-6 {
-                    return None;
-                }
-                match centre {
-                    None => centre = Some(circle.center),
-                    Some(c) if circle.center.dist(c) <= tol => {}
-                    Some(_) => return None,
-                }
-            }
-            (centre?, normal)
-        }
-        FaceSurface::Sphere { center, .. } => return Some([center.to_f32(), [0.0, 0.0, 1.0]]),
-    };
-    Some([at.to_f32(), along.to_f32()])
+    m.pbr && solidcraft_viewport::surface::is_brushed(f64::from(m.metallic), f64::from(m.roughness))
 }
 
 /// The colour of a measured seam whose highest order met is `order`, from the theme's

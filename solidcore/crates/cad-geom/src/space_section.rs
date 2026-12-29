@@ -1101,6 +1101,17 @@ pub fn span_beziers(span: &PathSpan) -> Option<Vec<SpaceBezier>> {
     Some(out)
 }
 
+/// Control points whose hull holds the span: those of its Bézier pieces ([`span_beziers`]).
+/// `None` for a span that has none, or whose weights are not all positive (it may leave the hull).
+#[must_use]
+pub fn span_hull(span: &PathSpan) -> Option<Vec<[f64; 3]>> {
+    let pieces = span_beziers(span)?;
+    let points = pieces.iter().flat_map(SpaceBezier::ctrl);
+    points
+        .map(|h| (h.w > 0.0).then(|| h.project().map(<[f64; 3]>::from))?)
+        .collect()
+}
+
 /// The parameters on the open segment `given` of the ends of `part`, a part of it. A segment that
 /// touches itself in the frame has a point at more than one parameter, so each end's candidates
 /// are those of [`params_near`]. Of the pairings of those, the one whose part of `given`, run from
