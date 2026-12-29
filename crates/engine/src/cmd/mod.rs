@@ -130,6 +130,7 @@ pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_curves;
+pub(crate) mod export_guard;
 mod export_stamp;
 mod extrude_component;
 mod face;

@@ -6838,6 +6838,8 @@ impl Session {
             return Err(refusal);
         }
         self.check_command(spec, params)?;
+        // Before anything is evaluated or written.
+        cmd::export_guard::refuse(spec.id, params)?;
         // Only edits run on a design deferred edits left unevaluated.
         if spec.id != "timeline.edit" {
             if self.deferred_dirty {
