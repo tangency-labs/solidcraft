@@ -2620,8 +2620,9 @@ struct Rebuilt {
     refused: BTreeSet<u64>,
     /// The bodies of it the saved model does not have ([`new_bodies`]).
     new: Vec<String>,
-    /// What came out differently in the sheets' press-in hardware, when no body is kept as saved
-    /// ([`hardware_differing`]; [`keep_saved_model`] says it otherwise).
+    /// What is said when no body is kept as saved ([`keep_saved_model`] says it otherwise): what came out
+    /// differently in the sheets' press-in hardware ([`hardware_differing`]), and the bodies the version
+    /// that saved the design showed at a wrong size ([`shown_wrong`]).
     hardware: Vec<String>,
     /// The sketches that came out differently ([`sketches_differing`]).
     sketches: Vec<String>,
@@ -2792,6 +2793,7 @@ impl Recheck {
                     Vec::new()
                 } else {
                     let mut said = hardware_differing(&shown, &model.state(), &design, &[]);
+                    said.extend(against.iter().filter(|saved| comparable(&on, saved)).flat_map(|saved| shown_wrong(saved, &model.state())));
                     said.extend(against.iter().flat_map(|saved| super::open_saved_facing::not_compared(&design, &model, saved)));
                     said
                 };
