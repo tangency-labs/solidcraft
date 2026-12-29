@@ -45,6 +45,8 @@ pub(crate) struct ListFields<'a> {
     pub(crate) hardware: &'a mut bool,
     /// Set when Renumber is pressed: the caller numbers the list again.
     pub(crate) renumber: &'a mut bool,
+    /// What the chosen corner puts the list in the way of, if anything: the card warns of it.
+    pub(crate) clash: Option<&'a str>,
     /// Why the fields make no list, if they don't: OK and Apply wait, and the card says why.
     pub(crate) refused: Option<&'a str>,
 }
@@ -64,7 +66,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, title: &str, hint
 /// The card for a placed list: `list`'s fields, then Cancel, Apply and OK (D08). The answer: the
 /// button pressed, if any.
 pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list: ListFields<'_>) -> Option<ui_kit::Action> {
-    let ListFields { model, heading, row_height, corner, columns, hardware, renumber, refused } = list;
+    let ListFields { model, heading, row_height, corner, columns, hardware, renumber, clash, refused } = list;
     let actions = ToolActions { secondary: Some(SecondaryAction::ApplyAndContinue("Apply")), ..ToolActions::confirm(refused.is_none()) };
     // Each column's field ids and test handles, by the column's own name.
     let names: Vec<[String; 4]> = columns
@@ -101,6 +103,9 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list
         if let Some(corner) = corner {
             // After the row height, where the list's place is read.
             list.insert(3, Field::choice("corner", tr!("ui.drawing_panel.anchor_corner"), corner, &corners).target(CORNER_TARGET));
+            if let Some(why) = clash {
+                list.insert(4, Field::warning("corner_clash", why));
+            }
         }
         if let Some(why) = refused {
             list.push(Field::error_status("refused", why));

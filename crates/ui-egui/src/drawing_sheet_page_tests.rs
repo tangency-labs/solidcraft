@@ -8202,6 +8202,52 @@ fn a_new_anchor_corner_keeps_the_lists_gap() {
     assert_eq!(table_of(&h, table).place, Place::Anchor { corner: Corner::BottomRight, offset_mm: [0.0, 30.0] });
 }
 
+/// A list standing on the title block's top right: its card warns of the three corners that put it
+/// over the block or past the drawing border, before anything is applied, and says nothing of the
+/// one that keeps it clear. A list anchored to the border gets no warning (#37940 review).
+#[test]
+fn the_card_warns_of_a_corner_that_puts_the_list_over_the_block_or_past_the_border() {
+    let mut h = assembly_sheet();
+    let sheet = active_sheet(&h.app).unwrap();
+    let add = |h: &mut Harness, place: Value| {
+        let reply = h
+            .app
+            .run("drawing.table.add", json!({"sheet": solidcraft_engine::doc::ids::encode(sheet), "kind": "parts_list", "set": {"place": place}}))
+            .unwrap();
+        reply["table"].as_str().and_then(solidcraft_engine::doc::ids::decode).unwrap()
+    };
+    let over = format!("dialog:status:{}", tr!("ui.drawing_parts_list.corner_over_block"));
+    let past = format!("dialog:status:{}", tr!("ui.drawing_parts_list.corner_past_border"));
+    let shown = || (crate::scenario::rect_of(&over).is_some(), crate::scenario::rect_of(&past).is_some());
+    let on_block = add(&mut h, json!({"on_title_block": {"point": "top_right", "corner": "bottom_right"}}));
+    crate::drawing_workspace::edit_object(&mut h.app, "parts_list", on_block);
+    h.frames(4);
+    assert_eq!(shown(), (false, false), "bottom right stands on the block, clear of both");
+    let steps = h.app.session.undo.len();
+    for (corner, expected) in [
+        (tr!("ui.top_right"), (true, false)),
+        (tr!("ui.bottom_left"), (false, true)),
+        (tr!("ui.top_left"), (false, true)),
+        (tr!("ui.bottom_right"), (false, false)),
+    ] {
+        h.step(&json!({"click": {"handle": "drawing:parts_list:corner"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:{}:{corner}", tr!("ui.drawing_panel.anchor_corner"))}})).unwrap();
+        h.frames(3);
+        assert_eq!(shown(), expected, "{corner}");
+    }
+    assert_eq!(h.app.session.undo.len(), steps, "a warning changes nothing");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+
+    let anchored = add(&mut h, json!({"anchor": {"corner": "top_right"}}));
+    crate::drawing_workspace::edit_object(&mut h.app, "parts_list", anchored);
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "drawing:parts_list:corner"}})).unwrap();
+    h.step(&json!({"click": {"handle": format!("dialog:{}:{}", tr!("ui.drawing_panel.anchor_corner"), tr!("ui.bottom_left"))}})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(), (false, false), "a corner of the border keeps the list inside it");
+}
+
 /// The panel's heading, row height, shown columns and widths go in with one Apply, as one undo step;
 /// the column only its editor reads stays. OK with nothing changed and Cancel add no step. An undo
 /// while the panel is open is what the panel then shows.

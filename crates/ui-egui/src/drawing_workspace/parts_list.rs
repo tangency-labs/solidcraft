@@ -84,6 +84,18 @@ impl Draft {
         Ok(table)
     }
 
+    /// What the typed corner puts the list in the way of on `sheet`, for a list standing on a
+    /// corner of its title block: none for one anchored to the drawing space, placed free, or on a
+    /// sheet without a block.
+    fn clash(&self, sheet: &Sheet) -> Option<Clash> {
+        let corner = self.corner.and_then(|at| CORNERS.get(at))?;
+        let Place::OnTitleBlock { point, .. } = self.place else { return None };
+        let block = sheet.title_block_outline().ok().flatten()?;
+        let space = sheet.drawing_space().ok()?;
+        let at = if point == BlockPoint::TopRight { block.max } else { block.min };
+        clash(space, point, at, lying_from(*corner))
+    }
+
     /// What is typed, to tell a change: a few short strings, so a copy each frame costs little.
     fn typed(&self) -> (usize, String, Option<usize>, Vec<ColumnDraft>) {
         (self.heading, self.row_height.clone(), self.corner, self.columns.clone())
@@ -160,9 +172,10 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         let drawing = app.session.drawing("drawing.inspect").ok()?;
         let table = drawing.tables.by_id(id)?;
         let Kind::PartsList(list) = &table.kind else { return None };
-        Some((id, table.table.clone(), table.place, list.hardware))
+        let sheet = drawing.sheets.iter().find(|sheet| sheet.id == table.sheet).cloned();
+        Some((id, table.table.clone(), table.place, list.hardware, sheet))
     });
-    let Some((id, saved, place, hardware)) = saved else {
+    let Some((id, saved, place, hardware, sheet)) = saved else {
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
@@ -184,6 +197,10 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     // undo step, outside Cancel, Apply and OK.
     let mut ticked = hardware;
     let mut renumber = false;
+    let clash = sheet.and_then(|sheet| draft.clash(&sheet)).map(|clash| match clash {
+        Clash::Block => tr!("ui.drawing_parts_list.corner_over_block"),
+        Clash::Edge => tr!("ui.drawing_parts_list.corner_past_border"),
+    });
     let columns = saved
         .columns
         .iter()
@@ -199,6 +216,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         columns,
         hardware: &mut ticked,
         renumber: &mut renumber,
+        clash,
         refused: draft.checked.as_ref().err().map(String::as_str),
     };
     let answer = drawing_parts_list_tool_panel::editing(app, ctx, title, list);
@@ -263,6 +281,41 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
 /// How near an edge of the drawing space a corner of the title block is on it, in millimetres.
 const EDGE_MM: f64 = 1e-6;
 
+/// What a list standing on a corner of the title block would be in the way of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clash {
+    /// It would lie over the block.
+    Block,
+    /// It would lie out of the drawing space, past an edge the block's corner is on.
+    Edge,
+}
+
+/// The side of its `corner` a list lies on, right and up: right of a left corner, up from a
+/// bottom one.
+fn lying_from(corner: Corner) -> (bool, bool) {
+    match corner {
+        Corner::TopLeft => (true, false),
+        Corner::TopRight => (false, false),
+        Corner::BottomLeft => (true, true),
+        Corner::BottomRight => (false, true),
+    }
+}
+
+/// What a list lying on `side` (right, up) of the title block's corner `point_of`, at `at`, would
+/// be in the way of in drawing space `space`: the block lies down and left of its top right, up
+/// and right of its bottom left.
+fn clash(space: Aabb2, point_of: BlockPoint, at: Vec2, (right, up): (bool, bool)) -> Option<Clash> {
+    let over = if point_of == BlockPoint::TopRight { (false, false) } else { (true, true) };
+    if (right, up) == over {
+        return Some(Clash::Block);
+    }
+    let out = (right && at.x >= space.max.x - EDGE_MM)
+        || (!right && at.x <= space.min.x + EDGE_MM)
+        || (up && at.y >= space.max.y - EDGE_MM)
+        || (!up && at.y <= space.min.y + EDGE_MM);
+    out.then_some(Clash::Edge)
+}
+
 /// The place nearest `point` within `band`, with the list's corner that goes there: a corner of
 /// `space`, which the list's same corner goes on, or the top right or bottom left corner of title
 /// block `block`, which the list's corner on the far side from `point` goes on, so the list lies on
@@ -280,16 +333,8 @@ fn snap(space: Aabb2, block: Option<Aabb2>, point: Vec2, band: f64) -> Option<(P
         (true, false) => Corner::TopLeft,
     };
     let on_block = |point_of: BlockPoint, at: Vec2| {
-        // The block lies down and left of its top right, up and right of its bottom left.
-        let over = if point_of == BlockPoint::TopRight { (false, false) } else { (true, true) };
-        let out = |(right, up): (bool, bool)| {
-            (right && at.x >= space.max.x - EDGE_MM)
-                || (!right && at.x <= space.min.x + EDGE_MM)
-                || (up && at.y >= space.max.y - EDGE_MM)
-                || (!up && at.y <= space.min.y + EDGE_MM)
-        };
         let (right, up) = (point.x > at.x, point.y >= at.y);
-        let side = [(right, up), (right, !up), (!right, up), (!right, !up)].into_iter().find(|&side| side != over && !out(side))?;
+        let side = [(right, up), (right, !up), (!right, up), (!right, !up)].into_iter().find(|&side| clash(space, point_of, at, side).is_none())?;
         let corner = lying(side.0, side.1);
         Some((Place::OnTitleBlock { point: point_of, corner, offset_mm: [0.0, 0.0] }, corner, at))
     };
