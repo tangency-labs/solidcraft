@@ -60,7 +60,14 @@ fn profiles_named(ss: &SolvedSketch, drawn: &[Region2], placed: &[Region2], off:
     if more > 0 { format!("{said} and {more} more") } else { said }
 }
 
-pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+pub(super) fn eval(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    history: &ReplayHistory<'_>,
+) -> Result<()> {
     match &f.kind {
         FeatureKind::Emboss { sketch, profiles, depth, deboss, targets, target_features, face, offset_x, offset_y, angle } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
@@ -228,12 +235,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 match cad_geom::plane_geom::face_onto_plane(p.0, n, &tp) {
                     Some(FaceOntoPlane::Offset(d)) => {
                         if d.abs() > 1e-9 {
-                            refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], None)?;
+                            refuse_round_left_on_edge(MovedBy { doc, f, history }, &mb, changed.then_some(&b), &[p.0], None)?;
                             b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
                         }
                     }
                     Some(FaceOntoPlane::Turn { origin, axis, angle, translate }) => {
-                        refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], Some((translate, origin, axis, angle)))?;
+                        refuse_round_left_on_edge(
+                            MovedBy { doc, f, history },
+                            &mb,
+                            changed.then_some(&b),
+                            &[p.0],
+                            Some((translate, origin, axis, angle)),
+                        )?;
                         b = Traced::step(kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?, &[&b]);
                     }
                     None => return Err(DocError::Invalid("not supported yet: replacing a face that is not planar".into())),
@@ -2116,8 +2129,7 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
     }
 }
 
-/// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner: the edge is there
-/// to see, but the wall beside it takes the room (#24682).
+/// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner (#24682).
 fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
     sk.closes_corner_at(p).then(|| crate::sheet_surface_features::no_room_in_corner(p))
 }
@@ -2132,6 +2144,53 @@ fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
     let (mid, at) = named_edge_at(st, sk, name, near)?;
     mid.and_then(|mid| sk.free_edge_at(mid).ok().flatten()).or_else(|| sk.free_edge_at(at).ok().flatten())
+}
+
+/// Refuses an edge flange's pick at `p`, by its saved `name` where it has one, that is on an edge
+/// a corner closes (see [`crate::SurfaceSheet::refuse_closed_corner`]), read where the name finds
+/// the edge now, as [`surface_edge_pick`] reads it: at the edge's middle, and, with no free edge
+/// there, at the picked point too. A name that finds no edge is left to it.
+/// `taken` is the free edge that finds, if any.
+fn refuse_closed_pick(
+    st: &ModelState,
+    sk: &crate::SurfaceSheet,
+    name: Option<&String>,
+    p: Vec3,
+    taken: Option<&crate::sheet_surface_features::FreeEdge>,
+) -> Result<()> {
+    match name.filter(|n| !n.is_empty()) {
+        Some(n) => {
+            let Some((mid, at)) = named_edge_at(st, sk, n, p) else { return Ok(()) };
+            if let Some(mid) = mid {
+                sk.refuse_closed_corner(mid, taken)?;
+                if matches!(sk.free_edge_at(mid), Ok(Some(_))) {
+                    return Ok(());
+                }
+            }
+            sk.refuse_closed_corner(at, taken)
+        }
+        None => sk.refuse_closed_corner(p, taken),
+    }
+}
+
+/// Why the edge flange `f` on `edges` finds no sheet: the closed corner at its first pick, where
+/// that is a new one (`open_picks`) and no body is named, whose own reason is that it is no sheet
+/// (#34762); else that no free edge is there.
+fn no_flange_edge(
+    doc: &Document,
+    st: &ModelState,
+    body: &Option<crate::BodyName>,
+    f: &Feature,
+    edges: &[crate::FlangeEdge],
+    open_picks: &[bool],
+) -> DocError {
+    let closed = edges.first().filter(|_| body.is_none() && open_picks.first() == Some(&true)).and_then(|e| {
+        st.surface_sheets
+            .iter()
+            .filter(|s| whose(doc, st, s, f.component) < 2)
+            .find_map(|s| refuse_closed_pick(st, s, f.edge_names.first(), e.point.0, None).err())
+    });
+    closed.unwrap_or_else(|| no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component))
 }
 
 /// Where the model's edge name `name` finds the edge of sheet `sk`'s body nearest `near` (see
@@ -2342,7 +2401,7 @@ fn convert_to_sheet(
                     Some(n) => super::unique_body_name(st, n),
                     None => super::unique_body_name(st, &mb.name),
                 };
-                let mut tool = ModelBody::traced_new(name, super::moved_copy(&mb, mb.body.clone(), 1), f.id);
+                let mut tool = ModelBody::traced_new(name, super::moved_copy(&mb, mb.body.clone(), Some(&crate::IDENTITY), 1), f.id);
                 tool.component = mb.component;
                 tool.transferred = mb.transferred;
                 tool.source_name = mb.source_name.clone();
@@ -3432,6 +3491,16 @@ impl Document {
         st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
     }
 
+    /// The body of the sheet the edge flange `f` stands on in `st`, found as its build finds it.
+    /// `None` where the build finds no sheet.
+    pub fn flange_sheet_body(&self, st: &ModelState, f: &Feature) -> Option<String> {
+        if !matches!(&f.kind, FeatureKind::SheetFlange { .. }) {
+            return None;
+        }
+        let at = feature_sheet(self, st, f).ok().flatten()?;
+        st.surface_sheets.get(at).map(|sheet| sheet.body.clone())
+    }
+
     /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
     /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
     /// is less than the rule's own (see [`crate::recognized_gap`]).
@@ -3861,8 +3930,9 @@ fn sheet_eval_ending(
             end_extension,
             k_factor,
             bend_allowance,
+            open_picks,
         } => {
-            let i = feature_sheet(doc, st, f)?.ok_or_else(|| no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component))?;
+            let i = feature_sheet(doc, st, f)?.ok_or_else(|| no_flange_edge(doc, st, body, f, edges, open_picks))?;
             if corners.len() > 2000 {
                 return Err(DocError::Invalid("at most 2000 flange corner choices are supported".into()));
             }
@@ -3961,7 +4031,16 @@ fn sheet_eval_ending(
             let mut place: Vec<usize> = Vec::with_capacity(edges.len());
             let mut twice: Option<String> = None;
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
-                let edge = match surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0) {
+                let found = surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0);
+                // A new pick's edge a closed corner holds says so, in place of another edge found
+                // beside it or of none found.
+                if open_picks.get(k) == Some(&true) {
+                    refuse_closed_pick(st, &before, f.edge_names.get(k), e.point.0, found.as_ref().ok()).map_err(|why| match why {
+                        DocError::Invalid(m) if edges.len() > 1 => DocError::Invalid(format!("edge {}: {m}", k + 1)),
+                        why => why,
+                    })?;
+                }
+                let edge = match found {
                     Ok(edge) => edge,
                     // A split edge picked on a curved edge: its stretches' fractions would follow
                     // no straight line.
@@ -4716,7 +4795,11 @@ struct ExtrudeCut {
 /// The sketch plane, regions and text of `f`'s extrude; None for any other feature, a tapered
 /// extrude or a missing sketch.
 fn extrude_cut(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<ExtrudeCut>> {
-    let FeatureKind::Extrude { sketch, profiles, operation, extent, .. } = &f.kind else { return Ok(None) };
+    let FeatureKind::Extrude { sketch, profiles, operation, extent, thin, .. } = &f.kind else { return Ok(None) };
+    // A thin extrude's wall follows open curves, which have no closed profile to read here: the generic path takes it.
+    if thin.is_some() {
+        return Ok(None);
+    }
     if extent.taper.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.is_some_and(|t| t != 0.0)
         || extent.taper2.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.is_some_and(|t| t != 0.0)
     {
@@ -5221,8 +5304,8 @@ pub(super) fn surface_sheet_join(
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
-    let FeatureKind::Extrude { sketch, profiles, extent, .. } = &f.kind else { return Ok(Vec::new()) };
-    if extent.taper.is_some() || extent.taper2.is_some() {
+    let FeatureKind::Extrude { sketch, profiles, extent, thin, .. } = &f.kind else { return Ok(Vec::new()) };
+    if extent.taper.is_some() || extent.taper2.is_some() || thin.is_some() {
         return Ok(Vec::new());
     }
     let Some(c) = constructor else { return Ok(Vec::new()) };
@@ -5447,7 +5530,10 @@ const MAX_LABELS: usize = 1000;
 /// distance from the profile's lines and arcs (other curves are not read here). "Through it" is
 /// within the model's linear resolution, `LINEAR_TOL` (10⁻⁶ mm).
 pub(super) fn surface_corner_graze_refused(f: &Feature, st: &ModelState, targets: &[String], c: &ExtrudeConstructor) -> Result<()> {
-    let FeatureKind::Extrude { sketch, profiles, .. } = &f.kind else { return Ok(()) };
+    let FeatureKind::Extrude { sketch, profiles, thin, .. } = &f.kind else { return Ok(()) };
+    if thin.is_some() {
+        return Ok(());
+    }
     let Some(ss) = st.sketch(sketch.0) else { return Ok(()) };
     if c.plane != ss.plane {
         return Ok(());
@@ -6246,6 +6332,7 @@ mod tests {
             profiles: Vec::new(),
             profiles_3d: Vec::new(),
             ends: Default::default(),
+            guessed_side_names: false,
         };
         let body = kernel::cylinder(Vec3::new(-2.0, 0.0, -10.0), Vec3::new(1.0, 0.0, 0.0), 5.0, 4.0).unwrap();
         let mut st = ModelState::default();
