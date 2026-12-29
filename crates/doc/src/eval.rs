@@ -22173,7 +22173,7 @@ pub(crate) fn blend_edges_on(
                 if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced, &mut found_by_name) {
                     replaced.push(hit.edge);
                     out.push((i, hit.point));
-                    notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
+                    notes.push(format!("edge `{stored}`{TOOK_ITS_PLACE}"));
                     continue;
                 }
                 if collect_lost {
@@ -22307,9 +22307,13 @@ fn named_blend_edges(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx
         .collect()
 }
 
+/// How a blend's warning ends that found a lost edge by [`replaced_blend_edge`].
+pub(crate) const TOOK_ITS_PLACE: &str = " no longer exists; using the edge that took its place on one of its faces";
+
 /// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
-/// on body `mb` when its stored name finds nothing although both its faces are still there (see
-/// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
+/// on body `mb` when its stored name finds nothing although both its faces are still there: the
+/// same edge beside an earlier blend that took one of them whole there
+/// ([`crate::naming::edge_beside_blend`]), else see [`crate::naming::successor_edge`]. Never an edge another of the blend's names still finds,
 /// nor one in `replaced`, which earlier lost names took.
 fn replaced_blend_edge(
     mb: &ModelBody,
@@ -22329,7 +22333,7 @@ fn replaced_blend_edge(
     let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx));
     let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
-    crate::naming::successor_edge(mb, name, p, dir, &taken)
+    crate::naming::edge_beside_blend(mb, name, p, &taken).or_else(|| crate::naming::successor_edge(mb, name, p, dir, &taken))
 }
 
 /// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it

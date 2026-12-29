@@ -4229,3 +4229,65 @@ fn a_coil_keeps_a_moved_components_split_edge_that_moved_past_its_pick() {
         .unwrap();
     assert!((plate - (18_000.0 - 360.0 - 180.0)).abs() < 1e-3, "{plate}");
 }
+
+/// #12284: a design saved by an old version can hold a pocket's upper rim under the name of a
+/// side of the box it was cut in, where the box has its top. A chamfer on such an edge stays on
+/// the rim its picks lie on. It went to the pocket's floor, and a chamfer picked there then
+/// found its edges gone.
+#[test]
+fn a_chamfer_stays_on_the_rim_it_was_picked_on_where_the_top_was_named_as_a_side() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "distance": -6, "operation": "cut", "name": "Pocket"}));
+    let rim = |z: f64| json!([[0, -5, z], [0, 5, z], [-5, 0, z], [5, 0, z]]);
+    run(&mut s, "solid.chamfer", json!({"edges": rim(10.0), "distance": 1, "name": "Top"}));
+    run(&mut s, "solid.chamfer", json!({"edges": rim(4.0), "distance": 1, "name": "Floor"}));
+    // The rim loses, and the floor's corner gains, a frustum's 1/3 (144 + 100 + 120) - 100 and
+    // 100 - 1/3 (100 + 64 + 80).
+    let expected = 4000.0 - 600.0 - (364.0 / 3.0 - 100.0) + (100.0 - 244.0 / 3.0);
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((volume(&mut s) - expected).abs() < 1e-6);
+
+    let block = id(&s, "Block");
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let top = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Top").unwrap();
+    for name in top["edge_names"].as_array_mut().unwrap() {
+        let old = name.as_str().unwrap().replace(&format!("F{block}:+z"), &format!("F{block}:-x"));
+        assert!(old.contains(":-x"), "{old}");
+        *name = json!(old);
+    }
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert_eq!((error(&s, "Top"), error(&s, "Floor")), (None, None));
+    assert!((volume(&mut s) - expected).abs() < 1e-6, "{}", volume(&mut s));
+}
+
+/// #13085: a chamfer that takes the whole width of a wall's top leaves the wall's outer rim where
+/// it was, now between the wall and the chamfer. A fillet picked on that rim before keeps it,
+/// although pieces of the top are left at both ends of the wall.
+#[test]
+fn a_fillet_keeps_its_rim_when_the_chamfer_beside_it_grows_over_the_whole_wall() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 50, "width": 30, "height": 20, "name": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [1, 1, 1], "length": 48, "width": 28, "height": 19, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[25, 1, 20]], "distance": "0.5", "name": "Inner"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[25, 0, 20]], "radius": "0.2", "tangent_chain": false, "name": "Outer"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Inner", "set": {"distance": "1 mm"}}));
+    assert_eq!(error(&s, "Outer"), None);
+    // The walls and the floor, less the chamfer's triangle and what a 0.2 mm round takes from the
+    // 45 degree edge left, both over the 48 mm between the end walls.
+    let half = std::f64::consts::PI / 8.0;
+    let round = 0.2 * 0.2 * (1.0 / half.det_tan() - 3.0 * half);
+    let want = 50.0 * 30.0 * 20.0 - 48.0 * 28.0 * 19.0 - 48.0 * (0.5 + round);
+    assert!(has_volume(&s, "Body1", want), "{} {want}", volume_of(&s, "Body1"));
+    // Half as wide again, the chamfer cuts the rim itself away: another edge, so it asks again.
+    run(&mut s, "timeline.edit", json!({"feature": "Inner", "set": {"distance": "1.5 mm"}}));
+    assert!(error(&s, "Outer").is_some_and(|e| e.contains("no longer exists")), "{:?}", error(&s, "Outer"));
+    // A version that didn't look there may have saved the same failure: evaluated once more.
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok());
+    saved.records.as_object_mut().unwrap().remove("lost_blend_edge_records").unwrap();
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_err());
+}

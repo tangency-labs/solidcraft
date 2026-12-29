@@ -1216,6 +1216,10 @@ impl Model {
             if has_move_read_by_copier(doc) {
                 records["move_records"] = json!(1);
             }
+            let outcomes = doc.features.iter().zip(self.results.iter().map(|r| (r.error.as_deref(), r.warning.as_deref())));
+            if has_blend_that_lost_an_edge(outcomes) {
+                records["lost_blend_edge_records"] = json!(1);
+            }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1287,6 +1291,15 @@ struct SavedFaceInfo(
 /// record's whole JSON first.
 fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
     T::deserialize(v)
+}
+
+/// Whether a fillet or chamfer among features and their results' errors and warnings lost a
+/// picked edge: it asks for it again, or took the edge in its place.
+fn has_blend_that_lost_an_edge<'a>(mut outcomes: impl Iterator<Item = (&'a Feature, (Option<&'a str>, Option<&'a str>))>) -> bool {
+    outcomes.any(|(f, (error, warning))| {
+        matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. })
+            && (error.is_some_and(|e| crate::reselect_parts(e).is_some()) || warning.is_some_and(|w| w.contains(crate::eval::TOOK_ITS_PLACE)))
+    })
 }
 
 fn has_inclined_walls(doc: &Document) -> bool {
@@ -2345,6 +2358,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("move_records") {
             records["move_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("lost_blend_edge_records") {
+            records["lost_blend_edge_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -2487,6 +2503,16 @@ impl Model {
         // differently.
         if fingerprints_match && has_move_read_by_copier(doc) && saved.records.get("move_records").and_then(Json::as_u64) != Some(1) {
             return Err(bad("saved model: Move records need reevaluation"));
+        }
+        // A fillet or chamfer that lost an edge may find it now where the pick still lies on it
+        // (#12284) or an earlier blend took the face beside it whole (#13085). A model saved
+        // before that is evaluated once more.
+        if fingerprints_match && saved.records.get("lost_blend_edge_records").and_then(Json::as_u64) != Some(1) {
+            let records = saved.records.get("features").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
+            let outcomes = records.iter().map(|r| (r.get("error").and_then(Json::as_str), r.get("warning").and_then(Json::as_str)));
+            if has_blend_that_lost_an_edge(doc.features.iter().zip(outcomes)) {
+                return Err(bad("saved model: lost edges of fillets and chamfers need reevaluation"));
+            }
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect

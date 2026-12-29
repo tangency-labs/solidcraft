@@ -12,7 +12,9 @@
 //! when no edge's faces answer to it, and one of its faces is gone from a feature still on the
 //! body, the reference's point decides (see [`renamed_edge`]); so it does when a face of it is
 //! named after neighbours it no longer has, or answers to several faces, and the point lies on
-//! one edge between them (see [`resuffixed_edge`]). An extrude's From or To face stands only for
+//! one edge between them (see [`resuffixed_edge`]). A blend also keeps an edge whose face an
+//! earlier blend took whole, where the edge itself did not move (see [`edge_beside_blend`],
+//! #13085). An extrude's From or To face stands only for
 //! where it lies, so a split one is the piece the reference's point lies on (see
 //! [`locate_level_face_on_body`], #22281). A face whose name was worked out from
 //! geometry, found where the reference's point no longer lies, is reported: only geometry decided.
@@ -2019,6 +2021,59 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
     (bounds_face && !replaced).then_some(edge)
 }
 
+/// The edge a stored edge name's edge is now that a later blend `F` along its other rim took the
+/// whole width of one of its two faces: a 1 mm chamfer on the inner rim of a wall 1 mm thick leaves
+/// the outer rim where it was, but between the wall and the chamfer (`F9:blend(top|inner)|outer`)
+/// instead of the wall and its top (#13085). The name finds nothing where pieces of the top are
+/// left elsewhere, which keeps the reference from being decided by its point ([`renamed_edge`]).
+///
+/// It is the same edge by exact geometry, not one like it: found by the name on the body just
+/// before `F`, the middle of its curve lies on the one edge taken. `None` for a mesh body, a name
+/// saved before format 14, an edge the blend itself rounded, one of `taken` (the edges the other
+/// references found), an edge a wider blend moved, and a body moved whole since.
+pub fn edge_beside_blend(b: &ModelBody, name: &str, near: Vec3, taken: &[usize]) -> Option<EdgeHit> {
+    if legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let faces = naming::names(b);
+    let same = |x: &str, y: &str| strip_piece(&crate::persistent_name::written_now(x)) == strip_piece(&crate::persistent_name::written_now(y));
+    let topology = b.body.topology();
+    let on_curve = b.body.size() * 1e-6;
+    // The edge as it was before feature `fid`, by its middle.
+    let before = |fid: u64| {
+        let was = &history_origin(b, fid)?.before.bodies;
+        let prev = was.iter().find(|prev| prev.name == b.name)?;
+        let hit = locate_edge(prev, name, near).ok()?;
+        solidcraft_kernel::edge_middle(&prev.body, hit.edge).ok().flatten()
+    };
+    let mut middles: HashMap<u64, Option<Vec3>> = HashMap::new();
+    let mut found: Option<(usize, Vec3)> = None;
+    for (x, y) in face_splits(strip_edge_number(name)).into_iter().flat_map(|(x, y)| [(x, y), (y, x)]) {
+        for i in 0..topology.edge_count() {
+            let Some([fa, fb]) = topology.edge_face_pair(i) else { continue };
+            let beside = [(fa, fb), (fb, fa)].into_iter().find_map(|(f, g)| {
+                let blend = faces.faces.get(g as usize)?;
+                let (c, d) = naming::blend_sides(blend)?;
+                let took_over = (same(c, y) || same(d, y)) && !same(c, x) && !same(d, x);
+                (took_over && crate::history_names::matches(&faces, f as usize, x).is_some_and(exactly))
+                    .then(|| crate::persistent_name::made_by(blend))
+                    .flatten()
+            });
+            let Some(fid) = beside else { continue };
+            let Some(middle) = *middles.entry(fid).or_insert_with(|| before(fid)) else { continue };
+            if taken.contains(&i) || !solidcraft_kernel::edge_distance(&b.body, i, middle).ok().flatten().is_some_and(|d| d <= on_curve) {
+                continue;
+            }
+            if found.is_some_and(|(other, _)| other != i) {
+                return None;
+            }
+            found = Some((i, middle));
+        }
+    }
+    let (edge, point) = found?;
+    Some(EdgeHit { edge, point, verified: false, on_point: false })
+}
+
 /// The edge that took the place of a stored edge name's edge once that edge is gone although
 /// both its faces are still there: an upstream edit moved a cut so that one of them no longer
 /// meets the other (a window in a wall moved up off the floor it used to open onto: its corner
@@ -2032,6 +2087,9 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
 /// (that is [`renamed_edge`]'s), two faces that still meet somewhere (a split edge's pieces), or an
 /// edge another feature covered: never an edge against another feature's face. Never a seam where
 /// a round meets a wall tangent (#775). The caller says the name moved.
+///
+/// Before all of these comes the one edge `near` still lies on, along `dir`, between a face the
+/// name gives and another face of the feature that made the name's other face.
 pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize]) -> Option<EdgeHit> {
     // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
     let parallel = |a: Vec3, b: Vec3| cad_geom::affine::directions_parallel(a.into(), b.into(), 1e-3);
@@ -2076,10 +2134,23 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     };
     let crease = |fa: u32, fb: u32| plane(fa).zip(plane(fb)).is_some_and(|(na, nb)| !parallel(na, nb));
     let reach = (b.body.size() * 0.25).max(1e-3);
+    // Face `f` answers to one face of the name, and face `g` was made by the feature of the other:
+    // where the pick still lies on the edge between them, along `dir`, that is the picked edge, its
+    // other face named otherwise since (#12284: the top of a box, once named as its side).
+    let renamed = |f: u32, g: u32| {
+        pairs
+            .iter()
+            .flat_map(|&(x, y)| [(x, y), (y, x)])
+            .any(|(x, y)| answers(f as usize, x) && made_by(g).is_some_and(|m| crate::persistent_name::made_by(y) == Some(m)))
+    };
+    let on_pick = b.body.size() * 1e-6;
+    let mut under: Option<usize> = None;
+    let mut several = false;
     let mut best: Option<(f64, usize)> = None;
     for i in 0..topology.edge_count() {
         let Some([fa, fb]) = topology.edge_face_pair(i) else { continue };
-        if taken.contains(&i) || !named(fa, fb) || !crease(fa, fb) {
+        let still = renamed(fa, fb) || renamed(fb, fa);
+        if taken.contains(&i) || !(still || named(fa, fb)) || !crease(fa, fb) {
             continue;
         }
         // A straight edge along `dir`, read from its exact curve.
@@ -2088,11 +2159,14 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
             continue;
         }
         let Some(dist) = solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten() else { continue };
-        if dist <= reach && best.is_none_or(|(bd, _)| dist < bd) {
+        if still && dist <= on_pick {
+            several |= under.replace(i).is_some();
+        }
+        if named(fa, fb) && dist <= reach && best.is_none_or(|(bd, _)| dist < bd) {
             best = Some((dist, i));
         }
     }
-    let (_, i) = best?;
+    let i = under.filter(|_| !several).or(best.map(|(_, i)| i))?;
     let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
     Some(EdgeHit { edge: i, point, verified: false, on_point: false })
 }
