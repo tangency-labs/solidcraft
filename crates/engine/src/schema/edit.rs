@@ -252,10 +252,6 @@ fn require_any(schema: &mut Schema, keys: &[&str]) {
     schema.insert("anyOf".into(), Value::Array(branches));
 }
 
-fn feature_required(schema: &mut Schema) {
-    require(schema, "feature");
-}
-
 fn feature_and_name_required(schema: &mut Schema) {
     require(schema, "feature");
     require(schema, "name");
