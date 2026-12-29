@@ -7961,6 +7961,207 @@ fn a_numbered_body_passes_over_the_name_of_a_removed_body_with_a_material() {
     }
 }
 
+/// A folder of its own for test `test`, and the path of `file` in it.
+fn file_in_own_folder(test: &str, file: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-42482-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(file).to_string_lossy().to_string();
+    (dir, path)
+}
+
+/// Write the small boxes `names` (0.774 g each in the default material), side by side, to `path`.
+fn small_boxes_file(command: &str, path: &str, names: &[String]) {
+    let mut s = Session::default();
+    for (k, name) in names.iter().enumerate() {
+        small_box(&mut s, name, 20.0 * k as f64);
+    }
+    run(&mut s, command, json!({"path": path}));
+}
+
+fn live_names(s: &Session) -> Vec<String> {
+    s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+/// #42482: the same file inserted again after a Remove or a Combine took its body: the new body
+/// has the name the file gives it and starts clean, for a STEP and for a mesh file. The first
+/// one keeps its material and mass setting for when it comes back.
+#[test]
+fn a_file_inserted_again_does_not_start_in_the_material_of_its_body_that_is_gone() {
+    for (insert, export, file) in [("file.insert_step", "file.export_step", "Clip.step"), ("file.insert_mesh", "file.export_stl", "Clip.stl")] {
+        let mesh = insert == "file.insert_mesh";
+        let (dir, path) = file_in_own_folder(if mesh { "again-mesh" } else { "again-step" }, file);
+        small_boxes_file(export, &path, &["Clip".to_string()]);
+        for used_up in [false, true] {
+            // A Combine takes no mesh body here.
+            if mesh && used_up {
+                continue;
+            }
+            let mut s = Session::default();
+            small_box(&mut s, "Base", 0.0);
+            assert_eq!(run(&mut s, insert, json!({"path": path}))["created_bodies"], json!(["Clip"]));
+            let clean = weighed(&mut s, "Clip");
+            assert!(clean.0 == "Default" && (clean.1 - 0.774).abs() < 1e-6, "{file}: {clean:?}");
+            steel_without_mass(&mut s, "Clip");
+            let gone = if used_up {
+                run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Clip"], "operation": "join"}))
+            } else {
+                run(&mut s, "solid.remove", json!({"bodies": ["Clip"]}))
+            };
+            let taker = gone["feature"].clone();
+            let before = serde_json::to_value(&*s.doc).unwrap();
+            let made = run(&mut s, insert, json!({"path": path}));
+            assert_eq!(made["created_bodies"], json!(["Clip"]), "{file}, used up {used_up}: {made}");
+            assert_eq!(weighed(&mut s, "Clip"), clean, "{file}, used up {used_up}");
+            assert_no_errors(&s);
+            // One undo step, and the same after opening the saved design.
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before, "{file}, used up {used_up}");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(weighed(&mut reopened(&s), "Clip"), clean, "{file}, used up {used_up}: opened again");
+            // Without the feature that took it, the first one is back as it was.
+            run(&mut s, "timeline.delete", json!({"feature": taker}));
+            assert_eq!(weighed(&mut s, "Clip (old)"), ("Steel".to_string(), 0.0), "{file}, used up {used_up}");
+            assert_eq!(weighed(&mut s, "Clip"), clean, "{file}, used up {used_up}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// #42482: a body that is gone and can't move aside keeps its name and its settings, and the file's
+/// body passes over it: while a feature is suppressed, for a name the file's body gets as a second
+/// one, and where a file brings more bodies than are moved for one insert.
+#[test]
+fn an_inserted_body_passes_over_the_name_of_one_that_is_gone_and_can_not_move_aside() {
+    let (dir, path) = file_in_own_folder("over", "Clip.step");
+    small_boxes_file("file.export_step", &path, &["Clip".to_string()]);
+    let insert = |s: &mut Session, path: &str| run(s, "file.insert_step", json!({"path": path}))["created_bodies"].clone();
+    let clean = |s: &mut Session, name: &str| {
+        let (material, mass) = weighed(s, name);
+        assert!(material == "Default" && (mass - 0.774).abs() < 1e-6, "{name}: {material}, {mass} g");
+    };
+
+    let mut s = Session::default();
+    insert(&mut s, &path);
+    steel_without_mass(&mut s, "Clip");
+    let taker = run(&mut s, "solid.remove", json!({"bodies": ["Clip"]}))["feature"].clone();
+    let other = small_box(&mut s, "Other", 100.0)["feature"].clone();
+    run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
+    assert_eq!(insert(&mut s, &path), json!(["Clip (2)"]));
+    clean(&mut s, "Clip (2)");
+    run(&mut s, "timeline.delete", json!({"feature": taker}));
+    assert_eq!(weighed(&mut s, "Clip"), ("Steel".to_string(), 0.0));
+    clean(&mut s, "Clip (2)");
+
+    let mut s = Session::default();
+    insert(&mut s, &path);
+    assert_eq!(insert(&mut s, &path), json!(["Clip (2)"]));
+    steel_without_mass(&mut s, "Clip (2)");
+    run(&mut s, "solid.remove", json!({"bodies": ["Clip (2)"]}));
+    assert_eq!(insert(&mut s, &path), json!(["Clip (3)"]));
+    clean(&mut s, "Clip");
+    clean(&mut s, "Clip (3)");
+
+    let names: Vec<String> = (1..=9).map(|k| format!("Pin {k}")).collect();
+    let many = dir.join("Pins.step").to_string_lossy().to_string();
+    small_boxes_file("file.export_step", &many, &names);
+    let mut s = Session::default();
+    assert_eq!(insert(&mut s, &many), json!(names));
+    run(&mut s, "material.assign", json!({"bodies": names, "material": "Steel"}));
+    run(&mut s, "solid.remove", json!({"bodies": names}));
+    insert(&mut s, &many);
+    let live = live_names(&s);
+    assert_eq!(live, names.iter().map(|n| format!("{n} (2)")).collect::<Vec<_>>());
+    for name in &live {
+        clean(&mut s, name);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #42482: an inserted body that got a number is still found by the file's name: when the file
+/// changes, Update Links keeps its name and its settings.
+#[test]
+fn a_numbered_body_of_a_linked_file_keeps_its_settings_when_the_file_changes() {
+    for flatten in [false, true] {
+        let (dir, path) = file_in_own_folder(if flatten { "linked-flat" } else { "linked" }, "Clip.step");
+        small_boxes_file("file.export_step", &path, &["Clip".to_string()]);
+        let insert = json!({"path": path, "flatten": flatten});
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", insert.clone());
+        run(&mut s, "material.assign", json!({"bodies": ["Clip"], "material": "Steel"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Clip"]}));
+        let other = small_box(&mut s, "Other", 100.0)["feature"].clone();
+        run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
+        let second = run(&mut s, "file.insert_step", insert);
+        assert_eq!(second["created_bodies"], json!(["Clip (2)"]));
+        steel_without_mass(&mut s, "Clip (2)");
+
+        small_boxes_file("file.export_step", &path, &["Pin".to_string(), "Clip".to_string()]);
+        let updated = run(&mut s, "component.update_links", json!({"component": second["component"]}));
+        let mut live = live_names(&s);
+        live.sort();
+        assert_eq!(live, ["Clip (2)", "Pin"], "flatten {flatten}: {updated}");
+        assert_eq!(weighed(&mut s, "Clip (2)"), ("Steel".to_string(), 0.0), "flatten {flatten}: {updated}");
+        assert_no_errors(&s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// #42482: a body whose own feature fails for now is gone too and keeps its settings.
+#[test]
+fn an_inserted_body_does_not_start_in_the_material_of_one_whose_feature_fails() {
+    let (dir, path) = file_in_own_folder("failing", "Clip.step");
+    small_boxes_file("file.export_step", &path, &["Clip".to_string()]);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "4 mm"}));
+    let size = json!({"length": 15, "width": 10, "height": "h", "corner": [0, 0, 0], "operation": "new", "body_name": "Clip"});
+    run(&mut s, "solid.box", size);
+    steel_without_mass(&mut s, "Clip");
+    s.doc_mut().set_param("h", "0 mm", None, None).unwrap();
+    s.refresh();
+    assert!(s.model.results.iter().any(|r| r.error.is_some()) && live_names(&s).is_empty(), "the box fails");
+    assert_eq!(run(&mut s, "file.insert_step", json!({"path": path}))["created_bodies"], json!(["Clip (2)"]));
+    let clean = |s: &mut Session| {
+        let (material, mass) = weighed(s, "Clip (2)");
+        assert!(material == "Default" && (mass - 0.774).abs() < 1e-6, "{material}, {mass} g");
+    };
+    clean(&mut s);
+    s.doc_mut().set_param("h", "4 mm", None, None).unwrap();
+    s.refresh();
+    assert_eq!(weighed(&mut s, "Clip"), ("Steel".to_string(), 0.0));
+    clean(&mut s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #42482: the alternatives of a configuration table share a body's name and its settings: a file
+/// inserted beside a suppressed one still takes both, as a box does.
+#[test]
+fn a_file_inserted_beside_a_suppressed_one_shares_its_bodys_name_and_material() {
+    let (dir, path) = file_in_own_folder("suppressed", "Clip.step");
+    small_boxes_file("file.export_step", &path, &["Clip".to_string()]);
+    let mut s = Session::default();
+    let first = run(&mut s, "file.insert_step", json!({"path": path}))["feature"].clone();
+    run(&mut s, "material.assign", json!({"bodies": ["Clip"], "material": "Steel"}));
+    run(&mut s, "timeline.suppress", json!({"features": [first], "suppressed": true}));
+    assert_eq!(run(&mut s, "file.insert_step", json!({"path": path}))["created_bodies"], json!(["Clip"]));
+    assert_eq!(weighed(&mut s, "Clip").0, "Steel");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #42482: with nothing kept for the body that is gone, the file's body takes its name as before.
+#[test]
+fn a_file_inserted_again_keeps_its_bodys_name_when_nothing_is_kept_for_it() {
+    let (dir, path) = file_in_own_folder("plain", "Clip.step");
+    small_boxes_file("file.export_step", &path, &["Clip".to_string()]);
+    let mut s = Session::default();
+    for _ in 0..2 {
+        assert_eq!(run(&mut s, "file.insert_step", json!({"path": path}))["created_bodies"], json!(["Clip"]));
+        run(&mut s, "solid.remove", json!({"bodies": ["Clip"]}));
+    }
+    assert_eq!(live_names(&s), Vec::<String>::new());
+    assert_no_errors(&s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The design the `timeline.compute_all` tests evaluate ahead: a box of length `len` with a boss
 /// joined on it and a hole cut through both.
 fn compute_all_design() -> Session {

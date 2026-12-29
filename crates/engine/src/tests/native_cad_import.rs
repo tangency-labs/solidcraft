@@ -207,6 +207,38 @@ fn a_freecad_history_comes_in_as_editable_features() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #42482: a FreeCAD file inserted again after its body was removed: the body made by the rebuilt
+/// history starts clean, as one of the file's solids does.
+#[test]
+fn a_freecad_file_inserted_again_does_not_start_in_the_material_of_its_removed_body() {
+    let (dir, path) = file("again", "bracket.FCStd", BRACKET_FCSTD);
+    let insert = |s: &mut Session| run(s, "file.insert_step", json!({"path": path}))["created_bodies"].clone();
+    let settings = |s: &mut Session, name: &str| {
+        let r = run(s, "inspect.measure", json!({}));
+        let body = r["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("no {name}: {r}"));
+        (body["material"].as_str().unwrap().to_string(), body["mass_g"].as_f64().unwrap() > 0.0)
+    };
+    for stuck in [false, true] {
+        let mut s = Session::default();
+        assert_eq!(insert(&mut s), json!(["Bracket"]));
+        run(&mut s, "material.assign", json!({"bodies": ["Bracket"], "material": "Steel"}));
+        run(&mut s, "body.mass", json!({"body": "Bracket", "include": false}));
+        let taker = run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}))["feature"].clone();
+        if stuck {
+            // With a feature suppressed the first body can't move aside: the new one is numbered.
+            let other = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0]}))["feature"].clone();
+            run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
+        }
+        let (new, old) = if stuck { ("Bracket (2)", "Bracket") } else { ("Bracket", "Bracket (old)") };
+        assert_eq!(insert(&mut s), json!([new]), "stuck {stuck}");
+        assert_eq!(settings(&mut s, new), ("Default".to_string(), true), "stuck {stuck}");
+        run(&mut s, "timeline.delete", json!({"feature": taker}));
+        assert_eq!(settings(&mut s, old), ("Steel".to_string(), false), "stuck {stuck}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "stuck {stuck}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #37556: a FreeCAD file that also holds drawings opens with its history, and says once that the
 /// drawings did not come in, as it does when only its solids are asked for.
 #[test]

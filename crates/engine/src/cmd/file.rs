@@ -834,6 +834,8 @@ struct DesignSnapshot {
     evaluations: usize,
     active_sketch: Option<u64>,
     sketching_view: Option<u64>,
+    /// What is hidden or locked goes by body name, and an import can rename a body that is gone.
+    visibility: crate::Visibility,
 }
 
 impl DesignSnapshot {
@@ -845,6 +847,7 @@ impl DesignSnapshot {
             evaluations: s.evaluations,
             active_sketch: s.active_sketch,
             sketching_view: s.sketching_view,
+            visibility: s.visibility.clone(),
         }
     }
 
@@ -855,6 +858,7 @@ impl DesignSnapshot {
         s.evaluations = self.evaluations;
         s.active_sketch = self.active_sketch;
         s.sketching_view = self.sketching_view;
+        s.visibility = self.visibility;
     }
 }
 
@@ -903,8 +907,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
 /// Add a STEP, IGES or native CAD file's `bytes`. A FreeCAD file's sketches and features come in
 /// when they can all be rebuilt and build what the file holds; else its solids, saying why. XML is
 /// told by its bytes, whatever the file is called.
-/// `file_names` is set to the names a link finds the bodies by, where they are not the bodies'
-/// names ([`super::component_link::file_names`]).
+/// `file_names` is set to the names a link finds the bodies by: the file's, also where the bodies are
+/// called otherwise here ([`super::component_link::file_names`], or numbered as their name is taken).
 fn add_step_bytes(
     s: &mut Session,
     path: &str,
@@ -947,7 +951,8 @@ fn add_step_bytes(
     };
     let freecad_history = not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
-    *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten);
+    let given = if options.flatten { solidcraft_io::flat_body_names(&sf.import, &sf.body_names) } else { sf.body_names.clone() };
+    *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten).or(Some(given));
     let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
     if freecad_history {
         add_freecad_sketches(s, path, bytes, &mut reply);
