@@ -82,6 +82,23 @@ pub fn polyline_through(
     out.into_iter().unzip()
 }
 
+/// Whether the points of `seg` at the parameters `at` all lie within `tol` of `p`: samples of a
+/// stretch so short that it is one place, not a round the segment makes back to `p`.
+pub fn stays_by(seg: &Seg2, at: &[f64], p: Vec2, tol: f64) -> bool {
+    at.iter().all(|t| seg.point_at(*t).dist(p) <= tol)
+}
+
+/// The parameter of `seg` where it passes `p` within `tol`, between `from` and `to`, else that
+/// stretch and as much again on either side: which of its passes by `p` is meant. `None` where it
+/// passes `p` in neither.
+pub fn pass_beside(seg: &Seg2, p: Vec2, (from, to): (f64, f64), tol: f64) -> Option<f64> {
+    let beside = ((2.0 * from - to).max(0.0), (2.0 * to - from).min(1.0));
+    [(from, to), beside]
+        .into_iter()
+        .map(|(lo, hi)| seg.closest_param_between(p, lo, hi))
+        .find(|t| seg.point_at(*t).dist(p) <= tol)
+}
+
 /// Whether two passes, `later` further along `seg` than `first`, are one, by two ends within `tol` of
 /// each other. Each end lies within `tol` of the curve, so on one stretch the curve between them is
 /// some 3 `tol` long, and no point of it further than 4 `tol` from the first. Between two passes it
@@ -333,6 +350,33 @@ mod tests {
             for p in [v(3.0, 4.0), v(-2.0, 1.0), Vec2::ZERO] {
                 assert_eq!(s.closest_param_between(p, 0.0, 1.0), s.closest_param(p));
             }
+        }
+    }
+
+    /// The curve through the origin at ¼ and 0.7: asked beside either, the pass found is that one,
+    /// also from the stretch next to it, and none from a stretch further on. Samples a hair round
+    /// one pass stay by the origin; those from one pass to the other don't.
+    #[test]
+    fn a_pass_is_found_beside_its_stretch() {
+        for w in [1.0, 2.0, 0.3] {
+            let s = through_its_end(w);
+            for t in [0.25, 0.7] {
+                let u = carried(t, w);
+                for stretch in [(u - 0.01, u + 0.01), (u + 0.001, u + 0.011)] {
+                    let got = pass_beside(&s, Vec2::ZERO, stretch, 1e-6);
+                    assert!(
+                        got.is_some_and(|got| (got - u).abs() < 1e-8),
+                        "{w} {t}: {got:?}"
+                    );
+                }
+                assert_eq!(
+                    pass_beside(&s, Vec2::ZERO, (u + 0.02, u + 0.03), 1e-6),
+                    None
+                );
+            }
+            let [a, b] = [0.25, 0.7].map(|t| carried(t, w));
+            assert!(stays_by(&s, &[a - 1e-9, a, a + 1e-9], Vec2::ZERO, 1e-5));
+            assert!(!stays_by(&s, &[a, 0.5 * (a + b), b], Vec2::ZERO, 1e-5));
         }
     }
 

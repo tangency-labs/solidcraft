@@ -599,7 +599,9 @@ pub trait Seg2Geom {
     /// starts at `point_at(t0)` and ends at `point_at(t1)`, exactly as [`Seg2Geom::split_at`] there
     /// puts them. A conic's tail after the first split is re-normalised, which moves its parameter:
     /// `t1` is carried into it (its end weights scaled to 1 by the factor `c`, a point at `u` of the
-    /// tail is at `u / (u + c (1 - u))`).
+    /// tail is at `u / (u + c (1 - u))`). A rational piece's part is cut at the parameters
+    /// themselves ([`crate::rational_piece::between`]), however near its ends they are: weights far
+    /// apart hold much of the curve there, nearer than [`Seg2Geom::split_at`] splits.
     fn part(&self, t0: f64, t1: f64) -> Seg2;
     /// Parameter of the closest point: exact for lines and arcs. The remaining curves are sampled and
     /// refined from every dip in the sampled distance, since the lowest sample can sit on the wrong
@@ -1090,6 +1092,14 @@ impl Seg2Geom for Seg2 {
         }
     }
     fn part(&self, t0: f64, t1: f64) -> Seg2 {
+        if matches!(self, Seg2::Rational { .. }) {
+            if t0 <= 0.0 && t1 >= 1.0 {
+                return *self;
+            }
+            if let Some(part) = crate::rational_piece::between(self, t0.max(0.0), t1.min(1.0)) {
+                return part;
+            }
+        }
         let tail = if t0 > 0.0 { self.split_at(t0).1 } else { *self };
         if t1 >= 1.0 {
             return tail;
@@ -2991,6 +3001,30 @@ pub(crate) mod tests {
         let inner = (1.0 + 2f64.sqrt()) / 3.0;
         w[..4].copy_from_slice(&[1.0, inner * 1e-3, inner * 1e-6, 1e-9]);
         Seg2::Rational { n: 3, p, w }
+    }
+
+    /// The review's cubic: controls (0, 0), (1000, 0), (1000, 1000), (0, 1000) with weights 1, 10³,
+    /// 10⁶, 10⁹ are the plain cubic at `u = 1000 t / (1 − t + 1000 t)`, where `x = 3000 u (1 − u)`. Its
+    /// part from 0 to `t = 10⁻¹⁰` ends at `u = 10⁻⁷`, `x = 0.0003`; cut at the nearest split it was
+    /// 0.003. Turned, the same from the other end, where `1 − 10⁻¹⁰` is itself rounded by 10⁻⁶ of it.
+    #[test]
+    fn a_rational_part_ends_where_it_is_cut_next_to_an_end() {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1000.0, 0.0),
+            Vec2::new(1000.0, 1000.0),
+            Vec2::new(0.0, 1000.0),
+        ]);
+        w[..4].copy_from_slice(&[1.0, 1e3, 1e6, 1e9]);
+        let s = Seg2::Rational { n: 3, p, w };
+        let first = s.part(0.0, 1e-10);
+        assert!(first.start().len() < 1e-15, "{first:?}");
+        assert!((first.end().x - 3e-4).abs() < 1e-9, "{first:?}");
+        let last = s.reversed().part(1.0 - 1e-10, 1.0);
+        assert!((last.start().x - 3e-4).abs() < 1e-9, "{last:?}");
+        assert!(last.end().len() < 1e-15, "{last:?}");
+        assert_eq!(s.part(0.0, 1.0), s);
     }
 
     /// The review's degree-8 piece, weights 1e-12 of each other: moved by 1e7 along both axes its

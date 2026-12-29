@@ -856,7 +856,7 @@ fn restore_exact(
         }
         let seg = exact.get(&ci).and_then(|e| e.get(k));
         let (Some(joint), Some(seg), Some(at)) = (segs.get(i % n).map(Seg2::start), seg, places.get(&(ci, k))) else { return true };
-        from < to && (from + 1..=to).all(|j| at.get(j).is_some_and(|t| seg.point_at(*t).dist(joint) <= TANGENT_JOIN_TOL))
+        from < to && at.get(from + 1..=to).is_some_and(|at| cad_geom::passes::stays_by(seg, at, joint, TANGENT_JOIN_TOL))
     };
     // Start where a run begins so no run wraps around.
     let r = (0..n).find(|&i| !(carries_on(i) || (tag(i).is_none() && tag(i + n - 1).is_none()))).unwrap_or(0);
@@ -1028,10 +1028,9 @@ fn on_the_curves(a: &Run, b: &Run, (p, ta, tb): (Vec2, f64, f64)) -> Option<(Vec
     };
     // Where `p` is on the curve. A weighted one can pass by `p` again elsewhere: there it is on the
     // chord of the piece at the joint, else a chord further.
-    let place = |seg: Seg2, (from, to): (f64, f64), p: Vec2| {
-        let beside = ((2.0 * from - to).max(0.0), (2.0 * to - from).min(1.0));
-        let stretches = if matches!(seg, Seg2::Rational { .. }) { [(from, to), beside] } else { [(0.0, 1.0); 2] };
-        stretches.iter().map(|s| seg.closest_param_between(p, s.0, s.1)).find(|t| seg.point_at(*t).dist(p) <= MERGE_TOL)
+    let place = |seg: Seg2, on: (f64, f64), p: Vec2| match seg {
+        Seg2::Rational { .. } => cad_geom::passes::pass_beside(&seg, p, on, MERGE_TOL),
+        _ => Some(seg.closest_param(p)).filter(|t| seg.point_at(*t).dist(p) <= MERGE_TOL),
     };
     // The end of a plain run is moved to `p`.
     if let Some(end) = exact(a).filter(|_| ta > 1.0).map(|(s, _)| s.end()) {
@@ -1284,6 +1283,10 @@ fn moved_range_param(old_anchor: Vec2, old_moving: Vec2, p: Vec2, t_anchor: f64,
 
 /// The part of `seg` between parameters `t0` and `t1`.
 fn exact_part(seg: Seg2, t0: f64, t1: f64) -> Seg2 {
+    // Next to its ends a weighted piece can still hold much of its curve.
+    if matches!(seg, Seg2::Rational { .. }) && t0 < t1 {
+        return seg.part(t0, t1);
+    }
     if t0 <= 1e-12 && t1 >= 1.0 - 1e-12 {
         return seg;
     }
@@ -2854,12 +2857,10 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
         Seg2::Bezier { n, ref p } if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) => {
             out.push(hull(p.get(..=n as usize).unwrap_or(p)));
         }
-        // positive weights keep a rational piece in its controls' hull too
-        Seg2::Rational { n, ref p, ref w }
-            if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) && w.iter().take(n as usize + 1).all(|k| k.is_finite() && *k > 0.0) =>
-        {
-            out.push(hull(p.get(..=n as usize).unwrap_or(p)));
-        }
+        Seg2::Rational { .. } => out.push(match cad_geom::sketch::seg_hull(s) {
+            Some((low, high)) => hull(&[low, high]),
+            None => hull(&s.polyline(1e-3)),
+        }),
         // Anything else: the very points the search samples.
         _ => out.push(hull(&s.polyline(1e-3))),
     }
@@ -4728,15 +4729,10 @@ fn hull_box(l: &Loop2) -> Option<Aabb2> {
                     put(*q)?;
                 }
             }
-            // Positive weights keep the curve inside its control points, as a Bézier.
-            Seg2::Rational { n, p, w } => {
-                let used = usize::from(*n).clamp(1, MAX_BEZIER_DEGREE) + 1;
-                if !w.iter().take(used).all(|k| k.is_finite() && *k > 0.0) {
-                    return None;
-                }
-                for q in p.iter().take(used) {
-                    put(*q)?;
-                }
+            Seg2::Rational { .. } => {
+                let (low, high) = cad_geom::sketch::seg_hull(s)?;
+                put(low)?;
+                put(high)?;
             }
         }
     }
@@ -6245,6 +6241,24 @@ mod tests {
                     assert!(seg.point_at(*t).dist(*q) < 1e-7, "{on:?}: {t} is {:?}, not {q:?}", seg.point_at(*t));
                 }
             }
+        }
+    }
+
+    /// #34064 (review): the cubic (0, 0), (1000, 0), (1000, 1000), (0, 1000) with weights 1, 10³, 10⁶,
+    /// 10⁹ is at x = 0.0003 at t = 10⁻¹⁰: the part of it up to there ends there, by its points and by
+    /// its parameters, not at x = 0.003.
+    #[test]
+    fn a_weighted_part_next_to_an_end_ends_at_its_given_point() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [0.0; cad_values::MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[Vec2::ZERO, Vec2::new(1000.0, 0.0), Vec2::new(1000.0, 1000.0), Vec2::new(0.0, 1000.0)]);
+        w[..4].copy_from_slice(&[1.0, 1e3, 1e6, 1e9]);
+        let seg = Seg2::Rational { n: 3, p, w };
+        let to = seg.point_at(1e-10);
+        assert!((to.x - 3e-4).abs() < 1e-9, "{to:?}");
+        let part = exact_between(&seg, (0.0, 2e-10), Vec2::ZERO, to, MERGE_TOL).expect("both points lie on it");
+        let back = exact_between(&seg, (0.0, 2e-10), to, Vec2::ZERO, MERGE_TOL).expect("both points lie on it");
+        for (got, end) in [(part.end(), to), (part.start(), Vec2::ZERO), (back.start(), to), (exact_part(seg, 0.0, 1e-10).end(), to)] {
+            assert!(got.dist(end) < MERGE_TOL, "{got:?} against {end:?}");
         }
     }
 
