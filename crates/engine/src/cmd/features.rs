@@ -4616,6 +4616,42 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             bodies.push((*i, name.clone()));
         }
     }
+    // A fillet's `faces` are picks too: one that lies on other bodies only counts as a pick on the
+    // first of those, so the feature keeps no body and looks each pick up on its own (#43868).
+    let faces = if cmd == "solid.fillet" && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let edge_bodies = bodies.len();
+    for &face in &faces {
+        let holders = super::face::bodies_on_boundary(&st, face);
+        let on_one = |(b, _): &(usize, String)| st.bodies.get(*b).is_some_and(|b| holders.contains(&b.name));
+        if !bodies.iter().any(on_one)
+            && let Some(name) = holders.first()
+            && let Some(at) = st.bodies.iter().position(|b| b.name == *name)
+        {
+            bodies.push((at, name.clone()));
+        }
+    }
+    let and_bodies = || and_list(&bodies.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), NAMED_BODIES);
+    if bodies.len() > edge_bodies {
+        // Without a body each face is looked up as an edge is, on any body with a face there in
+        // its own frame.
+        for face in &faces {
+            let there = super::face::bodies_holding(&st, *face);
+            if there.len() > 1 {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "the picks lie on {} bodies, {}, and {} each have a face at [{}, {}, {}] in their own component: {verb} each body in a command of its own, naming it with `body`",
+                        bodies.len(),
+                        and_bodies(),
+                        and_list(&there, NAMED_BODIES),
+                        face.x,
+                        face.y,
+                        face.z
+                    ),
+                ));
+            }
+        }
+    }
     let body = match bodies.as_slice() {
         // One body of several: the feature keeps it, so the model never looks the edges up on
         // another body that has one in the same place in its own frame.
@@ -4641,13 +4677,12 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                         poly <= reach && poly - chord <= 2.0 * d + 1e-3 && edge_foot(&b.body, k, *q).map_or(poly, |(d, _)| d) <= 2.0 * d + 1e-3
                     });
                     if ghost {
-                        let names: Vec<String> = bodies.iter().map(|(_, n)| n.clone()).collect();
                         return Err(bad(
                             cmd,
                             format!(
                                 "the picks lie on {} bodies, {}, and at [{}, {}, {}] {} has an edge in the same place in its own component: {verb} each body in a command of its own, naming it with `body`",
-                                names.len(),
-                                and_list(&names, NAMED_BODIES),
+                                bodies.len(),
+                                and_bodies(),
                                 shown.x,
                                 shown.y,
                                 shown.z,
