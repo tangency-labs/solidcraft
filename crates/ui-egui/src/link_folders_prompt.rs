@@ -22,7 +22,7 @@ pub struct LinkFoldersPrompt {
     pub session: u64,
     /// The folders, as they are shown and remembered, each once.
     pub folders: Vec<String>,
-    /// The links in them that are out of date.
+    /// The links in them that are out of date, and the boards in them that were not looked at.
     pub components: Vec<u64>,
 }
 
@@ -34,7 +34,7 @@ pub enum Answer {
 }
 
 /// Ask about the out-of-date links of the shown design that are in folders not allowed yet
-/// (`links`: each link with its folder). Nothing is asked when there are none. Each design keeps
+/// (`links`: each link with its folder), or about boards not looked at. Nothing is asked when there are none. Each design keeps
 /// its own question: one waiting for a design in another tab is asked when that tab is shown.
 pub(crate) fn ask(app: &mut SolveApp, links: Vec<(u64, String)>) {
     if links.is_empty() {
@@ -120,6 +120,10 @@ fn list_heights(ctx: &egui::Context, folders: usize) -> (f32, f32, f32) {
 /// The question, when one is waiting for the design shown (one for a design in another tab waits
 /// for its tab to come back).
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    // One question at a time: the one about network locations first.
+    if app.network_prompt.as_ref().is_some_and(|p| p.design == app.session.uid) {
+        return;
+    }
     let Some(prompt) = app.link_folders_prompt.iter().find(|p| p.session == app.session.uid) else { return };
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let detail = tr!("linked_files.other_folders_detail");

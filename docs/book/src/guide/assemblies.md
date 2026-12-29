@@ -770,8 +770,9 @@ another folder, SolidCraft asks once, naming the folders: **Load** reads those p
 remembers the folders, so designs that link files from them load them as they open from then
 on; **Not now** leaves them out of date, and **Update Links** reads them whenever you choose.
 A linked KiCad board in another folder is asked about too, whether it changed or not: SolidCraft
-doesn't look at it before you allow its folder. **Load** reads the board if it changed; after
-**Not now**, **Update Links** asks again.
+doesn't look at it before you allow its folder. **Load** reads the board if it changed. From then
+on it waits for **Update Links**, as every board does. After **Not now**, **Update Links** asks
+again.
 An assembly saved without the bodies of its linked parts follows the same rule: parts in another
 folder have no bodies until you answer **Load**. So does one you recover after a crash, for the
 parts it had not read when it was autosaved. A script or agent that opens it with `doc.open`
