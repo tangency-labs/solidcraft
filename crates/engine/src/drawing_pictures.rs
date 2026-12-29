@@ -30,7 +30,8 @@ fn on_sheet(d: &Drawing, sheet: u64) -> impl Iterator<Item = &SheetImage> {
     d.sheet_images.iter().map(|place| &**place).filter(move |place| place.sheet == sheet)
 }
 
-fn rect(place: &SheetImage) -> Aabb2 {
+/// The placement's rectangle on paper, shared by picking, calibration and export.
+pub fn rect(place: &SheetImage) -> Aabb2 {
     let [x0, y0, x1, y1] = place.rect_mm;
     Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) }
 }

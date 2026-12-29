@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.drawing.image.calibrate": "Calibrate Image",
+    "ui.drawing_image_tool.anchor": "Pick the point on the image to keep fixed.",
+    "ui.drawing_image_tool.distance": "Distance on paper (mm)",
+    "ui.drawing_image_tool.second": "Pick a different point on the same image."
+  },
+  "ar": {
+    "cmd.drawing.image.calibrate": "معايرة الصورة",
+    "ui.drawing_image_tool.anchor": "اختر النقطة التي تريد تثبيتها على الصورة.",
+    "ui.drawing_image_tool.distance": "المسافة على الورق (مم)",
+    "ui.drawing_image_tool.second": "اختر نقطة أخرى على الصورة نفسها."
+  },
+  "de": {
+    "cmd.drawing.image.calibrate": "Bild kalibrieren",
+    "ui.drawing_image_tool.anchor": "Wählen Sie den Punkt im Bild, der fest bleiben soll.",
+    "ui.drawing_image_tool.distance": "Abstand auf Papier (mm)",
+    "ui.drawing_image_tool.second": "Wählen Sie einen anderen Punkt im selben Bild."
+  },
+  "he": {
+    "cmd.drawing.image.calibrate": "כיול תמונה",
+    "ui.drawing_image_tool.anchor": "בחרו את הנקודה בתמונה שתישאר קבועה.",
+    "ui.drawing_image_tool.distance": "מרחק על הנייר (מ״מ)",
+    "ui.drawing_image_tool.second": "בחרו נקודה אחרת באותה תמונה."
+  },
+  "ja": {
+    "cmd.drawing.image.calibrate": "画像の縮尺を校正",
+    "ui.drawing_image_tool.anchor": "画像上で固定する点を選択してください。",
+    "ui.drawing_image_tool.distance": "用紙上の距離 (mm)",
+    "ui.drawing_image_tool.second": "同じ画像上でもう1点を選択してください。"
+  },
+  "ko": {
+    "cmd.drawing.image.calibrate": "이미지 축척 보정",
+    "ui.drawing_image_tool.anchor": "이미지에서 고정할 점을 선택하세요.",
+    "ui.drawing_image_tool.distance": "용지 위 거리(mm)",
+    "ui.drawing_image_tool.second": "같은 이미지에서 다른 점을 선택하세요."
+  },
+  "vi": {
+    "cmd.drawing.image.calibrate": "Hiệu chỉnh tỷ lệ ảnh",
+    "ui.drawing_image_tool.anchor": "Chọn điểm cần giữ cố định trên ảnh.",
+    "ui.drawing_image_tool.distance": "Khoảng cách trên giấy (mm)",
+    "ui.drawing_image_tool.second": "Chọn một điểm khác trên cùng ảnh."
+  },
+  "zh": {
+    "cmd.drawing.image.calibrate": "校准图像比例",
+    "ui.drawing_image_tool.anchor": "选择图像上要固定的点。",
+    "ui.drawing_image_tool.distance": "纸上距离 (mm)",
+    "ui.drawing_image_tool.second": "在同一图像上选择另一个点。"
+  }
+}

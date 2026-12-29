@@ -33,6 +33,33 @@ pub struct AddResult {
     pub param_warnings: Vec<String>,
 }
 
+/// What `drawing.image.calibrate` takes. All lengths are on paper, independent of the model scale.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CalibrateParams {
+    /// The placement id returned by `drawing.image.add`.
+    pub image: String,
+    /// The point to keep fixed, in mm from the lower-left corner of the sheet.
+    pub a_mm: [f64; 2],
+    /// A second point on the same image, in the same coordinates.
+    pub b_mm: [f64; 2],
+    /// The distance in mm between the points after scaling.
+    pub distance_mm: f64,
+}
+
+/// What `drawing.image.calibrate` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CalibrateResult {
+    /// The placement whose size was set.
+    pub image: String,
+    /// Its new rectangle in the coordinates of `drawing.image.add`.
+    pub rect_mm: [f64; 4],
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `drawing.title_block.logo` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

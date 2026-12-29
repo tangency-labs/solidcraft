@@ -4230,6 +4230,53 @@ fn insert_image_places_a_chosen_picture_at_its_size_where_clicked() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheet_images.len(), 1, "Finish places nothing");
 }
 
+#[test]
+fn calibrate_image_picks_on_the_sheet_and_only_ok_changes_its_size() {
+    let (mut h, _) = plate_sheet();
+    h.step(&json!({"make_image": "scan.png"})).unwrap();
+    let before = [125.0, 67.0, 205.0, 107.0];
+    let add = json!({"sheet": "Sheet 1", "file": h.dir.join("scan.png"), "rect_mm": before});
+    h.app.run("drawing.image.add", add).unwrap();
+    settle(&mut h);
+    let steps = h.app.session.undo.len();
+    let rect = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().sheet_images[0].rect_mm;
+    let pick = |h: &mut Harness| {
+        h.step(&json!({"click": on_screen(160.0, 90.0), "button": "right"})).unwrap();
+        h.frames(3);
+        crate::context_menu::pick(&mut h.app, tr!("cmd.drawing.image.calibrate")).unwrap();
+        h.frames(4);
+        click_paper(h, 110.0, 77.0); // Off the image.
+        click_paper(h, 145.0, 77.0);
+        click_paper(h, 145.0, 77.0); // Coincident.
+        assert!(crate::scenario::rect_of("drawing:image:distance").is_none());
+        click_paper(h, 169.0, 95.0);
+        h.frames(3);
+        assert!(crate::scenario::rect_of("drawing:image:distance").is_some());
+    };
+    pick(&mut h);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_image(&h.app));
+    assert_eq!((rect(&h), h.app.session.undo.len()), (before, steps));
+    pick(&mut h);
+    let at = crate::scenario::rect_of("drawing:image:distance").unwrap().center();
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.step(&json!({"text": "60,0"})).unwrap();
+    h.frames(3);
+    assert_eq!(rect(&h), before);
+    h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_image(&h.app));
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    // The 24 by 18 diagonal doubles about (145, 77), independently of the plate's 1:2 view.
+    for (got, want) in rect(&h).into_iter().zip([105.0, 57.0, 265.0, 137.0]) {
+        assert!((got - want).abs() < 0.5, "{:?} for {want}", rect(&h));
+    }
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(3);
+    assert_eq!(rect(&h), before);
+}
+
 /// A title block text cell's right-click menu (#19031): Logo... puts the chosen picture in that cell
 /// of that sheet, one undo step, and then offers Remove Logo, which shows the cell's text again.
 #[test]

@@ -56,6 +56,27 @@ pub(crate) fn hint(
     placing(app, ctx, key, command, title, None, |_, body| body.fields(vec![Field::hint(step, solidcraft_ui_text::tr_by_id(step))]))
 }
 
+/// The image editor uses the same card as Insert Image. Only the two picked points
+/// together give the distance field a meaning.
+pub(crate) fn calibrate_image(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    step: Option<&str>,
+    distance: &mut String,
+    valid: bool,
+) -> Option<ui_kit::Action> {
+    let title = tr!("cmd.drawing.image.calibrate");
+    let card = Card { key: "drawing:image", command: "drawing.image.calibrate", title, actions: ToolActions::confirm(valid) };
+    show(app, ctx, card, |_, body| {
+        let key = "drawing:image:distance";
+        let field = match step {
+            Some(hint) => Field::hint("drawing:image:pick", hint),
+            None => Field::text(key, tr!("ui.drawing_image_tool.distance"), distance, "").target(key),
+        };
+        body.fields(vec![field]);
+    })
+}
+
 /// Draws `card` this frame, with `body` filling its fields. The answer: the button pressed (OK,
 /// Apply or Cancel), or none while the card stays open. A placing card (no OK, D08) answers Ok for
 /// its Finish, which keeps the tool's work, and Cancel only for Escape and its close button, which

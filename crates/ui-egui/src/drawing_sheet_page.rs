@@ -956,9 +956,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         crate::drawing_workspace::balloon::on_sheet(app, &painter, at, sheet, point, band, clicked);
     }
     let placing_image = owns_tools && crate::drawing_workspace::placing_image(app);
-    if placing_image && let Some(point) = on_paper {
+    if placing_image {
         let image_painter = painter.with_clip_rect(sheet_rect.intersect(painter.clip_rect()));
-        crate::drawing_workspace::insert_image::on_sheet(app, &image_painter, at, sheet, point, response.clicked());
+        crate::drawing_workspace::insert_image::on_sheet(app, &image_painter, at, sheet, on_paper, response.clicked());
     }
     let placing_centre_mark = owns_tools && crate::drawing_workspace::placing_centre_mark(app);
     if placing_centre_mark && let Some(point) = hover {

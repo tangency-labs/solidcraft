@@ -1402,6 +1402,8 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
+        } else if drawing.sheet_images.by_id(*one).is_some() {
+            v.push(act("ui.drawingCalibrateImage", tr!(app, "cmd.drawing.image.calibrate"), "drawing_image").with(object));
         } else if let Some(balloon) = drawing.balloons.by_id(*one) {
             v.push(act("ui.drawingEdit", "Edit Balloon", "edit").with(object));
             if balloon.tip.is_some() {

@@ -2380,6 +2380,27 @@ fn pdf_pages(bytes: &[u8]) -> Vec<([f64; 4], String)> {
         .collect()
 }
 
+#[test]
+fn a_calibrated_image_keeps_its_paper_distance_in_the_reopened_pdf_export() {
+    let (mut s, sheet, _) = front_and_top();
+    let drawing = s.drawing("test").unwrap().id;
+    let folder = Folder::new("calibrated-image");
+    let file = folder.path("scan.png");
+    std::fs::write(&file, crate::drawing_pictures::tests::red_blue()).unwrap();
+    let add = json!({"sheet": ids::encode(sheet), "file": file, "rect_mm": [10, 20, 30, 30]});
+    let image = run(&mut s, "drawing.image.add", add)["image"].clone();
+    std::fs::remove_file(&file).unwrap();
+    run(&mut s, "drawing.image.calibrate", json!({"image": image, "a_mm": [12, 22], "b_mm": [15, 26], "distance_mm": 10}));
+    let mut opened = reopened(&mut s, drawing, "scan.sc");
+    let bytes = exported(&mut opened, json!({"sheet": ids::encode(sheet), "format": "pdf"}));
+    let pages = pdf_pages(&bytes);
+    let content = &pages[0].1;
+    // The PDF maps millimetres to points once. Twice the original 3-4-5 span leaves
+    // the image 40 by 20 mm and the anchor 4 mm inside its lower-left corner.
+    assert!(content.starts_with(&format!("q {:.9} 0 0 {:.9} 0 0 cm", 72.0 / 25.4, 72.0 / 25.4)));
+    assert!(content.contains("40 0 0 20 8 18 cm\n/Im0 Do"), "{content}");
+}
+
 /// A sheet's PDF, read back: one page, its MediaBox the sheet's paper in points, its lines vector
 /// paths (moves, lines and strokes, no picture), its title block's text filled outlines. The same
 /// bytes twice, by id or by name, and written to a path.
