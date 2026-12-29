@@ -1013,7 +1013,9 @@ stay in the browser's private storage in every browser. Exports such as STEP and
 downloaded.
 
 By default, closing or reloading the tab while a design has unsaved changes shows your browser's
-own "Leave site?" box. To keep your work instead, turn on **Preferences → General → Saving →
+own "Leave site?" box. SolidCraft also keeps one backup of the design you are working on, written
+about a second after you pause (less often for large designs, at most 30 seconds apart), and offers
+it on your next visit. To keep every open design instead, turn on **Preferences → General → Saving →
 Keep unsaved work in this browser**. SolidCraft then keeps a copy of each open design's unsaved
 changes in this browser's private storage, updated about a second after each change and again
 when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
