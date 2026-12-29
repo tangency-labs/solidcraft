@@ -90,6 +90,8 @@ use solidcraft_ui_text::tr;
 const MAX_ITEMS: usize = 2000;
 /// Longest message sent.
 const MAX_PROMPT: usize = 100_000;
+/// Said with each message while the open design keeps notes (`design_notes.record`, #33142).
+const NOTE_THE_REASON: &str = "[This design keeps notes of its changes. If you change it for this message, run design_notes.add once when you are done, with text: what you decided and why, in one or two sentences. What was asked and what changed is recorded without you.]";
 /// Room kept in a message for the files' names and the words around their text.
 const FILE_NAMES_ROOM: usize = 2_000;
 /// How long a request waits for Allow or Deny before it is declined (the agent's MCP server gives
@@ -162,7 +164,7 @@ impl State {
 }
 
 /// Which chips point at things that are no longer in the design (shown struck through), worked out
-/// again when the design or the chips change.
+/// again when the design or the chips change, or a section's cut face they name comes or goes.
 #[derive(Default)]
 pub struct Gone {
     /// The design (its session and address) and the chips' version the flags below are for.
@@ -171,6 +173,9 @@ pub struct Gone {
     pub sent: std::collections::HashMap<usize, Vec<bool>>,
     /// A flag per pill in the box (parallel to [`AgentChat::pills`]): one of its items has gone.
     pub pills: Vec<bool>,
+    /// The chips that name a cut face, which [`crate::cut_face`] looks for in the design as it is,
+    /// each with whether the flags above count it as gone.
+    cuts: Vec<(context::Entry, bool)>,
 }
 
 /// A pick placed in the message being written: its marker `«n: label»` is in the box, this is what
@@ -359,6 +364,12 @@ struct Turn {
     /// name), for the design's notes: changes the user made by hand meanwhile are not the turn's.
     made_features: HashSet<u64>,
     made_params: HashSet<String>,
+    /// The notes the agent wrote in this turn (`design_notes.add`): its reasons, which join the turn's
+    /// own entry when it ends. By id and time: an id is free again once its note is deleted.
+    made_notes: HashSet<(u64, u64)>,
+    /// The notes of this turn's time that others wrote: seen in the design, or in a step of its
+    /// history, before one of the agent's requests. One that Undo or Redo brings back stays theirs.
+    other_notes: HashSet<(u64, u64)>,
     /// When it was sent, and when the agent last said or did something (ms since the epoch).
     began: f64,
     heard: f64,
@@ -375,6 +386,9 @@ struct Undoable {
     /// Which call ([`backend::ChatBackend::tool_call`]).
     call: u64,
     checkpoint: u64,
+    /// One the call took just before, of the same design (Conjure's, around a batch): its way back
+    /// again once `checkpoint` is used up.
+    outer: Option<u64>,
     /// The list that holds the checkpoint (`Session::checkpoint_list`): each open design numbers
     /// its own, and one that takes another's place in a tab keeps them.
     list: u64,
@@ -384,6 +398,8 @@ struct Undoable {
     steps: usize,
     /// Something else changed the design since the checkpoint.
     changed_meanwhile: bool,
+    /// It asked to go back and was refused for that change.
+    refused: bool,
 }
 
 /// What going back to a checkpoint would change: the design and the Form being edited.
@@ -416,6 +432,7 @@ impl Undoable {
         self.changed_meanwhile |= self.is_in(session) && Seen::of(session) != self.seen;
         let expected = json!(self.seen.revision);
         if self.changed_meanwhile || params["params"].get("expected_revision").is_some_and(|own| *own != expected) {
+            self.refused = self.changed_meanwhile;
             return false;
         }
         params["params"]["expected_revision"] = expected;
@@ -450,6 +467,7 @@ pub(crate) fn refuses_going_back(chat: &mut AgentChat, session: &mut solidcraft_
     if req.params["params"]["forget"] != true {
         c.changed_meanwhile |= Seen::of(session) != c.seen;
         if c.changed_meanwhile {
+            c.refused = true;
             return Some(format!("{} the design was changed in the meantime", solidcraft_control::NOT_RUN));
         }
     }
@@ -457,15 +475,24 @@ pub(crate) fn refuses_going_back(chat: &mut AgentChat, session: &mut solidcraft_
 }
 
 /// `req` ran on `session` and answered `reply`: the first checkpoint a call takes is the one it
-/// can go back to. Only one it asked for, by the number it was given.
+/// can go back to. Only one it asked for, by the number it was given. One held right after it, before
+/// any step, is of the same design: the call goes back to that one, and has the first again after it.
 pub(crate) fn checkpoint_taken(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, req: &ControlRequest, reply: &Value) {
     if !gate::takes_checkpoint(&req.method, &req.params) || !is_own_turn(chat, req.chat_turn.as_ref()) {
         return;
     }
     let Some(call) = chat.backend.as_ref().and_then(|b| b.tool_call()) else { return };
     let Some(checkpoint) = reply["result"]["checkpoint"].as_u64().filter(|id| session.checkpoints().any(|held| held == *id)) else { return };
-    let Some(turn) = chat.turn.as_mut().filter(|turn| turn.call.as_ref().is_none_or(|c| c.call != call)) else { return };
-    let new = Undoable { call, checkpoint, list: session.checkpoint_list(), seen: Seen::of(session), steps: 0, changed_meanwhile: false };
+    let (list, seen) = (session.checkpoint_list(), Seen::of(session));
+    let Some(turn) = chat.turn.as_mut() else { return };
+    if let Some(c) = turn.call.as_mut().filter(|c| c.call == call) {
+        let same_design = c.list == list && c.steps == 0 && !c.changed_meanwhile && c.seen == seen;
+        if same_design && c.outer.is_none() && reply["result"]["held"] == true {
+            c.outer = Some(std::mem::replace(&mut c.checkpoint, checkpoint));
+        }
+        return;
+    }
+    let new = Undoable { call, checkpoint, outer: None, list, seen, steps: 0, changed_meanwhile: false, refused: false };
     if let Some(earlier) = turn.call.replace(new) {
         chat.leave_behind(earlier);
     }
@@ -491,22 +518,89 @@ fn after_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, be
     let Some(c) = turn.call.as_mut().filter(|c| c.is_in(session)) else { return };
     let now = Seen::of(session);
     if !session.checkpoints().any(|id| id == c.checkpoint) {
-        // Gone back to, not forgotten: the design changed with it.
-        let undone = c.steps;
-        let told = (chat.stopped || chat.steering) && undone > 0 && c.seen != now;
-        turn.call = None;
-        if told {
-            let text = if undone == 1 {
-                tr!("ui.agent_chat_stopped_undone_one").to_string()
-            } else {
-                tr!("ui.agent_chat_stopped_undone", n = &undone.to_string())
-            };
+        // Gone back to, not forgotten: the design changed with it. Forgotten after a refusal, the
+        // steps stay, which nothing would say later.
+        let (steps, back, kept) = (c.steps, c.seen != now, c.seen == now && c.refused);
+        match c.outer.take().filter(|outer| session.checkpoints().any(|id| id == *outer)) {
+            Some(outer) => {
+                c.checkpoint = outer;
+                c.seen = now;
+                if back || kept {
+                    c.steps = 0;
+                }
+            }
+            None => turn.call = None,
+        }
+        if (chat.stopped || chat.steering) && steps > 0 && (back || kept) {
+            let text = if kept { tr!("ui.agent_chat_stopped_kept_changed").to_string() } else { undone_text(steps) };
             chat.notice(text, false);
         }
     } else if c.call == call && c.seen != now {
         c.steps += 1;
         c.seen = now;
     }
+}
+
+fn undone_text(steps: usize) -> String {
+    if steps == 1 { tr!("ui.agent_chat_stopped_undone_one").to_string() } else { tr!("ui.agent_chat_stopped_undone", n = &steps.to_string()) }
+}
+
+/// The script or batch `chat` is in the middle of, with its message.
+fn running_call(chat: &AgentChat) -> Option<(Undoable, Arc<std::sync::atomic::AtomicBool>)> {
+    let (turn, backend) = (chat.turn.as_ref()?, chat.backend.as_ref()?);
+    let call = turn.call.clone().filter(|c| backend.tool_call() == Some(c.call) || backend.call_left_behind(c.call))?;
+    Some((call, Arc::clone(&turn.active)))
+}
+
+/// New chat stops a script or batch halfway: take its steps back here and now, as nothing answers
+/// the call's own request to go back once its conversation is gone (#39667). Not when anyone else
+/// changed the design since: then the steps stay. The parameters to go back with.
+fn take_back(session: &mut solidcraft_engine::Session, call: &mut Undoable) -> Option<Value> {
+    call.changed_meanwhile |= Seen::of(session) != call.seen;
+    (call.steps > 0 && !call.changed_meanwhile).then(|| json!({"checkpoint": call.checkpoint}))
+}
+
+/// After [`take_back`]: nobody goes back to the call's checkpoints any more, a late request of its
+/// own included. What the new conversation says.
+fn taken_back(session: &mut solidcraft_engine::Session, call: &Undoable, undone: bool) -> Option<String> {
+    for id in std::iter::once(call.checkpoint).chain(call.outer) {
+        session.drop_checkpoint(id);
+    }
+    (call.steps > 0).then(|| {
+        if undone {
+            undone_text(call.steps)
+        } else if call.changed_meanwhile {
+            tr!("ui.agent_chat_stopped_kept_changed").to_string()
+        } else {
+            tr!("ui.agent_chat_stopped_kept").to_string()
+        }
+    })
+}
+
+/// [`take_back`] for the conversation shown, in the design its script works on: that may be
+/// another tab's.
+fn take_back_running_call(app: &mut SolveApp) -> Option<String> {
+    let (mut call, active) = running_call(&app.agent_chat)?;
+    if call.is_in(&app.session) {
+        let undone = take_back(&mut app.session, &mut call)
+            .is_some_and(|params| with_tool_request(app, Some(&active), |app| app.run("edit.restore_checkpoint", params)).is_ok());
+        return taken_back(&mut app.session, &call, undone);
+    }
+    let slot = app.docs.background_mut().find(|slot| call.is_in(&slot.session))?;
+    let (text, form_restored) = take_back_running_call_on(&mut app.agent_chat, &mut slot.session);
+    if form_restored {
+        slot.clear_forms();
+    }
+    text
+}
+
+/// [`take_back_running_call`] on a design that isn't shown; also whether its Form was put back.
+fn take_back_running_call_on(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) -> (Option<String>, bool) {
+    let Some((mut call, active)) = running_call(chat).filter(|(call, _)| call.is_in(session)) else { return (None, false) };
+    let back = take_back(session, &mut call)
+        .and_then(|params| with_tool_request_on(chat, session, Some(&active), |session| session.execute("edit.restore_checkpoint", &params)).ok());
+    let form_restored = back.as_ref().is_some_and(|reply| reply["form_restored"] == true);
+    (taken_back(session, &call, back.is_some()), form_restored)
 }
 
 /// A message on its way to the agent: the prompt (quotes written out, the selection after the
@@ -2003,13 +2097,10 @@ pub(crate) fn find_cli() -> Option<std::path::PathBuf> {
         .or_else(|| discover::find_in("solidcraft-cli", &discover::search_dirs()))
 }
 
-/// The agent's working folder: an empty folder of SolidCraft's own, so an agent's own file tools
-/// (where it has them) see nothing of the user's. Unit tests have one in the temporary folder.
+/// The agent's working folder ([`solidcraft_engine::recovery::assistant_dir`]), made when it isn't there.
+/// Unit tests have one in the temporary folder.
 fn working_dir() -> std::path::PathBuf {
-    let d = solidcraft_engine::recovery::data_dir()
-        .filter(|_| !cfg!(test))
-        .map(|d| d.join("agent-chat").join("work"))
-        .unwrap_or_else(|| std::env::temp_dir().join("solidcraft-agent-chat"));
+    let d = if cfg!(test) { std::env::temp_dir().join("solidcraft-agent-chat") } else { solidcraft_engine::recovery::assistant_dir() };
     #[cfg(not(target_arch = "wasm32"))]
     let _ = std::fs::create_dir_all(&d);
     d
@@ -2468,12 +2559,15 @@ pub(crate) fn with_tool_request_on<T>(
     run: impl FnOnce(&mut solidcraft_engine::Session) -> T,
 ) -> T {
     let own = is_own_turn(chat, active);
-    let before =
-        chat.turn.as_ref().filter(|_| own).map(|t| (session.doc.clone(), session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
+    let before = chat
+        .turn
+        .as_ref()
+        .filter(|_| own)
+        .map(|t| (session.doc.clone(), session.document_id.clone(), t.start.clone(), t.start_undo.clone(), notes_since(session, t.began)));
     let step = if own { before_step(chat, session) } else { None };
     let result = run(session);
     after_step(chat, session, step);
-    if let Some((doc, document, start, start_undo)) = before
+    if let Some((doc, document, start, start_undo, notes)) = before
         && let Some(turn) = chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
     {
@@ -2481,11 +2575,11 @@ pub(crate) fn with_tool_request_on<T>(
             turn.start = start;
             turn.start_undo = start_undo;
         } else if document == session.document_id {
-            record_feature_changes(turn, &document, &doc, &session.doc);
+            record_feature_changes(turn, &document, &doc, &session.doc, &notes);
         } else if !turn.start.same(&start)
             && let Some(new_start) = turn.start.get::<solidcraft_engine::doc::Document>()
         {
-            record_feature_changes(turn, &session.document_id, &new_start, &session.doc);
+            record_feature_changes(turn, &session.document_id, &new_start, &session.doc, &[]);
         }
     }
     result
@@ -2526,12 +2620,10 @@ pub(crate) fn with_tool_request<T>(
     let any_turn = active.filter(|active| turn_belongs_to_any_chat(app, active)).cloned();
     // A batch may replace the design and then roll back to its checkpoint. Keep the turn's
     // original undo boundary when that happens, including edits made before the batch.
-    let before = app
-        .agent_chat
-        .turn
-        .as_ref()
-        .filter(|_| own)
-        .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone(), t.target_tab));
+    let before = app.agent_chat.turn.as_ref().filter(|_| own).map(|t| {
+        let notes = notes_since(&app.session, t.began);
+        (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone(), t.target_tab, notes)
+    });
     let previous_turn = std::mem::replace(&mut app.agent_chat.active_tool_turn, any_turn);
     let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
     let step = if own { before_step(&mut app.agent_chat, &mut app.session) } else { None };
@@ -2539,7 +2631,7 @@ pub(crate) fn with_tool_request<T>(
     after_step(&mut app.agent_chat, &mut app.session, step);
     app.agent_chat.following_document = previous;
     app.agent_chat.active_tool_turn = previous_turn;
-    if let Some((doc, document, start, start_undo, target_tab)) = before
+    if let Some((doc, document, start, start_undo, target_tab, notes)) = before
         && let Some(turn) = app.agent_chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
     {
@@ -2549,13 +2641,13 @@ pub(crate) fn with_tool_request<T>(
                 turn.start_undo = start_undo;
             }
         } else if document == app.session.document_id {
-            record_feature_changes(turn, &document, &doc, &app.session.doc);
+            record_feature_changes(turn, &document, &doc, &app.session.doc, &notes);
         } else if !turn.start.same(&start)
             && let Some(new_start) = turn.start.get::<solidcraft_engine::doc::Document>()
         {
             // A batch can start a new design and make edits in it. The new design's
             // initial features came from the file, so compare only the steps since it opened.
-            record_feature_changes(turn, &app.session.document_id, &new_start, &app.session.doc);
+            record_feature_changes(turn, &app.session.document_id, &new_start, &app.session.doc, &[]);
         }
     }
     result
@@ -3008,7 +3100,8 @@ fn switched_design_note(prev_name: &str, now_name: &str, now_path: Option<&str>)
 /// chips changed since last time.
 pub fn refresh_gone(app: &mut SolveApp) {
     let key = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
-    if app.agent_chat.gone.key == Some(key) {
+    let gone = &app.agent_chat.gone;
+    if gone.key == Some(key) && gone.cuts.iter().all(|(e, gone)| context::cut_is_gone(&app.session, e) == *gone) {
         return;
     }
     let mut names = context::NameCache::new();
@@ -3021,7 +3114,17 @@ pub fn refresh_gone(app: &mut SolveApp) {
         }
     }
     let pills = app.agent_chat.pills.iter().map(|p| p.context.items.iter().any(|e| context::is_gone(&app.session, e, &mut names))).collect();
-    app.agent_chat.gone = Gone { key: Some(key), sent, pills };
+    let messages = app.agent_chat.items.iter().filter_map(|item| if let Item::User { context, .. } = item { Some(context) } else { None });
+    let entries = messages.chain(app.agent_chat.pills.iter().map(|p| &p.context)).flat_map(|c| &c.items);
+    let cuts = entries.filter(|e| e.sels.first().is_some_and(|x| x.cut().is_some()));
+    let cuts = cuts.map(|e| (e.clone(), context::cut_is_gone(&app.session, e))).collect();
+    app.agent_chat.gone = Gone { key: Some(key), sent, pills, cuts };
+}
+
+/// What the open chat's chips name of a section's cut, as far as it is not known to be gone.
+pub(crate) fn chip_cuts(app: &SolveApp) -> impl Iterator<Item = &solidcraft_engine::Sel> {
+    let cuts = if app.agent_chat.open { &app.agent_chat.gone.cuts[..] } else { &[] };
+    cuts.iter().filter(|(_, gone)| !gone).filter_map(|(e, _)| e.sels.first())
 }
 
 /// What the chip under the pointer stands for, to light up in the model.
@@ -3086,6 +3189,7 @@ pub(crate) fn lit<'a>(
         // (an entry without persistent names lights its selection as it was picked). `Sel` holds
         // floats, so its text stands in for it.
         (&e.label, &e.detail, e.group, &e.names, format!("{:?}", e.sels)).hash(&mut hasher);
+        context::cut_is_gone(session, e).hash(&mut hasher);
     }
     let key = hasher.finish();
     if let Some((cached, sels)) = cache.as_ref()
@@ -3520,8 +3624,8 @@ pub fn continue_task(app: &mut SolveApp) {
     start_turn_with(app, text, image, at, files, Some(request), Some(CONTINUE_NOTE));
 }
 /// New chat: stop what runs (as Stop does), clear the conversation and the queue, and start a
-/// fresh session with the selected agent; the agent and its mode stay, the design's undo
-/// history is untouched.
+/// fresh session with the selected agent; the agent and its mode stay. A script or batch it stops
+/// halfway is undone; the design's undo history is otherwise untouched.
 pub fn new_chat(app: &mut SolveApp) {
     let background_target = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab());
     let running = app.agent_chat.state() == State::Busy;
@@ -3529,12 +3633,15 @@ pub fn new_chat(app: &mut SolveApp) {
         cancel(app);
     }
     decline_all(app, "the chat was cleared");
-    end_turn(app);
     app.chat_jobs.cancel_all();
     if app.preferences.agent_shared_session {
         for slot in app.docs.background_mut() {
             slot.jobs.chat_jobs.cancel_all();
         }
+    }
+    let taken_back = take_back_running_call(app);
+    end_turn(app);
+    if app.preferences.agent_shared_session {
         crate::documents::release_idle_background_forms(app);
     } else if let Some(tab) = background_target {
         crate::documents::release_background_forms_for_tab(app, tab);
@@ -3603,6 +3710,9 @@ pub fn new_chat(app: &mut SolveApp) {
         }
     }
     chat.clear_config();
+    if let Some(text) = taken_back {
+        chat.notice(text, false);
+    }
 }
 
 /// Add the folders an Assistant request may use to its `allow_paths`: the chat's own working
@@ -3757,7 +3867,9 @@ fn start_turn_with_on(
     } else {
         chat.seen.as_ref().and_then(Revision::get::<solidcraft_engine::doc::Document>).and_then(|seen| changed_note(&seen, &session.doc))
     };
-    let notes: Vec<&str> = note.into_iter().chain(changed.as_deref()).collect();
+    // With the design's notes on, the agent is asked for its reason; its changes are listed anyway.
+    let reason = session.doc.design_notes.record.then_some(NOTE_THE_REASON);
+    let notes: Vec<&str> = note.into_iter().chain(changed.as_deref()).chain(reason).collect();
     let lead = if notes.is_empty() { text.clone() } else { format!("{}\n\n{text}", notes.join("\n")) };
     // The whole message stays within the cap: the files' text gets what the words and the lines
     // naming files by their path leave.
@@ -3804,6 +3916,8 @@ fn start_turn_with_on(
         made_features: HashSet::new(),
         call: None,
         made_params: HashSet::new(),
+        made_notes: HashSet::new(),
+        other_notes: HashSet::new(),
         began: now,
         heard: now,
         current_stage: None,
@@ -4384,6 +4498,10 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
 /// from the turn's start to now, by id, of what the agent's own requests changed (an edit the user
 /// made by hand meanwhile is left out unless the agent changed the same thing).
 ///
+/// What the agent wrote with `design_notes.add` during the turn is the entry's reason: the two are
+/// one entry. With the notes off, an agent the user asked for a note still leaves it, with its name
+/// and without the request and the changes, which only the switch records.
+///
 /// The entry is added after the turn's steps, with no step of its own. When they were merged into
 /// one, that step's design is the one from before the turn, so undoing it takes the entry away too.
 /// When they were not (the turn changed the model and a drawing, whose steps undo in their own
@@ -4392,15 +4510,23 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
 /// changes. An entry never stays to describe model changes that were undone.
 fn record_design_note(agent: &str, session: &mut solidcraft_engine::Session, turn: &Turn) {
     use solidcraft_engine::doc::design_notes::DesignNote;
-    if !session.doc.design_notes.record || (turn.made_features.is_empty() && turn.made_params.is_empty()) {
+    let record = session.doc.design_notes.record;
+    let changed = record && !(turn.made_features.is_empty() && turn.made_params.is_empty());
+    // (a note the agent wrote and deleted again, or the user deleted meanwhile, stays deleted)
+    let wrote: HashSet<u64> = session.doc.design_notes.entries.iter().filter(|e| turn.made_notes.contains(&(e.id, e.at))).map(|e| e.id).collect();
+    if !changed && wrote.is_empty() {
         return;
     }
-    let Some(before) = turn.start.get::<solidcraft_engine::doc::Document>() else { return };
-    let changes = DesignNote::changes(&before, &session.doc).only(&turn.made_features, &turn.made_params);
-    let at = crate::now_ms().max(0.0) as u64;
-    let note = DesignNote { at, agent: agent.to_owned(), request: turn.request.clone(), ..changes };
-    if let Some(note) = note.within_caps() {
-        session.doc_mut().design_notes.push(note);
+    let mut note = DesignNote::default();
+    if record {
+        let Some(before) = turn.start.get::<solidcraft_engine::doc::Document>() else { return };
+        note = DesignNote::changes(&before, &session.doc).only(&turn.made_features, &turn.made_params);
+        note.request = turn.request.clone();
+    }
+    note.at = crate::now_ms().max(0.0) as u64;
+    note.agent = agent.to_owned();
+    if !wrote.is_empty() || note.has_changes() {
+        session.doc_mut().design_notes.finish_turn(&wrote, note);
     }
 }
 
@@ -4418,9 +4544,25 @@ pub(crate) fn delete_saved_notes(app: &mut SolveApp) {
     }
 }
 
+/// The design's notes dated `began` (ms) or later, by id and time, as it is and in the steps Undo
+/// and Redo go to: a note the user wrote and deleted since the agent's last request is only there.
+fn notes_since(session: &solidcraft_engine::Session, began: f64) -> Vec<(u64, u64)> {
+    let since = began.max(0.0) as u64;
+    let steps = session.undo.iter().chain(&session.redo).map(|step| &step.doc);
+    let notes = steps.chain([&session.doc]).flat_map(|doc| &doc.design_notes.entries);
+    notes.map(|e| (e.id, e.at)).filter(|note| note.1 >= since).collect()
+}
+
 /// Collect only the features written by this request. Human edits that happened while the
-/// command computed are already part of `before`, taken on the window thread at commit time.
-fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcraft_engine::doc::Document, after: &solidcraft_engine::doc::Document) {
+/// command computed are already part of `before`, taken on the window thread at commit time;
+/// `notes` are those of the design and its history then ([`notes_since`]).
+fn record_feature_changes(
+    turn: &mut Turn,
+    document: &str,
+    before_doc: &solidcraft_engine::doc::Document,
+    after: &solidcraft_engine::doc::Document,
+    notes: &[(u64, u64)],
+) {
     let (recorded_document, features) = &mut turn.feature_changes;
     if recorded_document != document {
         recorded_document.clear();
@@ -4428,6 +4570,8 @@ fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcra
         features.clear();
         turn.made_features.clear();
         turn.made_params.clear();
+        turn.made_notes.clear();
+        turn.other_notes.clear();
     }
     let before: HashMap<_, _> = before_doc.features.iter().map(|feature| (feature.id, feature)).collect();
     let present: HashSet<_> = after.features.iter().map(|feature| feature.id).collect();
@@ -4442,6 +4586,14 @@ fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcra
     turn.made_features.extend(before.keys().filter(|id| !present.contains(*id)));
     let made = solidcraft_engine::doc::design_notes::parameter_changes(before_doc, after);
     turn.made_params.extend(made.into_iter().map(|p| p.name));
+    // The notes it wrote: new ones dated in this turn (in whole milliseconds). One that was there
+    // before a request of the agent's, and that it had not written, is someone else's, also when
+    // Undo brings it back; so is an older one.
+    let had = before_doc.design_notes.entries.iter().map(|e| (e.id, e.at)).chain(notes.iter().copied());
+    turn.other_notes.extend(had.filter(|note| !turn.made_notes.contains(note)));
+    let since = turn.began.max(0.0) as u64;
+    let new = after.design_notes.entries.iter().map(|e| (e.id, e.at)).filter(|note| note.1 >= since && !turn.other_notes.contains(note));
+    turn.made_notes.extend(new);
 }
 
 /// The card's model targets are still present and evaluated at the end of the message.

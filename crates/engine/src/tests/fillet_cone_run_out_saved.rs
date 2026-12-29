@@ -20,7 +20,8 @@ fn other_faces(s: &mut Session) -> (u64, u64) {
 /// height. The top round takes 100.5388152642 and the foot's adds 258.6663748266, so without the
 /// bore, `pi 12.19997² 32`, the part holds 63119.6655760984.
 ///
-/// The design opens as saved, the note says Boss came out differently, and Undo shows the round.
+/// The design opens as saved, then shows the round, the note naming the step that builds now, and Undo
+/// shows it as saved.
 #[test]
 fn a_top_round_beside_a_bore_refused_by_0_69_0_builds_when_opened() {
     let rebuilt = 63_119.665_576_098_4 - PI * 12.19997 * 12.19997 * 32.0;
@@ -30,9 +31,9 @@ fn a_top_round_beside_a_bore_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Boss came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Boss");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }
@@ -198,4 +199,24 @@ fn a_shell_whose_end_wall_holds_a_rounds_first_piece_saved_by_0_70_0_rebuilds() 
     run(&mut s, "edit.undo", json!({}));
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 15992.34085).abs() < 1e-3, "rebuilt: {rebuilt}");
+}
+
+/// solidcraft#40687: a block of 24 x 15 x 18 with an edge rounded 1.5 mm, 1.52 mm at 1.305009 along it,
+/// then closed and hollowed by 1.305 mm. The hollow's end wall stands 0.000009 mm from that corner of the
+/// radius. The merge kept only a sliver of two faces as the hollow, and the part came back solid,
+/// without a message. The hollow is 21.39 x 12.39 x 15.39 mm less its rounded edge, so the part is
+/// 2394.083 mm³, or the shell is refused.
+#[test]
+fn a_shell_with_a_bulge_beside_the_hollows_end_wall_is_not_left_solid() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 24, "width": 15, "height": 18, "corner": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, 7.5, 18]], "radius": 1.5, "type": "variable", "radius2": 1.5, "start": [0, 0, 18], "mid": [[1.305_009 / 15.0, 1.52]], "smooth": false}),
+    );
+    if s.execute("solid.shell", &json!({"body": "Part", "faces": [], "thickness": 1.305})).is_ok() {
+        let got = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - 2394.083).abs() < 1e-2, "{got}");
+    }
 }
