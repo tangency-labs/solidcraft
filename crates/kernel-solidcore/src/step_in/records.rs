@@ -735,6 +735,7 @@ fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, Strin
         face_numbers: None,
         refused: None,
         split_edges: 0,
+        unsewn: None,
     })
 }
 
@@ -777,7 +778,7 @@ fn mesh_part(mesh: &RecordMesh) -> std::result::Result<Part, String> {
     }
     let body = crate::mesh_body(&positions, &mesh.triangles).map_err(|e| e.to_string())?;
     let closed = body.is_closed_mesh();
-    Ok(Part { body, closed, file_faces: 0, face_origin: Vec::new(), face_numbers: None, refused: None, split_edges: 0 })
+    Ok(Part { body, closed, file_faces: 0, face_origin: Vec::new(), face_numbers: None, refused: None, split_edges: 0, unsewn: None })
 }
 
 /// The part of body `k`, a copy of body `j`: `j`'s, which must be an earlier original that

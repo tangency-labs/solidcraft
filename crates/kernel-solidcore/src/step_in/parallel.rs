@@ -61,6 +61,9 @@ pub(super) struct Part {
     pub refused: Option<String>,
     /// SMLib edges the export split because only sheet faces use them more than twice (each once).
     pub split_edges: usize,
+    /// Some of its faces are joined to no other, or left out of it ([`unsewn_part`]), and what
+    /// refused the solid: another shape the file gives of the part comes in before it.
+    pub unsewn: Option<Failure>,
 }
 
 /// A prepared instance.
@@ -104,6 +107,7 @@ fn missing_note(part: &Part, read: &[Note]) -> Option<String> {
 }
 
 /// Why a job made no body: the item could not be read (`read`), or its body not made.
+#[derive(Clone)]
 pub(super) struct Failure {
     pub read: bool,
     pub msg: String,
@@ -378,7 +382,8 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
                     tessellated::read(ex, *item, units.units.len).map_err(|msg| Failure { read: true, msg })?;
                 let body = crate::mesh_body(&positions, &triangles).map_err(|e| Failure { read: true, msg: e.to_string() })?;
                 let closed = body.is_closed_mesh();
-                let mut part = Part { body, closed, file_faces: 0, face_origin: Vec::new(), face_numbers: None, refused: None, split_edges: 0 };
+                let mut part =
+                    Part { body, closed, file_faces: 0, face_origin: Vec::new(), face_numbers: None, refused: None, split_edges: 0, unsewn: None };
                 let read: Vec<Note> = left_out.into_iter().map(|why| Note::LeftOut(format!("left out: {why}"))).collect();
                 if let Some(note) = missing_note(&part, &read) {
                     part.body = part.body.with_import_note(note);
@@ -589,6 +594,7 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>, ah
         face_numbers: None,
         refused: part.refused.clone(),
         split_edges: part.split_edges,
+        unsewn: part.unsewn.clone(),
     };
     Healed::Kept(Box::new(healed), format!("healed SMLib's check failures: {}", summaries.join("; ")), latest_check, current_source)
 }
@@ -769,7 +775,16 @@ fn record_part_with(
     // The file's faces are the record's, however many faces SMLib's body has.
     let file_faces = face_origin.len();
     let face_origin = of_record.iter().map(|f| face_origin.get(*f).copied()).collect::<Option<Vec<u64>>>().ok_or_else(renumbered)?;
-    Ok(Part { body, closed: !sheet, file_faces, face_origin, face_numbers: numbers_as_listed(&of_record, listed), refused: None, split_edges })
+    Ok(Part {
+        body,
+        closed: !sheet,
+        file_faces,
+        face_origin,
+        face_numbers: numbers_as_listed(&of_record, listed),
+        refused: None,
+        split_edges,
+        unsewn: None,
+    })
 }
 
 /// The number each face of a body has when its shells are taken in the order the file lists them
@@ -903,8 +918,10 @@ const MAX_LEFT_OUT_ROUNDS: usize = 8;
 /// 2. Where a refusal names no face of the solid: the faces that read alone, stitched by SMLib
 ///    into one surface body (their edges sewn at ten times their tolerance).
 ///
-/// Where SMLib cannot stitch them either, or there is no face to import, the solid stays refused
-/// with the reason it was: a B-rep SMLib refuses is never kept as a mesh of its faces.
+/// Where SMLib cannot stitch them either, whatever the solid was refused for, the faces no stitch
+/// takes are set aside ([`unsewn_part`]). Where that makes no body, or there is no face to import,
+/// the solid stays refused with the reason it was: a B-rep SMLib refuses is never kept as a mesh of
+/// its faces.
 fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.refused_surfaces").arg("item", format_args!("#{item}"));
     let trims = &solidcraft_smlib::pcurves::SmlibImportTrims;
@@ -991,11 +1008,21 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         let why = why.split_once("first: ").map_or(why, |(_, rest)| rest);
         return Err(Failure { msg: format!("the solid's only face, #{}, cannot be made: {why}", f.face), ..refused });
     }
-    // Where SMLib cannot stitch them either, the solid is refused with the reason it was.
-    let part = stitched_part(&pieces, faces.len(), &refused.msg).map_err(|e| {
-        log::debug!(target: "step", "item #{item}: its faces not stitched ({e})");
-        refused
-    })?;
+    // Where SMLib cannot stitch them either, the faces that keep it from it are set aside.
+    let (part, without) = match stitched_part(&pieces, faces.len(), &refused.msg) {
+        Ok(part) => (part, Vec::new()),
+        Err(e) => {
+            log::debug!(target: "step", "item #{item}: its faces not stitched ({e})");
+            if stopped(&e) {
+                return Err(refused);
+            }
+            unsewn_part(ex, &pieces, faces.len(), &refused).map_err(|e| {
+                log::debug!(target: "step", "item #{item}: its faces not laid beside each other ({e})");
+                refused
+            })?
+        }
+    };
+    notes.extend(without);
     notes.extend(carried_on(&faces, &part.face_origin));
     Ok((part, notes))
 }
@@ -1036,6 +1063,7 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
             face_numbers: None,
             refused: Some(refused.to_string()),
             split_edges: 0,
+            unsewn: None,
         });
     }
     let tol = 10.0 * pieces.iter().map(|(_, b)| b.tolerance()).fold(0.0, f64::max);
@@ -1054,7 +1082,147 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
         .filter(|o| o.len() == body.face_count())
         .ok_or_else(|| KernelError::Failed("a stitched face from no one face".into()))?;
     let closed = !body.is_surface();
-    Ok(Part { body, closed, file_faces, face_origin, face_numbers: None, refused: Some(refused.to_string()), split_edges: 0 })
+    Ok(Part { body, closed, file_faces, face_origin, face_numbers: None, refused: Some(refused.to_string()), split_edges: 0, unsewn: None })
+}
+
+/// Faces named in the reason of a part some of whose faces are joined to no other.
+const MOST_NAMED: usize = 5;
+
+/// The one-face surface bodies `pieces` (each with its file face), which no stitch takes together,
+/// without the faces that give an edge more than two ([`faces_crowding_edges`]: one written twice,
+/// a wall inside the solid). Where the others, stitched, close, and those lie on their edges, they
+/// are the solid, and the notes name each face left out. Else all the faces are one surface
+/// body: those stitched, in one or as [`sewn_apart`] can, and beside them each other one as a sheet
+/// of its own. An error where that is more shells than a file of the body may have
+/// ([`brep::MAX_SHELLS`]), or the read was stopped.
+/// `refused` is why the solid was, given on with the faces joined to no other.
+///
+/// Edges are told apart by their entities: a second copy of a face on edges of its own crowds none.
+/// Of two faces that close one opening (a pocket's rim with a lid on it), the file does not say
+/// which is the outline: the one set aside is named.
+///
+/// [`faces_crowding_edges`]: solidcore_step::topology::faces_crowding_edges
+/// [`brep::MAX_SHELLS`]: solidcore_record::brep::MAX_SHELLS
+fn unsewn_part(ex: &Exchange, pieces: &[(u64, Body)], file_faces: usize, refused: &Failure) -> crate::Result<(Part, Vec<Note>)> {
+    let held: Vec<u64> = pieces.iter().map(|(face, _)| *face).collect();
+    let crowding = solidcore_step::topology::faces_crowding_edges(ex, &held);
+    let rest: Vec<(u64, Body)> = pieces.iter().filter(|(face, _)| !crowding.contains(face)).cloned().collect();
+    let sewn = if rest.len() > 1 && rest.len() < pieces.len() {
+        match stitched_part(&rest, file_faces, &refused.msg) {
+            Ok(part) => Some(part),
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let joined: std::collections::HashSet<u64> = sewn.iter().flat_map(|part| part.face_origin.iter().copied()).collect();
+    let alone: Vec<&(u64, Body)> = pieces.iter().filter(|(face, _)| !joined.contains(face)).collect();
+    let out: Vec<u64> = alone.iter().map(|(face, _)| *face).collect();
+    let lie_on_it = |solid: &Part| solidcore_step::topology::faces_lie_on_edges_of(ex, &out, &solid.face_origin);
+    let sewn = match sewn {
+        Some(solid) if solid.closed && lie_on_it(&solid) => {
+            let out = |(face, _): &&(u64, Body)| {
+                Note::LeftOut(format!("left out: face #{face}: the solid's other faces close without it; its shape may differ from the file's"))
+            };
+            // A solid, not surfaces: only the notes say what it is without.
+            return Ok((Part { refused: None, unsewn: Some(refused.clone()), ..solid }, alone.iter().map(out).collect()));
+        }
+        Some(part) => vec![(part.face_origin, part.body)],
+        None => {
+            let bodies: std::collections::HashMap<u64, &Body> = pieces.iter().map(|(face, body)| (*face, body)).collect();
+            sewn_apart(ex, &held, &crowding, |faces| {
+                let some: Vec<(u64, Body)> = faces.iter().filter_map(|face| Some((*face, (*bodies.get(face)?).clone()))).collect();
+                match stitched_part(&some, file_faces, &refused.msg) {
+                    Ok(part) => Ok(Some((part.face_origin, part.body))),
+                    Err(e) if stopped(&e) => Err(e),
+                    Err(_) => Ok(None),
+                }
+            })?
+        }
+    };
+    let joined: std::collections::HashSet<u64> = sewn.iter().flat_map(|(faces, _)| faces.iter().copied()).collect();
+    let alone: Vec<&(u64, Body)> = pieces.iter().filter(|(face, _)| !joined.contains(face)).collect();
+    let loose: Vec<u64> = alone.iter().map(|(face, _)| *face).collect();
+    let why = why_in_pieces(&refused.msg, &loose, pieces.len(), sewn.len());
+    let groups: Vec<(Vec<u64>, Body)> = sewn.into_iter().chain(alone.into_iter().map(|(face, body)| (vec![*face], body.clone()))).collect();
+    // Each group is a shell at least: too many are refused before they are put together.
+    few_sheets(groups.len())?;
+    let (body, from) = crate::surfaces::sheets_beside(&groups.iter().map(|(_, body)| body).collect::<Vec<_>>())?;
+    few_sheets(body.record().shells.len())?;
+    let face_origin = from
+        .iter()
+        .map(|&(group, face)| groups.get(group).and_then(|(faces, _)| faces.get(face)).copied())
+        .collect::<Option<Vec<u64>>>()
+        .ok_or_else(|| KernelError::Failed("a face from no piece".into()))?;
+    let unsewn = Some(refused.clone());
+    Ok((Part { body, closed: false, file_faces, face_origin, face_numbers: None, refused: Some(why), split_edges: 0, unsewn }, Vec::new()))
+}
+
+/// What can be sewn of the faces `held` of a shell where all of them without `aside` cannot be in
+/// one: each piece that hangs together by its edges for itself, and one that cannot be sewn either
+/// once more without the faces on the shell's crowded edges. So a spot with too many faces on an
+/// edge leaves only those round it loose. A piece that is bad elsewhere stays loose as a whole, and
+/// faces on edges of their own hang together with none.
+///
+/// `sew` gives the faces it has sewn, and their body; `None` where it cannot. Gives each piece sewn,
+/// none of one face. An error, before any is sewn, where there will be too many sheets.
+pub(super) fn sewn_apart<T>(
+    ex: &Exchange,
+    held: &[u64],
+    aside: &std::collections::HashSet<u64>,
+    mut sew: impl FnMut(&[u64]) -> crate::Result<Option<(Vec<u64>, T)>>,
+) -> crate::Result<Vec<(Vec<u64>, T)>> {
+    use solidcore_step::topology::{faces_on_crowded_edges, pieces_by_edges};
+    let crowded = faces_on_crowded_edges(ex, held);
+    let without =
+        |faces: &[u64], out: &std::collections::HashSet<u64>| faces.iter().copied().filter(|face| !out.contains(face)).collect::<Vec<u64>>();
+    let rest = without(held, aside);
+    let mut todo: Vec<Vec<u64>> = pieces_by_edges(ex, &rest);
+    // Each piece is one sheet at least, and each face set aside is one.
+    few_sheets(held.len() - rest.len() + todo.len())?;
+    let mut sewn = Vec::new();
+    while let Some(piece) = todo.pop() {
+        if piece.len() < 2 {
+            continue;
+        }
+        // All of them in one were tried.
+        if piece.len() < rest.len()
+            && let Some(part) = sew(&piece)?
+        {
+            sewn.push(part);
+            continue;
+        }
+        let clear = without(&piece, &crowded);
+        if clear.len() < piece.len() {
+            todo.extend(pieces_by_edges(ex, &clear));
+        }
+    }
+    sewn.reverse();
+    Ok(sewn)
+}
+
+/// An error where a surface body would have more shells than a file of it may
+/// ([`solidcore_record::brep::MAX_SHELLS`]).
+fn few_sheets(shells: usize) -> crate::Result<()> {
+    if shells <= solidcore_record::brep::MAX_SHELLS { Ok(()) } else { Err(KernelError::Failed(format!("{shells} sheets beside each other"))) }
+}
+
+/// Why a solid came in as surfaces: what refused it, and how many of its `all` faces are `loose`,
+/// or, where none is, that it is in `sewn` pieces.
+pub(super) fn why_in_pieces(refused: &str, loose: &[u64], all: usize, sewn: usize) -> String {
+    if loose.is_empty() {
+        return format!("{refused}; its faces are sewn in {sewn} pieces joined to no other");
+    }
+    let named: Vec<String> = loose.iter().take(MOST_NAMED).map(|face| format!("#{face}")).collect();
+    let more = if loose.len() > MOST_NAMED { ", ..." } else { "" };
+    format!("{refused}; faces joined to no other: {} of {all} ({}{more})", loose.len(), named.join(", "))
+}
+
+/// Whether the read was stopped, by the stitch's error `e` or its token: a stitch that did not end
+/// says nothing of the faces.
+fn stopped(e: &KernelError) -> bool {
+    matches!(e, KernelError::Stopped(_)) || solidcore_ops::cancel::is_cancelled()
 }
 
 /// Distinct parts each thread weighing an assembly's parts on its first fill is given at least.

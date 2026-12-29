@@ -2264,6 +2264,22 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
     Ok((c, offsets, tol))
 }
 
+/// `bodies` beside each other in one surface body, none sewn to another, and for each of its faces
+/// the body it comes from and its number there. A closed one holds nothing inside in it.
+/// ([`crate::join_apart`] is for solids: it keeps only what bounds material.)
+pub(crate) fn sheets_beside(bodies: &[&Body]) -> Result<(Body, Vec<(usize, usize)>)> {
+    for b in bodies {
+        b.require_brep("sheets beside each other")?;
+    }
+    let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
+    let (parts, offsets) = Parts::joined(&records)?;
+    let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
+    let c = parts.canonical()?;
+    let from = c.faces.iter().map(|part| owner(&offsets, *part, 0)).collect::<Option<Vec<_>>>();
+    let from = from.ok_or_else(|| invalid("a face from no body"))?;
+    Ok((kept_a_surface(c.body()?)?, from))
+}
+
 fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
     let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
     // Each face of the joined record by its body's rank.
