@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 23`: a new note takes `1 << 24` or above.
+/// Changes under way have taken numbers up to `1 << 25`: a new note takes `1 << 26` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -280,11 +280,14 @@ enum Note {
     /// A line of two faces beside an edge both bodies share was kept
     /// ([`ContactReadings::without_lines_beside`]).
     LineBeside = 1 << 24,
+    /// The section of a wall turned off level was taken as the wall's own curve
+    /// ([`ContactReadings::tracing_turned_walls`]).
+    WallsOwnCurve = 1 << 25,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -310,6 +313,7 @@ impl Note {
         Self::AlongInPart,
         Self::ThinStrip,
         Self::LineBeside,
+        Self::WallsOwnCurve,
     ];
 }
 
@@ -429,11 +433,12 @@ pub enum CornerEnds {
 }
 
 /// The [`ContactReading`], [`NodeEnds`], [`PoleReadings`], [`HookTurns`] and [`CornerEnds`] an
-/// operation's intersections use, and what was in doubt: which readings
-/// [`ContactReading::Measured`] and [`CornerEnds::Measured`] gave, whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced, and whether the two [`HookTurns`]
-/// differed. A clone notes into the same record, so what an operation's worker threads read is
-/// known to the caller that made it.
+/// operation's intersections use, whether a dip of a curve through a plane that is as thin as the
+/// tolerance is two crossings or one contact ([`ContactReadings::taking_thin_dips`]), and what was
+/// in doubt: which readings [`ContactReading::Measured`] and [`CornerEnds::Measured`] gave, whether
+/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, whether the two
+/// [`HookTurns`] differed, and whether there was such a dip. A clone notes into the same record, so
+/// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 #[allow(clippy::struct_excessive_bools)] // independent readings, not exclusive states
 pub struct ContactReadings {
@@ -442,11 +447,17 @@ pub struct ContactReadings {
     short_lines: bool,
     node_ends: NodeEnds,
     poles: PoleReadings,
+    thin_dips: bool,
     hook_turns: HookTurns,
     given: Arc<AtomicU32>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Where a blend's stations take a spline face's derivatives from the differences of its
+    /// control points ([`DifferencedSpans`]); `None` where no blend has said so.
+    differenced: Option<DifferencedSpans>,
+    /// Whether one of them was on a sliver span.
+    on_sliver: Arc<AtomicBool>,
     /// Whether an offset keeps its edges whole where two faces touch
     /// ([`Self::keeping_edges_whole`]).
     edges_whole: bool,
@@ -466,8 +477,11 @@ pub struct ContactReadings {
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
     grazes: Grazes,
+    meetings: Meetings,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
+    /// ([`Self::tracing_turned_walls`])
+    traces_turned_walls: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -517,6 +531,47 @@ impl Grazes {
     #[must_use]
     pub fn kept_apart(&self) -> bool {
         self.kept_apart.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether the march along a crossing curve goes on over a point where another branch of the
+/// crossing meets its own (not upstream, tangency-labs/solidcraft#41868), or takes that point, as it
+/// does by default, for a step onto the branch beside it and comes to it in ever smaller steps
+/// (`TangentTracer::march`). Either can be the way that builds: the many points of the small steps
+/// can bend the curve, and some shells close only with them. So a shell that is refused after some
+/// march turned aside so is made again with the marches going on. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+pub struct Meetings {
+    stepped_over: bool,
+    turned_aside: Arc<AtomicBool>,
+}
+
+impl Meetings {
+    /// The march goes on over such a point.
+    #[must_use]
+    pub fn stepped_over() -> Self {
+        Self {
+            stepped_over: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::stepped_over`].
+    #[must_use]
+    pub const fn are_stepped_over(&self) -> bool {
+        self.stepped_over
+    }
+
+    /// Notes that a march turned aside at such a point.
+    pub fn note_turned_aside(&self) {
+        self.turned_aside.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a march turned aside at such a point.
+    #[must_use]
+    pub fn turned_aside(&self) -> bool {
+        self.turned_aside.load(Ordering::Relaxed)
     }
 }
 
@@ -809,6 +864,19 @@ impl ContactReadings {
         &self.grazes
     }
 
+    /// These readings, with the marches over points where two branches meet as `meetings` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_meetings(self, meetings: Meetings) -> Self {
+        Self { meetings, ..self }
+    }
+
+    /// How the marches take points where two branches meet.
+    #[must_use]
+    pub const fn meetings(&self) -> &Meetings {
+        &self.meetings
+    }
+
     /// What these do with the crossings a curve's solve left out.
     #[must_use]
     pub const fn crossings(&self) -> &AddedCrossings {
@@ -902,6 +970,35 @@ impl ContactReadings {
     /// Whether `note` was kept.
     fn has(&self, note: Note) -> bool {
         self.given.load(Ordering::Relaxed) & note as u32 != 0
+    }
+
+    /// These readings, with a curve's dip through a plane read as two crossings also where it is
+    /// past the tolerance only over part of the way between them (not upstream,
+    /// tangency-labs/solidcraft#31834), and none given yet. Without this such a dip is one contact.
+    #[must_use]
+    pub fn taking_thin_dips(self) -> Self {
+        Self {
+            thin_dips: true,
+            given: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether a thin dip is two crossings ([`Self::taking_thin_dips`]).
+    pub(crate) const fn takes_thin_dips(&self) -> bool {
+        self.thin_dips
+    }
+
+    /// Notes that a curve had a thin dip ([`Self::taking_thin_dips`]).
+    pub(crate) fn note_thin_dip(&self) {
+        self.keep(Note::ThinDip);
+    }
+
+    /// Whether some curve had a thin dip, so an operation that failed with these may succeed with
+    /// [`Self::taking_thin_dips`].
+    #[must_use]
+    pub fn had_thin_dip(&self) -> bool {
+        self.has(Note::ThinDip)
     }
 
     /// How contacts are read.
@@ -1193,6 +1290,37 @@ impl ContactReadings {
     }
 }
 
+/// Whether the section of a spline wall turned off level, whose net is one curve and its translates
+/// but for rounding, is traced as any other or taken as the wall's own curve (not upstream,
+/// tangency-labs/solidcraft#41915), and whether one was so taken. Where another face runs along the
+/// wall, which of the two an operation comes out with hangs on the rounding.
+impl ContactReadings {
+    /// These readings with such a section traced. They note into the same record.
+    #[must_use]
+    pub fn tracing_turned_walls(&self) -> Self {
+        Self {
+            traces_turned_walls: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a section is traced ([`Self::tracing_turned_walls`]).
+    pub(crate) const fn traces_turned_walls(&self) -> bool {
+        self.traces_turned_walls
+    }
+
+    /// Notes that such a section was taken as the wall's own curve.
+    pub(crate) fn note_walls_own_curve(&self) {
+        self.keep(Note::WallsOwnCurve);
+    }
+
+    /// Whether one was, so an operation that failed may succeed with it traced.
+    #[must_use]
+    pub fn took_a_walls_own_curve(&self) -> bool {
+        self.has(Note::WallsOwnCurve)
+    }
+}
+
 /// Whether a flat face and a cylinder's face that run together along a narrow strip coincide (not
 /// upstream, tangency-labs/solidcraft#41541), and whether some pair was in doubt.
 impl ContactReadings {
@@ -1230,6 +1358,58 @@ impl ContactReadings {
     #[must_use]
     pub fn along_in_part(&self) -> bool {
         self.has(Note::AlongInPart)
+    }
+}
+
+/// On which knot spans a blend's stations take a spline face's derivatives from the differences
+/// of its control points, and not from the basis functions' derivatives (not upstream,
+/// tangency-labs/solidcraft#40024). The two differ in their last digits, and some blends build
+/// only with the one or the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DifferencedSpans {
+    /// On a sliver span alone, where the basis functions' derivatives lose the difference of
+    /// nearly equal control points.
+    #[default]
+    Slivers,
+    /// On every span.
+    Every,
+    /// On none.
+    None,
+}
+
+impl ContactReadings {
+    /// These readings with those derivatives from differences on the spans `spans`, noting into a
+    /// record of their own whether a station was on a sliver span ([`Self::met_sliver`]).
+    #[must_use]
+    pub fn differencing(&self, spans: DifferencedSpans) -> Self {
+        Self {
+            differenced: Some(spans),
+            on_sliver: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The spans those derivatives are from differences on.
+    #[must_use]
+    pub fn differenced(&self) -> DifferencedSpans {
+        self.differenced.unwrap_or_default()
+    }
+
+    /// Whether these are from [`Self::differencing`]: a blend tried so, or one it is made of.
+    #[must_use]
+    pub const fn says_differenced(&self) -> bool {
+        self.differenced.is_some()
+    }
+
+    /// Notes that a station was on a sliver span.
+    pub fn note_sliver(&self) {
+        self.on_sliver.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a station was on a sliver span.
+    #[must_use]
+    pub fn met_sliver(&self) -> bool {
+        self.on_sliver.load(Ordering::Relaxed)
     }
 }
 
@@ -1847,6 +2027,7 @@ pub struct WorkCounters {
     heal_candidate_snapshots: Cell<u64>,
     heal_undo_records: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
+    trim_pole_cut_plans: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
     cap_enclosure_collapsed: Cell<u64>,
     cap_enclosure_proved_crossing: Cell<u64>,
@@ -2726,6 +2907,14 @@ impl WorkCounters {
         self.heal_candidate_checks.get()
     }
 
+    /// UV trims the partial-coincidence heal went to plan a cut of degenerate spans for. The
+    /// plan of a trim of a single span ends at once; one that finds a span to cut costs its
+    /// certified bounds. Not the fork's.
+    #[must_use]
+    pub fn trim_pole_cut_plans(&self) -> u64 {
+        self.trim_pole_cut_plans.get()
+    }
+
     /// Lines intersected with a face to tell which side of a shell is its inside
     /// ([`is_inner_shell`](crate::topology::topology_traverser::is_inner_shell),
     /// SolidCraft#36481). Not the fork's.
@@ -2864,6 +3053,7 @@ impl WorkCounters {
         self.heal_candidate_snapshots.set(0);
         self.heal_undo_records.set(0);
         self.heal_candidate_checks.set(0);
+        self.trim_pole_cut_plans.set(0);
         self.inner_shell_ray_solves.set(0);
         self.cap_enclosure_collapsed.set(0);
         self.cap_enclosure_proved_crossing.set(0);
@@ -3326,6 +3516,12 @@ impl WorkCounters {
             .set(self.heal_candidate_checks.get().saturating_add(1));
     }
 
+    /// Counts one plan to cut degenerate spans out of a UV trim.
+    pub(crate) fn add_trim_pole_cut_plan(&self) {
+        self.trim_pole_cut_plans
+            .set(self.trim_pole_cut_plans.get().saturating_add(1));
+    }
+
     /// Counts one line intersected with a face to tell which side of a shell is its inside.
     pub(crate) fn add_inner_shell_ray_solve(&self) {
         self.inner_shell_ray_solves
@@ -3466,6 +3662,7 @@ impl WorkCounters {
             heal_candidate_snapshots,
             heal_undo_records,
             heal_candidate_checks,
+            trim_pole_cut_plans,
             inner_shell_ray_solves,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
@@ -3578,6 +3775,7 @@ impl WorkCounters {
             heal_candidate_snapshots,
             heal_undo_records,
             heal_candidate_checks,
+            trim_pole_cut_plans,
             inner_shell_ray_solves,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
@@ -5259,10 +5457,11 @@ mod tests {
                     readings.touched_along_a_strip(),
                     readings.along_in_part(),
                     readings.had_line_beside(),
+                    readings.took_a_walls_own_curve(),
                 ],
             )
         };
-        let none = [false; 7];
+        let none = [false; 8];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5274,7 +5473,7 @@ mod tests {
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
-        let taken: [Take; 7] = [
+        let taken: [Take; 8] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5285,6 +5484,7 @@ mod tests {
                 assert!(!r.along_all_over().coincides_in_part());
             },
             ContactReadings::note_line_beside,
+            ContactReadings::note_walls_own_curve,
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;

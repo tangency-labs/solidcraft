@@ -532,3 +532,32 @@ fn a_wave_too_low_to_be_placed_is_not_lost_without_a_word() {
         }
     }
 }
+
+/// A plate whose side runs flush with a box's top, dips 0.0005 into the box, rises 0.0001 off it,
+/// dips 0.02 and then leaves it, joined to the box. With the box's top imprinted on the plate's end
+/// faces beside the low rise, the join lost the first dip, 0.0015 mm³, and said nothing. The volume
+/// is the box's and the integral of the side above the box's top, 2 high.
+#[test]
+fn a_join_along_a_flush_side_with_low_waves_keeps_the_first_dip() {
+    let mut points: Vec<[f64; 2]> = (0..12).map(|x| [f64::from(x), 0.0]).collect();
+    for (at, y) in
+        [(6, -0.0009206763217282915), (7, 0.00024267975625028146), (9, 0.0004876060363073902), (10, -0.06374378765623923), (11, 0.29874009708285293)]
+    {
+        points[at][1] = y;
+    }
+    let (first, last) = (points[0], points[11]);
+    let mut knots = vec![0.0; 4];
+    knots.extend((0..=8).map(f64::from));
+    knots.extend([8.0; 4]);
+    let volume = combined(&[
+        ("sketch.create", json!({"plane": "XY", "name": "S"})),
+        ("sketch.spline.control_knots", json!({"points": points, "degree": 4, "knots": knots})),
+        ("sketch.line", json!({"points": [first, [0, -3], [11, -3], last]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "new", "body_name": "Plate"})),
+        ("solid.box", json!({"corner": [-1, -5, -1], "length": 13, "width": 5, "height": 4, "operation": "new", "body_name": "Box"})),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "join"})),
+    ]);
+    let exact = 260.0 + 0.3030944599685;
+    assert!(volume.as_ref().is_ok_and(|v| (v - exact).abs() < 1e-6), "{volume:?}");
+}
