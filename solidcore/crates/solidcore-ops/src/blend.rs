@@ -15750,9 +15750,8 @@ fn chamfer_sides_impl_in(
 
 /// What a failed step's words leave out where the chamfer was held to its size.
 const HELD_TO_ITS_SIZE: &str =
-    "beside a curved face its size is held on into the next edge, where \
-     one offset for both edges would make it another size: chamfer that edge alone, without its \
-     tangent chain, or chamfer before the fillet";
+    "the chamfer cannot keep its size where an edge beside a curved face runs on into the next \
+     edge: chamfer that edge alone, without its tangent chain, or chamfer before the fillet";
 
 /// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a creased
 /// closed rim or a single edge station by station (its setback held at every station where its

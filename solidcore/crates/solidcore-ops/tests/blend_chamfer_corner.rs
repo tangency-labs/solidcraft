@@ -3504,7 +3504,7 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
         if let Err(e) = made {
             assert!(!must_build, "{what}: {e:?}");
             if let Error::BlendFailed { phrase, .. } = &e {
-                assert!(phrase.contains("another size"), "{what}: {phrase}");
+                assert!(phrase.contains("cannot keep its size"), "{what}: {phrase}");
             }
             assert!(
                 after.to_record().unwrap().0 == untouched,

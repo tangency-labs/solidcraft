@@ -103,7 +103,10 @@ fn notch_follows_the_height() {
 #[test]
 fn a_notch_beside_the_axis_saved_too_wide_by_0_73_0_is_said_and_kept() {
     let (mut s, said) = opened_saying("variable-round-notched-0.73.0.sc");
-    assert!(said.contains("Chamfer1 can't be rebuilt in this version (") && said.contains("would make it another size"), "{said}");
+    assert!(
+        said.contains("Chamfer1 can't be rebuilt in this version (") && said.contains("cannot keep its size where an edge beside a curved face"),
+        "{said}"
+    );
     assert!(said.contains("chamfer that edge alone, without its tangent chain, or chamfer before the fillet"), "{said}");
     let (kept, faces) = part(&mut s, "Part");
     assert!((kept - 62489.437).abs() < 1e-3, "as saved, {kept}");
