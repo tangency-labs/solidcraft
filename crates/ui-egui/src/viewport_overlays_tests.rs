@@ -69,6 +69,32 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     assert_eq!(h.app.session.analysis, before, "drawing never snaps arbitrary vectors to an axis");
 }
 
+/// A limit given as an expression goes on following its parameter after another setting of the
+/// card is changed; a limit edited on the card is the number typed.
+#[test]
+fn thickness_details_keep_a_limit_that_follows_a_parameter() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("parameters.add", json!({"name": "wall", "expression": "2 mm"})).unwrap();
+    h.app.run("inspect.thickness", json!({"min": "wall", "max": "wall * 3", "edge_margin": "wall / 4"})).unwrap();
+    let limits = |h: &Harness| match h.app.session.analysis {
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness { min, max, edge_margin, .. }) => (min, max, edge_margin),
+        _ => panic!("the analysis stays on"),
+    };
+    let edit = |h: &mut Harness, id: &str, value: V| {
+        let effect = h.app.session.status_items().remove(0);
+        let params = crate::viewport_details::edit_params(&h.app, &effect, id, &value).unwrap();
+        h.app.run(&effect.command, params).unwrap();
+    };
+    edit(&mut h, "focus", V::Check(true));
+    h.app.run("parameters.change", json!({"name": "wall", "expression": "4 mm"})).unwrap();
+    assert_eq!(limits(&h), (4.0, Some(12.0), 1.0), "all three still follow");
+    edit(&mut h, "max", V::Length { value: 20.0, units: "mm".into(), decimals: 2 });
+    h.app.run("parameters.change", json!({"name": "wall", "expression": "2 mm"})).unwrap();
+    assert_eq!(limits(&h), (2.0, Some(20.0), 0.5), "the typed limit stays, the others follow");
+}
+
 /// Thickness Analysis's card edits its thinnest and thickest wall, in mm whatever the design's
 /// unit, and keeps the other: a bare number would be read in the design's unit.
 #[test]
