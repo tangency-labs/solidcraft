@@ -1,0 +1,53 @@
+{
+  "area": "booleans",
+  "case": "36787-fill-a-tapered-pocket",
+  "sources": [
+    "tangency-labs/solidcraft#36787"
+  ],
+  "what": "a 40 x 40 x 10.92 block with a blind pocket 1.19 deep whose radius grows from 1.35 at the floor to 1.350025576 at the mouth, and a cylinder of radius 1.350012788, 5.86 high, joined from its floor; the walls cross half way up",
+  "calls": [
+    {
+      "op": "boolean_tagged",
+      "inputs": [
+        "b7",
+        "b10"
+      ],
+      "outputs": [
+        "b99"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "bodies": {
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b10": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "records": "36787-fill-a-tapered-pocket.bodies.json.gz",
+  "params": {},
+  "result": [
+    {
+      "body": "A",
+      "made": "b99"
+    }
+  ],
+  "expected": {
+    "body_count": 1,
+    "volume_mm3": 17498.738804985784,
+    "source": "analytic",
+    "method": "the block less the pocket's frustum, plus the part of the cylinder in the pocket (the frustum up to half its height, the cylinder above), plus the cylinder 5.86 - 1.19 = 4.67 above the block: V = 17498.7388",
+    "sources": [
+      "tangency-labs/solidcraft#36787"
+    ],
+    "what": "a 40 x 40 x 10.92 block with a blind pocket 1.19 deep whose radius grows from 1.35 at the floor to 1.350025576 at the mouth, and a cylinder of radius 1.350012788, 5.86 high, joined from its floor; the walls cross half way up"
+  },
+  "operation_expressible": true,
+  "expressible": true
+}

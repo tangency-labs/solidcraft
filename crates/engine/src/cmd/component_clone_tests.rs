@@ -38,6 +38,30 @@ fn coincident_independent_primitives_keep_their_own_semantic_faces() {
     assert!(!b_names.contains(&format!("F{first}:+z")));
 }
 
+/// A revolve about a line of another sketch, copied with its component, turns about the copy's line:
+/// moving the original's line leaves the copy as it was (#36963).
+#[test]
+fn a_copied_revolve_turns_about_the_copied_sketchs_line() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Axis"}));
+    run(&mut s, "sketch.line", json!({"points":[[-5,-5],[-5,5]],"ids":["middle"],"construction":true}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line":"middle"}));
+    let beside = run(&mut s, "sketch.dimension", json!({"entities":["origin","middle.start"],"type":"horizontal","value":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[20,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":{"sketch":"Axis","curve":"middle"}}));
+    let copied = copy(&mut s, part)["component"].as_u64().unwrap();
+    // A 10 mm square whose centre is 20 mm from the axis, then 25 mm.
+    let ring = |radius: f64| 100.0 * std::f64::consts::TAU * radius;
+    near(volume(&mut s, copied), ring(20.0));
+    run(&mut s, "parameters.change", json!({"name":beside["param"],"expression":"10 mm"}));
+    near(volume(&mut s, part), ring(25.0));
+    near(volume(&mut s, copied), ring(20.0));
+}
+
 #[test]
 fn nested_definition_dag_and_histories_are_independent() {
     let mut s = Session::default();
@@ -1491,6 +1515,34 @@ fn paste_new_copies_a_revolve_that_stops_at_a_face_of_its_own_component() {
     assert!(anchor.path.last() == Some(&occurrence) || anchor.path.is_empty(), "{anchor:?}");
     near(volume(&mut s, new), want);
     near(volume(&mut s, part), want);
+}
+
+/// A Form Revolve of a cube's upright edge about another of its upright edges, in the cube's
+/// component: Paste New builds the copy with no failing feature, and its profile edge and its
+/// axis name the copy's cube's edges.
+#[test]
+fn paste_new_copies_a_form_revolve_about_an_edge_of_its_own_component() {
+    use solidcraft_doc::{AxisRef, FeatureKind, construct::GeoRef, forms::PipeSource};
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Support"}));
+    let mesh = s.model.state().body("Support").unwrap().mesh();
+    let on = |p: &solidcraft_kernel::api::Vec3| (p.x - 20.0).abs() < 1e-8 && p.y.abs() < 1e-8;
+    let profile = mesh.edges.iter().position(|edge| edge.first().is_some_and(on) && edge.last().is_some_and(on)).unwrap();
+    run(&mut s, "form.revolve", json!({"body":"Support","edges":[profile],"axis":{"edge":[0,0,10]},"segments":2}));
+    run(&mut s, "form.prototype.commit", json!({"name":"Sleeve","tolerance":0.01}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(failing.is_empty(), "{failing:?}");
+    let copied = |of: fn(&FeatureKind) -> bool| s.doc.features.iter().find(|f| f.component == new && of(&f.kind)).unwrap();
+    let cube = copied(|kind| matches!(kind, FeatureKind::Box { .. })).id;
+    let FeatureKind::Form { definition, .. } = &copied(|kind| matches!(kind, FeatureKind::Form { .. })).kind else { panic!("the copy has no Form") };
+    let pipe = definition.pipe.as_ref().unwrap();
+    let Some(AxisRef::Model { geo: GeoRef::Edge { name: Some(axis), .. } }) = pipe.axis() else { panic!("{:?}", pipe.axis()) };
+    assert_eq!(axis, &format!("F{cube}:-x|F{cube}:-y"));
+    let PipeSource::Edges { edges, .. } = &pipe.source else { panic!("{:?}", pipe.source) };
+    assert_eq!(edges[0].name, format!("F{cube}:+x|F{cube}:-y"));
 }
 
 fn occ_world_origin(s: &Session, path: &[u64]) -> [f64; 3] {
@@ -3156,6 +3208,55 @@ fn a_pasted_materials_numbered_name_is_one_a_material_library_carries() {
     let _ = std::fs::remove_file(path);
 }
 
+/// A copy that is its original's own shape is not measured against it (#35940).
+#[test]
+fn a_pasted_component_equals_the_original_and_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, part), 8.0);
+    near(volume(&mut s, new), 8.0);
+}
+
+/// A body held with an offset, as the parts of an imported assembly are: its copy has the same
+/// offset, so it is not measured either (#35940).
+#[test]
+fn a_copied_body_with_the_same_offset_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    let offset = solidcraft_doc::rigid(cad_values::Vec3::new(7.0, -3.0, 11.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.5);
+    s.doc_mut().body_offsets.insert("Cube".into(), offset);
+    s.refresh();
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    let state = s.model.state();
+    let copied = state.bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap();
+    assert_eq!(s.doc.model_body_offset(copied), Some(&offset));
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, new), 8.0);
+}
+
+/// What still has to be measured: another shape, and the same shape somewhere else.
+#[test]
+fn only_the_same_shape_in_the_same_place_is_an_exact_copy() {
+    let mut s = Session::default();
+    box2(&mut s);
+    run(&mut s, "solid.box", json!({"length":3,"width":2,"height":2,"operation":"new_body","body_name":"Longer"}));
+    let state = s.model.state();
+    let (cube, longer) = (&state.body("Cube").unwrap().body, &state.body("Longer").unwrap().body);
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 5.0;
+    assert!(super::copied_exactly(cube, None, cube, Some(&solidcraft_doc::IDENTITY)));
+    assert!(!super::copied_exactly(cube, None, longer, None));
+    assert!(!super::copied_exactly(cube, None, cube, Some(&moved)));
+}
+
 /// #35940, #27695: an imported solid that needs repair, held by a component that did not import
 /// it, is copied as it is, inside its design and into another: the same record apart from its
 /// place, still marked as needing repair. Through STEP it came back as another shape and the
@@ -3223,6 +3324,89 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     let component = target.doc.model_body_component(&pasted);
     check(&mut target, component);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `n` boxes of side 10 in a row, 20 apart, in component `component`, evaluated once.
+fn row_of_boxes(s: &mut Session, component: u64, prefix: &str, n: usize) {
+    for i in 0..n {
+        let kind = serde_json::from_value(serde_json::json!({
+            "type": "box", "corner": [20 * i, 0, 0], "length": "10", "width": "10", "height": "10", "operation": "new_body"
+        }))
+        .unwrap();
+        let name = format!("{prefix}{i}");
+        let id = s.doc_mut().add_feature(kind, Some(&name)).unwrap();
+        let feature = s.doc_mut().feature_mut(id).unwrap();
+        feature.component = component;
+        feature.body_names = vec![name];
+    }
+    s.refresh();
+}
+
+fn feature_errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect()
+}
+
+/// #38339: Paste New of a component of many features. The faces of a body with 400 features or more
+/// before it were named by their numbers, so the copy of a fillet that comes that late lost its
+/// edge, which was picked on the original under a name from its history: "the reference
+/// `F404:-x|F404:-y` no longer exists as it was picked". The copy has the original's round, and the
+/// edge it is on is named in it as in the original.
+#[test]
+fn paste_new_of_many_features_keeps_a_fillet_on_the_last_ones() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    row_of_boxes(&mut s, part, "B", 203);
+    run(&mut s, "solid.fillet", json!({"edges":[[4040,0,5]],"radius":3,"body":"B202","name":"Round"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let copied = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,50,0]}))["component"].as_u64().unwrap();
+    assert!(feature_errors(&s).is_empty(), "{:?}", feature_errors(&s));
+    // A round of radius 3 takes (1 - π/4) 3² of the edge's cross-section, over its 10 mm.
+    let volumes = [part, copied].map(|id| volume(&mut s, id));
+    near(volumes[0], 203_000.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 90.0);
+    near(volumes[1], volumes[0]);
+    let round = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Fillet { .. })).unwrap();
+    let cube = s.doc.features.iter().rfind(|f| f.component == copied && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
+    assert_eq!((round.component, round.edge_names.clone()), (copied, vec![format!("F{0}:-x|F{0}:-y", cube.id)]));
+}
+
+/// Two parts made after 400 features and joined on their faces, as a design saved before #38339
+/// holds them: the faces by their numbers. The joint finds them in the design opened now, and once
+/// features before the parts are deleted (#26838), as does a joint picked now.
+#[test]
+fn a_joint_picked_by_number_past_400_features_finds_its_faces() {
+    let mut s = Session::default();
+    row_of_boxes(&mut s, 0, "B", 400);
+    for (name, x) in [("Lid", 0), ("Base", 100)] {
+        component(&mut s, name);
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,100,0],"body_name":format!("{name}B")}));
+        run(&mut s, "component.activate", json!({"component":0}));
+    }
+    run(&mut s, "joint.create", json!({"type":"rigid","a":{"occurrence":"Lid","face":[5,105,10]},"b":{"occurrence":"Base","face":[105,105,10]}}));
+    let mut saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let number = |body: &str| {
+        let state = s.model.state();
+        let b = state.body(body).unwrap();
+        let top = solidcraft_doc::naming::face_names(b).iter().position(|n| n.ends_with(":+z")).unwrap();
+        format!("{body}:face:{top}")
+    };
+    let (lid, base) = (number("LidB"), number("BaseB"));
+    let joint = &mut saved["assembly"]["joints"][0];
+    for (end, face) in [("a", &lid), ("b", &base)] {
+        let name = &mut joint[end]["snap"]["face"];
+        assert!(name.as_str().is_some_and(|n| n.starts_with('F') && n.ends_with(":+z")), "{name}");
+        *name = serde_json::json!(face);
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    for s in [&mut s, &mut old] {
+        for deleted in [0, 10] {
+            for i in 0..deleted {
+                run(s, "timeline.delete", json!({"feature":format!("B{i}")}));
+            }
+            let solved = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+            assert!(feature_errors(s).is_empty(), "{:?}", feature_errors(s));
+            assert!(solved.errors.is_empty() && solved.conflicts.is_empty(), "{deleted} deleted: {:?}", solved.errors);
+        }
+    }
 }
 
 #[test]
@@ -3323,4 +3507,86 @@ fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
     let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
     assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
     assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+}
+
+/// The counterbore diameters `inspect.holes` measures in `s`, to 1 µm, smallest first.
+fn counterbores(s: &mut Session) -> Vec<f64> {
+    let r = run(s, "inspect.holes", json!({}));
+    let mut d: Vec<f64> = r["holes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .iter()
+        .filter_map(|h| h["counterbore"]["diameter"].as_f64())
+        .map(|d| (d * 1e3).round() / 1e3)
+        .collect();
+    d.sort_by(f64::total_cmp);
+    d
+}
+
+/// #36051: a counterbore a screw head sized grows by the hole's allowance while its diameter is the
+/// text the head gave, and that text goes along wherever the design is written anew: a part pasted
+/// from another design whose `gap` takes the name `gap_2` beside the target's own, and one from an
+/// inch design, whose bare lengths are inches (0.02 in gap, 0.008 in allowance). ISO 4762 M3: dk
+/// 5.5 mm; 5.5 + 2 × 0.5 + 0.2 = 6.7 mm, and 5.5 + 2 × 0.508 + 0.2032 = 6.719 mm.
+#[test]
+fn a_head_sized_recess_pasted_from_another_design_still_grows() {
+    for (units, gap, allowance, want) in [("mm", "0.5 mm", "0.2 mm", 6.7), ("in", "0.02", "0.008", 6.719)] {
+        let mut source = Session::default();
+        run(&mut source, "document.units", json!({"units": units}));
+        run(&mut source, "parameters.add", json!({"name": "gap", "expression": gap}));
+        let knob = component(&mut source, "Knob");
+        run(&mut source, "solid.box", json!({"length": "20 mm", "width": "20 mm", "height": "10 mm", "body_name": "KnobBox"}));
+        run(
+            &mut source,
+            "solid.hole",
+            json!({"position": ["10 mm", "10 mm", "10 mm"], "clearance": "M3", "head": "ISO 4762", "head_gap": "gap", "allowance": allowance}),
+        );
+        assert_eq!(counterbores(&mut source), [want], "{units}: in the design it was made in");
+        let occ = source.doc.occurrence_of(knob).unwrap().id;
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+            ..Session::default()
+        };
+        run(&mut target, "parameters.add", json!({"name": "gap", "expression": "3 mm"}));
+        run(&mut target, "component.paste_from_design", json!({"translate": [0, 80, 0]}));
+        assert!(target.model.results.iter().all(|r| r.error.is_none()), "{units}");
+        assert_eq!(counterbores(&mut target), [want], "{units}: pasted");
+    }
+}
+
+/// #36051: a hole whose bolt is a text parameter of its design (`screw`, M4: ISO 273 normal 4.5 mm)
+/// pasted into another design keeps the size it has there, written out: the target's own `screw`
+/// (M8, 9 mm) is none of its, and a target without one takes it too.
+#[test]
+fn a_hole_following_a_bolt_parameter_is_pasted_at_its_size() {
+    for target_screw in [Some("M8"), None] {
+        let mut source = Session::default();
+        run(&mut source, "parameters.add", json!({"name": "screw", "expression": "M4", "unit": "text"}));
+        let knob = component(&mut source, "Knob");
+        run(&mut source, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "KnobBox"}));
+        run(&mut source, "solid.hole", json!({"position": [10, 10, 10], "clearance": "screw", "name": "Bolted"}));
+        let occ = source.doc.occurrence_of(knob).unwrap().id;
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+            ..Session::default()
+        };
+        if let Some(size) = target_screw {
+            run(&mut target, "parameters.add", json!({"name": "screw", "expression": size, "unit": "text"}));
+        }
+        run(&mut target, "component.paste_from_design", json!({"translate": [0, 80, 0]}));
+        assert!(target.model.results.iter().all(|r| r.error.is_none()), "{target_screw:?}");
+        let r = run(&mut target, "inspect.holes", json!({}));
+        let d: Vec<f64> = r["holes"].as_array().unwrap().iter().map(|h| (h["diameter"].as_f64().unwrap() * 1e3).round() / 1e3).collect();
+        assert_eq!(d, [4.5], "{target_screw:?}: {r}");
+        let sizes: Vec<String> = target
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Hole { clearance: Some(c), .. } => Some(c.size.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, ["M4"], "{target_screw:?}");
+    }
 }
