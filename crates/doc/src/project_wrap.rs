@@ -658,7 +658,7 @@ pub fn pick_wrap(st: &ModelState, src: &LinkSource, old: Option<&Link>) -> Resul
 /// sends a saved one back.
 #[must_use]
 pub fn same_spot(a: Vec3, b: Vec3) -> bool {
-    a.dist(b) <= 1e-9 * (1.0 + a.len())
+    cad_geom::loop_flatten::within(a, b, 1e-9 * (1.0 + a.len()))
 }
 
 /// Where the picks a wrap keeps are now, for a window that shows them.
