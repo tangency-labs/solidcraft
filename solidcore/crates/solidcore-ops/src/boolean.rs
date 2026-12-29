@@ -400,7 +400,7 @@ pub fn refuting_point(
     points: &[[f64; 3]],
     reach: f64,
 ) -> Result<Option<[f64; 3]>> {
-    first_refuting(&[a, b], result, points, reach, |at| {
+    first_refuting(&[a, b], result, points, reach, false, |at| {
         known_of_two(a, b, op, at)
     })
 }
@@ -408,6 +408,8 @@ pub fn refuting_point(
 /// [`refuting_point`] of `result`, the union of all of `bodies`: the first of `points` on the
 /// boundary of one of them that is not in the result where another holds it, or not on its boundary
 /// where all others leave it. A point on the boundary of two shows nothing, nor does one on none.
+/// One on a face of the result within the tolerance of a loose edge of that face shows nothing
+/// either: such a union is made once, with no other answer to take in its place.
 ///
 /// # Errors
 /// Those of [`refuting_point`].
@@ -416,7 +418,7 @@ pub fn refuting_point_of_union(
     result: &Body,
     points: &[[f64; 3]],
 ) -> Result<Option<[f64; 3]>> {
-    first_refuting(bodies, Some(result), points, 0.0, |at| {
+    first_refuting(bodies, Some(result), points, 0.0, true, |at| {
         let located = bodies
             .iter()
             .map(|b| b.locate_points(at))
@@ -548,7 +550,8 @@ fn located_in(result: Option<&Body>, points: &[[f64; 3]]) -> Result<Vec<Option<P
 }
 
 /// The first of `points` that is not in `result` (`None`: the result is empty) where `known`, what the
-/// operands tell of each point asked, has it, as [`refuting_point`] says.
+/// operands tell of each point asked, has it, as [`refuting_point`] says. With `beside`, a loose edge
+/// excuses a point on the faces beside it too ([`refuting_point_of_union`]).
 ///
 /// # Errors
 /// Those of `known` and of [`refuting_point`].
@@ -557,6 +560,7 @@ fn first_refuting(
     result: Option<&Body>,
     points: &[[f64; 3]],
     reach: f64,
+    beside: bool,
     known: impl Fn(&[[f64; 3]]) -> Result<Vec<Option<Known>>>,
 ) -> Result<Option<[f64; 3]>> {
     if points.is_empty() {
@@ -597,7 +601,7 @@ fn first_refuting(
         .unzip();
     for (point, right) in of.iter().zip(known(&feet)?) {
         if right.is_some_and(Known::no_boundary)
-            && !may_be_loose_at(bodies, result, *point, &known)?
+            && !may_be_loose_at(bodies, result, *point, beside, &known)?
         {
             return Ok(Some(*point));
         }
@@ -607,7 +611,8 @@ fn first_refuting(
 
 /// Whether `point`, on an edge or a vertex of `result`, is no farther than the tolerance of that edge
 /// or vertex from where the boundary of what `bodies` give can be: from the nearest point of one of
-/// their boundaries that is not inside or outside for sure, as `known` tells.
+/// their boundaries that is not inside or outside for sure, as `known` tells. With `beside`, a point on
+/// a face of `result` within the tolerance of one of its edges counts as on that edge.
 ///
 /// # Errors
 /// Those of `known`, of [`Body::edge_tolerance_at`] and of [`Body::nearest_of_boundary`].
@@ -615,9 +620,10 @@ fn may_be_loose_at(
     bodies: &[&Body],
     result: &Body,
     point: [f64; 3],
+    beside: bool,
     known: &impl Fn(&[[f64; 3]]) -> Result<Vec<Option<Known>>>,
 ) -> Result<bool> {
-    let Some(tolerance) = result.edge_tolerance_at(point)? else {
+    let Some(tolerance) = result.edge_tolerance_at(point, beside)? else {
         return Ok(false);
     };
     let mut near = Vec::new();

@@ -2115,13 +2115,13 @@ impl Body {
     }
 
     /// The tolerance of the edge or vertex of this body that `p` is on, as [`locate_points`] places
-    /// it, or for a point on a face the largest of its edges' that reaches as far as `p`; `None`
-    /// where it is within the tolerance of no edge or vertex. (A loose edge can run past the true
-    /// one, and the face with it: the points between the two are on the face.)
+    /// it; `None` where it is on none. With `beside`, for a point on a face the largest of its
+    /// edges' that reaches as far as `p` too. (A loose edge can run past the true one, and the face
+    /// with it: the points between the two are on the face.)
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite; the kernel's status.
-    pub(crate) fn edge_tolerance_at(&self, p: [f64; 3]) -> Result<Option<f64>> {
+    pub(crate) fn edge_tolerance_at(&self, p: [f64; 3], beside: bool) -> Result<Option<f64>> {
         let p = point(p)?;
         read_body("locate_points", self, |k, b| {
             let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
@@ -2130,7 +2130,7 @@ impl Body {
             Ok(match at.object() {
                 Some(EntityRef::Edge(e)) => Some(edge::tolerance(b, e)?),
                 Some(EntityRef::Vertex(v)) => Some(vertex::tolerance(b, v)?),
-                Some(EntityRef::Face(f)) => {
+                Some(EntityRef::Face(f)) if beside => {
                     let mut reaches: Option<f64> = None;
                     for e in face_p4::edges(b, f, None, false, None)? {
                         let tolerance = edge::tolerance(b, e)?;
