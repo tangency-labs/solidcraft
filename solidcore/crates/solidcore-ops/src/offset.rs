@@ -53,7 +53,7 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
-    may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
+    euler_number, may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
     slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
 };
 use solidcore::offset::thin_features::shell_brep_with_walls;
@@ -2268,6 +2268,12 @@ fn thicken_half(
 /// no wall on). Only for a sheet that turns sharply. `true` where `b` is now the closed solid;
 /// `false` where this way gives none either, for the caller's own refusal.
 ///
+/// The way back is the same wall only where the moved sheet is the sheet moved: the same surface,
+/// of the same Euler characteristic. Where faces that share no edge cross once moved, the joined
+/// sheet is trimmed where they cross and joined there (tangency-labs/solidcraft#43609: a free end
+/// inside another face's wall closes a strip into a ring). Its free ends are gone, and the wall
+/// back from it runs on past the sheet's ends, so this way gives none.
+///
 /// # Errors
 /// Cancellation, and those of the sharpness test's topology and of closing the result.
 fn thicken_back_from_moved(
@@ -2287,6 +2293,9 @@ fn thicken_back_from_moved(
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => return Ok(false),
     };
+    if euler_number(&moved)? != euler_number(b)? {
+        return Ok(false);
+    }
     #[allow(
         clippy::float_arithmetic,
         reason = "the same thickness back from the moved sheet: a sign"

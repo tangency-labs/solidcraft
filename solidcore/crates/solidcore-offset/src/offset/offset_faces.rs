@@ -3833,8 +3833,13 @@ fn behind_rim(
     Ok(found)
 }
 
-/// `V - E + 2F - L` of `b`'s vertices, edges, faces and loops.
-fn euler_number(b: &Brep) -> Result<isize> {
+/// `V - E + 2F - L` of `b`'s vertices, edges, faces and loops: the Euler characteristic of a
+/// sheet or of a solid's shells.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub fn euler_number(b: &Brep) -> Result<isize> {
     use crate::topology::brep::p1;
     let mut sum = p1::vertices(b, None)?.len() as isize - p1::edges(b, None)?.len() as isize;
     for f in p1::faces(b, None)? {

@@ -11026,6 +11026,64 @@ fn a_skewed_corner_sheet_thickens_into_the_corner() {
     thickens_to(&sheet, 3.0, 13_500.0 + 141.0 * long, 12, "a skewed corner");
 }
 
+/// tangency-labs/solidcraft#43609: walls 10 high on the lines (0, 0)-(60, 0)-(50, -50)-(-1, -3),
+/// thickened 2.5 to the inside. The free end at (-1, -3) lies inside the first face's wall. Moved
+/// 2.5 as one sheet, the first and the last faces cross at (2.146, -2.5): trimmed and joined
+/// there, the strip is a ring, and the wall back from it is the closed triangle's, 4378.11, its
+/// ends at (-4.26, 0) outside the sheet. So the way back from the moved sheet gives no wall.
+/// The direct thicken joins the walls where they overlap: the three trapezoids' areas less the
+/// overlap of the first and the last, times 10, 4304.71.
+#[test]
+fn a_sheet_whose_end_lies_in_its_own_wall_is_not_thickened_back_from_a_ring() {
+    use crate::body::Expect;
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let p = [
+        [0.0, 0.0, 0.0],
+        [60.0, 0.0, 0.0],
+        [50.0, -50.0, 0.0],
+        [-1.0, -3.0, 0.0],
+    ];
+    let profile = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| Curve::Line {
+        start: p[a],
+        end: p[b],
+    });
+    let prism = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let o = order(&prism);
+    // the three walls on the sheet's lines: upright, and past x = 1
+    let boxes: Vec<Extent3d> = {
+        let k = Kernel::default();
+        let brep = prism.lock();
+        o.faces
+            .iter()
+            .map(|&f| face_bounding_box(&k, &brep, f, true).unwrap())
+            .collect()
+    };
+    let drop: Vec<usize> = (0..o.faces.len())
+        .filter(|&i| !(boxes[i].max().z - boxes[i].min().z > 1.0 && boxes[i].max().x > 1.0))
+        .collect();
+    assert_eq!(drop.len(), 3);
+    let sheet = crate::trim::remove_faces(&prism, &o, &drop).unwrap();
+    // the prism's faces face outward, so 2.5 to the inside is a thickness of -2.5
+    let back = session::with_body("SmApiShellBrepFull", &sheet, |k, b| {
+        super::thicken_back_from_moved(k, b, -2.5, Expect::SOLID)
+    })
+    .unwrap();
+    assert!(!back, "the wall back from the moved sheet");
+    thicken(&sheet, -2.5, false).unwrap();
+    let (v, want) = (volume(&sheet), 4304.709_862_995);
+    assert!(rel(v, want) < 1e-9, "{v} vs {want}");
+    assert!(sheet.is_manifold_solid().unwrap());
+}
+
 /// tangency-labs/solidcraft#37149: the corner of
 /// [`a_skewed_corner_sheet_thickens_into_the_corner`] with its seam at 45 degrees to the side
 /// edges, which was refused where the slighter slant built: the moved sheet's corner step is a
