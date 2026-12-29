@@ -1942,6 +1942,9 @@ pub struct Session {
     /// Opened read-only (`doc.open {read_only}`, the "open elsewhere" notice): saving to its own
     /// file is refused; Save As to another file is how its changes are kept.
     pub read_only: bool,
+    /// `read_only` is set only because the file was read-only on disk, not because the open asked
+    /// for it: the design can be saved again once the file can ([`Session::recheck_read_only`]).
+    pub read_only_on_disk: bool,
     /// The provenance records the open file carries; a signed save appends one to them.
     pub provenance_chain: Option<solidcraft_io::ProvenanceChain>,
     /// The last provenance verification of this design, when one was asked for.
@@ -2238,6 +2241,13 @@ pub struct Session {
     /// For each join in [`Self::clipboard`], the pieces it had split off its targets as it was
     /// copied (`cmd::component_clone::split_off`).
     pub(crate) clipboard_splits: std::collections::BTreeMap<u64, Vec<(String, String)>>,
+    /// For each feature in [`Self::clipboard`] that picks faces or edges by name, the names of those
+    /// on bodies the copied features made on their own, as they were copied: a paste gives the copy
+    /// these names, pointed at the pasted features (#43004).
+    pub(crate) clipboard_names: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>>,
+    /// The copied features that split a body the copied features made on their own: only there does a
+    /// copy's order of the pieces go by the same names as its original's.
+    pub(crate) clipboard_splits_own: std::collections::BTreeSet<u64>,
     /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
     /// renamed to since is read from the two designs (#39383).
     pub(crate) clipboard_doc: Option<Arc<Document>>,
@@ -2433,6 +2443,7 @@ struct DesignFile {
     source_path: Option<String>,
     disk: Option<solidcraft_io::design_lock::FileStamp>,
     read_only: bool,
+    read_only_on_disk: bool,
     provenance_chain: Option<solidcraft_io::ProvenanceChain>,
     provenance: Option<solidcraft_io::ProvenanceReport>,
     user_named: bool,
@@ -2492,6 +2503,7 @@ impl DesignFile {
             source_path: s.source_path.clone(),
             disk: s.disk,
             read_only: s.read_only,
+            read_only_on_disk: s.read_only_on_disk,
             provenance_chain: s.provenance_chain.clone(),
             provenance: s.provenance.clone(),
             user_named: s.user_named,
@@ -2520,6 +2532,7 @@ impl DesignFile {
         s.source_path = self.source_path;
         s.disk = self.disk;
         s.read_only = self.read_only;
+        s.read_only_on_disk = self.read_only_on_disk;
         s.provenance_chain = self.provenance_chain;
         s.provenance = self.provenance;
         s.user_named = self.user_named;
@@ -3453,6 +3466,7 @@ impl Session {
             checkpoint_list: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
             read_only: false,
+            read_only_on_disk: false,
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
@@ -3543,6 +3557,8 @@ impl Session {
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
+            clipboard_names: Default::default(),
+            clipboard_splits_own: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -8079,6 +8095,7 @@ impl Session {
             checkpoint_list: self.checkpoint_list,
             disk: self.disk,
             read_only: self.read_only,
+            read_only_on_disk: self.read_only_on_disk,
             provenance_chain: self.provenance_chain.clone(),
             provenance: self.provenance.clone(),
             signing_allowed: false,
@@ -8178,6 +8195,8 @@ impl Session {
             clipboard_ups: self.clipboard_ups.clone(),
             clipboard_picks: self.clipboard_picks.clone(),
             clipboard_splits: self.clipboard_splits.clone(),
+            clipboard_names: self.clipboard_names.clone(),
+            clipboard_splits_own: self.clipboard_splits_own.clone(),
             clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
@@ -8387,6 +8406,7 @@ impl Session {
             checkpoint_list: self.checkpoint_list,
             disk: None,
             read_only: self.read_only,
+            read_only_on_disk: self.read_only_on_disk,
             provenance_chain: None,
             provenance: None,
             signing_allowed: false,
@@ -8482,6 +8502,8 @@ impl Session {
             clipboard_ups: Default::default(),
             clipboard_picks: Default::default(),
             clipboard_splits: Default::default(),
+            clipboard_names: Default::default(),
+            clipboard_splits_own: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
