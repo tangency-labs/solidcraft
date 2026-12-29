@@ -3256,8 +3256,8 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
 }
 
 /// #41430: an Intersect link holding splines whose control-point counts change when the body
-/// resizes keeps their curve ids, construction flag, and offset direction (both for a multi-piece
-/// face paired by face name and for an unnamed saved link matched by spline endpoints), and a
+/// resizes keeps their curve ids, construction flag, and offset direction where face names pair them
+/// or only one is left to match, not where two without names could be either, and a
 /// linked free-form offset recomputes when its source spline's span count changes unless a
 /// constraint holds one of its output nodes.
 #[test]
@@ -3285,7 +3285,9 @@ fn intersected_splines_keep_ids_and_offsets_when_control_point_count_changes() {
         LinkGeom::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None }
     };
 
-    // 1. Two open splines on one face (with face names and without), growing control-point count.
+    // 1. Two open splines on one face, growing control-point count. With face names both keep their
+    // ids and the offset follows. Without, which is which would be a guess: they are new curves, and
+    // the offset says its source is gone.
     for named in [true, false] {
         let before = vec![arc_spline(4.0, 0.0, 1.0, 4), arc_spline(4.0, 1.0, std::f64::consts::TAU, 8)];
         let after = vec![arc_spline(5.0, 0.0, 1.0, 5), arc_spline(5.0, 1.0, std::f64::consts::TAU, 11)];
@@ -3308,6 +3310,11 @@ fn intersected_splines_keep_ids_and_offsets_when_control_point_count_changes() {
             if named { sk.update_link_named_detail(&link, &after, &face_names).unwrap() } else { sk.update_link_detail(&link, &after).unwrap() };
         assert!(update.rebuilt, "named={named}: control-point count changed");
         let kept: Vec<String> = sk.link_curves(&link).iter().map(|&c| sk.curves[c].id.clone()).collect();
+        if !named {
+            assert!(kept.iter().all(|id| !ids.contains(id)), "no names: neither spline is guessed: {kept:?}");
+            assert!(sk.refresh_offsets().is_err(), "no names: the offset's source is gone");
+            continue;
+        }
         assert_eq!(kept, ids, "named={named}: both splines keep their ids");
         assert!(sk.link_curves(&link).iter().all(|&c| sk.curves[c].construction), "named={named}: construction preserved");
         sk.refresh_offsets().unwrap();
@@ -3356,7 +3363,7 @@ fn intersected_splines_keep_ids_and_offsets_when_control_point_count_changes() {
     sk.update_link_named(&link, &bigger, &face_names).unwrap();
     assert!(sk.refresh_offsets().is_err(), "constrained output node must not silently change role");
 
-    // 3. Unnamed spline fallback safety controls:
+    // 3. One spline without a name:
     // (a) Degree elevation changes control-point index n/2 from (10,10) to (5,10) while keeping
     // the exact on-curve midpoint (5, 7.5): the curve still keeps its id.
     let cubic = LinkGeom::Spline {
@@ -3379,8 +3386,9 @@ fn intersected_splines_keep_ids_and_offsets_when_control_point_count_changes() {
     deg_sk.update_link_detail(&deg_link, &[quartic]).unwrap();
     assert_eq!(deg_sk.curves[deg_sk.link_curves(&deg_link)[0]].id, deg_id, "on-curve midpoint matches across degree elevation");
 
-    // (b) A small reversed unnamed spline alongside a long line (tiny box-relative endpoint
-    // distance) must NOT keep its id or silently flip its offset direction.
+    // (b) A small spline without a name beside a long line, read again from its other end and with
+    // another number of points: it is the only one between its two ends, so it keeps its id, and what
+    // is offset from it stays on its side, at its distance.
     let small_fwd = LinkGeom::Spline {
         pts: vec![Vec2::new(0.0, 0.0), Vec2::new(0.3, 1.0), Vec2::new(0.7, 1.0), Vec2::new(1.0, 0.0)],
         control: true,
@@ -3403,8 +3411,32 @@ fn intersected_splines_keep_ids_and_offsets_when_control_point_count_changes() {
     let made = rev_sk.offset_freeform_chain(&[(small_idx, true)], 0.2).unwrap();
     rev_sk.record_freeform_chain_offset(&[(small_idx, true)], &made, 0.2).unwrap();
     rev_sk.update_link_detail(&rev_link, &[small_rev, long_line]).unwrap();
-    assert!(rev_sk.curve_index(&small_id).is_none(), "reversed small unnamed spline must not claim old id");
-    assert!(rev_sk.refresh_offsets().is_err(), "offset must report vanished instead of flipping side");
+    let small = rev_sk.curve_index(&small_id).expect("the only spline keeps its id");
+    rev_sk.refresh_offsets().unwrap();
+    let parallel = rev_sk.curve_index(&rev_sk.freeform_chain_offsets[0].outputs[0]).unwrap();
+    let (base, beside) = (rev_sk.exact_segs(small).unwrap(), rev_sk.exact_segs(parallel).unwrap());
+    assert_eq!((base[0].start(), base[base.len() - 1].end()), (Vec2::new(1.0, 0.0), Vec2::ZERO), "it is read from the other end");
+    // The strip between the two, counter-clockwise when the offset is above: the length of the spline
+    // times 0.2, and 0.2 squared times half the angle it turns by.
+    let from_left = |segs: &[Seg2]| {
+        let mut pts: Vec<Vec2> = segs.iter().flat_map(|s| (0..200).map(|i| s.point_at(i as f64 / 200.0))).collect();
+        pts.push(segs[segs.len() - 1].end());
+        if pts[0].x > pts[pts.len() - 1].x {
+            pts.reverse();
+        }
+        pts
+    };
+    let mut ring = from_left(&base);
+    ring.extend(from_left(&beside).into_iter().rev());
+    let strip = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(p, q)| p.cross(*q)).sum::<f64>() / 2.0;
+    let slope = |t: Vec2| t.y.det_atan2(t.x.abs());
+    let turned = slope(base[0].start_tangent()).abs() + slope(base[base.len() - 1].end_tangent()).abs();
+    let want = 0.2 * base.iter().map(Seg2::length).sum::<f64>() + 0.02 * turned;
+    assert!((strip - want).abs() < 1e-3, "above the spline as before: {strip}, by hand {want}");
+    for seg in [&beside[0], &beside[beside.len() / 2], &beside[beside.len() - 1]] {
+        let away = base.iter().map(|s| s.distance_to(seg.mid())).fold(f64::INFINITY, f64::min);
+        assert!((away - 0.2).abs() <= crate::freeform_offset::OFFSET_TOLERANCE, "{away} from the spline");
+    }
 
     // (c) Two nearby held unnamed splines where one disappears must NOT both attach their
     // PointOnCurve constraints onto the single surviving spline.

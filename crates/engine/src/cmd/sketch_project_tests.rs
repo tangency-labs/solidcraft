@@ -10222,8 +10222,8 @@ fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
 
 /// #41430: an offset of an Intersect section (both a tilted cylinder whose exact section is two
 /// splines on one face, and an airfoil loft whose section is a closed spline whose span count
-/// changes) must follow body size changes, both in fresh designs and in saved designs whose
-/// Intersect link predates spline face names.
+/// changes) must follow body size changes. So must one in a saved design whose Intersect link
+/// predates spline face names, where the section is a single spline.
 #[test]
 fn offset_of_intersected_tilted_rod_and_loft_follows_size_changes() {
     let steiner_plate_volume = |r: f64, tilt: f64, offset: f64, height: f64| -> f64 {
@@ -10289,15 +10289,14 @@ fn offset_of_intersected_tilted_rod_and_loft_follows_size_changes() {
     let got_4 = body_volume(&mut s, "Plate");
     assert!((got_4 - expected_4).abs() < 0.2, "r=4: got {got_4}, want {expected_4}");
 
-    // Simulate a 0.72.0 design saved before splines stored face names, and resize immediately.
+    // A design saved before splines had face names (0.72.0): nothing says which of the two splines is
+    // which once they have another number of points, so the plate is refused, not guessed.
     let mut legacy_doc = (*s.doc).clone();
     legacy_doc.sketch_mut(sk_id).unwrap().links[0].curve_edges.clear();
     let mut legacy = Session::new(solidcraft_doc::Document::from_json(&legacy_doc.to_json()).unwrap());
+    assert!((body_volume(&mut legacy, "Plate") - got_4).abs() < 1e-9, "opened as it was saved");
     let r_legacy = run(&mut legacy, "parameters.change", json!({"name":"r","expression":"5"}));
-    assert!(r_legacy["errors"].as_array().is_none_or(Vec::is_empty), "legacy r=5 errors: {r_legacy}");
-    let got_legacy_5 = body_volume(&mut legacy, "Plate");
-    let expected_5 = steiner_plate_volume(5.0, tilt, 1.0, 2.0);
-    assert!((got_legacy_5 - expected_5).abs() < 0.2, "legacy r=5: got {got_legacy_5}, want {expected_5}");
+    assert!(r_legacy["errors"].as_array().is_some_and(|e| !e.is_empty()), "legacy r=5: {r_legacy}");
 
     for (param, expr, r_val) in [("r", "4.01", 4.01), ("r", "5", 5.0), ("len", "110", 5.0)] {
         let out = run(&mut s, "parameters.change", json!({"name": param, "expression": expr}));
