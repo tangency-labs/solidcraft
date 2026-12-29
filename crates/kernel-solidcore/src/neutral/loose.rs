@@ -282,7 +282,7 @@ impl<'r, 'm> Loose<'r, 'm> {
             Some((curve, interval, None)) => (curve, interval, None),
             None => return Err(refused("an arc of more than a turn")),
         };
-        self.read.brep.edges.push(Edge { curve, nurbs, interval, vertices, tolerance, uses: Vec::new() });
+        self.read.brep.edges.push(Edge { curve, nurbs: nurbs.map(Into::into), interval, vertices, tolerance, uses: Vec::new() });
         self.read.edges.push(Some(from));
         index(self.read.brep.edges.len() - 1)
     }

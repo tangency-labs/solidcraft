@@ -758,7 +758,7 @@ pub(super) fn edges_on_ball(record: &Brep, face: usize, centre: P3, radius: f64)
     let Some(f) = record.faces.get(face) else { return false };
     f.loops.iter().all(|l| match l {
         Loop::Edges { edges } => edges.iter().all(|u| {
-            let on = |e: &solidcore_record::brep::Edge| eval_curve::on_sphere(e.nurbs.as_ref().unwrap_or(&e.curve), centre, radius).ok();
+            let on = |e: &solidcore_record::brep::Edge| eval_curve::on_sphere(e.nurbs.as_deref().unwrap_or(&e.curve), centre, radius).ok();
             record.edges.get(u.edge as usize).and_then(on).is_some()
         }),
         _ => true,

@@ -895,7 +895,7 @@ fn proved_alone(d: BlendDefinition, net: Surface, doing: &'static str) -> Result
         Err(why) => return Ok(Err(why)),
     };
     let mut alone = super::loose::nothing(MIN_TOLERANCE).brep;
-    alone.faces.push(Face { surface: Surface::Blend { definition: Box::new(d) }, nurbs: Some(net), domain, loops: Vec::new() });
+    alone.faces.push(Face { surface: Surface::Blend { definition: Box::new(d) }, nurbs: Some(net.into()), domain, loops: Vec::new() });
     match FaceSurface::of(&alone, 0) {
         Ok(_) => Ok(Ok(())),
         Err(e) => match crate::body::ops_failure(doing, e) {
@@ -1071,7 +1071,7 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
             Ok(off) => return Ok(Err(format!("its net is up to {off} mm off the wall it states, and {tolerance} is the most taken"))),
             Err(why) => return Ok(Err(why)),
         }
-        f.nurbs = Some(std::mem::replace(&mut f.surface, label));
+        f.nurbs = Some(std::mem::replace(&mut f.surface, label).into());
         return Ok(Ok(()));
     }
     if let Surface::Blend { definition } = &mut label
@@ -1100,7 +1100,7 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
         }
     }
     let ball = if let Surface::BallPatch { center, radius } = &label { Some((*center, *radius)) } else { None };
-    f.nurbs = Some(std::mem::replace(&mut f.surface, label));
+    f.nurbs = Some(std::mem::replace(&mut f.surface, label).into());
     // The kernel's certificate is of the radius squared and of the largest weight, so what it says
     // in mm is held to what is taken of every kind.
     let off = ball.map(|(centre, radius)| f.nurbs.as_ref().and_then(|net| off_ball(net, centre, radius)));
@@ -1132,7 +1132,7 @@ pub(super) fn undone(record: &mut Brep, face: usize) {
     if let Some(f) = record.faces.get_mut(face)
         && let Some(net) = f.nurbs.take()
     {
-        f.surface = net;
+        f.surface = net.into_inner();
     }
 }
 

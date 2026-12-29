@@ -694,9 +694,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         keep_b: solidcraft_kernel_api::TrimKeep<'_>,
         extend: bool,
     ) -> Option<Result<(Arc<dyn HeldBody>, Arc<dyn HeldBody>), BackendError>> {
-        // The held trim is the Mutual Trim tool's.
-        let made = crate::mutual_trim_noted(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend);
-        Some(made.map(|(ta, tb, _)| (Self::hold_made(ta), Self::hold_made(tb))).map_err(BackendError::from))
+        let made = crate::mutual_trim(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend);
+        Some(made.map(|(ta, tb)| (Self::hold_made(ta), Self::hold_made(tb))).map_err(BackendError::from))
     }
 
     fn revolve_curves(
@@ -1715,7 +1714,7 @@ mod tests {
         // A variable round's face is a spline: charged its knots and control points, held or not.
         let round = crate::fillet_variable(&boxed(), Vec3::new(5.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), 3.0, 2.9).unwrap();
         assert!(round.record().faces.iter().any(|f| matches!(
-            f.nurbs.as_ref().unwrap_or(&f.surface),
+            f.nurbs.as_deref().unwrap_or(&f.surface),
             solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
         )));
         for (what, solid) in [("drilled box", drilled), ("variable round", round)] {

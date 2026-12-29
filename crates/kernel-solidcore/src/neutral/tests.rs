@@ -370,7 +370,7 @@ fn lie_within(what: &str, body: &Body, near: f64, off: impl Fn(Vec3) -> f64) {
 /// but where `off` gives none: a net runs on past its face, and there past the shape.
 fn on_net(what: &str, body: &Body, f: usize, near: f64, off: impl Fn(Vec3) -> f64) {
     let face = &body.record().faces[f];
-    let net = face.nurbs.as_ref().unwrap_or(&face.surface);
+    let net = face.nurbs.as_deref().unwrap_or(&face.surface);
     let (Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. }) = net else { panic!("a net") };
     let eval = SurfaceEval::new(net).unwrap();
     let at = |k: &[f64], i: usize| k[0] + (k[k.len() - 1] - k[0]) * i as f64 / 40.0;
@@ -516,7 +516,7 @@ fn with_wires(body: &Body, region: usize) -> Body {
     let (nurbs, interval) = form.expect("a circle's form");
     let e = b.edges.len() as u32;
     b.edges.push(line(corner, up, [0, n], t));
-    b.edges.push(Edge { curve, nurbs: Some(nurbs), interval, vertices: [n + 1, n + 2], tolerance: HELD, uses: Vec::new() });
+    b.edges.push(Edge { curve, nurbs: Some(nurbs.into()), interval, vertices: [n + 1, n + 2], tolerance: HELD, uses: Vec::new() });
     b.edges.push(line([20.0, 2.0, 0.0], [20.0, 2.0, 7.0], [n + 2, n + 3], t));
     let Some(Shell::Faces { wires, .. }) = b.shells.first_mut() else { panic!("a shell of faces") };
     wires.push(e);
@@ -1304,7 +1304,7 @@ fn procedural(body: &Body) -> (BlendDefinitionRecord, Surface) {
     let face = &body.record().faces[held(body)[0]];
     let Surface::Blend { definition } = &face.surface else { panic!("a round") };
     let BlendDefinition::Procedural(d) = definition.as_ref() else { panic!("a rolling ball's") };
-    ((**d).clone(), face.nurbs.clone().unwrap())
+    ((**d).clone(), face.nurbs.as_deref().unwrap().clone())
 }
 
 /// `label`, a face's definition on `net`, stated in a model and read out of it, no kernel asked
@@ -2010,7 +2010,7 @@ fn on_forms(body: &Body) -> NeutralBody {
         let (model::EdgeCarrier::Bounded { curve: exact, .. } | model::EdgeCarrier::Curve(exact)) = given.model.edges[at].carrier.clone() else {
             panic!("an edge on a curve")
         };
-        let (net, interval) = match (&edge.nurbs, &edge.curve) {
+        let (net, interval) = match (edge.nurbs.as_deref(), &edge.curve) {
             (Some(Curve::RationalSpline { knots, homogeneous }), _) => {
                 let points = homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect();
                 let weights = Some(homogeneous.iter().map(|h| h[3]).collect());
@@ -2286,7 +2286,7 @@ fn a_wall_is_bounded_over_the_whole_of_its_net() {
     let body = coil();
     let f = held(&body)[0];
     let face = &body.record().faces[f];
-    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, face.nurbs.as_deref()) else { panic!("a wall") };
     let bound = super::prove::off_wall(definition, net).unwrap();
     on_net("a coil", &body, f, bound, off_coil);
     assert!(bound <= 1.05 * definition.bound, "{bound} against the kernel's own {}", definition.bound);
@@ -2303,7 +2303,7 @@ fn a_wall_is_bounded_over_the_whole_of_its_net() {
 fn half_angles_a_rounding_off_half_the_widths_are_counted_in_the_walls_bound() {
     let body = coil();
     let face = &body.record().faces[held(&body)[0]];
-    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, face.nurbs.as_deref()) else { panic!("a wall") };
     let bound = |d: &solidcore_record::brep::sweep::SweepDefinition| {
         let label = Surface::Sweep { definition: Box::new(d.clone()) };
         super::define::defined("d", &label, net, false, &mut super::define::Made::default()).unwrap().claim
@@ -2390,7 +2390,7 @@ fn a_bump_in_a_walls_profile_as_narrow_as_rounding_costs_the_wall() {
     let body = coil();
     let given = to_neutral(&body).unwrap();
     let face = &body.record().faces[held(&body)[0]];
-    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, face.nurbs.as_deref()) else { panic!("a wall") };
     // The place of a break is known less well the farther the parameter's origin is.
     for (origin, gap) in [(0.0, 2.0_f64.det_powi(-45)), (64.0, 2.0_f64.det_powi(-40))] {
         let mut d = (**definition).clone();
@@ -2425,7 +2425,7 @@ fn a_bump_in_a_walls_profile_as_narrow_as_rounding_costs_the_wall() {
 fn a_peak_in_a_walls_taper_as_narrow_as_rounding_costs_the_wall() {
     let body = coil();
     let face = &body.record().faces[held(&body)[0]];
-    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, face.nurbs.as_deref()) else { panic!("a wall") };
     let peak = |stations: &[f64]| {
         let top = stations[1] + 0.375 * (stations[2] - stations[1]);
         vec![top - 2.0_f64.det_powi(-45), top, top + 2.0_f64.det_powi(-45)]
@@ -2450,7 +2450,7 @@ fn angles_of_a_taper_that_come_to_one_place_are_not_one() {
     // 4096 away: all three are at one number of it.
     let body = coil();
     let face = &body.record().faces[held(&body)[0]];
-    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, face.nurbs.as_deref()) else { panic!("a wall") };
     let (mut d, mut net, by) = ((**definition).clone(), net.clone(), 4096.0);
     let (Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. }) = &mut net else { panic!("a net") };
     (if d.map.swapped { u_knots } else { v_knots }).iter_mut().for_each(|t| *t += by);

@@ -340,7 +340,7 @@ impl Writer<'_> {
         if let Some((kind, _)) = definition(&face.surface) {
             let mut made = Made::default();
             let unproved = self.unproved.contains(&(f as usize));
-            let stated = face.nurbs.as_ref().ok_or_else(|| "it has no net".to_owned());
+            let stated = face.nurbs.as_deref().ok_or_else(|| "it has no net".to_owned());
             let whole = match stated {
                 Ok(net) => as_written(&face.surface, net)?.map(|long| (long, net)),
                 Err(why) => Err(why),
@@ -363,7 +363,9 @@ impl Writer<'_> {
             let (surface, map) = step_surface(&face.surface, tolerance).map_err(plain).map_err(of)?;
             return Ok(Carrier { surface, keeps: map.keeps_normal(), chart: Some(map), defined: None });
         };
-        if as_form(face, tolerance) {
+        // STEP keeps a revolution on its net too, since its angles need not be the net's parameters nor
+        // its normal the net's. Here it has no pcurves, and its side is told below.
+        if !matches!(face.surface, Surface::PlacedRevolution { .. }) && as_form(face, tolerance) {
             return net(DefinitionKind::Torus, NotKeptReason::Other("its tube reaches its axis, and it is held as a net".into()), self);
         }
         let kind = match face.surface {
@@ -464,7 +466,7 @@ impl Writer<'_> {
             map.shift += quarter(c);
             Ok((carrier, edge.interval.map(|t| map.at(t)), Along::Record(map)))
         };
-        let (curve, fit) = match (&edge.curve, &edge.nurbs) {
+        let (curve, fit) = match (&edge.curve, edge.nurbs.as_deref()) {
             (Curve::Circle { .. } | Curve::Ellipse { .. }, Some(form)) => {
                 // The interval is on the form; the conic's own is its angle.
                 let Some(angles) = solidcore_ops::label::edge_curve_interval(edge) else {
@@ -483,7 +485,7 @@ impl Writer<'_> {
             }
             (Curve::SurfaceIntersection { leader, tolerance: fit, .. }, form) => {
                 self.lost(item, DefinitionKind::IntersectionCurve, NotKeptReason::NotCarried);
-                (form.as_ref().unwrap_or(leader), *fit)
+                (form.unwrap_or(leader), *fit)
             }
             (Curve::Polyline { .. }, Some(form)) => {
                 self.lost(item, DefinitionKind::Polyline, NotKeptReason::Other("it is held on its NURBS".into()));
