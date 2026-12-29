@@ -47,6 +47,7 @@ mod brush_3d;
 mod cage_edit;
 pub mod canvas;
 mod card_resize;
+pub mod changed_links_prompt;
 pub mod cli_link;
 #[cfg(test)]
 mod colour_tokens_tests;
@@ -1363,6 +1364,9 @@ pub struct SolveApp {
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
     /// them: one question per design, shown while its tab is.
     pub link_folders_prompt: Vec<link_folders_prompt::LinkFoldersPrompt>,
+    /// Designs whose linked designs changed, asking which to update (`ask_changed_links`): one
+    /// question per design, shown while its tab is.
+    pub changed_links_prompt: Vec<changed_links_prompt::ChangedLinksPrompt>,
     /// Links held back by Not now, by design ([`solidcraft_engine::Session::uid`]) and component:
     /// not read by themselves, nor asked about again, until their folder is allowed.
     pub link_folders_held: Vec<(u64, u64)>,
@@ -1878,6 +1882,7 @@ impl SolveApp {
             disk_prompt: false,
             network_prompt: None,
             link_folders_prompt: Vec::new(),
+            changed_links_prompt: Vec::new(),
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),
             reopen_guard_dir: None,
@@ -6190,7 +6195,7 @@ impl SolveApp {
     /// the design shown: a file's import options or mesh unit (shown or waiting), an importer
     /// plugin's form or refusal, a plugin install review, a network access question, save changes,
     /// revert, a design opened elsewhere, a workshop link, an existing drawing, linked files in
-    /// other folders, or designs to recover.
+    /// other folders, linked designs that changed, or designs to recover.
     fn file_question_open(&self) -> bool {
         self.mesh_units.is_some()
             || self.import_options.is_some()
@@ -6205,6 +6210,7 @@ impl SolveApp {
             || self.workshop.ask.is_some()
             || self.existing_drawing.is_some()
             || self.link_folders_prompt.iter().any(|p| p.session == self.session.uid)
+            || self.changed_links_prompt.iter().any(|p| p.session == self.session.uid)
             || !recovery_ui::offered(self).is_empty()
     }
 
@@ -7365,6 +7371,7 @@ impl SolveApp {
         network_prompt::show(self, ui.ctx());
         forms_prototype::repair_prompt(self, ui.ctx());
         link_folders_prompt::show(self, ui.ctx());
+        changed_links_prompt::show(self, ui.ctx());
         update::show(self, ui.ctx());
         update::at_quit::show(self, ui.ctx());
         install::show(self, ui.ctx());

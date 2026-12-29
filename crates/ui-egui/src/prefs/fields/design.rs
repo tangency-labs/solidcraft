@@ -9,6 +9,9 @@ macro_rules! design_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
             angle_decimals: u8 = 1, PAGE_DESIGN;
+            /// With `update_changed_links`: a question lists the linked designs that changed before any is
+            /// read again (`changed_links_prompt`, #19299). Off: they are read without asking, as before.
+            ask_changed_links: bool = false, PAGE_DESIGN => check_id_help("prefs.ask_changed_links", "prefs.ask_changed_links_tip");
             /// The template new drawings of an assembly start from: an assembly's built-in, by name (ISO A2
             /// when not set, or set to one this version doesn't have for an assembly), or a template
             /// file's path (#22120).

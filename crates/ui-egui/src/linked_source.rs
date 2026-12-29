@@ -400,6 +400,14 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
         }
     }
     crate::link_folders_prompt::ask(app, ask);
+    // Asked first (`ask_changed_links`): the links stay marked as not read, so a tab that comes
+    // back asks about those left out again. A program that opens a design is asked nothing.
+    if app.preferences.ask_changed_links {
+        if !app.docs.quiet_open {
+            crate::changed_links_prompt::ask(app, &changed);
+        }
+        return;
+    }
     // No room to wait: they are still changed when the tab next comes back.
     if changed.is_empty() || app.file_load.room() == 0 {
         return;
@@ -432,7 +440,7 @@ pub(crate) fn read(app: &mut SolveApp, components: Vec<u64>) {
 /// [`read`], for the reads the design makes by itself (its tab came back, it was just opened):
 /// within the folders of the program that opened the design, if one did. Otherwise a link a
 /// plugin inserted is read within the folders that plugin could read, on its own.
-fn read_unasked(app: &mut SolveApp, components: Vec<u64>) {
+pub(crate) fn read_unasked(app: &mut SolveApp, components: Vec<u64>) {
     let (mut plain, mut scoped) = (Vec::new(), Vec::new());
     for c in components {
         let plugin = app
@@ -1624,6 +1632,78 @@ mod tests {
         crate::file_load::begin_request(&mut app, request).unwrap();
         settle(&mut app);
         assert!((volume(&app) - 8000.0).abs() < 1e-6, "Update Links reads it: {}", volume(&app));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// With Ask before updating them on (#19299), an assembly whose parts changed reads none as it
+    /// opens: a question lists them, Update reads the ticked ones only, and what was left out keeps
+    /// its bodies and is asked about again when the tab comes back. A program that opens the design
+    /// is asked nothing, and with the setting off the parts are read by themselves.
+    #[test]
+    fn changed_links_ask_first_and_only_the_ticked_ones_are_read() {
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-ask-changed-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (plate, block, case) = (root.join("plate.sc"), root.join("block.sc"), root.join("case.sc"));
+        save_part(&plate, [10.0, 20.0, 30.0], false);
+        save_part(&block, [10.0, 10.0, 10.0], false);
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        for part in [&plate, &block] {
+            app.run("component.insert_design", json!({"path": part})).unwrap();
+        }
+        app.run("file.save", json!({"path": case})).unwrap();
+        drop(app);
+        save_part(&plate, [10.0, 20.0, 40.0], false);
+        save_part(&block, [10.0, 10.0, 25.0], false);
+        let ask = || {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.preferences.ask_changed_links = true;
+            app
+        };
+        let near = |app: &SolveApp, expected: f64| assert!((volume(app) - expected).abs() < 1e-6, "{} is not {expected}", volume(app));
+
+        let mut app = ask();
+        open(&mut app, &case, false);
+        near(&app, 7000.0);
+        let prompt = app.changed_links_prompt.first().cloned().expect("asked");
+        assert_eq!((prompt.session, prompt.links.len()), (app.session.uid, 2));
+        assert!(prompt.links.iter().all(|(_, on)| *on), "all are ticked at first: {prompt:?}");
+        let block_link = *app.session.doc.links.iter().find(|(_, l)| l.path.ends_with("block.sc")).unwrap().0;
+        for (component, on) in &mut app.changed_links_prompt[0].links {
+            *on = *component != block_link;
+        }
+        // Asked again meanwhile, the tick taken out stays out.
+        update_changed(&mut app);
+        assert!(app.changed_links_prompt.len() == 1 && app.changed_links_prompt[0].links.contains(&(block_link, false)));
+        crate::changed_links_prompt::answer(&mut app, true);
+        settle(&mut app);
+        near(&app, 9000.0);
+        assert!(app.changed_links_prompt.is_empty());
+
+        // The block is asked about again; Not now keeps it.
+        update_changed(&mut app);
+        assert_eq!(app.changed_links_prompt[0].links, [(block_link, true)]);
+        crate::changed_links_prompt::answer(&mut app, false);
+        settle(&mut app);
+        near(&app, 9000.0);
+        update_changed(&mut app);
+        crate::changed_links_prompt::answer(&mut app, true);
+        settle(&mut app);
+        near(&app, 10500.0);
+        update_changed(&mut app);
+        assert!(app.changed_links_prompt.is_empty() && app.file_load.idle(), "nothing has changed any more");
+
+        // The saved design still holds the old parts. A program opens it: no question, nothing read.
+        let mut app = ask();
+        open(&mut app, &case, true);
+        assert!(app.changed_links_prompt.is_empty() && app.file_load.idle());
+        near(&app, 7000.0);
+        assert!(out_of_date(&mut app));
+        // As it is without the setting: read by themselves.
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        open(&mut app, &case, false);
+        assert!(app.changed_links_prompt.is_empty());
+        near(&app, 10500.0);
         let _ = std::fs::remove_dir_all(root);
     }
 
