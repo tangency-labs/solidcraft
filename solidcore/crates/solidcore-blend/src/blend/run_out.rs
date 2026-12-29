@@ -21,6 +21,12 @@
 //! A bore or a rib can also connect the piece to unpicked spans. Keep the extension
 //! on a side only if all of them remain sharp ([`RunLimits::preserves_stops`]).
 //!
+//! The prism is not carried on past an end of a convex edge where a face of the edge goes on
+//! past that end across the edge's line (the edge's other face has left it and turned back
+//! beside it, the face's corner at the vertex a whole turn): the part stands solid past that
+//! end, and the blend ends at the vertex, in the plane square to the edge
+//! ([`RunOut::makes_end_face`]).
+//!
 //! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
 //! the chain's blends is the union of what their prisms take off.
@@ -46,14 +52,19 @@
 //! tangency-labs/solidcraft#22821).
 
 use crate::blend::carried_face::{face_normal_at, plane_normal};
+use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fill_past_rim::exact_implicit_of;
+use crate::blend::fillet_executive::session::edge_section;
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::blend::straight_wedge::{flat_wedge, straight_along, straight_wedge, StraightWedge};
+use crate::blend::straight_wedge::{
+    flat_wedge, straight_along, straight_wedge, StraightWedge, CORNER,
+};
 use crate::error::SolidError;
 use crate::eval::Frame;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
+use crate::kernel::CancelToken;
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
@@ -62,11 +73,15 @@ use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
-use crate::surface::implicit::Implicit;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::procedural_blend::chamfer::ChamferSize;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
+
+mod leaning;
+pub use leaning::{leaning_columns, stands_leaning, LeaningColumn};
 
 /// The blend a run-out carries on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +104,8 @@ pub enum RunOutSection {
     /// a strip a tenth of the section's reach deep behind both faces, round the edge. The
     /// strip keeps the section from closing in a knife edge where the arc touches each face,
     /// which the booleans do not settle; it lies in the air beside a convex edge's faces, and
-    /// in the part behind a concave edge's, so it adds nothing to the cut or the fill.
+    /// behind a concave edge's. Openings there need not be material: the caller must keep
+    /// their void using [`RunOut::backing_strip`], after joining the buffered fill.
     Round {
         /// The contact point on the first face.
         t0: [f64; 2],
@@ -154,10 +170,16 @@ pub struct RunOut {
     pub y: Vec3,
     /// The section.
     pub section: RunOutSection,
-    /// Start of the full prism along x × y from the origin, before the part.
+    /// Start of the full prism along x × y from the origin: before the part, or 0, the edge's
+    /// start, where the run ends square there ([`RunOut::makes_end_face`],
+    /// [`plan_to_square_ends`]).
     pub from: f64,
-    /// End of the full prism along x × y from the origin, past the part.
+    /// End of the full prism along x × y from the origin: past the part, or the edge's length
+    /// where the run ends square at the edge's end.
     pub to: f64,
+    /// Whether the run ends at the edge's start, and at its end, in a flat face of its own
+    /// ([`RunOut::makes_end_face`]).
+    makes_end_face: [bool; 2],
     /// Each end of the picked group and the range to keep sharp beyond it.
     stops: [Option<Stop>; 2],
     /// For a round past a strip, the lines of the two edges it replaces.
@@ -274,6 +296,40 @@ pub enum SectionPiece {
 }
 
 impl RunOut {
+    /// The straight concave round's overlap behind its supports, in its section's frame.
+    /// This strip is for the boolean join, not part of the round: any of it that was air
+    /// before the join must be air afterwards. Close it through the edge instead of the arc,
+    /// so restoring that void never cuts the round between its supports or makes a
+    /// standalone section with a knife edge at either contact.
+    #[must_use]
+    pub fn backing_strip(&self) -> Option<(Frame, Region2)> {
+        if !self.concave || self.about.is_some() {
+            return None;
+        }
+        let RunOutSection::Round { t0, t1, behind, .. } = self.section else {
+            return None;
+        };
+        let [b0, b1, b2] = behind;
+        let corners = [t0, [0.0, 0.0], t1, b0, b1, b2].map(|[x, y]| Vec2::new(x, y));
+        Some((
+            Frame {
+                origin: [self.origin.x, self.origin.y, self.origin.z],
+                x_axis: [self.x.x, self.x.y, self.x.z],
+                y_axis: [self.y.x, self.y.y, self.y.z],
+            },
+            Region2 {
+                outer: Loop2 {
+                    segs: corners
+                        .iter()
+                        .zip(corners.iter().cycle().skip(1))
+                        .map(|(&a, &b)| Seg2::Line { a, b })
+                        .collect(),
+                },
+                holes: Vec::new(),
+            },
+        ))
+    }
+
     /// The section's loop in space, in the order the section runs: for a prism's or a turn's
     /// profile, the application reading no coordinates of its own.
     #[must_use]
@@ -560,6 +616,15 @@ pub fn regions_in_plane(
     frame: &Frame,
     tolerance: f64,
 ) -> Result<Vec<Region2>> {
+    let there = faces_in_plane(k, b, frame, tolerance)?;
+    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
+}
+
+/// The flat faces of `b` that lie in `frame`'s plane within `tolerance`.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+fn faces_in_plane(k: &Kernel, b: &mut Brep, frame: &Frame, tolerance: f64) -> Result<Vec<FaceId>> {
     let mut there = Vec::new();
     for f in b.face_list().to_vec() {
         let mut level = true;
@@ -573,7 +638,7 @@ pub fn regions_in_plane(
             there.push(f);
         }
     }
-    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
+    Ok(there)
 }
 
 /// A slab of the part behind one of a concave edge's faces, square to that face's outward
@@ -770,10 +835,11 @@ pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
 /// finite, the faces are too close to flat or to folded for the section, no face at an edge's
 /// ends is curved or a face of the edge is too narrow for the blend's contact line ([`fits`]),
 /// or two edges' lines come within their sections' reaches of each other and they do not carry
-/// one prism ([`one_prism`]).
+/// one prism ([`one_prism`]). A convex edge's run ends square at an end past which a face of the
+/// edge goes on ([`RunOut::makes_end_face`]).
 ///
 /// # Errors
-/// The kernel's errors from the wedges and the bounding box.
+/// The kernel's errors from the wedges, the edges at their ends and the bounding box.
 pub fn plan(
     k: &Kernel,
     b: &mut Brep,
@@ -2751,19 +2817,7 @@ fn straight_narrow_side(
     reach: f64,
     tolerance: f64,
 ) -> Result<Option<NarrowSide>> {
-    let mut narrow = None;
-    for (i, (&face, &into)) in w.faces.iter().zip(&w.into).enumerate() {
-        let Some((ow, width)) = far_side(k, b, w, face, into, tolerance)? else {
-            continue;
-        };
-        if width < reach - tolerance {
-            if narrow.is_some() {
-                return Ok(None);
-            }
-            narrow = Some((i, ow, width));
-        }
-    }
-    let Some((n, far, width)) = narrow else {
+    let NarrowSides::One(n, far, width) = narrow_sides(k, b, w, reach, tolerance)? else {
         return Ok(None);
     };
     if !far.concave {
@@ -3035,6 +3089,61 @@ pub(crate) fn round_past_side(
     ))
 }
 
+/// The faces beside a blend's edge that are narrower than the blend: those whose far side
+/// ([`far_side`]) is nearer the edge than its band reaches. A face exactly that wide holds it.
+enum NarrowSides {
+    /// Neither face: the blend fits.
+    Fits,
+    /// One: face `n` of the wedge, its far side and its width.
+    One(usize, Box<StraightWedge>, f64),
+    /// Both.
+    Both,
+}
+
+/// The [`NarrowSides`] of `w` blended `reach` in along its faces.
+fn narrow_sides(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<NarrowSides> {
+    let mut narrow = NarrowSides::Fits;
+    for (i, (&face, &into)) in w.faces.iter().zip(&w.into).enumerate() {
+        let Some((ow, width)) = far_side(k, b, w, face, into, tolerance)? else {
+            continue;
+        };
+        if width < reach - tolerance {
+            narrow = match narrow {
+                NarrowSides::Fits => NarrowSides::One(i, Box::new(ow), width),
+                _ => NarrowSides::Both,
+            };
+        }
+    }
+    Ok(narrow)
+}
+
+/// Whether the equal chamfer `d` of `e`, a straight convex edge between flat faces, is wider
+/// than a face beside it: asked to keep the far edge, it then either ends on that edge
+/// ([`plan_past_narrow_side`]) or cuts past it. `false` for a chamfer that fits its faces, and
+/// for any other edge.
+///
+/// # Errors
+/// The kernel's errors from the wedge, the topology walks and the bounding box.
+pub fn chamfer_wider_than_a_face(k: &Kernel, b: &mut Brep, e: EdgeId, d: f64) -> Result<bool> {
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(false);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+        return Ok(false);
+    };
+    Ok(!w.concave && !matches!(narrow_sides(k, b, &w, d, tolerance)?, NarrowSides::Fits))
+}
+
 /// [`plan_past_narrow_side`] for one edge `w` chamfered `d` keeping the far edge (`plain` its
 /// plain run-out, for the frame and the prism's extent): the chamfer runs from `d` in along the
 /// edge's wider face to the narrow face's far edge, the triangle of the edge, that contact and
@@ -3150,6 +3259,76 @@ fn reversed(section: RunOutSection) -> RunOutSection {
     }
 }
 
+/// Plan for equal-distance chamfers cut as their half-spaces.
+#[non_exhaustive]
+pub struct ChamferCutPlan {
+    runs: Vec<RunOut>,
+    separation: Option<ChamferCutSeparation>,
+}
+
+impl ChamferCutPlan {
+    /// The runs in pick order and the pair checks to perform against that order, if any.
+    /// Check the clipped pieces before applying or reordering the runs.
+    pub fn into_parts(self) -> (Vec<RunOut>, Option<ChamferCutSeparation>) {
+        (self.runs, self.separation)
+    }
+}
+
+/// Chamfer pairs with nearby infinite prisms and no shared vertex.
+#[non_exhaustive]
+pub struct ChamferCutSeparation {
+    picks: Vec<(StraightWedge, f64)>,
+    tolerance: f64,
+}
+
+impl ChamferCutSeparation {
+    /// Indices of the pairs that need a proof their clipped pieces are separate.
+    pub fn pairs<'a>(
+        &'a self,
+        stop: Option<&'a CancelToken>,
+    ) -> impl Iterator<Item = Result<[usize; 2]>> + 'a {
+        self.picks.iter().enumerate().flat_map(move |(i, (a, da))| {
+            self.picks
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .filter_map(move |(j, (b, db))| {
+                    if let Some(error) =
+                        stop.and_then(|stop| stop.check("blend::run_out::chamfer_cut_pairs").err())
+                    {
+                        return Some(Err(error));
+                    }
+                    if a.vertices.iter().any(|v| b.vertices.contains(v)) {
+                        return None;
+                    }
+                    match chamfer_sections_near(a, b, [*da, *db], self.tolerance) {
+                        Ok(true) => Some(Ok([i, j])),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    }
+                })
+        })
+    }
+}
+
+/// Whether two distinct chamfer prisms might meet, before clipping them to the body.
+fn chamfer_sections_near(
+    a: &StraightWedge,
+    b: &StraightWedge,
+    size: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let apart = line_distance(a.start, a.along, b.start, b.along);
+    let reach = size[0] + size[1] + tol;
+    if !(apart.is_finite() && reach.is_finite()) {
+        return Err(SolidError::invalid_input(
+            "blend::run_out::chamfer_cut_pairs",
+            "the distance and total reach of the two chamfer sections must be finite",
+        ));
+    }
+    Ok(apart <= reach && !one_prism([a, b], size, apart, tol))
+}
+
 /// The run-outs of equal chamfers of convex `edges` (distances `each`) the executives refused,
 /// where the part is convex wherever the cut reaches: `None` where that is not the case.
 ///
@@ -3160,9 +3339,9 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 /// prism trims the further face along the plane, the chamfer the faces' planes and its distance
 /// define, which the executives refuse where the rail leaves its face and the blend ends on more
 /// than one face. A plan is made only where each edge's band lies on its own two faces along
-/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and two edges' sections
-/// come near each other (as [`plan`]) only where the edges meet at a vertex and `meeting` allows
-/// it.
+/// its middle ([`band_on_its_faces`]) and every face at its ends is flat. Where the infinite
+/// prisms of distinct cuts may meet, the caller must prove that the pieces clipped to the body
+/// are separate, except at a shared vertex where `meeting` allows a mitre.
 ///
 /// Chamfers that meet at a vertex are cut together ([`RunOut::cut_together`]): each one's piece is
 /// found in the part as it was, and the part is left with what is within every chamfer's plane.
@@ -3190,7 +3369,7 @@ pub fn plan_chamfer_cut(
     edges: &[EdgeId],
     each: &[f64],
     meeting: bool,
-) -> Result<Option<Vec<RunOut>>> {
+) -> Result<Option<ChamferCutPlan>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -3201,7 +3380,7 @@ pub fn plan_chamfer_cut(
         return Ok(None);
     }
     let tolerance = (size * 1e-9).max(1e-9);
-    let mut wedges = Vec::new();
+    let mut picks = Vec::new();
     let mut plans = Vec::new();
     for (&e, &d) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
@@ -3225,20 +3404,24 @@ pub fn plan_chamfer_cut(
         {
             return Ok(None);
         }
-        wedges.push(w);
+        picks.push((w, d));
         plans.push(p);
     }
     let mut together = Vec::new();
-    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
-        for (j, ((c, pc), &dc)) in wedges.iter().zip(&plans).zip(each).enumerate().skip(i + 1) {
-            let apart = line_distance(a.start, a.along, c.start, c.along);
-            if apart <= pa.reach + pc.reach + tolerance
-                && !one_prism([a, c], [da, dc], apart, tolerance)
-            {
-                if !meeting || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+    let mut check_separation = false;
+    for (i, (a, da)) in picks.iter().enumerate() {
+        for (j, (b, db)) in picks.iter().enumerate().skip(i + 1) {
+            k.check_cancelled("blend::run_out::plan_chamfer_cut")?;
+            if !chamfer_sections_near(a, b, [*da, *db], tolerance)? {
+                continue;
+            }
+            if a.vertices.iter().any(|v| b.vertices.contains(v)) {
+                if !meeting {
                     return Ok(None);
                 }
                 together.extend([i, j]);
+            } else {
+                check_separation = true;
             }
         }
     }
@@ -3247,7 +3430,474 @@ pub fn plan_chamfer_cut(
             p.cut_together = true;
         }
     }
-    Ok(Some(plans))
+    Ok(Some(ChamferCutPlan {
+        runs: plans,
+        separation: check_separation.then_some(ChamferCutSeparation { picks, tolerance }),
+    }))
+}
+
+/// A chamfer of two sizes on one edge as the half-space it cuts off ([`plan_sized_chamfer_cut`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SizedChamferCut {
+    /// The cut.
+    pub run: RunOut,
+    /// The surfaces of the edge's two faces.
+    walls: [Implicit; 2],
+    /// Whether the executives have offsets for this chamfer
+    /// ([`crate::blend::chamfer_section::offsets`]); where not, they build another size.
+    pub held: bool,
+}
+
+/// Where along its edge a chamfer's face is read, from the middle: at the middle first, then ever
+/// nearer the edge's ends. The chamfer of an edge that meets this one can reach past the middle of a
+/// short edge and take the face there.
+const ALONG: [f64; 7] = [0.0, -0.5, 0.5, -0.875, 0.875, -0.97, 0.97];
+
+/// Where across it a chamfer's face is read, as parts of the way from one end to the other.
+const ACROSS: [f64; 5] = [0.5, 0.25, 0.75, 0.05, 0.95];
+
+/// How far from its plane a chamfer's face can lie, by its width, and still be that chamfer's
+/// ([`AcrossChamfer::beside`]).
+const OFF_PLANE: f64 = 1e-3;
+
+/// A chamfer asked of an edge beside a round face ([`plan_sized_chamfer_cut`]).
+pub struct SizedChamfer {
+    /// Its cut, where nothing else of the part is in the way of it.
+    pub cut: Option<SizedChamferCut>,
+    /// Where it lies; `None` where the faces' curves have no chamfer of that size.
+    pub across: Option<AcrossChamfer>,
+}
+
+/// Where a chamfer's face lies, at the middle of its edge.
+pub struct AcrossChamfer {
+    /// The middle of the edge, which the chamfer takes off.
+    pub edge: Point3,
+    /// Its ends, on the curves of the edge's faces, which can go on past the faces.
+    pub ends: [Point3; 2],
+    /// From the edge's middle to its end.
+    half: Vec3,
+    /// The face's unit normal.
+    normal: Vec3,
+    /// The distance within which a point is on the face.
+    near: f64,
+}
+
+impl AcrossChamfer {
+    /// Points of the chamfer's face, across it at places all along the edge.
+    pub fn points(&self) -> impl Iterator<Item = Point3> + '_ {
+        let [p, q] = self.ends;
+        ALONG.into_iter().flat_map(move |along| {
+            ACROSS
+                .into_iter()
+                .map(move |part| p + (q - p) * part + self.half * along)
+        })
+    }
+
+    /// By place along the edge, for each point across the chamfer's face there ([`Self::points`]) the
+    /// two on either side of it, [`OFF_PLANE`] of the chamfer's width away.
+    pub fn beside(&self) -> impl Iterator<Item = [[Point3; 2]; ACROSS.len()]> + '_ {
+        let [p, q] = self.ends;
+        let off = self.normal * ((q - p).length() * OFF_PLANE);
+        ALONG.into_iter().map(move |along| {
+            ACROSS.map(|part| {
+                let on = p + (q - p) * part + self.half * along;
+                [on - off, on + off]
+            })
+        })
+    }
+
+    /// The faces of `b` on the plane of the chamfer's face: the flat ones, and those whose edges all
+    /// run in that plane.
+    ///
+    /// # Errors
+    /// The kernel's errors from the topology walk and the curves; a cancel.
+    pub fn faces_on_its_plane(&self, k: &Kernel, b: &Brep) -> Result<Vec<FaceId>> {
+        let mut faces = Vec::new();
+        let [p, _] = self.ends;
+        let on = |x: Point3| (x - p).dot(self.normal).abs() <= self.near;
+        'faces: for &f in b.face_list() {
+            k.check_cancelled("plan_sized_chamfer_cut")?;
+            match implicit_on(b, f)? {
+                Some(Implicit::Plane { origin, normal }) => {
+                    if normal.cross(self.normal).length() <= 1e-6
+                        && on(origin_beside(p, origin, normal))
+                    {
+                        faces.push(f);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    let edges = crate::topology::face::edges(b, f, None, false, None)?;
+                    if edges.is_empty() {
+                        continue;
+                    }
+                    for e in edges {
+                        let Some(curve) = edge::curve(b, e)? else {
+                            continue 'faces;
+                        };
+                        let interval = edge::interval(b, e)?;
+                        for i in 0..=READ_ALONG {
+                            let t = interval.evaluate(f64::from(i) / f64::from(READ_ALONG));
+                            let read = curve.evaluate(k, t, 0, true, true)?;
+                            if !read.first().is_some_and(|x| on(*x)) {
+                                continue 'faces;
+                            }
+                        }
+                    }
+                    faces.push(f);
+                }
+            }
+        }
+        Ok(faces)
+    }
+}
+
+/// The point of the plane through `origin` square to the unit `normal` straight across from `p`.
+fn origin_beside(p: Point3, origin: Point3, normal: Vec3) -> Point3 {
+    p + normal * (origin - p).dot(normal)
+}
+
+/// The plane, cylinder or other analytic surface `f` is on, where its surface is of that kind.
+fn implicit_on(b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
+    Ok(crate::topology::face::p2::surface(b, f)?
+        .and_then(AnalyticSupport::of)
+        .map(|a| a.implicit()))
+}
+
+impl SizedChamferCut {
+    /// Whether face `f` of `b` lies on the surface of one of the edge's two faces: that face, or
+    /// one it goes on into where the wall is split along the edge's direction (a cylinder's seam).
+    ///
+    /// # Errors
+    /// The kernel's error from the topology walk.
+    pub fn on_a_wall(&self, b: &Brep, f: FaceId) -> Result<bool> {
+        let Some(found) = implicit_on(b, f)? else {
+            return Ok(false);
+        };
+        let near = self.run.tolerance.max(1e-7);
+        let same = |wall: Implicit| match (wall, found) {
+            (
+                Implicit::Plane { origin, normal },
+                Implicit::Plane {
+                    origin: o,
+                    normal: n,
+                },
+            ) => normal.cross(n).length() <= 1e-9 && (o - origin).dot(normal).abs() <= near,
+            (
+                Implicit::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                },
+                Implicit::Cone {
+                    origin: o,
+                    axis: a,
+                    radius: r,
+                    tan_angle: t,
+                },
+            ) => {
+                tan_angle == 0.0
+                    && t == 0.0
+                    && axis.cross(a).length() <= 1e-9
+                    && (radius - r).abs() <= near
+                    && (o - origin).cross(axis).length() <= near
+            }
+            _ => false,
+        };
+        Ok(self.walls.into_iter().any(same))
+    }
+}
+
+/// Whether `edge` lies between two faces, one of them a cylinder's and neither of another kind
+/// than that or flat: the edges [`plan_sized_chamfer_cut`] may take.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+pub fn beside_a_round_face(b: &Brep, edge: EdgeId) -> Result<bool> {
+    let mut round = false;
+    let faces = edge::faces(b, edge, None)?;
+    for &f in &faces {
+        match implicit_on(b, f)? {
+            Some(Implicit::Cone { tan_angle: 0.0, .. }) => round = true,
+            Some(Implicit::Plane { .. }) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(round && faces.len() == 2)
+}
+
+/// The chamfer of `size`, the first size along `first`, on the convex straight `edge` with a round
+/// face beside it: where it lies, and the cut that makes it (solidcraft#40686). `None` where this
+/// is not such an edge.
+///
+/// The faces beside the edge are each a circle or a line in the section square to it, the same all
+/// along ([`edge_section`]), so the chamfer is one plane, through its two ends on those circles
+/// ([`crate::blend::chamfer_section::cut`]). The executives hold a chamfer by its offsets from the
+/// faces, and some that fit have none. The section cut here is all of the plane's side the edge is
+/// on: the application takes the one piece that holds [`RunOut::inside`], and only where it is
+/// bounded by the two faces, the chamfer and the edge's two ends, so nothing else of the part is
+/// cut with it.
+///
+/// # Errors
+/// The kernel's errors from the topology walks, the section and the bounding box.
+pub fn plan_sized_chamfer_cut(
+    k: &Kernel,
+    b: &mut Brep,
+    edge: EdgeId,
+    first: FaceId,
+    size: ChamferSize,
+) -> Result<Option<SizedChamfer>> {
+    let (Some(s), Some(t)) = (edge::start_vertex(b, edge)?, edge::end_vertex(b, edge)?) else {
+        return Ok(None);
+    };
+    if s == t || is_concave_edge(k, b, edge)? {
+        return Ok(None);
+    }
+    let (start, end) = (vertex::point(b, s)?, vertex::point(b, t)?);
+    let length = (end - start).length();
+    if !(length > 0.0 && length.is_finite()) {
+        return Ok(None);
+    }
+    let along = (end - start) * (1.0 / length);
+    let part = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(part > 0.0 && part.is_finite()) {
+        return Ok(None);
+    }
+    let tolerance = (part * 1e-9).max(1e-9);
+    let straight = match edge::curve(b, edge)? {
+        Some(c) => straight_along(c, start, along, tolerance)?,
+        None => false,
+    };
+    if !straight {
+        return Ok(None);
+    }
+    // an edge that goes on tangentially is chamfered with what it goes on into
+    for (v, on) in [(s, along * -1.0), (t, along)] {
+        for other in vertex::edges(b, v, None)? {
+            if other == edge {
+                continue;
+            }
+            if let Some(out) = leaving_tangent(k, b, other, v)? {
+                if out.dot(on) >= TANGENT {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let Some(section) = edge_section(k, b, edge, first)? else {
+        return Ok(None);
+    };
+    if section
+        .bends
+        .iter()
+        .all(|bend| bend.abs() <= chamfer_section::STRAIGHT)
+        || !(section.wedge > 0.0 && section.wedge < crate::math::PI)
+    {
+        return Ok(None);
+    }
+    let faces = edge::faces(b, edge, None)?;
+    let &[f, g] = faces.as_slice() else {
+        return Ok(None);
+    };
+    let sides = if f == first { [f, g] } else { [g, f] };
+    let (Some(f), Some(g)) = (implicit_on(b, f)?, implicit_on(b, g)?) else {
+        return Ok(None);
+    };
+    let walls = [f, g];
+    let [x, other] = section.into;
+    let across = other - x * other.dot(x);
+    let wide = across.length();
+    if wide.is_nan() || wide <= CORNER {
+        return Ok(None);
+    }
+    let y = across * (1.0 / wide);
+    // x × y runs along the edge: the origin is the end it runs from
+    let origin = if x.cross(y).dot(along) > 0.0 {
+        start
+    } else {
+        end
+    };
+    let Some([p, q]) = chamfer_section::ends(section.wedge, section.bends, size) else {
+        return Ok(Some(SizedChamfer {
+            cut: None,
+            across: None,
+        }));
+    };
+    let line = [q[0] - p[0], q[1] - p[1]];
+    let chord = det::hypot(line[0], line[1]);
+    let at = |v: [f64; 2]| section.at + x * v[0] + y * v[1];
+    let within = (chord * 1e-6).max(tolerance);
+    let across = Some(AcrossChamfer {
+        edge: section.at,
+        ends: [at(p), at(q)],
+        half: (end - start) * 0.5,
+        normal: (x * -line[1] + y * line[0]) * (1.0 / chord),
+        near: within,
+    });
+    let Some(cut) = chamfer_section::cut(section.wedge, section.bends, size)? else {
+        return Ok(Some(SizedChamfer { cut: None, across }));
+    };
+    let reach = cut
+        .feet
+        .iter()
+        .map(|f| det::hypot(f[0], f[1]))
+        .fold(0.0, f64::max);
+    let past = part + length + reach;
+    let u = [line[0] / chord * past, line[1] / chord * past];
+    let n = [-u[1], u[0]];
+    let near = [p[0] - u[0], p[1] - u[1]];
+    let far = [q[0] + u[0], q[1] + u[1]];
+    let quad = [
+        near,
+        far,
+        [far[0] + n[0], far[1] + n[1]],
+        [near[0] + n[0], near[1] + n[1]],
+    ];
+    let on = |part: f64| at([p[0] + line[0] * part, p[1] + line[1] * part]);
+    let run = RunOut {
+        origin,
+        x,
+        y,
+        section: RunOutSection::Quad(quad),
+        from: -past,
+        to: length + past,
+        makes_end_face: [false; 2],
+        stops: [None, None],
+        strip_stops: None,
+        loose_stops: None,
+        picks: [0., length],
+        shared: false,
+        inside: at(cut.inside),
+        face_point: on(0.5),
+        concave: false,
+        backs: [on(0.0), on(1.0)],
+        reach,
+        bands: [Some(reach); 2],
+        tolerance,
+        cut_together: false,
+        takes: None,
+        pick_ends: [None; 2],
+        on_end: tolerance,
+        about: None,
+        side: None,
+    };
+    let sized = SizedChamferCut {
+        run,
+        walls,
+        held: cut.held,
+    };
+    let (axis, middle) = (x.cross(y), section.at);
+    let place = AtEdge {
+        ends: [
+            (s, (start - origin).dot(axis)),
+            (t, (end - origin).dot(axis)),
+        ],
+        sides: [(sides[0], section.into[0]), (sides[1], section.into[1])],
+        taken: |p: Point3| {
+            let v = [(p - middle).dot(x), (p - middle).dot(y)];
+            cut.takes(section.wedge, section.bends, v, within)
+                .then(|| (p - origin).dot(axis))
+        },
+        near: within,
+    };
+    let clear = !in_the_way(k, b, edge, &sized, &place)?;
+    Ok(Some(SizedChamfer {
+        cut: clear.then_some(sized),
+        across,
+    }))
+}
+
+/// Where a chamfer takes material off an edge ([`in_the_way`]).
+struct AtEdge<W> {
+    /// The edge's two ends, and how far along it each is.
+    ends: [(VertexId, f64); 2],
+    /// The edge's faces, each with the direction into it square to the edge.
+    sides: [(FaceId, Vec3); 2],
+    /// How far along the edge a point is, where it is in what the chamfer takes, seen along it.
+    taken: W,
+    /// The distance within which two places along the edge are one.
+    near: f64,
+}
+
+/// How many equal parts of an edge's curve [`in_the_way`] reads the ends of.
+const READ_ALONG: u32 = 8;
+
+/// Whether another face than the edge's two and the one at each end bounds what `cut` takes off
+/// `edge`: a hole's or a pin's with a point there, or whatever a wall that goes on past the end
+/// of the edge ends on. Read from the edges alone, so that a chamfer with something in its way
+/// costs no boolean of the whole part. An end's face can lean or bulge into the edge's length:
+/// only a point before the nearest one read on it counts. What this does not see is left for the
+/// cut itself to find.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the curves; a cancel.
+fn in_the_way<W: Fn(Point3) -> Option<f64>>(
+    k: &Kernel,
+    b: &Brep,
+    edge: EdgeId,
+    cut: &SizedChamferCut,
+    place: &AtEdge<W>,
+) -> Result<bool> {
+    let mut at_end = [Vec::new(), Vec::new()];
+    for ((v, _), found) in place.ends.into_iter().zip(&mut at_end) {
+        for other in vertex::edges(b, v, None)? {
+            if other == edge {
+                continue;
+            }
+            let faces = edge::faces(b, other, None)?;
+            for (side, into) in place.sides {
+                if faces.contains(&side)
+                    && leaving_tangent(k, b, other, v)?.is_some_and(|out| out.dot(into) < -IN_PLANE)
+                {
+                    return Ok(true);
+                }
+            }
+            for f in faces {
+                if !cut.on_a_wall(b, f)? {
+                    found.push(f);
+                }
+            }
+        }
+    }
+    let [(_, a), (_, z)] = place.ends;
+    let up = a < z;
+    let (mut from, mut to) = (a.min(z), a.max(z));
+    let mut foreign = Vec::new();
+    for &e in b.edge_list() {
+        k.check_cancelled("plan_sized_chamfer_cut")?;
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let interval = edge::interval(b, e)?;
+        let mut along = Vec::new();
+        for i in 0..=READ_ALONG {
+            let t = interval.evaluate(f64::from(i) / f64::from(READ_ALONG));
+            let read = curve.evaluate(k, t, 0, true, true)?;
+            along.extend(read.first().and_then(|p| (place.taken)(*p)));
+        }
+        if along.is_empty() {
+            continue;
+        }
+        for f in edge::faces(b, e, None)? {
+            let [first, last] = at_end.each_ref().map(|found| found.contains(&f));
+            let (low, high) = if up { (first, last) } else { (last, first) };
+            if low {
+                from = along.iter().copied().fold(from, f64::max);
+            }
+            if high {
+                to = along.iter().copied().fold(to, f64::min);
+            }
+            if !low && !high && !cut.on_a_wall(b, f)? {
+                foreign.extend_from_slice(&along);
+            }
+        }
+    }
+    Ok(foreign
+        .into_iter()
+        .any(|at| at > from + place.near && at < to - place.near))
 }
 
 /// The run-outs of rounds of radius `each` on convex `edges` that end on planes square to them,
@@ -3274,6 +3924,61 @@ pub fn plan_to_square_ends(
     edges: &[EdgeId],
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    let planned = between_square_ends(k, b, edges, each, RunOutKind::Round)?;
+    Ok(planned.and_then(|(plans, missed)| missed.then_some(plans)))
+}
+
+/// The run-outs of equal chamfers (distances `each`) of convex `edges` that end on planes square
+/// to them, for chamfers refused because their plane breaks through a wall into the open air
+/// behind it (the corner of a rim standing on a plate, chamfered past the rim's inner corner);
+/// `None` where that is not the case.
+///
+/// The chamfer itself is plain there: between its ends' planes it takes off the part's material
+/// between its plane and the edge, and nothing past them. Where its plane meets the hollow there
+/// is nothing to take, and its face is left in as many pieces as the walls it cuts. A plan is made
+/// only where the edges are as [`plan_to_square_ends`] takes them, and where nothing stands in the
+/// hollow within the chamfer ([`ends_once_from_the_edge`]): a boss there is no wall of the edge's,
+/// and would be cut away with it. [`RunOut::inside`] lies close to the edge ([`NEAR_EDGE`]): the
+/// middle of the section may be in the hollow.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_chamfer_through_walls(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    let Some((mut plans, _)) = between_square_ends(k, b, edges, each, RunOutKind::Chamfer)? else {
+        return Ok(None);
+    };
+    for p in &mut plans {
+        if !ends_once_from_the_edge(k, b, p)? {
+            return Ok(None);
+        }
+        let middle = p.origin + p.x.cross(p.y) * (0.5 * (p.from + p.to));
+        p.inside = middle + (p.inside - middle) * NEAR_EDGE;
+    }
+    Ok(Some(plans))
+}
+
+/// How near the edge [`plan_chamfer_through_walls`] looks for the material its chamfer takes, of the
+/// way [`RunOut::inside`] otherwise lies in: within any wall a hundredth of the chamfer thick.
+const NEAR_EDGE: f64 = 0.02;
+
+/// The prisms of blends of `kind` and sizes `each` on convex `edges`, each from one end of its
+/// edge to the other, and whether at some end the faces there miss a contact point of the blend:
+/// [`plan_to_square_ends`]'s conditions but that one. `None` where one of them does not hold.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+fn between_square_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    kind: RunOutKind,
+) -> Result<Option<(Vec<RunOut>, bool)>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -3295,10 +4000,10 @@ pub fn plan_to_square_ends(
         if w.concave {
             return Ok(None);
         }
-        let Some(mut p) = one(&w, RunOutKind::Round, r, size, tolerance) else {
+        let Some(mut p) = one(&w, kind, r, size, tolerance) else {
             return Ok(None);
         };
-        // faces so nearly level that the round leaves the edge where it is, to the zone tolerance
+        // faces so nearly level that the blend leaves the edge where it is, to the zone tolerance
         let depth = (p.face_point - (w.start + w.end) * 0.5).length();
         if depth.is_nan() || depth <= zone || p.reach <= zone {
             return Ok(None);
@@ -3319,10 +4024,10 @@ pub fn plan_to_square_ends(
         wedges.push(w);
         plans.push(p);
     }
-    if !missed || !clear_of_each_other(&wedges, &plans, each, tolerance) {
+    if !clear_of_each_other(&wedges, &plans, each, tolerance) {
         return Ok(None);
     }
-    Ok(Some(plans))
+    Ok(Some((plans, missed)))
 }
 
 /// Whether every face at `w`'s ends but its own two is flat and square to it, to the tolerance
@@ -3504,6 +4209,14 @@ impl Trough {
         from.is_nan() || to.is_nan() || from <= to
     }
 
+    /// Whether `points` lie wholly on the outer side of one of the three planes, to `near`: what
+    /// they hold between them has then nothing within the prism.
+    fn is_clear_of(&self, points: &[Point3], near: f64) -> bool {
+        self.0
+            .iter()
+            .any(|(n, at)| points.iter().all(|q| (*q - *at).dot(*n) >= -near))
+    }
+
     /// Whether the box from `min` to `max` may touch the prism: `false` only where it lies wholly
     /// more than `near` outside one of the three planes.
     fn may_meet_box(&self, min: Point3, max: Point3, near: f64) -> bool {
@@ -3569,6 +4282,96 @@ fn convex_within(k: &Kernel, b: &mut Brep, p: &RunOut, tolerance: f64) -> Result
     Ok(true)
 }
 
+/// Whether the part's material within `p`'s prism ends only once on every way square out from the
+/// edge: first the material at the edge, then the open, and nothing past it. That is so where no
+/// face within the prism turns its outward side to the edge: at each point `q` of it, the outward
+/// normal `n` has `n . (q - e) >= 0`, `e` being the edge's point square across from `q`.
+///
+/// - A flat face is judged at its edges' control points, which hold it: the product is linear on
+///   it. One whose plane, or whose edges, stay clear of the prism has no part in it.
+/// - A round wall about an axis along the edge, hollow side in (a rounded inner corner), has
+///   `n` towards its axis `c`: `(c - q) . (q - e) >= 0` holds `q` in the circle on `e` and `c`
+///   as a diameter. That circle is convex, so a wall whose boundary lies in it does too.
+/// - Any other curved face whose box may touch the prism is not judged: `false`.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups, the boxes and the edges' curves.
+fn ends_once_from_the_edge(k: &Kernel, b: &mut Brep, p: &RunOut) -> Result<bool> {
+    const OP: &str = "blend::run_out::ends_once_from_the_edge";
+    let tolerance = p.tolerance;
+    let (Some(trough), RunOutSection::Triangle(corners)) = (Trough::of(p), &p.section) else {
+        return Ok(false);
+    };
+    let along = p.x.cross(p.y);
+    let across = |v: Vec3| v - along * v.dot(along);
+    let prism =
+        [p.from, p.to].map(|h| corners.map(|[x, y]| p.origin + p.x * x + p.y * y + along * h));
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    for f in b.face_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let mut hull = Vec::new();
+        for e in face_edges(b, f)? {
+            hull.extend(edge_hull(k, b, e, tolerance)?);
+        }
+        let flat = plane_normal(k, b, f, tolerance)?.is_some();
+        let clear = if flat {
+            trough.is_clear_of(&hull, tolerance)
+                || hull
+                    .iter()
+                    .all(|q| (*q - p.origin).dot(along) <= p.from + tolerance)
+                || hull
+                    .iter()
+                    .all(|q| (*q - p.origin).dot(along) >= p.to - tolerance)
+        } else {
+            let held = face_bounding_box(k, b, f, false)?;
+            !trough.may_meet_box(held.min, held.max, tolerance)
+        };
+        if clear {
+            continue;
+        }
+        let mut on_it = None;
+        for e in face_edges(b, f)? {
+            if let Some(v) = edge::start_vertex(b, e)? {
+                on_it = Some(vertex::point(b, v)?);
+                break;
+            }
+        }
+        let Some(at) = on_it else {
+            return Ok(false);
+        };
+        let Some(out) = face_normal_at(k, b, f, at, zone)? else {
+            return Ok(false);
+        };
+        let turned_away = if flat {
+            let past = |q: &Point3| (*q - at).dot(out);
+            prism.iter().flatten().all(|q| past(q) >= -tolerance)
+                || prism.iter().flatten().all(|q| past(q) <= tolerance)
+                || hull
+                    .iter()
+                    .all(|q| across(out).dot(*q - p.origin) >= -tolerance)
+        } else if let Some(Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        }) = exact_implicit_of(k, b, f)?
+        {
+            tan_angle == 0.0
+                && axis.cross(along).length() * (p.to - p.from) <= tolerance
+                && across(at - origin).dot(out) < 0.0
+                && hull
+                    .iter()
+                    .all(|q| across(origin - *q).dot(*q - p.origin) >= 0.0)
+        } else {
+            false
+        };
+        if !turned_away {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// [`plan`], or with `narrow_only` [`plan_past_narrow_ends`].
 fn plan_ending(
     k: &Kernel,
@@ -3616,6 +4419,17 @@ fn plan_ending(
         return Ok(None);
     }
     for (p, w) in plans.iter_mut().zip(&wedges) {
+        // a concave edge's fill ends where its faces, carried on, close it
+        if !w.concave {
+            let [at_start, at_end] = faces_go_on_past_ends(k, b, w, p.reach, tolerance)?;
+            if at_start {
+                p.from = 0.0;
+            }
+            if at_end {
+                p.to = (w.end - w.start).length();
+            }
+            p.makes_end_face = [at_start, at_end];
+        }
         bound_run(k, b, &wedges, w, p)?;
     }
     Ok(Some(plans))
@@ -3909,6 +4723,16 @@ impl RunOut {
         self.stops = limited(self.line_stops()).stops;
         self.strip_stops = Some(runs.map(|run| limited(run.line_stops())));
         self.picks = [from, to];
+    }
+
+    /// Whether the run ends at the edge's start, and at its end, in the plane square to the
+    /// edge there ([`RunOut::from`] or [`RunOut::to`] is that end): a face of the edge goes on
+    /// past it ([`faces_go_on_past_ends`]), so the prism's flat face there is the blend's end.
+    /// Not at the ends of [`plan_to_square_ends`] and [`plan_chamfer_through_walls`], square to
+    /// the edge too: they lie in the planes of the part's own faces there.
+    #[must_use]
+    pub fn makes_end_face(&self) -> [bool; 2] {
+        self.makes_end_face
     }
 
     /// Whether the prism over `[from, to]` takes every pick it is for. Which
@@ -4233,6 +5057,7 @@ pub(crate) fn one(
         section,
         from: -past,
         to: length + past,
+        makes_end_face: [false; 2],
         stops: [None, None],
         strip_stops: None,
         loose_stops: None,
@@ -4275,6 +5100,91 @@ fn fits(
 ) -> Result<bool> {
     Ok(ends_curved(k, b, w, reach, tolerance, narrow_counts)?
         && band_on_its_faces(k, b, w, reach, tolerance, &[])?)
+}
+
+/// For each end of the convex edge `w` (its start, its end), whether a face of the edge goes on
+/// past that end across the edge's line. It does where the face's other edge at that vertex
+/// leaves the vertex back along the edge (within [`TANGENT`] of the edge's own direction from
+/// the vertex: the two meet in a cusp) and bends off the edge's line to the side the face does
+/// not lie on beside the edge: by its curvature at the vertex ([`leaving_bend`]) it is more
+/// than `tolerance` off the line one `reach` on. Beside the edge the face lies on its own side
+/// of the edge's line alone, so the sliver between the two edges is not the face's and the
+/// face lies beyond the other edge: its corner at the vertex is a whole turn less that sliver,
+/// and it holds the edge's line past the vertex with both sides of it.
+///
+/// The edge ends there although its face does not: the edge's other face has left it and turned
+/// back beside it (a post touching the wall along a line, the air between the two walls closing
+/// to a point at the end). [`straight_wedge`] reads the knife edge between those two walls as
+/// tangent, not concave, yet the part does not fall away past such an end: it stands solid
+/// under the face, and the section carried on would cut a groove in it along the edge's line
+/// that no blend of the edge takes (tangency-labs/solidcore#3795). The blend ends at that
+/// vertex instead, in the plane square to its edge ([`RunOut::makes_end_face`]), as the blend
+/// corner's End does where a rail never reaches its side edge and that edge is nearest the rail
+/// at the vertex. It is the vertex's event: neither the blend's size nor what lies in the face
+/// past the vertex changes it. An other edge with no curvature there, or none within the
+/// tolerance, decides nothing, and the end is carried on as before.
+fn faces_go_on_past_ends(
+    k: &Kernel,
+    b: &Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<[bool; 2]> {
+    let mut goes_on = [false; 2];
+    // the way the edge leaves its start and its end
+    let leaves = [w.along, w.along * -1.0];
+    for ((held, v), leave) in goes_on.iter_mut().zip(w.vertices).zip(leaves) {
+        for other in vertex::edges(b, v, None)? {
+            if other == w.edge {
+                continue;
+            }
+            let Some(out) = leaving_tangent(k, b, other, v)? else {
+                continue;
+            };
+            if out.dot(leave) < TANGENT {
+                continue;
+            }
+            let Some(bend) = leaving_bend(k, b, other, v)? else {
+                continue;
+            };
+            let faces = edge::faces(b, other, None)?;
+            for (face, into) in w.faces.iter().zip(&w.into) {
+                // how far into the face from the edge's line the other edge is, one reach on
+                let off = 0.5 * bend.dot(*into) * reach * reach;
+                if faces.contains(face) && off < -tolerance {
+                    *held = true;
+                }
+            }
+        }
+    }
+    Ok(goes_on)
+}
+
+/// The curvature vector of `e` at its end on `v`: square to its tangent there, towards its
+/// centre of curvature, as long as its curvature. `None` where the edge has no curve or its
+/// derivative there vanishes.
+fn leaving_bend(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    let at_start = edge::start_vertex(b, e)? == Some(v);
+    let t = if at_start {
+        interval.min()
+    } else {
+        interval.max()
+    };
+    let derivatives = curve.evaluate(k, t, 2, !at_start, true)?;
+    let (Some(&d1), Some(&d2)) = (derivatives.get(1), derivatives.get(2)) else {
+        return Ok(None);
+    };
+    let len = d1.length();
+    if !(len > EFF_ZERO && len.is_finite()) {
+        return Ok(None);
+    }
+    let speed = len * len;
+    let across = d2 - d1 * (d2.dot(d1) / speed);
+    Ok(Some(across * (1.0 / speed)))
 }
 
 /// [`fits`]' first test: a face at one of `w`'s ends that is not one of its two faces is curved,
@@ -4370,7 +5280,7 @@ fn band_on_its_faces(
 /// # Errors
 /// The kernel's errors from the topology walk.
 #[allow(clippy::too_many_arguments)]
-fn holds_contact_line(
+pub(super) fn holds_contact_line(
     k: &Kernel,
     b: &mut Brep,
     w: &StraightWedge,
@@ -4397,6 +5307,126 @@ fn holds_contact_line(
     Ok(regions
         .iter()
         .any(|r| segment_in_region(r, a, z, tolerance / 2.0) == Some(true)))
+}
+
+/// The loops of a flat face that come into a rectangle of its plane ([`loops_in_box`]).
+pub(super) struct InBox {
+    /// Whether an outer loop does.
+    pub outer: bool,
+    /// The bounds of each hole's loop that does: its control points' least and greatest.
+    pub holes: Vec<(Vec2, Vec2)>,
+}
+
+/// The loops of the planar `face` that come within half the tolerance of the rectangle from
+/// `low` to `high`, read in the face's own plane in the frame of `w`'s edge start, the edge's
+/// direction and `into`, as [`holds_contact_line`] reads it. `None` where the face holds a loop
+/// that is not read exactly in that plane, or where one is not decided.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn loops_in_box(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    face: FaceId,
+    into: Vec3,
+    low: Vec2,
+    high: Vec2,
+    tolerance: f64,
+) -> Result<Option<InBox>> {
+    let frame = Frame {
+        origin: [w.start.x, w.start.y, w.start.z],
+        x_axis: [w.along.x, w.along.y, w.along.z],
+        y_axis: [into.x, into.y, into.z],
+    };
+    let regions = match planar_face_regions(k, b, &frame, tolerance, |f, _| Ok(f == face)) {
+        Ok(read) => read.regions,
+        Err(SolidError::Unsupported { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if regions.is_empty() {
+        return Ok(None);
+    }
+    let near = tolerance / 2.0;
+    let (low, high) = (low - Vec2::new(near, near), high + Vec2::new(near, near));
+    let mut met = InBox {
+        outer: false,
+        holes: Vec::new(),
+    };
+    for region in &regions {
+        for (hole, l) in
+            std::iter::once((false, &region.outer)).chain(region.holes.iter().map(|h| (true, h)))
+        {
+            let mut comes_in = false;
+            let mut least = Vec2::new(f64::INFINITY, f64::INFINITY);
+            let mut most = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for s in &l.segs {
+                let Some(spans) = s.spans() else {
+                    return Ok(None);
+                };
+                for span in spans {
+                    for p in span.iter().map(|&q| point_of(q)) {
+                        least = Vec2::new(least.x.min(p.x), least.y.min(p.y));
+                        most = Vec2::new(most.x.max(p.x), most.y.max(p.y));
+                    }
+                    if !comes_in {
+                        let Some(clear) = clear_of_box(span, low, high) else {
+                            return Ok(None);
+                        };
+                        comes_in = !clear;
+                    }
+                }
+            }
+            if comes_in {
+                if hole {
+                    met.holes.push((least, most));
+                } else {
+                    met.outer = true;
+                }
+            }
+        }
+    }
+    Ok(Some(met))
+}
+
+/// Whether the rational Bézier `span` stays out of the rectangle from `low` to `high`: split
+/// until each piece's control points (which hold the piece, its weights being positive) lie all
+/// past one side of the rectangle, or an end of a piece (a point of the span) lies in it. None
+/// for a weight that is not positive and finite, or a piece still undecided after
+/// [`SPLIT_DEPTH`] halvings.
+fn clear_of_box(span: Vec<H2>, low: Vec2, high: Vec2) -> Option<bool> {
+    let mut todo = vec![(span, 0u32)];
+    while let Some((c, depth)) = todo.pop() {
+        if c.iter()
+            .any(|q| !(q[2] > 0.0 && q.iter().all(|x| x.is_finite())))
+        {
+            return None;
+        }
+        let pts: Vec<Vec2> = c.iter().map(|&q| point_of(q)).collect();
+        if pts.iter().all(|p| p.x < low.x)
+            || pts.iter().all(|p| p.x > high.x)
+            || pts.iter().all(|p| p.y < low.y)
+            || pts.iter().all(|p| p.y > high.y)
+        {
+            continue;
+        }
+        if pts
+            .first()
+            .into_iter()
+            .chain(pts.last())
+            .any(|p| p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y)
+        {
+            return Some(false);
+        }
+        if depth >= SPLIT_DEPTH {
+            return None;
+        }
+        let (l, r) = halves(&c);
+        todo.push((l, depth + 1));
+        todo.push((r, depth + 1));
+    }
+    Some(true)
 }
 
 /// Whether the segment from `a` to `b` lies wholly in `region`: both ends held by it
@@ -4639,6 +5669,37 @@ mod tests {
             .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
         let i = usize::from(w.normals[0].z < 0.5);
         Ok((w, w.faces[i], w.into[i]))
+    }
+
+    #[test]
+    fn chamfer_pair_scan_polls_even_when_the_pair_is_skipped() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::default(), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        let separation = ChamferCutSeparation {
+            picks: vec![(w, 0.5), (w, 0.5)],
+            tolerance: 1e-8,
+        };
+        assert!(separation.pairs(None).next().is_none());
+        let spent = CancelToken::with_fuel(0);
+        assert!(matches!(
+            separation.pairs(Some(&spent)).next(),
+            Some(Err(SolidError::OutOfFuel { .. }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn chamfer_pair_rejects_non_finite_distance_or_reach() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::default(), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        assert!(chamfer_sections_near(&w, &w, [f64::MAX; 2], 1e-8).is_err());
+
+        let mut invalid = w;
+        invalid.start.x = f64::NAN;
+        assert!(chamfer_sections_near(&w, &invalid, [0.5; 2], 1e-8).is_err());
+        Ok(())
     }
 
     /// A short excursion between the samples of `is_linear` does not cover the line.
