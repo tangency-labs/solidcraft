@@ -50,7 +50,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::query::QueryFailure;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::{gamma, Verdict};
 use crate::geom::extent1d::Extent1d;
@@ -1313,19 +1312,19 @@ fn walk(
     if stop(least.min(best.upper), best.upper) {
         return Ok((least.min(best.upper), true));
     }
+    // (also where the bounds settle a contact before a pair is taken for its witness)
+    let first = nearest.and_then(|(_, i, j)| faces_a.get(i).zip(faces_b.get(j)));
+    if let (None, Some(((ia, _, x), (ib, _, y)))) = (best.witness, first) {
+        k.check_cancelled(OP)?;
+        let onto = if solid_gap {
+            Projection::ToTrim
+        } else {
+            projection
+        };
+        witness_from(k, (&mut *a, *ia, x), (&mut *b, *ib, y), best, onto)?;
+    }
     let mut floor = 0.0_f64;
     if solid_gap {
-        let first = nearest.and_then(|(_, i, j)| faces_a.get(i).zip(faces_b.get(j)));
-        if let (None, Some(((ia, _, x), (ib, _, y)))) = (best.witness, first) {
-            k.check_cancelled(OP)?;
-            witness_from(
-                k,
-                (&mut *a, *ia, x),
-                (&mut *b, *ib, y),
-                best,
-                Projection::ToTrim,
-            )?;
-        }
         floor = parted(best.witness);
         if stop(floor.max(least).min(best.upper), best.upper) {
             return Ok((floor.max(least).min(best.upper), true));
