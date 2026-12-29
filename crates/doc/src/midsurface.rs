@@ -7454,6 +7454,8 @@ mod tests {
         assert!(tips > 0);
     }
 
+    // The stub build has no solidcore to answer the held bodies' queries, nor the helper that holds them.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_held_bodys_loops_are_read_without_its_record() {
         // Bodies another kernel holds, which answers their queries: the same answers as for the
