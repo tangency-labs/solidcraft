@@ -527,6 +527,38 @@ fn the_flats_point_lies_on_the_anchor() {
     }
 }
 
+/// One rule for a flat line along a ruling: it may end at the tip, or short of it, not pass it. By
+/// hand, for a cone of half angle 30° with radius 20 at z = 0: the point `ρ` from the tip has the
+/// radius `ρ/2` and lies `ρ √3/2` above the tip; a flat ray 45° from the anchor's is 90° round.
+#[test]
+fn a_ruling_ends_at_the_tip_but_does_not_pass_it() {
+    let anchor = on_cone();
+    let span = [0.0, 1.0];
+    let high = 3.0_f64.sqrt() / 2.0;
+    let tip = -20.0 * 3.0_f64.sqrt();
+    let half = 0.5_f64.sqrt();
+    // The flat direction from the tip, and the direction round the axis it folds to.
+    for (flat, round) in [([0.0, 1.0], [1.0, 0.0]), ([-half, half], [0.0, -1.0])] {
+        let at = |rho: f64| [flat[0] * rho, flat[1] * rho - 40.0];
+        let hand = |rho: f64| [0.5 * rho * round[0], 0.5 * rho * round[1], tip + rho * high];
+        for near in [1.0, 1e-3, 0.0] {
+            let made = folded(&anchor, &line(at(14.0), at(near)), span, TARGET).unwrap();
+            assert!(matches!(made.curve, Curve::Line { .. }), "{made:?}");
+            assert!(made.bound <= TARGET);
+            let [a, b] = ends(&made);
+            close(a, hand(14.0), 1e-9);
+            close(b, hand(near), 1e-9);
+        }
+        for past in [-1e-3, -1.0, -14.0] {
+            let why = refusal(&anchor, &line(at(14.0), at(past)), span);
+            assert_eq!(why, DevelopFailure::AtApex, "{past}");
+        }
+    }
+    // Not a ruling: a line that ends beside the tip, within the target of it.
+    let off = line([-10.0, -30.0], [5e-7, -40.0]);
+    assert_eq!(refusal(&anchor, &off, span), DevelopFailure::AtApex);
+}
+
 /// On a cone a curve that meets the ray behind the tip, or goes round the tip, is refused, and so is
 /// one that comes to the tip; one that passes near either is not. The flat's tip is at (0, -40).
 #[test]

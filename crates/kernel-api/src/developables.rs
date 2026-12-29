@@ -119,7 +119,7 @@ pub trait Developables: Backend {
     /// # Errors
     ///
     /// [`WrapRefused`]: [`DevelopRefused::Apex`] for a curve that comes within `target` of a cone's
-    /// apex, [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], and as
+    /// apex (a straight line along the cone's side may end there), [`DevelopRefused::BehindApex`], [`DevelopRefused::NotCertified`], and as
     /// [`Developables::chart_point`] for a surface or a curve the kernel does not read.
     fn wrap_curves(
         &self,
