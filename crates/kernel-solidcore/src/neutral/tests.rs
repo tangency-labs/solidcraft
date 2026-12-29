@@ -190,6 +190,27 @@ fn turned() -> (Body, f64) {
     (body, 2.0 * PI * 6.0 * 36.0)
 }
 
+/// The arch of [`turned`] and its volume, its wall held as a revolution. The kernel's own turning
+/// makes a net, so the wall is stated as a revolution of the curve its seam runs on, as another
+/// kernel would state it, and read.
+fn turned_by_definition() -> (Body, f64) {
+    let (body, volume) = turned();
+    let mut given = to_neutral(&body).unwrap();
+    let wall = given.model.surfaces.iter().position(|s| matches!(s.carrier, model::SurfaceCarrier::Nurbs(_))).expect("the arch's wall");
+    let seam = body.record().edges.iter().position(|e| matches!(e.curve, Curve::Spline { .. })).expect("the wall's seam");
+    let start = body.record().vertices[body.record().edges[seam].vertices[0] as usize].point;
+    given.model.surfaces[wall].carrier = model::SurfaceCarrier::Revolution { profile: format!("k{seam}"), origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
+    let id = given.model.surfaces[wall].id.clone();
+    for f in given.model.faces.iter_mut().filter(|f| f.surface == id) {
+        // ∂angle × ∂profile is up, out of the body, for a profile that runs inward from radius 9.
+        f.sense = if (start[0] * start[0] + start[2] * start[2]).sqrt() > 6.0 { model::Sense::Forward } else { model::Sense::Reversed };
+    }
+    given.model.coedges.iter_mut().for_each(|c| c.pcurve = None);
+    let read = from_neutral(&given).unwrap().body;
+    assert!(read.record().faces.iter().any(|f| matches!(f.surface, Surface::PlacedRevolution { .. })), "the record holds the revolution");
+    (read, volume)
+}
+
 /// A turn of 0.7 about (1, 2, 2)/3 and a move, by columns.
 fn motion() -> [[f64; 4]; 4] {
     let (k, (s, c)) = ([1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], (0.7_f64.det_sin(), 0.7_f64.det_cos()));
@@ -429,22 +450,7 @@ fn nurbs_walls_and_their_pcurves_cross() {
 
 #[test]
 fn revolutions_cross_by_their_profile_where_they_are_placed() {
-    // The kernel's own turning makes a net, so the arch's wall is stated as a revolution of the
-    // curve its seam runs on, as another kernel would state it, and read.
-    let (body, volume) = turned();
-    let mut given = to_neutral(&body).unwrap();
-    let wall = given.model.surfaces.iter().position(|s| matches!(s.carrier, model::SurfaceCarrier::Nurbs(_))).expect("the arch's wall");
-    let seam = body.record().edges.iter().position(|e| matches!(e.curve, Curve::Spline { .. })).expect("the wall's seam");
-    let start = body.record().vertices[body.record().edges[seam].vertices[0] as usize].point;
-    given.model.surfaces[wall].carrier = model::SurfaceCarrier::Revolution { profile: format!("k{seam}"), origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
-    let id = given.model.surfaces[wall].id.clone();
-    for f in given.model.faces.iter_mut().filter(|f| f.surface == id) {
-        // ∂angle × ∂profile is up, out of the body, for a profile that runs inward from radius 9.
-        f.sense = if (start[0] * start[0] + start[2] * start[2]).sqrt() > 6.0 { model::Sense::Forward } else { model::Sense::Reversed };
-    }
-    given.model.coedges.iter_mut().for_each(|c| c.pcurve = None);
-    let read = from_neutral(&given).unwrap().body;
-    assert!(read.record().faces.iter().any(|f| matches!(f.surface, Surface::PlacedRevolution { .. })), "the record holds the revolution");
+    let (read, volume) = turned_by_definition();
     let placed = crate::transform_matrix(&read, motion()).unwrap();
     for (what, body) in [("a turned arch", &read), ("a turned arch, moved", &placed)] {
         let (given, _) = round_trip(what, body, Some(volume), None);
@@ -623,6 +629,280 @@ fn units_and_placements_are_read() {
     close("placed carriers", measure_mass(&back.body).unwrap().volume, 20.0 * PI, 1.0 + 28.0 * PI);
 }
 
+/// `m` with each line's direction made `speed` long, given the line's length over its edge, and
+/// all that goes by the line's parameter with it: the same lines at the same places.
+fn at_speed(m: &mut model::Model, speed: impl Fn(f64) -> f64) {
+    let mut lines = 0;
+    for edge in &mut m.edges {
+        let model::EdgeCarrier::Bounded { curve, interval: [a, b] } = &mut edge.carrier else { continue };
+        let on = m.curves.iter_mut().find(|c| c.id == *curve).expect("the edge's curve");
+        let model::CurveCarrier::Line { direction, .. } = &mut on.carrier else { continue };
+        let s = speed(*b - *a);
+        assert!((v(direction[0], direction[1], direction[2]).len() - 1.0).abs() < 1e-12, "written at length 1");
+        *direction = direction.map(|x| x * s);
+        (*a, *b) = (*a / s, *b / s);
+        for coedge in m.coedges.iter_mut().filter(|c| c.edge == edge.id) {
+            match &mut coedge.pcurve {
+                Some(model::Pcurve::Line { direction, .. }) => *direction = direction.map(|x| x * s),
+                Some(model::Pcurve::Nurbs(n)) => n.knots.iter_mut().for_each(|t| *t /= s),
+                None => {}
+                Some(other) => panic!("{other:?} over a line"),
+            }
+        }
+        lines += 1;
+    }
+    assert!(lines > 0, "it has straight edges");
+}
+
+/// A line's direction carries its speed: another writer may run every straight edge from 0 to 1.
+#[test]
+fn a_line_is_read_at_the_speed_its_direction_gives() {
+    let rod = cylinder(v(1.0, 2.0, 3.0), v(1.0, 1.0, 0.5), 2.0, 5.0).unwrap();
+    for (what, body, volume, area) in [("a block", block(), 400.0, 360.0), ("a cylinder", rod, 20.0 * PI, 28.0 * PI)] {
+        let written = to_neutral(&body).unwrap();
+        // The square of the last two is not finite or nothing.
+        let speeds: [(&str, fn(f64) -> f64); 5] =
+            [("its edge's length", |length| length), ("a thousandth", |_| 0.001), ("250", |_| 250.0), ("1e200", |_| 1e200), ("1e-200", |_| 1e-200)];
+        for (speed, of) in speeds {
+            for (unit, mm) in [(model::LengthUnit::Millimetre, 1.0), (model::LengthUnit::Centimetre, 10.0)] {
+                let what = format!("{what} in {unit:?}, its lines at {speed}");
+                let mut given = written.clone();
+                given.model.units = unit;
+                at_speed(&mut given.model, of);
+                // Half of the lines behind a placement, which turns the direction and keeps its length.
+                let m = motion();
+                let there = model::Placement { rows: [0, 1, 2].map(|i| [m[0][i], m[1][i], m[2][i], 0.0]) };
+                let mut placed = Vec::new();
+                for c in given.model.curves.iter_mut().step_by(2) {
+                    let model::CurveCarrier::Line { origin, direction } = &mut c.carrier else { continue };
+                    let back = |p: [f64; 3]| [0, 1, 2].map(|j| p[0] * m[j][0] + p[1] * m[j][1] + p[2] * m[j][2]);
+                    (*origin, *direction) = (back(*origin), back(*direction));
+                    let id = c.id.clone();
+                    c.id = format!("{id} turned back");
+                    placed.push(model::Curve { carrier: model::CurveCarrier::Placed { basis: c.id.clone(), placement: there }, id });
+                }
+                given.model.curves.extend(placed);
+                let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+                assert_eq!(back.edges.len(), body.record().edges.len(), "{what}: each edge read");
+                let mass = measure_mass(&back.body).unwrap();
+                let (volume, area) = (volume * mm * mm * mm, area * mm * mm);
+                close(&format!("{what}: volume"), mass.volume, volume, 1.0 + area);
+                close(&format!("{what}: area"), mass.area, area, 1.0 + area);
+            }
+        }
+    }
+}
+
+/// The straight wire edges of [`with_wires`] by their vertices alone: a line's speed says nothing.
+#[test]
+fn a_wire_on_a_line_without_its_parameters_lies_between_its_vertices() {
+    let body = with_wires(&flat_sheet(), 0);
+    let written = to_neutral(&body).unwrap();
+    for by in [1.0, 250.0, 1e200, 1e-200] {
+        let what = format!("wires on lines at {by}");
+        let mut given = written.clone();
+        let m = &mut given.model;
+        let wires: Vec<_> = m.shells.iter().flat_map(|s| s.wire_edges.clone()).collect();
+        let mut lines = 0;
+        for edge in m.edges.iter_mut().filter(|e| wires.contains(&e.id)) {
+            let model::EdgeCarrier::Bounded { curve, .. } = &edge.carrier else { panic!("a bounded edge") };
+            let curve = curve.clone();
+            let on = m.curves.iter_mut().find(|c| c.id == curve).expect("the edge's curve");
+            let model::CurveCarrier::Line { direction, .. } = &mut on.carrier else { continue };
+            *direction = direction.map(|x| x * by);
+            edge.carrier = model::EdgeCarrier::Curve(curve);
+            lines += 1;
+        }
+        assert_eq!(lines, 2, "{what}: the one on the faces and the one after the arc");
+        let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+        wires_crossed(&what, &body, &back);
+    }
+}
+
+/// A line whose ends or parameter leave the finite numbers is refused, on faces and as a wire.
+#[test]
+fn a_line_that_is_not_finite_is_refused_by_name() {
+    let written = to_neutral(&with_wires(&flat_sheet(), 0)).unwrap();
+    let wires: Vec<_> = written.model.shells.iter().flat_map(|s| s.wire_edges.clone()).collect();
+    for wire in [false, true] {
+        for (what, speed, interval) in [("ends beyond every number", 1e308, None), ("a parameter that hardly runs", 1.0, Some([0.0, 1e-310]))] {
+            let mut given = written.clone();
+            let m = &mut given.model;
+            let (edge, line) = m
+                .edges
+                .iter_mut()
+                .filter(|e| wires.contains(&e.id) == wire)
+                .find_map(|e| {
+                    let model::EdgeCarrier::Bounded { curve, .. } = &e.carrier else { return None };
+                    let line = m.curves.iter().position(|c| c.id == *curve && matches!(c.carrier, model::CurveCarrier::Line { .. }))?;
+                    Some((e, line))
+                })
+                .expect("a straight edge");
+            let model::EdgeCarrier::Bounded { interval: on, .. } = &mut edge.carrier else { panic!("a bounded edge") };
+            *on = interval.unwrap_or(*on);
+            let model::CurveCarrier::Line { direction, .. } = &mut m.curves[line].carrier else { panic!("a line") };
+            *direction = direction.map(|x| x * speed);
+            let id = edge.id.clone();
+            let e = from_neutral(&given).map(|_| ()).expect_err(what).to_string();
+            assert!(e.contains(&id) && e.contains("which is not finite"), "{what}, a wire: {wire}: {e}");
+        }
+    }
+}
+
+/// The axes of a frame and the axis of a revolution give a direction alone, and an extrusion's
+/// vector runs its surface no further than its face: none of them at length 1 is the same body.
+#[test]
+fn axes_are_read_at_any_length() {
+    let (ring, ring_volume) = turned_by_definition();
+    let sphere = crate::sphere(v(1.0, -1.0, 2.0), 3.0).unwrap();
+    let torus = crate::torus(v(0.0, 0.0, 0.0), 5.0, 1.0).unwrap();
+    let rod = cylinder(v(1.0, 2.0, 3.0), v(1.0, 1.0, 0.5), 2.0, 5.0).unwrap();
+    let bodies = [
+        ("a block", block(), 400.0),
+        ("a cylinder", rod, 20.0 * PI),
+        ("a cone", cone(), 4.0 * PI),
+        ("a sphere", sphere, 36.0 * PI),
+        ("a torus", torus, 10.0 * PI * PI),
+        ("an arch turned", ring, ring_volume),
+    ];
+    let mut met = [0; 3];
+    for (what, body, volume) in bodies {
+        for by in [0.01, 40.0] {
+            let what = format!("{what}, its axes {by} long");
+            let mut given = to_neutral(&body).unwrap();
+            let long = |d: &mut [f64; 3]| *d = d.map(|x| x * by);
+            for s in &mut given.model.surfaces {
+                use model::SurfaceCarrier as On;
+                match &mut s.carrier {
+                    On::Plane { frame }
+                    | On::Cylinder { frame, .. }
+                    | On::Cone { frame, .. }
+                    | On::Sphere { frame, .. }
+                    | On::Torus { frame, .. } => {
+                        long(&mut frame.axis);
+                        long(&mut frame.x);
+                        met[0] += 1;
+                    }
+                    On::Revolution { axis, .. } => {
+                        long(axis);
+                        met[1] += 1;
+                    }
+                    _ => {}
+                }
+            }
+            for c in &mut given.model.curves {
+                if let model::CurveCarrier::Circle { frame, .. } | model::CurveCarrier::Ellipse { frame, .. } = &mut c.carrier {
+                    long(&mut frame.axis);
+                    long(&mut frame.x);
+                    met[2] += 1;
+                }
+            }
+            let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+            let mass = measure_mass(&back.body).unwrap();
+            close(&what, mass.volume, volume, 1.0 + mass.area);
+        }
+    }
+    assert!(met.iter().all(|n| *n > 0), "surfaces, revolutions and curves: {met:?}");
+}
+
+/// Bodies as scx writes them (`scx/`, made by scx from the dimensions below): another kernel's use
+/// of the model, not solidcore's own.
+#[test]
+fn bodies_scx_wrote_are_read() {
+    let slant = 13.0_f64.sqrt();
+    let bodies = [
+        ("a block 10 by 8 by 4", include_str!("scx/block.json"), 320.0, 304.0, [6, 12]),
+        ("the block with a hole of radius 2", include_str!("scx/drilled.json"), 320.0 - 16.0 * PI, 304.0 + 8.0 * PI, [7, 15]),
+        ("a cylinder of radius 2, 5 high", include_str!("scx/cylinder.json"), 20.0 * PI, 28.0 * PI, [3, 3]),
+        ("a cone of radius 2, 3 high", include_str!("scx/cone.json"), 4.0 * PI, PI * (4.0 + 2.0 * slant), [2, 2]),
+    ];
+    for (what, text, volume, area, count) in bodies {
+        let model = model::json::read(text).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let faces: Vec<_> = (0_u64..).zip(&model.faces).map(|(i, f)| (i, f.id.clone())).collect();
+        let edges: Vec<_> = (0_u64..).zip(&model.edges).map(|(i, e)| (i, e.id.clone())).collect();
+        assert_eq!([faces.len(), edges.len()], count, "{what}: written");
+        let given = NeutralBody { model, faces, edges, not_kept: Vec::new() };
+        let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+        assert_eq!([back.faces.len(), back.edges.len()], count, "{what}: each face and edge read");
+        assert!(back.made_faces.is_empty() && back.made_edges.is_empty(), "{what}: made {:?} {:?}", back.made_faces, back.made_edges);
+        assert!(back.not_kept.is_empty(), "{what}: {:?}", back.not_kept);
+        let mass = measure_mass(&back.body).unwrap();
+        close(&format!("{what}: volume"), mass.volume, volume, 1.0 + area);
+        close(&format!("{what}: area"), mass.area, area, 1.0 + area);
+    }
+}
+
+/// The spline of a helix of `turns` turns, of radius 5 and pitch 1.5, from height `z` at angle 0:
+/// a cubic through its points and slopes, its parameter the angle.
+fn helix(turns: u32, z: f64) -> model::NurbsCurve {
+    let spans = 160 * turns;
+    let step = f64::from(turns) * 2.0 * PI / f64::from(spans);
+    let (mut knots, mut points) = (vec![0.0; 4], Vec::new());
+    for i in 0..=spans {
+        let angle = f64::from(i) * step;
+        let (sin, cos) = angle.det_sin_cos();
+        let rise = 1.5 / (2.0 * PI);
+        let (at, slope) = ([5.0 * cos, 5.0 * sin, z + rise * angle], [-5.0 * sin, 5.0 * cos, rise]);
+        let along = |by: f64| std::array::from_fn(|k| at[k] + by * slope[k]);
+        match i {
+            0 => points.extend([at, along(step / 3.0)]),
+            i if i == spans => points.extend([along(-step / 3.0), at]),
+            _ => {
+                points.extend([along(-step / 3.0), along(step / 3.0)]);
+                knots.extend([angle; 2]);
+            }
+        }
+    }
+    knots.extend([f64::from(spans) * step; 4]);
+    model::NurbsCurve { degree: 3, knots, points, weights: None, periodic: false }
+}
+
+/// A band 0.5 high that winds eight times round a cylinder of radius 5, between two helices, with
+/// no flat curves given. Each helix takes over 2048 control points there, where a file's edge is
+/// cut in two.
+#[test]
+fn an_edge_that_winds_many_times_round_its_face_is_read_in_one_piece() {
+    let mut given = to_neutral(&flat_sheet()).unwrap();
+    let m = &mut given.model;
+    let (low, high) = (helix(8, 0.0), helix(8, 0.5));
+    let run = [0.0, *low.knots.last().unwrap()];
+    let corners = [[5.0, 0.0, 0.0], [5.0, 0.0, 12.0], [5.0, 0.0, 12.5], [5.0, 0.0, 0.5]];
+    m.surfaces[0].carrier =
+        model::SurfaceCarrier::Cylinder { frame: model::Frame { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0] }, radius: 5.0 };
+    m.faces[0].sense = model::Sense::Forward;
+    let model::Boundary::Ring(ring) = m.loops[0].boundary.clone() else { panic!("four edges") };
+    assert_eq!((m.faces.len(), ring.len(), m.edges.len()), (1, 4, 4));
+    for (k, id) in ring.iter().enumerate() {
+        let coedge = m.coedges.iter_mut().find(|c| c.id == *id).unwrap();
+        // Up one helix, up a line, down the other helix and down a line.
+        coedge.pcurve = None;
+        coedge.sense = if k < 2 { model::Sense::Forward } else { model::Sense::Reversed };
+        let mut ends = [corners[k], corners[(k + 1) % 4]];
+        if k >= 2 {
+            ends.reverse();
+        }
+        let edge = m.edges.iter_mut().find(|e| e.id == coedge.edge).unwrap();
+        (edge.start, edge.end) = (format!("corner {:?}", ends[0]), format!("corner {:?}", ends[1]));
+        let model::EdgeCarrier::Bounded { curve, interval } = &mut edge.carrier else { panic!("a bounded edge") };
+        let on = m.curves.iter_mut().find(|c| c.id == *curve).unwrap();
+        (on.carrier, *interval) = match k {
+            0 => (model::CurveCarrier::Nurbs(low.clone()), run),
+            2 => (model::CurveCarrier::Nurbs(high.clone()), run),
+            _ => (model::CurveCarrier::Line { origin: ends[0], direction: [0.0, 0.0, 1.0] }, [0.0, 0.5]),
+        };
+    }
+    m.vertices = corners.map(|point| model::Vertex { id: format!("corner {point:?}"), point, tolerance: None }).to_vec();
+    let back = from_neutral(&given).unwrap();
+    assert_eq!([back.faces.len(), back.edges.len(), back.body.record().edges.len()], [1, 4, 4]);
+    assert!(back.split_edges().is_empty() && back.made_edges.is_empty(), "{:?} {:?}", back.split_edges(), back.made_edges);
+    // On the cylinder unrolled it is a parallelogram: 0.5 high all along 16π times 5.
+    let area = 40.0 * PI;
+    close("the band's area", measure_mass(&back.body).unwrap().area, area, 1.0 + area);
+}
+
 #[test]
 fn an_extrusion_is_read_and_its_spline_named() {
     let ellipse =
@@ -645,7 +925,7 @@ fn an_extrusion_is_read_and_its_spline_named() {
         } else {
             format!("k{}", ellipse(&body))
         };
-        given.model.surfaces[wall].carrier = model::SurfaceCarrier::Extrusion { profile, vector: [0.0, 0.0, 1.0] };
+        given.model.surfaces[wall].carrier = model::SurfaceCarrier::Extrusion { profile, vector: [0.0, 0.0, 2.5] };
         let id = given.model.surfaces[wall].id.clone();
         for f in given.model.faces.iter_mut().filter(|f| f.surface == id) {
             // The wall's normal as an extrusion's, ∂profile × up: outward for a profile that runs
