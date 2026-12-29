@@ -54,6 +54,7 @@
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -1646,16 +1647,15 @@ fn end_face(cap: &Body, out: [f64; 3], at: [f64; 3]) -> Result<Option<usize>> {
     Ok(None)
 }
 
-/// The outline of record face `face` of `body` as profile curves, in its loop's order. None: the
-/// face is not bounded by one loop of edges.
+/// The outline of face `face` of `body` as profile curves, in its loop's order. None: the face is
+/// not bounded by one loop of edges, or the kernel gives no curve for one of them.
 fn outline(body: &Body, face: usize) -> Result<Option<Vec<Curve>>> {
-    let record = body.try_record()?;
-    let Some(f) = record.faces.get(face) else { return Ok(None) };
-    let [solidcraft_kernel::api::record::brep::Loop::Edges { edges }] = &f.loops[..] else { return Ok(None) };
+    let Some(loops) = body.topology().face_loops(face) else { return Ok(None) };
+    let [TopoLoop::Edges(edges)] = &loops[..] else { return Ok(None) };
     let mut out = Vec::new();
-    for used in edges {
-        let Some(edge) = record.edges.get(used.edge as usize) else { return Ok(None) };
-        out.extend(profiles::curve_pieces(edge.nurbs.as_deref().unwrap_or(&edge.curve), edge.interval)?);
+    for &(edge, _) in edges {
+        let Some(edge) = body.edge_exact(edge as usize) else { return Ok(None) };
+        out.extend(profiles::curve_pieces(edge.parameters(), edge.interval)?);
     }
     Ok(Some(out))
 }

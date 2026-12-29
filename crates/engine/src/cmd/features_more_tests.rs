@@ -1013,7 +1013,7 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
         let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft");
+        assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-draft");
         saved.records.as_object_mut().unwrap().remove("rib_draft_records");
         assert!(!saved.supports_rib_draft(&s.doc));
         assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
@@ -2134,7 +2134,7 @@ fn rib_and_web_make_separate_fitted_walls() {
         let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-new-body");
+        assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-new-body");
         saved.records.as_object_mut().unwrap().remove("rib_new_body_records");
         assert!(!saved.supports_rib_new_body(&s.doc));
         assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
@@ -2183,7 +2183,7 @@ fn drafted_and_separate_walls_are_saved_together() {
     let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-    assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft+rib-new-body");
+    assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-draft+rib-new-body");
     assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_ok());
     for (record, draft, new_body) in [("rib_draft_records", false, true), ("rib_new_body_records", true, false)] {
         let mut older = s.model.saved(&s.doc).unwrap();
@@ -3043,6 +3043,110 @@ fn a_rib_on_a_cylinder_saved_by_0_69_0_rebuilds_from_exact_faces() {
     }
     let want = 100.0 * std::f64::consts::PI + 92.0 - 25.0 * 0.8_f64.det_asin();
     assert!((volume(&mut opened) - want).abs() < 1e-5, "{} versus {want}", volume(&mut opened));
+}
+
+/// What a rib at 45° adds to a wall with a hole below its upper end (#43908). The rib is `t` thick on
+/// the plane y = 0 and runs from (0, c) on the wall down to (c, 0) on the floor, so it fills
+/// t c²/2 before the wall. In the hole, `r` across half and centred at height `z`, it fills what
+/// lies below the run through the hole's top edge, x > height - (z + r): at a height u above the
+/// centre that is r - u long, and over a slice of half height h the integral is 2 r h. Over the
+/// thickness h is `r` for a square hole, and sqrt(r² - y²) for a round one, whose integral from
+/// -t/2 to t/2 is t/2 sqrt(r² - t²/4) + r² asin(t / 2r).
+fn rib_over_a_hole_adds(c: f64, r: f64, t: f64, round: bool) -> f64 {
+    let over_thickness = if round { t / 2.0 * (r * r - t * t / 4.0).sqrt() + r * r * (t / 2.0 / r).det_asin() } else { r * t };
+    t * c * c / 2.0 + 2.0 * r * over_thickness
+}
+
+/// Where the rib is refused with the step between the run into the wall above the hole and the run
+/// down the hole at the hole's edge, that step stands off the edge by 0.003 t, along a run up to
+/// 2 √2 r long: at most that much is missing.
+fn rib_over_a_hole_fits(got: f64, want: f64, r: f64, t: f64) -> bool {
+    got < want + 1e-2 && got > want - 0.003 * t * t * 8.0_f64.sqrt() * r - 1e-2
+}
+
+/// #43908: a rib whose upper end meets the wall over a hole was refused, two of its edges lying on
+/// each other, since its step from one run to the other stood a hair beside the hole's edge. The
+/// ribs that built with the step there (`exact`) keep it, and their whole volume.
+#[test]
+fn a_rib_ending_over_a_hole_in_the_wall_builds() {
+    for (c, z, r, t, round, exact) in [
+        (20., 8., 3., 3., true, false),
+        (24., 9., 2., 2., true, false),
+        (24., 10., 3., 2., true, false),
+        (22., 9., 3., 3., true, true),
+        (22., 9., 3., 2., false, true),
+        (20., 8., 3., 3., false, true),
+    ] {
+        let mut s = Session::default();
+        let wall = 2.0 * r + 3.0;
+        run(&mut s, "solid.box", json!({"corner":[-wall,-15,-4],"length":wall + 40.0,"width":30,"height":4,"body_name":"Bracket"}));
+        run(&mut s, "solid.box", json!({"corner":[-wall,-15,-1],"length":wall,"width":30,"height":c + 7.0,"operation":"join"}));
+        if round {
+            let hole = json!({"base":[-wall - 1.0,0,z],"axis":[1,0,0],"radius":r,"height":wall + 2.0,"operation":"cut"});
+            run(&mut s, "solid.cylinder", hole);
+        } else {
+            let hole = json!({"corner":[-wall - 1.0,-r,z - r],"length":wall + 2.0,"width":2.0 * r,"height":2.0 * r,"operation":"cut"});
+            run(&mut s, "solid.box", hole);
+        }
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"S"}));
+        let line = run(&mut s, "sketch.line", json!({"points":[[c - 1.0, 1], [2, c - 2.0]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch":"S","curves":[line],"thickness":t,"extend":true}));
+        let (added, want) = (volume(&mut s) - before, rib_over_a_hole_adds(c, r, t, round));
+        assert!(rib_over_a_hole_fits(added, want, r, t), "c {c}, z {z}, r {r}, t {t}, round {round}: {added} versus {want}");
+        assert!(!exact || (added - want).abs() < 1e-2, "c {c}, z {z}, r {r}, t {t}, round {round}: {added} versus {want}");
+        assert_eq!(s.model.state().bodies.len(), 1);
+    }
+}
+
+/// A rib at 45° over a shelf standing out of the wall keeps its whole volume (#43908): it has a
+/// step at the shelf's front edge, with no material behind it, and builds with the step there.
+/// The rib is `t` thick and runs from (0, c) on the wall down to (c, 0) on the floor, t c²/2 before
+/// the wall. The shelf, `d` deep and `s` thick with its underside at `u` ≥ d, keeps from it what lies
+/// behind the shelf along the rib's growth at 45°: over a depth x < d, from the line up to the
+/// front's lower edge, u - d + x, to the shelf's top, u + s. That is d s + d²/2 in all.
+#[test]
+fn a_rib_over_a_shelf_on_the_wall_keeps_its_whole_volume() {
+    for (c, u, s, d, t) in [(20., 8., 1., 6., 3.), (20., 9., 1., 7., 3.), (24., 8., 2., 5., 4.)] {
+        let mut session = Session::default();
+        run(&mut session, "solid.box", json!({"corner":[-9,-15,-4],"length":49,"width":30,"height":4,"body_name":"Bracket"}));
+        run(&mut session, "solid.box", json!({"corner":[-9,-15,-1],"length":9,"width":30,"height":c + 7.0,"operation":"join"}));
+        run(&mut session, "solid.box", json!({"corner":[-1,-15,u],"length":d + 1.0,"width":30,"height":s,"operation":"join"}));
+        let before = volume(&mut session);
+        run(&mut session, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"S"}));
+        let line = run(&mut session, "sketch.line", json!({"points":[[c - 1.0, 1], [2, c - 2.0]]}))["curves"][0].clone();
+        run(&mut session, "sketch.finish", json!({}));
+        run(&mut session, "solid.rib", json!({"sketch":"S","curves":[line],"thickness":t,"extend":true}));
+        let (added, want) = (volume(&mut session) - before, t * (c * c / 2.0 - d * s - d * d / 2.0));
+        assert!((added - want).abs() < 1e-2, "c {c}, u {u}, s {s}, d {d}, t {t}: {added} versus {want}");
+        assert_eq!(session.model.state().bodies.len(), 1);
+    }
+}
+
+/// The first of those ribs in a design saved by 0.76.0, which built it: opening it keeps the rib,
+/// also where it is built again. The wall is 9 x 30 x 26 on a floor of 49 x 30 x 4, the hole
+/// goes through its 9 mm.
+#[test]
+fn a_rib_over_a_hole_saved_by_0_76_0_is_still_there_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-over-a-hole-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let part = 49.0 * 30.0 * 4.0 + 9.0 * 30.0 * 26.0 - 81.0 * std::f64::consts::PI;
+    let want = part + rib_over_a_hole_adds(20.0, 3.0, 3.0, true);
+    // 0.76.0 met the hole's edge on the display mesh, up to 0.16 mm³ short.
+    let saved = volume(&mut s);
+    assert!((saved - want).abs() < 0.2, "saved {saved} versus {want}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!((volume(&mut s) - want).abs() < 0.2, "{} versus {want}: {said}", volume(&mut s));
+    if said.contains("Bracket came out differently") {
+        // Kept as saved; undoing that shows the rib as it builds now.
+        run(&mut s, "edit.undo", json!({}));
+    } else {
+        assert!(said.is_empty(), "{said}");
+    }
+    let built = volume(&mut s);
+    assert!(rib_over_a_hole_fits(built, want, 3.0, 3.0), "built {built} versus {want}");
 }
 
 /// STL walls remain triangle-defined: x spans 0..20, the wall enters at -4
@@ -9311,6 +9415,47 @@ fn a_deboss_that_goes_right_through_the_body_says_so() {
     }
 }
 
+/// A profile projected onto a ball, a cone or a torus meets the face more than once, front and back,
+/// and the nearest piece alone is sunk. The recess it leaves is no opening, at any depth (#42753); through the
+/// wall of a hollow ball it is one, and says so.
+#[test]
+fn a_deboss_on_a_face_the_profile_meets_more_than_once_says_it_goes_through_only_when_it_does() {
+    let ball = json!({"diameter": 50, "body_name": "Part"});
+    let cone = json!({"diameter": 60, "top_diameter": 30, "height": 40, "body_name": "Part"});
+    let torus = json!({"major": 35, "minor": 12, "body_name": "Part"});
+    for (command, params, hollow, at, depth, through) in [
+        ("solid.sphere", &ball, false, [25.0, 0.0, 0.0], 0.5, false),
+        ("solid.sphere", &ball, false, [25.0, 0.0, 0.0], 2.0, false),
+        ("solid.cone", &cone, false, [22.5, 0.0, 20.0], 2.0, false),
+        ("solid.torus", &torus, false, [47.0, 0.0, 0.0], 2.0, false),
+        ("solid.sphere", &ball, true, [25.0, 0.0, 0.0], 2.0, false),
+        ("solid.sphere", &ball, true, [25.0, 0.0, 0.0], 6.0, true),
+    ] {
+        for profiles in [1, 2] {
+            let mut s = Session::default();
+            run(&mut s, command, params.clone());
+            if hollow {
+                run(&mut s, "solid.sphere", json!({"diameter": 42, "operation": "cut"}));
+            }
+            run(&mut s, "construct.plane.tangent", json!({"face": {"face": at}, "name": "Touching"}));
+            run(&mut s, "sketch.create", json!({"plane": "Touching", "name": "Logo"}));
+            for k in 0..profiles {
+                let x = 5.0 * k as f64;
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x - 2.0, -2], "p1": [x + 1.0, 2]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let before = volume(&mut s);
+            let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": depth, "mode": "deboss", "face": at}));
+            let what = format!("{command} hollow={hollow} depth={depth} profiles={profiles}: {reply}");
+            assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("the deboss cuts through `Part`")), through, "{what}");
+            assert!(through || reply["warning"].is_null(), "{what}");
+            // 12 mm2 a profile, straight down through the 4 mm wall or to the floor, to a tenth.
+            let sunk = before - volume(&mut s);
+            assert!(rel(sunk, 12.0 * f64::from(profiles) * f64::min(depth, 4.0)) < 0.1, "{sunk} mm3, {what}");
+        }
+    }
+}
+
 /// #23375, #34357: an Emboss whose raised piece stands apart from the body it joins (the Emboss
 /// window sends the shown body A when B, under the profile, is hidden) would leave A in two
 /// pieces, so it is refused, saying so; A is unchanged. A Deboss there keeps its own "changed
@@ -11822,6 +11967,74 @@ fn align_onto_a_face_moves_only_along_its_normal() {
     assert_bounds(&mut s, "Cube", [0., 0., 10.], [10., 10., 20.]);
 }
 
+/// `timeline.inspect` prints an Align's `from` and `to` as points, with the ways and the plane
+/// its picks gave. Sent back with `timeline.edit`, the points are the picks it has, not new bare
+/// points, which face no way: the bodies stay where they are.
+#[test]
+fn an_align_sent_back_as_printed_keeps_the_ways_its_picks_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "B"}));
+    // B's top face onto A's: B turns over and moves up onto the face's plane.
+    let id = run(&mut s, "solid.align", json!({"bodies": ["B"], "from_face": [55, 5, 10], "to_face": [5, 5, 10]}))["feature"].clone();
+    let made = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+    let def = made(&mut s);
+    for set in [def.clone(), json!({"from": def["from"], "to": def["to"]}), json!({"from": def["from"]}), json!({"to": def["to"]})] {
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        assert_eq!(made(&mut s), def, "{set}");
+        assert_bounds(&mut s, "B", [50., 0., 10.], [60., 10., 20.]);
+    }
+    // The whole definition with another `from`: a bare point there, onto the face `to` keeps.
+    let mut set = def.clone();
+    set["from"] = json!([50, 0, 5]);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+    assert_eq!(made(&mut s)["to_plane"], def["to_plane"]);
+    assert_bounds(&mut s, "B", [50., 0., 5.], [60., 10., 15.]);
+    // Other points are new picks, and bare ones.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"from": [50, 0, 0], "to": [0, 0, 30]}}));
+    assert_bounds(&mut s, "B", [0., 0., 30.], [10., 10., 40.]);
+}
+
+/// A face onto a bare point stores the point's way as the opposite of the face's. The printed
+/// definition with one side changed gives both sides, so it is not refused as giving only one.
+#[test]
+fn a_printed_align_with_one_side_changed_counts_both_sides_as_given() {
+    for (picks, side) in [
+        (json!({"from_face": [55, 5, 10], "to": [0, 0, 30]}), "from"),
+        (json!({"from_face": [55, 5, 10], "to": [0, 0, 30]}), "to"),
+        (json!({"from": [50, 0, 0], "to_face": [5, 5, 10]}), "from"),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "B"}));
+        let mut align = picks.clone();
+        align["bodies"] = json!(["B"]);
+        let id = run(&mut s, "solid.align", align)["feature"].clone();
+        let mut set = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+        let was = set.clone();
+        set[side] = json!([50, 5, 5]);
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        let now = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+        assert_eq!(now[side], json!([50.0, 5.0, 5.0]), "{picks} {side}");
+        let kept = if side == "from" { "to" } else { "from" };
+        for key in [kept.to_string(), format!("{kept}_normal"), format!("{kept}_plane")] {
+            assert_eq!(now[&key], was[&key], "{picks} {side}: {key}");
+        }
+    }
+}
+
+/// An Align of an older design, sent back as it is printed, keeps its reading of `flip`.
+#[test]
+fn an_older_align_sent_back_as_printed_stays_as_it_was_read() {
+    let old = legacy_flipped_point_onto_a_plane();
+    let mut old = reopen(&old.doc.to_json());
+    let (id, _) = align_moves_only(&old);
+    let def = run(&mut old, "timeline.inspect", json!({"feature": id}))["definition"].clone();
+    run(&mut old, "timeline.edit", json!({"feature": id, "set": def}));
+    assert!(align_moves_only(&old).1);
+    assert_bounds(&mut old, "C", [50., 0., 0.], [60., 10., 10.]);
+}
+
 /// A start that faces no way (a vertex) onto a face stores no way taken from that face: a later
 /// re-pick of a face pointing elsewhere moves the cube straight onto it, without turning, as a
 /// new Align with those picks does (#21331).
@@ -12471,6 +12684,43 @@ fn a_loft_meets_the_extrusion_below_its_face_with_the_continuity_asked() {
             assert!(*change < 1e-7, "{g}: {change}");
         }
     }
+}
+
+/// A loft end above g0 follows the walls beside the face its sketch is on (#20545), also when an
+/// edit leans those walls after the sketch, which stays as it was.
+#[test]
+fn a_loft_end_follows_the_walls_beside_its_face_after_an_edit() {
+    let built = |lean: &str| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "lean", "expression": lean}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "operation": "new", "body_name": "Stock"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 10]}, "project_edges": false, "name": "Mouth"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Small"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 9}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 20, "taper": "lean", "operation": "intersect", "targets": ["Stock"]}));
+        run(
+            &mut s,
+            "solid.loft",
+            json!({"sections": [{"sketch": "Mouth"}, {"sketch": "Small"}], "continuity": ["g1", "g0"], "operation": "new", "body_name": "Neck"}),
+        );
+        s
+    };
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Neck").unwrap().body).unwrap().volume;
+    let mut s = built("5 deg");
+    let before = volume(&s);
+    run(&mut s, "parameters.change", json!({"name": "lean", "expression": "15 deg"}));
+    let fresh = volume(&built("15 deg"));
+    assert!((before - fresh).abs() > 1.0, "the walls' lean changes the loft: {before} and {fresh}");
+    assert!((volume(&s) - fresh).abs() < 1e-9 * fresh, "{} after the edit, {fresh} built so", volume(&s));
 }
 
 /// Without `continuity`, or with both ends g0, the loft is the one it always was, bit for bit; the
@@ -15264,6 +15514,125 @@ fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
     vols.sort_by(f64::total_cmp);
     assert!((vols[0] - want_hollow).abs() < 1e-6 * want_hollow, "hollow: {} vs {want_hollow}", vols[0]);
     assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
+}
+
+/// #36815 review: a pattern saved without `blend_copies_together` chamfers its copies one by
+/// one, so each face keeps the name by its place (`F4:face:<k>`) that later steps picked it by.
+/// The fixture: a 34 x 34 x 10 mm block, a pocket of radius 4 and depth 4.88 at x = 8.664 with a
+/// 0.322 mm chamfer on its rim, both 4 times around Z, then Offset Face by 0.05 on the chamfer
+/// of the copy at (0, -8.664). Saved by the 0.69.0 release, with the field taken out of the
+/// pattern before the Offset Face was added, as an older release left it.
+///
+/// Heights: a chamfer from radius 4 at z = 9.678 to radius 4.322 at z = 10 has its area's centre
+/// `0.322 (4 + 2 * 4.322) / (3 * 8.322)` above its foot, at z = 9.84108. Offset 0.05 into the
+/// pocket it is the cone `r = 4 + z - 9.678 - 0.05 √2`, from z = 9.748711 to radius 4.251289 at
+/// the top: centre z = 9.87563, and its wall's z = (5.12 + 9.748711) / 2 = 7.43436 where the
+/// others' is (5.12 + 9.678) / 2 = 7.399. The top face is the square less three holes of radius
+/// 4.322 and the one of radius 4.251289 at y = -8.664: its area's centre is at y = -0.017874.
+#[test]
+fn a_pattern_of_chamfers_saved_without_joint_blends_keeps_its_names_on_their_faces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-chamfer-by-place-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    s.settle_recheck(true);
+    let got = run(&mut s, "model.faces", json!({"body": "Block"}));
+    let faces = got["faces"].as_array().expect("the block's faces");
+    let (a, low, high, wall, cut_wall) = (8.664, 9.84108, 9.87563, 7.399, 7.43436);
+    let expected: [(&str, [f64; 3]); 18] = [
+        ("F1:+x", [17.0, 0.0, 5.0]),
+        ("F1:-x", [-17.0, 0.0, 5.0]),
+        ("F1:+y", [0.0, 17.0, 5.0]),
+        ("F1:-y", [0.0, -17.0, 5.0]),
+        ("F1:+z", [0.0, -0.017874, 10.0]),
+        ("F1:-z", [0.0, 0.0, 0.0]),
+        // The original, at +X.
+        ("F2:bottom", [a, 0.0, 5.12]),
+        ("F2:side", [a, 0.0, wall]),
+        ("F3:blend(F1:+z|F2:side)", [a, 0.0, low]),
+        // The copies at +Y, -X and -Y.
+        ("F2:bottom@F4.1", [0.0, a, 5.12]),
+        ("F2:side@F4.1", [0.0, a, wall]),
+        ("F4:face:7", [0.0, a, low]),
+        ("F2:bottom@F4.2", [-a, 0.0, 5.12]),
+        ("F2:side@F4.2", [-a, 0.0, wall]),
+        ("F4:face:3", [-a, 0.0, low]),
+        ("F2:bottom@F4.3", [0.0, -a, 5.12]),
+        ("F2:side@F4.3", [0.0, -a, cut_wall]),
+        ("F4:face:0", [0.0, -a, high]),
+    ];
+    assert_eq!(faces.len(), expected.len(), "{got}");
+    for (name, at) in expected {
+        let face = faces.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no face `{name}`: {got}"));
+        for (k, want) in at.iter().enumerate() {
+            let c = face["centroid"][k].as_f64().expect("a centre");
+            assert!((c - want).abs() < 1e-3, "`{name}` is at {}, not {at:?}", face["centroid"]);
+        }
+    }
+}
+
+/// #36815 review: a pattern's copies of a round that nearly touch are rounded as one by one. A
+/// hexagonal boss (corners 4 from its centre, one towards +X, 6.48 high) stands 13.407 from the Z
+/// axis on a 40 x 40 x 10 block, with a 1.02 round on its six foot edges, 8 times around Z. The
+/// rounds' outer corners are 4 + 1.02 · 2/√3 = 5.1778 from each centre, and the one at 120°
+/// reaches `y = 2√3 + 1.02 = 4.4841` at `x = 13.407 - 5.1778 / 2 = 10.8181`, past the plane at
+/// 22.5° between the two bosses (`y = x tan 22.5° = 4.4810`): neighbours' rounds overlap.
+///
+/// Eight separate bosses would be `16000 + 8 (6.48 · 24√3 + 24 · 1.02² (1 - π/4) +
+/// 4√3 · 1.02³ (5/6 - π/4))`: the block, each prism, and each round's section along the six sides
+/// with its mitred corners. Where rounds overlap the body can only have less, by no more than the
+/// rounds. The exact figure there is the one-by-one blend's, built here from the same design.
+#[test]
+fn a_pattern_of_rounds_that_nearly_touch_is_the_one_by_one_body() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "10"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [13.407, 0], "radius": 4, "sides": 6, "angle": 0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 6.48, "operation": "join", "name": "Boss"}));
+    // The middle of each foot edge: 2√3 from the centre, towards 30°, 90° and so on.
+    let h = 3.0_f64.sqrt();
+    let edges: Vec<[f64; 3]> =
+        [[3.0, h], [0.0, 2.0 * h], [-3.0, h], [-3.0, -h], [0.0, -2.0 * h], [3.0, -h]].iter().map(|[x, y]| [13.407 + x, *y, 10.0]).collect();
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1.02, "tangent_chain": false, "name": "Foot"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Boss", "Foot"], "axis": "Z", "count": 8}));
+    let mut old = s.doc.as_ref().clone();
+    let pattern = old.features.last().unwrap().id;
+    let solidcraft_doc::FeatureKind::Pattern { blend_copies_together, .. } = &mut old.feature_mut(pattern).unwrap().kind else {
+        panic!("not a pattern");
+    };
+    assert!(*blend_copies_together, "a new pattern");
+    *blend_copies_together = false;
+    let mut one_by_one = Session { doc: old.into(), ..Default::default() };
+    one_by_one.refresh();
+
+    // Volume, centre of mass, and the faces each copy has (by the eighth their centres are in).
+    let read = |s: &mut Session| {
+        let measured = run(s, "inspect.measure", json!({}));
+        let body = &measured["bodies"][0];
+        assert_eq!(body["closed"].as_bool(), Some(true), "{measured}");
+        let com: Vec<f64> = body["center_of_mass"].as_array().expect("a centre").iter().filter_map(Value::as_f64).collect();
+        let faces = run(s, "model.faces", json!({"body": "Plate"}));
+        let mut per_copy = [0usize; 8];
+        for face in faces["faces"].as_array().expect("faces") {
+            if face["name"].as_str().is_some_and(|n| n.starts_with("F1:")) {
+                continue;
+            }
+            let (x, y) = (face["centroid"][0].as_f64().expect("x"), face["centroid"][1].as_f64().expect("y"));
+            let eighth = (y.det_atan2(x) / (PI / 4.0)).round().rem_euclid(8.0) as usize;
+            per_copy[eighth % 8] += 1;
+        }
+        (body["volume_mm3"].as_f64().expect("a volume"), com, per_copy)
+    };
+    let (volume, com, per_copy) = read(&mut s);
+    let (volume_one, _, per_copy_one) = read(&mut one_by_one);
+    assert!((volume - volume_one).abs() <= 1e-7 * volume_one, "{volume} against {volume_one}");
+    assert_eq!(per_copy, per_copy_one);
+    assert!(com[0].abs() < 1e-6 && com[1].abs() < 1e-6, "eight equal copies are centred: {com:?}");
+    let r: f64 = 1.02;
+    let round = 24.0 * r * r * (1.0 - PI / 4.0) + 4.0 * h * r * r * r * (5.0 / 6.0 - PI / 4.0);
+    let apart = 16_000.0 + 8.0 * (6.48 * 24.0 * h + round);
+    assert!(volume < apart + 1e-6 && volume > apart - 8.0 * round, "{volume} against {apart}");
 }
 
 /// The design of #36333 with the revolve's axis through `(origin, 0, 0)`: a hexagonal prism 16

@@ -18,7 +18,7 @@
 //! and the copies of a part placed more than once still share one display. An entry that cannot
 //! be read back whole is a miss, and the file is read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -62,8 +62,8 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
 }
 
 /// The installed store, with the key of `text` read selecting `body_index`, healing or not
-/// (`heal`), and reading closed-shell surface models as surfaces or solids and each part's best
-/// shape or those a design holds (`mode`), under this thread's rigor.
+/// (`heal`), and reading it as `mode` says (a new import's way, or that of a saved design and in
+/// the shapes it holds), under this thread's rigor.
 pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
     let key = key(store.identity(), text, body_index, heal, mode, &format!("{:?}", crate::rigor::rigor()));
@@ -74,13 +74,24 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: Read
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
 /// 5: the import keeps the shapes of the parts the file gives alternatives of.
-/// 6: flat faces written as B-splines are planes, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI6";
+/// 6: bodies keep the names the file gives their colours.
+/// 7: flat faces written as B-splines are planes, so an import kept before that is read again.
+const MAGIC: &[u8; 8] = b"SCSTEPI7";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
     let saved = mode.saved.map(super::outline);
-    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, mode.closed_surface_models, saved]);
+    let what = serde_json::json!([
+        MAGIC.as_slice(),
+        identity,
+        format!("{text:x}"),
+        body_index,
+        heal,
+        rigor,
+        mode.read.closed_surface_models,
+        mode.read.complex_unit_factors,
+        saved
+    ]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 
@@ -319,6 +330,42 @@ impl KeptKnown {
     }
 }
 
+/// The names the file gives a kept body's colours ([`crate::Paint`]), which the native B-rep
+/// encoding leaves out: the body colour's, and each named face colour's with its face.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptColourNames {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    faces: Vec<(usize, String)>,
+}
+
+impl KeptColourNames {
+    fn of(body: &crate::Body) -> Self {
+        let Some(paint) = body.paint() else { return Self::default() };
+        Self { body: paint.name.clone(), faces: paint.faces.iter().filter_map(|f| Some((f.face, f.name.clone()?))).collect() }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `body`, its paint named as it was; [`crate::Body::with_paint`] cleans the names, which
+    /// come from a file. A name for a face without a colour of its own is left out.
+    fn named(self, body: crate::Body) -> crate::Body {
+        if self.is_empty() {
+            return body;
+        }
+        let Some(mut paint) = body.paint().cloned() else { return body };
+        paint.name = self.body;
+        let mut faces: HashMap<usize, String> = self.faces.into_iter().collect();
+        for f in &mut paint.faces {
+            f.name = faces.remove(&f.face);
+        }
+        body.with_paint(Some(paint))
+    }
+}
+
 /// A [`HealedBody`] but its B-rep.
 #[derive(Serialize, Deserialize)]
 struct KeptHeal {
@@ -331,6 +378,8 @@ struct KeptHeal {
     measure: KeptMeasure,
     #[serde(default, skip_serializing_if = "KeptKnown::is_empty")]
     known: KeptKnown,
+    #[serde(default, skip_serializing_if = "KeptColourNames::is_empty")]
+    colour_names: KeptColourNames,
 }
 
 /// An [`ImportedBody`] but its B-rep, which follows the record in the bytes.
@@ -366,6 +415,8 @@ struct KeptBody {
     /// What the import found of this body's record.
     #[serde(default, skip_serializing_if = "KeptKnown::is_empty")]
     known: KeptKnown,
+    #[serde(default, skip_serializing_if = "KeptColourNames::is_empty")]
+    colour_names: KeptColourNames,
 }
 
 fn invalid(detail: impl std::fmt::Display) -> KernelError {
@@ -469,6 +520,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             share: shares.of(&b.body),
             measure: measure(&b.body),
             known: KeptKnown::of(&b.body),
+            colour_names: KeptColourNames::of(&b.body),
         });
         breps.push(brep);
     }
@@ -485,6 +537,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
                     share: shares.of(&h.body),
                     measure: measure(&h.body),
                     known: KeptKnown::of(&h.body),
+                    colour_names: KeptColourNames::of(&h.body),
                 });
                 breps.push(brep);
             }
@@ -587,7 +640,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     };
     let mut bodies = Vec::with_capacity(count);
     for b in kept.bodies {
-        let body = shared(next_decoded()?, b.share)?;
+        let body = b.colour_names.named(shared(next_decoded()?, b.share)?);
         b.measure.seed(&body)?;
         let body = match b.import_note {
             Some(note) => body.with_import_note(note),
@@ -619,7 +672,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
                 if h.index >= count {
                     return Err(invalid("healed body index"));
                 }
-                let body = shared(next_decoded()?, h.share)?;
+                let body = h.colour_names.named(shared(next_decoded()?, h.share)?);
                 h.measure.seed(&body)?;
                 h.known.seed(&body);
                 healed.push(HealedBody { index: h.index, body, face_origin: h.face_origin, face_source: h.face_source });
@@ -719,7 +772,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
     };
     let mut bodies = Vec::new();
     for (b, brep) in kept.bodies.into_iter().zip(body_breps) {
-        let body = shared(&brep, b.share)?;
+        let body = b.colour_names.named(shared(&brep, b.share)?);
         b.measure.seed(&body)?;
         let body = match b.import_note {
             Some(note) => body.with_import_note(note),
@@ -750,7 +803,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
                 if h.index >= count {
                     return Err(invalid("healed body index"));
                 }
-                let body = shared(&brep, h.share)?;
+                let body = h.colour_names.named(shared(&brep, h.share)?);
                 h.measure.seed(&body)?;
                 healed.push(HealedBody { index: h.index, body, face_origin: h.face_origin, face_source: h.face_source });
             }

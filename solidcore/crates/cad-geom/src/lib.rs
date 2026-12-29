@@ -26,6 +26,7 @@ pub mod arc_fit;
 pub mod arc_plane;
 pub mod arc_start;
 pub mod axis_geom;
+pub mod ball_touch;
 pub mod bands;
 pub mod bend_side;
 pub mod bezier;
@@ -83,6 +84,7 @@ pub mod junction;
 pub mod label_place;
 pub mod lay_against;
 pub mod lean_geom;
+pub mod least;
 pub mod least_width;
 pub mod line_pair;
 pub mod loop_close;
@@ -165,6 +167,7 @@ pub mod values;
 pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
+pub mod view_part;
 
 #[cfg(test)]
 mod plate_layout_tests;
