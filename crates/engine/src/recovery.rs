@@ -107,6 +107,10 @@ pub(crate) struct Saving {
     pub(crate) disk: Option<FileStamp>,
     #[serde(default)]
     pub(crate) read_only: bool,
+    /// `read_only` is set only because the file was read-only on disk. A copy an earlier release
+    /// wrote does not say so, and its design stays read-only.
+    #[serde(default)]
+    pub(crate) read_only_on_disk: bool,
 }
 
 /// `<id>.json` as written.
@@ -657,7 +661,7 @@ impl SavedSource {
 
 impl Saving {
     fn of(s: &Session) -> Saving {
-        Saving { disk: s.disk, read_only: s.read_only }
+        Saving { disk: s.disk, read_only: s.read_only, read_only_on_disk: s.read_only_on_disk }
     }
 }
 

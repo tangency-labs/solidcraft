@@ -262,15 +262,40 @@ impl AnchorPaste<'_> {
 /// later features that name it, and the body is renamed.
 pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
     let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
-    let mut names: std::collections::BTreeSet<String> =
-        later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).cloned()).collect();
-    // A Frame Member keeps the names its lines' bodies are given with the feature's own settings.
-    for f in later {
-        if let FeatureKind::FrameMember { names: given, .. } = &f.kind {
-            names.extend(given.values().filter(|n| !n.is_empty()).cloned());
-        }
-    }
+    later.iter().flat_map(stored_body_names).cloned().collect()
+}
+
+/// The names `f` stores for the bodies it makes. A Frame Member keeps the names its lines' bodies
+/// are given with the feature's own settings.
+fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
+    let members = match &f.kind {
+        FeatureKind::FrameMember { names, .. } => Some(names.values().filter(|n| !n.is_empty())),
+        _ => None,
+    };
+    f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).chain(members.into_iter().flatten())
+}
+
+/// The names a new body can't be given: those of later bodies ([`later_body_names`]) and those of
+/// bodies that are gone and keep their settings ([`gone_body_names`]).
+pub(in crate::cmd) fn taken_body_names(s: &Session) -> std::collections::BTreeSet<String> {
+    let mut names = later_body_names(s);
+    names.extend(gone_body_names(s));
     names
+}
+
+/// The names of bodies that are gone and that the design still keeps something for (#41597, see
+/// `browser::move_recorded_body_aside`): a new body of that name would start with their material,
+/// mass setting and the rest. A suppressed feature's names are left out: the alternatives of a
+/// configuration table share them on purpose.
+pub(in crate::cmd) fn gone_body_names(s: &Session) -> std::collections::BTreeSet<String> {
+    let recorded = s.doc.recorded_body_names();
+    if recorded.is_empty() {
+        return Default::default();
+    }
+    let state = s.model.state();
+    let live: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    let earlier = s.doc.features.iter().take(s.doc.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
+    earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && !live.contains(n.as_str())).cloned().collect()
 }
 
 fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {
@@ -446,7 +471,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
     let mut used: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
-    used.extend(later_body_names(s));
+    used.extend(taken_body_names(s));
     let mut notices: Vec<String> = transfers.iter().map(|f| format!("{} is a body transfer and was not pasted", f.name)).collect();
     // The placement the copies are authored in: the one named, the active one (into the active
     // component, as before), else the target's only (or active) placement.
@@ -488,6 +513,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // Every parameter the paste makes for a dimension: two dimensions of a copy can share one
     // original parameter (an offset's instances), and each gets its own.
     let mut fresh_params: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Undo takes the counter back but not what was copied, so a deleted source's id can be free here.
+    let left_out = s.doc_mut().ids_for_left_out_sources(&feats, true)?;
     let mut made = Vec::new();
     // The pieces the pasted joins are to split off, by join.
     let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
@@ -834,6 +861,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.network_face_history = f.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
+            // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
+            nf.copy_places = f.copy_places_with(&sketches, &left_out);
             // A copied Frame Member names its faces as its original does (by line), so a face
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
