@@ -1583,6 +1583,13 @@ fn point_number_in(
             Ok((x, None))
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
+            // Text that names nothing is the length it comes to, a bare number in it in the
+            // design's unit: `1/4` is what `0.25` is (#43711).
+            if !paper && solidcraft_doc::expr::references(e).is_empty() && solidcraft_doc::expr::point_members(e).is_empty() {
+                let x = rebuilt_value(doc, &doc.with_design_unit(e.trim(), Kind::Length), Kind::Length, paper)
+                    .map_err(|error| bad(cmd, format!("{key}: {error}")))?;
+                return Ok((crate::params::finite(x).ok_or_else(|| bad(cmd, must))?, None));
+            }
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
             match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
                 Ok(x) => {
@@ -3284,9 +3291,11 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     Ok((r, e.map(|e| (e, key == "diameter"))))
 }
 
-/// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number beside a
-/// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
-/// [`solidcraft_doc::Document::eval`] reads it as mm. A drawing sheet (`paper`) reads its own
+/// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number in a formula
+/// is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015, and `1/4` is a
+/// quarter of an inch, #43711), where [`solidcraft_doc::Document::eval`] reads it as mm. A value
+/// that is only a number is in mm, as a JSON number is: text gets the design's unit before it comes
+/// here ([`solidcraft_doc::Document::with_design_unit`]). A drawing sheet (`paper`) reads its own
 /// expressions in mm.
 /// For a length kept in a parameter [`drawn_unit`] makes (a radius, a slot's width, an offset, a
 /// fillet): a bare area or volume follows the design's length too, as that parameter reads it
@@ -3294,33 +3303,42 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
 pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
     use solidcraft_doc::expr;
     crate::cmd::features::typed(e)?;
-    if paper || kind != Kind::Length || expr::references(e).is_empty() {
+    if paper || kind != Kind::Length || expr::is_literal(e) {
         return rebuilt_value(doc, e, kind, paper);
     }
     let scale = expr::unit_info(doc.units.trim()).map_or(1.0, |(_, scale)| scale);
     let defaults = expr::Defaults::for_unit(&drawn_unit(doc, e), scale);
-    let (values, _) = doc.param_values();
+    let values = if expr::references(e).is_empty() { Default::default() } else { doc.param_values().0 };
     let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
     expr::eval_with_defaults(e, &look, defaults)?.to_kind_in(kind, defaults)
 }
 
 /// What `e` comes to as the rebuild reads a value kept on the sketch itself rather than in a
 /// parameter (a text's position, height, angle and spacing, read again by the document's
-/// `apply_text_values`): a bare number beside a parameter is in the design's units, and a bare
-/// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A
-/// drawing sheet (`paper`) reads its own expressions in mm.
+/// `apply_text_values`): a bare number in a formula is in the design's units, and a bare
+/// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A value
+/// that is only a number is in mm, and so is every bare number on a drawing sheet (`paper`).
 pub(super) fn rebuilt_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    use solidcraft_doc::expr;
     crate::cmd::features::typed(e)?;
-    if paper || solidcraft_doc::expr::references(e).is_empty() {
+    let names_none = expr::references(e).is_empty();
+    if paper || expr::is_literal(e) || names_none && kind != Kind::Length {
         return doc.eval(e, kind);
+    }
+    if names_none {
+        // As `eval_as_features` reads it, without working out parameters it does not name.
+        let scale = expr::unit_info(expr::length_unit_or_mm(&doc.units)).map_or(1.0, |(_, scale)| scale);
+        let defaults = expr::Defaults { len: scale, ..expr::Defaults::default() };
+        let look = |name: &str| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+        return expr::eval_with_defaults(e, &look, defaults)?.to_kind_in(kind, defaults);
     }
     solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), e, kind)
 }
 
-/// The unit of the parameter that holds a typed radius or offset: the design's, when the
-/// expression names a parameter, so that a rebuild reads `1 - w` as the command did; else mm.
+/// The unit of the parameter that holds a typed radius or offset: the design's for a formula, so
+/// that a rebuild reads `1 - w` or `1/4` as the command did; mm for a value that is only a number.
 pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
-    if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
+    if solidcraft_doc::expr::is_literal(e) { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
 }
 
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
