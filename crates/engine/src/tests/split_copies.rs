@@ -14,7 +14,7 @@ const BAR_PIECES: [f64; 3] = [90.0, 1530.0, 4200.0];
 /// and the wide leg's 10 x 10 x 10, which the slot cuts into 10 x 8.5 x 10 and 10 x 0.5 x 10.
 const U_PIECES: [f64; 4] = [50.0, 850.0, 1120.0, 3280.0];
 
-fn bar(s: &mut Session) {
+pub(super) fn bar(s: &mut Session) {
     run(s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body1", "name": "Bar"}));
 }
 
@@ -23,7 +23,7 @@ fn split_bar(s: &mut Session) {
 }
 
 /// A U with a wide leg up to z = 70, its largest piece when it is split across both legs.
-fn u(s: &mut Session) {
+pub(super) fn u(s: &mut Session) {
     run(s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "U", "name": "Base"}));
     for (name, x, length, height) in [("Thin", 26, 4, 35), ("Wide", 0, 10, 65)] {
         let leg = json!({"length": length, "width": 10, "height": height, "corner": [x, 0, 5], "operation": "join", "targets": ["U"], "name": name});
@@ -36,19 +36,19 @@ fn split_u(s: &mut Session) {
 }
 
 /// The slot along x, 1 mm wide, through `body` alone.
-fn slot(s: &mut Session, body: &str) {
+pub(super) fn slot(s: &mut Session, body: &str) {
     let slot = json!({"length": 400, "width": 1, "height": 400, "corner": [-5, 0.5, -10], "operation": "cut", "targets": [body], "name": "Later"});
     run(s, "solid.box", slot);
 }
 
 /// Make another piece the largest: the bar's other end, or the U's base.
-fn resize(s: &mut Session, body: &str) {
+pub(super) fn resize(s: &mut Session, body: &str) {
     let (feature, set) = if body == "U" { ("Wide", json!({"height": 17})) } else { ("Bar", json!({"length": 60})) };
     run(s, "timeline.edit", json!({"feature": feature, "set": set}));
 }
 
 /// Each body's volume and centroid as the design shows it.
-fn shown(s: &Session) -> Vec<(f64, [f64; 3])> {
+pub(super) fn shown(s: &Session) -> Vec<(f64, [f64; 3])> {
     let world = s.world_state().unwrap();
     let of = |b: &solidcraft_doc::ModelBody| {
         let m = b.measure().unwrap();
@@ -57,12 +57,12 @@ fn shown(s: &Session) -> Vec<(f64, [f64; 3])> {
     world.bodies.iter().map(of).collect()
 }
 
-fn same(a: &[(f64, [f64; 3])], b: &[(f64, [f64; 3])]) -> bool {
+pub(super) fn same(a: &[(f64, [f64; 3])], b: &[(f64, [f64; 3])]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|((v, p), (w, q))| (v - w).abs() < 1e-5 && p.iter().zip(q).all(|(p, q)| (p - q).abs() < 1e-5))
 }
 
 /// The design holds the pieces `want` and then, piece by piece, a copy of them moved by each of `moves`.
-fn check(s: &Session, want: &[f64], moves: &[[f64; 3]], what: &str) {
+pub(super) fn check(s: &Session, want: &[f64], moves: &[[f64; 3]], what: &str) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results.iter().find_map(|r| r.error.clone()));
     let bodies = shown(s);
     assert_eq!(bodies.len(), want.len() * (moves.len() + 1), "{what}: {bodies:?}");
@@ -86,12 +86,12 @@ fn records_name_their_bodies(s: &Session) {
 }
 
 /// Copy the features `names` and paste them moved by `y`; the names of the pasted ones.
-fn copy_features(s: &mut Session, names: &[String], y: f64) -> Vec<String> {
+pub(super) fn copy_features(s: &mut Session, names: &[String], y: f64) -> Vec<String> {
     run(s, "timeline.copy", json!({"features": names}));
     paste(s, y)
 }
 
-fn paste(s: &mut Session, y: f64) -> Vec<String> {
+pub(super) fn paste(s: &mut Session, y: f64) -> Vec<String> {
     let pasted = run(s, "timeline.paste", json!({"translate": [0, y, 0]}));
     pasted["pasted"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect()
 }
@@ -120,6 +120,35 @@ fn a_pasted_split_gives_the_name_to_the_piece_its_original_does() {
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!(same(&shown(&reopened), &shown(&s)), "{body}: reopened");
     }
+}
+
+/// A pasted split reads the names of its pieces as its original does, by the faces' numbers in one
+/// from a long design saved by 0.74.0 (#42797). So does a cut pasted with the body it cut (#40688); one
+/// pasted alone chooses its pieces anew.
+#[test]
+fn a_pasted_split_reads_its_pieces_names_as_its_original_does() {
+    let mut s = Session::default();
+    bar(&mut s);
+    split_bar(&mut s);
+    slot(&mut s, "Body1");
+    for name in ["Split", "Later"] {
+        let id = s.doc.find_feature(name).unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().numbered_piece_order = true;
+    }
+    let all: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    let copy = copy_features(&mut s, &all, 90.0);
+    let marked = |name: &String| s.doc.find_feature(name).unwrap().numbered_piece_order;
+    assert_eq!(copy.iter().map(marked).collect::<Vec<_>>(), [false, true, true]);
+
+    let mut s = Session::default();
+    bar(&mut s);
+    let cut = json!({"length": 1, "width": 30, "height": 30, "corner": [17, -10, -10], "operation": "cut", "targets": ["Body1"], "name": "Part cut"});
+    let id = run(&mut s, "solid.box", cut)["feature"].as_u64().unwrap();
+    s.doc_mut().feature_mut(id).unwrap().numbered_piece_order = true;
+    run(&mut s, "timeline.copy", json!({"features": ["Part cut"]}));
+    let alone = run(&mut s, "timeline.paste", json!({"translate": [-15, 0, 0]}));
+    let alone = s.doc.find_feature(alone["pasted"][0]["name"].as_str().unwrap()).unwrap();
+    assert!(!alone.numbered_piece_order);
 }
 
 /// A split pasted back onto the body it cut, once the original is deleted, is the split it was.

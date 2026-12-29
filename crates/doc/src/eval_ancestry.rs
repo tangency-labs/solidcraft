@@ -155,13 +155,13 @@ impl Ancestry {
     /// not its own bodies' solids: what storing `state` keeps alive besides itself. The same
     /// number as walking the chain (`pinned_ancestor_bytes` in the tests).
     pub(super) fn pinned(&mut self, state: &ModelState) -> usize {
-        if !state.bodies.iter().any(|b| b.names.retains_ancestors()) {
+        if !state.retained_bodies().any(|b| b.names.retains_ancestors()) {
             return 0;
         }
         let mut seen = HashSet::new();
-        let reached: Vec<Reached> = state.bodies.iter().flat_map(Reached::of).filter(|r| seen.insert(r.address())).collect();
+        let reached: Vec<Reached> = state.retained_bodies().flat_map(Reached::of).filter(|r| seen.insert(r.address())).collect();
         let reach = self.union_of(&reached);
-        let own: HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+        let own: HashSet<usize> = state.retained_bodies().map(|b| b.body.solid_id()).collect();
         let mut bytes = reach.bytes;
         for id in own {
             if let Some(&n) = self.numbers.get(&id)
@@ -222,7 +222,7 @@ impl Ancestry {
                 continue;
             }
             let bodies: Vec<&ModelBody> = match &r {
-                Reached::State(s) => s.bodies.iter().collect(),
+                Reached::State(s) => s.retained_bodies().collect(),
                 Reached::Copy(b) => vec![&**b],
             };
             let mut seen = HashSet::new();

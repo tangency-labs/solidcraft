@@ -17,6 +17,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
+use solidcore_record::brep::Surface;
 use solidcraft_smlib::history::Order;
 use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 
@@ -429,7 +430,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
     // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
     // certified run too.
-    let attempt = |t: f64, further: bool| {
+    let as_drawn = |t: f64, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
         let mut first = by(t, ShellRules::Usual);
         let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
@@ -479,6 +480,29 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                 let (error, failure) = *refusal;
                 Box::new((crate::failure::remember(error, code), failure))
             })
+    };
+    // Last, where a march along a crossing curve turned aside at a point where two branches meet, the
+    // shell is made once more by the usual rules with the marches going on there (#41868): neither
+    // way builds every loft's shell, so what builds without it keeps its body. Once, and not for the
+    // thinner walls a refusal tries; a fast run leaves it to the certified run, as above.
+    let attempt = |t: f64, further: bool| {
+        if !further {
+            return as_drawn(t, further);
+        }
+        let (first, turned_aside) = solidcore_ops::session::noting_meetings(|| as_drawn(t, further));
+        if !turned_aside || stands(&first) {
+            return first;
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return first;
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        let over = || solidcore_ops::session::stepping_over_meetings(|| by(t, ShellRules::Usual));
+        solidcore_ops::session::settling_by(first, over, stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        })
     };
     let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,
@@ -934,7 +958,8 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
 
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'
 /// normals, or half each way when `symmetric`. Open sheets grow side walls along their rim;
-/// closed single-shell sheets become hollow two-shell solids.
+/// closed single-shell sheets become hollow two-shell solids. A result without a volume is refused
+/// ([`require_volume`]).
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     thicken_walls(b, thickness, symmetric, false)
 }
@@ -964,6 +989,7 @@ pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wal
         (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
         (Ok(made), _) => made,
     };
+    require_volume(&r)?;
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(|h| with_edge_walls(h, every_wall)).and_then(|h| with_offsets(&r, b, h, step));
@@ -1025,6 +1051,31 @@ fn exactly_lifted(b: &Body, thickness: f64, symmetric: bool, want: f64) -> Resul
         Err(e) if stopped() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// Refuses a thickened sheet that has no volume. SMLib gives the wall by the topology test alone
+/// (its walls are offset surfaces, on which it takes no volume), and a sheet left open along a seam
+/// whose edges lie on each other can pass that test with walls that cross (#38961). The record `r`
+/// holds has every surface written out, so its volume is measured here, and kept with the body for
+/// whoever asks next. Work that was stopped, and a panic, are passed on as they are. A wall whose
+/// integration fails in any other way (one that does not converge, say) says nothing of the volume,
+/// so it is given as it always was.
+fn require_volume(r: &Body) -> Result<()> {
+    /// How the integration refuses a body that encloses nothing
+    /// (`mass::integrator::properties`).
+    const NO_VOLUME: &str = "nonpositive mass or volume";
+    match crate::measure::measure_mass(r) {
+        Ok(m) if m.volume > 0.0 => return Ok(()),
+        Ok(_) => {}
+        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => return Err(e),
+        Err(e) if e.to_string().contains(NO_VOLUME) => {}
+        Err(_) => return Ok(()),
+    }
+    Err(KernelError::Failed(
+        "thicken: the walls do not enclose a volume. If the surface was stitched, a seam may still be open: \
+         stitch it again with a larger tolerance"
+            .into(),
+    ))
 }
 
 /// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
@@ -1124,10 +1175,26 @@ pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Draft<'a>>, neutral: &solidco
     b.require_brep(DRAFT)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = match faces.into() {
-        Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
+        Draft::At(at) => whole_round_walls(b, &sb, order.as_ref(), picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?)?,
         Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
     };
     draft_picked(b, &sb, order, picked, neutral, pull, normal, angle)
+}
+
+/// `picked`, with every curved face picked made whole: the pieces on its surface joined to it, as a
+/// round wall is stored split at its seam, so one point tilts the whole wall (#42979). A flat face
+/// stays as picked, and so do the pieces of a face split on purpose.
+fn whole_round_walls(b: &Body, sb: &Brep, order: Option<&Order>, picked: PickedFaces) -> Result<PickedFaces> {
+    let faces = &b.record().faces;
+    let curved: Vec<usize> = picked
+        .input
+        .iter()
+        .copied()
+        .filter(|&f| faces.get(f).is_some_and(|face| !matches!(face.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })))
+        .collect();
+    let mut whole = picked.input.clone();
+    whole.extend(crate::offset::with_same_surface(b, &curved).into_iter().filter(|f| !picked.input.contains(f)));
+    if whole.len() == picked.input.len() { Ok(picked) } else { numbered(b, sb, order, &whole) }
 }
 
 /// Which faces [`draft`] tilts.
@@ -1348,4 +1415,25 @@ fn with_edge_walls(mut h: History, every_wall: bool) -> History {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    /// [`require_volume`] refuses a body that encloses nothing (#38961), here a flat 10 × 10
+    /// sheet, and passes the wall thickened from it, 10 · 10 · 2 = 200 mm³.
+    #[test]
+    fn a_thickened_body_must_enclose_a_volume() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|[x, y]| Vec2::new(x, y));
+        let sheet = crate::patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&square), holes: vec![] }).unwrap();
+        let refused = require_volume(&sheet).unwrap_err().to_string();
+        assert!(refused.contains("do not enclose a volume"), "{refused}");
+
+        let wall = thicken(&sheet, 2.0, false).unwrap();
+        require_volume(&wall).unwrap();
+        let volume = crate::measure(&wall).unwrap().volume;
+        assert!((volume - 200.0).abs() < 1e-6, "{volume}");
+    }
 }
