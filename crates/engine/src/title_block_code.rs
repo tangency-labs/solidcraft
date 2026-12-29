@@ -15,6 +15,10 @@ const QUIET: i32 = 4;
 /// 300 dpi.
 pub const LEAST_MODULE_MM: f64 = 0.33;
 
+/// Squares under this many millimetres neither print nor scan, so the text stands alone: a few such codes
+/// have more outlines than a sheet can hold.
+const VANISHING_MM: f64 = 0.1;
+
 /// A code placed in a cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Code {
@@ -42,7 +46,7 @@ pub struct Room {
 /// `text` as a code in `room`, above the text or beside it, whichever leaves the code larger, with
 /// letters `cap_mm` high. Above, it sits at `side` of the cell. Beside, it is at the side the text ends on
 /// and as high as the cell, or as the value's box when the label reaches that far. `None` for no text,
-/// which has no code; `Err` for more than a code holds.
+/// which has no code; `Err` for more than a code holds or the cell can show.
 pub fn place(text: &str, room: &Room, cap_mm: f64, side: HAlign, right_to_left: bool) -> Result<Option<Code>, String> {
     if text.trim().is_empty() {
         return Ok(None);
@@ -77,6 +81,9 @@ pub fn place(text: &str, room: &Room, cap_mm: f64, side: HAlign, right_to_left: 
         (Vec2::new(x, middle - beside_mm / 2.0), beside_mm, text_box)
     };
     let module_mm = side_mm / across;
+    if module_mm < VANISHING_MM {
+        return Err("the cell is far too small for a QR code of so long a text".to_string());
+    }
     let size = usize::try_from(code.size()).unwrap_or_default();
     // The code's rows run down, the paper's up.
     let dark = |x: usize, y: usize| code.get_module(x as i32, code.size() - 1 - y as i32);

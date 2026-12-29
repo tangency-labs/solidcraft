@@ -458,14 +458,17 @@ fn a_cells_qr_code_stands_clear_of_its_text_and_follows_it() {
         assert!(runs(&s, sheet) == plain && codes(&s).len() == other_fills, "the text alone again");
     }
     assert_eq!((code(&mut s, "general_tolerances", true)["no_qr_code"].is_null(), codes(&s).len()), (true, other_fills), "no text, no code");
-    // A long text has more and smaller squares, and one past what a code holds shows alone.
+    // A long text has more and smaller squares, and one past what the cell can show or a code holds
+    // shows alone.
     typed(&mut s, json!({"general_tolerances": "https://example.com/drawings/".repeat(8)}));
     let small = code(&mut s, "general_tolerances", true)["small_qr_code_mm"].as_f64().unwrap();
-    assert!(small > 0.05 && small < title_block_code::LEAST_MODULE_MM, "{small}");
+    assert!(small > 0.1 && small < title_block_code::LEAST_MODULE_MM, "{small}");
     assert!(notes(&mut s, "general_tolerances").as_array().unwrap().iter().any(|note| note["small_qr_code_mm"] == small));
-    typed(&mut s, json!({"general_tolerances": "0123456789 abcdef ".repeat(180)}));
-    let reply = code(&mut s, "general_tolerances", true);
-    assert!(reply["no_qr_code"].is_string() && codes(&s).len() == other_fills, "{reply}");
+    for (times, why) in [(84, "far too small"), (180, "too long")] {
+        typed(&mut s, json!({"general_tolerances": "0123456789 abcdef ".repeat(times)}));
+        let reply = code(&mut s, "general_tolerances", true);
+        assert!(reply["no_qr_code"].as_str().is_some_and(|said| said.contains(why)) && codes(&s).len() == other_fills, "{reply}");
+    }
 }
 
 /// A value that wraps breaks between words to its box's width, its lines running down a pitch apart
