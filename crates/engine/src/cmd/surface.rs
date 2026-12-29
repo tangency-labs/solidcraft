@@ -7571,6 +7571,33 @@ mod tests {
         assert_eq!(filleted, 8);
     }
 
+    /// #38412: the four sheets above stitched with a separate solid 20 mm box, picked in each
+    /// of the five places. The box has no part in the floors' seam: offset by 1 both floors lie
+    /// at z = 1, area 2 · 50 · 50 = 5000. The sheets' 13 edges and the box's 12 give 25, with
+    /// only the sheets' 10 open. The six box faces and four sheets give 10 faces.
+    #[test]
+    fn stitch_faces_floors_one_way_with_a_solid_box_picked_too() {
+        let mut s = Session::default();
+        flat_sheets(&mut s, &FLOORS_AND_WALLS);
+        run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+        for place in 0..5 {
+            let mut picked = vec!["A", "B", "W1", "W2"];
+            picked.insert(place, "Box");
+            run(&mut s, "surface.stitch", json!({"bodies": picked, "allow_open": true}));
+            {
+                let state = s.world_state().unwrap();
+                let sewn = &state.body(picked[0]).unwrap().body;
+                assert_eq!((sewn.face_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), (10, 25, 10), "{picked:?}");
+            }
+            run(&mut s, "surface.offset", json!({"body": picked[0], "faces": [[-25, -25, 0], [25, -25, 0]], "distance": 1, "body_name": "Up"}));
+            let bb = bbox(&s, "Up");
+            assert!((bb.min.z - 1.0).abs() < 1e-9 && (bb.max.z - 1.0).abs() < 1e-9, "{picked:?}: {bb:?}");
+            assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{picked:?}: {}", area(&s, "Up"));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
     /// A rectangular sheet: its name, corner, two sides' directions and their lengths.
     type FlatSheet = (&'static str, [i32; 3], [i32; 3], [i32; 3], [i32; 2]);
 
@@ -7778,6 +7805,28 @@ mod tests {
             assert!(near(up(&s), z), "{asked:?}: {:?}", up(&s));
             assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{}", area(&s, "Up"));
         }
+    }
+
+    /// #38412: `stitched-floors-beside-box-0.76.0.sc`, saved by SolidCraft 0.76.0, has the four
+    /// sheets picked A, B, W1, W2, then a separate 20 mm box. That release writes `faces_one_way`
+    /// but leaves B facing down: offset by 1, `Up` has one floor at z = -1 and one at z = 1.
+    /// Opening keeps those saved floors while the recheck reports the change; Undo shows both
+    /// at z = 1. Moving the two 50 × 50 floors preserves their area, 2 · 50 · 50 = 5000.
+    #[test]
+    fn stitched_floors_saved_by_0_76_beside_a_box_rebuild_facing_one_way() {
+        let mut s = opened_0_62_0("stitched-floors-beside-box-0.76.0.sc");
+        let up = |s: &Session| {
+            let bb = bbox(s, "Up");
+            [bb.min.z, bb.max.z]
+        };
+        let near = |z: [f64; 2], to: [f64; 2]| (z[0] - to[0]).abs() < 1e-9 && (z[1] - to[1]).abs() < 1e-9;
+        assert!(near(up(&s), [-1.0, 1.0]), "shown as saved: {:?}", up(&s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Up came out differently"), "{said}");
+        assert!(near(up(&s), [-1.0, 1.0]), "kept as saved: {:?}", up(&s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(near(up(&s), [1.0, 1.0]), "rebuilt: {:?}", up(&s));
+        assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{}", area(&s, "Up"));
     }
 
     /// #38412, #40113: `stitched-floors-fillet-0.70.0.sc`, the same four sheets picked A, W1, W2, B
