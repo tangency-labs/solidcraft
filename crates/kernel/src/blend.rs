@@ -4025,6 +4025,9 @@ mod tests {
     /// along its ceiling the section is the triangle `d e / 2`, less, past the side, the one it is
     /// similar to by `(e - 2) / e`, over the notch's 15. The ceiling is covered and the chamfer is
     /// new, so there are as many faces as before.
+    ///
+    /// Test change (scx 0.2.0): the plain chamfer refused 2.5 and 4. It builds them clipped at the
+    /// block's side as well, so it is asked for the same volume.
     #[test]
     fn a_chamfer_wider_than_the_face_beside_it_keeps_where_every_face_came_from() {
         use crate::history::FaceOrigin;
@@ -4034,7 +4037,10 @@ mod tests {
         let section = |d: f64, e: f64| d * e / 2.0 * (1.0 - ((e - 2.0).max(0.0) / e).det_powi(2));
         let mut cases = vec![(1.5, 1.5, chamfer_carrying_face(&body, &[pick], 1.5).unwrap())];
         for d in [2.5, 4.0] {
-            assert!(chamfer(&body, &[pick], d).is_err(), "{d} fits");
+            let plain = chamfer(&body, &[pick], d).unwrap();
+            assert!(plain.validity().is_empty(), "{d}: {:?}", plain.validity());
+            let (got, want) = (crate::measure(&plain).unwrap().volume - before, 15.0 * section(d, d));
+            assert!((got - want).abs() < 1e-6, "{d}: added {got}, want {want}");
             cases.push((d, d, chamfer_carrying_face(&body, &[pick], d).unwrap()));
         }
         // By two distances: which of the two runs along the ceiling is the kernel's choice, and
@@ -4069,6 +4075,10 @@ mod tests {
     /// The same of several edges in one chamfer, each face made of its own edge: the four edges
     /// round a racetrack pocket's floor, one circle round a round pocket's, both floor edges of a
     /// slot through a cylinder, and two edges of one notch that meet in its corner.
+    ///
+    /// Test change (scx 0.2.0): the plain chamfer refused the notch's corner too. It builds it now, clipped
+    /// at the block's side: over the 2 to that side each edge's section is `2.5^2 / 2 - 0.5^2 / 2 = 3`,
+    /// 15 long, and in the corner the two share `(2.5^3 - 0.5^3) / 3`.
     #[test]
     fn a_chamfer_of_several_edges_past_their_rims_keeps_which_edge_made_each_face() {
         let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
@@ -4099,7 +4109,13 @@ mod tests {
             ("notch corner", notched, vec![under, Vec3::new(20.0, 38.0, 12.5)], 2.5),
         ];
         for (case, body, picks, d) in &cases {
-            assert!(chamfer(body, picks, *d).is_err(), "{case} fits");
+            if *case == "notch corner" {
+                let added = crate::measure(&chamfer(body, picks, *d).unwrap()).unwrap().volume - crate::measure(body).unwrap().volume;
+                let want = 2.0 * 15.0 * 3.0 - (2.5_f64.powi(3) - 0.5_f64.powi(3)) / 3.0;
+                assert!((added - want).abs() < 1e-6, "{case}: added {added}, want {want}");
+            } else {
+                assert!(chamfer(body, picks, *d).is_err(), "{case} fits");
+            }
             let out = chamfer_carrying_face(body, picks, *d).unwrap_or_else(|e| panic!("{case}: {e}"));
             assert_faces_known(case, body, &out, picks, d * 2.0_f64.sqrt(), d * 2.0_f64.sqrt());
             if *case == "notch corner" {

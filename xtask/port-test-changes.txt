@@ -157,6 +157,7 @@ crates/engine/src/cmd/open_kept_tests.rs::a_linked_design_that_went_through_0_69
 crates/engine/src/cmd/open_kept_tests.rs::a_sketch_on_a_face_a_later_cut_splits_moves_to_the_rebuilt_body D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
 crates/engine/src/cmd/open_kept_tests.rs::an_edit_that_names_the_body_leaves_one_body_and_says_so D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
 crates/engine/src/cmd/open_kept_tests.rs::what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body D59 the plate's 1 x 0.8 chamfer is measured along its faces, derived
+crates/engine/src/cmd/open_saved_facing_tests.rs::a_sheet_of_another_shape_that_also_faces_the_other_way_is_told_for_both unknown the open also names a sketch the rebuild has elsewhere (main's #39671); the file's rectangle is 2 mm higher
 crates/engine/src/cmd/open_saved_model.rs::a_crowned_patch_turned_by_a_third_of_a_turn_is_another_shape D97 main names the centre of mass, which it measures for this; here the faces themselves are found apart, so...
 crates/engine/src/cmd/open_saved_model.rs::a_divided_face_with_many_edges_is_the_same_shape D97 main also counts the exact queries of its own comparison...
 crates/engine/src/cmd/open_saved_model.rs::a_hollow_plate_with_its_faces_in_another_order_is_the_same D97 main's a_cavity_turned_inside_out_is_said_with_its_faces_in_another_order goes on with the cavity's...
@@ -436,6 +437,8 @@ crates/kernel-api/src/modelling.rs::kept_apart_notes_for_faces_that_cannot_be_jo
 crates/kernel/src/blend.rs::a_ball_pocket_s_chamfer_past_the_plate_s_side_builds_after_step_on_either_side D99+PF7241 the foot in the ball stood 2 in a straight line, not 2 round it
 crates/kernel/src/blend.rs::a_blend_runs_into_a_cylinder_at_its_end D102+PF6133 the blend ends square on the tangent end plane with a cap face (two faces, removed = section x 8), not running on under the wall
 crates/kernel/src/blend.rs::a_carried_on_two_distance_chamfer_has_its_first_distance_along_the_normal_asked D99+PF5783 the distance on the boss was its chord, not round its circle
+crates/kernel/src/blend.rs::a_chamfer_of_several_edges_past_their_rims_keeps_which_edge_made_each_face unknown the plain chamfer of the notch's corner builds since scx 0.2.0, clipped at the block's side; volume from the two prisms
+crates/kernel/src/blend.rs::a_chamfer_wider_than_the_face_beside_it_keeps_where_every_face_came_from unknown the plain chamfer builds since scx 0.2.0, clipped at the block's side; asked for the section's volume
 crates/kernel/src/blend.rs::a_concave_chamfer_is_whole_where_it_stands_over_the_boss D99+PF5783 one face from the edge alone, not two
 crates/kernel/src/blend.rs::a_concave_chamfer_just_past_its_face_builds D99+PF5783 the foot on the boss was the chord d, not d round its circle
 crates/kernel/src/blend.rs::a_concave_chamfer_runs_on_past_where_its_face_turns_into_a_round D99+PF5783 the foot on the boss was the chord 5.75, not 5.75 round its circle

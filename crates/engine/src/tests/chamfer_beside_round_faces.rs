@@ -182,13 +182,18 @@ fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
 /// under the pin; it builds, and what the shaft had under the pin stays. Per slice of the pin at `x`
 /// that is down to the chamfer's flat, from (x0 - 6.516, 0) to its end on the shaft, and past that end
 /// down to the shaft's own wall. The second distance is an arc round the shaft (decision 99).
-/// Beside the hole scx refuses as main does, but in its own words, without the largest size that fits.
+///
+/// Test change (scx 0.2.0): main refuses the chamfer beside the hole too. It builds here. The hole, 0.295 in
+/// radius about (4.94, -0.631), lies wholly in the corner the chamfer takes off: 4.2 inside the line
+/// between the chamfer's ends, (-2.611, 0) and (5.541, -6.516), and inside the shaft and the flat. So what is
+/// left is the part chamfered without the hole.
 #[test]
 fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
     let pin = json!({"base": [3.22, 0, 4], "axis": [0, 1, 0], "radius": 0.725, "height": 8.244, "operation": "join"});
     let hole = json!({"base": [4.94, -0.631, -1], "axis": [0, 0, 1], "radius": 0.295, "height": 12, "operation": "cut"});
     for (r, c, first, second, flip, in_the_way) in [(4.176f64, 0.867f64, 6.516, 0.796, false, pin), (6.406, -3.301, 6.836, 8.101, true, hole)] {
         let x = (r * r - c * c).sqrt();
+        let mut without = f64::NAN;
         for blocked in [false, true] {
             let mut s = Session::default();
             run(&mut s, "solid.cylinder", json!({"base": [0, c, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
@@ -216,12 +221,13 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
                 let (got, want) = (volume(&mut s), before - cut + kept);
                 assert!((got - want).abs() < 1e-5, "{got} against {want}");
             } else if blocked {
-                let refused = made.unwrap_err().to_string();
-                assert!(refused.contains("the overflow is not built"), "{refused}");
-                assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+                made.unwrap();
+                let got = volume(&mut s);
+                assert!((got - without).abs() < 1e-5, "{got} against {without} without the hole");
             } else {
                 made.unwrap();
-                assert!(volume(&mut s) < before - 1.0);
+                without = volume(&mut s);
+                assert!(without < before - 1.0);
             }
         }
     }

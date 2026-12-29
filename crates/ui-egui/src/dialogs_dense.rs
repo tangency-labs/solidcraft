@@ -5318,7 +5318,7 @@ mod tests {
         h.app.edit_feature(saved);
         h.frames(4);
         for word in ["roll_past", "keep_edges"] {
-            h.step(&json!({"widget":"Keep Edges"})).unwrap();
+            h.step(&json!({"widget":"Keep edges"})).unwrap();
             h.frames(2);
             assert_eq!(sent(&h), Some(json!(word)));
         }

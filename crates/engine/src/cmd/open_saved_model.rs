@@ -786,16 +786,28 @@ fn sketch_as_rebuilt(name: &str, what: &str) -> String {
 }
 
 /// How far any point or radius of the sketch `saved` is from where `now` has it, in words; `None`
-/// within [`SKETCH_MOVED`].
+/// within [`SKETCH_MOVED`]. The points of a curve `now` has in another form ([`curve_form`]) are not
+/// compared: a body's section the file has as splines, by their control points, is one ellipse here
+/// (decision 201), whose centre and end can have the ids of two of those.
 fn sketch_moved(saved: &solidcraft_sketch::Sketch, now: &solidcraft_sketch::Sketch) -> Option<String> {
     let points: BTreeMap<&str, _> = now.points.iter().map(|p| (p.id.as_str(), p.pos)).collect();
     let radii: BTreeMap<&str, f64> = now.curves.iter().filter_map(|c| Some((c.id.as_str(), own_radius(c)?))).collect();
-    let moved = (saved.points.iter().filter_map(|p| Some(p.pos.dist(*points.get(p.id.as_str())?))))
+    let forms: BTreeMap<&str, _> = now.curves.iter().map(|c| (c.id.as_str(), curve_form(c))).collect();
+    let (same, other): (Vec<_>, Vec<_>) = saved.curves.iter().partition(|c| forms.get(c.id.as_str()) == Some(&curve_form(c)));
+    let of = |curves: Vec<&solidcraft_sketch::Curve>| curves.into_iter().flat_map(|c| c.kind.point_ids()).collect::<BTreeSet<usize>>();
+    let (same, other) = (of(same), of(other));
+    let compared = saved.points.iter().enumerate().filter(|(i, _)| same.contains(i) || !other.contains(i));
+    let moved = (compared.filter_map(|(_, p)| Some(p.pos.dist(*points.get(p.id.as_str())?))))
         .chain(saved.curves.iter().filter_map(|c| Some((own_radius(c)? - radii.get(c.id.as_str())?).abs())))
         .fold(0.0, f64::max);
     // A move too small for three decimals as a power of ten.
     let shown = if moved < 0.0005 { format!("{moved:.0e}") } else { format!("{moved:.3}") };
     (moved > SKETCH_MOVED).then(|| format!("moved by up to {shown} mm"))
+}
+
+/// What kind of curve `curve` is, and by how many points it is given.
+fn curve_form(curve: &solidcraft_sketch::Curve) -> (std::mem::Discriminant<solidcraft_sketch::CurveKind>, usize) {
+    (std::mem::discriminant(&curve.kind), curve.kind.point_ids().len())
 }
 
 /// The radius a sketch curve keeps itself, not in its points: a circle's, or an ellipse's minor one.
