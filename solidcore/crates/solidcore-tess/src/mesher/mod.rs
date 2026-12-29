@@ -1710,7 +1710,14 @@ fn boundary(
                 && matches!(&*oe.pcurve, brep::Curve2::Spline { knots, points }
                     if knots.len() == 4 && points.len() == 2);
             if straight {
-                out.lines.push(ep.clone());
+                let on = if let brep::Curve2::Spline { points, .. } = &*oe.pcurve
+                    && let (Some(a), Some(c)) = (points.first(), points.get(1))
+                {
+                    (0..2).find(|&d| comp(a, d) == comp(c, d)).map(|d| (d, comp(a, d).to_bits()))
+                } else {
+                    None
+                };
+                out.lines.push(Line { nodes: ep.clone(), on });
             }
             end = eq.last().copied();
             ep.pop();
@@ -1979,15 +1986,34 @@ fn retraced_sides(b: &brep::Brep, fi: usize, edges: &[brep::OrientedEdge]) -> Ve
 /// A face's boundary loops, and for each loop node the edge segment that starts there: the
 /// edge, and the segment's place along it from its start vertex. `reach`: how near a pole a
 /// point of the face is taken as one (see [`poles::Face::pole`]): the tolerance of a vertex
-/// of it on a patch side collapsed to within that tolerance, else 0. `lines`: the nodes of each
-/// edge use whose pcurve is a straight line in (u, v), in loop order, both ends included
-/// ([`ring_on_boundary`]).
+/// of it on a patch side collapsed to within that tolerance, else 0. `lines`: each edge use
+/// whose pcurve is a straight line in (u, v) ([`ring_on_boundary`]).
 #[derive(Default)]
 struct Boundary {
     loops: Vec<seam::Loop>,
     segments: Vec<Vec<(u32, u32)>>,
-    lines: Vec<Vec<Vec3>>,
+    lines: Vec<Line>,
     reach: f64,
+}
+
+/// An edge use whose pcurve is a straight line in (u, v): its nodes in loop order, both ends
+/// included, and the parameter line it lies on where it lies on one, as its pcurve's two points
+/// give it (the direction whose parameter they share, bit for bit, and that parameter): a circle
+/// of a sphere, a cone or a cylinder. Uses on one parameter line are one straight line by
+/// construction, whatever the rounding of their nodes, where a vertex between them took
+/// another edge's parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Line {
+    pub(crate) nodes: Vec<Vec3>,
+    pub(crate) on: Option<(usize, u64)>,
+}
+
+#[cfg(test)]
+impl Line {
+    /// A straight edge use's nodes, on no parameter line known.
+    pub(crate) fn new(nodes: Vec<Vec3>) -> Self {
+        Line { nodes, on: None }
+    }
 }
 
 /// Edges are sampled to the chord tolerance each on its own, so where two curves of one face
@@ -3801,7 +3827,7 @@ fn plan_or_fill(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,
@@ -3825,7 +3851,7 @@ fn plan_or_fill_split(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,
@@ -4467,7 +4493,7 @@ fn ring_on_boundary(
     cap: &PoleCap,
     fixed: &[Vec3],
     ranges: &[std::ops::Range<usize>],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     ring_has_inner: impl FnOnce() -> bool,
 ) -> bool {
     let Some(r) = ranges.get(cap.lp) else {
@@ -4496,7 +4522,23 @@ fn ring_on_boundary(
     if chain.len() == 2 {
         return ring_has_inner();
     }
-    lines.contains(&chain)
+    // One straight edge use, or several end to end on one parameter line (a circle the face's
+    // other faces split at a vertex): the chain from its first node, a use at a time.
+    let mut k = 0;
+    let mut on: Option<Option<(usize, u64)>> = None;
+    let mut uses = 0;
+    while k + 1 < chain.len() {
+        let Some(line) = lines.iter().find(|l| l.nodes.len() >= 2 && chain.get(k..k + l.nodes.len()) == Some(l.nodes.as_slice())) else {
+            return false;
+        };
+        if on.is_some_and(|o| o != line.on || o.is_none()) {
+            return false;
+        }
+        on = Some(line.on);
+        uses += 1;
+        k += line.nodes.len() - 1;
+    }
+    uses == 1 || on.flatten().is_some()
 }
 
 /// The inner nodes of the ring of `cap`: the line in (u, v) from the boundary node before the
@@ -4854,7 +4896,7 @@ fn plan_face(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,
@@ -4878,7 +4920,7 @@ fn plan_face_split(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,

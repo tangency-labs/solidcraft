@@ -16,7 +16,7 @@ use solidcore::Vec3;
 
 use crate::vec::VecExt as _;
 
-use super::{Lenient, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
+use super::{Lenient, Line, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
 use solidcore::math::det;
 
 fn record(body: &solidcore_ops::Body) -> brep::Brep {
@@ -2708,8 +2708,8 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     let mut pts = rim.to_vec();
     pts.extend([vertex, apex, vertex]);
     let circle: Vec<Vec3> = std::iter::once(vertex).chain(rim).chain(std::iter::once(vertex)).collect();
-    let lines = vec![circle.clone(), vec![vertex, apex], vec![apex, vertex]];
-    let plan = |uv: Vec<[f64; 2]>, pts: Vec<Vec3>, lines: &[Vec<Vec3>]| {
+    let lines: Vec<Line> = [circle.clone(), vec![vertex, apex], vec![apex, vertex]].into_iter().map(Line::new).collect();
+    let plan = |uv: Vec<[f64; 2]>, pts: Vec<Vec3>, lines: &[Line]| {
         let mut stats = PlanStats::default();
         let l = seam::Loop { uv, pts };
         plan_face(174, "rational spline", &s, std::slice::from_ref(&l), lines, &rules, size, 0.01, &mut stats, Lenient::No, Purpose::Mesh(shape))
@@ -2730,7 +2730,7 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     uv.splice(10..10, [[0.0, v_mid]]);
     pts.splice(8..8, [mid]);
     pts.splice(10..10, [mid]);
-    let lines = vec![circle, vec![vertex, mid, apex], vec![apex, mid, vertex]];
+    let lines: Vec<Line> = [circle, vec![vertex, mid, apex], vec![apex, mid, vertex]].into_iter().map(Line::new).collect();
     let kept = Shape { sides: Sides::Kept, ..shape };
     let mut stats = PlanStats::default();
     let l = seam::Loop { uv, pts };
