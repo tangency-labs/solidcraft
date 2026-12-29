@@ -49,6 +49,7 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
         let report = solidcraft_sketch::solve(&mut sketch);
         let mut state = ModelState::default();
         state.sketches.push(Arc::new(crate::eval::SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "Source".into(),
             plane: from,
@@ -131,6 +132,7 @@ fn edge_on_closed_control_spline_projects_to_its_true_extent() {
         profiles: Vec::new(),
         profiles_3d: Vec::new(),
         ends: Default::default(),
+        guessed_side_names: false,
     }));
     let resolved = crate::project::resolve(
         &Document::default(),
@@ -183,6 +185,7 @@ fn projecting_a_fit_spline_keeps_edited_tangent_handles_on_parallel_and_tilted_p
             let expected = solidcraft_sketch::fit_beziers_with_handles(&points, &tangents, periodic).unwrap();
             let mut state = ModelState::default();
             state.sketches.push(Arc::new(crate::eval::SolvedSketch {
+                guessed_side_names: false,
                 feature: 1,
                 name: "Source".into(),
                 plane: from,

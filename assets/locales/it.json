@@ -4467,7 +4467,6 @@
   "sketch_text.formula": "Inizia con = per costruire le parole dai parametri: ='W' + number(Width)",
   "sketch_text.italic": "Corsivo",
   "sketch_text.loading_fonts": "Ricerca dei caratteri installati…",
-  "sketch_text.no_bold": "Il carattere integrato non ha il grassetto: scegli un carattere installato",
   "sketch_text.on_path": "Il testo segue il percorso: la curva ne determina la posizione",
   "sketch_text.path_clear": "Scollega il testo dalla curva",
   "sketch_text.path_hint": "Una curva dello schizzo seguita dal testo: fai clic qui, poi sulla curva",

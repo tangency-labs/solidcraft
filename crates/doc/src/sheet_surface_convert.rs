@@ -1552,7 +1552,7 @@ fn read_surfaces(
     let (tol, near) = ((size * 1e-6).max(1e-6), (size * 2e-3).max(1e-3));
     // How far an edge's curve may stray from the chord between two of the points it is read at.
     let sag = (size * 1e-4).max(1e-4);
-    let (count, edge_count) = (q.record().faces.len(), q.record().edges.len());
+    let (count, edge_count) = (b.face_count(), b.edge_count());
     let middle_of = |e: usize| q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|d| d.0);
     let on_edge = |p: Vec3, e: usize| q.edge_distance(e, p, sag).is_some_and(|d| d <= near);
     let picked = |picks: &[Vec3], e: usize| picks.iter().any(|p| on_edge(*p, e));
@@ -4484,7 +4484,7 @@ pub fn bend_edge_names(st: &crate::ModelState, body: &str, pts: &[Vec3]) -> Vec<
     let q = Query::of(&b.body);
     let size = b.body.size();
     let (near, sag) = ((size * 2e-3).max(1e-3), (size * 1e-4).max(1e-4));
-    let edges = q.record().edges.len();
+    let edges = b.body.edge_count();
     let on = |p: &Vec3| (0..edges).any(|e| q.edge_distance(e, *p, sag).is_some_and(|d| d <= near));
     pts.iter().zip(crate::naming::edge_names_at(b, pts)).map(|(p, name)| if on(p) { name } else { String::new() }).collect()
 }
@@ -6951,6 +6951,40 @@ mod tests {
         assert!(nowhere.starts_with("an edge of the sheet can't be cut open"), "{nowhere}");
     }
 
+    /// A plate 100 x 60 x 2 is measured as sheet and a bend point on each of its 12 edges gets that edge's name.
+    /// The same plate as a mesh body has no exact faces or edges: it is refused by name, has no
+    /// threaded hole to make plain, and none of its bend points gets a name.
+    #[test]
+    fn a_mesh_body_is_refused_as_sheet_and_its_bend_points_name_no_edge() {
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 2.0)).unwrap();
+        let shown = solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+        let mesh = solidcraft_kernel::mesh_body(&shown.positions, &shown.triangles).unwrap();
+        assert!(mesh.is_mesh());
+        let mut state = crate::ModelState::default();
+        for (name, body) in [("Plate", solid), ("Mesh", mesh)] {
+            state.bodies.push(crate::ModelBody::new(name.into(), body, 1));
+        }
+        let here = crate::assembly::IDENTITY;
+        let measured = |name: &str| super::measure_sheet_body(state.body(name).unwrap(), None, &[], &here);
+        assert!((measured("Plate").unwrap().thickness - 2.0).abs() < 1e-9);
+        let refused = measured("Mesh").unwrap_err().to_string();
+        assert!(refused.contains("a mesh body has no faces to convert"), "{refused}");
+        assert!(crate::plain_threaded_holes(&state.body("Mesh").unwrap().body).is_none());
+        // The middles of the plate's 12 edges, then the middle of its top, 30 mm from the nearest.
+        let mut points = Vec::new();
+        for z in [0.0, 2.0] {
+            points.extend([(50.0, 0.0), (50.0, 60.0), (0.0, 30.0), (100.0, 30.0)].map(|(x, y)| Vec3::new(x, y, z)));
+        }
+        points.extend([(0.0, 0.0), (100.0, 0.0), (0.0, 60.0), (100.0, 60.0)].map(|(x, y)| Vec3::new(x, y, 1.0)));
+        points.push(Vec3::new(50.0, 30.0, 2.0));
+        let mut names = super::bend_edge_names(&state, "Plate", &points);
+        assert_eq!(names.pop().as_deref(), Some(""));
+        let own: std::collections::BTreeSet<&String> = names.iter().filter(|n| !n.is_empty()).collect();
+        assert!(names.len() == 12 && own.len() == 12, "each edge its own name: {names:?}");
+        assert_eq!(super::bend_edge_names(&state, "Mesh", &points), vec![""; 13]);
+        assert!(super::bend_edge_names(&state, "Gone", &points).is_empty());
+    }
+
     #[test]
     fn the_highest_key_is_the_same_in_any_order() {
         // Each is within the slack of its neighbour on the first value, the ends are not.
@@ -7759,6 +7793,7 @@ mod tests {
             sketch.add_line(Vec2::new(0.0, y), Vec2::new(2.0, y), None, None, None).unwrap();
         }
         let mut solved = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 2,
             name: "Large sketch".into(),
             plane: super::Plane::XY,

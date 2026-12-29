@@ -6215,7 +6215,6 @@
   "sketch_text.italic": "Kurzíva",
   "sketch_text.loading_fonts": "Hledání nainstalovaných písem…",
   "sketch_text.new_line_hint": "Shift+Enter začne nový řádek; Enter text dokončí.",
-  "sketch_text.no_bold": "Vestavěné písmo nemá tučný řez: zvolte nainstalované písmo",
   "sketch_text.on_path": "Text sleduje svou cestu: umístění určuje křivka",
   "sketch_text.path_clear": "Odpojit text od křivky",
   "sketch_text.path_hint": "Křivka náčrtu, kterou text sleduje: klikněte sem a poté na křivku",

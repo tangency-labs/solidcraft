@@ -19,6 +19,161 @@ use solidcraft_viewport::Camera;
 /// The key the apps keep the preferences under in eframe's storage.
 pub const STORAGE_KEY: &str = "solidcraft.prefs";
 
+/// Keys inside `preferences` that hold personal libraries merged entry-by-entry across
+/// concurrent writes from two tabs (#33554).
+pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes"];
+
+/// Most entries kept when merging a personal library array across concurrent writes.
+pub const MAX_MERGED_LIBRARY_ENTRIES: usize = 64;
+
+/// Whether `key` is a retired legacy panel field read only for migration.
+pub(crate) fn is_legacy_panel_field(key: &str) -> bool {
+    LEGACY_PANEL_FIELDS.contains(&key)
+}
+
+/// Merge concurrent saves of the stored preferences JSON (#33554): `base` is what this tab last
+/// loaded or wrote, `ours` is what this tab wants to write, and `stored` is what is currently in
+/// storage (possibly written by another tab before its `storage` event arrived). Returns `ours`
+/// unchanged when `stored` is absent, matches `base`, or cannot be parsed as a JSON object.
+pub fn merge_concurrent_prefs(base: Option<&str>, ours: &str, stored: Option<&str>) -> String {
+    merge_concurrent_prefs_counted(base, ours, stored).0
+}
+
+/// Like [`merge_concurrent_prefs`], and also returns how many personal-library entries were
+/// omitted because a merged library hit [`MAX_MERGED_LIBRARY_ENTRIES`].
+pub fn merge_concurrent_prefs_counted(base: Option<&str>, ours: &str, stored: Option<&str>) -> (String, usize) {
+    let Some(stored) = stored else { return (ours.to_owned(), 0) };
+    if base == Some(stored) {
+        return (ours.to_owned(), 0);
+    }
+    let (Ok(Value::Object(ours_obj)), Ok(Value::Object(stored_obj))) = (serde_json::from_str::<Value>(ours), serde_json::from_str::<Value>(stored))
+    else {
+        return (ours.to_owned(), 0);
+    };
+    let base_obj = base.and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|v| v.as_object().cloned());
+    let (merged, dropped) = merge_object(base_obj.as_ref(), &ours_obj, &stored_obj, true);
+    (Value::Object(merged).to_string(), dropped)
+}
+
+fn merge_object(
+    base: Option<&serde_json::Map<String, Value>>,
+    ours: &serde_json::Map<String, Value>,
+    stored: &serde_json::Map<String, Value>,
+    top_level: bool,
+) -> (serde_json::Map<String, Value>, usize) {
+    let mut keys: Vec<String> = Vec::new();
+    for map in [base, Some(stored), Some(ours)].into_iter().flatten() {
+        for k in map.keys() {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    let mut dropped = 0usize;
+    for k in keys {
+        let bv = base.and_then(|m| m.get(&k));
+        let ov = ours.get(&k);
+        let sv = stored.get(&k);
+        let chosen = if top_level && k == "preferences" {
+            match (ov.and_then(Value::as_object), sv.and_then(Value::as_object)) {
+                (Some(oo), Some(so)) => {
+                    let (inner, inner_dropped) = merge_object(bv.and_then(Value::as_object), oo, so, false);
+                    dropped += inner_dropped;
+                    Some(Value::Object(inner))
+                }
+                _ => pick_value(bv, ov, sv),
+            }
+        } else if !top_level && PERSONAL_LIBRARY_KEYS.contains(&k.as_str()) {
+            match (ov.and_then(Value::as_array), sv.and_then(Value::as_array)) {
+                (Some(oa), Some(sa)) => {
+                    let (rows, row_dropped) = merge_library_array(bv.and_then(Value::as_array), oa, sa);
+                    dropped += row_dropped;
+                    Some(Value::Array(rows))
+                }
+                _ => pick_value(bv, ov, sv),
+            }
+        } else {
+            pick_value(bv, ov, sv)
+        };
+        if let Some(v) = chosen {
+            out.insert(k, v);
+        }
+    }
+    (out, dropped)
+}
+
+fn pick_value(base: Option<&Value>, ours: Option<&Value>, stored: Option<&Value>) -> Option<Value> {
+    match base {
+        // Without a common base, keep what storage has for keys this tab doesn't have, else ours.
+        None => ours.or(stored).cloned(),
+        Some(_) if ours == base => stored.cloned(),
+        Some(_) => ours.cloned(),
+    }
+}
+
+fn entry_key(v: &Value) -> Option<String> {
+    v.get("name").and_then(Value::as_str).map(|s| s.to_lowercase())
+}
+
+fn merge_library_array(base: Option<&Vec<Value>>, ours: &[Value], stored: &[Value]) -> (Vec<Value>, usize) {
+    let to_map = |rows: &[Value]| -> (Vec<String>, BTreeMap<String, Value>) {
+        let mut order = Vec::new();
+        let mut map = BTreeMap::new();
+        for row in rows {
+            if let Some(k) = entry_key(row)
+                && !map.contains_key(&k)
+            {
+                order.push(k.clone());
+                map.insert(k, row.clone());
+            }
+        }
+        (order, map)
+    };
+    let (_, base_map) = base.map_or_else(|| (Vec::new(), BTreeMap::new()), |b| to_map(b));
+    let (stored_order, stored_map) = to_map(stored);
+    let (ours_order, ours_map) = to_map(ours);
+    let mut keys = Vec::new();
+    for k in ours_order.into_iter().chain(stored_order) {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+    for k in keys {
+        let bv = base_map.get(&k);
+        let ov = ours_map.get(&k);
+        let sv = stored_map.get(&k);
+        let chosen = match (ov, sv) {
+            (Some(o), Some(s)) => {
+                if bv == Some(o) {
+                    Some(s.clone())
+                } else {
+                    Some(o.clone())
+                }
+            }
+            (Some(o), None) => {
+                // Respect the other tab's deletion when we didn't touch this entry.
+                if bv.is_some() && bv == Some(o) { None } else { Some(o.clone()) }
+            }
+            (None, Some(s)) => {
+                // Respect our deletion when the other tab didn't touch this entry.
+                if bv.is_some() && bv == Some(s) { None } else { Some(s.clone()) }
+            }
+            (None, None) => None,
+        };
+        if let Some(row) = chosen {
+            if out.len() < MAX_MERGED_LIBRARY_ENTRIES {
+                out.push(row);
+            } else {
+                dropped += 1;
+            }
+        }
+    }
+    (out, dropped)
+}
+
 /// The stored preferences.
 pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
@@ -31,6 +186,9 @@ mod design;
 #[macro_use]
 mod fields;
 pub(crate) mod figures;
+#[cfg(test)]
+#[path = "file_status_tests.rs"]
+mod file_status_tests;
 mod general;
 mod graphics;
 #[cfg(test)]
@@ -1461,10 +1619,12 @@ fn follow_theme_file(app: &mut SolveApp, ctx: &egui::Context) {
         crate::theme_files::FollowChange::None => {}
         crate::theme_files::FollowChange::Loaded(name) => {
             if had_error {
-                app.set_status(format!("Theme file loaded again: {name}"), false);
+                app.set_localized_status(tr!(app, "prefs.theme_follow_loaded", name = &name), false);
             }
         }
-        crate::theme_files::FollowChange::Failed(e) => app.set_status(format!("Theme file not applied: {e} (the last good theme stays on)"), true),
+        crate::theme_files::FollowChange::Failed(e) => {
+            app.set_localized_status(tr!(app, "prefs.theme_follow_failed", error = &crate::i18n::tr_diagnostic(&e)), true)
+        }
     }
     if !path.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(crate::theme_files::FOLLOW_INTERVAL));
@@ -1791,6 +1951,11 @@ impl Snapshot {
     }
 }
 
+/// Whether the Preferences dialog currently holds an open snapshot (unapplied edits may exist).
+pub fn dialog_open(app: &SolveApp) -> bool {
+    app.prefs_window.shell.snapshot().is_some()
+}
+
 /// Store a choice the Send to Slicer window remembers for its next Send (the slicer, its format,
 /// the design's copy folder, overwrite, separate objects, the app to open) or the list of apps it
 /// alone edits. It goes into the live settings and, while Preferences is open, into what its
@@ -1919,7 +2084,7 @@ fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, act
                 if let Some(path) = path
                     && let Err(e) = solidcraft_engine::io::vfs::write(&path, text.as_bytes())
                 {
-                    app.set_status(format!("Theme export: {e}"), true);
+                    app.set_localized_status(tr!(app, "prefs.theme_export_failed", error = &crate::i18n::tr_diagnostic(&e.to_string())), true);
                 }
             });
         }
@@ -1975,7 +2140,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.pick_open_for(&["json"], |app, path| {
             let Some(path) = path else { return };
             if let Err(e) = set_theme_follow(app, &serde_json::Value::String(path), FOLLOW_AVAILABLE) {
-                app.set_status(format!("Follow a theme file: {e}"), true);
+                app.set_localized_status(tr!(app, "prefs.theme_follow_refused", error = &crate::i18n::tr_diagnostic(&e)), true);
             }
         });
     }
@@ -2014,7 +2179,7 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
         if name.is_empty() || crate::fonts::ui_font(&name).is_some() {
             app.preferences.ui_font = name;
         } else {
-            app.set_status(format!("The font `{name}` could not be read"), true);
+            app.set_localized_status(tr!(app, "prefs.named_font_unreadable", name = &name), true);
         }
         app.prefs_window.font_filter.clear();
     }
@@ -2778,6 +2943,10 @@ const WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE: &str =
 /// - `cosmetic_threads`: cosmetic thread markings are always shown (owner, 2026-12-14).
 /// - `forms_compact_editor`: Form mode has one layout, the shared environment card (owner, 2026-12-15).
 pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads", "forms_compact_editor"];
+
+/// Settings of parts of the window that are gone (the classic panels and the documents browser).
+/// An older version saved them; they are read past and not written back.
+pub(crate) const DROPPED_PREFERENCES: &[&str] = &["shared_panel_layout", "show_document_browser", "library_thumbnail_size"];
 
 fn refuse_unavailable_preferences(p: &serde_json::Value, available: bool) -> Result<(), String> {
     if !available && p.get("windows_smooth_window_drag").is_some() {
@@ -4045,9 +4214,9 @@ fn import_theme_text(app: &mut SolveApp, text: Result<String, String>) {
     match text.and_then(|text| import_theme(app, &serde_json::Value::String(text))) {
         Ok(id) => {
             let name = crate::theme_files::find(&id, &app.preferences.custom_themes).map(|t| t.name.clone()).unwrap_or(id);
-            app.set_status(format!("Theme imported: {name}"), false);
+            app.set_localized_status(tr!(app, "prefs.theme_imported", name = &name), false);
         }
-        Err(e) => app.set_status(format!("Theme import: {e}"), true),
+        Err(e) => app.set_localized_status(tr!(app, "prefs.theme_import_failed", error = &crate::i18n::tr_diagnostic(&e)), true),
     }
 }
 
@@ -9282,6 +9451,61 @@ mod tests {
         assert_eq!(other.preferences.ui_font, family);
         super::defaults(&mut app, super::PAGE_APPEARANCE);
         assert_eq!(app.preferences.ui_font, "");
+    }
+
+    /// Unknown keys from a newer version survive `SolveApp::load_prefs` and save, and concurrent
+    /// web saves merge personal libraries entry-by-entry (#33554).
+    #[test]
+    fn unknown_keys_survive_load_and_save_and_concurrent_saves_merge_libraries() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let mut loaded: Value = serde_json::from_str(&app.prefs()).unwrap();
+        loaded["future_top_level"] = json!({"keep": true});
+        loaded["preferences"]["future_library"] = json!([{"name": "Saved"}]);
+        app.load_prefs(&loaded.to_string());
+        let saved: Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert_eq!(saved["future_top_level"], json!({"keep": true}));
+        assert_eq!(saved["preferences"]["future_library"], json!([{"name": "Saved"}]));
+        // Defaults reset leaves unknown keys intact.
+        super::defaults(&mut app, super::PAGE_GENERAL);
+        let after_defaults: Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert_eq!(after_defaults["preferences"]["future_library"], json!([{"name": "Saved"}]));
+
+        // Two tabs start from `base`: tab A saves preset A, tab B saves preset B before receiving A.
+        let base = json!({"dark": true, "preferences": {"ui_scale": 1.0, "hole_presets": [{"name": "Keep", "v": 1}]}}).to_string();
+        let tab_a =
+            json!({"dark": true, "preferences": {"ui_scale": 1.0, "hole_presets": [{"name": "Keep", "v": 1}, {"name": "A", "v": 2}]}}).to_string();
+        let tab_b =
+            json!({"dark": false, "preferences": {"ui_scale": 1.0, "hole_presets": [{"name": "Keep", "v": 1}, {"name": "B", "v": 3}]}}).to_string();
+        let merged: Value = serde_json::from_str(&super::merge_concurrent_prefs(Some(&base), &tab_b, Some(&tab_a))).unwrap();
+        let names: Vec<&str> = merged["preferences"]["hole_presets"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str()).collect();
+        assert_eq!(names, ["Keep", "B", "A"], "{merged}");
+        assert_eq!(merged["dark"], false, "tab B's scalar change is kept");
+
+        // Deleting a record in one tab respects the deletion unless the other tab replaced it.
+        let base2 = json!({"preferences": {"hole_presets": [{"name": "Old", "v": 1}, {"name": "Gone", "v": 1}]}}).to_string();
+        let stored2 = json!({"preferences": {"hole_presets": [{"name": "Old", "v": 2}]}}).to_string();
+        let ours2 =
+            json!({"preferences": {"hole_presets": [{"name": "Old", "v": 1}, {"name": "Gone", "v": 1}, {"name": "New", "v": 1}]}}).to_string();
+        let merged2: Value = serde_json::from_str(&super::merge_concurrent_prefs(Some(&base2), &ours2, Some(&stored2))).unwrap();
+        assert_eq!(
+            merged2["preferences"]["hole_presets"],
+            json!([{"name": "Old", "v": 2}, {"name": "New", "v": 1}]),
+            "respects other tab's deletion and edit while keeping our addition"
+        );
+        // Unknown keys remain present while Preferences holds an open snapshot (`held_overlay`).
+        control(&mut app, &json!({"open": "General"})).unwrap();
+        let while_open: Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert_eq!(while_open["future_top_level"], json!({"keep": true}));
+        assert_eq!(while_open["preferences"]["future_library"], json!([{"name": "Saved"}]));
+        // Merging past MAX_MERGED_LIBRARY_ENTRIES reports how many entries were dropped.
+        let make = |range: std::ops::Range<usize>| {
+            let rows: Vec<Value> = range.map(|i| json!({"name": format!("P{i}")})).collect();
+            json!({"preferences": {"hole_presets": rows}}).to_string()
+        };
+        let (capped, dropped) = super::merge_concurrent_prefs_counted(Some(&make(0..0)), &make(0..60), Some(&make(60..67)));
+        let capped_v: Value = serde_json::from_str(&capped).unwrap();
+        assert_eq!(capped_v["preferences"]["hole_presets"].as_array().unwrap().len(), super::MAX_MERGED_LIBRARY_ENTRIES);
+        assert_eq!(dropped, 3);
     }
 
     /// The web app's open tabs share their settings (#8644): a running tab loads what another

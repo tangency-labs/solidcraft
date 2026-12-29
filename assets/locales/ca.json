@@ -6854,7 +6854,6 @@
   "sketch_text.italic": "Cursiva",
   "sketch_text.loading_fonts": "Cercant les fonts instal·lades…",
   "sketch_text.new_line_hint": "Shift+Enter inicia una línia nova; Enter finalitza el text.",
-  "sketch_text.no_bold": "La font integrada no té negreta: trieu una font instal·lada",
   "sketch_text.on_path": "El text segueix la seva trajectòria: la corba el col·loca",
   "sketch_text.path_clear": "Treure el text de la seva corba",
   "sketch_text.path_hint": "Corba de l'esbós que seguirà el text: feu clic aquí i després a la corba",

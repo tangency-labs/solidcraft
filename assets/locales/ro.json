@@ -3789,7 +3789,6 @@
   "sketch_text.formula": "Începeți cu = pentru a construi cuvintele din parametri: ='W' + number(Width)",
   "sketch_text.italic": "Cursiv",
   "sketch_text.loading_fonts": "Se caută fonturile instalate…",
-  "sketch_text.no_bold": "Fontul încorporat nu are variantă aldină: alegeți un font instalat",
   "sketch_text.on_path": "Textul urmează traseul său: curba îl poziționează",
   "sketch_text.path_clear": "Scoate textul de pe curbă",
   "sketch_text.path_hint": "O curbă a schiței pe care o urmează textul: faceți clic aici, apoi pe curbă",

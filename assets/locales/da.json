@@ -3788,7 +3788,6 @@
   "sketch_text.formula": "Start med = for at bygge ordene ud fra parametre: ='W' + number(Width)",
   "sketch_text.italic": "Kursiv",
   "sketch_text.loading_fonts": "Søger efter installerede skrifttyper…",
-  "sketch_text.no_bold": "Den indbyggede skrifttype har ingen fed udgave: Vælg en installeret skrifttype",
   "sketch_text.on_path": "Teksten følger sin bane: Kurven bestemmer placeringen",
   "sketch_text.path_clear": "Frigør teksten fra dens kurve",
   "sketch_text.path_hint": "En kurve i skitsen, som teksten følger: Klik her og derefter på kurven",
