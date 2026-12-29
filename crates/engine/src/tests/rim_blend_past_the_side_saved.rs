@@ -109,3 +109,46 @@ fn an_offset_face_whose_round_just_reaches_a_hole_refused_by_0_70_0_builds_when_
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }
+
+/// #38019: `ball-foot-round-past-the-side-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 30 x 12
+/// plate with a ball of radius 8.394 joined to its top, centred 0.392 above it and 7.601 in from
+/// the front, so that the ball hangs over the front, and `Foot`, the ball's foot rounded 0.9.
+/// 0.69.0 saved it without the ball's cap past the front, 0.793 high.
+///
+/// The part is the plate, the ball above its top, and the ball below that in front of it. The
+/// front's plane cuts the ball in a circle of radius `q`; at `q cos t` under the centre the ball's
+/// section is a disc. The round adds, at each height up to where it touches the ball, the ring
+/// between the ball and its own circle, on the plate's side of the front.
+///
+/// The design opens as saved, the note says that the plate came out differently, and Undo shows it
+/// with the cap and the round.
+#[test]
+fn a_ball_foot_round_past_the_side_that_0_69_0_cut_the_ball_with_is_whole_when_rebuilt() {
+    let (ball, h, gap, r) = (8.394_f64, 0.392_f64, 7.601_f64, 0.9_f64);
+    let above = PI * (ball + h) * (ball + h) * (2.0 * ball - h) / 3.0;
+    let q = (ball * ball - gap * gap).sqrt();
+    let in_front = integral((h / q).det_acos(), |t| {
+        let down = q * t.det_cos();
+        let rho = (ball * ball - down * down).sqrt();
+        (PI * rho * rho - disc_within(rho, gap)) * q * t.det_sin()
+    });
+    let out = ((ball + r) * (ball + r) - (r - h) * (r - h)).sqrt();
+    let added = integral(((r - h) / (ball + r)).det_acos(), |a| {
+        let up = r * (1.0 - a.det_cos()) - h;
+        let on_ball = (ball * ball - up * up).sqrt();
+        (disc_within(out - r * a.det_sin(), gap) - disc_within(on_ball, gap)) * r * a.det_sin()
+    });
+    let rebuilt = 14400.0 + above + in_front + added;
+    let cap = PI * (ball - gap) * (ball - gap) * (2.0 * ball + gap) / 3.0;
+    let saved = rebuilt - cap;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ball-foot-round-past-the-side-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - saved).abs() < 1e-5, "shown as saved: {} against {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-5, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - rebuilt).abs() < 1e-5, "rebuilt: {} against {rebuilt}", volume(&mut s));
+}

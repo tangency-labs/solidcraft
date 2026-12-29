@@ -1,5 +1,6 @@
 //! What a sphere's own parameterisation must not change in a blend beside it: its seam at a
-//! corner (T-7759), and where a section circle of it starts (#36541, at its test).
+//! corner (T-7759), and where a section circle of it starts (#36541 and
+//! #38019, at their tests).
 //!
 //! T-7759: a box set into a sphere, turned about the sphere's axis so that one of its bottom
 //! corners lies on the sphere's seam (the meridian its seam edge runs on), all twelve of the
@@ -22,6 +23,7 @@
 mod common;
 
 use common::{all_fixes, edge_at, kernel_copy, rel, volume};
+use solidcore::math::det;
 use solidcore::topology::edge;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
@@ -335,5 +337,93 @@ fn a_corner_on_the_spheres_pole_rounds_the_same_whichever_way_it_points() {
                 );
             }
         }
+    }
+}
+
+/// #38019: a ball of radius `R` = 8.394 joined to the top of a 40 x 30 x 12 plate, its centre
+/// `h` = 0.392 above the top and `gap` in from the front side, less than `R`, so that the foot
+/// circle runs off the front. The round of the foot ends there at both sides, on the circle the
+/// front's plane cuts from the ball. The round touches the ball above its centre from a radius
+/// of `h` on, so its ends lie either side of the point that circle starts at (level with the
+/// centre), and the front's plane is carried on by 7.5 times the radius, which holds the whole
+/// circle from (h + sqrt(R^2 - gap^2)) / 7.5 on: 0.527 at gap 7.601 and 0.498 at 7.7. The end
+/// then ran the long way round the circle, and the ball lost its cap past the front,
+/// pi c^2 (3 R - c) / 3 = 16.06 mm^3 with c = R - gap = 0.793.
+///
+/// The round only adds. In a half plane through the ball's axis its circle has its centre `r`
+/// over the top and `sqrt((R + r)^2 - (r - h)^2)` out; `a` up from its lowest point it is at
+/// height z = r (1 - cos a), `r sin a` in from that centre, and it touches the ball where
+/// cos a = (r - h) / (R + r). At each height the round fills the ring from the ball out to its
+/// circle, on the plate's side of the front.
+#[test]
+fn a_round_at_the_foot_of_a_ball_past_the_plates_side_keeps_the_balls_cap() {
+    all_fixes();
+    let (ball, h) = (8.394_f64, 0.392_f64);
+    // the area of the disc of radius `rho` on the plate's side of a line `gap` from its centre
+    let within = |rho: f64, gap: f64| {
+        let past = if rho > gap {
+            rho * rho * det::acos(gap / rho) - gap * (rho * rho - gap * gap).sqrt()
+        } else {
+            0.0
+        };
+        std::f64::consts::PI * rho * rho - past
+    };
+    for (gap, r) in [
+        (7.601, 0.3),
+        (7.601, 0.45),
+        (7.601, 0.52),
+        (7.601, 0.53),
+        (7.601, 0.9),
+        (7.7, 0.515),
+    ] {
+        let out = ((ball + r) * (ball + r) - (r - h) * (r - h)).sqrt();
+        let ring = |a: f64| {
+            let (s, c) = det::sin_cos(a);
+            let up = r * (1.0 - c) - h;
+            let on_ball = (ball * ball - up * up).sqrt();
+            (within(out - r * s, gap) - within(on_ball, gap)) * r * s
+        };
+        // Simpson's rule
+        let n = 2000;
+        let step = det::acos((r - h) / (ball + r)) / f64::from(n);
+        let adds = (0..=n)
+            .map(|i| {
+                let weight = if i == 0 || i == n {
+                    1.0
+                } else {
+                    f64::from(2 + 2 * (i % 2))
+                };
+                weight * ring(step * f64::from(i))
+            })
+            .sum::<f64>()
+            * step
+            / 3.0;
+
+        let plate = make_box([0.0; 3], [40.0, 30.0, 12.0]).unwrap();
+        let sphere = make_sphere([20.0, gap, 12.0 + h], ball).unwrap();
+        let b = boolean(plate, sphere, BooleanOp::Union).unwrap().unwrap();
+        let foot = (ball * ball - h * h).sqrt();
+        let mut edges: Vec<usize> = [-30.0_f64, 45.0, 135.0, 210.0]
+            .into_iter()
+            .map(|deg| {
+                let (s, c) = det::sin_cos(deg.to_radians());
+                edge_at(&b, [20.0 + foot * c, gap + foot * s, 12.0])
+            })
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let before = b.volume(1e-12).unwrap();
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("gap {gap}, r {r}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "gap {gap}, r {r}"
+        );
+        let added = b.volume(1e-12).unwrap() - before;
+        assert!(
+            (added - adds).abs() < 1e-6,
+            "gap {gap}, r {r}: added {added}, want {adds}"
+        );
     }
 }
