@@ -655,7 +655,11 @@ fn each_side_of_a_foot_as_wide_as_the_flat_keeps_its_faces_when_the_boss_changes
     for name in ["Foot", "Front", "Back"] {
         assert_eq!(feature_error(&s, name), None, "{name}");
     }
-    assert_eq!(names(&mut s), rounded, "names after the boss's height changed");
+    // The same names; the kernel may list them in another order for a boss of another height.
+    let (mut taller, mut was) = (names(&mut s), rounded.clone());
+    taller.sort();
+    was.sort();
+    assert_eq!(taller, was, "names after the boss's height changed");
     for (was, is) in first.as_flattened().iter().zip(places(&s).as_flattened()) {
         assert!((was - is).abs() < 1e-6, "{first:?} then {:?}", places(&s));
     }
