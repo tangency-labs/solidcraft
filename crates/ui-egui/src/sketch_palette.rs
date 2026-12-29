@@ -1500,6 +1500,10 @@ mod tests {
         h.app.run("sketch.create", json!({"plane":"XY", "name":"Leg"})).unwrap();
         h.settle();
         assert_eq!(title(&h.app).as_deref(), Some("Leg"));
+        // A 3D sketch says so beside its name (#44209).
+        h.app.preferences.language = "en".into();
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        assert_eq!(title(&h.app).as_deref(), Some("Leg · 3D Sketch"));
     }
 
     #[test]
