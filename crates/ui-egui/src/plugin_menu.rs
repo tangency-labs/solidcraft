@@ -905,8 +905,8 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
                 }
                 Some(json!(values.get(*index).ok_or_else(invalid)?))
             }
-            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled && !lists_empty(field) => None,
-            (Kind::Text { .. }, Input::Text(text)) if field.color && !text.is_empty() && opaque_color(text).is_none() => return Err(invalid()),
+            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && (field.color || !field.prefilled) && !lists_empty(field) => None,
+            (Kind::Text { .. }, Input::Text(text)) if field.color && opaque_color(text).is_none() => return Err(invalid()),
             (Kind::Text { .. }, Input::Text(text)) => Some(json!(text)),
             // An optional field with nothing picked is left out; a required one is sent, empty
             // only when `minItems` allows it.

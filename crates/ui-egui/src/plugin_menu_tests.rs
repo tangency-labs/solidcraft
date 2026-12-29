@@ -4593,6 +4593,13 @@ fn a_color_field_sends_the_typed_or_picked_rrggbb() {
         fields[over].1 = Input::Text(wrong.into());
         assert_eq!(params(&fields), Err(Problem::Invalid("Over limit".into())), "{wrong}");
     }
+    // Clearing the stored colour of an edit form is no colour either, unlike a stored text.
+    for (required, expected) in [(false, Ok(json!({}))), (true, Err(Problem::Missing("Over limit".into())))] {
+        fields[over].0.required = required;
+        fields[over].0.prefilled = true;
+        fields[over].1 = Input::Text(String::new());
+        assert_eq!(params(&fields), expected);
+    }
     // Any other default, or a fixed list, keeps the control it had.
     for property in [
         json!({"type":"string","format":"color","default":"red"}),
@@ -4620,6 +4627,22 @@ fn a_color_field_sends_the_typed_or_picked_rrggbb() {
     h.step(&json!({"text":"#1A2b3c"})).unwrap();
     h.frames(2);
     assert_eq!(sent(&h), Ok(json!({"over":"#F0555F","under":"#1a2b3c"})), "the picked colour is the field's value");
+
+    // The swatch of an empty field shows a colour that nobody chose: choosing that one counts too.
+    let [r, g, b, _] = solidcraft_theme::Tokens::get().control_fill.to_array();
+    let resting = solidcraft_color::hex::format([r, g, b]);
+    if let Some((_, input)) = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap().iter_mut().find(|(f, _)| f.key == "under") {
+        *input = Input::Text(String::new());
+    }
+    h.frames(2);
+    assert_eq!(sent(&h), Ok(json!({"over":"#F0555F"})), "the open picker alone chooses nothing");
+    h.step(&json!({"click":{"handle":"color:hex"}})).unwrap();
+    for text in ["#12", resting.as_str()] {
+        h.step(&json!({"key":"A","cmd":true,"ctrl":true})).unwrap();
+        h.step(&json!({"text":text})).unwrap();
+    }
+    h.frames(2);
+    assert_eq!(sent(&h), Ok(json!({"over":"#F0555F","under":resting})));
 }
 
 /// A folder a plugin may read for one run is one the person picked: with Browse, or by typing it

@@ -38,7 +38,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 // No colour yet: the swatch is as empty as the box beside it.
                 let [r, g, b, _] = solidcraft_theme::Tokens::get().control_fill.to_array();
                 let mut shown = rgb.unwrap_or([r, g, b]);
-                if kit::color_field(ui, &mut shown).changed() {
+                if kit::mixed_color_field(ui, &mut shown, None, rgb.is_none().then_some("")).changed() {
                     *rgb = Some(shown);
                 }
                 kit::text_field_reserving(ui, value, hint, 0.0).1
