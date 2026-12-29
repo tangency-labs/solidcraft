@@ -14017,17 +14017,16 @@ fn box_under_overhang() -> Body {
         .unwrap()
 }
 
-/// Two bars of 18 x 5 along x, the second turned 25° about x and moved 14.25 along y, with an arm
-/// lofted between their ends at x = 20 and x = 35: a part where a loft's
-/// slightly twisted sides meet a flat end face.
+/// Two bars of `width` x `height` along x, the second turned `angle` degrees about x and moved
+/// `shift` along y, with an arm lofted between their ends at x = 20 and x = 20 + `arm`: a part
+/// where a loft's slightly twisted sides meet a flat end face.
 #[allow(clippy::disallowed_methods)] // the test's own part, not ops computing geometry
-fn bars_with_a_twisted_arm() -> Body {
+fn bars_with_an_arm([width, height]: [f64; 2], angle: f64, shift: f64, arm: f64) -> Body {
     use solidcore_ops::boolean::{boolean, BooleanOp};
-    let (s, c) = 25f64.to_radians().sin_cos();
     let section = |x: f64, turned: bool| -> Vec<Curve> {
-        let p = [[0.0, 0.0], [18.0, 0.0], [18.0, 5.0], [0.0, 5.0]].map(|[y, z]| {
+        let p = [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]].map(|[y, z]| {
             if turned {
-                [x, y * c - z * s + 14.25, y * s + z * c]
+                on_the_turned_bar([x, y, z], angle, shift)
             } else {
                 [x, y, z]
             }
@@ -14042,14 +14041,27 @@ fn bars_with_a_twisted_arm() -> Body {
     let part = |from: Vec<Curve>, to: Vec<Curve>| {
         solidcore_ops::sweep::loft(&[from, to], 1, true).unwrap()
     };
+    let end = 20.0 + arm;
     let mut body = part(section(0.0, false), section(20.0, false));
     for tool in [
-        part(section(35.0, true), section(70.0, true)),
-        part(section(20.0, false), section(35.0, true)),
+        part(section(end, true), section(end + 35.0, true)),
+        part(section(20.0, false), section(end, true)),
     ] {
         body = boolean(body, tool, BooleanOp::Union).unwrap().unwrap();
     }
     body
+}
+
+/// Where a point given in the first bar's place lies on the second one of [`bars_with_an_arm`].
+#[allow(clippy::disallowed_methods)] // the test's own part, not ops computing geometry
+fn on_the_turned_bar([x, y, z]: [f64; 3], angle: f64, shift: f64) -> [f64; 3] {
+    let (s, c) = angle.to_radians().sin_cos();
+    [x, y * c - z * s + shift, y * s + z * c]
+}
+
+/// [`bars_with_an_arm`] of 18 x 5, 25° and 14.25 along y, with an arm 15 long.
+fn bars_with_a_twisted_arm() -> Body {
+    bars_with_an_arm([18.0, 5.0], 25.0, 14.25, 15.0)
 }
 
 /// Two rounds in one blend whose edges are opposite each other at a corner of four, on
@@ -14087,6 +14099,40 @@ fn rounds_on_opposite_edges_of_a_twisted_corner_build_together() {
             );
         }
     }
+}
+
+/// Two opposite edges at a corner that are refused together, and then one after the other: the
+/// single rounds keep no edge there, so [`solidcore_ops::edges_kept`] does not move, and the same
+/// blend asked to roll past is refused the same way. A caller that reads the count then need not
+/// run the whole refusal again.
+#[test]
+fn a_refusal_of_two_opposite_rounds_in_turns_counts_no_edge_kept() {
+    all_fixes();
+    let (angle, shift, r) = (22.2, -6.179, 8.569);
+    let refused = |edge_overflow| {
+        let b = bars_with_an_arm([22.0, 4.0], angle, shift, 8.0);
+        let edges = [[28.0, 11.0, 4.0], [28.0, 0.0, 2.0]]
+            .map(|at| edge_at(&b, on_the_turned_bar(at, angle, shift)));
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let before = solidcore_ops::edges_kept();
+        let e = blend_with(
+            &b,
+            Blend::Round,
+            &edges,
+            &[r; 2],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .expect_err("the two rounds are refused in both orders");
+        (format!("{e:?}"), solidcore_ops::edges_kept() - before)
+    };
+    let kept = refused(EdgeOverflow::KeepEdges);
+    assert_eq!(kept.1, 0, "{}", kept.0);
+    assert_eq!(kept, refused(EdgeOverflow::RollPast));
 }
 
 /// A round of r, or a chamfer of 2, on the concave edge E between the box's side y = -25 and

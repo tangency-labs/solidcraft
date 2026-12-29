@@ -58,6 +58,7 @@ impl FilletSession<'_> {
             SectionKind::Round => FilletSurfaceGeneratorType::Circular,
         };
         let keep_edges = self.executive.keep_edges;
+        self.executive.kept_an_edge |= keep_edges;
         let objects = &mut self.objects;
         let serial = objects.target_serial;
         let mut attrs = objects.attributes.clone();

@@ -735,6 +735,10 @@ pub struct FilletExecutive<O> {
     /// to keep the edges ([`Self::keep_edges`]) takes material past a far edge of its faces, no
     /// ball ending on it (`FilletSession::rolled_past_a_rim`).
     pub rolled_past_a_rim: bool,
+    /// Not upstream (`false` from the constructor): asked to keep the edges
+    /// ([`Self::keep_edges`]), the session took a step it does not take rolling past them
+    /// (`FilletSession::kept_an_edge`).
+    pub kept_an_edge: bool,
     /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End whose two side edges lie on
     /// two faces meeting at the vertex along a straight notch edge is built split along the
     /// notch's line, each part of its cap on its own face

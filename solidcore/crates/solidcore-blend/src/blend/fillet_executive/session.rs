@@ -4578,6 +4578,15 @@ impl<'target> FilletSession<'target> {
         self.executive.rolled_past_a_rim
     }
 
+    /// Not upstream: whether the session, asked to keep the edges
+    /// ([`Self::keeps_edges`]), took a step it does not take rolling past them: a round that ends
+    /// on an edge, or groups of Ends built with the choice. Where it did not, the same session
+    /// rolling past gives the same answer. Complete once [`Self::do_filleting`] has run.
+    #[must_use]
+    pub fn kept_an_edge(&self) -> bool {
+        self.executive.kept_an_edge
+    }
+
     /// Not upstream (tangency-labs/solidcraft#34108): whether an Nx1 End whose two side edges
     /// lie on two faces meeting at the vertex along a straight notch edge is built split along
     /// the notch's line, each part of its cap on its own face. Off (the default): the End keeps

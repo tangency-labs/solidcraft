@@ -101,9 +101,15 @@ impl FilletSession<'_> {
                 "a round's edge has a face on each side, one for each of its two edge uses",
             )
         })?;
+        // an error here is one that a round rolling past does not meet
+        self.executive.kept_an_edge = true;
         let supports = match outline_supports(k, target, edge, faces, offsets, tangency)? {
-            RoundEnd::WithinRims => return Ok(()),
+            RoundEnd::WithinRims => {
+                self.executive.kept_an_edge = false;
+                return Ok(());
+            }
             RoundEnd::PastRim => {
+                self.executive.kept_an_edge = false;
                 self.executive.rolled_past_a_rim = true;
                 return Ok(());
             }
