@@ -3045,6 +3045,110 @@ fn a_rib_on_a_cylinder_saved_by_0_69_0_rebuilds_from_exact_faces() {
     assert!((volume(&mut opened) - want).abs() < 1e-5, "{} versus {want}", volume(&mut opened));
 }
 
+/// What a rib at 45° adds to a wall with a hole below its upper end (#43908). The rib is `t` thick on
+/// the plane y = 0 and runs from (0, c) on the wall down to (c, 0) on the floor, so it fills
+/// t c²/2 before the wall. In the hole, `r` across half and centred at height `z`, it fills what
+/// lies below the run through the hole's top edge, x > height - (z + r): at a height u above the
+/// centre that is r - u long, and over a slice of half height h the integral is 2 r h. Over the
+/// thickness h is `r` for a square hole, and sqrt(r² - y²) for a round one, whose integral from
+/// -t/2 to t/2 is t/2 sqrt(r² - t²/4) + r² asin(t / 2r).
+fn rib_over_a_hole_adds(c: f64, r: f64, t: f64, round: bool) -> f64 {
+    let over_thickness = if round { t / 2.0 * (r * r - t * t / 4.0).sqrt() + r * r * (t / 2.0 / r).det_asin() } else { r * t };
+    t * c * c / 2.0 + 2.0 * r * over_thickness
+}
+
+/// Where the rib is refused with the step between the run into the wall above the hole and the run
+/// down the hole at the hole's edge, that step stands off the edge by 0.003 t, along a run up to
+/// 2 √2 r long: at most that much is missing.
+fn rib_over_a_hole_fits(got: f64, want: f64, r: f64, t: f64) -> bool {
+    got < want + 1e-2 && got > want - 0.003 * t * t * 8.0_f64.sqrt() * r - 1e-2
+}
+
+/// #43908: a rib whose upper end meets the wall over a hole was refused, two of its edges lying on
+/// each other, since its step from one run to the other stood a hair beside the hole's edge. The
+/// ribs that built with the step there (`exact`) keep it, and their whole volume.
+#[test]
+fn a_rib_ending_over_a_hole_in_the_wall_builds() {
+    for (c, z, r, t, round, exact) in [
+        (20., 8., 3., 3., true, false),
+        (24., 9., 2., 2., true, false),
+        (24., 10., 3., 2., true, false),
+        (22., 9., 3., 3., true, true),
+        (22., 9., 3., 2., false, true),
+        (20., 8., 3., 3., false, true),
+    ] {
+        let mut s = Session::default();
+        let wall = 2.0 * r + 3.0;
+        run(&mut s, "solid.box", json!({"corner":[-wall,-15,-4],"length":wall + 40.0,"width":30,"height":4,"body_name":"Bracket"}));
+        run(&mut s, "solid.box", json!({"corner":[-wall,-15,-1],"length":wall,"width":30,"height":c + 7.0,"operation":"join"}));
+        if round {
+            let hole = json!({"base":[-wall - 1.0,0,z],"axis":[1,0,0],"radius":r,"height":wall + 2.0,"operation":"cut"});
+            run(&mut s, "solid.cylinder", hole);
+        } else {
+            let hole = json!({"corner":[-wall - 1.0,-r,z - r],"length":wall + 2.0,"width":2.0 * r,"height":2.0 * r,"operation":"cut"});
+            run(&mut s, "solid.box", hole);
+        }
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"S"}));
+        let line = run(&mut s, "sketch.line", json!({"points":[[c - 1.0, 1], [2, c - 2.0]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch":"S","curves":[line],"thickness":t,"extend":true}));
+        let (added, want) = (volume(&mut s) - before, rib_over_a_hole_adds(c, r, t, round));
+        assert!(rib_over_a_hole_fits(added, want, r, t), "c {c}, z {z}, r {r}, t {t}, round {round}: {added} versus {want}");
+        assert!(!exact || (added - want).abs() < 1e-2, "c {c}, z {z}, r {r}, t {t}, round {round}: {added} versus {want}");
+        assert_eq!(s.model.state().bodies.len(), 1);
+    }
+}
+
+/// A rib at 45° over a shelf standing out of the wall keeps its whole volume (#43908): it has a
+/// step at the shelf's front edge, with no material behind it, and builds with the step there.
+/// The rib is `t` thick and runs from (0, c) on the wall down to (c, 0) on the floor, t c²/2 before
+/// the wall. The shelf, `d` deep and `s` thick with its underside at `u` ≥ d, keeps from it what lies
+/// behind the shelf along the rib's growth at 45°: over a depth x < d, from the line up to the
+/// front's lower edge, u - d + x, to the shelf's top, u + s. That is d s + d²/2 in all.
+#[test]
+fn a_rib_over_a_shelf_on_the_wall_keeps_its_whole_volume() {
+    for (c, u, s, d, t) in [(20., 8., 1., 6., 3.), (20., 9., 1., 7., 3.), (24., 8., 2., 5., 4.)] {
+        let mut session = Session::default();
+        run(&mut session, "solid.box", json!({"corner":[-9,-15,-4],"length":49,"width":30,"height":4,"body_name":"Bracket"}));
+        run(&mut session, "solid.box", json!({"corner":[-9,-15,-1],"length":9,"width":30,"height":c + 7.0,"operation":"join"}));
+        run(&mut session, "solid.box", json!({"corner":[-1,-15,u],"length":d + 1.0,"width":30,"height":s,"operation":"join"}));
+        let before = volume(&mut session);
+        run(&mut session, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"S"}));
+        let line = run(&mut session, "sketch.line", json!({"points":[[c - 1.0, 1], [2, c - 2.0]]}))["curves"][0].clone();
+        run(&mut session, "sketch.finish", json!({}));
+        run(&mut session, "solid.rib", json!({"sketch":"S","curves":[line],"thickness":t,"extend":true}));
+        let (added, want) = (volume(&mut session) - before, t * (c * c / 2.0 - d * s - d * d / 2.0));
+        assert!((added - want).abs() < 1e-2, "c {c}, u {u}, s {s}, d {d}, t {t}: {added} versus {want}");
+        assert_eq!(session.model.state().bodies.len(), 1);
+    }
+}
+
+/// The first of those ribs in a design saved by 0.76.0, which built it: opening it keeps the rib,
+/// also where it is built again. The wall is 9 x 30 x 26 on a floor of 49 x 30 x 4, the hole
+/// goes through its 9 mm.
+#[test]
+fn a_rib_over_a_hole_saved_by_0_76_0_is_still_there_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-over-a-hole-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let part = 49.0 * 30.0 * 4.0 + 9.0 * 30.0 * 26.0 - 81.0 * std::f64::consts::PI;
+    let want = part + rib_over_a_hole_adds(20.0, 3.0, 3.0, true);
+    // 0.76.0 met the hole's edge on the display mesh, up to 0.16 mm³ short.
+    let saved = volume(&mut s);
+    assert!((saved - want).abs() < 0.2, "saved {saved} versus {want}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!((volume(&mut s) - want).abs() < 0.2, "{} versus {want}: {said}", volume(&mut s));
+    if said.contains("Bracket came out differently") {
+        // Kept as saved; undoing that shows the rib as it builds now.
+        run(&mut s, "edit.undo", json!({}));
+    } else {
+        assert!(said.is_empty(), "{said}");
+    }
+    let built = volume(&mut s);
+    assert!(rib_over_a_hole_fits(built, want, 3.0, 3.0), "built {built} versus {want}");
+}
+
 /// STL walls remain triangle-defined: x spans 0..20, the wall enters at -4
 /// and leaves at -6 along the growth axis. A unit curve has four in-plane
 /// intervals, giving overlap 2*(1/4)=0.5; normal growth overlaps t/2=1.
@@ -9308,6 +9412,47 @@ fn a_deboss_that_goes_right_through_the_body_says_so() {
         run(&mut s, "sketch.finish", json!({}));
         let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": depth, "mode": "deboss", "face": [0, -20, 15]}));
         assert!(reply["warning"].is_null(), "depth={depth}: {reply}");
+    }
+}
+
+/// A profile projected onto a ball, a cone or a torus meets the face more than once, front and back,
+/// and the nearest piece alone is sunk. The recess it leaves is no opening, at any depth (#42753); through the
+/// wall of a hollow ball it is one, and says so.
+#[test]
+fn a_deboss_on_a_face_the_profile_meets_more_than_once_says_it_goes_through_only_when_it_does() {
+    let ball = json!({"diameter": 50, "body_name": "Part"});
+    let cone = json!({"diameter": 60, "top_diameter": 30, "height": 40, "body_name": "Part"});
+    let torus = json!({"major": 35, "minor": 12, "body_name": "Part"});
+    for (command, params, hollow, at, depth, through) in [
+        ("solid.sphere", &ball, false, [25.0, 0.0, 0.0], 0.5, false),
+        ("solid.sphere", &ball, false, [25.0, 0.0, 0.0], 2.0, false),
+        ("solid.cone", &cone, false, [22.5, 0.0, 20.0], 2.0, false),
+        ("solid.torus", &torus, false, [47.0, 0.0, 0.0], 2.0, false),
+        ("solid.sphere", &ball, true, [25.0, 0.0, 0.0], 2.0, false),
+        ("solid.sphere", &ball, true, [25.0, 0.0, 0.0], 6.0, true),
+    ] {
+        for profiles in [1, 2] {
+            let mut s = Session::default();
+            run(&mut s, command, params.clone());
+            if hollow {
+                run(&mut s, "solid.sphere", json!({"diameter": 42, "operation": "cut"}));
+            }
+            run(&mut s, "construct.plane.tangent", json!({"face": {"face": at}, "name": "Touching"}));
+            run(&mut s, "sketch.create", json!({"plane": "Touching", "name": "Logo"}));
+            for k in 0..profiles {
+                let x = 5.0 * k as f64;
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x - 2.0, -2], "p1": [x + 1.0, 2]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let before = volume(&mut s);
+            let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": depth, "mode": "deboss", "face": at}));
+            let what = format!("{command} hollow={hollow} depth={depth} profiles={profiles}: {reply}");
+            assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("the deboss cuts through `Part`")), through, "{what}");
+            assert!(through || reply["warning"].is_null(), "{what}");
+            // 12 mm2 a profile, straight down through the 4 mm wall or to the floor, to a tenth.
+            let sunk = before - volume(&mut s);
+            assert!(rel(sunk, 12.0 * f64::from(profiles) * f64::min(depth, 4.0)) < 0.1, "{sunk} mm3, {what}");
+        }
     }
 }
 
