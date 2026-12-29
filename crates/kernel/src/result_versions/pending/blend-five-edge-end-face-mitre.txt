@@ -1,0 +1,1 @@
+blend: five-edge end-face mitre builds two adjacent rounds meeting across two end faces separated by a fifth edge (#43779)

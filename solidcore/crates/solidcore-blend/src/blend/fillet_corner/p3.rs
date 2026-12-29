@@ -1612,9 +1612,43 @@ impl FilletCorner {
                                 );
                                 c.pinch = true;
                                 Some(c)
+                            } else if total_eus == 5
+                                && edge_bounds_material_linked(b, edge_of(b, eu0)?)?
+                                && edge_bounds_material_linked(b, edge_of(b, eu1_)?)?
+                                && eu2::is_convex_radial_sector(k, b, eu0, 4, false, 0.0)?
+                                    == eu2::is_convex_radial_sector(k, b, eu1_, 4, false, 0.0)?
+                                && crate::blend::blend_corner::end_face_mitre::end_face_ring(
+                                    b, solver_eus, &all_eus,
+                                )?
+                                .is_some()
+                            {
+                                // Not upstream (tangency-labs/solidcraft#43779): two same-convexity
+                                // blends adjacent round a five-edge vertex whose two side edges
+                                // border two distinct end faces meeting along the fifth edge: the
+                                // five-edge end-face mitre.
+                                Some(blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::Turn,
+                                    BlendEnd::OnEndFace,
+                                ))
                             } else {
                                 None // MSG: Corner Case Not Implemented
                             }
+                        }
+                        5 if edge_bounds_material_linked(b, edge_of(b, eu0)?)?
+                            && edge_bounds_material_linked(b, edge_of(b, eu1_)?)?
+                            && eu2::is_convex_radial_sector(k, b, eu0, 4, false, 0.0)?
+                                == eu2::is_convex_radial_sector(k, b, eu1_, 4, false, 0.0)?
+                            && crate::blend::blend_corner::end_face_mitre::end_face_ring(
+                                b, solver_eus, &all_eus,
+                            )?
+                            .is_some() =>
+                        {
+                            Some(blend_corner(
+                                FilletCornerKind::NByTwo,
+                                BlendCornerEvent::Turn,
+                                BlendEnd::OnEndFace,
+                            ))
                         }
                         _ => None, // MSG: Corner Case Not Implemented
                     }

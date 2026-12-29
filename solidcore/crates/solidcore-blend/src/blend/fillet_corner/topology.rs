@@ -1161,9 +1161,29 @@ impl FilletCorner {
             .ok_or_else(|| invalid("corner without outward edge uses"))?;
         let total = all.len();
 
-        // no work - unhandled case - Currently we handle only 3x2 and 4x2 (and the pinch, whose
-        // other edges the rails do not cross)
+        // no work - unhandled case - Currently we handle only 3x2, 4x2, the five-edge end-face
+        // mitre (two end faces meeting along a shared fifth edge), and the pinch, whose other
+        // edges the rails do not cross
         if total > 4 && !self.pinch {
+            if total == 5 {
+                if let Some(&[first, second]) = self.solver_eus.as_deref() {
+                    if crate::blend::blend_corner::end_face_mitre::end_face_ring(
+                        target,
+                        &[first, second],
+                        &all,
+                    )?
+                    .is_some()
+                    {
+                        return self.make_end_face_mitre_topology(Nx2TopologyEnv {
+                            k,
+                            target,
+                            pseudo,
+                            corner,
+                            solvers: [fil_solver1, fil_solver2],
+                        });
+                    }
+                }
+            }
             return Err(shape_not_built(OP_NX2, CornerShape::MoreThanFourEdges));
         }
 

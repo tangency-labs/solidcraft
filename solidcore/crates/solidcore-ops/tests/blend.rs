@@ -52906,3 +52906,212 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
         }
     }
 }
+
+/// SolidCraft #43779: two rounds meeting at the top of an L-shaped rib's inside corner whose
+/// arms' ends slope down from that corner (five-edge vertex: two adjacent blended edges, two
+/// convex side edges, and a concave fifth edge separating the two inner-wall end faces).
+/// Covers both the symmetric case (crease lands directly on the fifth edge) and asymmetric
+/// cases (unequal radii or unequal arm slopes, where the crease lands inside one end face and
+/// the continuing round crosses the fifth edge onto the other end face).
+#[test]
+fn two_rounds_at_a_sloped_l_rib_inside_corner_mitre_onto_its_two_end_faces() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let sloped_l_rib = |arm_x_foot: f64, arm_y_foot: f64| -> Body {
+        let plate = make_box([-10.0, -10.0, -5.0], [25.0, 25.0, 5.0]).unwrap();
+        let arm_x_pts = [
+            [0.0, 0.0, 0.0],
+            [arm_x_foot, 0.0, 0.0],
+            [3.0, 0.0, 10.0],
+            [0.0, 0.0, 10.0],
+        ];
+        let arm_x_prof: Vec<Curve> = arm_x_pts
+            .iter()
+            .zip(arm_x_pts.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let arm_x = extrude(
+            &arm_x_prof,
+            [0.0, 1.0, 0.0],
+            3.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let arm_y_pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, arm_y_foot, 0.0],
+            [0.0, 3.0, 10.0],
+            [0.0, 0.0, 10.0],
+        ];
+        let arm_y_prof: Vec<Curve> = arm_y_pts
+            .iter()
+            .zip(arm_y_pts.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let arm_y = extrude(
+            &arm_y_prof,
+            [1.0, 0.0, 0.0],
+            3.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let b = boolean(plate, arm_x, BooleanOp::Union).unwrap().unwrap();
+        boolean(b, arm_y, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    // Symmetric #43779 case: plate 25x25x5 + L-rib (3 wide, 10 high, 8 long at foot) = 3365 mm3.
+    let base = sloped_l_rib(8.0, 8.0);
+    assert!((volume(&base) - 3365.0).abs() < 1e-9, "{}", volume(&base));
+    for r in [0.5, 1.0, 1.4] {
+        let b = base.copy().unwrap();
+        let e0 = edge_at(&b, [3.0, 1.5, 10.0]);
+        let e1 = edge_at(&b, [1.5, 3.0, 10.0]);
+        blend(&b, Blend::Round, &[e0, e1], &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r={r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r={r}: {}", report.text);
+        if (r - 1.0).abs() < 1e-12 {
+            // Exact analytical volume from #43779: 3365 - 0.374079 = 3364.625921 mm3.
+            let v = volume(&b);
+            assert!(
+                (v - 3_364.625_921).abs() < 2e-5,
+                "r=1.0 volume {v}, expected 3364.625921"
+            );
+            let (rec, _) = b.to_record().unwrap();
+            let has_vertex = |want: [f64; 3]| {
+                rec.vertices.iter().any(|v| {
+                    let dx = v.point[0] - want[0];
+                    let dy = v.point[1] - want[1];
+                    let dz = v.point[2] - want[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt() < 1e-5
+                })
+            };
+            assert!(
+                has_vertex([2.381_966_011, 2.381_966_011, 10.0]),
+                "missing P"
+            );
+            assert!(has_vertex([3.0, 3.0, 9.786_151_378]), "missing Q on mid");
+            assert!(
+                has_vertex([3.276_393_202, 3.0, 9.447_213_595]),
+                "missing A on arm X side edge"
+            );
+            assert!(
+                has_vertex([3.0, 3.276_393_202, 9.447_213_595]),
+                "missing B on arm Y side edge"
+            );
+            assert!(
+                !has_vertex([3.0, 3.0, 10.0]),
+                "original corner vertex must be cut back to Q"
+            );
+        }
+    }
+
+    // All four top edges at r = 1.0 and r = 1.4.
+    for r in [1.0, 1.4] {
+        let b = base.copy().unwrap();
+        let edges = [
+            edge_at(&b, [3.0, 1.5, 10.0]),
+            edge_at(&b, [1.5, 3.0, 10.0]),
+            edge_at(&b, [0.0, 1.5, 10.0]),
+            edge_at(&b, [1.5, 0.0, 10.0]),
+        ];
+        blend(
+            &b,
+            Blend::Round,
+            &edges,
+            &[r, r, r, r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("all 4 top edges r={r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "all 4 top edges r={r}: {}", report.text);
+        assert!(volume(&b) < 3365.0);
+    }
+
+    // Asymmetric Case 2A & 2B (unequal radii, both orders): crease lands strictly inside one
+    // inner wall and the wider round crosses the fifth edge onto the other wall.
+    let mut asym_r_vols = [0.0; 2];
+    for (idx, radii) in [[1.0, 1.4], [1.4, 1.0]].into_iter().enumerate() {
+        let b = base.copy().unwrap();
+        let e0 = edge_at(&b, [3.0, 1.5, 10.0]);
+        let e1 = edge_at(&b, [1.5, 3.0, 10.0]);
+        blend(&b, Blend::Round, &[e0, e1], &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("radii {radii:?}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "radii {radii:?}: {}", report.text);
+        let v = volume(&b);
+        assert!(v < 3365.0, "radii {radii:?}: {v}");
+        asym_r_vols[idx] = v;
+    }
+    assert!(
+        (asym_r_vols[0] - asym_r_vols[1]).abs() < 1e-5,
+        "swapped radii must give equal volume: {asym_r_vols:?}"
+    );
+
+    // Asymmetric Case 2A & 2B (unequal arm slopes, equal radius r = 1.0, both orders).
+    let mut asym_s_vols = [0.0; 2];
+    for (idx, (fx, fy)) in [(8.0, 6.0), (6.0, 8.0)].into_iter().enumerate() {
+        let b = sloped_l_rib(fx, fy);
+        let before = volume(&b);
+        let e0 = edge_at(&b, [3.0, 1.5, 10.0]);
+        let e1 = edge_at(&b, [1.5, 3.0, 10.0]);
+        blend(
+            &b,
+            Blend::Round,
+            &[e0, e1],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("slopes ({fx}, {fy}): {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "slopes ({fx}, {fy}): {}", report.text);
+        let v = volume(&b);
+        assert!(v < before, "slopes ({fx}, {fy}): {v} vs {before}");
+        asym_s_vols[idx] = v;
+    }
+    assert!(
+        (asym_s_vols[0] - asym_s_vols[1]).abs() < 1e-5,
+        "swapped slopes must give equal volume: {asym_s_vols:?}"
+    );
+
+    // Chamfer and chord-length blends on the same five-edge corner.
+    for (kind, size) in [(Blend::Chamfer, 0.8), (Blend::Chord, 1.0)] {
+        let b = base.copy().unwrap();
+        let e0 = edge_at(&b, [3.0, 1.5, 10.0]);
+        let e1 = edge_at(&b, [1.5, 3.0, 10.0]);
+        blend(&b, kind, &[e0, e1], &[size, size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} size={size}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} size={size}: {}", report.text);
+        assert!(volume(&b) < 3365.0, "{kind:?} size={size}");
+    }
+
+    // Negative control: an oversize radius past the top face / side edges refuses cleanly with
+    // the body unchanged.
+    {
+        let b = base.copy().unwrap();
+        let before = volume(&b);
+        let e0 = edge_at(&b, [3.0, 1.5, 10.0]);
+        let e1 = edge_at(&b, [1.5, 3.0, 10.0]);
+        assert!(
+            blend(
+                &b,
+                Blend::Round,
+                &[e0, e1],
+                &[5.0, 5.0],
+                &[],
+                Corners::Filled
+            )
+            .is_err(),
+            "r=5.0 must be refused on a 3x3 mm top"
+        );
+        assert_eq!(volume(&b).to_bits(), before.to_bits());
+    }
+}

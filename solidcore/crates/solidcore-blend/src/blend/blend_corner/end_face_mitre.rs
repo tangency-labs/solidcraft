@@ -38,11 +38,16 @@ use super::{
 };
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::FilletCorner;
-use crate::blend::fillet_corner::topology::{find_side_edgeuse, same_convexity_edges};
+use crate::blend::fillet_corner::topology::{
+    find_side_edgeuse, new_corner_vertex, same_convexity_edges,
+};
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
-use crate::blend::fillet_geom::p1::{FilStatus, FilletBrep, FilletGeomId, FilletSolverId};
+use crate::blend::fillet_geom::p1::{
+    FilStatus, FilletBrep, FilletCornerId, FilletEdgeType, FilletGeomId, FilletSolverId,
+    FilletVertexType,
+};
 use crate::blend::fillet_geom::p2::rails_cross_beside_vertex;
-use crate::blend::fillet_geom::p4::rail_crossing_nearest;
+use crate::blend::fillet_geom::p4::{rail_crossing_nearest, rail_crossings_in};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
 use crate::curve::curve::Curve;
 use crate::error::blend::{
@@ -70,9 +75,12 @@ pub(crate) const OP_CLASSIFY: &str = "blend::blend_corner::end_face_mitre::class
 /// [`place_crease_end`]'s operation: the session refuses with it.
 pub(crate) const OP_PLACE: &str = "blend::blend_corner::end_face_mitre::place_crease_end";
 
-/// The ring of a vertex of four edges whose two blended edges are next to each other: the
-/// faces round it and the side edge uses, each round's first, in the order of the corner's
-/// blended edge uses. Kept on the corner the mitre is built at
+/// The ring of a vertex of four or five edges whose two blended edges are next to each other:
+/// the faces round it and the side edge uses, each round's first, in the order of the corner's
+/// blended edge uses. At four edges one end face F lies between the two side edges
+/// (`end_faces = [F, F]`, `mid = None`); at five edges two distinct end faces F0 and F1 meet
+/// along a fifth unblended edge `mid` between the two side edges (`end_faces = [F0, F1]`,
+/// `mid = Some(mid_eu)`). Kept on the corner the mitre is built at
 /// ([`FilletCorner::end_face_mitre`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EndFaceRing {
@@ -87,8 +95,12 @@ pub(crate) struct EndFaceRing {
     pub common: FaceId,
     /// W and C: each round's other face.
     pub walls: [FaceId; 2],
-    /// F: the face between the two side edges, which the mitre and both rounds end on.
-    pub end_face: FaceId,
+    /// Each round's end face beside its side edge (`[F, F]` at four edges; `[F0, F1]` at five
+    /// edges, where `F0` borders `sides[0]` and `F1` borders `sides[1]`).
+    pub end_faces: [FaceId; 2],
+    /// At five edges, the unblended fifth edge use between `end_faces[0]` and `end_faces[1]`;
+    /// `None` at four edges.
+    pub mid: Option<EdgeuseId>,
 }
 
 /// What the corner built as this mitre keeps for its later steps
@@ -128,23 +140,28 @@ pub(crate) fn refusal_of(error: &SolidError) -> Option<CornerStep> {
     }
 }
 
-/// The ring of a corner of four edges (`all_eus`, in order round the vertex) whose two
+/// The ring of a corner of four or five edges (`all_eus`, in order round the vertex) whose two
 /// blended edge uses (`solver_eus`) are next to each other; `None` for any other corner (not
-/// four edges, a blended use off the ring, or the blended edges opposite each other).
+/// four or five edges, a blended use off the ring, the blended edges not adjacent, or a
+/// five-edge ring whose fifth edge does not separate two distinct end faces).
 ///
 /// # Errors
 ///
-/// [`BlendFailure::CornerShapeNotBuilt`] where the ring's edges do not bound the four faces
-/// T, W, F and C in turn (two side edges that share no face, or a side edge off its blended
-/// edge's face); those of the topology lookups.
+/// [`BlendFailure::CornerShapeNotBuilt`] at a four-edge corner where the ring's edges do not
+/// bound the four faces T, W, F and C in turn (two side edges that share no face, or a side
+/// edge off its blended edge's face); those of the topology lookups.
 pub(crate) fn end_face_ring(
     target: &Brep,
     solver_eus: &[EdgeuseId],
     all_eus: &[EdgeuseId],
 ) -> Result<Option<EndFaceRing>> {
-    let (&[first, second], &[_, _, _, _]) = (solver_eus, all_eus) else {
+    let &[first, second] = solver_eus else {
         return Ok(None);
     };
+    let n = all_eus.len();
+    if n != 4 && n != 5 {
+        return Ok(None);
+    }
     let (Some(i0), Some(i1)) = (
         all_eus.iter().position(|&eu| eu == first),
         all_eus.iter().position(|&eu| eu == second),
@@ -152,12 +169,12 @@ pub(crate) fn end_face_ring(
         return Ok(None);
     };
     // next to each other round the ring: the side edge of each is its other neighbour
-    let (before0, before1) = ((i0 + 3) % 4, (i1 + 3) % 4);
-    let (after0, after1) = ((i0 + 1) % 4, (i1 + 1) % 4);
-    let (side0, side1) = if after0 == i1 {
-        (before0, after1)
+    let (before0, before1) = ((i0 + n - 1) % n, (i1 + n - 1) % n);
+    let (after0, after1) = ((i0 + 1) % n, (i1 + 1) % n);
+    let (side0, side1, mid_idx) = if after0 == i1 {
+        (before0, after1, (n == 5).then_some((i1 + 2) % n))
     } else if after1 == i0 {
-        (after0, before1)
+        (after0, before1, (n == 5).then_some((i0 + 2) % n))
     } else {
         return Ok(None);
     };
@@ -165,10 +182,25 @@ pub(crate) fn end_face_ring(
         return Err(SolidError::blend(
             OP_RING,
             BlendFailure::Defect {
-                why: "a side edge's place in the ring of four is not in it, though it is an \
-                      index modulo four",
+                why: "a side edge's place in the ring is not in it, though it is an index \
+                      modulo the ring's length",
             },
         ));
+    };
+    let mid = match mid_idx {
+        Some(idx) => {
+            let Some(&eu) = all_eus.get(idx) else {
+                return Err(SolidError::blend(
+                    OP_RING,
+                    BlendFailure::Defect {
+                        why: "the fifth edge's place in the ring of five is not in it, though it \
+                              is an index modulo five",
+                    },
+                ));
+            };
+            Some(eu)
+        }
+        None => None,
     };
     let no_ring = || {
         SolidError::blend(
@@ -185,22 +217,64 @@ pub(crate) fn end_face_ring(
         .zip(beyond.iter_mut())
         .zip([(first, ring0), (second, ring1)])
     {
-        let side = find_side_edgeuse(target, blended, ring)?.ok_or_else(no_ring)?;
-        let radial = eu1::radial(target, side)?.ok_or_else(|| {
-            bad_setup(
-                OP_RING,
-                FilletSetUp::RadialEdgeUse,
-                Some(EntityRef::Edgeuse(side)),
-            )
-        })?;
+        let side = match find_side_edgeuse(target, blended, ring)? {
+            Some(side) => side,
+            None if mid.is_some() => return Ok(None),
+            None => return Err(no_ring()),
+        };
+        let radial = match eu1::radial(target, side)? {
+            Some(radial) => radial,
+            None if mid.is_some() => return Ok(None),
+            None => {
+                return Err(bad_setup(
+                    OP_RING,
+                    FilletSetUp::RadialEdgeUse,
+                    Some(EntityRef::Edgeuse(side)),
+                ));
+            }
+        };
         *slot = side;
         *wall = eu1::face(target, side)?;
         *far = eu1::face(target, radial)?;
     }
     let common = face_by_two_edgeuses(target, Some(first), Some(second), None)?;
     let ([Some(w), Some(c)], [Some(f0), Some(f1)], Some(common)) = (walls, beyond, common) else {
-        return Err(no_ring());
+        return if mid.is_some() {
+            Ok(None)
+        } else {
+            Err(no_ring())
+        };
     };
+    if let Some(mid_eu) = mid {
+        let Some(mid_radial) = eu1::radial(target, mid_eu)? else {
+            return Ok(None);
+        };
+        let (Some(mf0), Some(mf1)) = (eu1::face(target, mid_eu)?, eu1::face(target, mid_radial)?)
+        else {
+            return Ok(None);
+        };
+        let mid_separates = (mf0 == f0 && mf1 == f1) || (mf0 == f1 && mf1 == f0);
+        if !mid_separates
+            || f0 == f1
+            || [w, c, f0, f1].contains(&common)
+            || w == c
+            || w == f0
+            || w == f1
+            || c == f0
+            || c == f1
+        {
+            return Ok(None);
+        }
+        return Ok(Some(EndFaceRing {
+            blended: [first, second],
+            ring_sides: [ring0, ring1],
+            sides,
+            common,
+            walls: [w, c],
+            end_faces: [f0, f1],
+            mid: Some(mid_eu),
+        }));
+    }
     if f0 != f1 {
         return Err(no_ring());
     }
@@ -216,7 +290,8 @@ pub(crate) fn end_face_ring(
         sides,
         common,
         walls: [w, c],
-        end_face: f0,
+        end_faces: [f0, f0],
+        mid: None,
     }))
 }
 
@@ -509,7 +584,8 @@ pub(crate) fn place_crease_end(
     k: &Kernel,
     target: &mut Brep,
     pseudo: &mut FilletBrep,
-    corner: &FilletCorner,
+    corner_id: FilletCornerId,
+    corner: &mut FilletCorner,
     extended_surfaces: &BTreeMap<FaceId, Surface>,
 ) -> Result<Option<CornerStep>> {
     let Some(EndFaceMitre {
@@ -518,11 +594,19 @@ pub(crate) fn place_crease_end(
     else {
         return Ok(None);
     };
+    // Already placed (including a five-edge asymmetric corner whose topology was already
+    // expanded to five vertices and four edges).
+    if let Some(&q) = corner.vertices.get(3) {
+        if pseudo.fillet_vertex(q)?.is_processed() {
+            return Ok(None);
+        }
+    }
     // Nothing shortens this corner's lists: its adjustment is skipped, the degeneracy check
     // runs once, before Q is placed (an unplaced vertex is not degenerate), no edge of its
     // kinds is marked to be squeezed, and a rib that fails fails the corner
     // (`FilletCorner::calc_corner_edge_geom_with`).
-    let (&[p, a, b, q], &[mitre, _, _]) = (corner.vertices.as_slice(), corner.edges.as_slice())
+    let (&[p, a, b, q], &[mitre, rib0, rib1]) =
+        (corner.vertices.as_slice(), corner.edges.as_slice())
     else {
         return Err(SolidError::blend(
             OP_PLACE,
@@ -533,9 +617,6 @@ pub(crate) fn place_crease_end(
             },
         ));
     };
-    if pseudo.fillet_vertex(q)?.is_processed() {
-        return Ok(None);
-    }
     for (rail_end, side) in [a, b].into_iter().zip(ring.sides) {
         if !rail_end_on_side_edge(k, target, pseudo, rail_end, side, corner.approx_tol_3d)? {
             return Ok(Some(CornerStep::EndFaceMitreRailMissesSideEdge));
@@ -554,6 +635,31 @@ pub(crate) fn place_crease_end(
     let near = target.vertex(vertex)?.point;
     let tol = corner.approx_tol_3d;
     let geoms = mitre_geoms(pseudo, mitre)?;
+    let at_p = pseudo.vertex_point(p)?;
+    if let Some(mid_eu) = ring.mid {
+        return place_crease_end_five_edge(
+            k,
+            target,
+            pseudo,
+            corner_id,
+            corner,
+            extended_surfaces,
+            FiveEdgeCrease {
+                ring,
+                wall_rails,
+                mid_eu,
+                a,
+                b,
+                q,
+                ribs: [rib0, rib1],
+                geoms,
+                near,
+                at_p,
+                tol,
+            },
+        );
+    }
+    let end_face = ring.end_faces[0];
     let found = {
         let round = |g: FilletGeomId| -> Result<&Surface> {
             pseudo.geom(g)?.fillet_surface(None)?.ok_or_else(|| {
@@ -600,13 +706,13 @@ pub(crate) fn place_crease_end(
                 }
             }
         }
-        let end = match extended_surfaces.get(&ring.end_face) {
+        let end = match extended_surfaces.get(&end_face) {
             Some(extended) => extended,
             None => target
-                .face(ring.end_face)?
+                .face(end_face)?
                 .surface
                 .as_ref()
-                .ok_or_else(|| face_without_surface(OP_PLACE, ring.end_face))?,
+                .ok_or_else(|| face_without_surface(OP_PLACE, end_face))?,
         };
         common_point(k, rounds[0], rounds[1], end, near, tol)?
     };
@@ -621,11 +727,10 @@ pub(crate) fn place_crease_end(
     let [uv0, uv1] = uvs;
     let [d0, d1] = domains;
     // on the vertex's side of the rails' crossing: the crease runs from P towards the vertex
-    let at_p = pseudo.vertex_point(p)?;
     if !strictly_inside(&d0, uv0)
         || !strictly_inside(&d1, uv1)
         || (point - at_p).dot(near - at_p) <= 0.0
-        || !inside_face(k, target, ring.end_face, point)?
+        || !inside_face(k, target, end_face, point)?
     {
         return Ok(Some(CornerStep::EndFaceMitreCreaseEndOffEndFace));
     }
@@ -633,6 +738,302 @@ pub(crate) fn place_crease_end(
     pseudo
         .fillet_vertex_mut(q)?
         .set_status(FilStatus::Processed);
+    Ok(None)
+}
+
+/// Inputs bundled for [`place_crease_end_five_edge`].
+#[derive(Clone, Copy)]
+struct FiveEdgeCrease {
+    ring: EndFaceRing,
+    wall_rails: [usize; 2],
+    mid_eu: EdgeuseId,
+    a: VertexId,
+    b: VertexId,
+    q: VertexId,
+    ribs: [crate::topology::EdgeId; 2],
+    geoms: [FilletGeomId; 2],
+    near: Point3,
+    at_p: Point3,
+    tol: f64,
+}
+
+/// Places Q (and, when the crease lands strictly inside one of the two end faces rather than on
+/// `mid`, a fifth vertex M on `mid` where the continuing round crosses onto the other end face)
+/// for a five-edge end-face mitre (tangency-labs/solidcraft#43779).
+#[allow(clippy::too_many_lines)]
+fn place_crease_end_five_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &mut FilletBrep,
+    corner_id: FilletCornerId,
+    corner: &mut FilletCorner,
+    extended_surfaces: &BTreeMap<FaceId, Surface>,
+    ctx: FiveEdgeCrease,
+) -> Result<Option<CornerStep>> {
+    let FiveEdgeCrease {
+        ring,
+        wall_rails,
+        mid_eu,
+        a,
+        b,
+        q,
+        ribs: [rib0, rib1],
+        geoms,
+        near,
+        at_p,
+        tol,
+    } = ctx;
+    let [f0, f1] = ring.end_faces;
+    let mid_edge =
+        eu1::edge(target, mid_eu)?.ok_or_else(|| edge_use_without_edge(OP_PLACE, mid_eu))?;
+    let mid_ivl = edge::interval(target, mid_edge)?;
+    let mid_tol = tol.max(zone_tol3d(k, edge::tolerance(target, mid_edge)?));
+    let slack = EFF_ZERO * (1.0 + mid_ivl.length());
+
+    // First check that neither round's wall rail crosses the other round inside its wall.
+    for (((g, side), wall), other_g) in geoms
+        .into_iter()
+        .zip(wall_rails)
+        .zip(ring.walls)
+        .zip([geoms[1], geoms[0]])
+    {
+        let crossing = {
+            let rail_id = pseudo.geom(g)?.rail(side).ok_or_else(|| {
+                solver_input(
+                    OP_PLACE,
+                    SolverFailure::FilletGeomWithoutRail {
+                        fillet_geom: g,
+                        side,
+                    },
+                    None,
+                )
+            })?;
+            let rail = pseudo.brep().edge(rail_id)?.curve.as_ref().ok_or_else(|| {
+                bad_setup(
+                    OP_PLACE,
+                    FilletSetUp::RailCurve,
+                    Some(EntityRef::Edge(rail_id)),
+                )
+            })?;
+            let other = pseudo.geom(other_g)?.fillet_surface(None)?.ok_or_else(|| {
+                solver_input(
+                    OP_PLACE,
+                    SolverFailure::FilletGeomWithoutSurface {
+                        fillet_geom: other_g,
+                    },
+                    None,
+                )
+            })?;
+            rail_crossing_nearest(k, rail, other, near, tol)?
+        };
+        if let Some((_, at)) = crossing {
+            if inside_face(k, target, wall, at)? {
+                return Ok(Some(CornerStep::EndFaceMitreCreaseLeavesRound));
+            }
+        }
+    }
+
+    // Solve the common point on each end face and the crossings of `mid` with both rounds while
+    // borrowing `pseudo` and `target` immutably.
+    let (q0, q1, on_mid, cross_r0, cross_r1) = {
+        let round = |g: FilletGeomId| -> Result<&Surface> {
+            pseudo.geom(g)?.fillet_surface(None)?.ok_or_else(|| {
+                solver_input(
+                    OP_PLACE,
+                    SolverFailure::FilletGeomWithoutSurface { fillet_geom: g },
+                    None,
+                )
+            })
+        };
+        let end_surface = |face: FaceId| -> Result<&Surface> {
+            match extended_surfaces.get(&face) {
+                Some(extended) => Ok(extended),
+                None => target
+                    .face(face)?
+                    .surface
+                    .as_ref()
+                    .ok_or_else(|| face_without_surface(OP_PLACE, face)),
+            }
+        };
+        let [g0, g1] = geoms;
+        let rounds = [round(g0)?, round(g1)?];
+        let q0 = common_point(k, rounds[0], rounds[1], end_surface(f0)?, near, tol)?;
+        let q1 = common_point(k, rounds[0], rounds[1], end_surface(f1)?, near, tol)?;
+        let mid_curve =
+            edge::curve(target, mid_edge)?.ok_or_else(|| edge_without_curve(OP_PLACE, mid_edge))?;
+
+        let on_both_rounds = |pt: Point3| -> Result<bool> {
+            for r in rounds {
+                let Some(f) = foot(k, r, pt)? else {
+                    return Ok(false);
+                };
+                if !strictly_inside(&f.domain, f.uv)
+                    || r.evaluate_point(k, f.uv)?.distance(pt) > mid_tol
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+
+        // Case 1: the crease hits `mid` directly (e.g. symmetric arms / equal radii).
+        let mut on_mid = None;
+        for cand in [q0, q1].into_iter().flatten() {
+            let dropped = mid_curve.drop_point(
+                k,
+                &mid_ivl,
+                cand.point,
+                None,
+                tol,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if dropped.success
+                && dropped.parameter > mid_ivl.min() + slack
+                && dropped.parameter < mid_ivl.max() - slack
+            {
+                let pt_mid = mid_curve.evaluate_point(k, dropped.parameter)?;
+                if pt_mid.distance(cand.point) <= mid_tol
+                    && (pt_mid - at_p).dot(near - at_p) > 0.0
+                    && on_both_rounds(pt_mid)?
+                {
+                    on_mid = Some((dropped.parameter, pt_mid));
+                    break;
+                }
+            }
+        }
+
+        // Collect crossings of `mid` strictly inside `mid_ivl` and strictly inside each round.
+        let collect_crossings = |r: &Surface| -> Result<Vec<(f64, Point3)>> {
+            let mut out = Vec::new();
+            for (t, pt) in rail_crossings_in(k, mid_curve, r, &mid_ivl, tol)? {
+                if t > mid_ivl.min() + slack && t < mid_ivl.max() - slack {
+                    if let Some(f) = foot(k, r, pt)? {
+                        if strictly_inside(&f.domain, f.uv)
+                            && r.evaluate_point(k, f.uv)?.distance(pt) <= mid_tol
+                        {
+                            out.push((t, pt));
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        };
+        let cross_r0 = collect_crossings(rounds[0])?;
+        let cross_r1 = collect_crossings(rounds[1])?;
+
+        // Fallback for Case 1 when Newton missed a grazing end surface but `mid` crosses both
+        // rounds at the same point.
+        if on_mid.is_none() {
+            let mut best: Option<(f64, f64, Point3)> = None;
+            for &(t0, p0) in &cross_r0 {
+                if (p0 - at_p).dot(near - at_p) <= 0.0 {
+                    continue;
+                }
+                for &(_, p1) in &cross_r1 {
+                    if p0.distance(p1) <= mid_tol {
+                        let d = p0.distance(near);
+                        if best.is_none_or(|(bd, _, _)| d < bd) {
+                            best = Some((d, t0, p0));
+                        }
+                    }
+                }
+            }
+            if let Some((_, t_mid, pt_mid)) = best {
+                on_mid = Some((t_mid, pt_mid));
+            }
+        }
+        (q0, q1, on_mid, cross_r0, cross_r1)
+    };
+
+    if let Some((t_mid, pt_mid)) = on_mid {
+        pseudo.set_vertex_point(q, pt_mid)?;
+        let fv = pseudo.fillet_vertex_mut(q)?;
+        fv.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(mid_eu)));
+        fv.set_original_t_param(t_mid);
+        fv.set_status(FilStatus::Processed);
+        return Ok(None);
+    }
+
+    // Case 2: the crease ends strictly inside one end face (f0 or f1), and the other round
+    // continues across that face to `mid` (new vertex M) and then across the other end face.
+    let valid_on_face =
+        |target: &mut Brep, cp: Option<CommonPoint>, face: FaceId| -> Result<Option<Point3>> {
+            let Some(CommonPoint {
+                point,
+                uvs: [uv0, uv1],
+                domains: [d0, d1],
+            }) = cp
+            else {
+                return Ok(None);
+            };
+            if !strictly_inside(&d0, uv0)
+                || !strictly_inside(&d1, uv1)
+                || (point - at_p).dot(near - at_p) <= 0.0
+                || !inside_face(k, target, face, point)?
+            {
+                return Ok(None);
+            }
+            Ok(Some(point))
+        };
+    let hit0 = valid_on_face(target, q0, f0)?;
+    let hit1 = valid_on_face(target, q1, f1)?;
+    let (q_pt, f_hit, f_other, cont_geom, old_rib, other_end, crossings) = match (hit0, hit1) {
+        (Some(pt), None) => (pt, f0, f1, geoms[1], rib1, b, &cross_r1),
+        (None, Some(pt)) => (pt, f1, f0, geoms[0], rib0, a, &cross_r0),
+        _ => {
+            return Ok(Some(if q0.is_none() && q1.is_none() {
+                CornerStep::EndFaceMitreCreaseEndNotFound
+            } else {
+                CornerStep::EndFaceMitreCreaseEndOffEndFace
+            }));
+        }
+    };
+    let mut best_m: Option<(f64, f64, Point3)> = None;
+    for &(t, pt) in crossings {
+        let d = pt.distance(q_pt);
+        if d > mid_tol && best_m.is_none_or(|(bd, _, _)| d < bd) {
+            best_m = Some((d, t, pt));
+        }
+    }
+    let Some((_, m_t, m_pt)) = best_m else {
+        return Ok(Some(CornerStep::EndFaceMitreCreaseEndOffEndFace));
+    };
+
+    pseudo.set_vertex_point(q, q_pt)?;
+    {
+        let fv = pseudo.fillet_vertex_mut(q)?;
+        fv.set_point_class(PointClassType::Face, Some(EntityRef::Face(f_hit)));
+        fv.set_status(FilStatus::Processed);
+    }
+
+    let m = new_corner_vertex(k, pseudo, corner_id)?;
+    pseudo.set_vertex_point(m, m_pt)?;
+    {
+        let fv = pseudo.fillet_vertex_mut(m)?;
+        fv.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(mid_eu)));
+        fv.set_original_t_param(m_t);
+        fv.set_fillet_vertex_type(FilletVertexType::Precomputed);
+        fv.set_status(FilStatus::Processed);
+    }
+    corner.vertices.push(m);
+
+    pseudo.delete_fillet_edge(old_rib)?;
+    corner.edges.retain(|&e| e != old_rib);
+    for (from, to, face) in [(q, m, f_hit), (m, other_end, f_other)] {
+        let rib = pseudo.make_fillet_edge(Some(from), Some(to), Some(corner_id))?;
+        let primary = eu1::primary_edgeuse(pseudo.brep(), rib)?.ok_or_else(|| {
+            missing_defect(
+                OP_PLACE,
+                "a newly created five-edge mitre rib has no primary edge use",
+            )
+        })?;
+        pseudo.set_edgeuse_fillet_geom(primary, Some(cont_geom))?;
+        let edge = pseudo.fillet_edge_mut(rib)?;
+        edge.set_fillet_edge_type(FilletEdgeType::FilletXSideFace);
+        edge.set_original_face(Some(face));
+        corner.edges.push(rib);
+    }
     Ok(None)
 }
 
@@ -769,6 +1170,9 @@ pub(crate) fn run_on_past_wall(
     solvers: [&FilletSolver; 2],
     tol: f64,
 ) -> Result<Option<RunOn>> {
+    if ring.mid.is_some() {
+        return Ok(None);
+    }
     let [s0, s1] = solvers;
     let (Some(r), Some(r1)) = (circular_radius(s0, tol)?, circular_radius(s1, tol)?) else {
         return Ok(None);
@@ -805,7 +1209,7 @@ pub(crate) fn run_on_past_wall(
         (ring.common, e0 + e1),
         (w0, d1 + e1),
         (w1, d0 + e0),
-        (ring.end_face, d0 + d1),
+        (ring.end_faces[0], d0 + d1),
     ]) {
         let mid = face2::uv_domain(target, face)?.mid();
         let surface =
