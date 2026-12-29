@@ -53166,6 +53166,202 @@ fn an_inside_edge_rounds_past_a_leftover_vertex_on_the_next_edge() {
     }
 }
 
+/// How a recess of [`pocket_and_recess`] is bounded where it runs out into the pocket.
+#[derive(Clone, Copy, Debug)]
+enum RecessSide {
+    /// A straight wall through `(9, y)`, `y` given, in the direction `(3, -4) / 5`.
+    Slanted(f64),
+    /// A round wall of radius 3 about `(11, -3.5)`.
+    Round,
+}
+
+impl RecessSide {
+    /// A point of the picked top edge, on the side away from the pocket.
+    fn picked(self) -> [f64; 2] {
+        match self {
+            Self::Slanted(y) => [9.0 + 0.6 * 4.0, y - 0.8 * 4.0],
+            Self::Round => [14.0, -3.5],
+        }
+    }
+
+    /// How much of the line at the distance `s` from the wall lies outside the rectangle
+    /// `|x| <= 8 + g`, `|y| <= 5 + g`: the slanted wall ends 7 past
+    /// `(9, y)`, and the round wall's line is an arc.
+    fn outside(self, s: f64, g: f64) -> f64 {
+        let (x, y) = (8.0 + g, 5.0 + g);
+        match self {
+            // from (9, at) + s (-4, -3) / 5 along (3, -4) / 5 the line leaves the rectangle
+            // where it meets x first or -y first
+            Self::Slanted(at) => {
+                let (px, py) = (9.0 - 0.8 * s, at - 0.6 * s);
+                7.0 - ((x - px) / 0.6).min((py + y) / 0.8)
+            }
+            // of the circle of radius 3 + s, the arc with cos <= -(11 - x) / (3 + s) and
+            // sin >= -(y - 3.5) / (3 + s) is inside
+            Self::Round => {
+                let r = 3.0 + s;
+                let half = ((11.0 - x) / r).acos();
+                let down = ((y - 3.5) / r).min(1.0).asin();
+                r * (2.0 * PI - half - half.min(down))
+            }
+        }
+    }
+}
+
+/// A plate `x` -30 to 30, `y` -20 to 20 with its top at `z = 10`; a pocket 16 by 10 about the
+/// origin whose rim is chamfered at 1; and a recess 0.9 deep bounded by `side`, that runs out into
+/// the pocket at its corner `(8, -5)`. `hand` -1 mirrors it in `y`.
+fn pocket_and_recess(side: RecessSide, hand: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let cut = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let plate = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 10.0]).unwrap();
+    let plate = cut(
+        plate,
+        make_box([-8.0, -5.0, 5.0], [16.0, 10.0, 6.0]).unwrap(),
+    );
+    let rim = [[0.0, 5.0], [0.0, -5.0], [8.0, 0.0], [-8.0, 0.0]]
+        .map(|[x, y]| edge_at(&plate, [x, y, 10.0]));
+    blend(
+        &plate,
+        Blend::Chamfer,
+        &rim,
+        &[1.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let recess = match side {
+        RecessSide::Slanted(y) => {
+            let at = |along: f64, across: f64| {
+                [
+                    9.0 + 0.6 * along + 0.8 * across,
+                    hand * (y - 0.8 * along + 0.6 * across),
+                    9.1,
+                ]
+            };
+            let corners = [at(-3.0, 0.0), at(7.0, 0.0), at(7.0, 3.0), at(-3.0, 3.0)];
+            let profile: Vec<_> = (0..4)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 4],
+                })
+                .collect();
+            extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                2.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        }
+        RecessSide::Round => make_cylinder([11.0, -3.5 * hand, 9.1], 3.0, 2.0).unwrap(),
+    };
+    cut(plate, recess)
+}
+
+/// What a blend of size `d` takes off [`pocket_and_recess`] : at the depth `u` below the top it reaches `d - u` from the wall (a chamfer) or
+/// `d - sqrt(d^2 - (d - u)^2)` (a round), and there the rim's chamfers have opened the pocket by
+/// `1 - u`. [`RecessSide::outside`] over that section, by the midpoint rule in `t` with
+/// `u = d t^2`, in which the round's reach is smooth.
+fn beside_the_pocket(side: RecessSide, kind: Blend, d: f64) -> f64 {
+    let n = 800;
+    let h = 1.0 / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * h;
+            let u = d * t * t;
+            let reach = match kind {
+                Blend::Chamfer => d - u,
+                _ => d - (u * (2.0 * d - u)).sqrt(),
+            };
+            let line: f64 = (0..n)
+                .map(|j| side.outside((f64::from(j) + 0.5) * h * reach, 1.0 - u))
+                .sum();
+            line * h * reach * 2.0 * t * h * d
+        })
+        .sum()
+}
+
+/// A blend whose line runs past the corner of a chamfered pocket goes on to the chamfer round that
+/// corner. The end was closed by a patch in the plane of the first chamfer, and a wedge stayed on
+/// the part between the two chamfers, the face the line runs on and the blend: 0.016 mm³ for the
+/// chamfer of 0.8 of the first wall. At the smallest sizes no line passes the corner.
+#[test]
+fn a_blend_past_the_corner_of_a_chamfered_pocket_leaves_no_wedge() {
+    all_fixes();
+    // On the top the corner is (9, -6). The line at d meets x = 9 at y - 5 d / 3 beside a slanted
+    // wall and at -3.5 - sqrt((3 + d)^2 - 4) beside the round one: past the corner from d = 0.42
+    // and 0.202. The second slanted wall's edge itself runs over the corner, at y = -6.2, and there
+    // the line on the wall, d below the top, passes the corner of the two chamfers from d = 0.6.
+    for (side, sizes) in [
+        (RecessSide::Slanted(-5.3), [0.3, 0.5, 0.8]),
+        (RecessSide::Slanted(-6.2), [0.3, 0.7, 0.8]),
+        (RecessSide::Round, [0.1, 0.4, 0.7]),
+    ] {
+        for hand in [1.0, -1.0] {
+            let start = pocket_and_recess(side, hand);
+            let before = volume(&start);
+            for kind in [Blend::Chamfer, Blend::Round] {
+                for d in sizes {
+                    let what = format!("{side:?} hand {hand} {kind:?} {d}");
+                    let b = start.copy().unwrap();
+                    let [x, y] = side.picked();
+                    let e = edge_at(&b, [x, y * hand, 10.0]);
+                    blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+                        .unwrap_or_else(|err| panic!("{what}: {err}"));
+                    let report = b.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{what}: {}", report.text);
+                    let taken = before - volume(&b);
+                    let want = beside_the_pocket(side, kind, d);
+                    assert!(
+                        (taken - want).abs() < 2e-5,
+                        "{what}: {taken:.6}, want {want:.6}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A hollow inside the wedge that [`a_blend_past_the_corner_of_a_chamfered_pocket_leaves_no_wedge`]
+/// is about keeps the wedge: without it, the hollow's walls would be left outside the part. A
+/// hollow the blend opens does not.
+#[test]
+fn only_a_hollow_inside_the_wedge_past_a_corner_keeps_the_wedge() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::{make_sphere, PointClass};
+
+    all_fixes();
+    // The wedge's corners are (9, -6.633, 10), (9, -6, 10) and (8.525, -6, 10) on the top, and
+    // (8.683, -5.683, 9.683), where the chamfer z = 9.2 - 0.8 (x - 9) - 0.6 (y + 5.3) meets the two
+    // of the pocket, z = x + 1 and z = 4 - y. The first hollow lies round its middle. The second is
+    // a ball of 0.05 with its centre 0.04 below the middle of the chamfer's part under the wedge, so
+    // the chamfer cuts a cap of 0.01 off it.
+    let hollows = [
+        (None, false),
+        (Some(make_cylinder([8.802, -6.079, 9.9], 0.02, 0.03)), true),
+        (Some(make_sphere([8.7135, -6.1224, 9.8661], 0.05)), false),
+    ];
+    for (i, (hollow, kept)) in hollows.into_iter().enumerate() {
+        let mut b = pocket_and_recess(RecessSide::Slanted(-5.3), 1.0);
+        if let Some(hollow) = hollow {
+            b = boolean(b, hollow.unwrap(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let [x, y] = RecessSide::Slanted(-5.3).picked();
+        let e = edge_at(&b, [x, y, 10.0]);
+        blend(&b, Blend::Chamfer, &[e], &[0.8], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "hollow {i}");
+        // in the wedge, above both hollows
+        let there = b.classify_point([8.802, -6.079, 9.96]).unwrap();
+        assert_eq!(there == PointClass::Inside, kept, "hollow {i}: {there:?}");
+    }
+}
+
 /// A round of radius `r` at the foot of a wall whose top edge stands at (`x`, `h`) from it, too
 /// low for the round to touch: the ball rolls on the floor and the top edge, and adds the area
 /// between the foot, the floor's contact, the arc and the wall, on a body `length` long.
