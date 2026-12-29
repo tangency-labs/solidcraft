@@ -250,6 +250,51 @@ fn a_weld_on_one_face_leaves_another_face_crossing_itself_to_be_split() {
     assert!(refused.is_empty(), "{refused:?}");
 }
 
+/// A plan the application stops is refused wherever it had got to, never a part of a plan, and one
+/// it only asks about is the plan nobody asks about (#43413). The body's faces touch and cross, so
+/// the stop falls into the untangling and the snapping too.
+#[test]
+fn a_plan_stopped_anywhere_is_refused_and_one_not_stopped_is_the_same() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let b = circle_holes_touching_and_a_lune(-1e-9);
+    let t = crate::MeshTolerance::display(5e-4);
+    let free = plan(&b, &t, 1.0).unwrap();
+    // The plan with a yes at the question after `after` noes, and how often it was asked.
+    let run = |after: usize| {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let made = crate::stoppable(move || count.fetch_add(1, Ordering::Relaxed) >= after, || plan(&b, &t, 1.0));
+        (made, asked.load(Ordering::Relaxed))
+    };
+    let (whole, asks) = run(usize::MAX);
+    assert_eq!(whole.unwrap(), free, "asking changes nothing");
+    assert!(asks > 100, "asked {asks} times");
+    for part in 0..50 {
+        let after = asks * part / 50;
+        assert_eq!(run(after).0, Err(TessError::Stopped), "stopped after {after} of {asks} questions");
+    }
+}
+
+/// The loops that hold every node or chord of a face against the others ask on their own: a face
+/// of thousands of holes spends minutes in one of them (#43413).
+#[test]
+fn the_loops_over_a_faces_nodes_and_chords_ask_whether_to_stop() {
+    let f = det::powi(2.0_f64, -20);
+    let mut nodes = crossing_test_nodes(f);
+    nodes[4].points[0] = Vec3::new(f, 0.0, 0.0);
+    nodes[7].points[1] = nodes[4].points[0];
+    let fb = crossing_test_boundary(&nodes, false, [1.0; 2]);
+    let at = fb.segments[0].iter().position(|&seg| seg == (0, 0)).expect("first edge");
+    let s = poles::Face::new(
+        EvalSurface::Plane { origin: (Vec3::ZERO).into(), du: (Vec3::X).into(), dv: (Vec3::Y).into() },
+        0.0,
+    );
+    let look = || (touch(&fb, &nodes, (0, at), (0, 0), 0.0).is_some(), tangle::events(&s, 0.0, &fb.loops).is_empty());
+    assert_eq!(look(), (true, false));
+    assert_eq!(crate::stoppable(|| true, look), (false, true));
+}
+
 /// A face meeting itself along a line (a hole's wall tangent inside the wall round it, cut from
 /// the boss side's top rim down to the hole's bottom): its loop runs up the slit and back down
 /// it, with the face on both sides. The iso-line grid's band beside the slit is the face on

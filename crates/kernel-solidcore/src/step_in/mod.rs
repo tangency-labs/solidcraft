@@ -1840,6 +1840,12 @@ impl Reader {
                     )
                 }
             };
+            // A part the import's stop cut short says nothing of the file: the import is cancelled,
+            // not one without that part, which would be kept for the next read of the same text.
+            if made.is_err() && crate::watch::told_to_stop() {
+                self.cancelled = true;
+                return false;
+            }
             let Some(e) = ex.get(item) else { continue };
             let Some(at) = self.plan.get(i).map(|p| p.batch) else { continue };
             let Some(batch) = self.batches.get(at) else { continue };

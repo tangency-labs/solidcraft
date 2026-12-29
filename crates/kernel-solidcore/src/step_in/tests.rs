@@ -7048,6 +7048,76 @@ fn watched_import_reports_progress_and_stops_on_cancel_without_caching() {
     assert_eq!(step_import(&boxes_step(2, "unwatched")).unwrap().bodies.len(), 2);
 }
 
+/// A watch that says stop from its `after`th question on.
+struct StopAtQuestion {
+    after: usize,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl StopAtQuestion {
+    fn new(after: usize) -> Arc<StopAtQuestion> {
+        Arc::new(StopAtQuestion { after, asked: Default::default() })
+    }
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl crate::watch::Watch for StopAtQuestion {
+    fn cancelled(&self) -> bool {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.after
+    }
+    fn progress(&self, _: &'static str, _: usize, _: usize) {}
+}
+
+/// Cancel reaches the mesh each part is checked with, by the import's watch and by a stop token: a
+/// plate of thousands of holes with a loose corner was planned for two minutes after it (#43413).
+/// The body keeps nothing of a stopped mesh, and is whole when it is planned again.
+#[test]
+fn a_cancel_stops_the_mesh_check_and_leaves_nothing_of_it() {
+    let text = include_str!("../../../../tests/step-conformance/plate_100_holes.step");
+    let body = step_import(text).unwrap().bodies[0].body.clone();
+    // The same solid without the plan its import kept.
+    let fresh = || Body::from_record(body.record().clone()).unwrap().keeping_plans();
+    let faces = body.face_count();
+    let whole = StopAtQuestion::new(usize::MAX);
+    assert_eq!(crate::watch::watching(whole.clone(), || crate::watch::stoppable_mesh(|| fresh().unmeshed_display_faces())), 0);
+    assert!(whole.asked() > faces, "asked {} times for {faces} faces", whole.asked());
+
+    let plate = fresh();
+    let half = StopAtQuestion::new(whole.asked() / 2);
+    let stopped = crate::watch::watching(half, || (crate::watch::stoppable_mesh(|| plate.unmeshed_display_faces()), crate::watch::told_to_stop()));
+    assert_eq!(stopped, (faces, true));
+    assert_eq!(plate.unmeshed_display_faces(), 0, "nothing of the stopped mesh is kept");
+
+    let plate = fresh();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| (crate::watch::stoppable_mesh(|| plate.unmeshed_display_faces()), crate::watch::told_to_stop()));
+    assert_eq!(stopped, (faces, true));
+    assert_eq!(plate.unmeshed_display_faces(), 0, "nothing of the stopped mesh is kept");
+}
+
+/// An import cancelled at any of its questions, those of its mesh checks among them, is an error,
+/// never an import with parts or faces missing, and the same file then reads in full.
+#[test]
+fn an_import_cancelled_in_its_mesh_check_is_no_import_with_faces_missing() {
+    let text = format!("{}\n", include_str!("../../../../tests/step-regressions/boss_ring_loose_corners.step"));
+    let read = |watch: Arc<StopAtQuestion>| crate::watch::watching(watch, || StepReading::with_workers(&text, 1)?.finish_shared());
+    let whole = StopAtQuestion::new(usize::MAX);
+    let first = read(whole.clone()).unwrap();
+    let (faces, warnings) = (first.bodies[0].body.face_count(), first.warnings.clone());
+    assert_eq!(faces, 10);
+    for part in 0..20 {
+        let after = whole.asked() * part / 20;
+        let cancelled = read(StopAtQuestion::new(after)).map(|_| ());
+        let said = cancelled.unwrap_err().to_string();
+        assert!(said.contains("cancelled"), "stopped at question {after} of {}: {said}", whole.asked());
+    }
+    let again = read(StopAtQuestion::new(usize::MAX)).unwrap();
+    assert_eq!((again.bodies[0].body.face_count(), &again.warnings), (faces, &warnings));
+}
+
 #[test]
 fn large_imports_are_freed_with_their_last_user() {
     let text = boxes_step(400, "large shared import");

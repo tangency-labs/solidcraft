@@ -171,6 +171,10 @@ pub(crate) fn events(s: &super::poles::Face, reach: f64, loops: &[seam::Loop]) -
     chords.sort_by(|x, y| x.lo(0).total_cmp(&y.lo(0)));
     let mut out: Vec<Event> = Vec::new();
     for (i, x) in chords.iter().enumerate() {
+        // Told to stop: what is found so far, of a plan that is refused.
+        if crate::stop::asked() {
+            break;
+        }
         for y in chords.iter().skip(i + 1) {
             if y.lo(0) > x.hi(0) {
                 break;

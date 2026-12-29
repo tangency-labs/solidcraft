@@ -72,7 +72,9 @@ pub(crate) fn map<T: Sync, R: Send>(
     parallel: bool,
     f: impl Fn(&T) -> Result<R> + Sync,
 ) -> Vec<Result<R>> {
-    let one = |item: &T| guard(what, || f(item));
+    // A worker asks what the calling thread would whether to stop.
+    let stop = crate::stop::current();
+    let one = |item: &T| crate::stop::scoped(stop.clone(), || guard(what, || f(item)));
     // The browser build: over its worker pool where it has one (solidcore_par), else here.
     #[cfg(target_arch = "wasm32")]
     if parallel && items.len() > 1 && solidcore_par::threads() > 1 {

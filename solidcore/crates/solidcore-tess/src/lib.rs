@@ -55,6 +55,7 @@ mod ring;
 pub use cad_geom::simplify;
 mod spec;
 mod stats;
+mod stop;
 mod tolerance;
 mod vec;
 
@@ -95,6 +96,7 @@ pub use stats::RefusedEdge;
 pub use stats::RefusedFace;
 pub use stats::ShapeLimit;
 pub use stats::Unshaped;
+pub use stop::stoppable;
 pub use tolerance::DISPLAY_ANGLE;
 pub use tolerance::MeshTolerance;
 
@@ -130,6 +132,9 @@ pub enum TessError {
         /// The vertices numbered or asked for so far (more than `u32::MAX`).
         vertices: usize,
     },
+    /// The application stopped it ([`stoppable`]): there is no plan, not even in part.
+    #[error("the mesher was stopped")]
+    Stopped,
 }
 
 /// The mesher's result.

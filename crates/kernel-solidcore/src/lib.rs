@@ -1071,6 +1071,7 @@ pub(crate) fn tess_error(e: solidcore_tess::TessError) -> KernelError {
         solidcore_tess::TessError::Failed(m) => KernelError::Failed(m),
         solidcore_tess::TessError::Internal(m) => KernelError::Internal(m),
         e @ solidcore_tess::TessError::TooManyVertices { .. } => KernelError::TooLarge(e.to_string()),
+        e @ solidcore_tess::TessError::Stopped => KernelError::Failed(e.to_string()),
     }
 }
 

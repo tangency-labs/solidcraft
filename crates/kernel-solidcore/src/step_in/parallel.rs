@@ -416,8 +416,12 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
             Source::Item { item, .. } | Source::LegacyItem { item, .. } => span.arg("item", format_args!("#{item}")),
             Source::Oriented(_) => span,
         };
-        let missing = body.unmeshed_display_faces();
+        let missing = crate::watch::stoppable_mesh(|| body.unmeshed_display_faces());
         drop(_span);
+        // A stopped plan counts every face as missing, which says nothing of the part.
+        if crate::watch::told_to_stop() {
+            return Err(Failure { read: false, msg: "STEP import cancelled".into() });
+        }
         (body, missing)
     } else {
         (body, 0)

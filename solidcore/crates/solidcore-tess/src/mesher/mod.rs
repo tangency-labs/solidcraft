@@ -241,7 +241,7 @@ fn detail(e: &TessError) -> std::borrow::Cow<'_, str> {
         TessError::Invalid(m) | TessError::Failed(m) | TessError::Internal(m) => {
             std::borrow::Cow::Borrowed(m)
         }
-        TessError::TooManyVertices { .. } => std::borrow::Cow::Owned(e.to_string()),
+        TessError::TooManyVertices { .. } | TessError::Stopped => std::borrow::Cow::Owned(e.to_string()),
     }
 }
 
@@ -363,6 +363,7 @@ fn plan_with_stations(
         why,
         tangled,
     } = prepare(b, tol, turn, purpose, stations)?;
+    crate::stop::check()?;
     let curved = evals
         .iter()
         .filter(|e| !matches!(***e, EvalSurface::Plane { .. }))
@@ -370,6 +371,7 @@ fn plan_with_stations(
     // One face for `purpose`: its plan, oriented, with its poles of higher order; or the boundary
     // sides the mesh path's shaping split.
     let plan_one = |fi: usize, purpose: Purpose<'_>, boundaries: &[Boundary], may_split: bool| -> Result<(Planned, PlanStats)> {
+        crate::stop::check()?;
         if let Some(Some(e)) = why.get(fi) {
             return Err(e.clone());
         }
@@ -450,6 +452,7 @@ fn plan_with_stations(
     let mut todo: Vec<usize> = (0..faces.len()).collect();
     // One round past the last that splits sides: for the faces found there to want their columns.
     for round in 0..=MAX_SPLIT_ROUNDS + 1 {
+        crate::stop::check()?;
         let whole = round >= MAX_SPLIT_ROUNDS;
         let last = round > MAX_SPLIT_ROUNDS;
         let done = crate::par::map(
@@ -865,6 +868,8 @@ fn plan_with_stations(
         .enumerate()
         .map(|(fi, s)| s.unwrap_or_else(|| Err(unsupported(format!("face {fi}: not planned")))))
         .collect();
+    // A loop told to stop left its work unfinished: nothing made of it is a plan.
+    crate::stop::check()?;
     let mut plan = TessPlan::default();
     let mut stats = PlanStats {
         unsampled_edges,
@@ -1522,6 +1527,7 @@ fn boundary(
             );
         }
         for oe in edges {
+            crate::stop::check()?;
             let n = nodes
                 .get(oe.edge as usize)
                 .ok_or_else(|| fail(oe.edge, "no nodes".into()))?;
@@ -1544,7 +1550,7 @@ fn boundary(
             // The edge's own tolerance: how far its curve may stand off the face.
             let accept = (rules.tol * 10.0).max(1e-6) + edge.tolerance.max(0.0);
             let mut ep: Vec<Vec3> = n.points.clone();
-            let mut es: Vec<bool> = n.params.iter().map(|t| n.snapped.contains(t)).collect();
+            let mut es: Vec<bool> = n.params.iter().map(|t| !crate::stop::asked() && n.snapped.contains(t)).collect();
             let mut eq: Vec<[f64; 2]> = Vec::with_capacity(ep.len());
             let pcurve = solidcore_convert::curve2(&oe.pcurve).evaluator();
             for (k, (t, p)) in n.params.iter().zip(&n.points).enumerate() {
@@ -1700,6 +1706,7 @@ fn boundary(
     // within the chord tolerance of that point, not on it.
     for (l, flags) in snapped.iter().enumerate() {
         for (k, _) in flags.iter().enumerate().filter(|(_, f)| **f) {
+            crate::stop::check()?;
             let Some((&p, &q)) = out
                 .loops
                 .get(l)
@@ -2015,6 +2022,7 @@ fn untangle(
         .filter(|(_, c)| !c.is_empty())
         .collect();
     for round in 0..=MAX_UNTANGLE {
+        crate::stop::check()?;
         if tangled.is_empty() {
             return Ok(Vec::new());
         }
@@ -2090,6 +2098,7 @@ fn untangle(
         redo.dedup();
         tangled.clear();
         for fi in redo {
+            crate::stop::check()?;
             if why.get(fi).is_some_and(Option::is_some) {
                 continue;
             }
@@ -2304,6 +2313,7 @@ fn snap_touches(
                 continue;
             };
             for (l, k) in crossing(fi, fb) {
+                crate::stop::check()?;
                 let Some(&(e, j)) = fb.segments.get(l).and_then(|s| s.get(k)) else {
                     continue;
                 };
@@ -2337,6 +2347,7 @@ fn snap_touches(
         redo.dedup();
         tangled.clear();
         for fi in redo {
+            crate::stop::check()?;
             // A face already left out keeps its reason, as in [`untangle`]'s rounds.
             if why.get(fi).is_some_and(Option::is_some) {
                 continue;
@@ -2394,6 +2405,11 @@ fn touch(
         let segs = fb.segments.get(l)?;
         let m = lp.pts.len();
         for (k, &p) in lp.pts.iter().enumerate() {
+            // Told to stop: each node is held against every node of the edge, and the plan is
+            // refused whatever is found.
+            if crate::stop::asked() {
+                return None;
+            }
             // The node's edges: the segment starting at it and the one ending there.
             let edges_at = [
                 segs.get(k).map(|s| s.0),
