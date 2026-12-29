@@ -62,7 +62,8 @@ use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::Aabb2;
-use solidcraft_geom::cell::Projection;
+use solidcraft_geom::cell::{PaperText, Projection};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
@@ -70,7 +71,7 @@ use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
-use crate::display_units::{NumberFormat, unit_scale};
+use crate::display_units::{AlternateUnit, DecimalMarker, NumberFormat, unit_scale};
 use crate::drafting_profile::DraftingProfile;
 use crate::format::{CheckNumbers as _, DRAWING};
 use crate::ids::{self, IdSource};
@@ -100,6 +101,7 @@ pub mod measure;
 mod newer;
 pub mod note;
 pub mod projection_symbol;
+pub mod remade;
 pub mod sheet_set;
 mod sketch;
 pub mod symbol;
@@ -108,6 +110,7 @@ pub mod template;
 pub mod thread_lines;
 pub mod view;
 pub mod weld;
+pub mod words;
 
 pub use fill::{
     FillPaint, FillRegionStatus, MAX_FILL_REGION_PIECES, MAX_FILLED_SKETCHES, MAX_PATTERN_SNAPSHOTS, MAX_SKETCH_FILLS, PatternSnapshot,
@@ -127,7 +130,7 @@ use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
-use view::{HatchedSection, View, ViewLetters};
+use view::{CutOnly, HatchedSection, View, ViewLetters};
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -195,6 +198,23 @@ pub struct Drawing {
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
     pub length_format: LengthFormat,
+    /// The second unit its dimensions' lengths show after or under the first (#22084), unless a
+    /// dimension chooses its own; none by default. Saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_unit: Option<AlternateUnit>,
+    /// How it shows a day, a revision's date (#22084): ISO 8601 (`2026-12-21`) unless it chooses
+    /// another. The drawing's own, apart from its profile: a day is read the same whichever standard
+    /// the numbers follow. One saved before this field keeps the order its computer writes dates in
+    /// ([`DateFormat::Computer`], set as it opens). Saved only when it isn't ISO.
+    #[serde(default, skip_serializing_if = "DateFormat::is_iso")]
+    pub dates: DateFormat,
+    /// It was saved before the words and numbers SolidCraft gives a sheet followed the drawing
+    /// (#19884), so those it doesn't hold as text print as they did: a part nobody named and a bend's
+    /// direction in English, and its mass, its scale, its quantities and its callouts with a point,
+    /// whatever its language and profile ([`Drawing::words_language`], [`Drawing::decimal_marker`]).
+    /// Until its language or its profile is set again. Saved only when it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prints_as_saved: bool,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -252,6 +272,10 @@ pub struct Drawing {
     /// older readers draw every section and preserve the choice as a single unknown field.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub thin_section_hatches: BTreeSet<HatchedSection>,
+    /// Section views that show their cut faces alone, and where each puts them ([`CutOnly`]). Kept
+    /// outside the view records as the thin faces are: an older reader draws the whole section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cut_only_sections: BTreeMap<HatchedSection, CutOnly>,
     /// By id ([`Drawing::add_dimensions`]), each behind its own `Arc`, as the views are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<Arc<Dimension>>,
@@ -328,6 +352,10 @@ const RECORD_FIELDS: &[&str] = &[
     "units",
     "drafting_profile",
     "length_format",
+    "alternate_unit",
+    "dates",
+    "prints_as_saved",
+    words::FIELD,
     "projection",
     "updates",
     "language",
@@ -343,6 +371,7 @@ const RECORD_FIELDS: &[&str] = &[
     "sheets",
     "views",
     "thin_section_hatches",
+    "cut_only_sections",
     "dimensions",
     "balloons",
     "images",
@@ -417,9 +446,10 @@ pub struct Sheet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlock>,
     /// Text shown in place of a title block cell's value, by the cell's name: the value is still
-    /// worked out, so it can be shown beside it.
+    /// worked out, so it can be shown beside it. Typed text, or a built-in message that prints in the
+    /// drawing's language (a built-in template's note and document type, #19884).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub title_block_overrides: BTreeMap<String, String>,
+    pub title_block_overrides: BTreeMap<String, PaperText>,
     /// The resolution its pictures (its shaded views) are rendered at, in dots per inch.
     #[serde(default = "default_dpi")]
     pub dpi: f64,
@@ -653,6 +683,9 @@ impl Drawing {
             units: Units::default(),
             drafting_profile: None,
             length_format: LengthFormat::default(),
+            alternate_unit: None,
+            dates: DateFormat::default(),
+            prints_as_saved: false,
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
@@ -668,6 +701,7 @@ impl Drawing {
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
             thin_section_hatches: BTreeSet::new(),
+            cut_only_sections: BTreeMap::new(),
             dimensions: Vec::new(),
             balloons: ById::default(),
             images: ById::default(),
@@ -722,6 +756,22 @@ impl Drawing {
             number.trailing_zeros = true;
         }
         number
+    }
+
+    /// The decimal mark the drawing's own numbers print with (a title block's mass and sheet metal
+    /// fields, its scale, a parts list's quantities, a view label's turn and scale, a callout's sizes):
+    /// its drafting profile's, as its dimensions' values (#4897), so one whose profile writes a comma
+    /// writes it everywhere. A drawing saved before that wrote these with a point under any profile, and
+    /// still does ([`Drawing::prints_as_saved`]).
+    pub fn decimal_marker(&self) -> DecimalMarker {
+        if self.prints_as_saved { DecimalMarker::Point } else { self.drafting_profile().number.marker }
+    }
+
+    /// The language of the words SolidCraft gives a sheet that the drawing doesn't hold (the name of a
+    /// design nobody named, a bend's direction): the drawing's; English, as they printed, in one saved
+    /// before they followed it ([`Drawing::prints_as_saved`]).
+    pub fn words_language(&self) -> &str {
+        if self.prints_as_saved { "en" } else { &self.language }
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing
@@ -864,7 +914,9 @@ impl Drawing {
         image::take_back(&mut v);
         sketch::check_raw(&v).map_err(damaged)?;
         fill::check_raw(&v).map_err(damaged)?;
-        let d: Drawing = serde_json::from_value(v).map_err(damaged)?;
+        let asides = words::taken(&mut v).map_err(damaged)?;
+        let mut d: Drawing = serde_json::from_value(v).map_err(damaged)?;
+        words::take_back(&mut d, asides);
         Self::finish_decode(d)
     }
 
@@ -942,12 +994,23 @@ impl Drawing {
     }
 
     fn saved_record(&self) -> Result<newer::SavedValue<'_>> {
-        let mut value = serde_json::to_value(self).map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))?;
+        let mut value = self.with_words_aside()?;
         image::set_aside(&mut value);
         match &self.newer_file {
             Some(file) => file.saved_record(value),
             None => Ok(newer::SavedValue::Value(value)),
         }
+    }
+
+    /// Its record as JSON, its built-in words where a release from before them leaves them be ([`words`]).
+    fn with_words_aside(&self) -> Result<Value> {
+        let (plain, asides) = words::set_aside(self);
+        let written = if asides.is_empty() {
+            serde_json::to_value(&*plain)
+        } else {
+            serde_json::to_value(words::Saved { drawing: &plain, paper_words: &asides })
+        };
+        written.map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))
     }
 
     /// Images and opaque container parts also need a container when the drawing is in a design.
@@ -1081,6 +1144,7 @@ impl Drawing {
     pub fn remove_objects(&mut self, objects: &OnSheet) {
         self.views.retain(|v| objects.views.binary_search(&v.id).is_err());
         self.thin_section_hatches.retain(|v| objects.views.binary_search(&v.0).is_err());
+        self.cut_only_sections.retain(|v, _| objects.views.binary_search(&v.0).is_err());
         self.dimensions.retain(|d| objects.dimensions.binary_search(&d.id).is_err());
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
@@ -1181,6 +1245,9 @@ impl Drawing {
             profile.validate()?;
         }
         require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
+        require(self.alternate_unit.as_ref().is_none_or(|unit| unit.validate().is_ok()), || {
+            "the drawing's second unit is a length unit with at most 8 decimals".into()
+        })?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
         }
@@ -1335,11 +1402,18 @@ impl Drawing {
         }
         // Each override names a text cell of its block, and its text is a cell's.
         for name in sheet.title_block_overrides.keys() {
-            let named = || format!("its title block has no text cell `{name}` to override");
+            let named = || {
+                let other =
+                    fields::standard_block_with(name).map(|block| format!("; the standard block \"{block}\" has one (\"title_block\": \"{block}\")"));
+                format!("its title block has no text cell `{name}` to override{}", other.unwrap_or_default())
+            };
             require(fields::overridable(sheet.title_block.as_ref(), name), named)?;
         }
-        let texts = sheet.title_block_overrides.values().map(String::as_str);
-        solidcraft_geom::cell::check_text(texts).map_err(|e| DocError::Invalid(e.to_string()))?;
+        // Typed text by a cell's rule, a message by its id's; both count toward a cell's bytes.
+        let overrides = sheet.title_block_overrides.values();
+        let saved = overrides.clone().filter_map(|text| text.typed_text().or(text.message()));
+        solidcraft_geom::cell::check_text(saved).map_err(|e| DocError::Invalid(e.to_string()))?;
+        overrides.filter(|text| text.message().is_some()).try_for_each(PaperText::check).map_err(|e| DocError::Invalid(e.to_string()))?;
         require((MIN_DPI..=MAX_DPI).contains(&sheet.dpi), || format!("its pictures are {MIN_DPI} to {MAX_DPI} dpi"))?;
         match sheet.documents {
             Some(SheetComponent { source, .. }) => {
@@ -1375,7 +1449,12 @@ pub(crate) fn serialize_inline<S: serde::Serializer>(drawings: &[Arc<Drawing>], 
             drawing.validate().map_err(S::Error::custom)?;
             seq.serialize_element(&drawing.saved_record().map_err(S::Error::custom)?)?;
         } else {
-            seq.serialize_element(drawing)?;
+            let (plain, asides) = words::set_aside(drawing);
+            if asides.is_empty() {
+                seq.serialize_element(drawing)?;
+            } else {
+                seq.serialize_element(&words::Saved { drawing: &plain, paper_words: &asides })?;
+            }
         }
     }
     seq.end()
@@ -1577,6 +1656,14 @@ struct DrawingWire<'a> {
     #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
+    alternate_unit: Option<AlternateUnit>,
+    #[serde(default)]
+    dates: DateFormat,
+    #[serde(default)]
+    prints_as_saved: bool,
+    #[serde(default)]
+    paper_words: words::Asides,
+    #[serde(default)]
     projection: Projection,
     #[serde(default)]
     updates: Updates,
@@ -1603,6 +1690,8 @@ struct DrawingWire<'a> {
     views: Vec<Arc<View>>,
     #[serde(default)]
     thin_section_hatches: BTreeSet<HatchedSection>,
+    #[serde(default)]
+    cut_only_sections: BTreeMap<HatchedSection, CutOnly>,
     #[serde(default)]
     dimensions: Vec<Arc<Dimension>>,
     #[serde(default)]
@@ -1661,6 +1750,9 @@ impl DrawingWire<'_> {
             units: self.units,
             drafting_profile: self.drafting_profile,
             length_format: self.length_format,
+            alternate_unit: self.alternate_unit,
+            dates: self.dates,
+            prints_as_saved: self.prints_as_saved,
             projection: self.projection,
             updates: self.updates,
             language: self.language,
@@ -1676,6 +1768,7 @@ impl DrawingWire<'_> {
             sheets: self.sheets,
             views: self.views,
             thin_section_hatches: self.thin_section_hatches,
+            cut_only_sections: self.cut_only_sections,
             dimensions: self.dimensions,
             balloons: self.balloons,
             images: ById::default(),
@@ -1698,6 +1791,7 @@ impl DrawingWire<'_> {
             newer_file: None,
             load_warnings: Vec::new(),
         };
+        words::take_back(&mut d, self.paper_words);
         image::take_back_typed(&mut d, self.images, self.sheet_images, self.image_files, self.placed_images, self.logo_cells).map_err(damaged)?;
         Ok(d)
     }
@@ -1733,46 +1827,80 @@ impl crate::Document {
     }
 }
 
+/// What a new table's headings and a new view label's words print in English: this crate's tests have
+/// no catalog.
+#[cfg(test)]
+pub(crate) fn english(text: &PaperText) -> Cow<'_, str> {
+    Cow::Borrowed(text.typed_text().or_else(|| words::english(text.message()?)).unwrap_or_default())
+}
+
 impl Drawing {
     /// Follow simultaneous body renames in every saved model reference, including closed drawings.
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
     pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
-        use dimension::{AngleLine, CentreEnd, DimensionKind as K, ModelLine, ModelPoint};
+        self.each_reference_mut(&mut |r| {
+            if let Some(&new) = renames.get(r.body.as_str()) {
+                *r.body = new.to_string();
+            }
+        });
+    }
+
+    /// Call `f` with each saved reference to a body of the model, to change in place: those of
+    /// the dimensions, balloons, centre annotations, notes, placed symbols, frames, datum features
+    /// and weld symbols, and the edges a view's centre marks leave out. A centre annotation used as
+    /// a point names no body itself. A view's hidden bodies and a flat view's body are not given.
+    pub(crate) fn each_reference_mut(&mut self, f: &mut dyn FnMut(BodyReference<'_>)) {
+        use dimension::{AngleLine, CentreEnd, DimensionKind as K, ModelEdge, ModelFace, ModelLine, ModelPoint};
         use note::{Anchor, Branch};
-        fn name(body: &mut String, renames: &std::collections::HashMap<&str, &str>) {
-            if let Some(&new) = renames.get(body.as_str()) {
-                *body = new.to_string();
+        type Visit<'v> = dyn FnMut(BodyReference<'_>) + 'v;
+        fn edge(e: &mut ModelEdge, f: &mut Visit<'_>) {
+            f(BodyReference { body: &mut e.body, feature: Some(&mut e.origin_feature), path: Some(&mut e.path), names: vec![&mut e.name] });
+        }
+        fn face(e: &mut ModelFace, f: &mut Visit<'_>) {
+            f(BodyReference { body: &mut e.body, feature: Some(&mut e.origin_feature), path: Some(&mut e.path), names: vec![&mut e.name] });
+        }
+        fn line(l: &mut ModelLine, f: &mut Visit<'_>) {
+            match l {
+                ModelLine::Edge(e) => edge(e, f),
+                ModelLine::Axis(a) => face(a, f),
             }
         }
-        fn point(p: &mut ModelPoint, renames: &std::collections::HashMap<&str, &str>) {
+        fn point(p: &mut ModelPoint, f: &mut Visit<'_>) {
             match p {
-                ModelPoint::Body(p) => name(&mut p.body, renames),
+                ModelPoint::Body(p) => f(BodyReference {
+                    body: &mut p.body,
+                    feature: Some(&mut p.origin_feature),
+                    path: Some(&mut p.path),
+                    names: p.edges.iter_mut().collect(),
+                }),
                 ModelPoint::Intersection(p) => {
-                    for line in [&mut p.intersection.a, &mut p.intersection.b] {
-                        match line {
-                            ModelLine::Edge(e) => name(&mut e.body, renames),
-                            ModelLine::Axis(f) => name(&mut f.body, renames),
-                        }
-                    }
+                    line(&mut p.intersection.a, f);
+                    line(&mut p.intersection.b, f);
                 }
-                // A centre annotation names no body: its own references are renamed with it.
+                // A centre annotation names no body: its own references are given with it.
                 ModelPoint::Centre(_) => {}
-                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, renames),
+                ModelPoint::Crossing(p) => edge(&mut p.crossing.edge, f),
             }
         }
-        fn anchor(a: &mut Anchor, renames: &std::collections::HashMap<&str, &str>) {
+        fn arm(a: &mut dimension::AngleArm, f: &mut Visit<'_>) {
             match a {
-                Anchor::Edge { edge, .. } => name(&mut edge.body, renames),
-                Anchor::Corner { point: p, .. } => point(p, renames),
-                // A centre annotation follows the rename with the annotation.
+                dimension::AngleArm::Edge(e) => edge(e, f),
+                dimension::AngleArm::Axis(l) => face(&mut l.axis, f),
+            }
+        }
+        fn anchor(a: &mut Anchor, f: &mut Visit<'_>) {
+            match a {
+                Anchor::Edge { edge: e, .. } => edge(e, f),
+                Anchor::Corner { point: p, .. } => point(p, f),
+                // A centre annotation is given with the annotation.
                 Anchor::Sheet(_) | Anchor::View(_) | Anchor::Centre { .. } => {}
             }
         }
-        fn controls(c: &mut gdt::Controls, renames: &std::collections::HashMap<&str, &str>) {
+        fn controls(c: &mut gdt::Controls, f: &mut Visit<'_>) {
             match c {
-                gdt::Controls::Edge { edge, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge, .. }) => name(&mut edge.body, renames),
-                gdt::Controls::Face { face, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face, .. }) => name(&mut face.body, renames),
+                gdt::Controls::Edge { edge: e, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge: e, .. }) => edge(e, f),
+                gdt::Controls::Face { face: e, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face: e, .. }) => face(e, f),
                 gdt::Controls::Dimension(_) => {}
             }
         }
@@ -1780,114 +1908,129 @@ impl Drawing {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {
                 for e in &mut marks.exclude {
-                    name(&mut e.body, renames);
+                    edge(e, f);
                 }
             }
         }
         for d in &mut self.dimensions {
             match &mut Arc::make_mut(d).kind {
                 K::Linear { a, b, .. } => {
-                    point(a, renames);
-                    point(b, renames);
+                    point(a, f);
+                    point(b, f);
                 }
-                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, renames),
+                K::Length { edge: e, .. } | K::Radial { edge: e, .. } => edge(e, f),
                 K::Angle { a, b, .. } => {
-                    name(a.body_mut(), renames);
-                    name(b.body_mut(), renames);
+                    arm(a, f);
+                    arm(b, f);
                 }
                 K::Chain { points, .. } => {
                     for p in points {
-                        point(p, renames);
+                        point(p, f);
                     }
                 }
                 K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
-                    point(origin, renames);
+                    point(origin, f);
                     for p in targets {
-                        point(p, renames);
+                        point(p, f);
                     }
                 }
-                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, renames),
+                K::Cylinder { face: e } | K::Sphere { face: e } | K::Cone { face: e } | K::Torus { face: e } => face(e, f),
                 K::Faces { a, b, .. } => {
-                    name(&mut a.body, renames);
-                    name(&mut b.body, renames);
+                    face(a, f);
+                    face(b, f);
                 }
                 K::Silhouettes { a, b, .. } => {
-                    name(&mut a.face.body, renames);
-                    name(&mut b.face.body, renames);
+                    face(&mut a.face, f);
+                    face(&mut b.face, f);
                 }
-                // Its circle's holes follow the rename with the circle.
+                // Its circle's holes are given with the circle.
                 K::Pitch { .. } => {}
-                // A centre annotation end follows the rename with the annotation.
+                // A centre annotation end is given with the annotation.
                 K::Centres { a, b, .. } => {
                     for end in [a, b] {
                         match end {
-                            CentreEnd::Point(p) => point(p, renames),
-                            CentreEnd::Edge(edge) => name(&mut edge.body, renames),
+                            CentreEnd::Point(p) => point(p, f),
+                            CentreEnd::Edge(e) => edge(e, f),
                             _ => {}
                         }
                     }
                 }
                 K::CentreAngle { a, b, .. } => {
-                    for line in [a, b] {
-                        if let AngleLine::Edge(edge) | AngleLine::Radius { hole: edge, .. } = line {
-                            name(&mut edge.body, renames);
+                    for l in [a, b] {
+                        if let AngleLine::Edge(e) | AngleLine::Radius { hole: e, .. } = l {
+                            edge(e, f);
                         }
                     }
                 }
-                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, renames),
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => {
+                    f(BodyReference { body, feature: None, path: None, names: Vec::new() });
+                }
             }
         }
         for b in self.balloons.iter_mut() {
-            name(&mut Arc::make_mut(b).edge.body, renames);
+            edge(&mut Arc::make_mut(b).edge, f);
         }
         for m in self.centre_marks.iter_mut() {
             let m = Arc::make_mut(m);
-            name(&mut m.edge.body, renames);
+            edge(&mut m.edge, f);
             if let Some(along) = &mut m.along {
-                name(&mut along.body, renames);
+                edge(along, f);
             }
         }
         for c in self.centre_circles.iter_mut() {
             for hole in &mut Arc::make_mut(c).holes {
-                name(&mut hole.body, renames);
+                edge(hole, f);
             }
         }
         for l in self.centre_lines.iter_mut() {
             match &mut Arc::make_mut(l).runs {
                 centre_line::LineEnds::Points { a, b } => {
-                    point(a, renames);
-                    point(b, renames);
+                    point(a, f);
+                    point(b, f);
                 }
                 centre_line::LineEnds::Between { a, b } => {
-                    name(&mut a.body, renames);
-                    name(&mut b.body, renames);
+                    edge(a, f);
+                    edge(b, f);
                 }
             }
         }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
-            anchor(&mut n.anchor, renames);
+            anchor(&mut n.anchor, f);
             for b in &mut n.branches {
                 match b {
-                    Branch::Edge(e) => name(&mut e.body, renames),
-                    Branch::Corner(p) => point(p, renames),
+                    Branch::Edge(e) => edge(e, f),
+                    Branch::Corner(p) => point(p, f),
                     Branch::Centre(_) => {}
                 }
             }
         }
         for s in self.placed_symbols.iter_mut() {
-            anchor(&mut Arc::make_mut(s).anchor, renames);
+            anchor(&mut Arc::make_mut(s).anchor, f);
         }
-        for f in self.feature_frames.iter_mut() {
-            controls(&mut Arc::make_mut(f).controls, renames);
+        for fr in self.feature_frames.iter_mut() {
+            controls(&mut Arc::make_mut(fr).controls, f);
         }
         for d in self.datum_features.iter_mut() {
-            controls(&mut Arc::make_mut(d).controls, renames);
+            controls(&mut Arc::make_mut(d).controls, f);
         }
         for w in self.weld_annotations.iter_mut() {
-            controls(&mut Arc::make_mut(w).controls, renames);
+            controls(&mut Arc::make_mut(w).controls, f);
         }
     }
+}
+
+/// One saved reference of a drawing to a body of the model ([`Drawing::each_reference_mut`]), to
+/// change in place.
+pub(crate) struct BodyReference<'a> {
+    /// The body's name.
+    pub body: &'a mut String,
+    /// The feature that made the body; `None` for a flat view's dimension, which names the body only.
+    pub feature: Option<&'a mut u64>,
+    /// The occurrences the body is placed through, from the top; `None` as for `feature`.
+    pub path: Option<&'a mut Vec<u64>>,
+    /// The persistent names of its faces or edges it names.
+    pub names: Vec<&'a mut String>,
 }
 
 /// `drawing` with the bodies of `renames` (name to new name) renamed in its model references, all
@@ -1900,6 +2043,40 @@ pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -
     let mut out = drawing.clone();
     out.rename_bodies(&map);
     (out != *drawing).then_some(out)
+}
+
+/// `drawing` with the parameters its sheet sketches use renamed by `rename`, which rewrites one
+/// expression, and how many expressions changed. `None` when none does.
+pub(crate) fn with_params_renamed(drawing: &Drawing, old: &str, new: &str, rename: &dyn Fn(&str) -> String) -> Result<Option<(Drawing, usize)>> {
+    let mut changed = Vec::new();
+    for (at, record) in drawing.sketches.iter().enumerate() {
+        if let Some((next, count)) = record.with_params_renamed(old, new, rename)? {
+            changed.push((at, next, count));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let mut out = drawing.clone();
+    let mut n = 0;
+    for (at, next, count) in changed {
+        if let Some(slot) = out.sketches.get_mut(at) {
+            *slot = Arc::new(next);
+            n += count;
+        }
+    }
+    Ok(Some((out, n)))
+}
+
+/// `drawing`, taken from another step of the design's history, with the parameters named as they
+/// are now: `renames` (name to new name), all at once.
+pub fn with_params_as_named(drawing: &Drawing, renames: &std::collections::BTreeMap<String, String>) -> Option<Drawing> {
+    let rename = |e: &str| crate::expr::rename_references(e, &|name| renames.get(name).map(String::as_str));
+    if renames.is_empty() {
+        return None;
+    }
+    // The names were taken by a rename that checked the lengths.
+    with_params_renamed(drawing, "", "", &rename).ok().flatten().map(|(drawing, _)| drawing)
 }
 
 #[cfg(test)]
