@@ -42,9 +42,8 @@ pub fn piece_reach(seg: &Seg2) -> f64 {
         Seg2::Line { a, b } => a.dist(*b),
         Seg2::Cubic { p0, p1, p2, p3 } => far(*p0, &[*p1, *p2, *p3]),
         Seg2::Conic { a, apex, b, w } if *w >= 0.0 => far(*a, &[*apex, *b]),
-        Seg2::Bezier { n, p } => far(p[0], p.get(..=usize::from(*n)).unwrap_or(p)),
-        // Its weights are positive, so it stays among them too.
-        Seg2::Rational { n, p, .. } => far(p[0], p.get(..=usize::from(*n)).unwrap_or(p)),
+        // A rational piece's weights are positive, so it stays among them too.
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => far(p[0], p.get(..=usize::from(*n)).unwrap_or(p)),
         Seg2::Arc { .. } | Seg2::Conic { .. } => f64::INFINITY,
     }
 }
