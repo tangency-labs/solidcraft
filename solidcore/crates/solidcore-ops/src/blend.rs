@@ -9272,18 +9272,21 @@ fn blend_routes(
         // round taken off and built again with the asked edges, as one blend
         // ([`with_earlier_round`]). Tried after every route above; where it does not build,
         // the refusal stands
-        Err(
-            refused @ (Error::NoRoom
-            | Error::TooLarge {
-                why: Some(RoomReason::RunsIntoMaterial),
-                face: Some(_),
-                ..
-            }),
-        ) if kind == Blend::Round
-            && in_turn == InTurn::No
-            && corners == Corners::Filled
-            && setbacks.is_empty()
-            && edge_turns.is_empty() =>
+        Err(refused)
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && (refused.is_no_room()
+                    || matches!(
+                        refused,
+                        Error::TooLarge {
+                            why: Some(RoomReason::RunsIntoMaterial),
+                            face: Some(_),
+                            ..
+                        }
+                    )) =>
         {
             let asked = Asked {
                 order,
