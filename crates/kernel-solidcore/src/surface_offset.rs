@@ -270,6 +270,25 @@ mod tests {
         }
     }
 
+    /// A cylinder's side turned all the way round but for a gap of 0.005 keeps its gap when it moves,
+    /// though that is narrower than the tolerance of 0.01: four edges, and `(5 ± 0.1) · T · 20` for the
+    /// turn T.
+    #[test]
+    fn a_side_open_by_a_hair_stays_open() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(5.0, 20.0) }];
+        let turn = std::f64::consts::TAU - 0.005 / 5.0;
+        let side = crate::surfaces::revolve_sheet(&plane, &[line], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, turn).unwrap();
+        let mut areas = [0.1, -0.1].map(|d| {
+            let out = offset_surface_with(&side, &[0], d, 0.01, OffsetCorners::Extended).unwrap().0;
+            assert_eq!((out.face_count(), edges(&out)), (1, 4), "{d}");
+            measure(&out).unwrap().area
+        });
+        areas.sort_by(f64::total_cmp);
+        assert!((areas[0] - 4.9 * turn * 20.0).abs() < 1e-4 && (areas[1] - 5.1 * turn * 20.0).abs() < 1e-4, "{areas:?}");
+    }
+
     /// A tube's bore moved by +1 goes into the bore (radius 17), by -1 into the wall (19); a box's bottom by +5 goes down.
     #[test]
     fn a_face_used_from_its_surfaces_back_moves_out_of_the_body() {
