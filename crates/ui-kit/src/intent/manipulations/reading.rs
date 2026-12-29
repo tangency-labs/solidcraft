@@ -6,14 +6,15 @@ use solidcraft_theme::{TabAccent, Tokens};
 use solidcraft_ui_intent::{InstanceEpoch, NodeKind, ValueType};
 
 pub(super) struct Reading<'a> {
-    pub size: Vec2,
+    pub compact_size: Vec2,
+    pub last_reveal: f32,
     id: Id,
     input: Id,
     name: String,
     number: &'a str,
     unit: &'a str,
     unit_width: f32,
-    compact: f32,
+    expanded_width: f32,
     number_width: f32,
 }
 
@@ -39,22 +40,28 @@ impl<'a> Reading<'a> {
         let unit_width = measure(unit).x;
         let number_width = digits.x.max(measure("000.00").x) + t.space_4;
         let fixed = unit_width + t.space_3 + 2.0 * t.space_6;
-        let compact = fixed + digits.x;
-        let size = vec2(fixed + number_width + measure(&name).x + t.space_6, digits.y + t.space_8);
-        Some(Self { size, id, input, name, number, unit, unit_width, compact, number_width })
+        let compact_size = vec2(fixed + digits.x, digits.y + t.space_8);
+        let expanded_width = fixed + number_width + measure(&name).x + t.space_6;
+        let last_reveal = ui.ctx().data(|d| d.get_temp::<f32>(id.with("expand"))).unwrap_or_default();
+        Some(Self { compact_size, last_reveal, id, input, name, number, unit, unit_width, expanded_width, number_width })
     }
 
-    pub fn show(self, ui: &mut Ui, bounds: Rect, editor: Option<&mut Editor>) -> Response {
+    pub fn show(self, ui: &mut Ui, compact: Rect, editor: Option<&mut Editor>) -> Response {
         let t = Tokens::get();
         let motion = self.id.with("expand");
-        let reveal =
-            |fraction: f32| Rect::from_min_max(bounds.right_top() - vec2(egui::lerp(self.compact..=bounds.width(), fraction), 0.0), bounds.max);
+        // Grow towards the left over the scene. Only the pane edge can
+        // displace the suffix, and only for the duration of the expansion.
+        let left = ui.clip_rect().left().max(compact.right() - self.expanded_width);
+        let reveal = |fraction: f32| {
+            let x = egui::lerp(compact.left()..=left, fraction);
+            let right = egui::lerp(compact.right()..=compact.right().max(left + self.expanded_width), fraction);
+            Rect::from_min_max(egui::pos2(x, compact.top()), egui::pos2(right, compact.bottom()))
+        };
         // Hit-test only the visible surface. Once revealed, the caption is
         // part of that surface too, so crossing onto it never closes it.
-        let last = ui.ctx().data(|d| d.get_temp::<f32>(motion)).unwrap_or_default();
         let editing = editor.is_some();
-        let hot = ui.rect_contains_pointer(reveal(last));
-        let amount = ui.ctx().animate_bool_with_time(motion, hot || editing, 0.1);
+        let hot = ui.rect_contains_pointer(reveal(self.last_reveal));
+        let amount = ui.ctx().animate_bool_with_time(motion, hot || editing, 0.05);
         ui.ctx().data_mut(|d| d.insert_temp(motion, amount));
         let rect = reveal(amount);
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
@@ -69,12 +76,12 @@ impl<'a> Reading<'a> {
                 egui::StrokeKind::Inside,
             );
         }
-        let end = bounds.right_center() - vec2(t.space_6, 0.);
+        let end = rect.right_center() - vec2(t.space_6, 0.);
         painter.text(end, Align2::RIGHT_CENTER, self.unit, font.clone(), t.text_dim);
         let right = end - vec2(self.unit_width + t.space_3, 0.);
         if amount > 0.0 {
             painter.text(
-                bounds.left_center() + vec2(t.space_6, 0.),
+                reveal(1.).left_center() + vec2(t.space_6, 0.),
                 Align2::LEFT_CENTER,
                 &self.name,
                 font.clone(),
@@ -82,7 +89,7 @@ impl<'a> Reading<'a> {
             );
         }
         if let Some(edit) = editor {
-            let area = Rect::from_center_size(right - vec2(self.number_width * 0.5, 0.), vec2(self.number_width, bounds.height() - t.space_4));
+            let area = Rect::from_center_size(right - vec2(self.number_width * 0.5, 0.), vec2(self.number_width, rect.height() - t.space_4));
             let mut child = ui.new_child(egui::UiBuilder::new().id_salt(self.id).max_rect(area));
             child.set_clip_rect(painter.clip_rect().intersect(area));
             if std::mem::take(&mut edit.focus_on_open) {

@@ -1059,27 +1059,33 @@ impl Overlay {
             let placement = slot.insert(previous.remove(&field.id).unwrap_or_default());
             let text = ui.painter().layout_no_wrap(label.text.into(), egui::FontId::proportional(t.font_body), t.text);
             let inline = self.inline.and_then(|id| reading::Reading::new(ui, instance, label, id));
-            let size = inline.as_ref().map_or_else(|| text.size() + pad * 2.0, |reading| reading.size);
+            let size = inline.as_ref().map_or_else(|| text.size() + pad * 2.0, |reading| reading.compact_size);
             let options = layout::readings(ui.clip_rect(), label, size, occupied, placement.side);
-            rows.push((label, text, options, inline));
+            rows.push((label, text, options, inline, None));
         }
         // Give constrained readings first choice. Keep the semantic order for
         // interaction and accessibility, independent of the order of placement.
         let mut order: Vec<_> = (0..rows.len()).collect();
         order.sort_by_key(|&i| rows[i].2.len());
-        let mut placed = vec![None; rows.len()];
         let fixed = occupied.len();
         for i in order {
-            let (label, _, options, _) = &rows[i];
+            let (label, _, options, _, placed) = &mut rows[i];
             if let Some(&(rect, side)) = options.iter().find(|(rect, _)| !occupied[fixed..].iter().any(|b| b.expand(t.space_2).intersects(*rect))) {
                 if let Some(placement) = self.placements.get_mut(&label.field.id) {
                     placement.side = Some(side);
                 }
                 occupied.push(rect);
-                placed[i] = Some(rect);
+                *placed = Some(rect);
             }
         }
-        for ((label, text, _, inline), rect) in rows.into_iter().zip(placed) {
+        // The layout reserves only compact values. Paint transient captions
+        // over their neighbours and give the focused input the last word.
+        if self.inline.is_some() {
+            rows.sort_by_key(|(label, _, _, reading, _)| {
+                (editor.as_ref().is_some_and(|e| e.matches(instance, label.field)), reading.as_ref().is_some_and(|r| r.last_reveal > 0.))
+            });
+        }
+        for (label, text, _, inline, rect) in rows {
             let field = label.field;
             let Some(rect) = rect else {
                 result.panel.push(field.id.clone());
@@ -1109,6 +1115,9 @@ impl Overlay {
                 semantics(&response, egui::accesskit::Role::Button, &name);
                 result.values.push((field.id.clone(), response));
             }
+        }
+        if self.inline.is_some() {
+            result.values.sort_by_key(|(id, _)| labels.iter().position(|label| label.field.id == *id));
         }
         result
     }

@@ -1389,16 +1389,22 @@ fn viewport_manipulation_inline_reading_expands_away_from_its_value() {
     let mut overlay = Overlay::inline(egui::Id::unique("height"));
     let mut bounds = Rect::NOTHING;
     let mut idle = Rect::NOTHING;
-    for frame in 0..15 {
+    for frame in 0..6 {
         let events = if frame == 0 { Vec::new() } else { vec![Event::PointerMoved(idle.center())] };
         let input = egui::RawInput { screen_rect: Some(pane), focused: true, time: Some(frame as f64 / 60.), events, ..Default::default() };
         raw_frame(&ctx, input, |ui| {
-            let response = overlay.show(ui, &module.instance, None, std::slice::from_ref(&label), None);
+            let mut layout = manipulations::LabelLayout::new(pane, 2.);
+            if frame > 0 {
+                // Leave just the idle footprint free. Hover can cover the
+                // neighbouring annotation without changing the chosen side.
+                layout.reserve(Rect::from_min_max(pane.min, pos2(idle.left() - 4., pane.bottom())));
+            }
+            let response = overlay.show_with_layout(ui, &module.instance, None, std::slice::from_ref(&label), None, &mut layout);
             bounds = response.values[0].1.rect;
             if frame == 0 {
                 idle = bounds;
             }
-            assert_eq!(bounds.right_center(), idle.right_center());
+            assert!(bounds.right_center().distance(idle.right_center()) < 0.01);
             assert!(bounds.width() >= idle.width());
         });
     }
