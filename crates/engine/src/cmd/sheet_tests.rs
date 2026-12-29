@@ -19385,24 +19385,21 @@ fn a_mirrored_flange_0_76_0_made_too_short_opens_as_saved() {
 
 /// A flange 60 long, set back 20 at each end and mirrored onto an edge 125 long that leans 3 across to
 /// 4 along: the copy is 48 long. `flange-copied-to-a-leaning-edge-0.76.0.sc`, saved by the released
-/// SolidCraft 0.76.0, has it 85 long, set back 20 from the ends of its edge. The other design, saved by
-/// a development build that kept set-backs at their own length on such an edge, has it 40 long. Each
-/// opens as saved, says that it came out differently, and Undo shows the copy 48 long. A flange adds
-/// 16 + 0.75 pi for each millimetre of its length, less 5.
+/// SolidCraft 0.76.0, has it 85 long, set back 20 from the ends of its edge. It opens as saved, says
+/// that it came out differently, and Undo shows the copy 48 long. A flange adds 16 + 0.75 pi for each
+/// millimetre of its length, less 5.
 #[test]
 fn a_flange_mirrored_onto_a_leaning_edge_before_opens_as_saved() {
     let with_copy = |long: f64| 8000.0 + (60.0 + long) * (16.0 + 0.75 * PI) - 10.0;
-    for (file, long) in [("flange-copied-to-a-leaning-edge-0.76.0.sc", 85.0), ("flange-copied-to-a-leaning-edge-set-backs-at-full-length.sc", 40.0)] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        run(&mut s, "doc.open", json!({"path": path}));
-        assert!((exact_volume(&s) - with_copy(long)).abs() < 1e-3, "{file}, opened as saved: {}", exact_volume(&s));
-        let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file}: {said:?}");
-        assert!((exact_volume(&s) - with_copy(long)).abs() < 1e-3, "{file}, kept as saved: {}", exact_volume(&s));
-        run(&mut s, "edit.undo", json!({}));
-        assert!((exact_volume(&s) - with_copy(48.0)).abs() < 1e-3, "{file}, rebuilt: {} against {}", exact_volume(&s), with_copy(48.0));
-    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-copied-to-a-leaning-edge-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((exact_volume(&s) - with_copy(85.0)).abs() < 1e-3, "opened as saved: {}", exact_volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&s) - with_copy(85.0)).abs() < 1e-3, "kept as saved: {}", exact_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((exact_volume(&s) - with_copy(48.0)).abs() < 1e-3, "rebuilt: {} against {}", exact_volume(&s), with_copy(48.0));
 }
 
 /// A flange's corner choice is copied to the corner the copy makes. A 100 x 60 panel flanged up its

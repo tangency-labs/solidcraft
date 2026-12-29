@@ -5795,10 +5795,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && copies_kind(doc, features, |kind| matches!(kind, FeatureKind::SheetFlange { .. }))
     {
         // Saved copies of an edge flange whose set-backs counted from the ends of the edge the copy
-        // lands on, however much shorter or longer than the copied one, or were kept at their own
-        // length on an edge that leans (#43327), rebuild once, so a design that comes out
-        // differently says so.
-        "copied-flange-ends-along-the-edge-43327".hash(&mut h);
+        // lands on, however much shorter or longer than the copied one (#43327), rebuild once, so a
+        // design that comes out differently says so.
+        "copied-flange-ends-43327".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
         // Saved Offset Faces predating the note on a thread flank moved approximately rebuild once.
@@ -7721,6 +7720,9 @@ fn chain_fingerprint(
     // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
     // the floor (#6307), which no result number covers: a saved one rebuilds once.
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
+    // A copy of an edge flange onto an edge that leans against the copied one shortens the set-backs
+    // and segments with the flange (#43327), which no result number covers: a saved one rebuilds once.
+    let fp = if !rolled_back && !f.suppressed && copy_replays_flange(doc, f) { fp ^ copy_flange_ends_salt() } else { fp };
     // A Move with Copy of a body with threads gives the copy its threads (#41594), which no result
     // number covers: a saved one rebuilds once. One in a model without threads keeps its key.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| move_copies_threads(f, st)) { fp ^ move_copy_threads_salt() } else { fp };
@@ -7774,6 +7776,20 @@ fn move_copies_threads(f: &Feature, st: &ModelState) -> bool {
 fn move_copy_threads_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "move-copy-threads-41594".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Pattern or Mirror that copies an edge flange, directly or through another one.
+fn copy_replays_flange(doc: &Document, f: &Feature) -> bool {
+    let (FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) = &f.kind else { return false };
+    copies_kind(doc, features, |kind| matches!(kind, FeatureKind::SheetFlange { .. }))
+}
+
+/// The salt a Pattern or Mirror of an edge flange adds to its fingerprint (a saved model's old
+/// fingerprint is the new one XOR this; a test in this crate reads it).
+fn copy_flange_ends_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "copied-flange-ends-along-the-edge-43327".hash(&mut h);
     h.finish()
 }
 
