@@ -1088,10 +1088,11 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     // view: the first pick's, or the view of the edge picked, where it places nothing. Over another
     // view it places the dimension, as anywhere else.
     let waiting = clicked
-        && drawing_scene::view_waiting_at(&mut app.session, sheet, point, band)
-            .ok()
-            .flatten()
-            .is_some_and(|view| draft.as_ref().is_none_or(|draft| draft.view == view));
+        && drawing_scene::view_waiting_at(&mut app.session, sheet, point, band).ok().flatten().is_some_and(|view| match &draft {
+            Some(draft) => draft.view == view,
+            // A centre annotation of a drawn view over the one waited for is there to pick.
+            None => centre_at(app, sheet, point, band, None).is_none_or(|centre| centre.view == view),
+        });
     if waiting {
         app.set_status(tr!("ui.drawing_tool_view_waiting"), false);
     } else if clicked {
