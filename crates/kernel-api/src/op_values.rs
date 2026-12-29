@@ -1322,8 +1322,10 @@ impl PatchSpec {
     }
 }
 
+pub use solidcore_nurbs::loop_bulge::PastLoop;
+
 /// What a general fill achieved (all zero for a planar or height-field patch, which meet their
-/// edges within `face_tolerance` and ask nothing else).
+/// edges within `face_tolerance` and ask nothing else, but for `past`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PatchReport {
     /// Whether the general fill made the face.
@@ -1344,6 +1346,9 @@ pub struct PatchReport {
     pub jumps: [f64; solidcore_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
     /// The farthest point from the surface.
     pub point_gap: f64,
+    /// How far a patch that only has to meet its edges (G0, no points) leaves the heights of its
+    /// loop, where that is worth telling and more than its crown asks for.
+    pub past: Option<PastLoop>,
 }
 
 /// Where a curve of a boundary surface comes from, `B` the kernel's body.
@@ -2072,6 +2077,16 @@ pub enum SweepToPlane {
     OutOfReach,
     /// The axis direction is zero or not finite.
     Invalid,
+}
+
+/// Result of `mutual_trim_extending_first`: either both surfaces met (with `extended_second`
+/// recording the gap closed in mm when the second surface was extended within its gap cap, and
+/// `further` what came of the first one's further sides), or the second surface stopped short of
+/// the first by `gap` mm.
+#[derive(Clone, Debug)]
+pub enum SecondTrim<B> {
+    Trimmed { a: B, b: B, further: Vec<crate::FurtherSide>, extended_second: Option<f64> },
+    Short { gap: f64 },
 }
 
 #[cfg(test)]

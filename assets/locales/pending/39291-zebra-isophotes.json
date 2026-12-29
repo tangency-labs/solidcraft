@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.details_zebra_isophotes": "Isophotes",
+    "ui.details_zebra_isophotes_caption": "Each stripe joins points at the same angle to the light. The stripes stay in place when you turn the view.",
+    "ui.details_zebra_light": "Light",
+    "ui.details_zebra_pattern": "Pattern",
+    "ui.details_zebra_reflection": "Reflection",
+    "ui.viewport_status_isophotes": "Isophotes · {count} stripes"
+  },
+  "ar": {
+    "ui.details_zebra_isophotes": "خطوط تساوي الإضاءة",
+    "ui.details_zebra_isophotes_caption": "يصل كل شريط بين نقاط لها الزاوية نفسها مع الضوء. تبقى الأشرطة في مكانها عند تدوير العرض.",
+    "ui.details_zebra_light": "الضوء",
+    "ui.details_zebra_pattern": "النمط",
+    "ui.details_zebra_reflection": "انعكاس",
+    "ui.viewport_status_isophotes": "خطوط تساوي الإضاءة · {count} شريط"
+  },
+  "de": {
+    "ui.details_zebra_isophotes": "Isophoten",
+    "ui.details_zebra_isophotes_caption": "Jeder Streifen verbindet Punkte mit demselben Winkel zum Licht. Die Streifen bleiben an ihrer Stelle, wenn Sie die Ansicht drehen.",
+    "ui.details_zebra_light": "Licht",
+    "ui.details_zebra_pattern": "Muster",
+    "ui.details_zebra_reflection": "Spiegelung",
+    "ui.viewport_status_isophotes": "Isophoten · {count} Streifen"
+  },
+  "he": {
+    "ui.details_zebra_isophotes": "קווי תאורה שווה",
+    "ui.details_zebra_isophotes_caption": "כל פס מחבר נקודות באותה זווית אל האור. הפסים נשארים במקומם כשמסובבים את התצוגה.",
+    "ui.details_zebra_light": "אור",
+    "ui.details_zebra_pattern": "תבנית",
+    "ui.details_zebra_reflection": "השתקפות",
+    "ui.viewport_status_isophotes": "קווי תאורה שווה · {count} פסים"
+  },
+  "ja": {
+    "ui.details_zebra_isophotes": "等照度線",
+    "ui.details_zebra_isophotes_caption": "各縞は、光に対して同じ角度の点を結びます。ビューを回転しても縞の位置は変わりません。",
+    "ui.details_zebra_light": "光",
+    "ui.details_zebra_pattern": "種類",
+    "ui.details_zebra_reflection": "反射",
+    "ui.viewport_status_isophotes": "等照度線 · 縞 {count} 本"
+  },
+  "ko": {
+    "ui.details_zebra_isophotes": "등조도선",
+    "ui.details_zebra_isophotes_caption": "각 줄무늬는 빛에 대한 각도가 같은 점을 잇습니다. 뷰를 돌려도 줄무늬는 제자리에 있습니다.",
+    "ui.details_zebra_light": "빛",
+    "ui.details_zebra_pattern": "유형",
+    "ui.details_zebra_reflection": "반사",
+    "ui.viewport_status_isophotes": "등조도선 · 줄무늬 {count}개"
+  },
+  "vi": {
+    "ui.details_zebra_isophotes": "Đường đẳng sáng",
+    "ui.details_zebra_isophotes_caption": "Mỗi sọc nối các điểm có cùng góc với ánh sáng. Các sọc giữ nguyên vị trí khi bạn xoay khung nhìn.",
+    "ui.details_zebra_light": "Ánh sáng",
+    "ui.details_zebra_pattern": "Kiểu",
+    "ui.details_zebra_reflection": "Phản chiếu",
+    "ui.viewport_status_isophotes": "Đường đẳng sáng · {count} sọc"
+  },
+  "zh": {
+    "ui.details_zebra_isophotes": "等照度线",
+    "ui.details_zebra_isophotes_caption": "每条条纹连接与光线夹角相同的点。旋转视图时，条纹位置不变。",
+    "ui.details_zebra_light": "光线",
+    "ui.details_zebra_pattern": "类型",
+    "ui.details_zebra_reflection": "反射",
+    "ui.viewport_status_isophotes": "等照度线 · {count} 条条纹"
+  }
+}

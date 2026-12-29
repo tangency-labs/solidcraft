@@ -105,6 +105,8 @@ pub struct Pt {
     /// Turned over where it sits (the command's `flip`): for a screw that a pick seats upside
     /// down, as one on the outer edge of a counterbore's floor does.
     pub flip: bool,
+    /// How far the part is moved out of the face along each hole picked, negative into it: a length or an expression.
+    pub offset: String,
     /// The part's thread is cut into its body, not cosmetic.
     pub modeled: bool,
     /// The gallery picked the family (`crate::parts_gallery`): its Type and Unit system lists
@@ -136,6 +138,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         name: String::new(),
         lib: None,
         flip: false,
+        offset: "0 mm".into(),
         modeled: false,
         from_gallery: false,
         hole: None,
@@ -217,6 +220,11 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Resul
     // Flipped, the part turns over where it sits: in each hole picked, or at the origin.
     if k.flip {
         p["flip"] = json!(true);
+    }
+    // Along the hole, so only where there is one. Nothing typed, or a plain zero, leaves the part on its face.
+    let offset = k.offset.trim();
+    if p.get("picks").is_some() && !offset.is_empty() && offset.trim_end_matches(char::is_alphabetic).trim_end() != "0" {
+        p["offset"] = json!(offset);
     }
     if !k.name.trim().is_empty() {
         p["name"] = json!(k.name.trim());
@@ -453,6 +461,10 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     }
     fields.extend(thread_fields(f, &mut k.modeled));
     fields.push(Field::toggle("pt_flip", "Flip", &mut k.flip).target("sketch_palette:toggle:pt_flip"));
+    // Along each hole picked: before one is, there is nothing to move along.
+    if inputs.first().is_some_and(|i| !i.items.is_empty()) {
+        fields.push(Field::expr("pt_offset", "Offset", &mut k.offset, "").with_help(tr!("parts.offset_help")));
+    }
     fields.push(Field::text("name", "Name", &mut k.name, tr!("parts.automatic_name")));
     fields.push(
         Field::accessory(
@@ -816,6 +828,7 @@ mod tests {
             name: String::new(),
             lib: None,
             flip: false,
+            offset: "0 mm".into(),
             modeled: false,
             from_gallery: true,
             hole: None,
@@ -843,6 +856,7 @@ mod tests {
             name: String::new(),
             lib: None,
             flip: false,
+            offset: "0 mm".into(),
             modeled: false,
             from_gallery: false,
             hole: None,
@@ -874,6 +888,7 @@ mod tests {
             name: "Front bearing".into(),
             lib: None,
             flip: false,
+            offset: "0 mm".into(),
             modeled: false,
             from_gallery: false,
             hole: None,
@@ -886,6 +901,33 @@ mod tests {
         assert_eq!(p["name"], "Front bearing");
         assert!(p.get("length").is_none());
         assert!(insert_params(&[], &k, &[], 1.0).is_err());
+    }
+
+    /// #31199: the offset goes with the holes picked, as it was typed, so an expression stays one. A plain zero is not
+    /// sent, and neither is an offset without a hole.
+    #[test]
+    fn an_offset_is_inserted_with_the_holes_picked() {
+        let l = lib();
+        let hole = [Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) }];
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let Some((Kind::Part(mut k), inputs)) = start(&app, "parts.fastener") else { panic!("Insert Fastener opens") };
+        app.parts_pick = None;
+        for (typed, sent) in [("0 mm", None), ("", None), (" -2.5 mm ", Some("-2.5 mm")), ("gap - 8 mm", Some("gap - 8 mm"))] {
+            k.offset = typed.into();
+            assert_eq!(insert_params(&l, &k, &hole, 1.0).unwrap().get("offset"), sent.map(|t| json!(t)).as_ref(), "{typed:?}");
+            assert!(insert_params(&l, &k, &[], 1.0).unwrap().get("offset").is_none(), "{typed:?} with no hole");
+        }
+
+        // A bare number is in the design's unit, as in every other length field; a zero of any unit is none.
+        app.session.execute("document.units", &json!({"units": "in"})).unwrap();
+        for (typed, mm) in [("1", Some(25.4)), ("-0.5", Some(-12.7)), ("2 mm", Some(2.0)), ("0", None), ("0 cm", None), ("", None)] {
+            k.offset = typed.into();
+            let d = crate::dialogs::Dialog::new(Kind::Part(k.clone()), vec![SelInput { items: hole.to_vec(), ..inputs[0].clone() }]);
+            let (_, params) = crate::dialogs::apply_commands(&app, &d).unwrap().remove(0);
+            let sent = params["offset"].as_str().map(|t| app.session.doc.eval(t, solidcraft_engine::doc::expr::Kind::Length).unwrap());
+            assert_eq!(sent.is_some(), mm.is_some(), "{typed:?}: {params}");
+            assert!(sent.zip(mm).is_none_or(|(a, b)| (a - b).abs() < 1e-9), "{typed:?}: {sent:?}, not {mm:?}");
+        }
     }
 
     /// #33242: the Length list ends with an entry for a typed length. A bare number is in the
@@ -904,6 +946,7 @@ mod tests {
             name: String::new(),
             lib: None,
             flip: false,
+            offset: "0 mm".into(),
             modeled: false,
             from_gallery: false,
             hole: None,
@@ -944,6 +987,7 @@ mod tests {
             name: String::new(),
             lib: None,
             flip: true,
+            offset: "0 mm".into(),
             modeled: false,
             from_gallery: false,
             hole: None,
@@ -1009,6 +1053,7 @@ mod tests {
             name: String::new(),
             lib: None,
             flip: false,
+            offset: "0 mm".into(),
             modeled: true,
             from_gallery: false,
             hole: None,

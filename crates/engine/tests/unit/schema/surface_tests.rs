@@ -1168,8 +1168,9 @@ mod stays_surface {
 
     /// Match rebuilds the top (z = 20, x and y from 0 to 20) of a closed surface body `stays_surface`
     /// kept, its side x = 20 moved to the edge x = 25 of a sheet in the same plane: the flat 25 x 20
-    /// = 500 mm². It keeps that face alone, and says that the other five are gone. The solid the same
-    /// surfaces make is refused.
+    /// = 500 mm². The other five faces stay (#36287): the bottom and four walls of 20 x 20, 2500 mm² in
+    /// all. The top has left the wall x = 20, which the reply says. Four edges are open: that wall's
+    /// top edge, and the top's three round its last 5 mm. The solid the same surfaces make is refused.
     #[test]
     fn a_stitch_kept_a_surface_is_matched_as_one() {
         for stays_surface in [true, false] {
@@ -1186,10 +1187,11 @@ mod stays_surface {
                 continue;
             }
             let reply = run(&mut s, "surface.match", to_next);
-            assert!(reply["warning"].as_str().is_some_and(|w| w.contains("loses its other faces (5)")), "{reply}");
-            assert!((area(&s, "W") - 500.0).abs() < 500.0 * 1e-6, "{}", area(&s, "W"));
+            let apart = "no longer joined to a face next to it all along the edge they shared: that face stays in the body";
+            assert!(reply["warning"].as_str().is_some_and(|w| w.contains(apart) && !w.contains("crosses")), "{reply}");
+            assert!((area(&s, "W") - 2500.0).abs() < 2500.0 * 1e-6, "{}", area(&s, "W"));
             let b = s.world_state().unwrap().body("W").unwrap().clone();
-            assert_eq!((b.is_surface(), b.is_closed_sheet(), b.body.face_count()), (true, false, 1));
+            assert_eq!((b.is_surface(), b.is_closed_sheet(), b.body.face_count(), b.body.open_edge_count().unwrap()), (true, false, 6, 4));
         }
     }
 

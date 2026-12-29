@@ -1973,6 +1973,70 @@ pub(super) fn meet(p: Vec3, r: f64, q: Vec3, s: f64) -> [Vec3; 2] {
     [m + n, m - n]
 }
 
+/// Three equal wheels (their pins `r` from the axles, at 90°) with axles along X, on one coupling
+/// rod: driven at an end wheel, they pass the pose with the rod and the axles in one line, where
+/// each could turn a little on its own (#40913). Every wheel ends turned as far as the driven one.
+#[test]
+fn wheels_on_one_rod_turn_together_through_their_dead_points() {
+    for (axles, r) in [([0.0, 50.0, 100.0], 20.0), ([0.0, 60.0, 120.0], 20.0), ([0.0, 30.0, 100.0], 25.0)] {
+        let mut s = Session::default();
+        part(&mut s, "Ground", [0.0, 0.0, -5.0]);
+        part(&mut s, "Rod", [0.0, r, -5.0]);
+        let g = occ(&s, "Ground");
+        run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+        for (k, x) in axles.into_iter().enumerate() {
+            let wheel = format!("Wheel{k}");
+            part(&mut s, &wheel, [x, 0.0, -5.0]);
+            pin(&mut s, "revolute", &format!("Axle{k}"), "Ground", &wheel, Vec3::new(x, 0.0, 0.0), Vec3::Z);
+            pin(&mut s, "revolute", &format!("Pin{k}"), &wheel, "Rod", Vec3::new(x, r, 0.0), Vec3::Z);
+        }
+        // Past a dead point, on from the pose beside it, back through both, on and into one.
+        for v in [180.0f64, 0.0, 89.99, 180.0, -180.0, 90.0, 90.1, 0.0, 360.0, 270.0, 280.0] {
+            let out = run(&mut s, "joint.drive", json!({"joint": "Axle0", "value": v}));
+            assert!(out["stopped_by_loop"].is_null() && out["conflicts"].as_array().map(Vec::len) == Some(0), "{axles:?} to {v}°: {out}");
+            // In the dead point itself the loops hold a wheel only to about a tenth of a degree.
+            let near_dead = (v.rem_euclid(180.0) - 90.0).abs() < 1.0;
+            let off = if near_dead { 0.2f64.to_radians() * r } else { 1e-4 };
+            let th = (90.0 + v).to_radians();
+            for (k, x) in axles.into_iter().enumerate() {
+                let want = Vec3::new(x + r * th.det_cos(), r * th.det_sin(), 0.0);
+                let got = place(&s, &format!("Wheel{k}"), Vec3::new(x, r, 0.0));
+                assert!(got.dist(want) < off, "{axles:?} to {v}°: wheel {k} at {got:?}, wants {want:?}");
+            }
+        }
+    }
+}
+
+/// A four-bar whose rocker has two swings with a gap of 11° between them, where crank and coupler
+/// together (84.9) are a little short of ground and rocker in line (85). Driving the rocker stops
+/// at the gap's near side, although the loop closes again on its far side.
+#[test]
+fn a_rocker_does_not_jump_a_gap_the_loop_cannot_close_in() {
+    let mut s = Session::default();
+    let (o2, o4) = (Vec3::ZERO, Vec3::new(45.0, 0.0, 0.0));
+    let start = 30.0f64;
+    let q0 = o4 + Vec3::new(40.0 * start.to_radians().det_cos(), 40.0 * start.to_radians().det_sin(), 0.0);
+    let [p0, _] = meet(o2, 20.0, q0, 64.9);
+    for (name, c) in [("Ground", o2), ("Crank", p0), ("Coupler", (p0 + q0) * 0.5), ("Rocker", q0)] {
+        part(&mut s, name, [c.x, c.y, -5.0]);
+    }
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    pin(&mut s, "revolute", "Crank", "Ground", "Crank", o2, Vec3::Z);
+    pin(&mut s, "revolute", "Crank pin", "Crank", "Coupler", p0, Vec3::Z);
+    pin(&mut s, "revolute", "Rocker pin", "Coupler", "Rocker", q0, Vec3::Z);
+    pin(&mut s, "revolute", "Rocker", "Ground", "Rocker", o4, Vec3::Z);
+    // |Q|² = 45² + 40² + 2·45·40·cos φ = 84.9².
+    let limit = ((84.9f64 * 84.9 - 3625.0) / 3600.0).det_acos().to_degrees();
+    for v in [-start - 1.0, -start - 7.0, -start - 20.0] {
+        let r = run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": v}));
+        assert!(r["stopped_by_loop"].is_object(), "{v}: {r}");
+        let at = start + r["values"][0]["value"].as_f64().unwrap_or(f64::NAN);
+        // The loop closes to about 1e-5 mm, which here is a few ten-thousandths of a degree.
+        assert!(at >= limit - 1e-3 && at < limit + 5.0, "stopped at {at}°, the gap starts at {limit}°");
+    }
+}
+
 /// A crank-rocker four-bar about +Z: ground pivots O2 = (0, 0) and O4 = (45, 0), crank 20,
 /// coupler 50, rocker 40, assembled with the crank at 90°. Returns the crank pin P0 and the
 /// rocker pin Q0 (the upper, open assembly).
@@ -5356,6 +5420,94 @@ fn a_pick_inside_a_sub_assembly_names_the_occurrence_and_path_that_take_it() {
     assert!(!aligned.contains("pass `occurrence:"), "persistent alignment on nested path stays refused without unreachable hint: {aligned}");
     assert_eq!(s.doc, before);
     let r = run(&mut s, "joint.create", joint(json!({"occurrence": bar, "path": [frame, bar], "circle": [104, 0, 20]})));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
+/// When a mating part with a smaller occurrence id touches a nested hole's rim (or lies closer to
+/// its bore center in air than the bore wall), global `placement_at` picks the mating part rather
+/// than the nested part inside `Sub`. `nested_pick_hint` must fall back to placements strictly
+/// inside `Sub` so `joint.as_built` still names the nested `occurrence` and `path` without mutating
+/// the document.
+#[test]
+fn as_built_nested_pick_hint_ignores_closer_mating_part_outside_subassembly() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mate", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "MateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "Sub"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.2, "height": 14, "base": [10, 10, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mate, sub, part) = (occ(&s, "Mate"), occ(&s, "Sub"), occ(&s, "Part"));
+    assert!(mate < sub && sub < part, "expected mate ({mate}) < sub ({sub}) < part ({part})");
+    run(&mut s, "occurrence.ground", json!({"occurrence": mate, "grounded": true}));
+    let before = s.doc.clone();
+    // Both the rim point (distance tie broken by mate < [sub, part]) and the bore center in air
+    // (mate's face at z = 10 is closer than the bore wall 4.2 mm away) resolve to `mate` globally.
+    for pick in [[14.2, 10.0, 10.0], [10.0, 10.0, 10.0]] {
+        let error = s
+            .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": sub, "at": {"occurrence": sub, "circle": pick}}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("is on occurrence {part} (")), "pick {pick:?}: {error}");
+        assert!(error.contains(&format!("inside occurrence {sub}")), "pick {pick:?}: {error}");
+        assert!(error.contains(&format!("pass `occurrence: {part}, path: [{sub}, {part}]`")), "pick {pick:?}: {error}");
+        assert_eq!(s.doc, before);
+    }
+    let r = run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "rigid", "a": mate, "b": sub, "at": {"occurrence": part, "path": [sub, part], "circle": [14.2, 10, 10]}}),
+    );
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
+/// Multi-level nesting reports the full path strictly inside the requested occurrence, while
+/// existing behavior is preserved when the cylindrical face belongs to `given` itself or when no
+/// cylindrical face exists inside `given`.
+#[test]
+fn as_built_nested_pick_hint_handles_multi_level_and_preserves_direct_and_missing_cases() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Mate", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "body_name": "MateBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Outer", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "Mid", "parent": "Outer"}));
+    run(&mut s, "component.create", json!({"name": "Leaf", "parent": "Mid"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.2, "height": 14, "base": [10, 10, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PlainSub", "parent": "root"}));
+    run(&mut s, "component.create", json!({"name": "PlainChild", "parent": "PlainSub"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [100, 0, 0], "body_name": "PlainBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "OwnCyl", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [200, 0, 0], "axis": [0, 0, 1], "body_name": "OwnRod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mate, outer, mid, leaf) = (occ(&s, "Mate"), occ(&s, "Outer"), occ(&s, "Mid"), occ(&s, "Leaf"));
+    let (plain_sub, own_cyl) = (occ(&s, "PlainSub"), occ(&s, "OwnCyl"));
+    assert!(mate < outer && outer < mid && mid < leaf);
+    run(&mut s, "occurrence.ground", json!({"occurrence": mate, "grounded": true}));
+    let before = s.doc.clone();
+    let error = s
+        .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": outer, "at": {"occurrence": outer, "circle": [14.2, 10, 10]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&format!("pass `occurrence: {leaf}, path: [{outer}, {mid}, {leaf}]`")), "{error}");
+    assert_eq!(s.doc, before);
+    // No cylindrical face exists inside `PlainSub` (nor on `PlainSub` itself).
+    let missing = s
+        .execute("joint.as_built", &json!({"type": "rigid", "a": mate, "b": plain_sub, "at": {"occurrence": plain_sub, "circle": [110, 10, 10]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("no cylindrical face there"), "{missing}");
+    assert!(!missing.contains("pass `occurrence:"), "{missing}");
+    assert_eq!(s.doc, before);
+    // A cylindrical face truly on `given` itself keeps working directly.
+    let r = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": mate, "b": own_cyl, "at": {"occurrence": own_cyl, "circle": [204, 0, 10]}}));
     assert_eq!(r["errors"], json!([]), "{r}");
     assert_eq!(s.doc.assembly.joints.len(), 1);
 }

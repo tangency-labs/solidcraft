@@ -937,24 +937,13 @@ pub fn face_tool(
         if c.reach.iter().all(Option::is_none) {
             return Ok(Ok(Reached::AsItIs));
         }
-        let record = |k: &Kernel, s: &Surface| -> solidcore::Result<Result<Tool>> {
-            let dom = s.natural_uv_domain_with_nurb(k)?;
-            let rf = solidcore::surface::face_surface::record_face(k, s, &dom)?;
-            Ok(match solidcore_convert::record_surface(rf.surface) {
-                Ok(surface) => Ok(Tool {
-                    surface,
-                    domain: rf.domain,
-                }),
-                Err(_) => Err(Error::Argument),
-            })
-        };
-        let whole = match record(k, &c.surface)? {
+        let whole = match tool_on(k, &c.surface)? {
             Ok(t) => t,
             Err(e) => return Ok(Err(e)),
         };
         let mut pieces = vec![tool.clone()];
         for p in &c.pieces {
-            match record(k, p)? {
+            match tool_on(k, p)? {
                 Ok(t) => pieces.push(t),
                 Err(e) => return Ok(Err(e)),
             }
@@ -965,6 +954,46 @@ pub fn face_tool(
             reach: c.reach,
             source: c.source,
         }))))
+    })?
+}
+
+/// `surface` over its own box as a tool; [`Error::Argument`] where a record can't carry it.
+fn tool_on(k: &Kernel, surface: &Surface) -> solidcore::Result<Result<Tool>> {
+    let dom = surface.natural_uv_domain_with_nurb(k)?;
+    let rf = solidcore::surface::face_surface::record_face(k, surface, &dom)?;
+    Ok(match solidcore_convert::record_surface(rf.surface) {
+        Ok(surface) => Ok(Tool {
+            surface,
+            domain: rf.domain,
+        }),
+        Err(_) => Err(Error::Argument),
+    })
+}
+
+/// `tool` put onto the solid `target` where it lies a hair off it: each side of its box that runs
+/// along the solid's edges put on them, and the tool kept behind the planes of the solid that such
+/// a side lies in and it passes by a hair ([`solidcore::query::tool_fit::onto_solid`]). Nothing
+/// moves farther than `within` at each step. For a tool that was fitted to the solid's own edges,
+/// so it is off them by its fit's error, more than a cut takes for touching. `None` where nothing
+/// of the tool moves, and for a tool the kernel does not hold as a polynomial spline over its
+/// whole box, or that covers only a part of that box. `target` is unchanged.
+///
+/// # Errors
+/// [`Error::Argument`] for a `within` that is negative or not finite; the kernel's errors.
+pub fn fitted_tool(tool: &Tool, target: &Body, within: f64) -> Result<Option<Tool>> {
+    use solidcore::query::tool_fit::onto_solid;
+    if !(within.is_finite() && within >= 0.0) {
+        return Err(Error::Argument);
+    }
+    if !matches!(tool.surface, RecordSurface::Spline { .. }) {
+        return Ok(None);
+    }
+    run_on("fitted_tool", &[("brep", target)], |k| {
+        let m = made(k, tool)?;
+        match onto_solid(k, &m.surface, &m.domain, &target.lock(), within)? {
+            Some(surface) => Ok(tool_on(k, &surface)?.map(Some)),
+            None => Ok(Ok(None)),
+        }
     })?
 }
 

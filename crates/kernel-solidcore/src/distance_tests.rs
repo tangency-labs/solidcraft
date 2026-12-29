@@ -2,6 +2,8 @@
 //! rod, on a plate, in a bore. The gap is far smaller than the radius, so moving the points in
 //! turn onto the faces hardly turns them towards the line the bodies face each other along.
 
+use cad_geom::det::DetMath;
+
 use super::*;
 use crate::{box_solid, cylinder, display_tolerance, sphere, torus};
 
@@ -83,6 +85,90 @@ fn a_tilted_rod_is_as_far_as_its_lower_rim() {
         // The rim's lowest point is the base centre less the radius along the tilted normal.
         let rod = cylinder(v(15.0, 20.0, 25.0 + gap + 5.0 * axis.x), axis, 5.0, 30.0).unwrap();
         assert_apart(&plate, &rod, gap, &format!("a tilted rod {gap} above a plate"));
+    }
+}
+
+/// A cone, or a part of one, from `base` along `axis`: radius `r0` there and `r1` at `height`.
+fn cone(base: Vec3, axis: Vec3, [r0, r1]: [f64; 2], height: f64) -> Body {
+    let mut side = vec![[0.0, 0.0], [r0, 0.0], [r1, height], [0.0, height]];
+    side.dedup();
+    let mut made = crate::revolve_about_axis(base, axis * -1.0, &side);
+    assert_eq!(made.len(), 1);
+    made.remove(0)
+}
+
+/// A rod whose lower rim, of radius 6, stands in a 45° cone wall of radius z at height z, leaning in
+/// it. The rim's nearest point is `gap` from the wall along the wall's normal there. At that point
+/// the rim runs along the wall, turned up it by `lean` from level, and bends in more than the wall's
+/// level circle does: it comes no nearer. So the least is `gap`, in whichever direction, also with
+/// the whole turned in space.
+#[test]
+fn a_rod_leaning_in_a_countersink_is_as_far_as_its_rim() {
+    let half = 0.5f64.sqrt();
+    for (axis, side) in axes() {
+        let across = axis.cross(side);
+        // Of the countersink's own directions, in space.
+        let place = |p: Vec3| side * p.x + across * p.y + axis * p.z;
+        let block = cylinder(axis, axis, 20.0, 9.0).unwrap();
+        let sunk = crate::boolean(&block, &cone(axis * 0.5, axis, [0.5, 11.0], 10.5), crate::BoolOp::Cut).unwrap().unwrap();
+        for ([x, y], lean, q) in [([0.8, 0.6], 0.01, 6.02), ([-0.6, 0.8], 0.05, 6.1), ([1.0, 0.0], -0.03, 6.05), ([0.28, -0.96], 0.0, 6.4)] {
+            for gap in [1e-4, 1e-3, 0.01] {
+                let nearest = v(q * x, q * y, q) + v(-x, -y, 1.0) * (half * gap);
+                let along = (v(-y, x, 0.0) + v(x, y, 1.0) * (half * lean)) * (1.0 / (1.0 + lean * lean).sqrt());
+                let inwards = v(-x, -y, 0.0) - along * v(-x, -y, 0.0).dot(along);
+                let inwards = inwards * (1.0 / inwards.len());
+                let rod = cylinder(place(nearest + inwards * 6.0), place(along.cross(inwards)), 6.0, 2.0).unwrap();
+                assert_apart(&sunk, &rod, gap, &format!("a rod leaning by {lean} towards ({x}, {y}), {gap} from the wall"));
+            }
+        }
+    }
+}
+
+/// Two cones side by side with their axes crossed. Each lies on its own side of the slab of width
+/// `gap` between the planes that its line nearest the other lies in, so `gap` is the least. The
+/// rounds run out on the way there, and at a small angle a rim is nearly as near as the lines.
+#[test]
+fn cones_with_crossed_axes_are_as_far_apart_as_their_sides() {
+    // Each narrows from radius 6 by 1 in 5, to 4 at height 10 or on to its tip at 30: at height 5
+    // its radius is 5.
+    let slant = 26f64.sqrt();
+    for (z, x) in axes() {
+        let y = z.cross(x);
+        for turn in [0.0f64, 0.01, 0.1, 0.5, 1.5] {
+            for gap in [1e-4, 1e-3, 0.5] {
+                // The cone's line nearest the other lies `turned` round z from x, its point at height
+                // 5 at `up` z, the cone on the side `out` of it.
+                let beside = |turned: f64, up: f64, out: Vec3, [top, height]: [f64; 2]| {
+                    let (s, c) = turned.det_sin_cos();
+                    let line = x * c + y * s;
+                    let axis = (line * 5.0 - out) * (1.0 / slant);
+                    let to_axis = (out * 5.0 + line) * (1.0 / slant);
+                    cone(z * up + (to_axis - axis) * 5.0, axis, [6.0, top], height)
+                };
+                // Turned on from x, so that no edge of either lies along its nearest line.
+                for (one, other) in [([4.0, 10.0], [4.0, 10.0]), ([0.0, 30.0], [4.0, 10.0]), ([0.0, 30.0], [0.0, 30.0])] {
+                    let (a, b) = (beside(0.7, 0.0, z * -1.0, one), beside(0.7 + turn, gap, z, other));
+                    assert_apart(&a, &b, gap, &format!("cones of {one:?} and {other:?} crossed by {turn}, {gap} apart"));
+                }
+            }
+        }
+    }
+}
+
+/// Two cylinders crossed by a hundredth: neither axis keeps the search between it and the other's
+/// side from creeping along them. The least is between the axes, square to both.
+#[test]
+fn rods_crossed_by_a_small_angle_are_as_far_as_where_they_cross() {
+    for (axis, side) in axes() {
+        for turn in [1e-3f64, 0.01] {
+            for gap in [1e-4, 0.01, 0.5] {
+                let (s, c) = turn.det_sin_cos();
+                let turned = axis * c + axis.cross(side) * s;
+                let rod = |middle: Vec3, along: Vec3, r: f64| cylinder(middle - along * 20.0, along, r, 47.0).unwrap();
+                let (a, b) = (rod(v(0.0, 0.0, 0.0), axis, 5.0), rod(side * (8.0 + gap), turned, 3.0));
+                assert_apart(&a, &b, gap, &format!("rods crossed by {turn}, {gap} apart"));
+            }
+        }
     }
 }
 
@@ -304,6 +390,67 @@ fn the_first_solids_that_share_material_are_found() {
     let two = crate::join_apart(&[a.clone(), far.clone()]).unwrap().unwrap();
     assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0), &rod(215.0, 4.0)], 0.0).unwrap(), Some([0, 2]));
     assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0)], 0.0).unwrap(), None);
+}
+
+/// Blocks that touch, and rods a few millimetres apart whose boxes touch, are proved apart within the
+/// first look, and nothing more is done for them: no part they share is made.
+#[test]
+fn blocks_that_touch_are_settled_by_the_first_look() {
+    let block = |x: f64, y: f64| box_solid(v(x, y, 0.0), v(x + 10.0, y + 10.0, 10.0)).unwrap();
+    let rod = |x: f64, y: f64| cylinder(v(x, y, 0.0), v(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+    let mut wrong = Vec::new();
+    for (what, a, b) in [
+        ("blocks side by side", block(0.0, 0.0), block(10.0, 0.0)),
+        ("blocks at an edge", block(0.0, 0.0), block(10.0, 10.0)),
+        ("rods 4 mm apart", rod(0.0, 0.0), rod(10.0, 10.0)),
+    ] {
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let look = polls(&mut || {
+                assert_eq!(interiors_disjoint_within(a, b, Some(FIRST_LOOK_POLLS)), Some(Some(true)), "{what}");
+            });
+            let compared = polls(&mut || assert!(!share_material(a, b, 0.0).unwrap(), "{what}"));
+            if compared == 0 || compared > look {
+                wrong.push(format!("{what}: {compared} polls, the first look {look}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The kernel's count of its own work in `work`.
+fn polls(work: &mut dyn FnMut()) -> u64 {
+    let token = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+    solidcore_ops::cancel::within(&token, work);
+    token.polls().unwrap()
+}
+
+/// Two stars left between touching circles of radius 10, their tips a ten-millionth of a mm apart:
+/// round walls that all but touch, where the certificate searches for seconds (#42836). They are
+/// compared without all of it: under 10,000 polls, not 3.8 million. A star 2 mm into the other
+/// (0.5 mm³) still overlaps it.
+#[test]
+fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use std::f64::consts::FRAC_PI_2;
+    let star = |x: f64| {
+        let side = |(k, (dx, y)): (i32, (f64, f64))| Seg2::Arc {
+            center: Vec2::new(x + dx, y),
+            radius: 10.0,
+            start: f64::from(3 + k) * FRAC_PI_2,
+            sweep: -FRAC_PI_2,
+        };
+        let segs = (0..).zip([(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)]).map(side).collect();
+        crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 8.0).unwrap().remove(0)
+    };
+    let (a, b) = (star(0.0), star(20.0 + 1e-7));
+    for pair in [[&a, &b], [&b, &a]] {
+        let compared = polls(&mut || assert_eq!(first_overlap(&pair, 0.0).unwrap(), None));
+        assert!(compared < 10_000, "{compared} polls");
+    }
+    let c = star(18.0);
+    for pair in [[&a, &c], [&c, &a]] {
+        assert_eq!(first_overlap(&pair, 0.0).unwrap(), Some([0, 1]), "2 mm in");
+    }
 }
 
 /// Solids into each other by so little that a stitch still gives the right volume only touch, whether

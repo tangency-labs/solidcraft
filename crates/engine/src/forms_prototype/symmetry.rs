@@ -85,6 +85,26 @@ impl Form {
         let Some(symmetry) = &self.symmetry else { return Ok(selected.to_vec()) };
         symmetry.mirror_face_selection(&self.logical.faces, selected).map_err(error)
     }
+    /// Where the Form's symmetry lets `places` be that belong to the controls `ids`, each to
+    /// the one at its place in the list: as an edit of those controls would leave them. One
+    /// that belongs to a control on the plane or axis goes onto it, and those of partners
+    /// become images of each other, meeting at their mean, or following the one at `lead`.
+    /// Without symmetry they stay as given.
+    pub fn symmetric_places(&self, ids: &[usize], places: &[Vec3], lead: Option<usize>) -> Result<Vec<Vec3>> {
+        let Some(symmetry) = &self.symmetry else { return Ok(places.to_vec()) };
+        let mut targets: BTreeMap<usize, Vec3> = ids.iter().copied().zip(places.iter().map(|&place| self.placement.local_point(place))).collect();
+        if let Some(&lead) = lead.and_then(|lead| ids.get(lead)) {
+            for copy in symmetry.orbit(lead).map_err(error)? {
+                if copy != lead {
+                    targets.remove(&copy);
+                }
+            }
+        }
+        symmetry.constrain(&self.cage, &mut targets).map_err(error)?;
+        ids.iter()
+            .map(|id| targets.get(id).map(|&place| self.placement.point(place)).ok_or_else(|| error("a place has no control of the Form")))
+            .collect()
+    }
     pub(super) fn refine_symmetric(&mut self, selected: &[usize], counts: [usize; 2]) -> Result<()> {
         let mut h = self.hierarchy.clone().map_or_else(|| Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
         if selected.is_empty() || selected.len() > 10_000 {
