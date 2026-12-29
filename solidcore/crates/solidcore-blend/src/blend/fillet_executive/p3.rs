@@ -849,6 +849,8 @@ pub struct HeldEnd<O> {
     pub edge: Option<O>,
     /// The middle of that edge, which the built blend no longer has.
     pub at: Option<Point3>,
+    /// The face the round is too large to end on, and a point inside it.
+    pub narrow: Option<(O, Point3)>,
     /// The error record as the refusal found it.
     pub error: ErrorInfo<O>,
     /// [`FilletExecutive::fit_setback`] as the refusal found it.
@@ -906,16 +908,24 @@ impl<O: Copy> FilletExecutive<O> {
 impl<O: Copy + PartialEq> FilletExecutive<O> {
     /// The fork's `NoteError(SM_FILERR_NO_ROOM, comment)` and `NoteFitRadius(fit, edge)` of an
     /// End's `refusal`, whose fit names `edge`, with its typed reason where it has one, for an
-    /// application to answer (not the fork's).
+    /// application to answer (not the fork's), and as its site the face `narrow` it is too
+    /// large to end on, by a point inside it (SolidCraft #10971).
     pub(crate) fn note_end_refusal(
         &mut self,
         refusal: &crate::blend::blend_corner::end::EndRefusal,
         edge: Option<O>,
+        narrow: Option<(O, Point3)>,
     ) {
         self.error
             .note_error(FilletErrorType::NoRoom, Some(&refusal.comment));
         if refusal.reason.is_some() {
             self.error.no_room = refusal.reason;
+        }
+        if let Some((face, at)) = narrow {
+            self.error.side_face = None;
+            self.error.end_face = Some(face);
+            self.error.location = Some(at);
+            self.error.no_room_without_site = false;
         }
         self.note_fit_radius(refusal.fit, edge, FitKind::Radius);
     }
@@ -927,6 +937,7 @@ impl<O: Copy + PartialEq> FilletExecutive<O> {
         refusal: crate::blend::blend_corner::end::EndRefusal,
         edge: Option<O>,
         at: Option<Point3>,
+        narrow: Option<(O, Point3)>,
     ) {
         if self
             .held_end
@@ -937,6 +948,7 @@ impl<O: Copy + PartialEq> FilletExecutive<O> {
                 refusal,
                 edge,
                 at,
+                narrow,
                 error: self.error.clone(),
                 fit_setback: self.fit_setback,
             });
@@ -951,7 +963,7 @@ impl<O: Copy + PartialEq> FilletExecutive<O> {
     pub(crate) fn refuse_held_end(&mut self, held: HeldEnd<O>) -> Result<()> {
         self.error = held.error;
         self.fit_setback = held.fit_setback;
-        self.note_end_refusal(&held.refusal, held.edge);
+        self.note_end_refusal(&held.refusal, held.edge, held.narrow);
         Err(SolidError::blend(
             "SmBlendCorner::CalcEndEdgeGeom",
             BlendFailure::CornerRefused,

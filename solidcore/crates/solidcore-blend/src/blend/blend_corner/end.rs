@@ -158,6 +158,9 @@ pub struct EndRefusal {
     /// The typed reason, where the refusal has one the executive notes with it (not the
     /// fork's): an application reads it to answer the refusal.
     pub reason: Option<crate::blend::fillet_executive::NoRoomReason>,
+    /// Not the fork's: the face the round ends on, where that face is too narrow beside the
+    /// blended edge for the round to end on it (SolidCraft #10971).
+    pub narrow_end_face: Option<FaceId>,
 }
 
 /// The face of `eu`; [`edge_use_without_face`] without one.
@@ -1759,6 +1762,7 @@ fn run_on_into_the_part(
         fit,
         edge: eu1::edge(target, fil_eu)?,
         reason: None,
+        narrow_end_face: None,
     }))
 }
 
@@ -2530,6 +2534,7 @@ fn refuse_end_overflowing_side_edge(
         fit,
         edge: eu1::edge(target, fil_eu)?,
         reason: Some(crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge),
+        narrow_end_face: None,
     })
 }
 
@@ -3058,11 +3063,15 @@ fn end_refusal_past_side_edge(
     if !past {
         return Ok(None);
     }
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
     Ok(Some(EndRefusal {
         comment: describe_end_past_side_edge(fit),
         fit,
         edge: eu1::edge(target, fil_eu)?,
         reason: None,
+        narrow_end_face: [face_of(target, side_eu)?, radial_face(target, side_eu)?]
+            .into_iter()
+            .find(|f| !fil_faces.contains(f)),
     }))
 }
 
@@ -3576,6 +3585,7 @@ fn calc_end_cap_edges(
                 fit: 0.0,
                 edge: eu1::edge(target, blended)?,
                 reason: None,
+                narrow_end_face: None,
             }));
         }
         // Not the fork's (#2406): the rail's end on the side face's own edge at the
@@ -3986,6 +3996,7 @@ fn runs_on_across_seam(
         fit: 0.0,
         edge: eu1::edge(target, fil_eu)?,
         reason: None,
+        narrow_end_face: None,
     }))
 }
 
@@ -4689,6 +4700,7 @@ fn refuse_mixed_end_past_smooth_side_edge(
             fit,
             edge: eu1::edge(target, fil_eu)?,
             reason: None,
+            narrow_end_face: None,
         }));
     }
     Ok(None)
@@ -5631,6 +5643,7 @@ fn cap_end_whose_rail_misses_side_edge(
             fit: radius - width,
             edge: eu1::edge(target, fil_eu)?,
             reason: None,
+            narrow_end_face: None,
         }));
     }
 

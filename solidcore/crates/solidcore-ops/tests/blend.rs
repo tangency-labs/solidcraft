@@ -52087,6 +52087,58 @@ fn distance_angle_chamfer_refusal_does_not_name_an_unbuildable_section_limit() {
     );
 }
 
+/// solidcraft#10971: a block with a D-shaped outline (a cylinder of radius 31.1225 joined to a box
+/// behind it), its front opened from z = 3 to 25, and a bore of radius 10.95 across it at z = 14.
+/// The bore stops 0.05 short of the opening's floor and ceiling, which leaves two strips 0.05 wide
+/// on the wall y = 0. A round of 1 on the bore's rim at the side x = 31.1225 can't end on a strip:
+/// it is refused with the strip's width as the radius that builds, and a point in the strip. At a
+/// radius of 9 the strips are 2 wide, and the round builds.
+#[test]
+fn a_round_that_ends_on_a_thin_strip_names_the_strip() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let r = 31.1225;
+    for (bore, builds) in [(10.95, false), (9.0, true)] {
+        let mut b = make_cylinder([0.0; 3], r, 60.0).unwrap();
+        let back = make_box([-r, 0.0, 0.0], [2.0 * r, r, 60.0]).unwrap();
+        b = boolean(b, back, BooleanOp::Union).unwrap().unwrap();
+        let front = make_box([-36.0, -36.0, 3.0], [72.0, 36.0, 22.0]).unwrap();
+        b = boolean(b, front, BooleanOp::Subtract).unwrap().unwrap();
+        // the tool's z along x, and its middle at z = 14
+        let tool = make_cylinder([0.0, 0.0, -40.0], bore, 80.0).unwrap();
+        tool.transform(&[
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 14.0, 1.0],
+        ])
+        .unwrap();
+        b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let rim = nearest_edge(&b, [r, bore, 14.0]);
+        let made = blend(&b, Blend::Round, &[rim], &[1.0], &[], Corners::Filled);
+        if builds {
+            made.unwrap();
+            continue;
+        }
+        let Err(Error::TooLarge {
+            size,
+            face: Some([x, y, z]),
+            builds: true,
+            ..
+        }) = made
+        else {
+            panic!("{made:?}");
+        };
+        assert!((size - 0.05).abs() < 1e-6, "{size}");
+        let from_middle = (z - 14.0).abs();
+        assert!(
+            x.abs() < r && y.abs() < 1e-9 && from_middle > bore && from_middle < 11.0,
+            "({x}, {y}, {z})"
+        );
+    }
+}
+
 /// #40113: a fillet or chamfer on a surface body where three sheets meet at a line must never
 /// silently drop unrelated sheets when one rail's trim flood leaks around an uncut adjacent face
 /// onto the kept side of the other rail. Both Round and Chamfer refuse cleanly with `TrimLeaks`,
