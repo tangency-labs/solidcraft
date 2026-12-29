@@ -380,6 +380,7 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "continuity/g1-patch-g3-at-a-corner-whose-rounds-clash.json:b13",
                 "continuity/g2-patch-g2-on-a-hole-in-one-sheet.json:b11",
                 "continuity/g3-patch-g3-on-a-hole-in-one-sheet.json:b11",
+                "fillets/41389-fillet-inside-a-shelled-curved-wall.json:b2",
                 "fillets/9-fillet-corner-r5-curvature-default-setback.json:b8",
                 "fillets/cov-fillet-g2-pocket-corner.json:b18",
                 "fillets/every-box-corner-three-edges-r3-curvature-setback-3-5.json:b8",
@@ -396,6 +397,27 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "surfaces/cov-patch-g1-fills-a-240-deg-window-in-a-cylinder.json:b13",
                 "surfaces/cov-patch-g1-fills-a-saddle-window-in-a-torus.json:b13",
                 "surfaces/cov-patch-open-box-rim-and-stitch-closes-it.json:b3",
+            ],
+        ),
+        // four side faces whose u axis is a rounding error (up to 5e-15) off the vertical: the
+        // plane makes its v axis from the normal and u, so v's like component comes back changed
+        (
+            set(&[".faces[*].surface.v_axis[*]"]),
+            &["shell/38858-offset-face-top-past-a-rounded-edge-of-a-boss-on-the-side.json:b22"],
+        ),
+        // a cylinder that solidcore wrote as a cone of no angle, before #13815: it comes back as
+        // the cylinder it is, on the cone's frame (these four faces are the only such cones here)
+        (
+            set(&[
+                ".faces[*].surface.half_angle",
+                ".faces[*].surface.kind: cone -> cylinder",
+                ".faces[*].surface.radius",
+                ".faces[*].surface.radius_at_origin",
+            ]),
+            &[
+                "fillets/11991-chamfer-cylinder-edge-ending-on-a-round-tangent-line.json:b1",
+                "fillets/11991-round-cylinder-edge-ending-on-a-round-tangent-line.json:b1",
+                "fillets/3650-round-plate-edge-past-a-foot-round-onto-a-curved-rib-r2.json:b1",
             ],
         ),
         // a plane through three points: the kernel's plane holds no record of which kind it
@@ -493,6 +515,13 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
         (
             set(&[".edges[*].curve.end[*]"]),
             &["assemblies/cov-contact-check-touching-faces-do-not-overlap.json:b725"],
+        ),
+        // a line from -217.7 to -6.9 along z, whose end comes back 2.8e-14 mm off: one rounding
+        // step of a number the size of its start, which the kernel's line, point plus its vector,
+        // is worked out from. The edge's tolerance is 2e-5
+        (
+            set(&[".edges[*].curve.end[*]"]),
+            &["fillets/38397-floor-round-a-hair-under-the-upright-ones.json:b8"],
         ),
         // six blend faces of a cut wall, each on a part of its net (face 10 on u 629.5 to 764.0 of
         // 299.2 to 767.6; the other corpus blends span their nets whole). Adopting the

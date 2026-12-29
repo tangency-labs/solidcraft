@@ -1,1 +1,0 @@
-offset: Offset Face refuses a side whose round tip would follow past a bore where the side cannot cut the tip either, instead of losing the bore (#39074)

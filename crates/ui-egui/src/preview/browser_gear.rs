@@ -158,6 +158,7 @@ impl BrowserGearPreview {
             ..GpuScene::default()
         };
         built.replaced = self.replaced;
+        built.casts = None;
         built.outlines = self
             .outlines
             .into_iter()

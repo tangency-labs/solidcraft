@@ -26,10 +26,10 @@
 //! its characteristic curves, a vertex's path, an edge's wall and the plane of a flat one, and
 //! the certificates above. Every one is exact: the characteristic of a plane, cylinder, cone,
 //! sphere or torus under the motions it covers is a set of lines and circles, the plane or
-//! cylinder sections given here; a wall is the edge's NURBS carried by the motion (a ruled
-//! surface for a slide, a rational surface of revolution for a turn), and a path a line or a
-//! rational arc. A face or motion with no exact characteristic here is refused by name
-//! ([`Refusal`]); nothing is approximated.
+//! cylinder sections given here, and a B-spline wall ruled along a slide moves along itself; a
+//! wall is the edge's NURBS carried by the motion (a ruled surface for a slide, a rational
+//! surface of revolution for a turn), and a path a line or a rational arc. A face or motion with
+//! no exact characteristic here is refused by name ([`Refusal`]); nothing is approximated.
 //!
 //! The assembly of the shell from a body's faces is `solidcore-ops`' `swept_volume`.
 //!
@@ -44,6 +44,7 @@ pub mod one_sided;
 pub mod planar;
 pub mod shadow;
 pub mod traced;
+pub mod tumbled;
 pub mod turned;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
@@ -110,6 +111,18 @@ pub enum Refusal {
     /// are shown to bound it (pieces of it meet tangentially, or are shorter than the joining
     /// tolerance).
     Region,
+    /// A body that is not a closed convex polyhedron, where only one is swept under a general
+    /// motion.
+    NotConvex,
+    /// A corner on its face's characteristic at the motion's start or end, touching it without
+    /// crossing, or two corners of one face crossing it at once: a doubt, refused.
+    Grazing,
+    /// A flat face whose characteristic bends one way along part of it and the other along the
+    /// rest: its sheet has a cusp.
+    Cusp,
+    /// An envelope not proved to be the swept volume's boundary, as where a body comes back
+    /// through where it has been.
+    Unproved,
     /// A section given in a plane whose axes are not finite unit vectors square to each other,
     /// a corner that is not finite, or a tolerance that is not finite and positive.
     Section,
@@ -157,6 +170,18 @@ impl Refusal {
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
             Refusal::Region => {
                 "swept volume: no loops put together are shown to bound the region the section sweeps"
+            }
+            Refusal::NotConvex => {
+                "swept volume: under a general motion only a convex polyhedron is swept yet"
+            }
+            Refusal::Grazing => {
+                "swept volume: a corner meets its face's characteristic at the motion's end, touches it without crossing, or two corners cross it at once"
+            }
+            Refusal::Cusp => {
+                "swept volume: a face's envelope bends both ways along one line, which is not built yet"
+            }
+            Refusal::Unproved => {
+                "swept volume: the envelope is not proved to be the swept volume's boundary; a body that comes back through where it has been is not swept yet"
             }
             Refusal::Section => {
                 "swept volume: the section's plane needs finite unit axes square to each other, finite corners and a finite positive tolerance"
@@ -652,7 +677,55 @@ fn slide_characteristic(s: &Surface, d: V, reach: Reach<'_>) -> Result<Character
                 Characteristic::Cut(vec![torus_slid_aslant(s, dn)?])
             }
         }
+        s if ruled_along(s, dn) => Characteristic::Along,
         _ => return Err(Refusal::SurfaceKind),
+    })
+}
+
+/// Whether a B-spline surface is a general cylinder with its lines along the unit `d`, so that a
+/// slide along `d` carries it along itself: the wall an earlier slide along `d` swept
+/// ([`wall`]), whatever its edge.
+///
+/// Read off the control net: along one parameter, every row of control points has one weight and
+/// steps the same way along `d`. The derivative in that parameter is then a combination of those
+/// steps, none of its coefficients negative (the basis functions of the rows, and those of the
+/// degree below along them), so it runs along `d` everywhere and the normal is square to `d`. A
+/// step leans off `d` by rounding alone, within the billionth of its length that
+/// [`Motion::side`] takes as none.
+fn ruled_along(s: &Surface, d: V) -> bool {
+    let net: Vec<Vec<[f64; 4]>> = match s {
+        Surface::Spline { points, .. } => points
+            .iter()
+            .map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect())
+            .collect(),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.clone(),
+        _ => return false,
+    };
+    let across: Vec<Vec<[f64; 4]>> = (0..net.first().map_or(0, Vec::len))
+        .map(|j| net.iter().filter_map(|row| row.get(j).copied()).collect())
+        .collect();
+    let steps_along = |row: &[[f64; 4]], along: V| {
+        row.len() > 1
+            && row.iter().zip(row.iter().skip(1)).all(|(a, b)| {
+                let (wa, wb) = (a[3], b[3]);
+                // (one weight exactly: rows whose weights change at another rate move the surface
+                // across the slide)
+                if !(wa > 0.0 && wa == wb) {
+                    return false;
+                }
+                let step = sub(
+                    [b[0] / wb, b[1] / wb, b[2] / wb],
+                    [a[0] / wa, a[1] / wa, a[2] / wa],
+                );
+                let run = dot(step, along);
+                run > 0.0 && norm(cross(step, along)) <= 1e-9 * run
+            })
+    };
+    [net, across].iter().any(|rows| {
+        !rows.is_empty()
+            && [d, mul(d, -1.0)]
+                .iter()
+                .any(|&along| rows.iter().all(|row| steps_along(row, along)))
     })
 }
 
@@ -1246,11 +1319,11 @@ fn mix4(a: [f64; 4], b: [f64; 4], f: impl Fn(f64, f64) -> f64) -> [f64; 4] {
 }
 
 /// Bézier pieces with their knot spans: each span and its homogeneous control points.
-type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
+pub(crate) type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
 
 /// De Casteljau's split of the homogeneous Bézier `net` at `s` (any real `s`): the nets over
 /// `[0, s]` and `[s, 1]`, so `s` past `[0, 1]` continues the curve's own polynomial.
-fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+pub(crate) fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
     let mut level = net.to_vec();
     let mut left: Vec<[f64; 4]> = level.first().copied().into_iter().collect();
     let mut right: Vec<[f64; 4]> = level.last().copied().into_iter().collect();
@@ -1272,7 +1345,7 @@ fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
 /// The Bézier pieces of a clamped NURBS of degree `p` (homogeneous points) with their knot
 /// spans, by knot insertion [The NURBS Book, A5.6]. `None` for a knot vector that is not
 /// clamped or does not match the points.
-fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
+pub(crate) fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
     let kn = |i: usize| knots.get(i).copied();
     let m = knots.len().checked_sub(1)?;
     if p == 0 || knots.len() != pts.len() + p + 1 || pts.len() <= p {
@@ -2328,7 +2401,9 @@ fn lean(a: V, b: V) -> f64 {
 /// almost along its own plane). The curve is continued by its own end span
 /// ([`Continuity::Cmax`](crate::nurbs::crv_adv::p1::Continuity), the same conic or polynomial,
 /// its parameters on `interval` unchanged), so the wall is the same surface over the edge and
-/// only reaches past it; the face is trimmed as before. `None` where no end needs it, or the
+/// only reaches past it; the face is trimmed as before. A circular arc square to the slide that
+/// was cut from a longer one is carried on to whole arcs ([`whole_arcs`]), so that its wall is
+/// read as the cylinder it is. `None` where no end needs it, or the
 /// curve is not a spline that ends at that end of `interval`, or carrying it on gives a weight
 /// that is not positive or does not clear the corner.
 #[must_use]
@@ -2359,7 +2434,7 @@ pub fn slide_wall_curve(by: V, curve: &Curve, interval: [f64; 2]) -> Option<Curv
     let start = interval[0] <= lo && lean(t0, by) < WALL_CORNER_LEAN;
     let end = interval[1] >= hi && lean(t1, by) < WALL_CORNER_LEAN;
     if !start && !end {
-        return None;
+        return whole_arcs(by, &knots, &net);
     }
     let pw: Vec<CPoint> = net
         .iter()
@@ -2395,6 +2470,132 @@ pub fn slide_wall_curve(by: V, curve: &Curve, interval: [f64; 2]) -> Option<Curv
         knots: c.knots().to_vec(),
         homogeneous: net,
     })
+}
+
+/// The most times longer than itself an arc's end span is made by [`whole_arcs`]: past it the
+/// carried-on control points lose more than the rounding the kernel's cylinder proof allows.
+const MOST_ARC_GROWTH: f64 = 64.0;
+
+/// A circular arc square to the slide `by`, cut from a longer one (an edge a boolean trimmed), as
+/// whole arcs again: its first and last spans carried on, in the same parameter, until each is an
+/// arc whose two end weights are one. `None` for any other curve (arcs of several circles among
+/// them), and for an arc that is whole already.
+///
+/// A rational quadratic span of a circle has the weight `w(s)`, a parabola, least at the middle
+/// `m` of every arc of it that has equal end weights. Between two spans the arc is whole, so the
+/// first span is carried back to the mirror image `2m - 1` of its end, the last on to that of its
+/// start, `2m`; a single span is carried on at the one end nearer `m`. The cut arc is the same
+/// points at the same parameters but not in the form the kernel's cylinder has, so a wall swept
+/// from it would be read as a B-spline; swept from the whole arcs it is read as its cylinder, and
+/// the face keeps the edge's own interval of it.
+fn whole_arcs(by: V, knots: &[f64], net: &[[f64; 4]]) -> Option<Curve> {
+    let spans = net.len().checked_sub(1)? / 2;
+    // quadratic, each span its own Bézier piece
+    if spans == 0 || net.len() != 2 * spans + 1 || knots.len() != net.len() + 3 {
+        return None;
+    }
+    let mut breaks: Vec<f64> = knots
+        .iter()
+        .copied()
+        .skip(1)
+        .step_by(2)
+        .take(spans + 1)
+        .collect();
+    let mut form = vec![*knots.first()?];
+    form.extend(breaks.iter().flat_map(|&b| [b, b]));
+    form.push(*knots.last()?);
+    if form != knots {
+        return None;
+    }
+    // the span over [s0, s1] of its own parameter, by its blossom
+    let over = |h: &[[f64; 4]; 3], s0: f64, s1: f64| -> [[f64; 4]; 3] {
+        let blossom = |x: f64, y: f64| {
+            let c = [(1.0 - x) * (1.0 - y), x * (1.0 - y) + y * (1.0 - x), x * y];
+            let mix = |a: [f64; 4], b: [f64; 4], x: f64, y: f64| mix4(a, b, |a, b| x * a + y * b);
+            mix(mix(h[0], h[1], c[0], c[1]), h[2], 1.0, c[2])
+        };
+        [blossom(s0, s0), blossom(s0, s1), blossom(s1, s1)]
+    };
+    // where the span's weight is least
+    let middle = |h: &[[f64; 4]; 3]| -> Option<f64> {
+        let bend = h[0][3] - 2.0 * h[1][3] + h[2][3];
+        (bend > 0.0).then(|| (h[0][3] - h[1][3]) / bend)
+    };
+    let mut pieces: Vec<[[f64; 4]; 3]> = (0..spans)
+        .map(|i| Some([*net.get(2 * i)?, *net.get(2 * i + 1)?, *net.get(2 * i + 2)?]))
+        .collect::<Option<_>>()?;
+    let first = pieces.first_mut()?;
+    let m = middle(first)?;
+    let back = if spans > 1 || m < 0.5 {
+        2.0 * m - 1.0
+    } else {
+        0.0
+    };
+    let grown_first = over(first, back, 1.0);
+    let last_m = middle(pieces.last()?)?;
+    let on = if spans > 1 || last_m > 0.5 {
+        2.0 * last_m
+    } else {
+        1.0
+    };
+    // carried on, never cut; and some end must need it
+    let rounding = 1e-9;
+    if back > rounding || on < 1.0 - rounding || (back > -rounding && on < 1.0 + rounding) {
+        return None;
+    }
+    // (the first span runs from `back` to 1, the last from 0 to `on`)
+    if 1.0 - back > MOST_ARC_GROWTH || on > MOST_ARC_GROWTH {
+        return None;
+    }
+    if back < -rounding {
+        let [a, b] = [*breaks.first()?, *breaks.get(1)?];
+        *pieces.first_mut()? = grown_first;
+        *breaks.first_mut()? = a + (b - a) * back;
+    }
+    if on > 1.0 + rounding {
+        let n = breaks.len();
+        let [a, b] = [
+            *breaks.get(n.checked_sub(2)?)?,
+            *breaks.get(n.checked_sub(1)?)?,
+        ];
+        let last = pieces.last_mut()?;
+        *last = over(last, 0.0, on);
+        *breaks.last_mut()? = a + (b - a) * on;
+    }
+    let slide = unit(by)?;
+    // the centre of the circle square to the slide that a piece is an arc of
+    let centre = |h: &[[f64; 4]; 3]| -> Option<V> {
+        if h.iter().any(|p| p[3].is_nan() || p[3] <= 0.0) {
+            return None;
+        }
+        let p = h.map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]);
+        let (a, b) = (sub(p[1], p[0]), sub(p[2], p[1]));
+        let (la, lb) = (norm(a), norm(b));
+        // the tangents turn by the arc's angle, whose half's cosine is the middle weight
+        let c2 = h[1][3] * h[1][3] / (h[0][3] * h[2][3]);
+        let circular = (la - lb).abs() <= rounding * la
+            && (dot(a, b) / (la * lb) - (2.0 * c2 - 1.0)).abs() <= rounding
+            && dot(a, slide).abs() <= rounding * la
+            && dot(b, slide).abs() <= rounding * lb;
+        // the centre is on the line from the middle control point through the chord's middle
+        let inward = mul(sub(b, a), 0.5);
+        circular.then(|| add(p[1], mul(inward, la * la / dot(inward, inward))))
+    };
+    // pieces that follow one another square to the slide share a point and a plane, so those with
+    // one centre are on one circle
+    let first = pieces.first()?;
+    let (o, [x, y, z, w]) = (centre(first)?, *first.first()?);
+    let radius = norm(sub([x / w, y / w, z / w], o));
+    let same = |h| centre(h).is_some_and(|c| norm(sub(c, o)) <= rounding * radius);
+    if !pieces.iter().all(same) {
+        return None;
+    }
+    let mut knots = vec![*breaks.first()?];
+    knots.extend(breaks.iter().flat_map(|&b| [b, b]));
+    knots.push(*breaks.last()?);
+    let mut homogeneous = vec![*pieces.first()?.first()?];
+    homogeneous.extend(pieces.iter().flat_map(|h| [h[1], h[2]]));
+    Some(Curve::RationalSpline { knots, homogeneous })
 }
 
 /// The slide that carries the point `from` onto `to`: a ball carried along a path drawn from
@@ -2958,16 +3159,45 @@ pub fn grid(domain: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
     out
 }
 
+/// The point at `uv` of `surface` and its unit normal, the natural one when `outward` (otherwise
+/// reversed); `None` where the surface has no normal or no point.
+#[must_use]
+pub fn point_and_normal(surface: &Surface, uv: [f64; 2], outward: bool) -> Option<(V, V)> {
+    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
+    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
+    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
+    Some(([p.x, p.y, p.z], if outward { n } else { mul(n, -1.0) }))
+}
+
 /// Which way the point at `uv` of `surface` moves under `motion`, its outward normal the
 /// natural one when `outward` (otherwise reversed); `None` where the surface has no normal or no
 /// point.
 #[must_use]
 pub fn side_at(motion: &Motion, surface: &Surface, uv: [f64; 2], outward: bool) -> Option<Side> {
-    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
-    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
-    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
-    let n = if outward { n } else { mul(n, -1.0) };
-    Some(motion.side([p.x, p.y, p.z], n))
+    let (p, n) = point_and_normal(surface, uv, outward)?;
+    Some(motion.side(p, n))
+}
+
+/// The point `by` off `p` along the unit `n`, as the moving solid meets it: moved back to where
+/// the solid starts, at times along `motion`. One of them inside the solid says the motion takes
+/// the solid over that point.
+///
+/// The times run from the whole motion towards its start, or its end when `from_end`, each
+/// `√2` nearer than the last. Material that grows steadily over `p` from that end on is so met
+/// before it is `√2 · by` deep, however soon it has passed.
+#[must_use]
+pub fn met_beyond(motion: &Motion, p: V, n: V, by: f64, from_end: bool) -> Vec<V> {
+    const HALVINGS: usize = 30;
+    let q = add(p, mul(n, by));
+    let mut whole = 1.0;
+    let mut out = Vec::new();
+    for _ in 0..HALVINGS {
+        for t in [whole, whole * core::f64::consts::FRAC_1_SQRT_2] {
+            out.push(motion.at(q, if from_end { t - 1.0 } else { -t }));
+        }
+        whole *= 0.5;
+    }
+    out
 }
 
 /// A wall on a sphere ([`sphere_wall`]).
@@ -3047,7 +3277,7 @@ fn sphere_part(
     let t = (am * dot(between, a) - dot(between, m)) / square;
     let centre = add(point, mul(a, s));
     let size = radius + norm(between);
-    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size {
+    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size + BESIDE {
         return None;
     }
     let ball = det::sqrt(t * t + radius * radius);
@@ -3127,6 +3357,11 @@ fn sphere_part(
         natural,
     ))
 }
+
+/// How far apart the circle's axis and the turn's may pass and still count as meeting for
+/// [`sphere_wall`]: the wall is then that far from the circle's own, a hundredth of the 1e-6 the
+/// kernel joins edges within.
+const BESIDE: f64 = 1e-8;
 
 /// The room, in radians, [`sphere_wall`] leaves round the arc's wall.
 const ROOM: f64 = 0.05;
@@ -3288,11 +3523,22 @@ mod tests {
             let (q, m) = at_wall(&made.surface, [0.5, 0.5]);
             assert_eq!((dot(p, n) > 0.0) == (dot(q, m) > 0.0), made.natural);
         }
-        // a circle whose axis passes 1 beside the turn's lies on no sphere about it
-        assert_eq!(
-            sphere_wall(&motion, &rim(1.0), &quarter(1.0), [0.0, 1.0]).unwrap(),
-            None
-        );
+        // a circle whose axis passes 1 beside the turn's lies on no sphere about it, nor one 1e-7
+        // beside; one 5e-9 beside is on the sphere to well within what the kernel joins
+        for beside in [1.0, 1e-7] {
+            assert_eq!(
+                sphere_wall(&motion, &rim(beside), &quarter(beside), [0.0, 1.0]).unwrap(),
+                None,
+                "{beside}"
+            );
+        }
+        let made = sphere_wall(&motion, &rim(5e-9), &quarter(5e-9), [0.0, 1.0])
+            .unwrap()
+            .unwrap();
+        for uv in grid(made.domain) {
+            let (p, _) = at_wall(&made.surface, uv);
+            assert!((norm(p) - det::sqrt(109.0)).abs() < 1e-8, "{p:?}");
+        }
         // wherever along it the turn's axis is given: a tenth beside is still beside, and one that
         // meets it still sweeps the sphere
         for z in [0.0, 1e3, -1e12] {
@@ -3529,6 +3775,178 @@ mod tests {
             bulge: 2.0,
         };
         assert_eq!(characteristic(&s, &m, reach), Ok(Characteristic::Along));
+    }
+
+    /// The wall a slide sweeps moves along itself when it is slid the same way or back again; a
+    /// slide leaning off its lines, and a wall whose lines are not parallel, have no closed form.
+    #[test]
+    fn a_slid_wall_slid_again_moves_along_itself() {
+        let by = [0.9, -2.3, 6.7];
+        let edges = [
+            Curve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: vec![
+                    [0.0, 0.0, 0.0],
+                    [1.3, 2.9, 0.43],
+                    [3.7, -1.9, 1.1],
+                    [4.7, 0.7, 0.37],
+                ],
+            },
+            Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [4.3, 0.0, 0.23, 1.0],
+                    [0.7 * 4.3, 0.7 * 3.7, 0.7 * 0.9, 0.7],
+                    [0.0, 3.7, 1.3, 1.0],
+                ],
+            },
+        ];
+        let slid = |s: &Surface, d: V| {
+            characteristic(
+                s,
+                &Motion::Slide { by: d },
+                Reach {
+                    points: &[],
+                    bulge: 0.0,
+                },
+            )
+        };
+        for edge in &edges {
+            let s = wall(&Motion::Slide { by }, edge, [0.0, 1.0], 1e-6).unwrap();
+            assert_eq!(slid(&s, by), Ok(Characteristic::Along));
+            assert_eq!(slid(&s, mul(by, -0.37)), Ok(Characteristic::Along));
+            assert_eq!(slid(&s, [0.9, -2.3, 6.7001]), Err(Refusal::SurfaceKind));
+            // one line turned off the others
+            let mut bent = s;
+            match &mut bent {
+                Surface::Spline { points, .. } => points[1][1][0] += 1e-4,
+                Surface::RationalSpline { homogeneous, .. } => homogeneous[1][1][0] += 1e-4,
+                _ => unreachable!(),
+            }
+            assert_eq!(slid(&bent, by), Err(Refusal::SurfaceKind));
+        }
+        // the same lines, one of them with a weight that changes along it: at equal parameters the
+        // points of the lines no longer move alike
+        let mut uneven = wall(&Motion::Slide { by }, &edges[1], [0.0, 1.0], 1e-6).unwrap();
+        let Surface::RationalSpline { homogeneous, .. } = &mut uneven else {
+            unreachable!()
+        };
+        homogeneous[1][1] = homogeneous[1][1].map(|x| x * (1.0 + 5e-13));
+        assert_eq!(slid(&uneven, by), Err(Refusal::SurfaceKind));
+    }
+
+    /// An arc cut out of a circle is carried on to whole arcs, the same points at the same
+    /// parameters; a whole arc, and one that leans across the slide, are left as they are.
+    #[test]
+    fn a_cut_arc_is_made_whole_for_its_wall() {
+        let r = 7.3;
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        // two quarters over [0, 2], in the plane z = 1.9
+        let whole = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            homogeneous: [
+                [r, 0.0, 1.0],
+                [r * c, r * c, c],
+                [0.0, r, 1.0],
+                [-r * c, r * c, c],
+                [-r, 0.0, 1.0],
+            ]
+            .iter()
+            .map(|h| [h[0], h[1], 1.9 * h[2], h[2]])
+            .collect(),
+        };
+        let at = |curve: &Curve, t: f64| {
+            let p = crate::eval::CurveEval::new(curve)
+                .unwrap()
+                .point(t)
+                .unwrap();
+            [p.x, p.y, p.z]
+        };
+        assert_eq!(slide_wall_curve([0.0, 0.0, 5.7], &whole, [0.0, 2.0]), None);
+        for [a, b] in [[0.63, 1.41], [0.23, 0.57], [0.0, 1.17], [1.31, 1.83]] {
+            let cut = cut_curve(&whole, a, b);
+            let made = slide_wall_curve([0.0, 0.0, -5.7], &cut, [a, b]).unwrap();
+            for i in 0..=8 {
+                let t = a + (b - a) * f64::from(i) / 8.0;
+                assert!(norm(sub(at(&made, t), at(&whole, t))) < 1e-13 * r);
+            }
+            let Curve::RationalSpline { homogeneous, .. } = &made else {
+                unreachable!()
+            };
+            // each span's end weights are one
+            for h in homogeneous.windows(3).step_by(2) {
+                assert!((h[0][3] - h[2][3]).abs() < 1e-13);
+            }
+            assert_eq!(slide_wall_curve([0.67, 0.0, 5.7], &cut, [a, b]), None);
+        }
+        // the end of a quarter grows by one over the part of it that is left, and at most 64 times,
+        // whichever end that is
+        for (left, carried_on) in [(0.016, true), (0.0155, false)] {
+            for [a, b] in [[0.0, left], [1.0 - left, 1.0]] {
+                let cut = cut_curve(&whole, a, b);
+                let made = slide_wall_curve([0.0, 0.0, 5.7], &cut, [a, b]);
+                assert_eq!(made.is_some(), carried_on, "[{a}, {b}]");
+            }
+        }
+    }
+
+    /// Two arcs of different circles, joined smoothly and each cut at its free end, are no arc.
+    #[test]
+    fn arcs_of_two_circles_are_not_carried_on() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        // a quarter of radius r about the origin, then one of radius q about (0, r - q)
+        let two = |r: f64, q: f64| Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            homogeneous: [
+                [r, 0.0, 1.0],
+                [r * c, r * c, c],
+                [0.0, r, 1.0],
+                [-q * c, r * c, c],
+                [-q, r - q, 1.0],
+            ]
+            .iter()
+            .map(|h| [h[0], h[1], 1.9 * h[2], h[2]])
+            .collect(),
+        };
+        let carried_on = |r: f64, q: f64| {
+            let cut = cut_curve(&two(r, q), 0.23, 1.61);
+            slide_wall_curve([0.0, 0.0, 5.7], &cut, [0.23, 1.61]).is_some()
+        };
+        assert!(carried_on(7.3, 7.3));
+        assert!(!carried_on(7.3, 4.1));
+        assert!(!carried_on(7.3, 7.3001));
+    }
+
+    /// The part over `[a, b]` of a quadratic of whole-number spans.
+    fn cut_curve(curve: &Curve, a: f64, b: f64) -> Curve {
+        let Curve::RationalSpline { homogeneous, .. } = curve else {
+            unreachable!()
+        };
+        let mut breaks = vec![a];
+        breaks.extend((0..3).map(f64::from).filter(|&k| k > a && k < b));
+        breaks.push(b);
+        let mut net: Vec<[f64; 4]> = Vec::new();
+        for w in breaks.windows(2) {
+            let i = (0.5 * (w[0] + w[1])).floor();
+            let h = &homogeneous[2 * i as usize..][..3];
+            let f = |x: f64, y: f64| {
+                core::array::from_fn(|k| {
+                    (1.0 - x) * (1.0 - y) * h[0][k]
+                        + (x * (1.0 - y) + y * (1.0 - x)) * h[1][k]
+                        + x * y * h[2][k]
+                })
+            };
+            let (s, e) = (w[0] - i, w[1] - i);
+            net.truncate(net.len().saturating_sub(1));
+            net.extend([f(s, s), f(s, e), f(e, e)]);
+        }
+        let mut knots = vec![a];
+        knots.extend(breaks.iter().flat_map(|&k| [k, k]));
+        knots.push(b);
+        Curve::RationalSpline {
+            knots,
+            homogeneous: net,
+        }
     }
 
     #[test]

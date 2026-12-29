@@ -124,11 +124,26 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ),
             ] {
                 ui.horizontal_wrapped(|ui| {
-                    let response = setting(app, ui).backing_on_hover_text(app.tr_by_id(help));
+                    let response = setting(app, ui);
+                    let show_wheel = target == "step_values" && app.preferences.step_values;
+                    let help = if show_wheel && app.preferences.wheel_focused_only { "prefs.wheel_focused_only_tip" } else { help };
+                    let response = response.backing_on_hover_text(app.tr_by_id(help));
                     crate::scenario::publish_target(&format!("prefs:{target}"), response.rect);
                     crate::scenario::publish_target(&format!("dialog:{legacy}"), response.rect);
                     if !crate::ui_kit::settings_search::suppress_chrome(ui) {
                         ui_kit::help_icon(ui, app.tr_by_id(help));
+                    }
+                    if show_wheel {
+                        let mut choice = usize::from(app.preferences.wheel_focused_only);
+                        let options = [tr!(app, "prefs.wheel_on_hover"), tr!(app, "prefs.wheel_focused_only")];
+                        let segments = ui_kit::Segments {
+                            intrinsic: true,
+                            targets: &["prefs:wheel_focused_only:hover", "prefs:wheel_focused_only:focused"],
+                            ..Default::default()
+                        };
+                        if ui_kit::segmented(ui, &mut choice, &options, segments) {
+                            app.preferences.wheel_focused_only = choice == 1;
+                        }
                     }
                 });
             }
@@ -206,10 +221,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(assembly) = browse {
+                    let session = app.prefs_window.session();
                     app.pick_open_for(&[solidcraft_engine::io::TEMPLATE_EXT, solidcraft_engine::io::DRAWING_EXT, "json"], move |app, path| {
                         // Preferences closed (Cancel or OK) while the dialog was open: its answer
-                        // belongs to nothing any more.
-                        if !app.prefs_window.shell.open {
+                        // belongs to nothing any more, also once Preferences is opened again.
+                        if app.prefs_window.session() != session {
                             return;
                         }
                         let Some(path) = path.filter(|path| super::is_template_file(path)) else { return };
@@ -488,8 +504,9 @@ fn folder_row(app: &mut SolveApp, ui: &mut egui::Ui, folder: Folder) {
             crate::scenario::publish_target(&format!("prefs:{name}:browse"), response.rect);
             if response.clicked() {
                 let current = folder.value(&mut app.preferences).clone();
+                let session = app.prefs_window.session();
                 app.pick_folder(&current, move |app, path| {
-                    if let Some(path) = path {
+                    if let Some(path) = path.filter(|_| app.prefs_window.session() == session) {
                         *folder.value(&mut app.preferences) = path;
                     }
                 });
