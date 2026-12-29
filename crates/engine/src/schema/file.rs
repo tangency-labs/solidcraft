@@ -1978,6 +1978,10 @@ pub struct SvgPlacement {
     pub dpi: Option<f64>,
     /// How far in millimetres simplification may deviate from the outline. Default: 0.
     pub simplify: Option<f64>,
+    /// Mirror left to right about the anchor before turning. Default: false.
+    pub flip_x: Option<bool>,
+    /// Mirror top to bottom about the anchor before turning. Default: false.
+    pub flip_y: Option<bool>,
 }
 
 /// Another SolidCraft that has the design open, from its lock file.
@@ -2188,6 +2192,9 @@ pub struct OpenedDrawing {
     pub features: usize,
     /// How many of them failed to evaluate.
     pub errors: usize,
+    /// Warnings from the drawing importer (for example, unmirrored text letters on a single flip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

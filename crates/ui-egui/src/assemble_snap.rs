@@ -155,7 +155,8 @@ pub(crate) fn for_each_face(
     for b in bodies {
         let Some(drew) = budget(b) else { continue };
         let Some(left) = left.get_mut(drew) else { continue };
-        let faces = b.body.try_record().map_or(0, |r| r.faces.len()).min(*left);
+        // `face_count` calls a mesh body one face, but it has no exact face to read points from.
+        let faces = if b.body.is_mesh() { 0 } else { b.body.face_count().min(*left) };
         *left -= faces;
         for f in 0..faces {
             visit(b, drew, f);
