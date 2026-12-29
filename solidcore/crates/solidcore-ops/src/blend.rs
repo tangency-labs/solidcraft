@@ -104,6 +104,7 @@ use solidcore::blend::seam_pieces::{
     band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
     watching_seams_to_clear, with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
 };
+use solidcore::blend::short_piece::{loosest_vertex, no_piece, told_apart, BlendSize, WorkedFiner};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
@@ -646,6 +647,24 @@ enum Section<'a> {
 impl Section<'_> {
     const fn chamfer(self) -> bool {
         matches!(self, Section::Chamfer { .. })
+    }
+
+    /// The size along each of `edges`; `None` for a radius law.
+    fn sizes(self, edges: &[EdgeId]) -> Vec<Option<BlendSize>> {
+        let at = |i: usize| match self {
+            Section::Round(radii) | Section::Curvature(radii) => {
+                radii.get(i).map(|&r| BlendSize::Ball(r))
+            }
+            Section::Chord(chords) => chords.get(i).map(|&c| BlendSize::Chord(c)),
+            Section::Variable(_) => None,
+            Section::Conic { sizes, along } | Section::Chamfer { sizes, along } => {
+                sizes.get(i).map(|&size| BlendSize::Setbacks {
+                    size,
+                    along: along.get(i).copied(),
+                })
+            }
+        };
+        (0..edges.len()).map(at).collect()
     }
 }
 
@@ -2671,6 +2690,54 @@ fn seam_crossing(e: &Error) -> bool {
 /// the pass is stitched, and a refusal's entities named by their places in `names` (the body
 /// as [`pass`] was given it), or with none, in the session's body.
 fn pass_on(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turned: &[TurnedSeam],
+    names: Option<Names<'_>>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    const LEFT_OUT: Error =
+        Error::Unsupported("a blend that leaves out a short piece of a face's outline");
+    // a contact line that passes a corner by little more than the body's tolerance (#41706)
+    match tolerance_try() {
+        // the blend is refused already: its passes run again in the next try
+        ToleranceTry::First(ShortPiece::LeftOut) => {
+            return Ok(Err(Refused::Error(LEFT_OUT)));
+        }
+        ToleranceTry::First(_) => {
+            // a part that can't be measured so is left to the pass, which says what it makes of it
+            let met = told_apart(k, b, p.edges, &p.section.sizes(p.edges))
+                .and_then(|piece| piece.map(|_| loosest_vertex(k, b)).transpose());
+            let before = match met {
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(Some(before)) => before,
+                Ok(None) | Err(_) => {
+                    return pass_at_its_tolerance(k, b, p, stopped, turned, names);
+                }
+            };
+            note_short_piece(ShortPiece::Met);
+            let made = pass_at_its_tolerance(k, b, p, stopped, turned, names)?;
+            if made.is_ok() && loosest_vertex(k, b)? > before.max(no_piece(k, b)) {
+                note_short_piece(ShortPiece::LeftOut);
+                return Ok(Err(Refused::Error(LEFT_OUT)));
+            }
+            return Ok(made);
+        }
+        ToleranceTry::Finer => {
+            if let Some(finer) = WorkedFiner::on(k, b, p.edges, &p.section.sizes(p.edges))? {
+                let made = pass_at_its_tolerance(k, b, p, stopped, turned, names);
+                finer.put_back(b, matches!(made, Ok(Ok(_))))?;
+                return made;
+            }
+        }
+        _ => {}
+    }
+    pass_at_its_tolerance(k, b, p, stopped, turned, names)
+}
+
+/// [`pass_on`] with the tolerances that `b` has.
+fn pass_at_its_tolerance(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
@@ -6842,12 +6909,31 @@ enum ToleranceTry {
     /// None yet: outside the blend.
     Outside,
     /// The first, at the tolerance worked out from the edges.
-    First,
-    /// The second, at [`LOOSER`] times it.
+    First(ShortPiece),
+    /// The second after a [`ShortPiece`], at the tolerance that tells the piece from none.
+    Finer,
+    /// The first once more, where the finer try does not build either: a pass that leaves a
+    /// short piece out stands.
+    AsItIs,
+    /// The last, at [`LOOSER`] times the first's.
     Looser,
 }
 
-/// How much looser the second try of [`or_at_a_looser_tolerance`] is: the factor the first
+/// Whether a contact line of the blend's passes so far runs past a corner by a piece too short for
+/// their tolerance (`solidcore::blend::short_piece`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortPiece {
+    /// None does.
+    None,
+    /// One does.
+    Met,
+    /// One does, and a pass built without it, which refuses the blend for the next try: the
+    /// piece's two ends are one vertex, further off the edges that meet there than
+    /// [`no_piece`], and the outline of the face can run across itself.
+    LeftOut,
+}
+
+/// How much looser the last try of [`or_at_a_looser_tolerance`] is: the factor the first
 /// already has over how accurately the edges are known (`TOL_FACTOR`), once more. The edges and
 /// vertices it leaves stay some 16 times the body's tolerance, far inside the check's bound on
 /// them (1000 times).
@@ -6861,10 +6947,15 @@ thread_local! {
 fn tolerance_try() -> ToleranceTry {
     TOLERANCE_TRY
         .try_with(std::cell::Cell::get)
-        .unwrap_or(ToleranceTry::First)
+        .unwrap_or(ToleranceTry::First(ShortPiece::None))
 }
 
-/// Whether this thread is in a blend's second try, which builds as the releases up to 0.70.0 did:
+/// Notes `found` in the first try a pass is in.
+fn note_short_piece(found: ShortPiece) {
+    let _ = TOLERANCE_TRY.try_with(|c| c.set(ToleranceTry::First(found)));
+}
+
+/// Whether this thread is in a blend's looser try, which builds as the releases up to 0.70.0 did:
 /// trims that miss each other at a vertex meet at its UV point, whatever that raises
 /// (tangency-labs/solidcraft#38397). Some blends the first try refuses build only so: a pocket 80 m
 /// long, where the rounds of a corner miss each other by more than the tolerance.
@@ -6909,27 +7000,62 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     or_refused_at_the_wall(|| tight_then_looser(&run))
 }
 
-/// The two tries of [`or_at_a_looser_tolerance`].
+/// The tries of [`or_at_a_looser_tolerance`], and between them, where a contact line of the first
+/// runs past a corner by a piece too short for its tolerance ([`ShortPiece`]) and it is refused or
+/// leaves the piece out, one at the tolerance that tells the piece from none (`solidcore::blend::short_piece`,
+/// tangency-labs/solidcraft#41706). Where that does not build, what the first makes stands, the
+/// piece left out.
+///
+/// The finer tolerance is known before the blend, but can't be all it is worked at: it holds for the
+/// whole body, and what else is picked with the edge that passes the corner (a boss's foot, an edge
+/// it meets there) may build at the body's own tolerance only.
 fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside || in_a_last_try() {
         return run();
     }
-    let refused = match in_tolerance_try(ToleranceTry::First, &run) {
-        Err(e) if apart_at_a_corner(&e) => e,
+    let (first, state) = in_tolerance_try(ToleranceTry::First(ShortPiece::None), || {
+        (run(), tolerance_try())
+    });
+    let mut refused = match first {
+        Err(e) if !ends_the_work(&e) => e,
         other => return other,
     };
-    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    match in_tolerance_try(ToleranceTry::Looser, || {
-        crate::attempts::run("ops.blend.looser_tolerance", &run)
-    }) {
-        Ok(made) => Ok(made),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Err(_) => {
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
-            Err(refused)
+    let left_out = state == ToleranceTry::First(ShortPiece::LeftOut);
+    // a blend that runs into material is refused as that: its caller has a last try of its own
+    // for it (`BlendOptions::square_wall_runs`)
+    let into_material = matches!(
+        refused,
+        Error::TooLarge {
+            why: Some(RoomReason::RunsIntoMaterial),
+            ..
+        }
+    );
+    let met = left_out || (state == ToleranceTry::First(ShortPiece::Met) && !into_material);
+    for (try_, name) in [
+        (ToleranceTry::Finer, "ops.blend.finer_tolerance"),
+        (ToleranceTry::AsItIs, "ops.blend.as_it_is"),
+        (ToleranceTry::Looser, "ops.blend.looser_tolerance"),
+    ] {
+        let asked = match try_ {
+            ToleranceTry::Finer => met,
+            ToleranceTry::AsItIs => left_out,
+            _ => apart_at_a_corner(&refused),
+        };
+        if !asked {
+            continue;
+        }
+        let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+        match in_tolerance_try(try_, || crate::attempts::run(name, &run)) {
+            // what the first try refuses with, once it is run as it is
+            Err(e) if try_ == ToleranceTry::AsItIs && !ends_the_work(&e) => refused = e,
+            Err(e) if !ends_the_work(&e) => {
+                crate::session::note_back(note);
+                crate::session::failure_back(failed);
+            }
+            other => return other,
         }
     }
+    Err(refused)
 }
 
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`]. Every
@@ -13016,6 +13142,7 @@ fn carried_face_indices(
 /// the edges of its feet by index, their outlines, and the bores that run down through it past the
 /// face, in the frame of the face's slab ([`CarriedFace::origin`], `along`, `across`).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts about one face
 pub struct Raised {
     /// The face and the faces it runs on into in its own plane, by index, the face first. Empty
     /// only in the default, where they were not read.
@@ -13046,6 +13173,8 @@ pub struct Raised {
     pub lid_depth: [f64; 2],
     /// Whether the face ends before the round's contact line somewhere along the edge.
     pub short: bool,
+    /// Whether the contact crosses a straight smooth boundary onto a nonplanar support.
+    pub crosses_smooth_boundary: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
 }
@@ -13214,6 +13343,7 @@ pub fn raised_ordered(
                     .collect(),
                 lid_depth: raised.lid_depth,
                 short: raised.short,
+                crosses_smooth_boundary: raised.crosses_smooth_boundary,
                 ledge: raised.ledge,
             })
             .ok_or(Error::Exception))
@@ -16142,6 +16272,11 @@ fn chamfer_sides_impl_in(
 /// the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
 /// all the others.
 ///
+/// These two come first where `attempt` itself, or with the seams cleared, builds a chamfer that
+/// ends on that other edge: its mirror image there, of which only the cut-off strip can be left.
+/// Refused, they leave it standing, and are not run again. For a size only tried to see what fits it
+/// stands at once: the size named builds, and asked for itself it is built as here.
+///
 /// [`watching_traces_past_the_edge`]: solidcore::blend::fillet_executive::session::watching_traces_past_the_edge
 fn held_or_one_offset<T>(
     body: &Body,
@@ -16167,8 +16302,74 @@ fn held_or_one_offset<T>(
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
+    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
+    // seams cleared, where one was met: `seams` says so of a run before. `None` where refused, and
+    // where they were run already
+    let cleared = || with_seams_cleared(attempt);
+    let ended_run = std::cell::Cell::new(false);
+    let ended = |mut seams: bool| -> Result<Option<T>> {
+        if ended_run.replace(true) {
+            return Ok(None);
+        }
+        let note = crate::session::note();
+        let code = crate::session::code_now();
+        let held: [&dyn Fn() -> Result<T>; 2] = [&attempt, &cleared];
+        for (held, clears) in held.into_iter().zip([false, true]) {
+            if clears && !seams {
+                break;
+            }
+            let (made, met) = watching_seams_to_clear(|| {
+                crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
+                    crate::body::expecting_unchanged(body, edits, || {
+                        crate::body::keeping_ends_elsewhere(|| with_traces_ending_at_the_edge(held))
+                    })
+                })
+            });
+            seams |= met;
+            match made {
+                Ok(built) => return Ok(Some(built)),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e);
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::code_back(code);
+                }
+            }
+        }
+        Ok(None)
+    };
+    // `attempt` as it is, but where what it builds ends on another edge that the same two faces
+    // meet along (the mirror image of the edge's own end), the attempt that ends on the edge's own
+    // comes first. Where that is refused, what `attempt` builds stands; and at once for a size only
+    // tried to see what fits: up to three builds more for each would make a refusal wait
+    let own_ends_first = |attempt: &dyn Fn() -> Result<T>| -> Result<T> {
+        if estimated_sizes() || ended_run.get() {
+            return attempt();
+        }
+        let note = crate::session::note();
+        let code = crate::session::code_now();
+        let ((made, elsewhere), seams) =
+            watching_seams_to_clear(|| crate::body::refusing_ends_elsewhere(body, edits, attempt));
+        if !elsewhere
+            || matches!(
+                made,
+                Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
+            )
+        {
+            return made;
+        }
+        crate::session::note_back(note);
+        crate::session::code_back(code);
+        if let Some(built) = ended(seams)? {
+            return Ok(built);
+        }
+        crate::body::expecting_unchanged(body, edits, || {
+            crate::body::keeping_ends_elsewhere(attempt)
+        })
+    };
     let ((first, seam_to_clear), mut past_the_edge) =
-        watching_traces_past_the_edge(|| watching_seams_to_clear(attempt));
+        watching_traces_past_the_edge(|| watching_seams_to_clear(|| own_ends_first(&attempt)));
     let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -16179,7 +16380,7 @@ fn held_or_one_offset<T>(
     };
     if seam_to_clear {
         let (cleared, past) = watching_traces_past_the_edge(|| {
-            crate::body::expecting_unchanged(body, edits, || with_seams_cleared(attempt))
+            crate::body::expecting_unchanged(body, edits, || own_ends_first(&cleared))
         });
         past_the_edge |= past;
         match cleared {
@@ -16207,38 +16408,10 @@ fn held_or_one_offset<T>(
             crate::session::code_back(code);
         }
     }
-    // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
-    // seams cleared
+    // (solidcraft#41907) ended at the edge's end
     if past_the_edge && first_asked && !estimated_sizes() {
-        let mut seams = seam_to_clear;
-        for clear in [false, true] {
-            if clear && !seams {
-                break;
-            }
-            let (held, seam) = watching_seams_to_clear(|| {
-                crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
-                    crate::body::expecting_unchanged(body, edits, || {
-                        with_traces_ending_at_the_edge(|| {
-                            if clear {
-                                with_seams_cleared(attempt)
-                            } else {
-                                attempt()
-                            }
-                        })
-                    })
-                })
-            });
-            seams |= seam;
-            match held {
-                Ok(built) => return Ok(built),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e);
-                }
-                Err(_) => {
-                    crate::session::note_back(note);
-                    crate::session::code_back(code);
-                }
-            }
+        if let Some(built) = ended(seam_to_clear)? {
+            return Ok(built);
         }
     }
     match refused {
