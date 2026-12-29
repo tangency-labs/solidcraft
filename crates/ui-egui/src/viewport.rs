@@ -9227,8 +9227,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // The edges and corners of a section's cut faces, after the model's own as near.
     if options.cut_faces {
         for (dd, hit) in crate::cut_face::borders(app, proj, pos, edge_reach) {
+            // Last of the vertices as near: any of the model's own goes first.
+            let key = (dd, f64::INFINITY);
             match hit {
-                Hit::CutVertex { point, .. } if dd < 7.0 && bestv.wants(dd) && visible(point, slack) => bestv.offer(dd, hit),
+                Hit::CutVertex { point, .. } if dd < 7.0 && bestv.wants(key) && visible(point, slack) => bestv.offer(key, hit),
                 Hit::CutEdge { point, .. } if beste.wants((dd, false)) && visible(point, slack) => beste.offer((dd, false), hit),
                 _ => {}
             }

@@ -2241,6 +2241,7 @@ mod tests {
     use crate::Session;
     use serde_json::json;
     use solidcraft_math::det::DetMath;
+    use solidcraft_values::Vec3;
 
     fn run(s: &mut Session, c: &str, p: Value) -> Value {
         s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))

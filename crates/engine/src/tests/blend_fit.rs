@@ -5834,7 +5834,7 @@ fn a_rods_round_saved_by_0_72_0_as_a_conic_opens_the_same() {
     assert!(s.doc.certify_geometry);
     let body = |s: &Session| s.model.state().bodies[0].body.clone();
     // the kernel's own form of the body: every face's definition read and proved
-    assert!(body(&s).is_manifold_solid().unwrap());
+    assert!(body(&s).view().unwrap().is_manifold_solid());
     let want = blended_rod_volume([25.0, 90.0], 4.2e-9, "solid.fillet");
     // (the end off square takes less than 2e-4 mm³)
     let saved = volume(&mut s);
@@ -5848,7 +5848,7 @@ fn a_rods_round_saved_by_0_72_0_as_a_conic_opens_the_same() {
     assert_eq!(feature_error(&s, "Fillet1"), None);
     let rebuilt = volume(&mut s);
     assert!((rebuilt - want).abs() < 1e-3, "{rebuilt} for {want}");
-    assert!(body(&s).is_manifold_solid().unwrap());
+    assert!(body(&s).view().unwrap().is_manifold_solid());
 }
 
 /// #41804: a chamfer on the edge between a cylinder and a leaning flat, the cylinder's seam on the edge.

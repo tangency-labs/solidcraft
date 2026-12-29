@@ -3545,7 +3545,7 @@ fn intersection_curve_of_two_equal_circles_is_two_whole_ellipses() {
     for side in [1.0, -1.0] {
         let flat: Vec<_> = wires.iter().filter(|w| w.pts.iter().all(|p| (p.y - side * p.z).abs() < 1e-4)).collect();
         let [w] = flat[..] else { panic!("{} curves in y = {side} z", flat.len()) };
-        let length: f64 = w.exact.iter().map(|c| arc_length(&c.curve, Some(c.interval)).unwrap()).sum();
+        let length: f64 = w.exact.iter().map(|c| arc_length(&c.curve.to_scx().unwrap(), Some(c.interval)).unwrap()).sum();
         let gap = w.pts[0].dist(w.pts[w.pts.len() - 1]);
         assert!((length - 76.40396).abs() < 1e-3 && gap < 1e-5, "{length} long, open by {gap}");
     }
