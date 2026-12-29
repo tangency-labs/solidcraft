@@ -1352,8 +1352,10 @@ pub struct JointAddedResult {
     pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
-    /// moves neither (#12867); or a `face` point on the border between faces: which one was taken,
-    /// and the others there. Left out when there is none.
+    /// moves neither (#12867); or a joint between two parts that an import's rigid group holds
+    /// together, which moves neither until `component.unlock` releases them (#40329); or a `face`
+    /// point on the border between faces: which one was taken, and the others there. Left out when
+    /// there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -2190,9 +2192,10 @@ pub struct DriveJointResult {
     /// How many more there are than `followed` lists. Left out when it lists them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followed_omitted: Option<usize>,
-    /// Why the joint can move nothing: it is suppressed, its origins are lost, its chain joins
-    /// nothing grounded, the position marker it is held from is rolled back, or, when nothing
-    /// moved, the first held value's reason.
+    /// Why the joint can move nothing: it is suppressed, its origins are lost, an import's rigid
+    /// group holds both its parts (`component.unlock` releases them), its chain joins nothing
+    /// grounded, the position marker it is held from is rolled back, or, when nothing moved, the
+    /// first held value's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The occurrence joined to nothing grounded, when that is the reason.
@@ -3289,6 +3292,17 @@ pub struct LimitStop {
     pub limit: LimitSide,
 }
 
+/// A value a reach would have moved, which an expression keeps where it is.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct ExpressionStop {
+    /// The joint, by name.
+    pub joint: String,
+    /// The coordinate the expression sets (angle, distance, …), by name.
+    pub value: Option<String>,
+    /// The expression, as it was typed.
+    pub expression: String,
+}
+
 /// The closed loop that stopped a reach.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReachLoopStop {
@@ -3331,6 +3345,10 @@ pub struct ReachResult {
     pub stopped_by_limit: Option<Vec<LimitStop>>,
     /// The closed loop that stopped it (its chain alone gets closer); `null` when none.
     pub stopped_by_loop: Option<ReachLoopStop>,
+    /// The values on its way that expressions set, short of the point: a reach doesn't move them
+    /// (`joint.drive` does, and drops the expression). Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_by_expression: Vec<ExpressionStop>,
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
     /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,

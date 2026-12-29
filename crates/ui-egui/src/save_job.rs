@@ -363,6 +363,9 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
 fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Session, solidcraft_engine::Result<Value>)>, request: ControlSave) {
     let ControlSave { reply, params, check, scope, chat_turn, batch, exported_with_save } = request;
     let cancelled = matches!(&outcome, Some((_, Err(solidcraft_engine::EngineError::Cancelled(_)))));
+    // As a save written here says them; not when another design is shown now.
+    let shown = outcome.as_ref().is_some_and(|(copy, _)| app.session.uid == copy.uid && app.session.document_id == copy.document_id);
+    let before = (batch.is_none() && shown).then(|| app.session.design_revision());
     let (r, batch_reply) = solidcraft_engine::io::vfs::scoped(scope, || {
         crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| {
             let r = take_up_control(app, command, &params, outcome, cancelled, exported_with_save);
@@ -377,7 +380,11 @@ fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Se
         Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(command, e)),
     };
     crate::operations::ended(app, &format!("save:{command}"), ended);
-    let _ = reply.send(crate::control::save_reply(batch_reply.map_or(r, Ok), check));
+    let mut answer = crate::control::save_reply(batch_reply.map_or(r, Ok), check);
+    if let Some(before) = before {
+        crate::control::say_revisions(&mut answer, before, app.session.design_revision());
+    }
+    let _ = reply.send(answer);
 }
 
 fn take_up_control(
@@ -804,6 +811,9 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let mut skipped = Vec::new();
 
     crate::documents::for_each_session_mut(app, |_, _, session| {
+        if session.is_dirty() {
+            session.recheck_read_only();
+        }
         let refreshing =
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
         let host_busy = pending_uids.contains(&session.uid)
@@ -1126,15 +1136,15 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
                         }
                     }
                     Err(e) => {
-                        let err_str = e.to_string();
-                        errors.push((session.doc.name.clone(), err_str.clone()));
+                        errors.push((session.doc.name.clone(), e.to_string()));
+                        let (reason, error) = solidcraft_engine::save_all_failure(&e);
                         let path = session.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok());
                         skipped.push(SaveAllSkipped {
                             document_id: session.document_id.clone(),
                             name: session.doc.name.clone(),
                             path,
-                            reason: "error".to_owned(),
-                            error: Some(err_str),
+                            reason,
+                            error,
                         });
                     }
                 }
@@ -2297,6 +2307,35 @@ mod tests {
         assert!(bh.app.session.is_dirty(), "untitled active tab remains dirty");
     }
 
+    /// An agent's Save All gives a design whose file another program writes during its save the reason
+    /// it gives one changed before: `changed_on_disk`, with no `error`.
+    #[test]
+    fn a_programmatic_save_all_says_a_file_changed_during_its_save_as_one_changed_before() {
+        /// The other program: writes the file when the save says it is writing its own.
+        struct Meanwhile(std::path::PathBuf);
+        impl solidcraft_engine::kernel::watch::Watch for Meanwhile {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn progress(&self, stage: &'static str, _: usize, _: usize) {
+                if stage == "writing" {
+                    std::fs::write(&self.0, b"theirs").unwrap();
+                }
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("changed.sc");
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("file.save_as", json!({"path": path.to_string_lossy()})).unwrap();
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let watch = std::sync::Arc::new(Meanwhile(path.clone()));
+        let reply = solidcraft_engine::kernel::watch::watching(watch, || h.app.run("file.save_all", json!({}))).unwrap();
+        assert_eq!((&reply["skipped"][0]["reason"], &reply["skipped"][0]["error"]), (&json!("changed_on_disk"), &Value::Null), "{reply}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert!(h.app.session.is_dirty());
+    }
+
     /// Save All says what each design's save warned of, naming the design, as Save does.
     #[test]
     fn save_all_says_each_designs_save_warnings_by_name() {
@@ -2543,6 +2582,9 @@ mod tests {
             assert_eq!(reply["result"]["path"], path.as_ref());
             reply["result"]["path"] = json!("<file>");
         }
+        // The numbers go on from one save to the next: only whether the save changed the design.
+        let moved = reply["revisions"]["after"].as_u64().unwrap() > reply["revisions"]["before"].as_u64().unwrap();
+        reply["revisions"] = json!(moved);
         let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
         (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
     }

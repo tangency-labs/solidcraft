@@ -340,10 +340,14 @@ pub fn product_bounds(s: &Session) -> Result<Aabb3> {
 /// The Point Clouds folder's tree key (`Visibility::hidden_folders`).
 pub const POINT_CLOUDS_FOLDER: &str = "c0/point_clouds";
 
-/// The point clouds drawn now: shown, in a shown folder.
+/// Is the point cloud drawn now: shown, in a shown folder?
+pub fn point_cloud_shown(s: &Session, cloud: &solidcraft_doc::point_cloud::PointCloud) -> bool {
+    cloud.visible && !s.folder_hidden(POINT_CLOUDS_FOLDER)
+}
+
+/// The point clouds drawn now ([`point_cloud_shown`]).
 pub fn shown_point_clouds(s: &Session) -> impl Iterator<Item = &solidcraft_doc::point_cloud::PointCloud> {
-    let folder = !s.folder_hidden(POINT_CLOUDS_FOLDER);
-    s.doc.point_clouds.iter().filter(move |c| folder && c.visible)
+    s.doc.point_clouds.iter().filter(move |c| point_cloud_shown(s, c))
 }
 
 /// [`bounds`] without meshing anything: a body not meshed yet counts with its outline
@@ -674,7 +678,7 @@ fn grid_shared_step(b: &GridBlend) -> f64 {
 /// Both values are the step of the lines the viewport draws ([`grid_drawn_step`]). Away from a
 /// cross-fade that is [`GridDrawContext::grid_step`]'s minor. Inside a nested cross-fade it is the
 /// finer level, for the whole fade, including the half where `grid_step` still names that finer
-/// level. The snap sits on those lines. There is no second lattice between them.
+/// level. The snap sits on those lines. The lattice between them is [`sketch_grid_fine_step`].
 pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
     sketch_grid_step_with(half_height, GridDrawContext::default())
 }
@@ -682,6 +686,12 @@ pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
 pub fn sketch_grid_step_with(half_height: f64, ctx: GridDrawContext) -> (f64, f64) {
     let drawn = grid_drawn_step(half_height, ctx);
     (drawn, drawn)
+}
+
+/// The step of the finer lattice a sketch's points snap to when they do not snap to the visible
+/// crossings (`Prefs.sketch_snap_to_visible_grid` off): a tenth of the `drawn` step (#41286).
+pub fn sketch_grid_fine_step(drawn: f64) -> f64 {
+    drawn / 10.0
 }
 
 /// Length snap step for 3D manipulator drags at this zoom, in model millimetres.
@@ -1304,6 +1314,13 @@ pub fn picture_shown_asked(p: &serde_json::Value) -> bool {
     PICTURE_SHOWN_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
 }
 
+/// `cam` framing what `s` shows, looking the same way: a model render's `fit`. `s` is what the
+/// picture is drawn from ([`picture_shown`]), so bodies left out of it do not count.
+pub fn picture_fit(s: &Session, mut cam: Camera) -> Result<Camera> {
+    cam.fit(&solidcraft_render::view_bounds(&bounds(s)?));
+    Ok(cam)
+}
+
 /// A copy of `s` to draw one picture from ([`Session::drawn_copy`]), showing what `p` asks
 /// ([`PICTURE_SHOWN_KEYS`]): `isolate` first (as `browser.visibility` with `isolate: true`), then
 /// `hide` (as `browser.visibility` with `visible: false`), then each `opacity` (as
@@ -1452,6 +1469,20 @@ pub(crate) fn visible_body_meshes<'a>(
     state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
 }
 
+/// Keep the backend's reason and identify the occurrence the viewer could not draw.
+pub fn tessellation_error(body: &solidcraft_doc::ModelBody, error: &solidcraft_kernel::KernelError) -> String {
+    format!("{} {error}", tessellation_hint(body)).replace(char::is_control, " ")
+}
+
+pub(crate) fn tessellation_hint(body: &solidcraft_doc::ModelBody) -> String {
+    format!("{} — Tessellation failed for this body.", body.name).replace(char::is_control, " ")
+}
+
+/// Pictures must account for every visible body before the renderer can write anything.
+pub(crate) fn picture_mesh(body: &solidcraft_doc::ModelBody) -> Result<Arc<solidcraft_geom::Mesh>> {
+    body.try_mesh().map_err(|e| EngineError::Other(tessellation_error(body, &e)))
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1532,6 +1563,7 @@ fn build_scene(
                             width,
                             on_top: false,
                             motion_slot: 0,
+                            sides: None,
                         });
                     }
                 }
@@ -1542,7 +1574,15 @@ fn build_scene(
     let axis = cam.half_height() * 0.25;
     for ((name, d), col) in [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().zip(p.axes) {
         if guides.axes && !s.visibility.hidden_origin.iter().any(|h| h == name) {
-            sc.lines.push(SceneLine { points: vec![Vec3::ZERO, d * axis], color: col, alpha: 1.0, width: 1.6, on_top: false, motion_slot: 0 });
+            sc.lines.push(SceneLine {
+                points: vec![Vec3::ZERO, d * axis],
+                color: col,
+                alpha: 1.0,
+                width: 1.6,
+                on_top: false,
+                motion_slot: 0,
+                sides: None,
+            });
         }
     }
     let selected_occurrences: Vec<String> = s
@@ -1598,7 +1638,7 @@ fn build_scene(
         // How much of its opacity the body is shown with.
         let shown = s.display_opacity(&body.name) as f32;
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
-        let mesh = body.mesh();
+        let mesh = picture_mesh(body)?;
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1678,14 +1718,25 @@ fn build_scene(
             && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
             for (a, b) in markings.segments(body, &mesh) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot, sides: None });
             }
         }
+        // Drawn solid, the body hides the edges behind it, which the pictures leave out.
+        let solid = body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH && (selected || all_faces_opaque != Some(false));
+        let sides = if solid { cad_geom::edge_sides::edge_sides(&mesh) } else { Vec::new() };
         for (i, e) in mesh.edges.iter().enumerate() {
             if !mesh.shaded_edge_visible(i) {
                 continue;
             }
-            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false, motion_slot });
+            sc.lines.push(SceneLine {
+                points: e.clone(),
+                color: p.edge,
+                alpha: shown,
+                width: 1.2,
+                on_top: false,
+                motion_slot,
+                sides: sides.get(i).copied().flatten(),
+            });
         }
         // The outline of the body where each section plane cuts what the section keeps, and
         // where two planes' cuts meet.
@@ -1694,7 +1745,7 @@ fn build_scene(
             let cut = section_segments(&mesh, c.origin, c.normal);
             let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
             for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0 });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0, sides: None });
                 segments.push((a, b));
             }
         }
@@ -1715,7 +1766,15 @@ fn build_scene(
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
         tracked_ok = false;
-        sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+        sc.lines.push(SceneLine {
+            points: line.points.clone(),
+            color: p.isocurve,
+            alpha: 1.0,
+            width: 1.4,
+            on_top: false,
+            motion_slot: 0,
+            sides: None,
+        });
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);
@@ -1728,7 +1787,15 @@ fn build_scene(
         let own = s.doc.sketch_color(ss.feature);
         let text_colors = sketch_text_colors(&s.doc, ss.feature, &ss.sketch);
         for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
-            sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
+            sc.lines.push(SceneLine {
+                points: pts,
+                color: col,
+                alpha: 1.0,
+                width: if cons { 1.0 } else { 1.6 },
+                on_top: active,
+                motion_slot: 0,
+                sides: None,
+            });
         }
         for wire in &ss.sketch.wires {
             if let Some(diameter) = wire.ink_diameter {
@@ -1740,12 +1807,13 @@ fn build_scene(
                     width: (diameter * 8.0).clamp(0.5, 1024.0),
                     on_top: false,
                     motion_slot: 0,
+                    sides: None,
                 });
             }
         }
     }
     for (_, points) in s.shown_routes() {
-        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0 });
+        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0, sides: None });
     }
     if let Some(out) = tracked_out {
         *out = tracked_ok.then_some(tracked);
@@ -1764,6 +1832,21 @@ pub fn section_segments(m: &solidcraft_geom::Mesh, o: Vec3, n: Vec3) -> Vec<(Vec
         cut_triangle(m, t, o, n, eps, tol, &mut out);
     }
     out
+}
+
+/// The middle of what `plane` cuts, on the plane: of the box, in the plane's axes, around the
+/// outlines of its cut through every body on show, whatever other planes hide. Where Look At
+/// centres the view on a section; none when the plane cuts no body.
+pub fn section_middle(s: &Session, plane: &SectionPlane) -> Option<Vec3> {
+    let on = Plane::from_normal(plane.origin, plane.normal)?;
+    let state = s.world_state().ok()?;
+    let mut cut: Vec<[f64; 3]> = Vec::new();
+    for (_, body) in visible_body_meshes(s, &state) {
+        let lines = section_segments(&body.mesh(), plane.origin, plane.normal);
+        cut.extend(lines.into_iter().flat_map(|(a, b)| [on.to_local(a), on.to_local(b)]).map(|p| [p.x, p.y, 0.0]));
+    }
+    let [x, y, _] = solidcraft_kernel::points::point_bounds_center(cut)?;
+    Some(on.to_world(Vec2::new(x, y))).filter(|p| p.is_finite())
 }
 
 /// The part of a cut outline segment `a`–`b` of plane `own` (from [`section_segments`]) that
@@ -2386,6 +2469,27 @@ mod tests {
         assert!(sc.meshes.iter().any(|m| Arc::ptr_eq(&m.mesh, &body)));
     }
 
+    #[test]
+    fn snapshot_and_product_scenes_only_require_visible_meshes() {
+        let mut s = Session::default();
+        let cam = Camera::default();
+        let empty = |s: &Session| {
+            assert!(scene(s, &cam).unwrap().meshes.is_empty());
+            assert!(crate::product_scene::extract(s).unwrap().meshes.is_empty());
+        };
+        empty(&s);
+        s.execute("solid.box", &json!({"length": 4, "width": 3, "height": 2, "body_name": "Plate"})).unwrap();
+        let body = s.model.state().bodies[0].clone();
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": false})).unwrap();
+        empty(&s);
+        assert!(!body.reference_ready());
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": true})).unwrap();
+        let mesh = scene(&s, &cam).unwrap().meshes[0].mesh.clone();
+        assert_eq!(mesh.triangles.len(), 12);
+        assert!(Arc::ptr_eq(&mesh, &body.cached_mesh().unwrap()));
+        assert!(Arc::ptr_eq(&mesh, &crate::product_scene::extract(&s).unwrap().meshes[0].mesh));
+    }
+
     /// A render can leave out the ground grid and the origin's axes (a box straddling Z 0 is cut
     /// through by the grid), each on its own; the body's own lines stay.
     #[test]
@@ -2440,6 +2544,13 @@ mod tests {
         assert_eq!(drawn(&isolated), [100.0]);
         let both = shown(json!({"isolate": ["Screw", "Nut"], "hide": ["Nut"]}));
         assert!(both.body_visible("Screw") && !both.body_visible("Nut"), "hide applies after isolate");
+        // Fitted, the picture frames what it shows, not the design; the direction stays.
+        let framed = picture_fit(&isolated, cam).unwrap();
+        let middle = framed.target;
+        assert!((middle.x - 62.5).abs() < 1e-6 && (middle.y - 2.5).abs() < 1e-6 && (middle.z - 2.5).abs() < 1e-6, "on the screw: {middle:?}");
+        assert!(framed.distance < cam.distance / 4.0, "{} of {}", framed.distance, cam.distance);
+        assert_eq!((framed.yaw, framed.pitch), (cam.yaw, cam.pitch));
+        assert_eq!(picture_fit(&s, cam).unwrap().distance, cam.distance, "the design itself: as Home frames it");
         let faded = shown(json!({"opacity": [{"percent": 25, "bodies": ["Housing"]}]}));
         assert_eq!(drawn(&faded), [25.0, 100.0, 100.0]);
 
@@ -2640,6 +2751,7 @@ mod tests {
                 width: 3.0,
                 on_top: false,
                 motion_slot: 0,
+                sides: None,
             });
             let img = solidcraft_viewport::render(&sc, &cam, 300, 220);
             let px = || img.rgba.chunks(4);
