@@ -1080,6 +1080,61 @@ fn a_flanged_enclosure_s_near_coplanar_walls_merge_and_the_body_is_valid() {
     assert!(v.ok(), "{v:?}");
 }
 
+/// #13701: the flanged enclosure's rim, floor, one side wall and the gusset's side, drafted 2
+/// degrees along -x about the gusset's face x = 69 or the pocket's end wall x = 77. Both were refused
+/// once ("Bad Edge fails pE->ValidateGeometry"). Over x each drafted face moves by (xn - x) t,
+/// with xn the neutral plane and t = tan 2 degrees.
+///
+/// - The outline, 80 x 79 with corners of radius 3, has the area A and its middle at x = 40. The rim
+///   tilts over it: A (32.5 - (xn - 40) t). The flange adds 20 x 79 x 2.5.
+/// - The pocket stays 30 deep, as rim and floor tilt alike. About x = 69 its wall y = 76 moves with
+///   the gusset's side y = 68, so the gusset stays 8 x 8. About x = 77 its wall y = 3 moves and the
+///   gusset narrows.
+/// - The two pins, radius 2.5, stand at x = 31.11 and 59.05 and reach down to the tilted floor.
+///
+/// About x = 77 the floor, 2.5 thick, is at the underside where (77 - x) t = 2.5, at x = 5.409, and
+/// the pocket ends at x = 3. There it opens in a slot, which adds three edges and two vertices. 0.66.0
+/// still left the underside closed. It subtracted the pocket's wedge below the underside too,
+/// 7.658 mm3 that lie outside the body, and gave 38062.692 mm3.
+#[test]
+fn drafts_of_a_flanged_enclosure_have_their_closed_forms_and_open_the_floor() {
+    let t = 2.0_f64.to_radians().det_tan();
+    let outline = 80.0 * 79.0 - 9.0 * (4.0 - std::f64::consts::PI);
+    for (wall, neutral, counts, by_hand) in [
+        ([10.333333333333336, 76.0, 12.5], [69.0, 73.33333333333333, 7.5], [29, 72, 48], 40468.873946),
+        ([60.55555555555555, 3.0, 7.5], [77.0, 53.55555555555555, 7.500000000000001], [29, 75, 50], 38070.350252),
+    ] {
+        let mut s = replay(include_str!("../../../../examples/regressions/step_export_flanged_enclosure.json"));
+        let faces =
+            json!([[75.33333333333333, 73.33333333333333, 32.5], wall, [22.242280892049127, 18.989983911611844, 2.5], [71.66666666666666, 68, 7.5]]);
+        let plane = json!({"normal": [-1, 0, 0], "origin": neutral});
+        s.execute("solid.draft", &json!({"angle": "2 deg", "faces": faces, "neutral": plane})).unwrap();
+        let xn = neutral[0];
+        // the integral of (xn - x) t over x from a to b
+        let moved = |a: f64, b: f64| ((xn - a) * (xn - a) - (xn - b) * (xn - b)) * t / 2.0;
+        let mut want = outline * (32.5 - (xn - 40.0) * t) + 20.0 * 79.0 * 2.5;
+        want -= 30.0 * (73.0 * 74.0 + moved(3.0, 77.0));
+        want += 30.0 * if xn == 69.0 { 64.0 } else { 64.0 - moved(69.0, 77.0) };
+        want += std::f64::consts::PI * 6.25 * (6.0 + (2.0 * xn - 31.11 - 59.05) * t);
+        // the slot, as long as the floor would lie below the underside: 73 + u t wide and u t - 2.5
+        // deep at u = xn - x
+        let (from, to) = (2.5 / t, xn - 3.0);
+        if to > from {
+            let below = |u: f64| 73.0 * (u * u * t / 2.0 - 2.5 * u) + u * u * u * t * t / 3.0 - 2.5 * u * u * t / 2.0;
+            want += below(to) - below(from);
+        }
+        assert!((want - by_hand).abs() < 1e-6, "closed form {want}, not {by_hand}");
+        let state = s.model.state();
+        let body = &state.body("Unterteil").unwrap().body;
+        let m = solidcraft_kernel::measure(body).unwrap();
+        assert!((m.volume - want).abs() < 1e-9 * want, "about x = {xn}: {}, not {want}", m.volume);
+        assert_eq!([m.merged.faces, m.merged.edges, m.merged.vertices], counts, "about x = {xn}");
+        assert_eq!(m.shells, 1, "about x = {xn}");
+        let v = solidcraft_kernel::validity(body);
+        assert!(v.ok(), "about x = {xn}: {v:?}");
+    }
+}
+
 #[cfg(feature = "solidcore")]
 /// The body's STEP text, which reads back without warnings as one closed solid of the same
 /// volume and area, and the number of faces the file holds.
@@ -4526,6 +4581,50 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
     }
 }
 
+/// #42828 is about a step at a bend, where one wall ends below the other. Two walls trimmed by one
+/// sloping plane each, equally high at a bend of 0.42 degrees, are no step: their rims cross a few
+/// micrometres off the corner, and a side begun there lay almost on another one ("Face has partially
+/// Coincident Edges"). A wall holds the sheet's area by the thickness, less the mitre on the inside
+/// and more by it on the outside; what the slope changes in the mitre is below 1e-4.
+#[test]
+fn walls_equally_high_at_a_gentle_bend_with_rising_rims_thicken() {
+    // the first wall's length, the second one's end, the height at the bend, the slope, the thickness
+    for (first, end, height, slope, thickness, symmetric) in [
+        (26.34, [72.498_759_812_996_84, 0.338_367_442_388_700_4], 13.59, 0.1016, -2.32, false),
+        (26.34, [72.498_759_812_996_84, 0.338_367_442_388_700_4], 13.59, 0.1016, 2.32, true),
+        (58.12, [117.078_415_913_654_54, -0.432_195_502_669_795_84], 15.69, 0.1322, 0.99, false),
+        (46.25, [63.989_523_377_005_284, -0.130_039_827_295_830_7], 18.96, 0.1, 1.7, false),
+    ] {
+        let (dx, dy): (f64, f64) = (end[0] - first, end[1]);
+        let second = (dx * dx + dy * dy).sqrt();
+        let mut s = crate::session();
+        for (name, points, rise, middle) in [
+            ("A", json!([[0, 0], [first, 0]]), [-slope, 0.0], [first / 2.0, 0.0, 1.0]),
+            ("B", json!([[first, 0], end]), [slope * dx / second, slope * dy / second], [first + dx / 2.0, dy / 2.0, 1.0]),
+        ] {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": name})),
+                ("sketch.line", json!({"points": points})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": name, "curves": ["l1"], "distance": 60, "body_name": name})),
+                ("surface.trim", json!({"body": name, "plane": {"origin": [first, 0, height], "normal": [-rise[0], -rise[1], 1]}, "keep": [middle]})),
+            ] {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+            }
+        }
+        let what = format!("{first} by {height}, {thickness}, symmetric: {symmetric}");
+        s.execute("surface.stitch", &json!({"bodies": ["A", "B"], "allow_open": true, "body_name": "Z"})).unwrap();
+        s.execute("surface.thicken", &json!({"bodies": ["Z"], "thickness": thickness, "symmetric": symmetric, "body_name": "T"}))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let area = height * (first + second) + 0.5 * slope * (first * first + second * second);
+        let thick = f64::abs(thickness);
+        // (each of these goes to the inside; half to either side has no mitre left over)
+        let mitre = if symmetric { 0.0 } else { thick * thick * f64::abs(dy) / (second + dx) * height };
+        let (got, want) = (volume(&s, "T"), area * thick - mitre);
+        assert!((got - want).abs() < 1e-4, "{what}: {got}, not {want}");
+    }
+}
+
 /// Two hollowed twisted vanes crossing at right angles join into one valid body. Each vane is a
 /// 3 mm thickened ruled loft between two 40 mm lines a quarter turn apart, 50 mm apart in z,
 /// shelled 3 mm with both broad faces removed; the second is the first turned a quarter turn
@@ -4832,6 +4931,41 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     let want = half_torus - cross - holes - notch;
     let got = volume(&s, "Part");
     assert!((got - want).abs() < 5e-5, "volume {got}, want {want} (notch {notch}, cross {cross}, holes {holes})");
+}
+
+/// #43257: two walls stitched at a corner of 0.15 to 0.3 degrees, their tops sloping down to it, thickened
+/// half to each side. 0.75.0 built them. Then two halves joined with rims almost on each other were taken as
+/// built and refused by the last check ("Face has partially Coincident Edges"). What one side gains at the
+/// corner the other loses, so the wall holds the sheet's area by the thickness.
+#[test]
+fn walls_with_sloping_tops_at_a_gentle_corner_thicken_half_each_way() {
+    for (degrees, first, second, height, slope, thickness) in
+        [(0.2, 56.23, 52.28, 17.95, 0.1547, 0.72), (0.15, 35.52, 50.4, 23.5, 0.1, 1.37), (0.3, 57.86, 29.7, 17.52, 0.1, 0.41)]
+    {
+        let (sin, cos) = f64::to_radians(degrees).det_sin_cos();
+        let end = [first + second * cos, second * sin];
+        let mut s = crate::session();
+        for (name, points, normal, inside) in [
+            ("A", json!([[0, 0], [first, 0]]), json!([slope, 0, 1]), json!([first / 2.0, 0, 1])),
+            ("B", json!([[first, 0], end]), json!([-slope * cos, -slope * sin, 1]), json!([(first + end[0]) / 2.0, end[1] / 2.0, 1])),
+        ] {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": name})),
+                ("sketch.line", json!({"points": points})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": name, "curves": ["l1"], "distance": 3.0 * height, "body_name": name})),
+                ("surface.trim", json!({"body": name, "plane": {"origin": [first, 0, height], "normal": normal}, "keep": [inside]})),
+            ] {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+            }
+        }
+        s.execute("surface.stitch", &json!({"bodies": ["A", "B"], "allow_open": true, "body_name": "Z"})).unwrap();
+        s.execute("surface.thicken", &json!({"bodies": ["Z"], "thickness": thickness, "symmetric": true, "body_name": "T"}))
+            .unwrap_or_else(|e| panic!("{degrees} degrees: {e}"));
+        let want = thickness * (height * (first + second) + 0.5 * slope * (first * first + second * second));
+        let got = volume(&s, "T");
+        assert!((got - want).abs() < 1e-7 * want, "{degrees} degrees: {got}, not {want}");
+    }
 }
 
 /// Dynamic feature-body selection on `solid.combine`: selecting a `Pattern` feature in

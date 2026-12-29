@@ -278,6 +278,9 @@ pub struct BoreOrigin {
     pub path: Vec<u64>,
     pub circle: String,
     pub end: String,
+    /// The flat end is reached over widening internal cones from the cylindrical wall.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub past_chamfer: bool,
 }
 
 /// Change an inserted standard part's size or length, rebuilding it in place; its joints keep it
