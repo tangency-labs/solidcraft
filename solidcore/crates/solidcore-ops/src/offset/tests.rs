@@ -145,6 +145,56 @@ fn a_round_past_the_moved_edge_is_refused_where_it_is_named_a_fillet() {
     }
 }
 
+/// solidcraft#41279 beside solidcraft#41254: a plate 40 x 20 x 8 with a half-round end of radius 10,
+/// which slides along the plate's sides, and near it a round boss of radius 3 with a filleted foot of
+/// radius 2. The end moved in by 5 stays clear of the foot and takes 5 x 20 x 8 off. Moved in by 12
+/// its edge passes under the round, and by 30 past the whole boss: both are refused, and the body is
+/// as it was.
+#[test]
+fn a_round_end_that_slides_under_a_filleted_foot_is_refused() {
+    all_fixes();
+    let union = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    // (turned half round, its seam inside the plate, so the end is one face)
+    let end = make_cylinder([0.0; 3], 10.0, 8.0).unwrap();
+    end.transform(&[
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [40.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let plate = union(make_box([0.0, -10.0, 0.0], [40.0, 20.0, 8.0]).unwrap(), end);
+    let b = union(plate, make_cylinder([34.0, 0.0, 8.0], 3.0, 12.0).unwrap());
+    let foot = edge_at(&b, [34.0, 3.0, 8.0]);
+    blend(&b, Blend::Round, &[foot], &[2.0], &[], Corners::Filled).unwrap();
+    let before = volume(&b);
+    // the foot's middle, at 45 degrees round its section's centre, 5 from the boss's axis and 2 up
+    let off = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let on_foot = [34.0, 5.0 - off, 10.0 - off];
+    for (d, refused) in [(5.0, false), (12.0, true), (30.0, true)] {
+        let b = b.copy().unwrap();
+        let o = order(&b);
+        let round_end = through(&b, &o, [50.0, 0.0, 4.0]);
+        let told = [through(&b, &o, on_foot)];
+        let motion = Motion {
+            translate: [-d, 0.0, 0.0],
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 0.0,
+        };
+        let r = transform_face_telling(&b, &o, round_end, motion, &told, Contract::Proved);
+        assert_eq!(r.is_err(), refused, "by {d}: {r:?}");
+        let want = before - if refused { 0.0 } else { 160.0 * d };
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "by {d}: {got} vs {want}");
+        b.check_solid().unwrap();
+    }
+}
+
 const ABC: f64 = 6000.0;
 
 fn rel(a: f64, b: f64) -> f64 {
