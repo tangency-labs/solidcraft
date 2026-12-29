@@ -598,6 +598,25 @@ pub fn reorder(app: &mut SolveApp, tab: &str, id: &str, panel: &str, before: Opt
     }
 }
 
+/// `order`, the plugin buttons on the ribbon, with those of `saved` whose plugin is off or gone:
+/// each keeps its place, after the one it followed. Past [`MAX_PLUGIN_ORDER`] the absent ones are
+/// left out, so a button that is there never is for their sake.
+fn with_absent(mut order: Vec<String>, saved: &[String]) -> Vec<String> {
+    order.truncate(MAX_PLUGIN_ORDER);
+    let mut previous: Option<&String> = None;
+    for id in saved {
+        if !order.contains(id) {
+            if order.len() >= MAX_PLUGIN_ORDER {
+                continue;
+            }
+            let at = previous.and_then(|p| order.iter().position(|x| x == p)).map_or(0, |p| p + 1);
+            order.insert(at, id.clone());
+        }
+        previous = Some(id);
+    }
+    order
+}
+
 /// Move a plugin's button on the Model ribbon before another one (`before`: None puts it last).
 pub fn reorder_plugin(app: &mut SolveApp, id: &str, before: Option<&str>) {
     let mut buttons = crate::plugin_menu::ribbon_buttons(app);
@@ -613,17 +632,7 @@ pub fn reorder_plugin(app: &mut SolveApp, id: &str, before: Option<&str>) {
     if order == drawn {
         return;
     }
-    // A button whose plugin is off or gone keeps its place, after the one it followed.
-    let mut previous: Option<&String> = None;
-    for saved in &app.toolbar_custom.plugin_order {
-        if !order.contains(saved) {
-            let at = previous.and_then(|p| order.iter().position(|x| x == p)).map_or(0, |p| p + 1);
-            order.insert(at, saved.clone());
-        }
-        previous = Some(saved);
-    }
-    order.truncate(MAX_PLUGIN_ORDER);
-    app.toolbar_custom.plugin_order = order;
+    app.toolbar_custom.plugin_order = with_absent(order, &app.toolbar_custom.plugin_order);
 }
 
 /// The pin icon of a drop-down row: pin the command, or remove it when it is pinned.
@@ -1453,6 +1462,21 @@ mod plugin_pin_tests {
         assert!(!settings.extra.contains_key("plugin_order"));
         settings.load(&json!({"version": 4, "plugin_order": "plugin_entry:workshop:run"}));
         assert!(settings.plugin_order.is_empty());
+    }
+
+    /// A long list of buttons whose plugins are gone doesn't push one that is there out of the order.
+    #[test]
+    fn a_full_plugin_order_drops_absent_buttons_only() {
+        let id = |name: &str, n: usize| format!("plugin_entry:{name}:{n}");
+        let shown: Vec<String> = (0..3).map(|n| id("here", n)).collect();
+        assert_eq!(
+            with_absent(shown.clone(), &[id("gone", 0), id("here", 0), id("gone", 1), id("here", 2)]),
+            [id("gone", 0), id("here", 0), id("gone", 1), id("here", 1), id("here", 2)]
+        );
+        let saved: Vec<String> = (0..MAX_PLUGIN_ORDER).map(|n| id("gone", n)).collect();
+        let order = with_absent(shown.clone(), &saved);
+        assert_eq!(order.len(), MAX_PLUGIN_ORDER);
+        assert_eq!(order.iter().filter(|x| shown.contains(x)).collect::<Vec<_>>(), shown.iter().collect::<Vec<_>>());
     }
 
     #[test]
