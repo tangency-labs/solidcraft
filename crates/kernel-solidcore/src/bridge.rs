@@ -243,28 +243,26 @@ pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> R
     Ok(chain)
 }
 
-/// Which of `edges` have their two faces meeting within `angle` radians all along them. At a round
-/// with its definition kept, the blend's own test is asked first ([`crate::blend::found_smooth`]): it
-/// knows the edge where the ball touches, and the proof spends its whole budget there and often
-/// leaves the edge undecided. Any other edge is smooth where that is proved
-/// ([`crate::blend::edges_within`]), and one left undecided where the blend's test finds it so, as
-/// [`crate::smooth_picks`] reads it.
+/// Which of `edges` have their two faces meeting smoothly all along them. At a round with its
+/// definition kept, the blend's own test decides ([`crate::blend::found_smooth`]): it knows the edge
+/// where the ball touches, and the proof would spend its whole budget there, tens of seconds, and
+/// often leave the edge undecided. Any other edge is smooth where its faces are proved to meet within
+/// `angle` radians ([`crate::blend::edges_within`]); one left undecided goes by the blend's test too,
+/// as [`crate::smooth_picks`] reads it.
 fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::collections::BTreeSet<usize>> {
     let (topology, faces) = (body.topology(), &body.record().faces);
     let round = |f: &usize| faces.get(*f).is_some_and(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }));
-    let (rounds, others): (Vec<usize>, Vec<usize>) = edges.iter().copied().partition(|&e| topology.edge_faces(e).iter().any(round));
+    let (mut tested, others): (Vec<usize>, Vec<usize>) = edges.iter().copied().partition(|&e| topology.edge_faces(e).iter().any(round));
     let mut smooth = std::collections::BTreeSet::new();
-    let mut found = |asked: &[usize]| -> Result<Vec<usize>> {
-        let (yes, no): (Vec<_>, Vec<_>) = asked.iter().copied().zip(crate::blend::found_smooth(body, asked)?).partition(|&(_, s)| s);
-        smooth.extend(yes.into_iter().map(|(e, _)| e));
-        Ok(no.into_iter().map(|(e, _)| e).collect())
-    };
-    let mut ask = found(&rounds)?;
-    ask.extend(others);
-    let proved = crate::blend::edges_within(body, &ask, angle)?;
-    let open: Vec<usize> = ask.iter().zip(&proved).filter(|(_, p)| p.is_none()).map(|(&e, _)| e).collect();
-    found(&open)?;
-    smooth.extend(ask.into_iter().zip(proved).filter(|(_, p)| *p == Some(true)).map(|(e, _)| e));
+    for (&e, proved) in others.iter().zip(crate::blend::edges_within(body, &others, angle)?) {
+        match proved {
+            Some(true) => smooth.extend([e]),
+            Some(false) => {}
+            None => tested.push(e),
+        }
+    }
+    let found = crate::blend::found_smooth(body, &tested)?;
+    smooth.extend(tested.into_iter().zip(found).filter(|(_, smooth)| *smooth).map(|(e, _)| e));
     Ok(smooth)
 }
 

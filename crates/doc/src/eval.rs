@@ -41249,6 +41249,26 @@ pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize
     Ok(kernel::smooth_face_chain_of_faces(&b.body, picked, solidcraft_geom::TANGENT_CHAIN)?)
 }
 
+/// An exact point of face `f` of `b` that a pick there names it by: one inside it, or, where another
+/// face lies as near (the inside point of a small corner patch can lie at its edge), one clear of its
+/// edges.
+///
+/// # Errors
+/// The kernel's, for a face it can place no point in; a face no such point names.
+fn point_naming(b: &ModelBody, f: usize) -> kernel::Result<Vec3> {
+    let names = |p: &Vec3| b.body.nearest_face(*p).is_some_and(|(_, g)| g == f);
+    let p = b.body.point_inside_face(f)?;
+    if names(&p) {
+        return Ok(p);
+    }
+    let clear = 4.0 * (b.body.size() * 1e-3).max(1e-3);
+    b.body.face_point_clear_of_edges(f, p, clear)?.filter(names).ok_or_else(|| {
+        kernel::KernelError::Invalid(format!(
+            "Tangent Chain reaches a face at {p} that a point can't tell from the face beside it; turn it off and pick the faces to take"
+        ))
+    })
+}
+
 /// [`tangent_faces`] of the faces `picks` are on, each with a point on it: its pick, or one inside it.
 ///
 /// # Errors
@@ -41256,7 +41276,7 @@ pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize
 fn smooth_faces(b: &ModelBody, picks: &[Vec3]) -> Result<Vec<(usize, Vec3)>> {
     let picked = picked_faces(b, picks);
     let faces: Vec<usize> = picked.keys().copied().collect();
-    let on = |f: usize| picked.get(&f).map_or_else(|| b.body.point_inside_face(f), |p| Ok(*p));
+    let on = |f: usize| picked.get(&f).map_or_else(|| point_naming(b, f), |p| Ok(*p));
     tangent_faces(b, &faces)?.into_iter().map(|f| Ok((f, on(f)?))).collect()
 }
 
