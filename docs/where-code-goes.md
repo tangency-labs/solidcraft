@@ -7,7 +7,7 @@
 | Step | When | What applies |
 |---|---|---|
 | **Today** | until the first SolidCraft release that contains scx. scx is the default from that release on | The rules we have. This page changes none of them |
-| **With scx** | from that release on | Rules 1 to 4, for new code. Code that is already here stays where it is until somebody moves it |
+| **With scx** | from that release on | Rules 1, 2 and 4, for new code. Rule 3 is tried out on gears first. Code that is already here stays where it is until somebody moves it |
 | **Later** | one feature at a time, with no date | Features and parts of the timeline move into scx |
 
 ## These rules can be questioned
@@ -21,7 +21,7 @@ If you have a good reason why a rule here is wrong, or doesn't fit your case, pl
 - SolidCraft uses no scx kernel crate yet.
 
 ## Where we want to get
-Most CAD work that can live in a library lives in scx's crates, where any program can use it. SolidCraft is the application built on them. That includes features: a gear or a weld is a helper crate of scx. It works with scx's kernel out of the box, and with any other kernel through a small interface of its own.
+Most CAD work that can live in a library lives in scx's crates, where any program can use it. SolidCraft is the application built on them. That is meant to include features, if the trial with gears bears it out: a gear or a weld is a helper crate of scx. It works with scx's kernel out of the box, and with any other kernel through a small interface of its own.
 
 Why:
 - **Used once, tested once.** Another CAD program, a script or a test can use a feature without SolidCraft's timeline or windows.
@@ -77,7 +77,9 @@ If the kernel can't do an operation, the feature says so by name. It doesn't fal
 
 **In the browser.** Everything below SolidCraft's apps has to build for `wasm32`. That holds for every scx crate SolidCraft uses directly too. scx guards it in its own checks, as SolidCraft does.
 
-## Rule 3 (with scx): what a feature crate looks like
+## Rule 3 (gears first): what a feature crate looks like
+**Gears is the trial, and it starts once scx has landed.** The rule for every other feature follows from it, once gears works end to end. Until then features, new ones too, stay in SolidCraft's `feature-*` crates. This is what the trial starts from:
+
 1. `scx-<feature>` holds the calculation, the values and the typed errors. It states what it needs from a kernel in one small interface of its own.
 2. It may use scx's base crates, inside and in that interface. It uses no kernel crate and no other feature.
 3. `scx-<feature>-scx` fulfils the interface with scx's kernel.
@@ -93,11 +95,11 @@ If the kernel can't do an operation, the feature says so by name. It doesn't fal
 - **How long that takes:** scx is to be published at least once a day, probably more often. SolidCraft takes it from crates.io, each crate at one exact version.
 - **Where we want to get:** you push a change to scx, and then the change to SolidCraft that depends on it. The agents of both projects bundle as many of these as they can, publish the scx part, and test everything together in SolidCraft. This isn't set up yet.
 - **Fix a bug where the code is.** Nobody has to move a crate to fix something in it.
-- New features start in scx. If waiting for an scx version would hold up something urgent, it can start in SolidCraft as an agreed exception, with an issue for moving it.
+- New features start in SolidCraft's `feature-*` crates until the trial with gears has settled rule 3.
 
 ## Later: moving what is here
-- **Features move one at a time,** small ones first, each in its own pull requests and with the same results before and after: the same shapes, the same faces and edges found again for saved picks, and saved designs that open the same. SolidCraft has 14 `feature-*` crates with about 187,000 lines including tests, so this will take a long time, and some may turn out to be fine where they are.
-- **Gears go first.** That shows what `kernel-api` still lacks, and these rules are corrected by what we learn.
+- **Gears go first,** once scx has landed. That shows what `kernel-api` still lacks, and these rules are corrected by what we learn. Whether and when the other 13 feature crates move is open until then.
+- **Features would then move one at a time,** small ones first, each in its own pull requests and with the same results before and after: the same shapes, the same faces and edges found again for saved picks, and saved designs that open the same. SolidCraft has 14 `feature-*` crates with about 187,000 lines including tests, so this will take a long time, and some may turn out to be fine where they are.
 - **General parts of the timeline,** those that would work for any CAD application, can move to scx too. SolidCraft keeps what its features mean, the design file and how the timeline looks.
 
 ## How it will be checked
