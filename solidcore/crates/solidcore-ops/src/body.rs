@@ -1698,6 +1698,13 @@ fn judged_apart(
 /// passes, where the check cannot be run on it ([`level2`]), or where nothing is asked. With
 /// a judge ([`Expect::judged_by`]), a result it passes passes without the check.
 ///
+/// First, each vertex of `b` covers the gap to the curve of an edge it bounds that the edge's
+/// own tolerance admits
+/// ([`cover_vertex_gaps_within_edges`](solidcore::topology::brep::validation::cover_vertex_gaps_within_edges)):
+/// a blend that cuts back an edge whose curve lies off its faces (an imported one, its
+/// tolerance raised over the file's gap) puts its new vertex on the faces, off that curve by
+/// the edge's own gap there, which the vertex the blend took away had covered.
+///
 /// # Errors
 /// The kernel's, from the check and the judge's copy.
 fn invalid_as_held(
@@ -1708,6 +1715,7 @@ fn invalid_as_held(
     if !expect.valid {
         return Ok(None);
     }
+    solidcore::topology::brep::validation::cover_vertex_gaps_within_edges(k, b)?;
     // (only where the check runs on `b`: a body that records no naming scheme passes as before)
     if let Some(judge) = expect.judge.filter(|_| b.naming() != NamingScheme::Unknown) {
         if judged(k, b, judge)? == Some(true) {

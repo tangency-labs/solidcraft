@@ -1,0 +1,1 @@
+blend: a vertex a blend puts on an edge it cuts back covers the gap to the edge's curve that the edge's own tolerance admits (#43272)

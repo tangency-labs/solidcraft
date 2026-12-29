@@ -4146,6 +4146,15 @@ pub fn fix_uv_trim_curves_notified(
         return Ok(false);
     }
 
+    // Not upstream: the trims a check builds on its copy (`Kernel::with_held_trim_raise`) and
+    // those of a validate-only body raise no tolerance, as their drops raise none
+    // (`edgeuse::p3`), so the check judges the body's own tolerances. Raised here, a corner short
+    // of its gap passed a check with "Certify geometry" off (the raise is then twice what the
+    // trim's samples see) and failed the same check certified, in a new process.
+    if k.caches.hold_trim_raise.get() || b.validate_only() {
+        return Ok(true);
+    }
+
     // Not upstream (#18162): the edits moved the trims' ends in UV, where a step is
     // scaled by the surface's speed in 3D, and upstream leaves the edge tolerances as
     // they were.

@@ -2091,6 +2091,91 @@ mod tests {
         );
     }
 
+    /// #43272: the trims a check builds on its copy raise no tolerance where two of them meet
+    /// (`fix_uv_trim_curves`). The box's edge from (0, 0, 0) to (10, 0, 0) has its line moved
+    /// 5e-5 along y, in the plane of the bottom face (z = 0), so it starts and ends 5e-5 from the
+    /// edge's corners. The bottom face's trims, built again, are made to meet at each corner's
+    /// point on the face: the edge's trim ends move 5e-5 off its line, past the edge's tolerance
+    /// of 1e-5. With "Certify geometry" off, as the check a feature's result gets runs, a trim
+    /// built for use raises the edge to twice what its samples see, 1e-4, and with it its
+    /// corners. Built as a check builds them (`Kernel::with_held_trim_raise_ref`), every edge and
+    /// vertex keeps the tolerance it has, so the check judges the body's own tolerances: raised
+    /// there, the same body passed the check after the feature and failed Check Body, which
+    /// certifies, in a new process.
+    #[test]
+    fn a_check_s_trims_raise_no_tolerance_where_they_meet() {
+        let (mut k, mut b) = checked_box(true);
+        k.certify_geometry = false;
+        let at = |b: &Brep, v: crate::topology::VertexId| b.vertex(v).unwrap().point;
+        let on_bottom = |b: &Brep, v| at(b, v).z == 0.0;
+        let bottom = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                let edges = crate::topology::face::p4::edges(&b, f, None, false, None).unwrap();
+                edges.iter().all(|&e| {
+                    b.edge(e)
+                        .unwrap()
+                        .vertices
+                        .iter()
+                        .all(|&v| on_bottom(&b, v))
+                })
+            })
+            .unwrap();
+        let e = *b
+            .edge_list()
+            .iter()
+            .find(|&&e| {
+                let [v0, v1] = b.edge(e).unwrap().vertices;
+                let (p0, p1) = (at(&b, v0), at(&b, v1));
+                on_bottom(&b, v0) && on_bottom(&b, v1) && p0.y == 0.0 && p1.y == 0.0
+            })
+            .unwrap();
+        crate::topology::trimming_tools::clear_uv_trim_curves(&mut b, bottom).unwrap();
+        // the edge's line, moved: the same parameters, every point 5e-5 along y
+        let interval = b.edge(e).unwrap().interval;
+        let old = b.edge(e).unwrap().curve.clone().unwrap();
+        let (t0, t1) = (interval.min(), interval.max());
+        let (p0, p1) = (
+            old.evaluate_point(&k, t0).unwrap(),
+            old.evaluate_point(&k, t1).unwrap(),
+        );
+        let along = (p1 - p0) * (1.0 / (t1 - t0));
+        let start = p0 + Vec3::new(0.0, 5e-5, 0.0) - along * t0;
+        let mut moved = Curve::from(crate::curve::line::Line::create_canonical(start, along));
+        moved.set_owner(old.owner(), None);
+        b.edge_mut(e).unwrap().curve = Some(moved);
+        let tolerances = |b: &Brep| -> Vec<f64> {
+            let edges = b.edge_list().iter().map(|&e| b.edge(e).unwrap().tolerance);
+            edges
+                .chain(
+                    b.vertex_list()
+                        .iter()
+                        .map(|&v| b.vertex(v).unwrap().tolerance),
+                )
+                .collect()
+        };
+        let own = tolerances(&b);
+        let mut checked = b.clone_standing_for_self().unwrap();
+        k.with_held_trim_raise_ref(|k| {
+            crate::topology::trimming_tools::create_uv_trim_curves(k, &mut checked, bottom)
+        })
+        .unwrap();
+        assert_eq!(
+            tolerances(&checked),
+            own,
+            "the trims a check builds raised a tolerance"
+        );
+        // built for use, the same trims raise the edge: the raise the check holds
+        let mut used = b.clone_standing_for_self().unwrap();
+        crate::topology::trimming_tools::create_uv_trim_curves(&k, &mut used, bottom).unwrap();
+        let raised = used.edge(e).unwrap().tolerance;
+        assert!(
+            raised > b.edge(e).unwrap().tolerance,
+            "the edge was not raised over its trims' moved ends: {raised}"
+        );
+    }
+
     /// #18212: the two edges of face 9 of the `blend.feature_executive` case
     /// `single_face_fillet1019_6` (its base body) that start at the same vertex: e21, a
     /// line along -y, and e24, a cubic B-spline. e24 leaves the vertex with a hook (its

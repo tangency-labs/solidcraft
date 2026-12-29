@@ -108,7 +108,11 @@ the code runs:
    `volume_sign`); a sign the enclosure leaves undecided is not a solid. The volume's sign
    catches a body turned inside out; the pointer check catches faces flipped without their uses.
 
-`check_brep` runs the pointer check and, when it reports nothing, `AssertValid`. Ops exposes it as
+`check_brep` runs the pointer check and, when it reports nothing, `AssertValid`, on a copy of the
+body. Where the body's faces lack their UV trims, the check builds them on that copy first, and
+building them there raises no edge or vertex tolerance: every raise of a trim build reads the hold
+the check sets (`Kernel::with_held_trim_raise`), the one that makes two trims meet at a corner
+(`fix_uv_trim_curves`) among them, so the check judges the body's own tolerances (invariant 11). Ops exposes it as
 `Body::check` (`solidcore-ops/src/check.rs`) at three levels: `Basic` (level 0, topology),
 `Geometry` (level 1) and `All` (level 2, the slow geometric tests); each failed test is one line
 `<type>::Test #<n> <name>: <message>`, and warnings (`SmBrep` test 21) are not failures. Every
@@ -122,7 +126,11 @@ along an edge or at a vertex, and the boolean returns `None` for an empty result
 A blend is the one exception: where the body it is given is a solid that passes the check at
 level 2, its result must pass it too, else it is `Error::NotSolidBecause` naming the failed check
 (`Expect::with_valid`, `solidcore-ops/src/body.rs`). A blend that opens corners into holes
-returns a sheet and is not held to it.
+returns a sheet and is not held to it. Before that check, each vertex of the result covers the gap
+to the curve of an edge it bounds where the edge's own tolerance admits it
+(`cover_vertex_gaps_within_edges`, `brep/validation/soundness.rs`): a blend that cuts back an
+imported edge, whose curve lies off its faces within its tolerance, puts the new vertex on the
+faces, off the curve by the edge's own gap there.
 
 The tests that decide each property, by the test numbers the check reports:
 
@@ -441,7 +449,8 @@ no growth is valid whatever the gap.
 
 **Where the code stands.** `Fix_TolSizes` and `validate_and_update_tolerances` take 20-sample gaps, and
 the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
-error. A record whose pcurves lie off their edges, as a body an earlier version saved can, has
+error. So is the gap a blend's new vertex takes over from an edge it cuts back (§4): the vertex lies
+on the exact edge, and the edge's tolerance already claims its curve lies within it there. A record whose pcurves lie off their edges, as a body an earlier version saved can, has
 each edge the record check finds off (it looks at the start, the middle and the end of each use)
 given a bound of its gap proved over the whole edge as its tolerance, with the edge's vertices
 raised to it, or is left as it was where a bound is not proved or a vertex would reach its limit

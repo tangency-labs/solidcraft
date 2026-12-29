@@ -18886,6 +18886,53 @@ fn a_blend_of_a_split_hole_s_rim_past_the_plate_s_side_builds() {
     }
 }
 
+/// #43272: the block SolidCraft imports from a STEP file that writes its edge along x at
+/// y = z = 0 off its corners by (3e-6, 1.2e-5, -5e-5), as files from other programs can: 40 x 30
+/// x 20, the edge's tolerance and its two corners' raised by the import over the gap, the rest at
+/// the part's.
+const BLOCK_EDGE_OFF_ITS_CORNERS: &str =
+    include_str!("data/issue_43272_box_edge_off_its_corners_from_step.record.json");
+
+/// A round of radius 3 on the upright edge at the origin of [`BLOCK_EDGE_OFF_ITS_CORNERS`]
+/// (#43272) cuts the imported edge back to a new corner at (3, 0, 0), on the bottom and front
+/// faces, and so off the edge's curve by the file's gap across it, |(1.2e-5, -5e-5)|: the
+/// corner covers that gap, twice it (the check passes a corner up to half its tolerance from an
+/// edge's end), which the edge's own tolerance admits. The result passes the check of a kernel
+/// that never met it, read from its record. The round takes 20 (3^2 - pi 3^2 / 4) off the
+/// block's 24000.
+#[test]
+fn a_round_beside_an_imported_edge_off_its_corners_covers_the_edge_s_gap() {
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel as Level};
+    all_fixes();
+    let record: Record = serde_json::from_str(BLOCK_EDGE_OFF_ITS_CORNERS).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let input = b.check(CheckLevel::All).unwrap();
+    assert!(input.is_valid(), "the imported block: {input}");
+    let upright = nearest_edge(&b, [0.0, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[upright], &[3.0], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("the round does not build: {e:?}"));
+    let taken = 20.0 * (9.0 - 9.0 * PI / 4.0);
+    let left = volume(&b);
+    assert!((24000.0 - taken - left).abs() <= 1e-9 * 24000.0, "{left}");
+    let (made, _) = b.to_record().unwrap();
+    let (kept, _) = Body::from_record(&made, true).unwrap();
+    let (mut k, mut brep): (Kernel, _) = kernel_copy(&kept);
+    let check = check_brep(&mut k, &mut brep, Level::Level2).unwrap();
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+    let gap = (1.2e-5_f64 * 1.2e-5 + 5e-5 * 5e-5).sqrt();
+    let corner = brep
+        .vertex_list()
+        .iter()
+        .map(|&v| brep.vertex(v).unwrap())
+        .find(|v| v.point.distance(solidcore::Point3::new(3.0, 0.0, 0.0)) < 1e-9)
+        .unwrap();
+    assert!(
+        corner.tolerance >= 2.0 * gap,
+        "{} for a gap of {gap}",
+        corner.tolerance
+    );
+}
+
 /// The round of [`a_blend_of_a_split_hole_s_rim_past_the_plate_s_side_builds`] with a blind hole
 /// (radius 0.3, 4 deep) in the top face inside the round's band, 6.2 from the rim's axis on the
 /// side away from the plate's edge. A hole inside the band sends the round through the check that
