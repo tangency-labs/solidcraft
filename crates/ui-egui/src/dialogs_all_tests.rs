@@ -7848,7 +7848,7 @@ fn thickens_thickness_is_pulled_at_its_arrow() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
     let st = h.app.session.world_state().unwrap();
     let wall = solidcraft_engine::doc::kernel::measure(&st.bodies.last().unwrap().body).unwrap();
-    assert!((wall.volume - 6000.0).abs() < 1e-6 && (wall.center.z + 2.5).abs() < 1e-6, "{} at {:?}", wall.volume, wall.center);
+    assert!((wall.volume - 6000.0).abs() < 1e-6 && (wall.centroid.z + 2.5).abs() < 1e-6, "{} at {:?}", wall.volume, wall.centroid);
 }
 
 /// Offset Surface's Distance is pulled at an arrow on the first picked face, along its normal and
