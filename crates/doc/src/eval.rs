@@ -48397,6 +48397,40 @@ mod chain_tests {
         assert_eq!(tangent_face_chain(b, &[Vec3::new(20.0, 15.0, 20.0); 2]), pts);
     }
 
+    /// The faces a chain takes, and the point it gives on each, come from the exact body: the
+    /// same without a triangle to look at. A pick on the face is its point, also one a little beside it.
+    #[test]
+    fn a_tangent_chain_and_its_points_do_not_need_the_display_mesh() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let round = kernel::fillet(&block, &[Vec3::new(20.0, 0.0, 20.0)], 4.0).unwrap();
+        assert_eq!([round.face_count(), round.edge_count(), round.vertex_count()], [7, 15, 10]);
+        let at = |x, y, z| round.face_at_point(Vec3::new(x, y, z)).unwrap().unwrap();
+        // the top, the round (4 mm, about x at y 4, z 16) and the side below it
+        let corner = 4.0 - 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let mut joined = vec![at(20.0, 15.0, 20.0), at(20.0, corner, 20.0 - corner), at(20.0, 0.0, 8.0)];
+        joined.sort_unstable();
+        let body = ModelBody::new("Part".into(), round.clone(), 1);
+        let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
+        assert!(!body.mesh().triangles.is_empty() && bare.mesh().triangles.is_empty());
+        for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
+            let samples = face_samples(body);
+            assert_eq!(samples.len(), 7, "{what}: a point on every face");
+            for (face, p) in samples.iter().enumerate() {
+                assert!(round.point_lies_on_face(face, *p, 1e-9).unwrap().is_some(), "{what}: {p:?} is off face {face}");
+            }
+            let pick = Vec3::new(20.0, 15.0, 20.01);
+            let chain = tangent_face_chain(body, &[pick]);
+            let mut faces: Vec<usize> = chain.iter().map(|(f, _)| *f).collect();
+            assert_eq!(chain.first(), Some(&(at(20.0, 15.0, 20.0), pick)), "{what}: the pick first, as it was made");
+            for (face, p) in chain.iter().skip(1) {
+                assert!(round.point_lies_on_face(*face, *p, 1e-9).unwrap().is_some(), "{what}: {p:?} is off face {face}");
+            }
+            faces.sort_unstable();
+            assert_eq!(faces, joined, "{what}");
+        }
+        assert_eq!(tangent_face_chain(&bare, &[Vec3::new(500.0, 0.0, 0.0)]), [], "a pick on no face joins none");
+    }
+
     /// A boss on a stepped plate: the boss's concave side edge at x 20 (z 20…40) runs on in a
     /// straight line as the step's convex edge (z 0…20). A Fillet dialog's tangent chain from
     /// the boss edge is that edge alone, as the feature's exact chain is: a round cannot pass
