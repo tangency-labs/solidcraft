@@ -54,6 +54,7 @@
 //! - **Not ported here.** The `SM_DEBUG_CODE` drawing blocks and
 //!   `SM_VALIDATE_INTERSECTORS`.
 
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{Failure, Result, SolidError};
@@ -380,6 +381,8 @@ struct ProfileSpan {
     heights: [f64; 2],
     stations: [usize; 2],
     radius_upper: f64,
+    screw_radius_upper: Option<f64>,
+    coaxial_radius: Option<f64>,
     parallel: bool,
 }
 
@@ -471,12 +474,15 @@ pub fn radial_profile(
                 let y = lo.y.abs().max(hi.y.abs());
                 crate::geom::interval_vector::norm([x, y, 0.0].map(Into::into)).hi
             });
-        let parallel = parallel_profile_span(b, face, heights, tolerance)?;
+        let (parallel, coaxial_radius) = parallel_profile_span(b, face, heights, tolerance)?;
+        let screw_radius_upper = coaxial_screw_radius_upper(k, b, face)?;
         profile_spans.push(ProfileSpan {
             face,
             heights,
             stations,
-            radius_upper,
+            radius_upper: coaxial_radius.unwrap_or(radius_upper),
+            screw_radius_upper,
+            coaxial_radius,
             parallel,
         });
     }
@@ -509,6 +515,7 @@ pub fn radial_profile(
             continue;
         }
         let mut constant: Option<f64> = None;
+        let mut cylinder: Option<f64> = None;
         let mut varying = Vec::new();
         for &span in &faces {
             if constant.is_some_and(|r| r > span.radius_upper + tolerance) {
@@ -517,13 +524,28 @@ pub fn radial_profile(
             if span.parallel {
                 let opts = radial_section_options(vec![span.face], tolerance);
                 if let Some(r) = radius_of_section(k, b, lo.midpoint(hi), &opts, &bi)? {
+                    let r = if let Some(exact) = span.coaxial_radius {
+                        cylinder = Some(cylinder.map_or(exact, |previous| previous.max(exact)));
+                        exact
+                    } else {
+                        r
+                    };
                     constant = Some(constant.map_or(r, |previous| previous.max(r)));
                     continue;
                 }
             }
             varying.push(span);
         }
-        varying.retain(|span| constant.is_none_or(|r| r <= span.radius_upper + tolerance));
+        varying.retain(|span| {
+            constant.is_none_or(|r| r <= span.radius_upper + tolerance)
+                && !cylinder
+                    .zip(span.screw_radius_upper)
+                    .is_some_and(|(r, upper)| {
+                        // The exact cylinder already reaches this radius at every height.
+                        // The screw cannot enlarge the envelope by the modeling tolerance.
+                        (Ivl::from(upper) - Ivl::from(r)).hi <= tolerance
+                    })
+        });
         let between = grid
             .iter()
             .copied()
@@ -612,9 +634,9 @@ fn parallel_profile_span(
     face: FaceId,
     [lo, hi]: [f64; 2],
     tolerance: f64,
-) -> Result<bool> {
+) -> Result<(bool, Option<f64>)> {
     let Some(surface) = face2::surface(b, face)? else {
-        return Ok(false);
+        return Ok((false, None));
     };
     let along_z = |v: Vec3| v.x == 0.0 && v.y == 0.0;
     let parallel = match surface.kind() {
@@ -627,7 +649,7 @@ fn parallel_profile_span(
             {
                 // A connected coaxial cylinder meets every height in its span at
                 // the same radius, including when a helical trim changes the arc.
-                return Ok(true);
+                return Ok((true, Some(cone.base_radius().abs())));
             }
             cylinder
         }
@@ -635,13 +657,13 @@ fn parallel_profile_span(
         _ => false,
     };
     if !parallel {
-        return Ok(false);
+        return Ok((false, None));
     }
     let at_end = |z: f64| (z - lo).abs() <= tolerance || (z - hi).abs() <= tolerance;
     let ids = face4::edges(b, face, None, false, None)?;
     for id in &ids {
         let Some(curve) = edge::curve(b, *id)? else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let proved = match curve.kind() {
             CurveKind::Line(line) => {
@@ -655,10 +677,71 @@ fn parallel_profile_span(
             _ => false,
         };
         if !proved {
-            return Ok(false);
+            return Ok((false, None));
         }
     }
-    Ok(!ids.is_empty())
+    Ok((!ids.is_empty(), None))
+}
+
+/// A rigid screw about the spin axis keeps the generating profile's radius.
+/// Bound the relevant part of that profile in Cartesian coordinates before it
+/// turns. A box around the whole screw would include corners far outside it.
+fn coaxial_screw_radius_upper(k: &Kernel, b: &Brep, face: FaceId) -> Result<Option<f64>> {
+    let Some(surface) = face2::surface(b, face)? else {
+        return Ok(None);
+    };
+    let Some(sweep) = surface.procedural_sweep() else {
+        return Ok(None);
+    };
+    let definition = sweep.definition();
+    let Some(screw) = definition.screw() else {
+        return Ok(None);
+    };
+    let axis = screw.axis();
+    let origin = screw.origin();
+    if (axis != Vec3::Z && axis != -Vec3::Z)
+        || origin.x != 0.0
+        || origin.y != 0.0
+        || !screw.has_zero_radial_displacement()
+        || definition.normal_offset_source().is_some()
+    {
+        return Ok(None);
+    }
+    let domain = face2::uv_domain(b, face)?;
+    let (shift, scale, swapped) = definition.definition_map();
+    let across = if swapped {
+        domain.v_interval()
+    } else {
+        domain.u_interval()
+    };
+    let profile = definition.profile();
+    let mapped =
+        Ivl::from(shift[0]) + Ivl::from(scale[0]) * Ivl::checked(across.min(), across.max());
+    let natural = profile.natural_interval();
+    // At a natural end the kernel evaluates the generating curve at its end.
+    // Clamp only the outward rounding around a parameter inside that domain.
+    let ends = [domain.min(), domain.max()].map(|uv| definition.definition_parameters(uv).x);
+    if !mapped.is_finite()
+        || ends
+            .into_iter()
+            .any(|w| w < natural.min() || w > natural.max())
+    {
+        return Ok(None);
+    }
+    let interval =
+        Extent1d::from_min_max(mapped.lo.max(natural.min()), mapped.hi.min(natural.max()));
+    let profile = Curve::from(profile.copy());
+    let Some(Some(bounds)) =
+        crate::query::face::p1::probe(profile.certified_bounding_box(k, &interval))?
+    else {
+        return Ok(None);
+    };
+    let [lo, hi] = [bounds.min(), bounds.max()];
+    let x = lo.x.abs().max(hi.x.abs());
+    let y = lo.y.abs().max(hi.y.abs());
+    Ok(Some(
+        crate::geom::interval_vector::norm([x, y, 0.0].map(Into::into)).hi,
+    ))
 }
 
 fn profile_section_radius<'a>(
