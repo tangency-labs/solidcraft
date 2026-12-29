@@ -5460,6 +5460,7 @@ mod tests {
             profiles: solidcraft_sketch::find_profiles(sketch),
             profiles_3d: Vec::new(),
             ends: Default::default(),
+            guessed_side_names: false,
         };
         let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
             let curves = curves.iter().map(|c| c.to_string()).collect();

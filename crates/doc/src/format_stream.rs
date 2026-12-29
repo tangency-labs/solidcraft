@@ -4330,6 +4330,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
         section_face_order: bool,
@@ -4375,6 +4377,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
@@ -4445,6 +4448,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
         section_face_order: bool,
@@ -4500,6 +4505,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
@@ -4577,6 +4583,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
         numbered_piece_order: bool,
         #[serde(default)]
         section_face_order: bool,
@@ -4622,6 +4630,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
                 numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,

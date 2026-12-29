@@ -7805,6 +7805,11 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// A side made from sketch lines that meet a hair off straight is named from geometry, as
+    /// 0.72.0 and before named it, instead of by those lines (#35622). Set on the sketches of
+    /// designs saved before then, whose stored names mean that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guessed_side_names: bool,
     /// The faces of a body past [`crate::naming::MAX_DEPTH`] features are told by their numbers
     /// when the pieces this feature splits it into take its body names, as builds before #38347
     /// named them (`lineage::order_lumps`). Set on the features of designs saved before then that
@@ -11545,6 +11550,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            guessed_side_names: false,
             numbered_piece_order: false,
             name_kept_by: None,
             section_face_order: false,

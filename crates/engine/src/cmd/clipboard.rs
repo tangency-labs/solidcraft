@@ -817,6 +817,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
             nf.face_names = face_names;
+            // The copied features' names mean the sides of the copied sketch as its original has them.
+            nf.guessed_side_names = f.guessed_side_names;
             nf.plain_face_names = false;
             nf.piece_face_names = false;
             nf.participant_features =

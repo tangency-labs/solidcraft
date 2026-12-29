@@ -1727,7 +1727,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             let name = str_(p, "face").map(str::to_owned).or_else(|| {
                 let owner = before.body(body)?;
                 let index = owner.body.face_at_point(face.0).ok().flatten()?;
-                solidcraft_doc::naming::face_names(owner).get(index).filter(|name| !name.is_empty()).cloned()
+                owner.picked_face_name(index, face.0)
             });
             vec![name.ok_or_else(|| bad("solid.transform_face", "the picked face has no persistent name"))?]
         } else if pts.is_empty() {
@@ -7791,6 +7791,7 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
             continue;
         }
         let source_names = solidcraft_doc::naming::face_names(source);
+        let painted_at: std::collections::BTreeMap<usize, Vec3> = s.doc.face_look_pieces(source).into_iter().flatten().collect();
         let copy_names = solidcraft_doc::naming::face_names(copy);
         let mut indices = std::collections::BTreeMap::<&str, Option<usize>>::new();
         for (index, name) in copy_names.iter().enumerate() {
@@ -7808,6 +7809,11 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
             // the complete identity of a split face or a face from an earlier copy.
             let name = format!("{source_name}@F{id}.1");
             let Some(index) = indices.get(name.as_str()).copied().flatten().filter(|index| !assigned.contains(index)) else { continue };
+            // On a side made from several sketch lines, the line the paint was put on.
+            let name = match painted_at.get(&source_index).and_then(|p| source.picked_face_name(source_index, *p)) {
+                Some(picked) => format!("{picked}@F{id}.1"),
+                None => name,
+            };
             if s.doc.appearances.faces.len().saturating_add(faces.len()) >= 100_000 {
                 return Err(bad("solid.mirror", "too many face appearances"));
             }

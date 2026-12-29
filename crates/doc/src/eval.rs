@@ -1530,6 +1530,8 @@ pub struct SolvedSketch {
     pub profiles_3d: Vec<solidcraft_sketch::Profile3D>,
     /// Open and untied ends of its profile curves (where a profile can fail).
     pub ends: solidcraft_sketch::EndReport,
+    /// See [`Feature::guessed_side_names`](crate::Feature::guessed_side_names).
+    pub guessed_side_names: bool,
 }
 
 /// One more placement of a component's sketch than the one it is drawn and edited at: where the
@@ -5147,7 +5149,7 @@ impl ModelState {
             if let Some(name) = names.get(&body.name) {
                 body.name.clone_from(name);
                 body.source_name = Some(definition.definition_name().to_owned());
-                body.names = crate::naming::NameCell::same(definition);
+                body.names = crate::naming::NameCell::same(definition).moved_as(&body.names);
             }
         }
     }
@@ -7179,6 +7181,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        guessed_side_names,
         numbered_piece_order,
         name_kept_by,
         section_face_order,
@@ -7230,6 +7233,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
@@ -13552,6 +13556,7 @@ impl Model {
             feature,
             name: last.name.clone(),
             plane: last.plane,
+            guessed_side_names: last.guessed_side_names,
             profiles: find_profiles(&sketch),
             profiles_3d: solidcraft_sketch::find_planar_3d_profiles(&sketch, last.plane),
             ends: solidcraft_sketch::loose_ends(&sketch),
@@ -14878,24 +14883,35 @@ impl Model {
                                             IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
                                             IMPORT_LAST.with(|l| *l.borrow_mut() = self.import_digests.last.get(&f.id).cloned());
                                             let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
-                                            let r = eval_feature(
-                                                eval_doc,
-                                                vals,
-                                                f,
-                                                &mut next,
-                                                &mut warning,
-                                                &mut import_report,
-                                                &mut repair,
-                                                heal,
-                                                meshes,
-                                                prepared_imports.get(f.id),
-                                                self.import_layouts
-                                                    .get(&f.id)
-                                                    .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
-                                                    .zip(self.results.get(i).filter(|r| r.id == f.id)),
-                                                &ReplayHistory { doc, results: &out, empty: &self.empty },
-                                                Some(&before_states),
-                                            );
+                                            let (notes, mut again, mut copies) = (warning.clone(), false, Vec::new());
+                                            let r = crate::merged_side_names::retried(eval_doc, &state, f, &mut copies, |f| {
+                                                if std::mem::replace(&mut again, true) {
+                                                    next = start_from(&state, &reserved, &self.frame_bodies, &self.import_digests);
+                                                    if let Some(points) = &start_faces {
+                                                        next.named_faces.insert(f.id, points.clone());
+                                                    }
+                                                    (warning, import_report, repair) = (notes.clone(), None, None);
+                                                }
+                                                eval_feature(
+                                                    eval_doc,
+                                                    vals,
+                                                    f,
+                                                    &mut next,
+                                                    &mut warning,
+                                                    &mut import_report,
+                                                    &mut repair,
+                                                    heal,
+                                                    meshes,
+                                                    prepared_imports.get(f.id),
+                                                    self.import_layouts
+                                                        .get(&f.id)
+                                                        .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
+                                                        .zip(self.results.get(i).filter(|r| r.id == f.id)),
+                                                    &ReplayHistory { doc, results: &out, empty: &self.empty },
+                                                    Some(&before_states),
+                                                )
+                                            });
+                                            copies.into_iter().for_each(|note| append_warning(&mut warning, note));
                                             IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
                                             IMPORT_LAST.with(|l| *l.borrow_mut() = None);
                                             r
@@ -16698,7 +16714,7 @@ fn drafted_tool(
         None => draft_corner_for(ss, r, to - from, taper, notes)?,
     };
     let body = kernel::extrude_tapered_between(start_plane, r, from, to, 0.0, sign, taper, corner)?;
-    Ok(roles.tool(body, None))
+    Ok(roles.extruded(body, None))
 }
 
 /// How far short of the distance asked for (mm) a tapered tool may end without a word: past what
@@ -19875,7 +19891,7 @@ fn apply_piece_offset(pieces: &mut [ModelBody], offset: Option<&Mat>) -> Result<
         for piece in pieces.iter_mut().skip(1) {
             let traced = piece.traced();
             let split_from = piece.split_from.clone();
-            *piece = piece.remade(Traced::step(kernel::transform_matrix(&piece.body, *m)?, &[&traced]));
+            *piece = piece.remade(traced.moved(m)?);
             piece.split_from = split_from;
             piece.source_transform = crate::mat_mul(m, &piece.source_transform).into();
             piece.support_frame = piece.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame)));
@@ -19918,7 +19934,7 @@ fn kept_pieces(
     let offset = offset.filter(|m| !crate::is_identity(m));
     let (removed, source_transform, support_frame) = match offset {
         Some(m) => (
-            Traced::step(kernel::transform_matrix(&removed.body, *m)?, &[&removed]),
+            removed.moved(m)?,
             crate::mat_mul(m, &from.source_transform).into(),
             from.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame))),
         ),
@@ -20792,8 +20808,19 @@ pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 
 /// Persistent names of the edges picked at `pts`, each on the body it lies on (see
 /// [`picked_bodies`]): of the edge a blend takes at each pick (at a vertex where a seam meets a
-/// rim, the rim), else of the nearest edge.
+/// rim, the rim), else of the nearest edge. An edge of a side made from several sketch lines is
+/// named by the one under the point ([`crate::merged_side_names::named_by_line_at`], #35622).
 pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
+    edge_names_with(st, body, pts, crate::merged_side_names::named_by_line_at)
+}
+
+/// [`edge_names_for`], with one name for an edge wherever it is picked: for lists that tell their
+/// edges apart by name.
+pub(crate) fn own_edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
+    edge_names_with(st, body, pts, |_, name, _| name.into())
+}
+
+fn edge_names_with(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3], at_point: fn(&ModelBody, &str, Vec3) -> String) -> Vec<String> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
     let mut out = vec![String::new(); pts.len()];
     let mut done: Vec<usize> = Vec::new();
@@ -20811,11 +20838,11 @@ pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Ve
                 let all = crate::naming::edge_name_index(b);
                 edges.iter().map(|e| all.names.get(*e).cloned().unwrap_or_default()).collect()
             }
-            Err(_) => crate::naming::edge_names_at(b, &at),
+            Err(_) => crate::naming::own_edge_names_at(b, &at),
         };
         for (i, n) in idx.into_iter().zip(names) {
-            if let Some(slot) = out.get_mut(i) {
-                *slot = n;
+            if let (Some(slot), Some(p)) = (out.get_mut(i), pts.get(i)) {
+                *slot = at_point(b, &n, *p);
             }
         }
     }
@@ -25866,14 +25893,14 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     };
     let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
     if *plane == Plane::XY {
-        return Ok(bodies.into_iter().map(|body| roles.tool(body, None)).collect());
+        return Ok(bodies.into_iter().map(|body| roles.extruded(body, None)).collect());
     }
     let m = plane_frame(plane);
     bodies
         .into_iter()
         .map(|body| {
             let moved = kernel::transform_matrix(&body, m)?;
-            Ok(roles.tool(moved, Some(&body)))
+            Ok(roles.extruded(moved, Some(&body)))
         })
         .collect()
 }
@@ -29094,12 +29121,11 @@ fn edge_path_body<'a>(doc: &Document, st: &'a ModelState, comp: u64, body: &crat
 pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &FeatureKind) -> Vec<String> {
     let Some((body, edges)) = kind.edge_path() else { return Vec::new() };
     let Ok(b) = edge_path_body(doc, st, comp, body) else { return Vec::new() };
-    let index = crate::naming::edge_name_index(&b);
     let names: Vec<String> = edges
         .iter()
         .map(|p| {
             let edge = kernel::chain(&b.body, &[p.0]).ok().and_then(|c| c.first().map(|(edge, _)| *edge));
-            edge.and_then(|edge| index.names.get(edge).cloned()).unwrap_or_default()
+            edge.and_then(|edge| b.picked_edge_name(edge, p.0)).unwrap_or_default()
         })
         .collect();
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
@@ -30342,7 +30368,7 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
                 let into_target =
                     crate::mat_inverse(&w).ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
                 let rel = crate::mat_mul(&into_target, &world);
-                found.push((t.0.clone(), Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced])));
+                found.push((t.0.clone(), traced.moved(&rel)?));
             }
             None => found.push((t.0.clone(), traced)),
         }
@@ -30866,7 +30892,7 @@ fn pattern_bodies(
                 pattern_copy_name(&mut names, f, slot, &p.mb.name)
             };
             let Some((_, body, local)) = copies.next_if(|(index, _, _)| *index == k) else { continue };
-            let copy = moved_copy(&p.mb, body, k + 1);
+            let copy = moved_copy(&p.mb, body, Some(&local), k + 1);
             let threads = copied_threads(st, &p.mb.name, &name, f.id, &local, false)?;
             copy_modelled_threads(st, &p.mb.name, &name, f.id, &local, false)?;
             st.threads.extend(threads);
@@ -33869,6 +33895,15 @@ fn thread_target_bodies<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
 /// it to be picked again), or when the frame the faces are looked up in cannot be made. A hole
 /// placed by length expressions is looked up where they evaluate in `vals`, not where it was made.
 fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
+    let mut copies = Vec::new();
+    let mut found = crate::merged_side_names::retried(doc, state, f, &mut copies, |f| named_face_points(doc, vals, state, f))?;
+    if let Some((_, notes)) = &mut found {
+        notes.append(&mut copies);
+    }
+    Ok(found)
+}
+
+fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
     // The feature's stored face names resolve with its own plain marker: the incremental
     // evaluator and the replay both come through here outside `eval_feature`.
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
@@ -35493,7 +35528,8 @@ fn refilled_part(tool: &Traced, bounds: Option<&solidcraft_geom::Aabb3>, frame: 
         (&j.copy, j.bounds)
     } else {
         let into = crate::mat_inverse(frame).ok_or_else(unknown)?;
-        moved = j.copy.then(kernel::transform_matrix(&j.copy.body, crate::mat_mul(&into, own))?);
+        let m = crate::mat_mul(&into, own);
+        moved = j.copy.then(kernel::transform_matrix(&j.copy.body, m)?).placed_by(&m);
         (&moved, tool_cut_box(&moved.body, 0.0))
     };
     if let (Some(a), Some(b)) = (bounds, copy_bounds.as_ref())
@@ -36182,17 +36218,18 @@ fn with_tool_lineage<'s>(
     if !before.bodies.iter().any(made_by_step) {
         return unchanged;
     }
-    let mut scratch = input.clone();
-    for b in &mut scratch.bodies {
-        b.made = Made::Before;
-    }
     // The copier's own notes wait while the step runs.
     let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
-    let ran = eval_feature(doc, vals, step, &mut scratch, &mut None, &mut None, &mut None, false, None, None, None, inputs.history, sources);
+    let ran = crate::merged_side_names::retried(doc, input, step, &mut Vec::new(), |step| {
+        let mut scratch = input.clone();
+        for b in &mut scratch.bodies {
+            b.made = Made::Before;
+        }
+        eval_feature(doc, vals, step, &mut scratch, &mut None, &mut None, &mut None, false, None, None, None, inputs.history, sources)?;
+        Ok(scratch)
+    });
     JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
-    if ran.is_err() {
-        return unchanged;
-    }
+    let Ok(scratch) = ran else { return unchanged };
     let mut state = before.clone();
     for b in state.bodies.iter_mut().filter(|b| made_by_step(b)) {
         // A lineage names faces by their place in the body, so only the same body takes it: the same
@@ -37167,7 +37204,9 @@ fn replay_planned(
                     } else {
                         None
                     };
-                    copies.push(t.copied_from(transform_pattern_copy(&f.kind, &t.body, m)?, src.id, placement.instance, source).with_recipe(recipe));
+                    copies.push(
+                        t.copied_from(transform_pattern_copy(&f.kind, &t.body, m)?, &m, src.id, placement.instance, source).with_recipe(recipe),
+                    );
                     if matches!(feature_op(src).0, Operation::NewBody) {
                         output_slots.push(placement.index.saturating_mul(tools_per_placement).saturating_add(index));
                         output_seeds.push(seed_bodies.get(index).cloned().unwrap_or_default());
@@ -38074,7 +38113,7 @@ fn replay_planned(
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
                 let copies: Vec<Traced> = sewn_in
                     .iter()
-                    .map(|b| Ok(moved_copy(b, transform_pattern_copy(&f.kind, &b.body, m)?, placement.instance)))
+                    .map(|b| Ok(moved_copy(b, transform_pattern_copy(&f.kind, &b.body, m)?, None, placement.instance)))
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> = std::iter::once(&mb.body).chain(copies.iter().map(|c| &c.body)).collect();
                 let names: Vec<crate::BodyName> = std::iter::once(crate::BodyName(name.clone())).chain(others.iter().cloned()).collect();
@@ -38188,7 +38227,7 @@ fn replay_planned(
                     let undo = body_undo_motion(doc, st, src, own, p.body_undo_from, top, &mb.name);
                     let m = undo.map_or(p.transform, |u| crate::mat_mul(&p.transform, &u));
                     let m = at.map_or(m, |at| crate::mat_mul(&m, &at));
-                    let moved = moved_copy(mb, transform_pattern_copy(&f.kind, &mb.body, m)?, p.instance);
+                    let moved = moved_copy(mb, transform_pattern_copy(&f.kind, &mb.body, m)?, Some(&m), p.instance);
                     let slot = if keep_output_slots { next_output.saturating_add(output) } else { output };
                     let name = copy_body_name(st, f, if names_in_order { made_slots.len() } else { slot }, &mb.name);
                     if number_members && let Some((named, _)) = &mut produced {
@@ -43770,12 +43809,9 @@ fn eval_feature_kind(
                 st.pattern_left_out.insert(f.id, left_out);
             }
             let run_one = |p: &MirrorPrep| -> Result<MirrorOut> {
-                let copied = if shown_only {
-                    kernel::place_matrix(&p.mb.body, p.copy)
-                } else {
-                    kernel::transform_matrix(&p.mb.body, if *combine { p.own } else { p.copy })
-                };
-                let mirrored = moved_copy(&p.mb, copied?, 1);
+                let m = if *combine && !shown_only { p.own } else { p.copy };
+                let copied = if shown_only { kernel::place_matrix(&p.mb.body, m) } else { kernel::transform_matrix(&p.mb.body, m) };
+                let mirrored = moved_copy(&p.mb, copied?, Some(&m), 1);
                 if *combine {
                     let joined = crate::flush_join::join_bodies(&p.mb.body, &mirrored.body, "the mirror join produced nothing")?;
                     let joined = Traced::step(joined, &[&p.mb.traced(), &mirrored]);
@@ -43853,7 +43889,7 @@ fn eval_feature_kind(
                     let Some(mb) = st.bodies.get(p.index).cloned() else { continue };
                     let was_surface = mb.is_surface();
                     let copied = kernel::transform_matrix(&mb.body, p.own)?;
-                    let mirrored = moved_copy(&mb, copied, 1);
+                    let mirrored = moved_copy(&mb, copied, Some(&p.own), 1);
                     let joined = crate::flush_join::join_bodies(&mb.body, &mirrored.body, "the mirror join produced nothing")?;
                     let joined = Traced::step(joined, &[&mb.traced(), &mirrored]);
                     let pieces = joined.body.lumps()?;
@@ -44360,7 +44396,7 @@ fn eval_feature_kind(
                                     .ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
                                 let rel = crate::mat_mul(&into_target, &world);
                                 moved.push((t.0.clone(), rel));
-                                tb.push((t.0.clone(), Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced])));
+                                tb.push((t.0.clone(), traced.moved(&rel)?));
                             }
                             None => {
                                 moved.push((t.0.clone(), crate::IDENTITY));
@@ -44463,7 +44499,7 @@ fn eval_feature_kind(
                         for (_, at) in &mut moved {
                             *at = crate::mat_mul(&m, at);
                         }
-                        Ok(Traced::step(kernel::transform_matrix(&t.body, m)?, &[&t]))
+                        t.moved(&m)
                     })
                     .collect::<Result<Vec<_>>>()?,
             };
@@ -44760,7 +44796,7 @@ fn eval_feature_kind(
                 for ((i, output, mb), res) in prepped.into_iter().zip(moved) {
                     let (nb, motion) = res?;
                     if *copy {
-                        let traced = moved_copy(&mb, nb, 1);
+                        let traced = moved_copy(&mb, nb, Some(&motion), 1);
                         let name = copy_body_name(st, f, output, &mb.name);
                         copy_sheet(st, &mb.name, &name, &motion);
                         // As a Pattern's and a Mirror's copies do (#41594).
@@ -45434,7 +45470,17 @@ fn eval_sketch(
         solidcraft_sketch::loose_ends(&sk)
     };
     st.sketches.retain(|s| s.feature != f.id);
-    st.sketches.push(Arc::new(SolvedSketch { feature: f.id, name: f.name.clone(), plane, sketch: sk, report, profiles, profiles_3d, ends }));
+    st.sketches.push(Arc::new(SolvedSketch {
+        feature: f.id,
+        name: f.name.clone(),
+        plane,
+        sketch: sk,
+        report,
+        profiles,
+        profiles_3d,
+        ends,
+        guessed_side_names: f.guessed_side_names,
+    }));
     Ok(())
 }
 
@@ -45454,7 +45500,7 @@ fn exact_mid_and_length(body: &Body, index: usize) -> Option<(Vec3, f64)> {
 /// by the same motion. Its source frame stays: sketches drawn on its faces after earlier Moves are
 /// measured in it (T-2073).
 fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
-    let mut out = body.remade(Traced::step(moved, &[&body.traced()]));
+    let mut out = body.remade(Traced::step(moved, &[&body.traced()]).placed_by(motion));
     out.source_name = body.source_name.clone();
     out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
     out.repair_issue = body.repair_issue.clone();
@@ -45491,8 +45537,10 @@ fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Ve
 
 /// `copy`, a moved copy of `source` (instance `instance` of a pattern or mirror): its faces are
 /// named after the source's.
-fn moved_copy(source: &ModelBody, copy: Body, instance: usize) -> Traced {
-    Traced::step(copy, &[&source.before_as(crate::lineage::Operand::Copy { body: source.name.clone(), instance })])
+/// `m` is the motion from the source, where it is known.
+fn moved_copy(source: &ModelBody, copy: Body, m: Option<&Mat>, instance: usize) -> Traced {
+    let copy = Traced::step(copy, &[&source.before_as(crate::lineage::Operand::Copy { body: source.name.clone(), instance })]);
+    if let Some(m) = m { copy.placed_by(m) } else { copy }
 }
 
 /// Meshes validated by the import reader for a newly added MeshImport feature.
@@ -46064,7 +46112,7 @@ pub(crate) fn targets_as_shown<'a>(st: &'a ModelState, f: &Feature, targets: &[S
         // Moved where it is shown, a closed surface stays a surface (#35999).
         moved.sheet = b.sheet;
         moved.repair_issue = b.repair_issue.clone();
-        moved.names = crate::naming::NameCell::same(b);
+        moved.names = crate::naming::NameCell::same(b).moved_by(&back);
         if let Some(slot) = shown.bodies.get_mut(i) {
             *slot = moved;
         }
@@ -46092,7 +46140,7 @@ fn shown_back(f: &Feature, targets: &[String], b: &ModelBody) -> Option<Mat> {
 /// `tool` moved by `m` (unchanged for `None`).
 fn tool_in(tool: &Traced, m: Option<Mat>) -> Result<Traced> {
     match m {
-        Some(m) => Ok(Traced::step(kernel::transform_matrix(&tool.body, m)?, &[tool])),
+        Some(m) => tool.moved(&m),
         None => Ok(tool.clone()),
     }
 }
@@ -46276,11 +46324,13 @@ fn each_sheet_pick(
 /// (the outside of a shaft, the inside of a bore): a hub that sits on its shaft with no play has
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
 /// A Thread names a pick on a rim after the cylinder it lies on ([`slot_face_name`]).
+/// A side made from several sketch lines is named by the one under the point
+/// ([`crate::merged_side_names::named_by_line_at`], #35622).
 pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
     if let FeatureKind::TransformFace { body, face, .. } = kind {
         let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-        let name = owner.body.face_at_point(face.0)?.and_then(|i| crate::naming::face_names(owner).get(i).cloned());
-        return Ok(vec![name.filter(|s| !s.is_empty()).ok_or_else(|| DocError::Invalid(format!("no named face of `{body}` at {}", face.0)))?]);
+        let name = owner.body.face_at_point(face.0)?.and_then(|i| owner.picked_face_name(i, face.0));
+        return Ok(vec![name.ok_or_else(|| DocError::Invalid(format!("no named face of `{body}` at {}", face.0)))?]);
     }
     let pts = kind.face_points();
     if let FeatureKind::Form { definition, .. } = kind {
@@ -46296,9 +46346,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
                 crate::forms::SupportRef::Face { body, name, pick } => Some(
                     framed
                         .body(body)
-                        .and_then(|body| {
-                            crate::naming::face_on_body(body, name, *pick).and_then(|(index, _)| crate::naming::face_names(body).get(index).cloned())
-                        })
+                        .and_then(|body| crate::naming::face_on_body(body, name, *pick).and_then(|(index, _)| body.picked_face_name(index, *pick)))
                         .unwrap_or_default(),
                 ),
                 crate::forms::SupportRef::Wire { .. } => None,
@@ -46412,7 +46460,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             // the nearest whose name finds it again, as the feature looks it up when it is built; a
             // name two of them carry (a kept tool's face and the face it cut) finds neither.
             let found_again = |&&(_, bi, fi): &&(f64, usize, usize)| {
-                let Some(name) = fst.bodies.get(bi).and_then(|b| crate::naming::face_names(b).get(fi).cloned()).filter(|n| !n.is_empty()) else {
+                let Some(name) = fst.bodies.get(bi).and_then(|b| b.picked_face_name(fi, *p)) else {
                     return false;
                 };
                 let hit = if matches!(kind, FeatureKind::Extrude { .. }) {
@@ -46429,7 +46477,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             if normal.is_some_and(|n| on_edge_without_cap(&fst, (bi, fi), *p, n)) {
                 return String::new();
             }
-            fst.bodies.get(bi).and_then(|b| crate::naming::face_names(b).get(fi).cloned()).unwrap_or_default()
+            fst.bodies.get(bi).and_then(|b| b.picked_face_name(fi, *p)).unwrap_or_default()
         })
         .collect())
 }
@@ -46783,7 +46831,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.repair_issue = b.repair_issue.clone();
     // Moving a body keeps its faces (and their order): it keeps their names, and each face's
     // sketch frame moves with it.
-    moved.names = crate::naming::NameCell::same(b);
+    moved.names = crate::naming::NameCell::same(b).moved_by(m);
     let placed_frame = |p: &Option<Plane>| p.as_ref().and_then(|p| placed_plane(m, p).ok());
     moved.sketch_frames = b.sketch_frames.as_ref().map(|frames| Arc::new(frames.iter().map(placed_frame).collect()));
     moved
@@ -46979,7 +47027,7 @@ fn world_state_placed(
             placed.repair_issue = b.repair_issue.clone();
             // Placement preserves topology: face ownership remains that of the
             // source model, including modifiers on component instances.
-            placed.names = crate::naming::NameCell::same(b);
+            placed.names = crate::naming::NameCell::same(b).moved_by(&bm);
             out.bodies.push(placed);
         }
         if primary {
@@ -48682,7 +48730,7 @@ fn finish_split(doc: &Document, st: &mut ModelState, f: &Feature, mb: &ModelBody
         // The retained body keeps its saved offset by name. New pieces are stored in the
         // component's frame, so apply that offset before marking them transferred.
         let part = match offset {
-            Some(m) => Traced::step(kernel::transform_matrix(&part.body, *m)?, &[&part]),
+            Some(m) => part.moved(m)?,
             None => part,
         };
         names.push(name.clone());
