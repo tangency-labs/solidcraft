@@ -1001,12 +1001,16 @@ mod weld_tests {
         let _ = std::fs::remove_file(&path);
         let r = opened.execute("weld.status", &json!({})).unwrap();
         assert_eq!(r["welds"][0]["status"], "built", "{r}");
-        let (low, high) = one_bead(&opened);
-        assert!((low[0] - -50.0).abs() < 1e-3 && (high[0] - 50.0).abs() < 1e-3, "{low:?} {high:?}");
         let world = opened.world_state().unwrap();
         let shown = opened.with_weld_beads(world.clone());
-        let bead = &shown.bodies[world.bodies.len()].body;
-        assert!(bead.contains([30.0, -4.5, 0.5].into()) && !bead.contains([0.0, -4.5, 0.5].into()), "over the hole");
+        // one stretch on each side: its toe (4√2 out, so 6.19 from the hole's middle) lies on the plate from
+        // √(12² − 6.19²) = 10.28 beside the hole's middle on
+        let mut ends: Vec<[f64; 2]> =
+            shown.bodies[world.bodies.len()..].iter().map(|b| b.body.exact_bounds().unwrap()).map(|b| [b.min.x, b.max.x]).collect();
+        ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let [[from, left], [right, to]] = ends[..] else { panic!("{ends:?}") };
+        assert!((from - -50.0).abs() < 1e-3 && (to - 50.0).abs() < 1e-3, "{ends:?}");
+        assert!((left - -10.28).abs() < 0.2 && (right - 10.28).abs() < 0.2, "{ends:?}");
     }
     /// SY21 (weld test guide; his ruling, 18 Dec): the plate made 4 mm thicker under the stem, which
     /// is left sunk into it: the fillet is built where the stem comes out of the plate's new top
