@@ -13487,6 +13487,127 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
     );
 }
 
+/// Every number in `v`, in order: a sketch's geometry, whatever text its expressions are.
+fn numbers(v: &Value) -> Vec<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().into_iter().collect(),
+        Value::Array(a) => a.iter().flat_map(numbers).collect(),
+        Value::Object(o) => o.values().flat_map(numbers).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn same_numbers(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-7)
+}
+
+/// #43711: in an inch design a length typed as `1/4` in a sketch command is a quarter of an inch, as
+/// `0.25` is and as an extrude reads it. It was 0.25 mm. The radius of a fillet and of a rounded
+/// rectangle was in mm typed as `0.25` too. A JSON number is still in mm, and so is any of them in a
+/// millimetre design.
+#[test]
+fn a_length_typed_as_a_fraction_is_in_the_designs_unit() {
+    let square = || vec![("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [90, 90]}))];
+    let corner = || vec![("sketch.line", json!({"points": [[0, 0], [90, 0]]})), ("sketch.line", json!({"points": [[0, 10], [0, 90]]}))];
+    let tube = || vec![("sketch.options", json!({"sketch_3d": true})), ("sketch.line3d", json!({"points": [[0, 0, 0], [90, 0, 0], [90, 90, 0]]}))];
+    let with = |mut params: Value, at: &str, value: &Value| {
+        *params.pointer_mut(at).expect("the value's place") = value.clone();
+        params
+    };
+    let cases = [
+        (vec![], "sketch.circle.center", json!({"center": [0, 0], "radius": 0}), "/radius"),
+        (vec![], "sketch.circle.center", json!({"center": [0, 0], "diameter": 0}), "/diameter"),
+        (corner(), "sketch.circle.two_tangent", json!({"curves": ["l1", "l2"], "near": [5, 5], "radius": 0}), "/radius"),
+        (vec![], "sketch.polygon.circumscribed", json!({"center": [0, 0], "sides": 6, "radius": 0}), "/radius"),
+        (vec![], "sketch.ellipse", json!({"center": [0, 0], "major": [50, 0], "minor_radius": 0}), "/minor_radius"),
+        (vec![], "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [50, 0], "width": 0}), "/width"),
+        (vec![], "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [0, 50]}), "/p1/0"),
+        (vec![], "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [90, 90], "radius": 0}), "/radius"),
+        (square(), "sketch.fillet", json!({"points": ["l1.end"], "radius": 0}), "/radius"),
+        (tube(), "sketch.fillet", json!({"a": "w1", "b": "w2", "radius": 0}), "/radius"),
+        (square(), "sketch.offset", json!({"curves": ["l1"], "distance": 0, "chain": true}), "/distance"),
+        (square(), "sketch.offset", json!({"curves": ["l1"], "distance": "2 mm", "distance2": 0, "chain": true}), "/distance2"),
+        (vec![], "sketch.text", json!({"text": "I", "at": [0, 0], "height": 0}), "/height"),
+        (vec![], "sketch.text", json!({"text": "I", "at": [0, 0]}), "/at/0"),
+        (vec![], "sketch.point", json!({"point": [0, 0]}), "/point/0"),
+        (vec![("sketch.options", json!({"sketch_3d": true}))], "sketch.line3d", json!({"points": [[0, 0, 0], [50, 0, 0]]}), "/points/1/2"),
+    ];
+    for (setup, command, params, at) in &cases {
+        // The sketch as the command leaves it, and as it is when the saved design is opened again.
+        let drawn = |units: &str, value: Value| {
+            let mut s = Session::default();
+            run(&mut s, "document.units", json!({"units": units}));
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            for (id, p) in setup {
+                run(&mut s, id, p.clone());
+            }
+            run(&mut s, command, with(params.clone(), at, &value));
+            let left = numbers(&serde_json::to_value(sketch(&s)).unwrap());
+            let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            let reopened = numbers(&serde_json::to_value(&opened.world_state().unwrap().sketch(1).unwrap().sketch).unwrap());
+            assert!(same_numbers(&left, &reopened), "{command} {at} {value} in {units}: {left:?} opens as {reopened:?}");
+            left
+        };
+        let (inch, mm) = (drawn("in", json!("0.25 in")), drawn("in", json!("0.25 mm")));
+        assert!(!same_numbers(&inch, &mm), "{command} {at}: the two sizes must differ here");
+        for text in ["0.25", "1/4", "(1 + 1) / 8", "1/4 in"] {
+            assert!(same_numbers(&drawn("in", json!(text)), &inch), "{command} {at} {text}");
+        }
+        for value in [json!(0.25), json!("(1/4) * 1 mm")] {
+            assert!(same_numbers(&drawn("in", value.clone()), &mm), "{command} {at} {value}");
+        }
+        for value in [json!(0.25), json!("0.25"), json!("1/4"), json!("0.25 mm")] {
+            assert!(same_numbers(&drawn("mm", value.clone()), &drawn("mm", json!("0.25 mm"))), "{command} {at} {value} in a millimetre design");
+        }
+    }
+}
+
+/// #43711: the parameter behind such a size keeps the text, in the design's unit, and so does one the
+/// text defines. A JSON number's keeps mm.
+#[test]
+fn the_parameter_of_a_length_typed_as_a_fraction_is_in_the_designs_unit() {
+    let fillet = |radius: Value| {
+        let mut s = new_sketch();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [90, 90]}));
+        run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": radius}));
+        s
+    };
+    let stored = |s: &Session, name: &str| s.doc.param(name).map(|p| (p.expr.clone(), p.unit.clone())).unwrap();
+    let is = |expr: &str, unit: &str| (expr.to_string(), unit.to_string());
+    assert_eq!(stored(&fillet(json!("1/4")), "d1"), is("1/4", "in"));
+    assert_eq!(stored(&fillet(json!("0.25")), "d1"), is("0.25 in", "mm"));
+    assert_eq!(stored(&fillet(json!(0.25)), "d1"), is("0.25", "mm"));
+    let s = fillet(json!("r = 1/4"));
+    assert_eq!((stored(&s, "d1").0, stored(&s, "r")), ("r".to_string(), is("1/4", "in")));
+
+    // A text's height is kept on the text: the letters are as high as the parameter it defines says.
+    let mut s = new_sketch();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "sketch.text", json!({"text": "I", "at": [0, 0], "height": "h = 1/4"}));
+    assert_eq!(stored(&s, "h"), is("1/4", "in"));
+    let height = sketch(&s).links.iter().find_map(|l| if let LinkSource::Text { height, .. } = &l.source { Some(*height) } else { None });
+    assert!(height.is_some_and(|h| close(h, 6.35)), "{height:?}");
+}
+
+/// A drawing sheet is in mm whatever the design's units are: its sizes typed as text read as before.
+#[test]
+fn a_fraction_on_a_drawing_sheet_stays_in_millimetres() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "1 in"}));
+    let made = run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [90, 90]}));
+    for (point, radius) in [("l1.end", "1/4"), ("l2.end", "0.25")] {
+        run(&mut s, "sketch.fillet", json!({"points": [point], "radius": radius}));
+    }
+    let sk = &s.doc.drawing(s.open_drawing.unwrap()).unwrap().sketches[0].sketch;
+    let radius = |c: &Curve| if let CurveKind::Arc { c, a, .. } = c.kind { Some(sk.points[c].pos.dist(sk.points[a].pos)) } else { None };
+    let radii: Vec<f64> = sk.curves.iter().filter_map(radius).collect();
+    assert!(radii.len() == 2 && radii.iter().all(|r| close(*r, 0.25)), "{radii:?}");
+}
+
 /// Break kept one piece under the old curve's id, and a feature that listed the curve silently
 /// used only that piece: a sweep, pipe, sheet or thin wall along a broken line came out half as
 /// long, with no error. Every piece is now listed, and undo, redo and reopening agree.
