@@ -3346,12 +3346,14 @@ pub fn keep_sides_at_zero(sk: &mut Sketch, before: &[Vec2]) {
 
 /// A horizontal or vertical distance takes the order of its points from `solved`, the same
 /// constraint solved: where [`keep_sides_at_zero`] swapped them, the stored sketch keeps that
-/// order with the solved positions.
+/// order with the solved positions. So does an angle with its lines
+/// ([`keep_driven_angles_inside`]).
 pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
-    use ConstraintKind::{Distance, DistanceX, DistanceY};
+    use ConstraintKind::{Angle, Distance, DistanceX, DistanceY};
     if let (DistanceX { p, q, .. }, DistanceX { p: sp, q: sq, .. })
     | (DistanceY { p, q, .. }, DistanceY { p: sp, q: sq, .. })
-    | (Distance { p, q, .. }, Distance { p: sp, q: sq, .. }) = (stored, solved)
+    | (Distance { p, q, .. }, Distance { p: sp, q: sq, .. })
+    | (Angle { a: p, b: q, .. }, Angle { a: sp, b: sq, .. }) = (stored, solved)
     {
         (*p, *q) = (*sp, *sq);
     }
@@ -3364,6 +3366,8 @@ pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
 /// values a step before still reaches them keeping every turn (the linkage family in
 /// `continuation_tests`). `None` when no try reaches the new values keeping every orientation,
 /// when nothing that can be stepped changed, or when the sketch is not solved for the old values.
+/// The steps are only the way there: each of them, the last too, reads the driven angles as
+/// `start` does ([`DrivenReadings`]), not as the step before it left them.
 /// No step may make one of `joints` (the smooth joints of `start`, see [`smooth_joints`]) double back.
 fn solve_in_steps(
     start: &Sketch,
@@ -3373,6 +3377,7 @@ fn solve_in_steps(
     budget: &mut Budget,
 ) -> Option<(Sketch, SolveReport)> {
     let changed = changed_values(start, old).filter(|_| solved_for(start, old))?;
+    let readings = DrivenReadings::of(start);
     'tries: for steps in EDIT_STEPS {
         if budget.numeric_exhausted() {
             return None;
@@ -3390,6 +3395,7 @@ fn solve_in_steps(
                     c.kind.set_value(if k == steps { new } else { was + (new - was) * t });
                 }
             }
+            readings.restore_angles(&mut at);
             let from: Vec<Option<f64>> = at.constraints.iter().map(|c| values.get(&c.id).copied()).collect();
             let step_analysis = if k == steps { analysis } else { Analysis::StatusOnly };
             let left_before = budget.numeric_left().unwrap_or(0);
@@ -3760,7 +3766,10 @@ fn walk_links(
         .filter_map(|&i| Some(from.get(i)?.dist(*to.get(i)?)))
         .chain(radii.iter().map(|(_, a, b)| (b - a).abs()))
         .fold(0.0_f64, f64::max);
-    let target = sk.clone();
+    let mut target = sk.clone();
+    // `sk` can come from a solve that is given up for this walk: the driven angles go on from what
+    // they read where the sketch was stored.
+    DrivenReadings::of(stored).restore_angles(&mut target);
     // The walk's sketch at `t` of the way: the moved points and linked radii there, every other
     // point and every other circle's radius where the last solved step left them (a circle held
     // a distance from a linked circle that grows past it follows it, rather than starting each
@@ -3914,7 +3923,7 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
         }
     }
     for (_, offset) in sk.driven_offsets() {
-        raw.push(Block::Offset(std::rc::Rc::new(offset)));
+        raw.extend(offset.per_piece().into_iter().map(|piece| Block::Offset(std::rc::Rc::new(piece))));
     }
     for (fi, f) in sk.frame_rows().into_iter().enumerate() {
         let (o, x) = (f.o, f.x);
@@ -5241,6 +5250,8 @@ fn solve_sensed(
         turns.iter().filter_map(|(arc, t)| if let Turn::Mirror { p, across } = t { Some((*arc, *p, *across)) } else { None }).collect();
     if !mirrors.is_empty() {
         let solved = sk.clone();
+        // The first solution is given up, and what the driven angles read there with it.
+        DrivenReadings::of(&start).restore_angles(sk);
         for (arc, p, across) in &mirrors {
             mirror_arc(sk, *arc, *p, *across);
         }
@@ -6255,9 +6266,91 @@ fn solve_inner(
     }
 }
 
+/// A driven angle goes on reading the angle between its lines when an edit turns them past each
+/// other (#39568). [`ConstraintKind::Angle`] measures the turn from line `a` to line `b`, which
+/// then comes out as 360° less that angle: a dimension that read at most half a turn and now
+/// would read more has its two lines swapped, so its value, its arc and all that reads them
+/// agree. One that already read more was asked for (a typed 270° made driven) and stays.
+///
+/// A solve does this. Call it where the lines moved and no solve follows; the stored values must
+/// still be the ones from before.
+pub fn keep_driven_angles_inside(sk: &mut Sketch) {
+    let angle = |c: &crate::model::Constraint| c.driven && matches!(c.kind, ConstraintKind::Angle { .. });
+    if !sk.constraints.iter().any(angle) {
+        return;
+    }
+    // Lines at exactly half a turn read it either way round: rounding must not swap them.
+    let past_half = |v: f64| v.rem_euclid(std::f64::consts::TAU) > std::f64::consts::PI + TOL;
+    let lay = Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
+    let state = State { sk, lay: &lay, x: &[] };
+    let crossed: Vec<bool> = sk
+        .constraints
+        .iter()
+        .map(|c| angle(c) && c.kind.value().is_some_and(|v| !past_half(v)) && measure(&state, &c.kind).is_some_and(past_half))
+        .collect();
+    for (c, _) in sk.constraints.iter_mut().zip(crossed).filter(|(_, crossed)| *crossed) {
+        if let ConstraintKind::Angle { a, b, .. } = &mut c.kind {
+            std::mem::swap(a, b);
+        }
+    }
+}
+
+/// What a sketch's driven dimensions read: their values and the order of their points and lines.
+/// They decide which way round the next solve reads an angle ([`keep_driven_angles_inside`]), so
+/// they belong to the pose they were measured in: whoever gives up a pose goes on from the
+/// readings before it, not from its own. Each is kept by its constraint's index and id.
+#[derive(Clone, Debug, Default)]
+pub struct DrivenReadings(Vec<(usize, String, ConstraintKind)>);
+
+impl DrivenReadings {
+    pub fn of(sk: &Sketch) -> Self {
+        let mut readings = Self::default();
+        readings.take(sk);
+        readings
+    }
+
+    /// [`DrivenReadings::of`] into the buffer this one has.
+    pub fn take(&mut self, sk: &Sketch) {
+        self.0.clear();
+        self.0.extend(sk.constraints.iter().enumerate().filter(|(_, c)| c.driven).map(|(i, c)| (i, c.id.clone(), c.kind.clone())));
+    }
+
+    /// Puts them back into `sk`, the same sketch, whose geometry is put back where they were read.
+    pub fn restore(&self, sk: &mut Sketch) {
+        self.put_back(sk, |_| true);
+    }
+
+    /// Puts the angles back into `sk`, the same sketch in another pose that is solved again. That
+    /// solve measures them anew, as it does the rest; only an angle depends on what it read before.
+    pub fn restore_angles(&self, sk: &mut Sketch) {
+        self.put_back(sk, |kind| matches!(kind, ConstraintKind::Angle { .. }));
+    }
+
+    /// A dimension that is gone, or whose points and curves have other numbers since (a solve
+    /// drops what a retired pattern held, an offset can gain and lose curves), stays as it is.
+    fn put_back(&self, sk: &mut Sketch, which: impl Fn(&ConstraintKind) -> bool) {
+        let entities = |kind: &ConstraintKind| {
+            let (mut points, mut curves) = kind.indices();
+            points.sort_unstable();
+            curves.sort_unstable();
+            (points, curves)
+        };
+        for (i, id, kind) in self.0.iter().filter(|(_, _, kind)| which(kind)) {
+            if let Some(c) = sk.constraints.get_mut(*i)
+                && c.driven
+                && c.id == *id
+                && entities(&c.kind) == entities(kind)
+            {
+                c.kind.clone_from(kind);
+            }
+        }
+    }
+}
+
 /// Geometry can also be finalized by feasible cursor motion, without another solve.
 /// Both paths must measure reference dimensions from the pose they publish.
 fn refresh_driven_dimensions(sk: &mut Sketch) {
+    keep_driven_angles_inside(sk);
     let fixed_lay =
         Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
     let measured: Vec<Option<f64>> =
@@ -7384,5 +7477,67 @@ mod lm_buffer_tests {
         let (saved, whole) = lm_trial_copies::take();
         assert!(saved >= 300 * 6, "every corner went to LM: saved {saved}");
         assert!(saved * 100 <= whole, "saved {saved}, whole sketch {whole}");
+    }
+
+    /// A held offset's rows are one block per piece, each reading that piece and the one before:
+    /// as one block they read every point, and an edit of a side's length took eight times longer
+    /// for twice the lines (#43036).
+    #[test]
+    fn a_held_offset_reads_only_neighbouring_pieces_per_block() {
+        // A comb of seven teeth, fully dimensioned, and its offset by 2 mm.
+        let teeth = 7;
+        let mut at = vec![(0.0, 0.0), (teeth as f64 * 20.0, 0.0)];
+        for x in (0..teeth).rev().map(|i| i as f64 * 20.0) {
+            let low = if x > 0.0 { 15.0 } else { 20.0 };
+            at.extend([(x + 20.0, 30.0), (x + 10.0, 30.0), (x + 10.0, low), (x, low)]);
+        }
+        let at: Vec<Vec2> = at.into_iter().map(|(x, y)| Vec2::new(x, y)).collect();
+        let n = at.len();
+        let mut sk = Sketch::new();
+        let outline = |sk: &mut Sketch, at: &[Vec2]| -> Vec<usize> {
+            let p: Vec<usize> = at.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+            (0..n).map(|i| sk.add_line_pts(p[i], p[(i + 1) % n], None).unwrap()).collect()
+        };
+        let sides = outline(&mut sk, &at);
+        let normal = |i: usize| (at[(i + 1) % n] - at[i % n]).normalized().unwrap().perp() * -2.0;
+        let moved: Vec<Vec2> = (0..n).map(|i| at[i] + normal(i) + normal(i + n - 1)).collect();
+        let copies = outline(&mut sk, &moved);
+        sk.add_constraint(ConstraintKind::Fix { p: 1 }, None).unwrap();
+        for (i, &l) in sides.iter().enumerate() {
+            let level = at[i].y == at[(i + 1) % n].y;
+            sk.add_constraint(if level { ConstraintKind::Horizontal { l } } else { ConstraintKind::Vertical { l } }, None).unwrap();
+            if (1..n - 2).contains(&i) {
+                sk.add_constraint(ConstraintKind::Length { l, value: at[i].dist(at[i + 1]) }, None).unwrap();
+            }
+        }
+        // A length on a side of the offset: the solver places the offset and holds its distance.
+        let value = teeth as f64 * 20.0 + 4.0;
+        sk.add_constraint(ConstraintKind::Length { l: copies[0], value }, None).unwrap();
+        let id = |c: &usize| sk.curves[*c].id.clone();
+        let (sources, outputs) = (sides.iter().map(|c| (id(c), true)).collect(), copies.iter().map(id).collect());
+        sk.offsets.push(crate::OffsetChain { sources, outputs, distance: -2.0, closed: true, free_ends: false, topology: None, left_out: vec![] });
+        sk.refresh_offsets().unwrap();
+        assert!(solve(&mut sk).ok());
+        let lay = layout(&sk, &Hold::default());
+        let (blocks, _) = build_blocks(&sk, &lay, &points_on_curves(&sk));
+        let widest: Vec<usize> = blocks.iter().filter(|(b, _)| matches!(b, Block::Offset(_))).map(|(_, vars)| vars.len()).collect();
+        assert_eq!(widest.len(), n, "one block per piece");
+        assert!(widest.iter().all(|vars| *vars <= 12), "a block reads more than two pieces: {widest:?}");
+        let old = sk.driving_values();
+        sk.constraints.last_mut().unwrap().kind.set_value(value + 4.0);
+        let rep = solve_after_edit(&mut sk, &old, None);
+        assert!(rep.ok(), "{rep:?}");
+        for (source, copy) in sides.iter().zip(&copies) {
+            let ends = |c: usize| match sk.curves[c].kind {
+                CurveKind::Line { a, b } => Some((sk.points[a].pos, sk.points[b].pos)),
+                _ => None,
+            };
+            let ((a, b), (c, d)) = (ends(*source).unwrap(), ends(*copy).unwrap());
+            let across = (b - a).normalized().unwrap().perp();
+            for q in [c, d] {
+                let off = (q - a).dot(across);
+                assert!((off.abs() - 2.0).abs() < 1e-7, "distance {off}");
+            }
+        }
     }
 }
