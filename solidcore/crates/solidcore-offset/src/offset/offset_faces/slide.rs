@@ -53,7 +53,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::local_operation_simple;
 use crate::offset::offset_executive::reach::{local_extension_reach, EdgeBounds};
-use crate::query::face::p1::proved_face_box;
+use crate::query::face::p1::{point_inside_face, point_on_face, proved_face_box};
 use crate::query::face::p2::{point_classify, PointClassifyOptions};
 use crate::query::same_surface::{same_surface, Analytic};
 use crate::surface::extend::{round_the_axis, Continuity};
@@ -245,22 +245,24 @@ fn rolled_on(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Analyti
 
 /// Whether a face of `b` but `taken` lies on a cylinder or a torus that touches the plane of the
 /// flat face `picked` from its outer side, as a fillet in an inside corner of a face of that plane
-/// does ([`touches_from_above`]), and has no edge on a face lying in that plane
-/// ([`on_the_plane`]): a piece of such a fillet that slots cut free of the flat
-/// (tangency-labs/solidcraft#43159 review). A move of `picked` that takes the faces `taken` along
-/// would leave it where it is. `false` for a face that is no plane. A face with no proved box
-/// counts as such a piece.
+/// does ([`touches_from_above`]), has no edge on a face lying in that plane ([`on_the_plane`]),
+/// and rises on one side of the line where it touches the plane only ([`crosses_its_contact`]): a
+/// piece of such a fillet that slots cut free of the flat (tangency-labs/solidcraft#43159 review).
+/// A groove or a hole that reaches down to the plane's level rises on both sides of that line. A
+/// move of `picked` that takes the faces `taken` along would leave the piece where it is. `false`
+/// for a face that is no plane. A face with no proved box counts as such a piece.
 ///
 /// # Errors
 ///
 /// A cancellation; those of the surface readings and the boxes.
-pub fn fillet_cut_free(k: &Kernel, b: &Brep, picked: FaceId, taken: &[FaceId]) -> Result<bool> {
+pub fn fillet_cut_free(k: &Kernel, b: &mut Brep, picked: FaceId, taken: &[FaceId]) -> Result<bool> {
     let Some(plane) = consumed::plane(b, picked)? else {
         return Ok(false);
     };
     let tol = b.tolerance();
     let mut scratch = None;
-    for &f in b.face_list() {
+    let faces = b.face_list().to_vec();
+    for f in faces {
         k.check_cancelled(OP)?;
         if f == picked || taken.contains(&f) {
             continue;
@@ -273,6 +275,7 @@ pub fn fillet_cut_free(k: &Kernel, b: &Brep, picked: FaceId, taken: &[FaceId]) -
         };
         if touches_from_above(&round, plane, region.size().length(), tol)?
             && !on_the_plane(k, b, f, plane, tol)?
+            && !crosses_its_contact(k, b, f, &round, plane, &region, tol)?
         {
             return Ok(true);
         }
@@ -315,6 +318,76 @@ fn touches_from_above(
         }
         _ => false,
     })
+}
+
+/// Whether the round `round` of face `f`, which touches `plane` from its outer side, goes on past
+/// the line where it touches it (a cylinder's lowest ruling, the circle a torus stands on): a
+/// groove or a hole down to the plane's level rises on both sides of that line, a piece of fillet
+/// on one side only. Read at the point of that line nearest the middle of `region`, `f`'s box: it
+/// lies inside `f`, or on an edge of `f` that is a seam of `f` or has another face of the same round
+/// on its far side.
+///
+/// # Errors
+///
+/// Those of the directions, of the classifications against the faces and of the topology queries.
+fn crosses_its_contact(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    round: &Analytic,
+    plane: consumed::Plane,
+    region: &Extent3d,
+    tol: f64,
+) -> Result<bool> {
+    let up = plane.normal;
+    let onto = |p: Vec3| p - up * up.dot(p - plane.origin);
+    let mid = region.mid();
+    let at = match *round {
+        Analytic::Cylinder { origin, axis, .. } => {
+            let axis = axis.unitize()?;
+            let foot = onto(origin);
+            foot + axis * axis.dot(mid - foot)
+        }
+        Analytic::Torus { centre, major, .. } => {
+            let centre = onto(centre);
+            let towards = onto(mid) - centre;
+            // (a whole ring about its axis: any way along the plane)
+            let towards = if towards.length() > tol {
+                towards
+            } else {
+                let x = up.cross(Vec3::new(1.0, 0.0, 0.0));
+                if x.length() > up.cross(Vec3::new(0.0, 1.0, 0.0)).length() {
+                    x
+                } else {
+                    up.cross(Vec3::new(0.0, 1.0, 0.0))
+                }
+            };
+            centre + towards.unitize()? * major
+        }
+        _ => return Ok(false),
+    };
+    if point_inside_face(k, b, f, at, tol)? {
+        return Ok(true);
+    }
+    if point_on_face(k, b, f, at, tol)?.is_none() {
+        return Ok(false);
+    }
+    for e in face_edges(b, f)? {
+        if crate::query::edge::closest_point(k, b, e, at)?.is_none_or(|c| c.distance > tol) {
+            continue;
+        }
+        // (the faces of an edge each once: a seam of `f` gives `f` alone)
+        let faces = edge::faces(b, e, None)?;
+        if faces == [f] {
+            return Ok(true);
+        }
+        for g in faces {
+            if g != f && rolled_as_one(k, b, f, g, tol)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether face `f` has an edge on a face of `b` that lies in `plane` ([`same_surface`] over that

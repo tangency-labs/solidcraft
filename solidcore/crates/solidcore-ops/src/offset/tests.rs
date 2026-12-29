@@ -30533,6 +30533,84 @@ fn a_piece_of_fillet_slots_cut_free_of_the_flat_stops_it_moving_in_with_its_fill
     assert_eq!(part.counts().unwrap()[0], faces);
 }
 
+/// tangency-labs/solidcraft#43159 review: a round elsewhere in the body that reaches down to the
+/// flat's level, a ball-nosed groove or a cross hole, is no piece of fillet cut free of the flat: it
+/// rises on both sides of the line where it touches the flat's plane, a piece of fillet on one side
+/// only. A 40 x 30 x 14 block with a 16 x 20 pocket from z = 8 up, its floor's edges filleted
+/// 1.2273, and beside it a groove along y down to z = 8 (radius 2.3926, its axis at x = 31, z =
+/// 10.3926, the box above it 4.7852 wide) or a hole along y of radius 2 with its axis at x = 31, z =
+/// 10. The floor moved `d` down takes its fillets along: the block less the pocket `16 x 20 x (6 +
+/// d)` and the groove's section (half its disc and `4.7852 x 3.6074` above the axis) or the hole's
+/// disc along 30, plus the fillets, `(1 - pi/4) r^2` along the path of their section's centroid,
+/// `r (10 - 3 pi) / (12 - 3 pi)` in from the pocket's walls (Pappus; the corners are mitres). Such a
+/// move was refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed forms, not ops geometry
+fn a_groove_or_a_hole_down_to_the_flat_s_level_does_not_stop_it_moving_in_with_its_fillet() {
+    all_fixes();
+    let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    // a cylinder of radius `r` along y from y = -1 to 31, its axis at x = 31, z = `z`
+    let along_y = |r: f64, z: f64| {
+        let bar = make_cylinder([31.0, -1.0, z], r, 32.0).unwrap();
+        bar.transform(
+            &crate::affine::rotation([31.0, -1.0, z], [1.0, 0.0, 0.0], -PI / 2.0).unwrap(),
+        )
+        .unwrap();
+        bar
+    };
+    let (rg, zg, rh) = (2.3926, 10.3926, 2.0);
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    let r = 1.2273;
+    let off = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let fillets = corner(r) * (2.0 * (16.0 + 20.0) - 8.0 * off);
+    let groove = 30.0 * (PI * rg * rg / 2.0 + 2.0 * rg * (14.0 - zg));
+    let hole = 30.0 * PI * rh * rh;
+    for (what, grooved) in [("a groove", true), ("a hole", false)] {
+        for d in [0.02, 0.5] {
+            let block = make_box([0.0; 3], [40.0, 30.0, 14.0]).unwrap();
+            let pocket = make_box([3.0, 3.0, 8.0], [16.0, 20.0, 7.0]).unwrap();
+            let part = join(block, pocket, crate::BooleanOp::Subtract);
+            let floor_edges = [
+                [11.0, 3.0, 8.0],
+                [11.0, 23.0, 8.0],
+                [3.0, 13.0, 8.0],
+                [19.0, 13.0, 8.0],
+            ]
+            .map(|p| edge_at(&part, p));
+            blend(
+                &part,
+                Blend::Round,
+                &floor_edges,
+                &[r; 4],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            let part = if grooved {
+                let cut = join(part, along_y(rg, zg), crate::BooleanOp::Subtract);
+                let above = make_box([31.0 - rg, -1.0, zg], [2.0 * rg, 32.0, 5.0]).unwrap();
+                join(cut, above, crate::BooleanOp::Subtract)
+            } else {
+                join(part, along_y(rh, 8.0 + rh), crate::BooleanOp::Subtract)
+            };
+            let o = order(&part);
+            let f = through(&part, &o, [11.0, 13.0, 8.0]);
+            let moved =
+                transform_face(&part, &o, f, [0.0, 0.0, -d], [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+                    .unwrap_or_else(|e| panic!("{what}, moved {d} in: {e:?}"));
+            assert!(moved, "{what}, moved {d} in");
+            part.check_solid().unwrap();
+            let cut = if grooved { groove } else { hole };
+            let want = 40.0 * 30.0 * 14.0 - 320.0 * (6.0 + d) - cut + fillets;
+            let got = volume(&part);
+            assert!(
+                rel(got, want) < 1e-9,
+                "{what}, moved {d} in: {got} not {want}"
+            );
+        }
+    }
+}
+
 /// What a round of radius `f` adds in the corner between a post of radius `r` and the flat it
 /// stands on: the square corner turned round the axis, less the ball's quarter circle.
 #[allow(clippy::disallowed_methods)] // closed-form volume, not ops geometry
