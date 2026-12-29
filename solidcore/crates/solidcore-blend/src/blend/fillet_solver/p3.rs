@@ -543,25 +543,39 @@ impl FilletSolver {
                         let mut ivl = var_rad.fillet_law_interval();
                         // This will usually be outside of this domain, so:
                         ivl.expand_relative(2.0);
-                        let solutions = curve.global_point_solve::<NoObject>(
-                            k,
-                            &ivl,
-                            SolverOperation::Minimize,
-                            srf_pt,
-                            approx_tol,
-                            SolutionRequested::Single,
-                            &GlobalPointSolveOptions::default(),
-                        )?;
-                        let [foot] = solutions.as_slice() else {
-                            return Err(SolidError::blend_solver(
-                                OP,
-                                SolverFailure::NoSingleCurveFoot {
-                                    count: solutions.len(),
-                                },
-                            ));
+                        // Not upstream: and further while the foot is where the search
+                        // stopped, not where the point is. A plane stored far larger than its
+                        // face carries the trace many lengths of a short edge past it, and the
+                        // radius read at the search's end was not the law's at the point.
+                        let natural = curve.natural_interval();
+                        let foot = loop {
+                            let solutions = curve.global_point_solve::<NoObject>(
+                                k,
+                                &ivl,
+                                SolverOperation::Minimize,
+                                srf_pt,
+                                approx_tol,
+                                SolutionRequested::Single,
+                                &GlobalPointSolveOptions::default(),
+                            )?;
+                            let [foot] = solutions.as_slice() else {
+                                return Err(SolidError::blend_solver(
+                                    OP,
+                                    SolverFailure::NoSingleCurveFoot {
+                                        count: solutions.len(),
+                                    },
+                                ));
+                            };
+                            let t = foot.start.param(0)?;
+                            let grows = ivl.length() > 0.0
+                                && (ivl.min() > natural.min() || ivl.max() < natural.max());
+                            if ivl.contains_value(t, -EFF_ZERO) || !grows {
+                                break t;
+                            }
+                            ivl.expand_relative(2.0);
                         };
                         // Not upstream (tangency-labs/solidcore#3486): see `law_station`.
-                        let station = law_station(k, curve, foot.start.param(0)?, srf_pt)?;
+                        let station = law_station(k, curve, foot, srf_pt)?;
                         // Parameter gets stored in here:
                         next.user_doubles[0] = station;
                         // Status ignored upstream; reported as for the call above (UB-252).

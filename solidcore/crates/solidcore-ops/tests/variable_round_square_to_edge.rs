@@ -250,6 +250,47 @@ fn a_variable_round_is_its_closed_form_either_way() {
     }
 }
 
+/// #43473: a short edge on planes stored far larger than their faces: a 300 cube cut down to its corner,
+/// 12 long, so the edge's two faces keep the cube's 300 square planes. The round is traced over
+/// the whole of them, 12 edge lengths past the edge, and the law's place there was looked for only
+/// two lengths past it, so the radius was wrong and no surface was made ("Fillet Surface
+/// Computation Failure"). Each round is the closed form the same edge has on small planes; one of
+/// one radius built before.
+#[test]
+fn a_variable_round_builds_on_planes_far_larger_than_its_faces() {
+    all_fixes();
+    let body = || {
+        let whole = make_box([0.0; 3], [300.0; 3]).unwrap();
+        let rest = make_box([12.0, -10.0, 200.0], [400.0, 400.0, 400.0]).unwrap();
+        solidcore_ops::boolean::boolean(whole, rest, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for r in [[1.0, 2.0], [2.9, 3.0], [0.0, 3.0], [3.0, 0.0]] {
+        let b = body();
+        let before = volume(&b);
+        let e = edge_at(&b, [6.0, 0.0, 300.0]);
+        fillet_variable_from_section(
+            &b,
+            e,
+            [0.0, 0.0, 300.0],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &r,
+            RoundSection::RollingBall,
+        )
+        .unwrap_or_else(|e| panic!("{r:?}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{r:?}");
+        let k = (r[1] - r[0]) / 12.0;
+        let want = section_area(RoundSection::RollingBall, PI / 2.0, k)
+            * (det::powi(r[1], 3) - det::powi(r[0], 3))
+            / (3.0 * k);
+        // (a round's volume is a millionth of the part's)
+        let got = before - volume(&b);
+        assert!((got - want).abs() < 1e-2 * want, "{r:?}: {got} vs {want}");
+    }
+}
+
 /// Square to the edge, the round meets an end face square to the edge in a circle of the
 /// law's radius there: on the cube's bottom face (z = 0), radius 1 about (9, 9, 0); and the
 /// to-a-point round's, radius 2 about (8, 8, 0). The edge's curve is that cut within the

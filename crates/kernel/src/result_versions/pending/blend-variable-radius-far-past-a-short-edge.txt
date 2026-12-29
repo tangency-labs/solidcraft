@@ -1,0 +1,1 @@
+blend: a variable round traced far past a short edge, over planes much larger than the edge, reads its radius at the point's own place along the edge (#43473)
