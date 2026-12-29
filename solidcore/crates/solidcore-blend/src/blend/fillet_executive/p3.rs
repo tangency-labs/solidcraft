@@ -731,6 +731,10 @@ pub struct FilletExecutive<O> {
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
     /// rolls past (`FilletSession::set_keep_edges`).
     pub keep_edges: bool,
+    /// Not upstream (tangency-labs/solidcraft#41793; `false` from the constructor): a round asked
+    /// to keep the edges ([`Self::keep_edges`]) takes material past a far edge of its faces, no
+    /// ball ending on it (`FilletSession::rolled_past_a_rim`).
+    pub rolled_past_a_rim: bool,
     /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End whose two side edges lie on
     /// two faces meeting at the vertex along a straight notch edge is built split along the
     /// notch's line, each part of its cap on its own face
@@ -962,7 +966,7 @@ impl<O: Copy + PartialEq> FilletExecutive<O> {
 
 /// `SmFilletExecutive::SmFilletOpenEnd` (the fork's, WR-631): an end of a fillet the Nx1
 /// corner there left uncut, its rails missing its side edges, in a cliff overflow.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenEnd<O> {
     /// `m_pSolver`: the solver of the filleted edge.
     pub solver: O,
@@ -974,9 +978,9 @@ pub struct OpenEnd<O> {
     /// fillet is cut off by its section through the vertex, the plane normal to the
     /// filleted edge there, not by `end_face` (then one of the filleted edge's faces).
     pub section: bool,
-    /// Not the fork's (tangency-labs/solidcraft#39951): the faces the fillet ends
-    /// on, where `end_face` is not all of its end; empty where they were not looked for.
-    pub ends_on: Vec<crate::topology::FaceId>,
+    /// Not the fork's (tangency-labs/solidcraft#42145): the face that looks back at the end and
+    /// cuts the fillet off in place of `end_face`, where one does.
+    pub ceiling: Option<crate::topology::FaceId>,
 }
 
 /// Error-only corner metadata, requested only after a corner operation fails.
@@ -5326,6 +5330,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if worst.check == BallCheck::Regular {
             return Ok(());
         }
+        // (not the fork's, SolidCraft #40882) The ball is refused at its own radius, so a
+        // radius at or past that one bounds nothing: the judge's section may lie anywhere.
+        // A size dropped here leaves the fit unknown: 0 would note that none builds.
+        let fit_unknown = worst.ball && !worst.law && worst.works >= worst.radius;
+        if worst.ball && !worst.law {
+            if fit_unknown {
+                worst.works = 0.0;
+            }
+            if worst.fits >= worst.radius {
+                worst.fits = BIG_DOUBLE;
+            }
+        }
         let g = |x: f64| c_general(x, 0, 7);
         let works = if worst.works > 0.0 {
             format!(": a radius below {} fits", g(worst.works))
@@ -5406,7 +5422,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // or where f_tt first reaches 0 (open: less the fit margin); none where no radius is
         // regular there
         if let Some((solver, const_radius)) = worst_solver {
-            if worst.ball && !worst.law {
+            if worst.ball && !worst.law && !fit_unknown {
                 if let Some(fit) = access.creation_solver_fit(solver)? {
                     // where h(r) reaches 0 the face's offset collapses: closed, unless the
                     // ball's zone at that radius is open at an end of the edge (#2401), which
