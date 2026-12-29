@@ -441,6 +441,14 @@ pub(crate) fn work() -> (scx_num::budget::Budget, crate::scx::CallStop) {
     (scx_num::budget::Budget::new(WORK), crate::scx::call_stop())
 }
 
+/// scx's failure to integrate a face for `what`: stopped, or failed with its reason.
+fn unmeasured_face(what: &str, e: &scx_mass::MassError) -> KernelError {
+    match e {
+        scx_mass::MassError::Cancelled => KernelError::Stopped(format!("{what} cancelled")),
+        e => KernelError::Failed(format!("{what}: {e:?}")),
+    }
+}
+
 /// The spec [`Body::edge_points`] samples an edge of `b` under: within `chord` of its curve and
 /// turning at most [`DISPLAY_ANGLE`] a segment.
 fn edge_spec(b: &scx_brep::Brep, chord: f64) -> Result<scx_tess::TessSpec> {
@@ -3501,9 +3509,7 @@ impl Body {
         let accuracy = scx_mass::RelAccuracy::new(FACE_AREA_ACCURACY).map_err(|e| KernelError::Internal(format!("face area: {e:?}")))?;
         let (mut budget, stop) = work();
         let mut scratch = scx_brep::op::Scratch::new();
-        let area = scx_mass::face_area(face, accuracy, &mut scratch, &mut budget, &stop)
-            .map_err(|e| KernelError::Failed(format!("face area: {e:?}")))?
-            .value;
+        let area = scx_mass::face_area(face, accuracy, &mut scratch, &mut budget, &stop).map_err(|e| unmeasured_face("face area", &e))?.value;
         if let Ok(mut kept) = self.face_areas.lock() {
             if kept.len() <= face_index {
                 kept.resize(face_index + 1, None);
@@ -3532,7 +3538,7 @@ impl Body {
         let (mut budget, stop) = work();
         let mut scratch = scx_brep::op::Scratch::new();
         let m = scx_mass::mass(body, &scx_mass::MassSpec::new(accuracy), &mut scratch, &mut budget, &stop)
-            .map_err(|e| KernelError::Failed(format!("face centroid: {e:?}")))?;
+            .map_err(|e| unmeasured_face("face centroid", &e))?;
         Ok(m.area_centroid().filter(|_| m.area > 0.0).map(|c| (m.area, sp(c))))
     }
 

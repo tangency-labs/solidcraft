@@ -107,7 +107,8 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The verdict on `points`, with what it rests on noted in `reply` as far as it is known.
 fn judge(place: &Place, frame: &ModelFrame, points: &[Vec3], reply: &mut ZoneCheckResult) -> std::result::Result<ZoneVerdict, NoVerdict> {
-    let parts = place.parts(frame)?;
+    // scx measures the frame's face with the stop in hand, so a stopped check can end here.
+    let parts = place.parts(frame).map_err(|none| if cancelled() { NoVerdict::Cancelled } else { none.into() })?;
     (reply.held, reply.free) = (Some(parts.held.clone()), Some(parts.free.clone()));
     if points.len() < FEWEST_POINTS {
         return Err(undecided("too_few_points", format!("a flat face needs at least {FEWEST_POINTS} points, as any three lie on one plane")));
