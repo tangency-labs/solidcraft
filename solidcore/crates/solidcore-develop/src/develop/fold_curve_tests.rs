@@ -556,11 +556,13 @@ fn behind_the_tip_is_refused() {
         tip
     );
     assert_eq!(
-        refusal(&anchor, &line([-10.0, -30.0], [0.0, -40.0 + 1e-7]), span),
+        refusal(&anchor, &line([-10.0, -30.0], [0.0, -40.0 + 5e-7]), span),
         tip
     );
-    // Beside the ray, and between it and the tip's other side.
+    // Beside the ray, and between it and the tip's other side; and a ruling that ends at the tip
+    // but for an eighth of the target.
     for l in [
+        line([-10.0, -30.0], [0.0, -40.0 + 1e-7]),
         line([0.01, -60.0], [0.01, -41.0]),
         line([1e-8, -45.0], [8.0, -45.0]),
         line([-10.0, -39.9], [10.0, -39.9]),
