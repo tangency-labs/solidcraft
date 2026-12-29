@@ -945,6 +945,52 @@ pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
     Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
 }
 
+/// The reach boxes of all of a body's faces ([`face_reach_box`]), read once to ask of many edges
+/// which faces each could meet, before any exact question.
+#[derive(Debug, Clone)]
+pub struct FaceReach {
+    faces: Vec<(FaceId, Extent3d)>,
+    whole: Option<Extent3d>,
+}
+
+impl FaceReach {
+    /// The boxes of the faces of `brep`, and the box round them all.
+    ///
+    /// # Errors
+    /// Those of [`face_reach_box`].
+    pub fn of(k: &Kernel, brep: &Brep) -> Result<FaceReach> {
+        let faces = brep
+            .face_list()
+            .iter()
+            .map(|&f| Ok((f, face_reach_box(k, brep, f)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let whole = faces.iter().map(|f| f.1).reduce(|a, b| a.union(&b));
+        Ok(FaceReach { faces, whole })
+    }
+
+    /// The faces that an edge `e` of another body `of` could come within `tolerance` of, by
+    /// their boxes; `None` where the edge is clear of the box round them all, so that no part
+    /// of it is inside the body either.
+    ///
+    /// # Errors
+    /// Those of [`edge_bounding_box`].
+    pub fn near_edge(
+        &self,
+        k: &Kernel,
+        of: &Brep,
+        e: EdgeId,
+        tolerance: f64,
+    ) -> Result<Option<Vec<FaceId>>> {
+        let near = edge_bounding_box(k, of, e, false)?;
+        if self.whole.is_none_or(|w| near.are_disjoint(&w, tolerance)) {
+            return Ok(None);
+        }
+        let reached = self.faces.iter();
+        let reached = reached.filter(|(_, wall)| !near.are_disjoint(wall, tolerance));
+        Ok(Some(reached.map(|f| f.0).collect()))
+    }
+}
+
 /// A cylinder band from the built surface, enclosing its boundary witnesses too.
 /// Unproved curves or nonanalytic surfaces supply no bound.
 ///

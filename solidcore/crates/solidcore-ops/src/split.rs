@@ -26,9 +26,7 @@ use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::intersect::api_intersectors::curve_face_contacts;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::knots::span_midpoints;
-use solidcore::query::api_queries::{
-    brep_is_closed_touching_solids, edge_bounding_box, face_reach_box,
-};
+use solidcore::query::api_queries::{brep_is_closed_touching_solids, FaceReach};
 use solidcore::query::brep::BrepFaceServices;
 use solidcore::query::face::p1::calculate_bounding_box;
 use solidcore::query::plane_touch;
@@ -736,12 +734,7 @@ fn rim_inside(body: &Body, sheet: &Body, order: &Order, faces: &[usize]) -> Resu
         let sheet = sheet.lock().clone_sharing_surface_caches();
         let mut target = body.lock().clone_sharing_surface_caches();
         let tolerance = target.tolerance();
-        let mut walls = Vec::new();
-        for &f in target.face_list() {
-            walls.push((f, face_reach_box(k, &target, f)?));
-        }
-        // the box round all the faces' boxes: no part of the solid is outside it
-        let whole = walls.iter().map(|w| w.1).reduce(|a, b| a.union(&b));
+        let walls = FaceReach::of(k, &target)?;
         let mut asked = 0usize;
         // Classifying reads the whole body once a call, so the pieces' middles wait for one
         // another: one at first, for a sheet that plainly ends inside, then twice as many each time.
@@ -762,18 +755,14 @@ fn rim_inside(body: &Body, sheet: &Body, order: &Order, faces: &[usize]) -> Resu
             let Some(curve) = edge::curve(&sheet, e)? else {
                 continue;
             };
-            let near = edge_bounding_box(k, &sheet, e, false)?;
-            if whole.is_none_or(|whole| near.are_disjoint(&whole, tolerance)) {
+            let Some(near) = walls.near_edge(k, &sheet, e, tolerance)? else {
                 continue;
-            }
+            };
             let (curve, along) = (curve.copy(k)?, edge::interval(&sheet, e)?);
             let mut cuts = vec![along.min(), along.max()];
-            for (f, wall) in &walls {
-                if near.are_disjoint(wall, tolerance) {
-                    continue;
-                }
+            for f in near {
                 asked += 1;
-                for c in curve_face_contacts(k, &curve, &mut target, *f, tolerance)? {
+                for c in curve_face_contacts(k, &curve, &mut target, f, tolerance)? {
                     cuts.extend(c.t);
                 }
             }
