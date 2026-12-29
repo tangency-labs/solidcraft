@@ -1569,6 +1569,9 @@ pub struct SolveApp {
     /// switching tabs or saving the active design outside the caller's folders before capture or
     /// collection refuses the screenshot rather than capturing another design (#26031).
     shot_guards: std::collections::HashMap<u64, (String, solidcraft_engine::io::vfs::PathScope)>,
+    /// The folders of each `ui.screenshot` request that names a file: the picture is written on a later
+    /// frame, and there the file is judged by them once more (#42449 review).
+    shot_scopes: std::collections::HashMap<u64, solidcraft_engine::io::vfs::PathScope>,
     styled: bool,
     fitted: bool,
     /// A framing to settle once the viewport's layout is known: the camera to frame from, the
@@ -1985,6 +1988,7 @@ impl SolveApp {
             agent: Default::default(),
             shots: solidcraft_control_egui::screenshot::Shots::new("no frame was presented (window hidden?); use ui.render"),
             shot_guards: std::collections::HashMap::new(),
+            shot_scopes: std::collections::HashMap::new(),
             styled: false,
             fitted: false,
             pending_fit: None,
@@ -2616,7 +2620,9 @@ impl SolveApp {
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
         // A save or a close takes the design with the part where a release still computing puts it.
-        if id.starts_with("file.") || matches!(id, "doc.open" | "document.close") {
+        if (id.starts_with("file.") || matches!(id, "doc.open" | "document.close"))
+            && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
+        {
             joint_drag::land(self);
         }
         crate::sketch_view::sync(self)?;
@@ -4787,7 +4793,8 @@ impl SolveApp {
                 if let Ok(reply) = self.run(id, params) {
                     let _ = self.session.execute("select.clear", &json!({}));
                     // What the command had to say comes first, as in the tool (#30210).
-                    self.set_status(tools::result_note(&reply).unwrap_or("Constraint applied"), false);
+                    let applied = tr!(self, "sketch.constraint_applied");
+                    self.set_status(tools::result_note(&reply).unwrap_or(applied), false);
                 }
                 return;
             }
@@ -4796,7 +4803,7 @@ impl SolveApp {
             {
                 if self.run(id, json!({"refs":refs})).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Projection applied", false);
+                    self.set_status(tr!(self, "sketch.projection_applied"), false);
                 }
                 return;
             }
@@ -4825,7 +4832,7 @@ impl SolveApp {
                 let params = if curve_first { json!({ "a": curve, "b": axis }) } else { json!({ "a": axis, "b": curve }) };
                 if self.run(id, params).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Constraint applied", false);
+                    self.set_status(tr!(self, "sketch.constraint_applied"), false);
                 }
                 return;
             }
@@ -7704,6 +7711,8 @@ impl SolveApp {
             // rather than reading stale geometry.
             || (control_job::reads_design_contents(req)
                 && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
+            // The design's text has the part where a release puts it, which a file operation holds.
+            || (req.method == "document.export" && self.released.is_some() && self.file_operation_runs())
             || self.copy_read_answering_full(req, target)
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
@@ -8109,11 +8118,22 @@ impl SolveApp {
                 let _ = reply.send(v);
             }
             control::Outcome::Screenshot { path } => {
-                let guard = control::confined_request_scope(&self.session, &req);
-                if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms())
-                    && let Some(scope) = guard
-                {
-                    self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
+                let (guard, writes) = match control::screenshot_scopes(&self.session, &req, path.is_some()) {
+                    Ok(scopes) => scopes,
+                    // Without the folders there is nothing to hold the picture to: none is taken.
+                    Err(e) => {
+                        let _ = reply.send(json!({"ok": false, "error": e}));
+                        ctx.request_repaint();
+                        return;
+                    }
+                };
+                if let Some(token) = self.shots.request_token(ctx, path, reply, req.chat_turn, now_ms()) {
+                    if let Some(scope) = guard {
+                        self.shot_guards.insert(token, (self.session.document_id.clone(), scope));
+                    }
+                    if let Some(scope) = writes {
+                        self.shot_scopes.insert(token, scope);
+                    }
                 }
             }
             control::Outcome::Deferred => {}
@@ -8156,7 +8176,10 @@ impl SolveApp {
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
         let report = issue_report::pending(self) || review_pins::pending(self);
-        let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
+        let scopes = &self.shot_scopes;
+        let shots = self.shots.collect(ctx, now_ms(), report, |token, image, path| control::save_requested_screenshot(scopes, token, image, path));
+        let pending = &self.shots.pending;
+        self.shot_scopes.retain(|token, _| pending.iter().any(|(t, ..)| t == token));
         for (token, image) in shots {
             review_pins::receive(self, token, image.clone());
             issue_report::receive(self, token, image);

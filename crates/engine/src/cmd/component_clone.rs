@@ -758,8 +758,9 @@ fn copied_piece<'a>(
         return features.get(&maker).map(|id| (*id, solidcraft_doc::remap_topology(piece, features, bodies))).into_iter().collect();
     }
     let on_base = |base: &&FrozenBodyInfo| {
-        // A split and a join record a face of the body without the number of its piece. Only the
-        // piece that keeps the name has faces of that name, so any one of them tells it.
+        // A split, a join, and a cut beside the face it made (#43524), record a face of the body
+        // without the number of its piece. Only the piece that keeps the name has faces of that name,
+        // so any one of them tells it.
         let of_import = base.face_map.iter().filter(|(name, _)| strip_piece(name) == piece).find_map(|(_, now)| now.clone());
         // A cut records a face it made, which may be told from others by faces of the body.
         let remap = |piece: &str| solidcraft_doc::remap_topology_faces(piece, features, bodies, &base.face_map).ok();

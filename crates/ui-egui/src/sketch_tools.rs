@@ -272,7 +272,7 @@ fn analysis(app: &mut SolveApp, cmd: &str, p: Value) {
         if v["unmeasured"].as_u64().is_some_and(|n| n > 0) {
             app.set_status(tr!(app, "ui.minimum_radius_unmeasured").to_string(), true);
         } else {
-            app.set_status("Minimum radius: it is straight (no curvature)", false);
+            app.set_status(tr!(app, "inspect.status.minimum_radius_straight").to_string(), false);
         }
     }
 }
@@ -402,7 +402,8 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     if let Some(on) = same {
         let p = if on { json!({"clear": true}) } else { json!({}) };
         if app.run(id, p).is_ok() {
-            app.set_status(if on { "Analysis off" } else { "Analysis on (click it again to turn it off)" }, false);
+            let status = if on { tr!(app, "inspect.status.analysis_off") } else { tr!(app, "inspect.status.analysis_on") };
+            app.set_status(status.to_string(), false);
         }
         return false;
     }
@@ -412,7 +413,7 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
         MARKS.with(|m| m.borrow_mut().clear());
         if !app.session.continuity.is_empty() {
             if app.run(id, json!({"clear": true})).is_ok() {
-                app.set_status("Analysis off", false);
+                app.set_status(tr!(app, "inspect.status.analysis_off").to_string(), false);
             }
             return false;
         }
@@ -431,7 +432,8 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
             })
             .chain(gaps)
             .collect();
-        app.set_status(format!("Continuity: {} (click the button again to turn it off)", counts.join(", ")), false);
+        let counts = counts.join(", ");
+        app.set_status(tr!(app, "inspect.status.continuity", counts = &counts).to_string(), false);
         return true;
     }
     if id == "inspect.curvature_comb" {
@@ -439,7 +441,7 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
         // view analysis off) and the tool combs the curves clicked.
         if app.session.comb.is_some() {
             if app.run(id, json!({"clear": true})).is_ok() {
-                app.set_status("Analysis off", false);
+                app.set_status(tr!(app, "inspect.status.analysis_off").to_string(), false);
             }
             return false;
         }
@@ -449,14 +451,14 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     if id == "inspect.isocurve" && !app.session.isocurves.is_empty() {
         // With curves shown, the button turns the analysis off; otherwise the tool picks faces.
         if app.run(id, json!({"clear": true})).is_ok() {
-            app.set_status("Analysis off", false);
+            app.set_status(tr!(app, "inspect.status.analysis_off").to_string(), false);
         }
         return false;
     }
     if id == "inspect.control_net" && !app.session.control_nets.is_empty() {
         // With nets shown, the button turns them off; otherwise the tool picks faces.
         if app.run(id, json!({"clear": true})).is_ok() {
-            app.set_status("Analysis off", false);
+            app.set_status(tr!(app, "inspect.status.analysis_off").to_string(), false);
         }
         return false;
     }
@@ -1983,46 +1985,44 @@ pub fn hint(id: &str) -> Option<String> {
     }
     Some(
         match id {
-            "sketch.project" => "Project: click edges, faces, vertices, other sketches' curves, axes or planes",
+            "sketch.project" => tr!("sketch.hint.project"),
             "sketch.repair_link" => "Repair Link: click the edge, face, vertex or sketch curve the projection should follow now",
-            "sketch.intersect" => "Intersect: click faces, edges or other sketches' curves to cut with the sketch plane",
-            "sketch.include_3d" => "Include 3D Geometry: click edges, faces, vertices, or other sketches' curves and points",
-            "sketch.fit_curves_to_section" => "Fit Curves to Mesh Section: click a body",
-            "sketch.isoparametric_curve" => "Isoparametric Curve: click a point on a face (Shift: along)",
-            "inspect.curvature_comb" => "Curvature comb: click sketch curves or model edges",
-            "inspect.minimum_radius" => "Minimum radius: click sketch curves, edges or faces",
-            "inspect.center_of_mass" => "Center of mass of all bodies; click a body for its own",
-            "inspect.isocurve" => "Isocurves: click faces",
+            "sketch.intersect" => tr!("sketch.hint.intersect"),
+            "sketch.include_3d" => tr!("sketch.hint.include_3d"),
+            "sketch.fit_curves_to_section" => tr!("sketch.hint.fit_curves_to_section"),
+            "sketch.isoparametric_curve" => tr!("sketch.hint.isoparametric_curve"),
+            "inspect.curvature_comb" => tr!("inspect.hint.curvature_comb"),
+            "inspect.minimum_radius" => tr!("inspect.hint.minimum_radius"),
+            "inspect.center_of_mass" => tr!("inspect.hint.center_of_mass"),
+            "inspect.isocurve" => tr!("inspect.hint.isocurve"),
             "inspect.control_net" => tr!("inspect.hint.control_net"),
-            "inspect.continuity" => "Continuity: click an edge for its numbers (the button again turns the colours off)",
+            "inspect.continuity" => tr!("inspect.hint.continuity"),
             "canvas.insert" => tr!("canvas.place_hint"),
             "canvas.decal" => tr!("canvas.decal_place_hint"),
             "sketch.trim" => tr!("sketch.hint.trim"),
             "sketch.extend" => tr!("sketch.hint.extend"),
             "sketch.break" => tr!("sketch.hint.break"),
-            "sketch.line.midpoint" => "Midpoint line: click the middle, then an end",
-            "sketch.arc.tangent" => "Tangent arc: click the end of a line or arc, then the arc's end",
-            "sketch.ellipse" => "Ellipse: click the centre, the end of the major axis, then a point on it",
-            "sketch.conic" => "Conic: click the start, the end, then the apex; type Rho to shape it (0.5 is a parabola)",
-            "sketch.slot.center_point" => "Slot: click the centre, an arc centre, then the width",
-            "sketch.slot.arc_three_point" => "Arc slot: click start, a point on the arc, the end, then the width",
-            "sketch.slot.arc_center" => "Arc slot: click the centre, the start, the end, then the width",
-            "sketch.spline.fit_point" => {
-                "Spline: click fit points; click the start to close smoothly, or right-click to finish; then select the spline to drag its tangent handles"
-            }
-            "sketch.spline.control_point" | "sketch.spline.control_point_5" => "Control point spline: click control points; right-click to finish",
-            "sketch.text" => "Text: click where the text starts",
-            "sketch.edit_text" => "Edit Text: click a letter interior or outline",
-            "sketch.blend_curve" => "Blend curve: click the ends of two curves",
-            "sketch.constraint.curvature" => "Curvature: click two curves that share an end",
-            "sketch.circle.two_tangent" => "2-tangent circle: click two curves, then enter the radius (the circle goes between the two clicks)",
-            "sketch.circle.three_tangent" => "3-tangent circle: click three curves",
-            "sketch.constrainer" => "Constrain: click one or two entities; right-click to apply",
-            "sketch.constraint.polygon" => "Polygon: click the lines of a closed chain; right-click to apply",
-            "sketch.centerline" => "Centerline: click lines",
+            "sketch.line.midpoint" => tr!("sketch.hint.line.midpoint"),
+            "sketch.arc.tangent" => tr!("sketch.hint.arc.tangent"),
+            "sketch.ellipse" => tr!("sketch.hint.ellipse"),
+            "sketch.conic" => tr!("sketch.hint.conic"),
+            "sketch.slot.center_point" => tr!("sketch.hint.slot.center_point"),
+            "sketch.slot.arc_three_point" => tr!("sketch.hint.slot.arc_three_point"),
+            "sketch.slot.arc_center" => tr!("sketch.hint.slot.arc_center"),
+            "sketch.spline.fit_point" => tr!("sketch.hint.spline.fit_point"),
+            "sketch.spline.control_point" | "sketch.spline.control_point_5" => tr!("sketch.hint.spline.control_point"),
+            "sketch.text" => tr!("sketch.hint.text"),
+            "sketch.edit_text" => tr!("sketch.hint.edit_text"),
+            "sketch.blend_curve" => tr!("sketch.hint.blend_curve"),
+            "sketch.constraint.curvature" => tr!("sketch.hint.constraint.curvature"),
+            "sketch.circle.two_tangent" => tr!("sketch.hint.circle.two_tangent"),
+            "sketch.circle.three_tangent" => tr!("sketch.hint.circle.three_tangent"),
+            "sketch.constrainer" => tr!("sketch.hint.constrainer"),
+            "sketch.constraint.polygon" => tr!("sketch.hint.constraint.polygon"),
+            "sketch.centerline" => tr!("sketch.hint.centerline"),
             "sketch.project_to_surface" => tr!("sketch.hint.project_to_surface"),
-            "sketch.intersection_curve" => "Intersection curve: click two faces or curves of other sketches",
-            "sketch.spun_profile" => "Spun profile: click the body, then the axis line",
+            "sketch.intersection_curve" => tr!("sketch.hint.intersection_curve"),
+            "sketch.spun_profile" => tr!("sketch.hint.spun_profile"),
             _ => return None,
         }
         .to_string(),
@@ -2469,7 +2469,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                             None => {
                                 tool.picks.push(id);
                                 tool.point_picks.push(at_val);
-                                app.set_tool_hint("Extend: Shift-click the second curve");
+                                app.set_tool_hint(tr!(app, "sketch.hint.extend.second"));
                             }
                             Some(first) if first != id => {
                                 let first_pt = tool.point_picks.first().cloned();
@@ -5000,6 +5000,10 @@ mod corner_ui_tests;
 #[cfg(test)]
 #[path = "sketch_continuity_tests.rs"]
 mod continuity_tests;
+
+#[cfg(test)]
+#[path = "sketch_hint_tests.rs"]
+mod hint_tests;
 
 #[cfg(test)]
 #[path = "sketch_trim_drag_ui_tests.rs"]
