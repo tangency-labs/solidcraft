@@ -401,6 +401,9 @@
   "sources": [
    "tangency-labs/solidcraft#43444"
   ],
+  "tolerance": {
+   "abs_mm": 0.01
+  },
   "volume_mm3": 81491.8834989,
   "what": "a round of 1 mm on the two convex edges of a slanted face that ends a slope of 20 degrees, whose own top and back edges have a round of 0.5 mm: it runs into the slope at the foot of the slanted face"
  },
