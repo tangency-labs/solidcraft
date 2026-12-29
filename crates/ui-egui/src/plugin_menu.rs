@@ -3238,7 +3238,7 @@ fn replace_waiting_change(app: &mut SolveApp, command: &str, params: &Value) -> 
         [&params["approval"], &event["panel"], &event["path"], &event["row"]].map(Value::clone)
     };
     let SolveApp { control_held, chat_jobs, plugin_menu, session, .. } = app;
-    let Some(waiting) = control_held.back_mut() else { return None };
+    let waiting = control_held.back_mut()?;
     let same = plugin_menu.panel_runs.iter().any(|run| run.serial == waiting.serial && run.session == session.uid)
         && !waiting.ticket.is_cancelled()
         && chat_jobs.held.iter().all(|held| held.serial < waiting.serial)
