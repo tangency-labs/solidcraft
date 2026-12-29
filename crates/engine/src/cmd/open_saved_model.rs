@@ -409,11 +409,19 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
         let edges = face_edges(a);
         let around: f64 = of_a.iter().filter_map(|i| edges.get(*i)).flatten().map(length).sum();
         let area_tol = tol * (1.0 + std::f64::consts::PI) * around + 1e-5 * area_a.max(area_b);
-        // With the faces in another order, one of two faces on the same surface can stand in the
-        // other's place, and is not among these. All faces together have the same area then.
-        let all = |x: &solidcraft_kernel::Body| area(x, &(0..x.face_count()).collect::<Vec<_>>());
-        if (area_a - area_b).abs() > area_tol && !all(a).zip(all(b)).is_some_and(|(p, q)| (p - q).abs() <= area_tol) {
-            return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt"));
+        // Two faces can change by opposite amounts, and with the faces in another order, one of two on
+        // the same surface can stand in the other's place and is not among these. Each is then
+        // held to the one in its own place, with room for an edge that slid where the sums agree.
+        let apart = (area_a - area_b).abs() > area_tol;
+        let within = if apart { tol } else { tol.max(SLIDE) };
+        let in_order = !apart && of_a == of_b && of_a.iter().all(|i| area_apart((a, *i, edges.get(*i)), (b, *i), within).is_none());
+        if !in_order {
+            match areas_in_place(a, b, within) {
+                Some(None) => {}
+                Some(Some((x, y))) if !apart => return Some(format!("{CHANGED_AREA}{x:.3} mm² saved, {y:.3} mm² rebuilt")),
+                _ if apart => return Some(format!("{CHANGED_AREA}{area_a:.3} mm² saved, {area_b:.3} mm² rebuilt")),
+                _ => {}
+            }
         }
         Some(area_tol)
     };
@@ -434,6 +442,69 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     };
     let at = |p: solidcraft_kernel::api::record::Vec3| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
     (ma.centroid.dist(mb.centroid) > centre_tol + BASE_TOL).then(|| format!("{CHANGED_CENTRE}{} saved, {} rebuilt", at(ma.centroid), at(mb.centroid)))
+}
+
+/// The areas of face `i` of `a`, with the edges `rim`, and of face `m` of `b`, where they differ by
+/// more than rims `within` of each other can make them (see [`changed_size`]).
+fn area_apart(
+    (a, i, rim): (&solidcraft_kernel::Body, usize, Option<&Vec<usize>>),
+    (b, m): (&solidcraft_kernel::Body, usize),
+    within: f64,
+) -> Option<(f64, f64)> {
+    let (x, y) = (a.face_area(i).ok()??, b.face_area(m).ok()??);
+    let length = |e: &usize| edge_points(a, *e).windows(2).map(|w| if let [p, q] = w { 2.0 * dist(*p, *q) } else { 0.0 }).sum::<f64>();
+    let around: f64 = rim.into_iter().flatten().map(length).sum();
+    ((x - y).abs() > within * (1.0 + std::f64::consts::PI) * around + 1e-5 * x.max(y)).then_some((x, y))
+}
+
+/// The areas of the first face of `a` that differs in area from the face of `b` in its place, if
+/// any does. A face's place is its rim: every point looked at on the edges of either lies on an
+/// edge of the other. Where several faces have one rim, as the two parts of a ball do, the one
+/// in the same place in the order is taken, then one on the same surface, then the nearest in
+/// area. `None` where some face has none in its place, or one is left over.
+fn areas_in_place(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, within: f64) -> Option<Option<(f64, f64)>> {
+    if a.face_count() != b.face_count() {
+        return None;
+    }
+    let (edges_a, edges_b) = (face_edges(a), face_edges(b));
+    let (on_a, on_b) = (Target::faces(a, &edges_a), Target::faces(b, &edges_b));
+    let near = within.max(SLIDE) + BASE_TOL;
+    let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+    let lies_on = |from: &Target, i: usize, on: &Target, rim: &[usize]| {
+        // (the last sample is their centre)
+        let points = from.samples.get(i).and_then(|marks| marks.split_last()).map_or(&[][..], |(_, points)| points);
+        points.iter().all(|p| rim.iter().any(|e| on.query.edge_distance(*e, v(*p), near).is_some_and(|d| d <= near)))
+    };
+    let mut taken = BTreeSet::new();
+    let mut differs = None;
+    for (i, rim) in edges_a.iter().enumerate() {
+        let mut beside: BTreeSet<usize> = [i].into();
+        match on_a.samples.get(i).and_then(|marks| marks.last()) {
+            Some(centre) => beside.extend(on_b.near(*centre)),
+            None => beside.extend((0..b.face_count()).filter(|m| edges_b.get(*m).is_some_and(Vec::is_empty))),
+        }
+        let area = a.face_area(i).ok()??;
+        let m = beside
+            .into_iter()
+            .filter(|m| !taken.contains(m))
+            .filter(|m| {
+                edges_b
+                    .get(*m)
+                    .is_some_and(|other| rim.is_empty() == other.is_empty() && lies_on(&on_a, i, &on_b, other) && lies_on(&on_b, *m, &on_a, rim))
+            })
+            .min_by(|m, n| {
+                let rank = |m: usize| {
+                    let same = a.face_exact(i).zip(b.face_exact(m)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, within));
+                    let off = b.face_area(m).ok().flatten().map_or(f64::INFINITY, |other| (other - area).abs());
+                    (m != i, !same, off)
+                };
+                let (x, y) = (rank(*m), rank(*n));
+                (x.0, x.1).cmp(&(y.0, y.1)).then(x.2.total_cmp(&y.2))
+            })?;
+        taken.insert(m);
+        differs = differs.or_else(|| area_apart((a, i, Some(rim)), (b, m), within));
+    }
+    Some(differs)
 }
 
 /// For each face of `body`, whether the first shell that holds it uses it forward; `None` for a face
@@ -4512,6 +4583,53 @@ mod tests {
         super::MEASURED.with(|n| n.set(0));
         assert_eq!(difference(rebuilt, Some(rebuilt)), None);
         assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "a body that did not change is not measured");
+    }
+
+    /// Two half balls on opposite sides of a block, scaled 1.05 times along Y, so both are splines
+    /// of one area. In one body the first ball's trims are a tenth too wide, in the other the
+    /// second's: one round's area grows by what the other's shrinks, and the sums are the same.
+    /// It is said all the same.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn two_faces_that_change_by_opposite_areas_are_said() {
+        use solidcraft_kernel::api::record::brep::{Curve2, Loop};
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"body_name": "P", "length": 100, "width": 70, "height": 40, "corner": [0, 0, 0]})),
+            ("solid.sphere", json!({"center": [100, 35, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
+            ("solid.sphere", json!({"center": [0, 35, 20], "radius": 15, "operation": "join", "targets": ["P"]})),
+            ("solid.scale", json!({"bodies": ["P"], "factor": 1, "factors": [1, 1.05, 1]})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let state = s.model.state();
+        let good = state.body("P").unwrap();
+        let rounds: Vec<usize> = (0..good.body.face_count()).filter(|i| !super::analytic(&good.body, *i)).collect();
+        assert_eq!(rounds.len(), 2);
+        let widened = |face: usize| {
+            let mut record = good.body.record().clone();
+            for r#loop in &mut record.faces[face].loops {
+                let Loop::Edges { edges } = r#loop else { panic!("a round without edges") };
+                for used in edges {
+                    let mut trim = (*used.pcurve).clone();
+                    match &mut trim {
+                        Curve2::Spline { points, .. } => points.iter_mut().for_each(|p| p[0] *= 1.1),
+                        Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter_mut().for_each(|p| p[0] *= 1.1),
+                    }
+                    used.pcurve = trim.into();
+                }
+            }
+            let mut out = good.clone();
+            out.body = solidcraft_kernel::Body::from_record(record).unwrap();
+            out
+        };
+        let (first, second) = (widened(rounds[0]), widened(rounds[1]));
+        let area = |b: &ModelBody, i: usize| b.body.face_area(i).unwrap().unwrap();
+        let [one, two] = [&first, &second].map(|b| [area(b, rounds[0]), area(b, rounds[1])]);
+        assert!((one[0] - two[0]).abs() > 1.0 && (one[0] + one[1] - two[0] - two[1]).abs() < 1e-6, "{one:?} {two:?}");
+        let said = difference(&first, Some(&second)).unwrap_or_default();
+        assert!(said.starts_with(super::CHANGED_AREA), "{said}");
+        assert_eq!(difference(&first, Some(&first)), None);
     }
 
     /// #37070 where the faces come back in another order too, so their normals tell the cavity
