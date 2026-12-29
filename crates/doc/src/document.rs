@@ -8858,8 +8858,8 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(serialize_with = "crate::format::serialize_features", deserialize_with = "crate::format::deserialize_features")]
-    pub features: Vec<Feature>,
+    #[serde(serialize_with = "crate::format::serialize_features")]
+    pub features: crate::Features,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<usize>,
@@ -9703,7 +9703,7 @@ impl Document {
             params: Vec::new(),
             text_params: Vec::new(),
             user_parameter_groups: Default::default(),
-            features: Vec::new(),
+            features: crate::Features::default(),
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
@@ -10147,6 +10147,10 @@ impl Document {
             || self.params.len() != previous.params.len()
             || self.text_params.len() != previous.text_params.len()
         {
+            return None;
+        }
+        // Everything names are read from is the same, as at each step of a drag.
+        if self.features.shared_with(&previous.features) && self.params == previous.params && self.text_params == previous.text_params {
             return None;
         }
         // Borrowed names: every command that changes the design asks, and most rename nothing.

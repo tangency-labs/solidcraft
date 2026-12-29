@@ -1447,8 +1447,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *certify_geometry == b.certify_geometry
         && *metadata == b.metadata
         && *params == b.params
-        && features.len() == b.features.len()
-        && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
+        && (features.shared_with(&b.features)
+            || (features.len() == b.features.len() && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))))
         && *marker == b.marker
         && *reserved_body_names == b.reserved_body_names
         && *first_box_picks == b.first_box_picks

@@ -162,7 +162,8 @@ fn saving_keeps_fields_and_sections_this_version_doesnt_know() {
     // They follow their records when the design changes around them.
     let mut changed = opened.clone();
     let id = changed.features[1].id;
-    changed.features.insert(0, changed.features[0].clone());
+    let first = changed.features[0].clone();
+    changed.features.insert(0, first);
     changed.features[0].id = 777;
     assert_eq!(changed.feature(id).unwrap().name, "Pad");
     let again = saved(&changed);
