@@ -1362,19 +1362,19 @@ fn a_leaning_wall_out_through_a_rolls_outline_is_refused() {
 }
 
 /// 0.69.0 saved `sheet-cut-to-roll-edge-refused-0.69.0.sc`: [`rolled_sheet`] and the square cut
-/// out through the roll's end, refused. Opened, it is shown as saved, the rebuild says the plate
-/// came out differently, and Undo shows the cut made.
+/// out through the roll's end, refused. Opened, it is shown as saved, then with the cut made, the
+/// note naming the step that builds now, and Undo shows it as saved.
 #[test]
-fn a_cut_out_through_a_roll_refused_by_0_69_0_says_it_came_out_differently() {
+fn a_cut_out_through_a_roll_refused_by_0_69_0_is_made_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-to-roll-edge-refused-0.69.0.sc");
     let whole = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0;
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((exact_volume(&opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", exact_volume(&opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Plate");
     assert!((exact_volume(&opened) - whole).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let want = whole - (PI / 2.0 - cad_geom::det::asin(0.25)) * 937.5;
     assert!((exact_volume(&opened) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&opened));
 }
@@ -3776,14 +3776,14 @@ fn tangent_hole_volumes() -> (f64, f64) {
 /// and a circle of radius 1 cut through it (`Hole`). The circle's centre was at y = 3.99, which
 /// 0.69.0 cut, and then at y = 4, where it touches the bend line at y = 5 and 0.69.0 refused it.
 ///
-/// The bend takes 5 mm of each leg, so the sheet holds 60 (25 + 15) 2.5 mm^3 flat and
-/// 60 pi/4 (5^2 - 2.5^2) in the bend. The cut is square through the thickness: every fibre that
-/// meets the cylinder goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle
-/// u from the bend line, and hold the points y = 5 - r sin u, r in [2.5, 5]. At x = 30 + sin a the
-/// cylinder spans 4 - c .. 4 + c, c = cos a, so the fibres with 5 sin u >= 1 - c and
-/// 2.5 sin u <= 1 + c meet it. A radian of the bend holds (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of
-/// x, and dx = c da (Simpson). Nothing past the bend line is cut. The design opens as saved, the
-/// note says that it came out differently, and Undo shows it cut.
+/// The bend takes 5 mm of each leg, so the sheet holds 60 (25 + 15) 2.5 mm^3 flat and 60 pi/4 (5^2 -
+/// 2.5^2) in the bend. The cut is square through the thickness: every fibre that meets the cylinder
+/// goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle u from the bend line,
+/// and hold the points y = 5 - r sin u, r in [2.5, 5]. At x = 30 + sin a the cylinder spans
+/// 4 - c .. 4 + c, c = cos a, so the fibres with 5 sin u >= 1 - c and 2.5 sin u <= 1 + c meet it. A radian of the
+/// bend holds (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of x, and dx = c da (Simpson). Nothing past the
+/// bend line is cut. The design opens as saved, then shows it cut, the note naming the step that builds
+/// now, and Undo shows it as saved.
 #[test]
 fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
     let (whole, cut) = tangent_hole_volumes();
@@ -3794,9 +3794,9 @@ fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {} vs {whole}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.69.0 refused the cut");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     // The outline's curves in the bend are fitted through points, not held exactly.
     assert!((volume(&mut opened) - cut).abs() < 5e-3, "rebuilt: {} vs {cut}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
@@ -3921,11 +3921,12 @@ fn a_slanted_hole_never_takes_the_bend_with_it() {
     }
 }
 
-/// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet
-/// of the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then
-/// a circle of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter
-/// set to 4 mm. 0.70.0 refused `Hole` there and still built `Hole2`: the sheet less pi 9 2.5. The
-/// design opens as saved, the note says that it came out differently, and Undo shows both holes.
+/// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet of
+/// the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then a circle
+/// of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter set to 4 mm.
+/// 0.70.0 refused `Hole` there and still built `Hole2`: the sheet less pi 9 2.5. The design opens as
+/// saved, then shows both holes, the note naming the step that builds now, and Undo shows them as
+/// saved.
 #[test]
 fn a_hole_after_a_cut_tangent_to_the_bend_line_is_kept_when_a_0_70_0_design_is_opened() {
     let (whole, cut) = tangent_hole_volumes();
@@ -3938,9 +3939,9 @@ fn a_hole_after_a_cut_tangent_to_the_bend_line_is_kept_when_a_0_70_0_design_is_o
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.70.0 saved it: {} vs {saved}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.70.0 refused the cut");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     // The outline's curves in the bend are fitted through points, not held exactly.
     let both = cut - hole;
     assert!((volume(&mut opened) - both).abs() < 5e-3, "rebuilt: {} vs {both}", volume(&mut opened));
@@ -4247,10 +4248,10 @@ fn a_pocket_within_a_roll_laid_flat_is_refused() {
 /// `sheet-cut-on-a-roll-laid-flat-0.69.0.sc` was saved by the released SolidCraft 0.69.0
 /// (`solidcraft-cli run`, headless) from [`rolled_end_laid_flat`] (its body `S`), a box cut 10
 /// long and 20 wide at x = 50 on the roll, and a refold. That release refused the cut, so the
-/// sheet was saved whole. Opened now, it is shown as saved, the rebuild says the sheet came out
-/// differently and keeps it, and Undo shows the cut, 10 · 20 · 2 mm³.
+/// sheet was saved whole. Opened now, it is shown as saved, then with the cut, 10 · 20 · 2 mm³, the
+/// note naming the step that builds now, and Undo shows it as saved.
 #[test]
-fn a_cut_on_a_roll_laid_flat_that_0_69_0_refused_says_it_came_out_differently() {
+fn a_cut_on_a_roll_laid_flat_that_0_69_0_refused_is_made_when_opened() {
     let whole = 60.0 * ROLLED_END * T;
     let volume =
         |s: &Session| s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume));
@@ -4259,9 +4260,9 @@ fn a_cut_on_a_roll_laid_flat_that_0_69_0_refused_says_it_came_out_differently() 
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((volume(&s) - whole).abs() < 1e-6 * whole, "shown as 0.69.0 saved it: {} vs {whole}", volume(&s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "S");
     assert!((volume(&s) - whole).abs() < 1e-6 * whole, "kept as saved: {} vs {whole}", volume(&s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let cut = whole - 10.0 * 20.0 * T;
     assert!((volume(&s) - cut).abs() < 1e-6 * cut, "rebuilt: {} vs {cut}", volume(&s));
 }

@@ -2423,10 +2423,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 f.animate = false;
             }
             if f.animate {
-                let now = host.time_seconds();
-                // 48 steps over 3 s: each one a preview.
-                f.phase = ((now / 3.0).fract() * 48.0).floor() / 48.0;
-                host.request_frame_after(std::time::Duration::from_millis(30));
+                play_on(app, host, &mut f.phase, 3.0, 48.0);
             }
         }
         Asm::JointOrigin { name, frame, .. } => {
@@ -4427,6 +4424,18 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     })
 }
 
+/// Moves a playing joint on to the step of its motion that is due, one round of `steps` steps
+/// taking `seconds`: each step is a preview. While the preview is refused (a minimum above the
+/// maximum), the motion stands still, so the refusal stays on screen instead of coming and going
+/// with every step. It goes on once another input is accepted.
+pub(crate) fn play_on(app: &SolveApp, host: &impl ToolBody, phase: &mut f64, seconds: f64, steps: f64) {
+    if app.preview.error.is_some() {
+        return;
+    }
+    *phase = ((host.time_seconds() / seconds).fract() * steps).floor() / steps;
+    host.request_frame_after(std::time::Duration::from_millis(30));
+}
+
 /// The preview's commands: OK's, with the joint's values playing its motion while animating.
 pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
     if let Asm::Coupling(f) = k {
@@ -4537,6 +4546,9 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         WorldScene::Feature
     };
     Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
+        // As a preview of the design unplaced says it (#35111): its Combine, Pattern and Mirror run
+        // their cut here instead.
+        built.sealed = preview.model.sealed_by_cut(&preview.doc, preview.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
             let before_frames = s.placed_document().body_frames_with_source(&raw);
@@ -5504,7 +5516,7 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
 
 /// The eye belongs to the joint even in a placement's folder. Only the root
 /// folder can hide every glyph without switching the individual eyes off.
-fn joint_eye_note(folder_shown: bool) -> Option<String> {
+pub(crate) fn joint_eye_note(folder_shown: bool) -> Option<String> {
     (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = tr!("ui.joints")))
 }
 
@@ -5638,7 +5650,6 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     }
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
-    let hidden = joint_eye_note(folder_shown);
     // A match on an origin alone does not bring unrelated motion links into the search.
     let links = if searching && joints.is_empty() { Vec::new() } else { link_rows(&app.session) };
     for (id, name, kind, suppressed, constraint) in joints {
@@ -5662,6 +5673,10 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let status_tip = joint_status_tip(app, id, label, &tip, "");
         // The two placements it joins, as the placements' own folders name them.
         let joined = joined_names(&app.session.doc, id);
+        // A search lists a subassembly's joints here too: that subassembly's own Joints folder
+        // can hide them as well.
+        let folder_shown = joint_folders_shown(&app.session, id);
+        let hidden = joint_eye_note(folder_shown);
         let r = node_row(
             rows,
             Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
@@ -5711,7 +5726,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
         }
     }
-    crate::browser::joint_origin_rows(app, rows, depth + 1, origins, hidden.as_deref());
+    crate::browser::joint_origin_rows(app, rows, depth + 1, origins);
     // Then a row per motion link (Motion Link, Gear, Rack and Pinion, Screw and Cam): the links
     // were only ever in `joint.list`, so they could not be seen, changed or deleted here (#6825).
     let n = app.session.doc.assembly.links.len();
@@ -5928,7 +5943,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
         let label = tr!("browser.joints_in", assembly = &assembly).to_string();
         // The design's folder keeps the key it always had, so whether it is open carries over.
         let group_key = if owner == 0 { format!("{key}/joints") } else { format!("{key}/joints-in:{owner}") };
-        if let Some(joint) = joint_group(app, rows, &list, &group_key, "joint_folder", &label, depth, false) {
+        if let Some(joint) = joint_group(app, rows, &list, &group_key, None, "joint_folder", &label, depth, false) {
             hovered = Some(joint);
         }
     }
@@ -5939,8 +5954,9 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
 /// Origin: the joints between the parts inside it, which no part outside it takes part in. A
 /// flexible occurrence of a linked subassembly lists the linked design's joints it has for
 /// itself; a subassembly made in this design lists its joints at each of its placements. It
-/// shows the joint icon alone, as the design's own Joints row does, and starts closed, or open
-/// while the subassembly is the one edited in place.
+/// shows the joint icon alone and has an eye, as the design's own Joints row does, and starts
+/// closed, or open while the subassembly is the one edited in place. The eye hides the
+/// subassembly's own joints and leaves each joint's eye as it was (#38107).
 /// `component` is what the placement places. Returns the joint whose row is under the pointer.
 pub fn assembly_joints(
     app: &mut SolveApp,
@@ -5954,18 +5970,25 @@ pub fn assembly_joints(
         return None;
     }
     let joints = owned_joints(&app.session.doc, path, component);
+    // A flexible copy of a linked subassembly has joints of its own, beside any made here between
+    // the parts of another copy, which are listed at every copy: its eye is its own folder's.
+    let own = Session::joints_folder(path);
+    let folders: Vec<String> = joints.iter().filter_map(|j| owner_folder(&app.session.doc, j.id)).collect();
+    let eye = if folders.contains(&own) { Some(own) } else { folders.into_iter().next() };
     let edited = app.tree.edited_assembly.as_deref() == Some(path);
-    joint_group(app, rows, &joints, &format!("{key}/own-joints"), "joint", "Joints", depth, edited)
+    joint_group(app, rows, &joints, &format!("{key}/own-joints"), eye.as_deref(), "joint", "Joints", depth, edited)
 }
 
 /// A group row of `joints` under `key` with `icon` and `label`, open at first only when
-/// `start_open`, and a row per joint when it is open. Nothing is drawn for no joints. Returns the joint whose row is under
-/// the pointer.
+/// `start_open`, and a row per joint when it is open. `eye` is the key of the folder its eye hides
+/// (none: no eye). Nothing is drawn for no joints. Returns the joint whose row is under the pointer.
+#[allow(clippy::too_many_arguments)]
 fn joint_group(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
     joints: &[PlacementJoint],
     key: &str,
+    eye: Option<&str>,
     icon: &str,
     label: &str,
     depth: usize,
@@ -5976,8 +5999,12 @@ fn joint_group(
         return None;
     }
     let open = is_open(app, key, start_open);
-    let folder_shown = !app.session.folder_hidden("c0/joints");
-    let hidden = joint_eye_note(folder_shown);
+    // The design's Joints folder hides every joint, whatever this row's own eye says.
+    let design_shown = !app.session.folder_hidden("c0/joints");
+    let eye_shown = eye.map(|key| !app.session.folder_hidden(key));
+    // One assembly owns every joint of the group: its own folder can hide them as well.
+    let shown = joints.iter().all(|j| joint_folders_shown(&app.session, j.id));
+    let hidden = joint_eye_note(if eye.is_some() { design_shown } else { shown });
     // A closed group shows the worst state of the joints in it (#27039).
     let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.id).collect::<Vec<_>>()) };
     let r = node_row(
@@ -5986,16 +6013,22 @@ fn joint_group(
         Row {
             depth,
             fold: Some(open),
+            eye: eye_shown,
             icon,
             label,
-            dim: !folder_shown,
-            tip: hidden.as_deref(),
+            dim: !shown,
+            tip: hidden.as_deref().filter(|_| eye.is_none()),
+            eye_note: hidden.as_deref().filter(|_| eye_shown == Some(true)),
             status,
             status_tip: status_tip.as_ref(),
             ..Default::default()
         },
     );
-    if r.fold || r.clicked {
+    if r.eye {
+        if let Some(eye) = eye {
+            crate::browser::toggle_folder(app, eye);
+        }
+    } else if r.fold || r.clicked {
         toggle(app, key, start_open);
     }
     if !open {
@@ -6013,6 +6046,8 @@ fn joint_group(
         let display = browser_joint_name(&j.name, j.kind, j.constraint);
         let label = display.as_deref().unwrap_or(&j.name);
         let status_tip = joint_status_tip(app, id, label, &tip, "");
+        let folder_shown = joint_folders_shown(&app.session, id);
+        let hidden = joint_eye_note(folder_shown);
         let r = node_row(
             rows,
             Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
@@ -6159,6 +6194,10 @@ struct JointIndex {
     design: std::collections::HashSet<u64>,
     /// The name of each subassembly placement that owns a joint, for its "Joints in …" folders.
     owner_names: std::collections::HashMap<u64, String>,
+    /// Per joint a subassembly owns: the key of that subassembly's Joints folder, whose eye hides
+    /// it. A subassembly placed more than once lists the same joints at each placement, so its
+    /// Joints rows share the one key, its first placement's.
+    folders: std::collections::HashMap<u64, String>,
     /// Per joint: the two placements it joins, one level below its owner ("Base:1 – Arm:1"),
     /// shown beside it in its owner's Joints row.
     joined: std::collections::HashMap<u64, String>,
@@ -6167,6 +6206,23 @@ struct JointIndex {
 /// The two placements joint `id` joins in the assembly that owns it ("Base:1 – Arm:1").
 pub(crate) fn joined_names(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> String {
     with_joint_index(doc, |index| index.joined.get(&id).cloned()).unwrap_or_default()
+}
+
+/// The key of the Joints folder of the subassembly that owns joint `id`; `None` for a joint of the
+/// design itself, whose folder is `c0/joints`.
+fn owner_folder(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> Option<String> {
+    with_joint_index(doc, |index| index.folders.get(&id).cloned())
+}
+
+/// Do the folders joint `id` belongs to show: the design's Joints folder, and the one of the
+/// subassembly that owns it? The same as [`Session::joint_drawn`] asks, from the joint index.
+fn joint_folders_shown(s: &Session, id: u64) -> bool {
+    !s.folder_hidden("c0/joints") && !(s.placed_joints_hidden() && owner_folder_hidden(s, id))
+}
+
+/// Is the Joints folder of the subassembly that owns joint `id` hidden (never for the design's own)?
+fn owner_folder_hidden(s: &Session, id: u64) -> bool {
+    with_joint_index(&s.doc, |index| index.folders.get(&id).map(|key| s.folder_hidden(key))).unwrap_or(false)
 }
 
 /// The name of the subassembly placed at `owner`, which owns some of the design's joints.
@@ -6213,6 +6269,9 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
         // The assembly's own rows name both placements the joint joins, as a placement's folder
         // names the one it joins that placement to.
         let joined = [name_a.as_str(), name_b.as_str()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" – ");
+        if owner != 0 {
+            index.folders.insert(j.id, Session::joints_folder(&owned_at));
+        }
         if owner == 0 {
             index.design.insert(j.id);
         } else if linked.contains(&j.id) {
@@ -6274,6 +6333,7 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
     // `Session::joint_drawn` for each joint, with the Joints folder looked up once: it was looked
     // up again for every joint of the design at every frame.
     let folder_shown = !app.session.folder_hidden("c0/joints");
+    let placed_hidden = app.session.placed_joints_hidden();
     let inactive = app.session.doc.inactive_pattern_occurrences();
     app.session
         .doc
@@ -6283,7 +6343,8 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
         .filter(|j| !j.uses_any_occurrence(&inactive))
         .filter_map(|j| {
             let picked = app.tree.picked_joints.contains(&j.id);
-            (picked || (folder_shown && app.session.joint_visible(j.id))).then_some((j.id, picked))
+            let shown = folder_shown && app.session.joint_visible(j.id) && !(placed_hidden && owner_folder_hidden(&app.session, j.id));
+            (picked || shown).then_some((j.id, picked))
         })
         .collect()
 }

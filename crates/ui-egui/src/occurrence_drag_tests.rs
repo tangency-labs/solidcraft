@@ -748,6 +748,40 @@ fn a_part_dragged_alone_reads_no_faces_for_snaps() {
     assert!(origin(&h, &[free]).dist(Vec3::new(12.0, 7.0, 0.0)) < 0.5, "moved {:?}", origin(&h, &[free]));
 }
 
+/// The faces read for snaps, body by body: six of each cube and none of the mesh body between them,
+/// which has no exact faces and takes nothing from the budget. A budget of eight ends two faces into
+/// the second cube.
+#[test]
+fn a_mesh_body_offers_no_faces_for_snaps_and_uses_none_of_the_budget() {
+    use solidcraft_engine::doc::ModelBody;
+    use solidcraft_engine::kernel::{MeshTolerance, box_solid, mesh_body};
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let shown = cube.mesh(&MeshTolerance::chord(0.01)).unwrap();
+    let mesh = mesh_body(&shown.positions, &shown.triangles).unwrap();
+    assert!(mesh.is_mesh());
+    let bodies = [ModelBody::new("Base".into(), cube.clone(), 1), ModelBody::new("Mesh".into(), mesh, 2), ModelBody::new("Free".into(), cube, 3)];
+    for (budget, free) in [(20, 6), (8, 2)] {
+        let (mut left, mut read) = ([budget], Vec::new());
+        crate::assemble_snap::for_each_face(&bodies, &mut left, |_| Some(0), |b, _, f| read.push((b.name.clone(), f)));
+        let want: Vec<(String, usize)> = (0..6).map(|f| ("Base".to_string(), f)).chain((0..free).map(|f| ("Free".to_string(), f))).collect();
+        assert_eq!(read, want, "a budget of {budget}");
+        assert_eq!(left, [budget - 6 - free]);
+    }
+}
+
+/// A body another kernel holds (the probe kernel's box, which never gives a record) offers its six
+/// faces for snaps like any other, and is not asked for its record.
+#[test]
+fn a_body_another_kernel_holds_offers_its_faces_for_snaps() {
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeBox::new([0.0; 3], [10.0; 3]).unwrap());
+    let body = solidcraft_engine::doc::ModelBody::new("Held".into(), solidcraft_engine::kernel::Body::held(probe.clone()), 1);
+    let (mut left, mut read) = ([20], Vec::new());
+    crate::assemble_snap::for_each_face(&[body], &mut left, |_| Some(0), |b, _, f| read.push((b.name.clone(), f)));
+    let want: Vec<(String, usize)> = (0..6).map(|f| ("Held".to_string(), f)).collect();
+    assert_eq!((read, left), (want, [14]));
+    assert_eq!(probe.exports(), 0, "its record was asked for");
+}
+
 /// The snap bar shows in Assemble mode's options panel; with every kind turned off there, the same
 /// drop lands where the pointer let go. The bar leaves with the mode.
 #[test]
