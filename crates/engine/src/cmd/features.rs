@@ -1680,6 +1680,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if keep_removed && !solidcraft_doc::keeps_removed_material(&kind) {
         return Err(EngineError::Other("`keep_removed` needs a cut: a feature with operation cut that makes its own tool".into()));
     }
+    // A body that is gone and still keeps its material or another setting under a name given here
+    // moves aside with them, so the new body starts clean (#41597). One that can't move leaves the
+    // new body a numbered name (below).
+    if s.redefining.is_none() {
+        for name in given.iter().filter(|n| !n.is_empty()) {
+            super::browser::move_recorded_body_aside(s, UNKNOWN_COMMAND, name, &[]);
+        }
+    }
     let mut kind = kind;
     reverse_construction(p, &mut kind)?;
     // The bodies before the feature, to say which ones it changed or removed.
@@ -1743,21 +1751,25 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             (Vec::new(), solidcraft_doc::sheet::bend_edge_names(&s.model.state(), body, &solidcraft_doc::plain(bends)))
         }
         // A patch on edges, a boundary surface through edges and an extension find them again by
-        // name when a change before them moves them (#33103, #37145).
+        // name when a change before them moves them (#33103, #37145), and tell by where the edge was
+        // whether it is the one picked (#37158). Redefined, they keep both for a pick sent as it was
+        // saved. The Extend window sends an edge the feature has gone over to as a new pick, by the
+        // point it shows it at.
         FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } | FeatureKind::SurfaceExtend { .. } => {
-            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind, false))
+            let old = s.redefining.and_then(|id| s.doc.feature(id));
+            solidcraft_doc::surface_edge_picks(&s.doc, &s.model.state(), s.active_component, &kind, false, old)
         }
         _ => (Vec::new(), Vec::new()),
     };
     // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
     // the edit window never moves it by sending its saved points back (#31498).
-    let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+    let (refs, names) = match s.redefining.and_then(|id| s.doc.feature(id)) {
         // A patch whose loop is sent as it was saved keeps that loop (#41739).
         Some(old) if matches!(kind, FeatureKind::Patch { .. }) => {
-            solidcraft_doc::patch_names_kept(&s.doc, &s.model.state(), s.active_component, old, &kind, names)
+            solidcraft_doc::patch_picks_kept(&s.doc, &s.model.state(), s.active_component, old, &kind, (refs, names))
         }
-        Some(old) => super::edit::sheet_pick_names(old, &kind, names),
-        None => names,
+        Some(old) => (refs, super::edit::sheet_pick_names(old, &kind, names)),
+        None => (refs, names),
     };
     // An edge flange's new picks are refused on an edge a corner closes (#34762); an edit keeps
     // how the edges it had are read.
@@ -1914,13 +1926,34 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     checked_body_names(&mut names).map_err(EngineError::Other)?;
     // With the history rolled back, a name a feature after the marker gives its body is numbered
     // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
-    // the name and the later features that name it, and the later body would be renamed.
-    let later = super::clipboard::later_body_names(s);
+    // the name and the later features that name it, and the later body would be renamed. So is the
+    // name of a body that is gone, still keeps its settings and could not move aside (#41597).
+    let later = if names.is_empty() {
+        Default::default()
+    } else if s.redefining.is_some() {
+        super::clipboard::later_body_names(s)
+    } else {
+        super::clipboard::taken_body_names(s)
+    };
+    let gone = if later.is_empty() || s.redefining.is_some() { Default::default() } else { super::clipboard::gone_body_names(s) };
+    let mut renumbered = Vec::new();
     if !later.is_empty() {
         let state = s.model.state();
-        let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !later.contains(*n)).cloned().collect();
-        for n in names.iter_mut().filter(|n| !n.is_empty() && later.contains(*n)) {
-            *n = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+        // An Extrude numbers a name another body has (`Rib (2)`) as it builds, where it can't see
+        // that a body of that number is gone and keeps its material: it is numbered here then.
+        let extrude = s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Extrude { .. }));
+        let numbered = |n: &str| {
+            later.contains(n)
+                || (extrude && state.body(n).is_some() && later.iter().any(|l| solidcraft_doc::disambiguated_body_name_base(l) == Some(n)))
+        };
+        let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !numbered(n)).cloned().collect();
+        for n in names.iter_mut().filter(|n| !n.is_empty() && numbered(n)) {
+            let free = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            if gone.contains(n) {
+                renumbered
+                    .push(format!("`{n}` still keeps the material or other settings of a body that is gone, so the new body is called `{free}`"));
+            }
+            *n = free;
             taken.push(n.clone());
         }
     }
@@ -1968,6 +2001,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         made.require_sheet_faces = false;
     }
     s.refresh();
+    // Before anything goes by the new bodies' names.
+    s.step_over_held_names(Some(id));
     // A feature that makes more bodies than it was given names (a multi-profile extrude with one
     // `body_name`) has the rest numbered after the first by the evaluator: `Ribs`, `Ribs (2)`,
     // `Ribs (3)`… (#266, #373). They are stored on the feature, so recomputes and saved designs
@@ -1988,7 +2023,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             s.model.refingerprint_shared(&s.doc, keep);
         }
     }
-    let reply = feature_reply(s, id, &before, false)?;
+    let mut reply = feature_reply(s, id, &before, false)?;
+    // A script that goes on with the name it gave would find no body.
+    if !renumbered.is_empty() {
+        let warnings = reply["warning"].as_str().map(str::to_string).into_iter().chain(renumbered);
+        reply["warning"] = Value::from(warnings.collect::<Vec<_>>().join("; "));
+    }
     show_joined(s, id, &before, &shown);
     Ok(reply)
 }
@@ -11224,12 +11264,21 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
             }
             let &[i] = picked.as_slice() else { return Err(bad(cmd, "a loft section takes one 3D loop: `profiles_3d: [index]`")) };
             let st = s.model.state();
-            let loops = st.sketch(sketch).map_or(&[][..], |ss| ss.profiles_3d.as_slice());
-            let Some(found) = loops.get(i) else {
-                return Err(bad(
-                    cmd,
-                    format!("the section's sketch has no 3D loop {i} (it has {}; sketch.inspect lists them as profiles_3d)", loops.len()),
-                ));
+            let loops = st.sketch(sketch).map(|ss| ss.closed_3d_loops());
+            let found = match loops.as_ref().and_then(|l| l.get(i)) {
+                Some(l @ solidcraft_sketch::ClosedLoop3D::Planar(_)) => l,
+                Some(solidcraft_sketch::ClosedLoop3D::Spatial(_)) => {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "3D loop {i} of the section's sketch lies in no plane, and a loft section needs a flat loop (sketch.inspect lists that loop with `planar: false`)"
+                        ),
+                    ));
+                }
+                None => {
+                    let n = loops.as_ref().map_or(0, |l| l.iter().count());
+                    return Err(bad(cmd, format!("the section's sketch has no 3D loop {i} (it has {n}; sketch.inspect lists them as profiles_3d)")));
+                }
             };
             (ProfileSel::Indices { indices: Vec::new() }, found.outline_ids())
         };

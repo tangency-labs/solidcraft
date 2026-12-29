@@ -19,6 +19,14 @@ use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
+/// Distance to the first solid along a ray.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn first_support_distance<'a>(_solids: impl IntoIterator<Item = &'a Body>, _origin: Vec3, _direction: Vec3) -> Result<Option<f64>> {
+    refused("distance to a support")
+}
+
 /// Whether a run supported just inside a curve leaves the part at its tip.
 ///
 /// # Errors
@@ -1647,6 +1655,25 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
+/// Result of [`mutual_trim_extending_first`].
+pub type SecondTrim = solidcraft_kernel_api::op_values::SecondTrim<Body>;
+
+/// As [`mutual_trim_noted`], except `b` is extended only within `max_second_gap`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_extending_first(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _extend_a: bool,
+    _max_second_gap: f64,
+    _sides: ShortSides,
+) -> Result<SecondTrim> {
+    refused("mutual trim")
+}
+
 /// [`mutual_trim`] with a surface that stops short extended at `sides`, and what came of its
 /// further sides.
 ///
@@ -1898,6 +1925,15 @@ pub fn loft_sheet_square_ends(
     refused("loft sheet square ends")
 }
 
+/// One fitted face filling a closed path of 3D sketch curves that lies in no plane, its edges
+/// the curves. It has no history: the face and its edges are new.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_path(_path: &PointPath, _crown: f64) -> Result<Body> {
+    refused("patch path")
+}
+
 /// A planar surface filling a sketch region. Its history has no operands: the face is new.
 ///
 /// # Errors
@@ -1913,6 +1949,14 @@ pub fn patch_region(_plane: &Plane, _region: &Region2) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body>)> {
+    refused("rounded parts")
+}
+
+/// Whether the rounds of `rounded` land on `real_faces`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn rounded_parts_land_on_faces(_rounded: &Body, _a: Vec3, _b: Vec3, _extended_faces: &Body, _real_faces: &Body) -> Result<bool> {
     refused("rounded parts")
 }
 
@@ -2736,11 +2780,16 @@ pub fn fair_faces(
     refused("fair faces")
 }
 
-/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks.
+/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks, with
+/// what the fill achieved.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn patch_edges_across(_bodies: &[&Body], _at: &[Vec3], _spec: &solidcraft_kernel_api::op_values::PatchSpec) -> Result<Body> {
+pub fn patch_edges_across(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<(Body, solidcraft_kernel_api::op_values::PatchReport)> {
     refused("patch edges across")
 }
 

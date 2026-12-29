@@ -1188,11 +1188,12 @@ fn a_line_section_takes_an_arc_sections_weights_under_three_rails() {
     assert!(made.bounds.iter().all(|b| *b <= 1e-6), "{:?}", made.bounds);
 }
 
-/// A quadratic whose control points are off a line, against the same arc under three rails: its
-/// points are not the arc's, so it is refused as curves that do not pair (it is not given the
-/// arc's weights).
+/// A quadratic whose control points are off a line, against the same arc under three rails: both
+/// are put over the arc's denominator, so the loft runs through each as it is drawn. Given the
+/// arc's weights instead, the quadratic would be the arc, whose middle is
+/// `sqrt(2) (7.5 - 10 / sqrt(2)) = 0.61` off its own middle (7.5, 7.5).
 #[test]
-fn a_bent_curve_against_an_arc_does_not_pair_under_three_rails() {
+fn a_bent_curve_against_an_arc_stays_as_drawn_under_three_rails() {
     let mut k = Kernel::default();
     let lower = [spline(
         2,
@@ -1216,13 +1217,75 @@ fn a_bent_curve_against_an_arc_does_not_pair_under_three_rails() {
             curves: upper.iter().collect(),
         },
     ];
-    let rails = three_rails_chord_to_arc();
+    let [first, last, _] = three_rails_chord_to_arc();
+    let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let middle = line(Point3::new(7.5, 7.5, 0.0), Point3::new(r, r, 40.0));
+    let refs = [&first, &last, &middle];
+    let made = loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(1e-6)).unwrap();
+    assert!(made.bounds.iter().all(|b| *b <= 1e-6), "{:?}", made.bounds);
+    for drawn in lower.iter().chain(&upper) {
+        let off = sampled_off(&k, &made, drawn, 20);
+        assert!(off <= 1e-9, "{off}");
+    }
+}
+
+/// Three conics on one control polygon with the middle weights 0.7, 0.7 + 1.5e-9 and 10, under
+/// three rails. The first two weights are the same to within the pairing's 1e-9 relative, but the
+/// third section's weights multiply what differs, so they must not count as one denominator. A
+/// conic's middle lies at 5 (1 + 2 w) / (1 + w) in x and in y, where the third rail passes.
+/// That rail bends, so the skin follows it to 2e-5 only; the sections it holds as drawn.
+#[test]
+fn conics_with_nearly_the_same_weight_beside_a_heavy_one_build_under_three_rails() {
+    let mut k = Kernel::default();
+    let weights = [0.7, 0.7 + 1.5e-9, 10.0];
+    let heights = [0.0, 20.0, 40.0];
+    let drawn: Vec<Curve> = (0..3)
+        .map(|i| {
+            rational(
+                2,
+                &[
+                    Point3::new(10.0, 0.0, heights[i]),
+                    Point3::new(10.0, 10.0, heights[i]),
+                    Point3::new(0.0, 10.0, heights[i]),
+                ],
+                &[1.0, weights[i], 1.0],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+        })
+        .collect();
+    let sections: Vec<RailSection<'_>> = drawn
+        .iter()
+        .zip(heights)
+        .map(|(c, z)| RailSection {
+            origin: Point3::new(0.0, 0.0, z),
+            normal: Vec3::Z,
+            curves: vec![c],
+        })
+        .collect();
+    let middles: Vec<Point3> = weights
+        .iter()
+        .zip(heights)
+        .map(|(w, z)| {
+            let at = 5.0 * (1.0 + 2.0 * w) / (1.0 + w);
+            Point3::new(at, at, z)
+        })
+        .collect();
+    let between = middles[1] * 2.0 - (middles[0] + middles[2]) * 0.5;
+    let rails = [
+        line(Point3::new(10.0, 0.0, 0.0), Point3::new(10.0, 0.0, 40.0)),
+        line(Point3::new(0.0, 10.0, 0.0), Point3::new(0.0, 10.0, 40.0)),
+        spline(
+            2,
+            &[middles[0], between, middles[2]],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ),
+    ];
     let refs: Vec<&Curve> = rails.iter().collect();
-    match loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(1e-6)) {
-        Err(SolidError::Unsupported { reason, .. }) => {
-            assert!(reason.contains("do not pair"), "{reason}");
-        }
-        other => panic!("{other:?}"),
+    let made = loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(2e-5)).unwrap();
+    assert!(made.bounds.iter().all(|b| *b <= 2e-5), "{:?}", made.bounds);
+    for c in &drawn {
+        let off = sampled_off(&k, &made, c, 20);
+        assert!(off <= 1e-7, "{off}");
     }
 }
 

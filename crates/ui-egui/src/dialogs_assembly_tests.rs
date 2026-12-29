@@ -2464,6 +2464,48 @@ fn as_built_animation_drives_the_new_shared_id_and_handles_exhaustion() {
     assert!(result.is_err() && !matches!(result, Err(solidcraft_engine::EngineError::Internal(..))), "{result:?}");
 }
 
+/// #41247: a joint plays while a minimum above the maximum is typed. The refusal stays on screen
+/// instead of coming and going with every step of the motion, and the joint plays on once the
+/// limits are right.
+#[test]
+fn a_playing_joint_stands_still_while_its_limits_are_refused() {
+    fn form(h: &mut crate::scenario::Harness) -> &mut JointForm {
+        match &mut h.app.dialog.as_mut().unwrap().kind {
+            Kind::Assembly(Asm::Joint(f)) => f,
+            other => panic!("expected a joint dialog, not {other:?}"),
+        }
+    }
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session = std::mem::take(&mut two_boxes().session);
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+    h.app.start("joint.as_built");
+    form(&mut h).kind = 1;
+    h.frames(2);
+    form(&mut h).animate = true;
+    // The steps of a second of frames, and in how many of them a refusal shows.
+    let watch = |h: &mut crate::scenario::Harness| {
+        let (mut steps, mut refused) = (std::collections::BTreeSet::new(), 0);
+        for _ in 0..60 {
+            h.frames_after_preview(1);
+            steps.insert((form(h).phase * 48.0).round() as i64);
+            refused += usize::from(h.app.preview.error.is_some());
+        }
+        (steps.len(), refused)
+    };
+    let (steps, refused) = watch(&mut h);
+    assert!(steps > 10 && refused == 0, "it plays: {steps} steps, refused in {refused} frames");
+    form(&mut h).limits[0] = (true, "180 deg".into(), "90 deg".into());
+    h.frames_after_preview(4);
+    let error = h.app.preview.error.clone().expect("a minimum above the maximum is refused");
+    assert!(error.contains("minimum"), "{error}");
+    assert_eq!(watch(&mut h), (1, 60), "one step, its refusal shown in every frame");
+    form(&mut h).limits[0].2 = "270 deg".into();
+    h.frames_after_preview(4);
+    let (steps, refused) = watch(&mut h);
+    assert!(steps > 10 && refused == 0, "it plays on: {steps} steps, refused in {refused} frames");
+}
+
 /// Two boxes as separate bodies of the design (Body1, Body2), no component, and the New Component
 /// window opened on `picked` with the Name `name` and Activate `activate`.
 fn new_component_window(picked: &[&str], name: &str, activate: bool) -> (SolveApp, crate::dialogs::Dialog) {
@@ -6069,6 +6111,22 @@ fn a_joint_origin_a_few_points_inside_a_face_is_the_face() {
     assert!(matches!(near.as_slice(), [Sel::Edge { .. } | Sel::Vertex { .. }]), "right on the edge: {near:?}");
     let inside = pick_at(4.5);
     assert!(matches!(inside.as_slice(), [Sel::Face { body, .. }] if body == "Body1"), "inside the face: {inside:?}");
+}
+
+/// #39869: where no face can be meant, a joint origin takes an edge from past `JOINT_EDGE_REACH`, as
+/// other inputs do: inside a face with Faces unchecked, and on the empty side of an outline edge.
+#[test]
+fn a_joint_origin_takes_an_edge_from_the_normal_reach_where_no_face_can_be_meant() {
+    for (what, edge, dy, off) in [("Faces unchecked", [15, 0, 10], 4.5, vec!["faces".to_string()]), ("empty space", [5, 20, 10], -4.5, vec![])] {
+        let mut h = joint_picking_component_1();
+        h.app.ui.pick_off = off;
+        let at = h.call("ui.at", json!({ "world": edge }))["result"].clone();
+        let p = json!([at[0].as_f64().unwrap(), at[1].as_f64().unwrap() + dy]);
+        h.step(&json!({ "move": p })).unwrap();
+        h.step(&json!({ "click": p })).unwrap();
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        assert!(matches!(picked.as_slice(), [Sel::Edge { .. } | Sel::Vertex { .. }]), "{what}: {picked:?}");
+    }
 }
 
 #[test]
