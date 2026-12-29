@@ -15750,7 +15750,7 @@ mod tests {
             let gap = "the side of `Floor` at [0, 9, 0] stops 5 mm short of extended `Wall`; ";
             let why = warning.strip_prefix(gap).unwrap_or_else(|| panic!("{wall_first}: {reply}"));
             assert!(why.starts_with("`Wall` is not extended at its side at [0, 13, 2] as well: it can't be continued to the other: "), "{reply}");
-            assert!(why.contains("the neighbours cross before the distance"), "{reply}");
+            assert!(why.contains("the sheet's sides beside the edge meet before it"), "{reply}");
             assert!(!why.contains("stops") && !why.contains("no edge to meet"), "{reply}");
         }
     }
