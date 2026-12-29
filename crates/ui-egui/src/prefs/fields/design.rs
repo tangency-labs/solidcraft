@@ -23,6 +23,10 @@ macro_rules! design_preferences {
             default_projection: Projection = Projection::Third, PAGE_DESIGN;
             /// Units of new designs.
             default_units: String = "mm".into(), PAGE_DESIGN;
+            /// A file of another kind the person opens (STEP, a mesh, a DXF) becomes a design in the units
+            /// of new designs (#43384). Off: in millimetres, as before. Files a program opens are always
+            /// in millimetres unless it says `design_units`.
+            default_units_for_imports: bool = false, PAGE_DESIGN => check_id("prefs.default_units_for_imports");
             /// The folder Save and Save As open in for a design that has never been saved (#5522). Empty:
             /// the folder last used, as before. The desktop app reads it; the web app has no folders.
             designs_folder: String = String::new(), PAGE_DESIGN;

@@ -4572,6 +4572,7 @@ fn hostile_params_never_panic() {
         "delete",
         "density",
         "depth",
+        "design_units",
         "detail",
         "diameter",
         "dir",
