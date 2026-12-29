@@ -16303,7 +16303,7 @@ fn held_or_one_offset<T>(
         // built, but not to a solid: that names no size, and asked as in a search the fold does
         if !matches!(refused, Error::TooLarge { .. }) {
             let named =
-                crate::body::expecting_unchanged(body, edits, || with_sizes_searched(&attempt));
+                crate::body::expecting_unchanged(body, edits, || with_sizes_searched(attempt));
             return named.map_err(|e| match e {
                 Error::TooLarge { .. }
                 | Error::Cancelled
