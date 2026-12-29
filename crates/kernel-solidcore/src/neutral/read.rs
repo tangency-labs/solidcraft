@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, MAX_SHELLS, Region, Shell, Surface, VERSION};
+use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, MAX_SHELLS, MAX_SPLINE_CONTROLS, Region, Shell, Surface, VERSION};
 use solidcore_step::assembly::{
     Assembly, Bound, Kind, Solid, SweptSurface, hyperbola_curve, parabola_curve, periodic_edge, spline_curve, spline_surface,
 };
@@ -417,7 +417,9 @@ impl<'m> Reader<'m> {
         let trims = solidcraft_smlib::pcurves::SmlibImportTrims;
         let mut b = Builder {
             r: self,
-            asm: Assembly::new(tolerance, Some(&trims)).cones_as_stored(),
+            // An edge in pieces has no one number: a thread's helix is kept whole as far as a
+            // record's spline holds its pcurve.
+            asm: Assembly::new(tolerance, Some(&trims)).cones_as_stored().wound_edges_whole_to(MAX_SPLINE_CONTROLS),
             vertices: HashMap::new(),
             one_with: HashMap::new(),
             edges: HashMap::new(),
