@@ -158,7 +158,7 @@ pub fn arc_bounds(center: Vec2, radius: f64, start: f64, sweep: f64) -> crate::A
 /// that is not finite.
 pub fn seg_bounds(s: &Seg2) -> Option<crate::Aabb2> {
     // (a box leaves out points that are not finite, so they are looked for first)
-    let finite = match *s {
+    let usable = match *s {
         Seg2::Line { a, b } => a.is_finite() && b.is_finite(),
         Seg2::Arc {
             center,
@@ -167,56 +167,16 @@ pub fn seg_bounds(s: &Seg2) -> Option<crate::Aabb2> {
             sweep,
         } => center.is_finite() && [radius, start, sweep].iter().all(|v| v.is_finite()),
         Seg2::Conic { a, apex, b, w } => {
-            [a, apex, b].iter().all(|p| p.is_finite()) && w.is_finite()
+            [a, apex, b].iter().all(|p| p.is_finite()) && w.is_finite() && w > 0.0
         }
         Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].iter().all(|p| p.is_finite()),
         Seg2::Bezier { .. } => false,
     };
-    if !finite {
+    if !usable {
         return None;
     }
-    let turns = |x: [f64; 3], y: [f64; 3]| turning_points(x).into_iter().chain(turning_points(y));
-    let mut bounds: crate::Aabb2 = [seg_start(s), seg_end(s)].into_iter().collect();
-    match *s {
-        Seg2::Line { .. } => {}
-        Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        } => bounds = arc_bounds(center, radius, start, sweep),
-        Seg2::Conic { a, apex, b, w } if w > 0.0 => {
-            let slope = |a: f64, m: f64, b: f64| [w * (m - a), (b - a) / 2.0, w * (b - m)];
-            bounds.extend(
-                turns(slope(a.x, apex.x, b.x), slope(a.y, apex.y, b.y)).map(|t| seg_point_at(s, t)),
-            );
-        }
-        Seg2::Cubic { p0, p1, p2, p3 } => {
-            let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
-            bounds
-                .extend(turns([d0.x, d1.x, d2.x], [d0.y, d1.y, d2.y]).map(|t| seg_point_at(s, t)));
-        }
-        Seg2::Conic { .. } | Seg2::Bezier { .. } => return None,
-    }
+    let bounds = crate::profile::Seg2Geom::bounds(s);
     (bounds.min.is_finite() && bounds.max.is_finite()).then_some(bounds)
-}
-
-/// Where in 0..=1 a coordinate of a curve turns back, given its slope there, up to a positive
-/// factor, as `q0 (1-t)^2 + 2 q1 t (1-t) + q2 t^2`. Both ways of writing each root are given, as
-/// one of them divides by almost nothing where the slope is almost a line. A place given twice
-/// does no harm.
-fn turning_points([q0, q1, q2]: [f64; 3]) -> impl IntoIterator<Item = f64> {
-    let half = q0 - q1;
-    let root = (q1 * q1 - q0 * q2).sqrt();
-    let square = q0 - 2.0 * q1 + q2;
-    [
-        q0 / (half + root),
-        q0 / (half - root),
-        (half + root) / square,
-        (half - root) / square,
-    ]
-    .into_iter()
-    .filter(|t| (0.0..=1.0).contains(t))
 }
 
 /// The size of the segments together: along the direction at `angle` (radians) and square to it.
