@@ -911,8 +911,10 @@ fn curve_runs(ids: &[String]) -> Vec<&str> {
 /// curve, bounded by the same curves the other way round, never stands for it. Only loops whose
 /// repeats are all consecutive, with three runs or more: two runs read the same both ways round.
 /// Only while a feature is evaluated: a command's pick is checked by the exact rule.
+/// A loop may have any number of pieces: the offset of one spline alone can be more than 500
+/// (#4126), and reading each loop once is all this takes.
 fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
-    if curves.len() > 512 || ss.profiles.len() > 10_000 {
+    if ss.profiles.len() > 10_000 {
         return None;
     }
     let saved = curve_runs(curves);
