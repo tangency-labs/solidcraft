@@ -325,6 +325,15 @@ fn direction_params(effect: &StatusItem, direction: Vec3) -> Option<Value> {
 /// All of them are unit vectors.
 fn selected_direction(app: &SolveApp) -> Option<Vec3> {
     let [sel] = app.session.selection.as_slice() else { return None };
+    // A short arc can look straight to the chord check in picked_axis. Use its
+    // exact axis first, oriented the same way as other round picks.
+    if let Sel::Edge { body, index, .. } = sel
+        && let Some(part) = crate::open_meshing::session_world(&app.session).body(body)
+        && !part.body.is_mesh()
+        && let solidcraft_kernel::EdgeCurveKind::Circle { axis, .. } = part.body.edge_curve_kind(*index)
+    {
+        return Some(solidcraft_engine::doc::construct::canonical_dir(*axis));
+    }
     Some(match sel {
         // A part's origin plane picked by its Browser row counts while the part's Origin folder is
         // off, as its origin axes do.
