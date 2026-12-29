@@ -2129,6 +2129,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         pending_joint_bases: s.pending_joint_bases.clone(),
         last_capture_state: s.last_capture_state.clone(),
         visibility: s.visibility.clone(),
+        bodies_hidden_together: s.bodies_hidden_together.clone(),
     }
 }
 
@@ -2394,6 +2395,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             pending_joint_bases: entry.pending_joint_bases.clone(),
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
+            bodies_hidden_together: entry.bodies_hidden_together.clone(),
             part: None,
             numbers: Vec::new(),
             section,

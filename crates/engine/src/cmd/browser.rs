@@ -2074,8 +2074,9 @@ fn placement_paths(s: &Session, value: &Value, cmd: &str) -> Result<Vec<Vec<u64>
 }
 
 /// `browser.toggle_bodies`: hide every body that shows, or show again the ones it hid (#36130).
-/// What it hid is still in effect while each of those bodies there is now is hidden itself, so an
-/// undo, Show All or showing one of them ends it without a word here.
+/// What it hid is still in effect while each of those bodies there is now is hidden itself: not
+/// after Show All, nor while one of them shows, but again once that one is hidden too. An undo step
+/// keeps it beside the visibility, so Undo and Redo bring both back.
 fn toggle_bodies(s: &mut Session, _: &Value) -> Result<Value> {
     let cmd = "browser.toggle_bodies";
     let state = s.model.state();
@@ -6170,6 +6171,19 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": ["C"], "visible": true}));
         run(&mut s, "browser.toggle_bodies", json!({}));
         assert!(shown_bodies(&s).is_empty());
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!(shown_bodies(&s), ["C"]);
+
+        // An undo of that hides them again, and the next run brings the same ones back; so does a
+        // hide that was undone and redone.
+        run(&mut s, "edit.undo", json!({}));
+        assert!(shown_bodies(&s).is_empty());
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!(shown_bodies(&s), ["C"]);
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown_bodies(&s), ["C"]);
+        run(&mut s, "edit.redo", json!({}));
         run(&mut s, "browser.toggle_bodies", json!({}));
         assert_eq!(shown_bodies(&s), ["C"]);
 
