@@ -42697,6 +42697,8 @@ fn eval_feature_kind(
                 matches!(operation, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
             let mesh = if *operation == Operation::Cut { mesh_left_alone(st, f, targets, &tools) } else { None };
             let before_names: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+            // A whole target is met where any of its pieces is (decision 94).
+            let families = if *operation == Operation::Cut { whole_target_families(st, f) } else { Vec::new() };
             // A cut that changes one named target and misses another says which it missed: the
             // other body's change does not stand for every target.
             let unchanged = |st: &ModelState, warning: &mut Option<String>| {
@@ -42713,7 +42715,9 @@ fn eval_feature_kind(
                         }
                     }
                 } else if *operation == Operation::Cut {
-                    let kept = left.targets_unchanged(&before_names, targets);
+                    let mut kept = left.targets_unchanged(&before_names, targets);
+                    let missed = kept.clone();
+                    kept.retain(|name| families.iter().filter(|pieces| pieces.contains(name)).all(|pieces| pieces.iter().all(|p| missed.contains(p))));
                     if !kept.is_empty() {
                         append_warning(warning, cut_targets_unchanged_note(&kept, CHECK));
                     }
