@@ -163,14 +163,13 @@ pub(crate) fn seams_beside(from: &Body, chain: &[usize], made: &Body, samples: u
             FaceSurface::new(f.parameters(), outward, crate::bridge::boundary_runs_along(&record, beside, index))
         };
         let side = outward.get(beside).copied().unwrap_or(true);
-        let turned = curve.derivs(t0 + (t1 - t0) * 0.5).and_then(|(p, _)| {
-            let (mut a, mut b) = (own(side)?, FaceSurface::new(face.parameters(), true, None)?);
-            Some(a.project(p)?.1.dot(b.project(p)?.1) < 0.0)
-        });
-        let report = match (own(side), FaceSurface::new(face.parameters(), turned != Some(true), None)) {
-            (Some(a), Some(b)) => seam(index, &curve, edge.interval, a, b, samples, tolerances),
-            _ => None,
+        // Measured with the sheet's normal either way: on the neighbour's side it is the one that
+        // leaves the smaller angle.
+        let measured = |outward: bool| {
+            let sheet = FaceSurface::new(face.parameters(), outward, None)?;
+            seam(index, &curve, edge.interval, own(side)?, sheet, samples, tolerances)
         };
+        let report = [true, false].into_iter().filter_map(measured).min_by(|a, b| a.normal_angle_deg.value.total_cmp(&b.normal_angle_deg.value));
         match report {
             Some(report) => out.seams.push(report),
             None => out.unmeasured += 1,
