@@ -342,7 +342,17 @@ fn a_saved_patch_upgraded_feature_by_feature_is_the_one_upgraded_whole() {
                 whole[key] = header.clone();
             }
         }
-        assert_eq!(read(&text).unwrap(), read(&whole.to_string()).unwrap(), "{name}");
+        let mut upgraded = read(&whole.to_string()).unwrap();
+        // The format a file says tells whether its joints keep a face's centre as 0.69.0 had it (#39653), and
+        // `whole` says today's.
+        for joint in &mut upgraded.assembly.joints {
+            for side in [&mut joint.a, &mut joint.b] {
+                if let solidcraft_doc::joints::Snap::FaceCenter { mesh_centre, .. } = &mut side.snap {
+                    *mesh_centre = true;
+                }
+            }
+        }
+        assert_eq!(read(&text).unwrap(), upgraded, "{name}");
     }
 }
 

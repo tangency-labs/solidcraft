@@ -201,7 +201,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
-         or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
+         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
          of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
@@ -1524,12 +1524,19 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         // Showing a placement shows the bodies hidden one by one under it too (#33539): hiding
         // one stores its world name in `hidden_bodies`, and showing the placement used to clear
         // only the hidden occurrences, so such a body stayed hidden under a shown component.
+        // A placement that is hidden itself is different (#42537): showing it takes back that hide
+        // alone, so hiding and showing leaves each body as it was. Unless every body under it is
+        // hidden one by one: then nothing would appear, and they show too.
         // Every shown path's bodies are expanded before anything changes, as the folder keys
         // above are: an invalid path or an expansion over the limit leaves the state as it was.
         let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
             let mut shown = HashSet::new();
+            let hidden: HashSet<&String> = s.visibility.hidden_bodies.iter().collect();
             for path in &paths {
-                shown.extend(s.occurrence_bodies(path, true)?);
+                let bodies = s.occurrence_bodies(path, true)?;
+                if !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
+                    shown.extend(bodies);
+                }
             }
             shown
         } else {
