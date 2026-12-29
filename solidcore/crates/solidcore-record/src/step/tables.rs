@@ -1,8 +1,8 @@
 //! Source records of tables, structured text and general tolerances in AP242.
 //!
-//! ISO 10303-442, MIM long form (WG12 N11521): table_representation_item WR1,
-//! row_representation_item, structured_text_representation, default_tolerance_table and
-//! default_tolerance_table_cell WR1–5. A row is a list. A table can hold a list or a set.
+//! ISO 10303-442, MIM long form (WG12 N11521): `table_representation_item` WR1,
+//! `row_representation_item`, `structured_text_representation`, `default_tolerance_table` and
+//! `default_tolerance_table_cell` WR1–5. A row is a list. A table can hold a list or a set.
 //! A representation's items are a set. No order, role as an instruction, interval convention
 //! or connection to a particular dimension follows from the spelling or position of a record.
 //!
