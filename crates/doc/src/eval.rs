@@ -3590,11 +3590,25 @@ fn checked_build(cache: &mut EvalCache, key: &EvalKey, f: &Feature, ctx: u64, va
     if validation != kernel::Validation::Off {
         return None;
     }
-    let off = validation_digest(kernel::Validation::Off);
-    [kernel::Validation::EachFeature, kernel::Validation::EachStep]
+    checked_contexts(validation).find_map(|mode| cache.state(key.whole_in(f, ctx ^ mode))).filter(|c| c.error.is_none())
+}
+
+/// For an evaluation under [`kernel::Validation::Off`], what turns its contexts into those of
+/// each mode that checks (by exclusive or); nothing under a mode that checks. What was built
+/// there stands for a preview's own build ([`checked_build`]).
+fn checked_contexts(validation: kernel::Validation) -> impl Iterator<Item = u64> {
+    let modes: &[kernel::Validation] =
+        if validation == kernel::Validation::Off { &[kernel::Validation::EachFeature, kernel::Validation::EachStep] } else { &[] };
+    modes.iter().map(|checked| validation_digest(kernel::Validation::Off) ^ validation_digest(*checked))
+}
+
+/// Whether the context `previous` is `ctx`, the context of an evaluation under `validation`, but
+/// for when SMLib's check ran: the results made in it then stand by position in either, as the
+/// timeline takes them ([`Model::evaluate`]).
+fn same_context_but_checks(previous: u64, ctx: u64, validation: kernel::Validation) -> bool {
+    [kernel::Validation::Off, kernel::Validation::EachFeature, kernel::Validation::EachStep]
         .into_iter()
-        .find_map(|checked| cache.state(key.whole_in(f, ctx ^ off ^ validation_digest(checked))))
-        .filter(|c| c.error.is_none())
+        .any(|mode| previous ^ validation_digest(mode) == ctx ^ validation_digest(validation))
 }
 
 /// Features whose recorded preview build an `each_feature` evaluation can check and adopt
@@ -5725,6 +5739,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved converted sheets whose flange on several edges numbered its wings, not named them
         // by the edges they were bent up from (#38345), rebuild once with the features after them.
         "sheet-converted-wings-by-edge-38345".hash(&mut h);
+        // Saved converted sheets whose rims do not know the names builds up to 0.51.2 gave them
+        // (#42684) rebuild once with the features after them, which may hold such a name.
+        "sheet-converted-rims-by-bend-42684".hash(&mut h);
         // Saved converted sheets predating each rip keeping the edge of the body it parts (#34192)
         // rebuild once, with the features after them: their cached sheets keep those edges in a
         // list beside the joints, which this build does not read.
@@ -5864,6 +5881,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
         // And where that cut's inner corner is rounded by about the bend's size.
         "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
+        // And edge flanges that ran through a wall past the panel beside them (#41347).
+        "sheet-flange-clears-walls-41347".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Rebuild saved edge and path flanges whose side cuts could repeat a tear on a
@@ -13934,6 +13953,7 @@ impl Model {
             base_ctx,
             previous_context,
             base_shared_ctx,
+            validation,
             self.no_cache,
             prefetch_limit,
             watched.cancelled(),
@@ -14486,19 +14506,48 @@ impl Model {
                 }
                 // Or what it changed when what it reads was as it is now, made again on the rest of the
                 // model as it is now. Never in place of a result a check refused.
-                let (mut hit_relative, reused) = {
+                let change_of = |key: &EvalKey, checked: bool| {
                     let reads = key
                         .reads
                         .as_ref()
                         .filter(|_| !self.no_cache && checks.refused_at(i).is_none() && param_names(f).iter().all(|n| !perr.contains_key(n)));
                     let relative = reads.and(key.relative);
-                    let change_at = |k: u64| self.cache.lock().ok().and_then(|mut m| m.change(k));
+                    let change_at = |k: u64| self.cache.lock().ok().and_then(|mut m| m.change(k)).filter(|c| !checked || c.error.is_none());
                     let by_relative = relative.and_then(change_at).and_then(|c| state.with_relative(&c.state, f.id).map(|next| (next, c)));
                     let hit_relative = by_relative.is_some();
                     let reused = by_relative
                         .or_else(|| reads.and_then(|(k, _)| change_at(*k)).and_then(|c| state.with_change(&c.state, f.id).map(|next| (next, c))));
                     (hit_relative, reused)
                 };
+                // For a live preview, else what an import changed when it was read with checks: the
+                // same bodies ([`checked_build`]), without reading its file again.
+                let find_change = |key: &EvalKey, fp: u64, digests: &ImportDigests| {
+                    let found = change_of(key, false);
+                    if found.1.is_some() || !key.reads.as_ref().is_some_and(|(_, read)| read.import) {
+                        return found;
+                    }
+                    checked_contexts(validation)
+                        .map(|mode| {
+                            let checked = EvalKey::with_state_digest(
+                                eval_doc,
+                                vals,
+                                f,
+                                fp,
+                                ctx ^ mode,
+                                shared_ctx ^ mode,
+                                &state,
+                                state_digest,
+                                digests,
+                                &constructions,
+                                &component_digests,
+                                &components,
+                            );
+                            change_of(&checked, true)
+                        })
+                        .find(|(_, reused)| reused.is_some())
+                        .unwrap_or(found)
+                };
+                let (mut hit_relative, mut reused) = find_change(&key, fp, &self.import_digests);
                 // An import restored from a saved model cache carries only its heal digest, not
                 // the healed bodies in memory. If the import itself must be evaluated again, drop
                 // that digest so it evaluates unhealed and its check can heal and settle it anew.
@@ -14530,6 +14579,11 @@ impl Model {
                         &component_digests,
                         &components,
                     );
+                    // A live preview takes the import as read, kept by an earlier preview that
+                    // dropped the digest too: each evaluates its own copy of the model.
+                    if validation == kernel::Validation::Off {
+                        (hit_relative, reused) = find_change(&key, fp, &self.import_digests);
+                    }
                 }
                 let reads = key
                     .reads

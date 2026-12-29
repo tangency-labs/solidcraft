@@ -102,6 +102,12 @@ struct PanelRun {
     received: Option<Value>,
 }
 
+impl State {
+    pub(crate) fn has_dialog(&self, id: u64) -> bool {
+        self.dialogs.iter().any(|dialog| dialog.id == id)
+    }
+}
+
 #[cfg(test)]
 impl State {
     /// The most recently opened entry dialog.
@@ -1754,6 +1760,10 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         let Some(hook) = &mut dialog.hook else { continue };
+        // The draft previews Live values. Only the submitted value belongs to on_change.
+        if crate::tool_form::adapter::previewing(ctx, dialog.id) {
+            continue;
+        }
         let Some(fields) = &mut dialog.fields else { continue };
         let values: Vec<Input> = fields.iter().map(|(_, i)| i.clone()).collect();
         let document_changed = dialog.session == app.session.uid && !Arc::ptr_eq(&hook.document, &app.session.doc);
@@ -3756,6 +3766,8 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     };
     let window_id = dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position);
     let docked_card = docked.then(|| docked_card(app, ctx, window_id, &title)).flatten();
+    let panel_key = format!("tool:plugin:{}", dialog.id);
+    let epoch = dialog.id;
     let mut draw = |ui: &mut egui::Ui| {
         if let Some(source) = &dialog.source {
             let name = dialog
@@ -3809,7 +3821,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     };
     let (closed, action) = match docked_card {
         Some((panel, drag_key, moved, docked)) => {
-            let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked);
+            let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked).session(&panel_key, epoch);
             let mut shown = (false, ui_kit::Action::None);
             let mut open = true;
             let card = host.panel.window(ctx).open(&mut open).show(ctx, |ui| {
@@ -3825,7 +3837,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
             }
             (shown.0 || !open, shown.1)
         }
-        None => ToolHost::window(ctx, window_id, header, actions, draw),
+        None => ToolHost::window(ctx, window_id, (&panel_key, epoch), header, actions, draw),
     };
     if let Some(mut picker) = picker {
         take_picks(dialog, &picker, &app.session.doc.clone());
@@ -4046,6 +4058,7 @@ fn body(
                         continue;
                     }
                     let before = input.clone();
+                    let phase = crate::tool_form::adapter::active_phase(ui.ctx());
                     let mut row_edited = false;
                     // A preview error can appear above the row during an edit. Keep its widget
                     // identity tied to the dialog and schema key throughout the edit or drag.
@@ -4070,7 +4083,13 @@ fn body(
                             }
                         }
                     });
-                    if row_edited || *input != before {
+                    let after = crate::tool_form::adapter::active_phase(ui.ctx());
+                    let changed = *input != before;
+                    if phase != after {
+                        // A value set from outside keeps the person's choice only while the path stays the same.
+                        field.edited |= after == Some(crate::ui_intent::Phase::Commit);
+                        field.folder_chosen &= !changed;
+                    } else if row_edited || changed {
                         field.edited = true;
                         // The folder the field names now is the person's pick only if they put it there.
                         field.folder_chosen = !app.scripted_input;

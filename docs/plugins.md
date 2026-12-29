@@ -923,11 +923,12 @@ own color picker. The plugin receives a `#rrggbb` string: a picked color in lowe
 or the default as written. Opacity is not part of the value. An optional field left empty is
 omitted.
 
-The dialog runs only with an empty optional field or a `#rrggbb` value. A `default` in any other
-form keeps the plain text box and that text. A property with `enum` or `oneOf` stays a dropdown,
-which can show colors with `x-solidcraft-swatch`. Over MCP and scripts the value is still an
-ordinary string and is not checked, so the plugin must check it. Older versions show a plain text
-box.
+The dialog runs only with an empty optional field or a `#rrggbb` value. That also goes for a
+property that had this format before, when it was a plain text box and took any text, such as `red`.
+A `default` in any other form keeps the plain text box and that text. A property with `enum` or
+`oneOf` stays a dropdown, which can show colors with `x-solidcraft-swatch`. Over MCP and scripts the
+value is still an ordinary string and is not checked, so the plugin must check it. Older versions
+show a plain text box.
 
 ### Edit a stored operation through its normal form
 
