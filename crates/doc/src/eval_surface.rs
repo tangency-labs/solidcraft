@@ -2640,11 +2640,18 @@ fn round_seam(
     Ok(unproved)
 }
 
-/// `piece` sewn to every one of `rounds` (the rounds of its seams) into one body.
+/// `piece` (joined faces) sewn to every one of `rounds` (the rounds of its seams) into one body. A round
+/// that shares no edge with the rest once sewn is refused: the body would only look like one.
 fn sewn_to_rounds(piece: &Traced, rounds: &[Traced]) -> Result<Traced> {
     let parts: Vec<&Traced> = std::iter::once(piece).chain(rounds).collect();
     let bodies: Vec<&kernel::Body> = parts.iter().map(|t| &t.body).collect();
     let sewn = kernel::stitch(&bodies, 0.0)?;
+    let pieces = kernel::face_pieces(&sewn)?;
+    if pieces != 1 {
+        return Err(DocError::Invalid(format!(
+            "Surface Fillet and Chamfer: the surface and its rounds could not be sewn along their shared edges: they are {pieces} separate pieces"
+        )));
+    }
     Ok(Traced::step(sewn, &parts))
 }
 
@@ -4442,6 +4449,31 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// APP-137: a surface and its rounds are sewn along the edges they share, and refused where one stands
+    /// apart, which was given out as one body. The faces of a cube stand for them: its floor and a wall share
+    /// an edge, the floor and the wall of a cube 20 further on share none.
+    #[test]
+    fn a_round_that_does_not_join_its_surface_is_refused() {
+        let faces = |x: f64| -> Vec<Traced> {
+            let cube = kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 10.0)).unwrap();
+            kernel::unstitch(&cube, &[]).unwrap().0.into_iter().map(Traced::unnamed).collect()
+        };
+        let through = |faces: &[Traced], p: Vec3| -> Traced {
+            faces.iter().find(|t| t.body.point_lies_on_face(0, p, 1e-6).unwrap().is_some()).unwrap().clone()
+        };
+        let (near, far) = (faces(0.0), faces(30.0));
+        let floor = through(&near, Vec3::new(5.0, 5.0, 0.0));
+        let wall = through(&near, Vec3::new(10.0, 5.0, 5.0));
+        let joined = sewn_to_rounds(&floor, std::slice::from_ref(&wall)).unwrap();
+        // Two faces of four edges with one in common.
+        assert_eq!((joined.body.face_count(), joined.body.edge_count()), (2, 7));
+        let apart = through(&far, Vec3::new(40.0, 5.0, 5.0));
+        for rounds in [vec![apart.clone()], vec![wall, apart]] {
+            let said = sewn_to_rounds(&floor, &rounds).map(|_| ()).unwrap_err().to_string();
+            assert!(said.contains("could not be sewn along their shared edges: they are 2 separate pieces"), "{said}");
+        }
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.

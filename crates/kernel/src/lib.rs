@@ -1285,7 +1285,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts};
+pub use surfaces::{check_round_picks, face_pieces, faces_crossed_from, rounded_parts};
 pub use surfaces::{loft_sheet_relimited, stitch_as_surface, stitch_order, stitch_ranked, unstitch_edges};
 pub use surfaces::{sewn_along_whole_edges, sewn_seams};
 pub use edge_rests::rounds_left_on_edges;

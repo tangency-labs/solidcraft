@@ -1037,6 +1037,15 @@ pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)>
     Ok((face, groups))
 }
 
+/// How many separate pieces the faces of `body` make: faces that share an edge are in one piece.
+///
+/// # Errors
+/// A mesh body.
+pub fn face_pieces(body: &Body) -> Result<usize> {
+    body.require_brep("face pieces")?;
+    Ok(Pieces::of(body, &[]).count)
+}
+
 /// The faces at `a` and `b` of a surface body rounded between two surfaces, refused as
 /// [`rounded_parts`] refuses them, for a body that is kept whole.
 pub fn check_round_picks(body: &Body, a: Vec3, b: Vec3) -> Result<()> {
