@@ -72,6 +72,25 @@ fn control_view_navigation_runs_a_slot_and_a_menu_choice() {
             }
         })
     );
+    // The row that opens the tangent options shows the chosen one's icon; hidden edges come with
+    // visible tangents.
+    for (style, icon) in [
+        ("shaded_with_edges", "style_visible_tangents"),
+        ("shaded_with_faint_tangents", "style_faint_tangents"),
+        ("shaded_with_sharp_edges", "style_sharp_edges"),
+        ("shaded_with_hidden_edges", "style_visible_tangents"),
+    ] {
+        h.app.run("view.visual_style", json!({"style":style})).unwrap();
+        let module = describe(&mut h);
+        let rows = module["root"]["kind"]["group"]["children"][0]["kind"]["menu"]["children"].as_array().unwrap();
+        let tangents = &rows.iter().find(|row| row["id"] == "navigation/visual_style/tangent_edges").unwrap()["kind"]["menu"];
+        assert_eq!(tangents["icon"], icon, "{style}");
+        let options = tangents["children"].as_array().unwrap();
+        assert_eq!(
+            options.iter().map(|row| row["kind"]["action"]["icon"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["style_visible_tangents", "style_faint_tangents", "style_sharp_edges"]
+        );
+    }
 }
 
 #[test]
@@ -218,7 +237,9 @@ fn slot_icons_follow_current_style_and_display_toggle_meanings() {
         assert_eq!(resolved.master, if style == 0 { "style" } else { icon });
     }
     assert_eq!(slot.current_icon(u8::MAX), "style_shaded_edges");
-    assert!(!crate::icon_svg::resolve("style_translucent").placeholder);
+    for icon in ["style_translucent", "style_visible_tangents"] {
+        assert!(!crate::icon_svg::resolve(icon).placeholder, "{icon}");
+    }
     for id in ["display", "grid", "ground_shadow", "ambient_occlusion"] {
         assert_eq!(find(id).unwrap().current_icon(2), id);
     }

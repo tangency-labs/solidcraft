@@ -997,7 +997,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 toggle.radio = false;
                 rows.push(Item::sep());
                 rows.push(toggle);
-                let mut group = group(tr!(app, "navbar.style.tangents"), "", tangents.map(option).into());
+                let icon = crate::navigation_slots::chosen_icon(&tangents);
+                let mut group = group(tr!(app, "navbar.style.tangents"), icon, tangents.map(option).into());
                 if let Some(active) = group.children.iter().find(|row| row.checked == Some(true)) {
                     group.shortcut.clone_from(&active.label);
                 }
@@ -5056,11 +5057,22 @@ mod tests {
         let rows = items(&h.app, &Target::VisualStyle);
         assert_eq!(rows.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Shaded with edges"]);
         let tangents = &rows.iter().find(|row| row.label == "Tangent edges").unwrap().children;
-        assert_eq!(tangents.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Visible", "Faint", "Hidden"]);
-        for (label, style) in [("Faint", 5), ("Hidden", 4), ("Visible", 0), ("Show hidden edges", 3), ("Show hidden edges", 0)] {
+        assert_eq!(
+            tangents.iter().map(|i| (i.label.as_str(), &*i.icon)).collect::<Vec<_>>(),
+            [("Visible", "style_visible_tangents"), ("Faint", "style_faint_tangents"), ("Hidden", "style_sharp_edges")]
+        );
+        // The row that opens them shows the chosen one's icon; hidden edges come with visible tangents.
+        for (label, style, icon) in [
+            ("Faint", 5, "style_faint_tangents"),
+            ("Hidden", 4, "style_sharp_edges"),
+            ("Visible", 0, "style_visible_tangents"),
+            ("Show hidden edges", 3, "style_visible_tangents"),
+            ("Show hidden edges", 0, "style_visible_tangents"),
+        ] {
             h.call("ui.menuPick", json!({"item":label}));
             assert_eq!(h.app.ui.visual_style, style, "{label}");
             h.call("ui.start", json!({"command":"view.visual_style"}));
+            assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|row| row.label == "Tangent edges").unwrap().icon, icon, "{label}");
         }
         h.call("ui.menuPick", json!({"item":"Wireframe"}));
         assert_eq!(h.app.ui.visual_style, 2);

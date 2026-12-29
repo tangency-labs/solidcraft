@@ -111,11 +111,12 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             if let Some((hidden, tangents)) = menu.edges {
                 rows.separator()?;
                 add(&mut rows, hidden)?;
+                let icon = crate::navigation_slots::chosen_icon(&tangents);
                 let mut options = Rows::new(rows.id.child("tangent_edges")?);
                 for tangent in tangents {
                     add(&mut options, tangent)?;
                 }
-                rows.push("tangent_edges", options.finish("navbar.style.tangents", ""))?;
+                rows.push("tangent_edges", options.finish("navbar.style.tangents", icon))?;
             }
             rows.separator()?;
             let mut later = action("navbar.translucent", "style_translucent", command("view.visual_style", json!({"style":"translucent"})));

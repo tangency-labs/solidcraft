@@ -75,14 +75,20 @@ pub(crate) fn style_menu(current: u8) -> StyleMenu {
         if hidden {
             toggle.style = VISUAL_STYLES[usize::from(ShadedWithEdges.index())].0;
         }
+        let visible = row("tangents_visible", "navbar.style.tangents_visible", ShadedWithEdges, current == ShadedWithEdges.index() || hidden);
         let tangents = [
-            row("tangents_visible", "navbar.style.tangents_visible", ShadedWithEdges, current == ShadedWithEdges.index() || hidden),
+            StyleChoice { icon: "style_visible_tangents", ..visible },
             row("shaded_with_faint_tangents", "navbar.style.tangents_faint", ShadedWithFaintTangents, current == ShadedWithFaintTangents.index()),
             row("shaded_with_sharp_edges", "navbar.style.tangents_hidden", ShadedWithSharpEdges, current == ShadedWithSharpEdges.index()),
         ];
         (toggle, tangents)
     });
     StyleMenu { modes, edges }
+}
+
+/// The icon of the chosen row of `choices`, for the row that opens them.
+pub(crate) fn chosen_icon(choices: &[StyleChoice]) -> &'static str {
+    choices.iter().find(|choice| choice.checked).map_or("", |choice| choice.icon)
 }
 
 /// Each visual style's icon, in [`VISUAL_STYLES`] order.

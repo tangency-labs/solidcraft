@@ -404,6 +404,7 @@ style_shaded	false
 style_shaded_edges	false
 style_sharp_edges	false
 style_translucent	false
+style_visible_tangents	false
 style_wireframe	false
 suppress	false
 surface	false
