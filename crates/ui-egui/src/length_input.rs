@@ -355,9 +355,17 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
             Surf::Extrude { distance, to_offset, .. } => vec![distance, to_offset],
-            Surf::Offset { distance, .. } | Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
+            Surf::Offset { distance, tolerance, .. } => {
+                // The tolerance once one is typed: its box is folded away, empty for the default.
+                let mut values = vec![distance];
+                if !tolerance.trim().is_empty() {
+                    values.push(tolerance);
+                }
+                values
+            }
+            Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
             Surf::Thicken { thickness, .. } => vec![thickness],
-            Surf::Stitch { tolerance } | Surf::Fair { tolerance, .. } => vec![tolerance],
+            Surf::Stitch { tolerance, .. } | Surf::Fair { tolerance, .. } => vec![tolerance],
             Surf::Fillet { radius, .. } => vec![radius],
             // The chamfer's angle is not a length.
             Surf::Chamfer { distance, distance2, .. } => vec![distance, distance2],
@@ -438,6 +446,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },
+        // The offset along the holes picked; emptied, it stays so and the part sits on its face (#31199).
+        D::Part(k) if !k.offset.trim().is_empty() => vec![&mut k.offset],
         D::Motion(crate::dialogs_motion::Mo::MotionStudy { tracks, .. }) => tracks.iter_mut().flat_map(|t| t.length_fields(doc)).collect(),
         D::SketchModify(k) => {
             use crate::sketch_modify_ui::Mod;
