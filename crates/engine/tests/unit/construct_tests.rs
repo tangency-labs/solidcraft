@@ -3750,14 +3750,16 @@ fn a_tangent_plane_through_a_point_beside_a_cylinder_keeps_the_side_chosen() {
     let edit = with(json!({"other_tangent": true, "reverse": true}));
     run(&mut s, "timeline.redefine", json!({"feature": "Right", "command": "construct.plane.tangent", "params": edit}));
     at(&s, "Right", [9.0, -12.0, 5.0], -1.0);
-    let mut s = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let saved = s.doc.to_json();
+    assert_eq!((saved.matches("\"through\"").count(), saved.matches("\"other_tangent\"").count()), (2, 1), "each saved only where it is on");
+    let mut s = crate::session_new(solidcraft_doc::format::read(&saved).unwrap());
     s.refresh();
     at(&s, "Right", [9.0, -12.0, 5.0], -1.0);
     at(&s, "Left", [9.0, 12.0, 5.0], 1.0);
 
     let error = |s: &Session, name: &str| {
         let id = s.doc.find_feature(name).unwrap().id;
-        s.model.results.iter().find(|r| r.feature == id).and_then(|r| r.error.clone())
+        s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone())
     };
     let to = |x: f64| json!({"feature": "P", "set": {"def.point": {"type": "point", "p": [x, 0, 5]}}});
     run(&mut s, "timeline.edit", to(15.0));
