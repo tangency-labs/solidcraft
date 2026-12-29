@@ -6508,8 +6508,14 @@ pub struct PatternEnd {
 /// A placement in a rectangular grid or along a row, followed by any nested pattern steps.
 /// Every step stores its source pattern feature ID (0 for the first step), and its two
 /// zero-based indices. A one-direction layout uses the first index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PatternStep(pub FeatureId, pub usize, pub usize);
+
+/// One level of a grid of copies a Pattern or Mirror keeps ([`Feature::copy_places`]): the feature
+/// that lays it out (0 for the one that keeps it), how many copies it makes besides the original,
+/// and how many positions its grid has along Direction 2 (1 for a row, a circle, a path or a mirror).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CopyLevel(pub FeatureId, pub usize, pub usize);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -7936,6 +7942,15 @@ pub struct Feature {
     /// one after another too, see `eval::joined_name_places`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_by_place: bool,
+    /// The grids a Pattern or Mirror of features laid its copies out in, in the order they added
+    /// places (#39109). A copy's number, which names its faces and edges (`F2:side@F4.3`), is
+    /// the one its place got first, so a pick on it stays there when a count changes. Each grid
+    /// is the feature's own, or its own followed by that of each pattern or mirror among its
+    /// sources the copies came through. Empty: numbered through the grids as they are now, as designs
+    /// saved before it are. The session stores them (`Session::keep_copy_places`) while they fit;
+    /// the places of one that doesn't are numbered after these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_places: Vec<Vec<CopyLevel>>,
     /// Which copies owned the stored names when this joined Pattern last ran, while it is
     /// suppressed or past the marker. Its inputs may change before it runs again (#40123).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::pattern_pieces::read_inactive")]
@@ -11606,6 +11621,7 @@ impl Document {
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
+            copy_places: Vec::new(),
             inactive_pattern_pieces: None,
             made_component: None,
             link_faces: Default::default(),
