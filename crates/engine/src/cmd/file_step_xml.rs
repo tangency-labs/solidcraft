@@ -138,8 +138,15 @@ impl PartFiles<'_> {
         if step_xml::is_xml(&bytes) {
             return Err((Why::Nested, None));
         }
-        solidcraft_io::step_import_feature_selection(&bytes, &named, self.options.names, self.options.reader, None)
-            .map_err(|e| (Why::Broken, Some(e.to_string())))
+        solidcraft_io::step_import_feature_selection(
+            &bytes,
+            &named,
+            self.options.names,
+            self.options.reader,
+            None,
+            solidcraft_kernel::StepReadMode::default(),
+        )
+        .map_err(|e| (Why::Broken, Some(e.to_string())))
     }
 
     /// Read `files`, those one shape of the part `index` is in: the keys of the ones that could be
