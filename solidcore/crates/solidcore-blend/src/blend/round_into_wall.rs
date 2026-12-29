@@ -2111,19 +2111,23 @@ pub fn plan(
             // what lies past the other wall
             let rounds = rounds_between(k, b, f, &open, picked, size)?;
             let mut grouped = runs(b, &open)?;
-            for (g, between, _) in &rounds {
-                let other = match *between {
+            // every link joined first, so that a run is dropped whole whichever link is met first
+            let mut dropped = Vec::new();
+            for &(g, between, _) in &rounds {
+                let other = match between {
                     Between::Round { other, .. } => Some(other),
-                    Between::Other { other } => other,
+                    Between::Other { other } => {
+                        dropped.push(g);
+                        other
+                    }
                 };
                 let (met, mut rest): (Vec<_>, Vec<_>) = grouped
                     .into_iter()
-                    .partition(|run| run.iter().any(|&(e, _)| e == *g || Some(e) == other));
-                if matches!(between, Between::Round { .. }) {
-                    rest.push(met.into_iter().flatten().collect());
-                }
+                    .partition(|run| run.iter().any(|&(e, _)| e == g || Some(e) == other));
+                rest.push(met.into_iter().flatten().collect());
                 grouped = rest;
             }
+            grouped.retain(|run| !run.iter().any(|(e, _)| dropped.contains(e)));
             for run in grouped {
                 let leans = run.iter().any(|foot| leaning.contains(foot));
                 if !(leans || (square_runs && run_meets_picked(b, &run, f, picked)?)) {

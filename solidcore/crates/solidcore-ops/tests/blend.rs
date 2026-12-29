@@ -43933,6 +43933,47 @@ mod round_into_wall {
         assert!(rel(volume(&b), before) < 1e-12);
     }
 
+    /// The block 100 x 40 x 30 with a rib 10 out on its front, 20 wide there and ending `down` below
+    /// the block's top, its sides leaning by `lean`: with half the rib's width at its end and the
+    /// height of its top.
+    fn block_with_rib(lean: f64, down: f64) -> (Body, f64, f64) {
+        let (block, end, top) = (
+            make_box([-50.0, 0.0, 0.0], [100.0, 40.0, 30.0]).unwrap(),
+            10.0 - 10.0 * lean,
+            30.0 - down,
+        );
+        // a little into the block, so the two overlap
+        let p = [
+            [-10.0 - lean, 1.0],
+            [-end, -10.0],
+            [end, -10.0],
+            [10.0 + lean, 1.0],
+        ];
+        let profile: Vec<_> = (0..4)
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % 4]);
+                Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                }
+            })
+            .collect();
+        let rib = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            top,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        (
+            boolean(block, rib, BooleanOp::Union).unwrap().unwrap(),
+            end,
+            top,
+        )
+    }
+
     /// (tangency-labs/solidcraft#43422) A block's front edge rounded `r` above a rib that ends `down`
     /// below it, one or both sides of the rib's top rounded `s` before. The rib's sides lean by
     /// `lean` along each mm it stands out: it widens or narrows into the block.
@@ -43974,37 +44015,7 @@ mod round_into_wall {
             (0.5, 4.0, 2.0, 4.2, &[-1.0]),
         ] {
             let what = format!("lean {lean}, {down} down, sides {sides:?} by {s}, round {r}");
-            let (block, end, top) = (
-                make_box([-50.0, 0.0, 0.0], [100.0, 40.0, 30.0]).unwrap(),
-                10.0 - 10.0 * lean,
-                30.0 - down,
-            );
-            // a little into the block, so the two overlap
-            let p = [
-                [-10.0 - lean, 1.0],
-                [-end, -10.0],
-                [end, -10.0],
-                [10.0 + lean, 1.0],
-            ];
-            let profile: Vec<_> = (0..4)
-                .map(|i| {
-                    let (a, b) = (p[i], p[(i + 1) % 4]);
-                    Curve::Line {
-                        start: [a[0], a[1], 0.0],
-                        end: [b[0], b[1], 0.0],
-                    }
-                })
-                .collect();
-            let rib = extrude(
-                &profile,
-                [0.0, 0.0, 1.0],
-                top,
-                0.0,
-                DraftCorner::default(),
-                true,
-            )
-            .unwrap();
-            let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+            let (b, end, top) = block_with_rib(lean, down);
             let on: Vec<_> = sides
                 .iter()
                 .map(|side| nearest_edge(&b, [side * (10.0 + end) / 2.0, -5.0, top]))
@@ -44031,6 +44042,43 @@ mod round_into_wall {
                 (got - want).abs() < 1e-6 * want,
                 "{what}: takes {got}, not {want}"
             );
+        }
+    }
+
+    /// (tangency-labs/solidcraft#43422) The same rib, a plain round on one side of its top and a
+    /// curvature one on the other, made in either order: the curvature round is not carried on into
+    /// the block, so the rim's round is refused and the body stays as it was. The plain round's side
+    /// planned alone would give back all that lies past the rib's top.
+    #[test]
+    fn a_rim_above_a_rib_rounded_two_ways_is_refused() {
+        for plain in [-1.0, 1.0] {
+            for order in [
+                [Blend::Round, Blend::Curvature],
+                [Blend::Curvature, Blend::Round],
+            ] {
+                let what = format!("plain round at {plain}, {order:?}");
+                let (b, end, top) = block_with_rib(0.2, 1.0);
+                for kind in order {
+                    let side = if kind == Blend::Round { plain } else { -plain };
+                    let e = nearest_edge(&b, [side * (10.0 + end) / 2.0, -5.0, top]);
+                    blend(&b, kind, &[e], &[0.5], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{what}, the rib: {e:?}"));
+                }
+                let before = volume(&b);
+                let rim = nearest_edge(&b, [-45.0, 0.0, 30.0]);
+                let refused = blend(&b, Blend::Round, &[rim], &[3.2], &[], Corners::Filled);
+                assert!(
+                    matches!(
+                        refused,
+                        Err(Error::TooLarge {
+                            why: Some(solidcore_ops::RoomReason::RunsIntoMaterial),
+                            ..
+                        })
+                    ),
+                    "{what}: {refused:?}"
+                );
+                assert!(rel(volume(&b), before) < 1e-12, "{what}");
+            }
         }
     }
 }
