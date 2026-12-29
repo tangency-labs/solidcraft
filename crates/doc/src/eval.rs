@@ -28504,7 +28504,21 @@ fn feature_tools_with_constructor(
                 let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                 // The centerline runs from its end nearest the first section.
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
-                kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start, false)?, !*measured_spacing)?
+                let path = |curves: SpaceCurves| centerline_segments(doc, st, line, f.component, start, curves);
+                let along = |path: &[kernel::PathSeg]| kernel::loft_along_centerline(&outlines, path, !*measured_spacing);
+                let exact = path(SpaceCurves::ExactOrPoints)?;
+                // The loft used to follow a spline of a 3D sketch as the lines between its display
+                // points. That is refused at once for their corners, unless the spline is straight:
+                // a loft built along those lines stays as it was (#43383).
+                let is_spline = |seg: &kernel::PathSeg| matches!(seg, kernel::PathSeg::Bezier { .. } | kernel::PathSeg::Curve { .. });
+                let lines = if exact.iter().any(is_spline) { Some(path(SpaceCurves::DisplayLines)?) } else { None };
+                // Without a 3D sketch curve in it the chain is the same either way.
+                let lines = lines.filter(|lines| !lines.iter().any(is_spline));
+                match lines.map(|lines| along(&lines)) {
+                    None => along(&exact)?,
+                    Some(Err(e)) if !matches!(e, kernel::KernelError::Stopped(_)) => along(&exact)?,
+                    Some(built) => built?,
+                }
             } else {
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
                 let shaped: Vec<loft_shape::ShapeSection> =
@@ -28905,20 +28919,27 @@ pub(crate) fn rail_polylines_within(
         .collect()
 }
 
+/// How [`centerline_segments`] takes the curves of a 3D sketch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpaceCurves {
+    /// As the curves they are: a 3D line or arc exactly, a spline as its exact cubic spans. A 3D
+    /// curve known only as its points is refused by name.
+    Exact,
+    /// As [`SpaceCurves::Exact`], but a curve known only as its points is the lines between them.
+    ExactOrPoints,
+    /// The lines between their display points.
+    DisplayLines,
+}
+
 /// A loft's centerline as path segments in the feature's frame: the chain of its sketch's
 /// curves, from the end nearest `start` (the first section's middle).
-///
-/// With `exact_space`, curves of a 3D sketch are taken as the curves they are (a 3D line or arc
-/// exactly, a spline as its exact cubic spans), and a 3D curve known only as its points is
-/// refused by name. Without it (the solid Loft) 3D lines and arcs are taken exactly too, but a
-/// chain with a 3D spline in it is followed as the polyline through its points.
 pub(crate) fn centerline_segments(
     doc: &Document,
     st: &ModelState,
     line: &crate::SweepRail,
     consumer: u64,
     start: Vec3,
-    exact_space: bool,
+    space: SpaceCurves,
 ) -> Result<Vec<kernel::PathSeg>> {
     if line.curves.is_empty() {
         return Err(DocError::Invalid("a loft's centerline needs its curves".into()));
@@ -28934,21 +28955,10 @@ pub(crate) fn centerline_segments(
             (sketch, _) => Err(DocError::Invalid(format!("a loft's centerline is one sketch's curves, not sketch {sketch}'s"))),
         })
         .collect::<Result<Vec<String>>>()?;
-    let exact = if exact_space { exact_space_centerline(mapped.as_ref(), &ids, start)? } else { None };
+    let exact = if space == SpaceCurves::Exact { exact_space_centerline(mapped.as_ref(), &ids, start)? } else { None };
     let mut segs = match exact {
         Some(segs) => segs,
-        None => {
-            let curves = curves_in(mapped.as_ref(), &ids);
-            let segs = path_segments_with(&curves, start, None, true)?;
-            // The solid Loft takes lines and arcs only. A spline of a 3D sketch is followed as the
-            // lines between its display points, as it was before 3D paths followed their curves:
-            // such a loft is then refused or built as it was, not refused for the spline.
-            if segs.iter().any(|seg| matches!(seg, kernel::PathSeg::Bezier { .. } | kernel::PathSeg::Curve { .. })) {
-                path_segments_with(&curves, start, None, false)?
-            } else {
-                segs
-            }
-        }
+        None => path_segments_with(&curves_in(mapped.as_ref(), &ids), start, None, space != SpaceCurves::DisplayLines)?,
     };
     // A chain of several curves comes in the order its curves are listed: it is turned round
     // when that runs from its far end, so the loft meets its sections in their order.
@@ -29804,8 +29814,7 @@ pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Optio
 }
 
 /// [`path_segments_at`], with a path through 3D sketch curves given as the lines between the
-/// curves' display points when `exact_3d` is false. A loft's centreline with a spline in it is
-/// followed that way: the loft takes lines and arcs only.
+/// curves' display points when `exact_3d` is false.
 fn path_segments_with(curves: &[PathCurve], start: Vec3, profile: Option<&Plane>, exact_3d: bool) -> Result<Vec<kernel::PathSeg>> {
     if curves.is_empty() || curves.len() > 1000 {
         return Err(DocError::Invalid("the path needs 1…1000 curves".into()));
