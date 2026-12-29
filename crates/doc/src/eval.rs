@@ -41049,7 +41049,7 @@ fn picked_faces(b: &ModelBody, picks: &[Vec3]) -> BTreeMap<usize, Vec3> {
 }
 
 /// The faces `picked`, each once, then every face joined to one of them smoothly all along an edge,
-/// and so on ([`kernel::tangent_face_chain_of_faces`], exact). A mesh body's faces join no others.
+/// and so on ([`kernel::smooth_face_chain_of_faces`], exact). A mesh body's faces join no others.
 ///
 /// # Errors
 /// The kernel's, where it can't walk the chain.
@@ -41057,7 +41057,7 @@ pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize
     if picked.is_empty() || b.body.is_mesh() {
         return Ok(picked.to_vec());
     }
-    Ok(kernel::tangent_face_chain_of_faces(&b.body, picked, solidcraft_geom::TANGENT_CHAIN)?)
+    Ok(kernel::smooth_face_chain_of_faces(&b.body, picked, solidcraft_geom::TANGENT_CHAIN)?)
 }
 
 /// [`tangent_faces`] of the faces `picks` are on, each with a point on it: its pick, or one inside it.
