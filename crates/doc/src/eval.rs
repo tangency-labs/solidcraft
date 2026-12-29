@@ -3377,11 +3377,16 @@ impl ModelState {
                         b.mirrored_mesh = None;
                         b.mesh_placement = None;
                     }
-                    // An imported look outlives the operations on the body.
+                    // An imported look outlives the operations on the body. An operation that hands
+                    // on the body's colour alone (Split Face) gives it no look of its own: the
+                    // imported one has that colour, and the opacity and the faces' colours too.
                     if b.body.paint().is_none()
-                        && b.body.color().is_none()
                         && let Some(old) = olds().next()
+                        && (b.body.color().is_none() || (old.body.paint().is_some() && old.body.color() == b.body.color()))
                     {
+                        if b.body.color().is_some() {
+                            b.body = b.body.clone().with_color(None);
+                        }
                         b.imported = crate::appearance::ImportedLook::of(old);
                     }
                     b.bytes = b.body.retained_bytes();
@@ -46268,8 +46273,16 @@ fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Ve
 
 /// `copy`, a moved copy of `source` (instance `instance` of a pattern or mirror): its faces are
 /// named after the source's.
+///
+/// A look the source carries from an import is the copy's too. It goes by the names of the source's
+/// faces, which are not the copy's, so the copy is painted with it: its faces are in the same order.
+///
 /// `m` is the motion from the source, where it is known.
 fn moved_copy(source: &ModelBody, copy: Body, m: Option<&Mat>, instance: usize) -> Traced {
+    let copy = match &source.imported {
+        Some(look) if copy.paint().is_none() && copy.color().is_none() => look.painted_on(source, copy),
+        _ => copy,
+    };
     let copy = Traced::step(copy, &[&source.before_as(crate::lineage::Operand::Copy { body: source.name.clone(), instance })]);
     if let Some(m) = m { copy.placed_by(m) } else { copy }
 }
