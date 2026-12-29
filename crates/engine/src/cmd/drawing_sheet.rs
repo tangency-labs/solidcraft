@@ -306,6 +306,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         if let (Some(scale), None) = (was_scale, sheet.scale) {
             d.keep_scale(changed.0, scale);
         }
+        super::drawing_view::check_crops_drawn(&before, d, cmd)?;
         // A logo goes with the block that showed it.
         d.drop_unused_images();
         Ok(changed)

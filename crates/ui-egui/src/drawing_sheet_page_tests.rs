@@ -1871,6 +1871,32 @@ fn edit_view_crops_a_section_view() {
     assert_eq!(saved(&h), Some(rectangle));
 }
 
+/// A selected centre line on a section view has a grip at each end, and only at the ends its crop
+/// shows (#33382), never where the crop cuts the stroke.
+#[test]
+fn a_cropped_section_shows_only_the_grips_of_the_ends_inside() {
+    let (mut h, front) = plate_sheet();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
+    let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap()["view"].clone();
+    let extents = h.app.run("drawing.view.inspect", json!({"view": section})).unwrap()["extents"].clone();
+    let at = |end: &str, axis: usize| extents[end][axis].as_f64().unwrap();
+    let line = h.app.run("drawing.center_line.add", json!({"view": section, "a": [100, 0, 0], "b": [100, 80, 0], "overshoot_mm": 1.0})).unwrap();
+    let object = solidcraft_engine::doc::ids::decode(line["line"].as_str().unwrap()).unwrap();
+    let grips = |h: &mut Harness| {
+        settle(h);
+        let drawing = h.app.session.drawing("test").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing, object }];
+        h.frames(3);
+        ["centre_end_a", "centre_end_b"].map(|grip| crate::scenario::handle_at(grip).is_some())
+    };
+    assert_eq!(grips(&mut h), [true, true]);
+    let middle = (at("min", 0) + at("max", 0)) * 0.5;
+    let crop = json!({"rectangle": {"min": [at("min", 0) - 5.0, at("min", 1) - 5.0], "max": [middle, at("max", 1) + 5.0]}});
+    h.app.run("drawing.view.edit", json!({"view": section, "set": {"crop": crop}})).unwrap();
+    let left = grips(&mut h);
+    assert!(left[0] != left[1], "one end is inside: {left:?}");
+}
+
 /// The Edit View card reads a scale typed as one number or a fraction (#29971): `3` applies as 3:1
 /// and `1/4` as 1:4. Text it can't read says how to write a scale, where Apply was only greyed out.
 #[test]

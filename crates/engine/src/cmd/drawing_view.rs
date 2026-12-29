@@ -76,7 +76,7 @@ use solidcraft_doc::drawing_view::{
 };
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::{PaperText, Projection};
-use solidcraft_geom::drawing_detail::MIN_WINDOW_MM;
+use solidcraft_geom::drawing_detail::{MIN_WINDOW_MM, Shape, window_fits};
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Sheet};
 use solidcraft_geom::drawing_view::{Invalid, NamedView, PRESETS, ProjectedSide, Scale};
 use solidcraft_geom::paper::{MAX_COORDINATE_MM, MAX_SIDE_MM, Picture};
@@ -906,6 +906,19 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     {
         check_follows_design(s, s.drawing(EDIT)?, id, EDIT)?;
     }
+    // A crop given on the sheet goes onto the section's own plane, as the sheet shows the view now.
+    let crop = match (&request.set.crop, request.set.crop_mm) {
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err(bad(EDIT, "give `crop` or `crop_mm`, not both")),
+        (Some(None), None) => Some(None),
+        (on_plane, on_sheet) => {
+            let record = s.drawing(EDIT)?.clone();
+            if !matches!(find(&record, id, EDIT)?.kind, ViewKind::Section { .. }) {
+                return Err(bad(EDIT, ONLY_SECTION));
+            }
+            Some(Some(detail_region(on_plane.flatten(), on_sheet, || paper_map_of(s, &record, id, EDIT), "a section view's crop", EDIT)?))
+        }
+    };
     if request.set.source.is_some() || request.set.hide.is_some() || request.set.hide_bodies.is_some() {
         let source = request.set.source.as_ref().and_then(Option::as_ref).map(|chosen| chosen.occurrences.as_slice());
         // What the view leaves out before this edit stays saved even when the design no longer has it (#30331).
@@ -914,7 +927,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let kept_bodies: Vec<HiddenBody> = before.as_ref().and_then(|v| v.hide_bodies.value.as_deref()).unwrap_or_default().to_vec();
         check_paths(s, source, request.set.hide.as_ref().and_then(Option::as_deref).unwrap_or_default(), &kept_hide, EDIT)?;
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
-        change(&mut staged, id, &request.set, &Found::default())?;
+        // With its crop: the edit may give a border too, which only a cropped section has.
+        change(&mut staged, id, &request.set, &Found { crop, ..Found::default() })?;
         let resolved = staged.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?;
         let all = crate::drawing_view::shown_by(&mut ViewSessions::new(s), &resolved);
         // The bodies it names now, in the session the view draws from: a configuration row's own.
@@ -931,19 +945,6 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(detail_region(set.boundary, set.boundary_mm, || paper_map_of(s, &record, parent, EDIT), DETAIL_REGION, EDIT)?)
     } else {
         None
-    };
-    // A crop given on the sheet goes onto the section's own plane, as the sheet shows the view now.
-    let crop = match (&set.crop, set.crop_mm) {
-        (None, None) => None,
-        (Some(_), Some(_)) => return Err(bad(EDIT, "give `crop` or `crop_mm`, not both")),
-        (Some(None), None) => Some(None),
-        (on_plane, on_sheet) => {
-            let record = s.drawing(EDIT)?.clone();
-            if !matches!(find(&record, id, EDIT)?.kind, ViewKind::Section { .. }) {
-                return Err(bad(EDIT, ONLY_SECTION));
-            }
-            Some(Some(detail_region(on_plane.flatten(), on_sheet, || paper_map_of(s, &record, id, EDIT), "a section view's crop", EDIT)?))
-        }
     };
     let found = Found {
         boundary,
@@ -964,10 +965,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ViewKind::Detail { boundary, .. }) = staged.view(id).map(|v| &v.kind) {
             let scale = staged.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?.scale.value;
             let region = boundary.geometry().map_err(|e| bad(EDIT, e.to_string()))?;
-            if !solidcraft_geom::drawing_detail::window_fits(region, scale) {
+            if !window_fits(region, scale) {
                 return Err(bad(EDIT, format!("a detail is at least {MIN_WINDOW_MM} mm across on its paper: make the region or the scale larger")));
             }
         }
+        check_crops_drawn(s.drawing(EDIT)?, &staged, EDIT)?;
         if let Some(crop) = staged.section_crop(id) {
             check_crop_shows(s, staged, id, &crop)?;
         }
@@ -1012,6 +1014,25 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
+/// Refuses `after`, an edited copy of `before`, when a cropped section would now be drawn smaller than
+/// a window the sheet draws: one that follows the scale of its parent or its sheet shrinks with it.
+pub(super) fn check_crops_drawn(before: &Drawing, after: &Drawing, cmd: &str) -> Result<()> {
+    let fits = |d: &Drawing, id: u64| {
+        let region = d.section_crop(id)?.geometry().ok()?;
+        Some(window_fits(region, d.resolve_view(id).ok()?.scale.value))
+    };
+    match after.section_crops.keys().find(|view| fits(after, view.0) == Some(false) && fits(before, view.0) != Some(false)) {
+        Some(view) => Err(bad(
+            cmd,
+            format!(
+                "the cropped view {} would be less than {MIN_WINDOW_MM} mm across on its paper: make its crop or the scale larger",
+                ids::encode(view.0)
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Whether section view `id` of `staged`, an edited copy of `s`'s drawing, still shows something once
 /// cropped to `crop`: a window the sheet draws, over a part of what the whole view shows.
 fn check_crop_shows(s: &Session, mut staged: Drawing, id: u64, crop: &SectionCrop) -> Result<()> {
@@ -1020,14 +1041,19 @@ fn check_crop_shows(s: &Session, mut staged: Drawing, id: u64, crop: &SectionCro
     let region = crop.geometry().map_err(|e| bad(EDIT, e.to_string()))?;
     staged.section_crops.remove(&HatchedSection(id));
     let whole = staged.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?;
-    if !solidcraft_geom::drawing_detail::window_fits(region, whole.scale.value) {
+    if !window_fits(region, whole.scale.value) {
         return Err(bad(EDIT, format!("a cropped view is at least {MIN_WINDOW_MM} mm across on its paper: make the crop or the scale larger")));
     }
     let on = crate::drawing_view::on_sheet(s, &staged, id, EDIT)?;
     let centre = staged.view_centre(id).map_err(|e| bad(EDIT, e.to_string()))?;
     let frame = crate::drawing_view::view_frame(&whole, &on.extents, centre, EDIT)?;
     // With nothing to measure there is nothing to miss: the view shows its placeholder.
-    if on.unmeasured.is_none() && !crate::drawing_view::detail_window(&region, &frame).bounds().overlaps(&on.boundary) {
+    // A circle beside a corner of the view reaches over it with its own box only, so it is measured itself.
+    let meets = match crate::drawing_view::detail_window(&region, &frame) {
+        Shape::Circle { centre, radius } => on.boundary.distance_to(centre) < radius,
+        Shape::Rectangle(window) => window.overlaps(&on.boundary),
+    };
+    if on.unmeasured.is_none() && !meets {
         return Err(bad(EDIT, "the crop lies beside the view, so it would show nothing: put it over the section"));
     }
     Ok(())

@@ -272,8 +272,9 @@ fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<La
             fonts: Vec::new(),
             pending: false,
             rim: None,
+            whole: None,
         },
-        Err(why) => Mark { object, view, kind, group: None, why: Some(why), fonts: Vec::new(), pending: false, rim: None },
+        Err(why) => Mark { object, view, kind, group: None, why: Some(why), fonts: Vec::new(), pending: false, rim: None, whole: None },
     }
 }
 

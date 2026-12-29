@@ -16,6 +16,7 @@ use solidcraft_doc::drawing::dimension::ModelEdge;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView};
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::Aabb2;
+use solidcraft_geom::drawing_detail::Shape;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::Font;
@@ -61,6 +62,21 @@ pub(super) struct Mark {
     /// `drawing.auto_center_mark.exclude` (#34859), and whether it is a centre line. None for
     /// everything else, a bolt circle included.
     pub rim: Option<(solidcraft_doc::drawing::dimension::ModelEdge, bool)>,
+    /// Its ends as they were before its view's window cut it. None for one no window cuts.
+    pub whole: Option<CentreState>,
+}
+
+impl Mark {
+    /// Moved `by` on paper, with its ends.
+    pub fn move_by(&mut self, by: Vec2) {
+        self.group = self.group.as_ref().map(|group| super::moved(group, by));
+        if let Some(whole) = &mut self.whole {
+            whole.window = whole.window.map(|window| window_moved(window, by));
+            for end in &mut whole.ends {
+                (end.end_mm, end.from_mm) = (end.end_mm + by, end.from_mm + by);
+            }
+        }
+    }
 }
 
 fn missing(status: solidcraft_doc::drawing::dimension::Status) -> String {
@@ -174,6 +190,7 @@ pub(super) fn centre_groups(
             fonts: Vec::new(),
             pending: false,
             rim: None,
+            whole: None,
         });
     }
     for (i, line) in lines.into_iter().enumerate() {
@@ -210,6 +227,7 @@ pub(super) fn centre_groups(
             fonts: Vec::new(),
             pending: false,
             rim: None,
+            whole: None,
         });
     }
     let wanted_circles: Vec<_> = circles.iter().map(|circle| circle.id).collect();
@@ -250,6 +268,7 @@ pub(super) fn centre_groups(
             fonts: Vec::new(),
             pending: false,
             rim: None,
+            whole: None,
         });
     }
     for (id, (frame, at)) in frames {
@@ -290,9 +309,8 @@ pub(super) fn groups(
 
 /// The windows of the detail and cropped views among `frames`, in the sheet coordinates the marks
 /// are built in: each view's region on the plane it draws, through its frame, moved as its marks are.
-fn detail_windows(drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> BTreeMap<u64, solidcraft_geom::drawing_detail::Shape> {
+fn detail_windows(drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> BTreeMap<u64, Shape> {
     use solidcraft_doc::drawing::view::ViewKind;
-    use solidcraft_geom::drawing_detail::Shape;
     let mut out = BTreeMap::new();
     for (id, (frame, at)) in frames {
         let Some(region) = drawing
@@ -303,25 +321,30 @@ fn detail_windows(drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) 
         else {
             continue;
         };
-        let window = match crate::drawing_view::detail_window(&region, frame) {
-            Shape::Circle { centre, radius } => Shape::Circle { centre: centre + *at, radius },
-            Shape::Rectangle(b) => Shape::Rectangle(solidcraft_geom::Aabb2 { min: b.min + *at, max: b.max + *at }),
-        };
-        out.insert(*id, window);
+        out.insert(*id, window_moved(crate::drawing_view::detail_window(&region, frame), *at));
     }
     out
+}
+
+/// `window` moved `by`, as its view is moved on the sheet.
+fn window_moved(window: Shape, by: Vec2) -> Shape {
+    match window {
+        Shape::Circle { centre, radius } => Shape::Circle { centre: centre + by, radius },
+        Shape::Rectangle(b) => Shape::Rectangle(Aabb2 { min: b.min + by, max: b.max + by }),
+    }
 }
 
 /// A detail or cropped view's centre marks and lines cut to its window, as its lines are: what lies outside
 /// is not drawn, and a mark wholly outside draws nothing. Feature frames and datum boxes are
 /// placed by their owner and kept whole.
-fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Shape>, mark: &mut Mark) {
+fn to_detail_window(windows: &BTreeMap<u64, Shape>, mark: &mut Mark) {
     if !matches!(mark.kind, ObjectKind::CentreMark | ObjectKind::CentreLine) {
         return;
     }
     let (Some(group), Some(window)) = (mark.group.as_ref(), windows.get(&mark.view)) else {
         return;
     };
+    let whole = ends(mark).map(|state| CentreState { window: Some(*window), ..state });
     match solidcraft_geom::paper::clip::clipped(group, &detail_window::to_clip(*window)) {
         Ok(cut) if cut.items.is_empty() => mark.group = None,
         Ok(cut) => mark.group = Some(cut),
@@ -330,6 +353,7 @@ fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Sha
             mark.why = Some(format!("its detail window can't cut it: {e}"));
         }
     }
+    mark.whole = whole;
 }
 
 /// One automatic mark, centre line or bolt circle of a view, and the hole centres it marks.
@@ -509,7 +533,7 @@ fn automatic(view: u64, result: std::result::Result<Group, String>, rim: Option<
         Ok(group) => (Some(group), None),
         Err(why) => (None, Some(why)),
     };
-    Mark { object: view, view, kind: ObjectKind::CentreMark, group, why, fonts: Vec::new(), pending: false, rim }
+    Mark { object: view, view, kind: ObjectKind::CentreMark, group, why, fonts: Vec::new(), pending: false, rim, whole: None }
 }
 
 /// Explain annotations whose view has no drawable frame.
@@ -530,6 +554,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
             fonts: Vec::new(),
             pending: false,
             rim: None,
+            whole: None,
         })
         .collect();
     marks.extend(drawing.centre_lines.iter().filter(|line| line.view == id).map(|line| Mark {
@@ -541,6 +566,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         fonts: Vec::new(),
         pending: false,
         rim: None,
+        whole: None,
     }));
     marks.extend(drawing.centre_circles.iter().filter(|circle| circle.view == id).map(|circle| Mark {
         object: circle.id,
@@ -551,6 +577,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         fonts: Vec::new(),
         pending: false,
         rim: None,
+        whole: None,
     }));
     marks.extend(drawing.weld_annotations.iter().filter(|weld| weld.view == id).map(|weld| Mark {
         object: weld.id,
@@ -561,6 +588,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         fonts: Vec::new(),
         pending: false,
         rim: None,
+        whole: None,
     }));
     if drawing.view(id).is_some_and(|view| view.centre_marks.is_some()) {
         let reason = if let Some(apart) = apart {
@@ -723,12 +751,16 @@ fn group_ends(
 
 /// The ends of a manual centre mark's arms, or of a centre line, where `mark`'s group draws them
 /// before gaps are cut, in its record's order: for the grips that drag them on the sheet. For a
-/// pitch circle, the ways of its radial lines instead, in its holes' order. None for an automatic
-/// mark or a GD&T frame, and for one not drawn whole (a detail window cut).
+/// pitch circle, the ways of its radial lines instead, in its holes' order. One its view's window cuts
+/// keeps the ends it has without the window, with the window beside them. None for an automatic mark or
+/// a GD&T frame.
 pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
     use solidcraft_kernel::api::record::Seg2;
     if mark.object == mark.view {
         return None;
+    }
+    if let Some(whole) = &mark.whole {
+        return Some(whole.clone());
     }
     // A pitch circle: its two round halves first, then one radial line per hole ([`circle_group`]).
     let arc_centre = |item: &Item| match item {
@@ -745,7 +777,7 @@ pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
             _ => None,
         };
         let rays = items.iter().filter(|item| arc_centre(item).is_none()).map(way).collect::<Option<_>>()?;
-        return Some(CentreState { object: mark.object, kind: mark.kind, ends: Vec::new(), rays });
+        return Some(CentreState { object: mark.object, kind: mark.kind, ends: Vec::new(), rays, window: None });
     }
     let lines: Vec<(Vec2, Vec2)> = mark
         .group
@@ -779,7 +811,7 @@ pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
         }
         _ => return None,
     };
-    Some(CentreState { object: mark.object, kind: mark.kind, ends, rays: Vec::new() })
+    Some(CentreState { object: mark.object, kind: mark.kind, ends, rays: Vec::new(), window: None })
 }
 
 /// A pitch circle on paper ([`drawing_centre_mark::pitch_circle`]): its two halves chain-dashed as

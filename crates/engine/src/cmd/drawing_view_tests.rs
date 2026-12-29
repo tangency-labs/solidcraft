@@ -8891,6 +8891,7 @@ fn a_crop_that_cannot_be_drawn_is_refused() {
     let circle = |centre: [f64; 2], radius: f64| json!({"circle": {"centre": centre, "radius": radius}});
     let extents = inspect_view(&mut s, cut)["extents"].clone();
     let middle = [0, 1].map(|axis| (extents["min"][axis].as_f64().unwrap() + extents["max"][axis].as_f64().unwrap()) * 0.5);
+    let corner = [0, 1].map(|axis| extents["max"][axis].as_f64().unwrap());
     let before = s.drawing("test").unwrap().to_json().unwrap();
     for (view, set, why) in [
         (front, json!({"crop": circle(middle, 5.0)}), "only a section view can be cropped"),
@@ -8898,6 +8899,8 @@ fn a_crop_that_cannot_be_drawn_is_refused() {
         (cut, json!({"border": true}), "only while it is cropped"),
         (cut, json!({"crop": circle(middle, 5.0), "rotation": 90}), "turned on its sheet"),
         (cut, json!({"crop": circle([1000.0, 1000.0], 5.0)}), "would show nothing"),
+        // Its own box reaches over the corner of the section, the circle doesn't: 4 * sqrt(2) > 5.
+        (cut, json!({"crop": circle(corner.map(|x| x + 4.0), 5.0)}), "would show nothing"),
         (cut, json!({"crop": circle(middle, 0.001)}), "mm across on its paper"),
         (cut, json!({"crop": circle(middle, -1.0)}), "a section view's crop"),
     ] {
@@ -8905,4 +8908,88 @@ fn a_crop_that_cannot_be_drawn_is_refused() {
         assert!(said.contains(why), "{said}");
     }
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A circle over the corner of the section is a crop, and one edit gives a crop, its border and what
+/// the view hides (#33382).
+#[test]
+fn a_crop_over_a_corner_and_with_the_views_bodies_is_taken() {
+    let (mut s, [front, ..]) = three_views();
+    let cut = with_section(&mut s, front);
+    let extents = inspect_view(&mut s, cut)["extents"].clone();
+    let near = [0, 1].map(|axis| extents["max"][axis].as_f64().unwrap() + 2.0);
+    let reply = edit_view(&mut s, cut, json!({"hide_bodies": [], "crop": {"circle": {"centre": near, "radius": 5}}, "border": true}));
+    let changed: Vec<&str> = reply["changed"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(changed.contains(&"crop") && changed.contains(&"border"), "{reply}");
+}
+
+/// A cropped section takes its scale from its parent, and that from the sheet: a scale of either that
+/// would draw the crop smaller than the least window is refused (#33382). A radius of 0.02 is 0.02 mm
+/// across at 1:2 and 0.004 mm at 1:10.
+#[test]
+fn a_scale_that_shrinks_an_inherited_crop_too_far_is_refused() {
+    let (mut s, [front, ..]) = three_views();
+    let cut = with_section(&mut s, front);
+    let extents = inspect_view(&mut s, cut)["extents"].clone();
+    let middle = [0, 1].map(|axis| (extents["min"][axis].as_f64().unwrap() + extents["max"][axis].as_f64().unwrap()) * 0.5);
+    let sheet = |s: &mut Session, scale: &str| s.execute("drawing.sheet.set", &json!({"sheet": "Sheet 1", "scale": scale}));
+    sheet(&mut s, "1:2").unwrap();
+    edit_view(&mut s, cut, json!({"crop": {"circle": {"centre": middle, "radius": 0.02}}}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let said = edit_refused(&mut s, front, json!({"scale": "1:10"}));
+    assert!(said.contains("the cropped view") && said.contains("mm across on its paper"), "{said}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    edit_view(&mut s, front, json!({"scale": "1:1"}));
+
+    edit_view(&mut s, front, json!({"scale": null}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let said = sheet(&mut s, "1:10").unwrap_err().to_string();
+    assert!(said.contains("the cropped view"), "{said}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    sheet(&mut s, "1:1").unwrap();
+}
+
+/// A crop cuts a centre line's stroke, not its ends (#33382): the end picked for a dimension is the
+/// line's own, where the crop shows it, and never the place the stroke is cut.
+#[test]
+fn a_crop_offers_only_the_ends_of_a_centre_line_it_shows() {
+    use crate::drawing_scene::{CentreObject, centre_at};
+    let (mut s, [front, ..]) = three_views();
+    let cut = with_section(&mut s, front);
+    edit_view(&mut s, cut, json!({"name": "Bore"}));
+    let line = json!({"view": ids::encode(cut), "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0});
+    let line = ids::decode(run(&mut s, "drawing.center_line.add", line)["line"].as_str().unwrap()).unwrap();
+    let whole = inspect_view(&mut s, cut);
+    let (min, max) = (point(&whole["extents"]["min"]), point(&whole["extents"]["max"]));
+    let sheet = s.drawing("test").unwrap().view(cut).unwrap().sheet;
+    let crop = |s: &mut Session, from: f64, to: f64| {
+        edit_view(s, cut, json!({"crop": {"rectangle": {"min": [from, min.y - 5.0], "max": [to, max.y + 5.0]}}}));
+        crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) {}
+        let built = crate::drawing_scene::extract(s, sheet).unwrap();
+        let state = built.centres.iter().find(|state| state.object == line).unwrap().clone();
+        let group = built.scene.groups.iter().find(|g| g.object == line).unwrap();
+        let xs = group.items.iter().filter_map(|item| match item {
+            solidcraft_geom::paper::Item::Stroke { path, .. } => path.first().zip(path.last()).map(|(a, b)| [a.start(), b.end()]),
+            _ => None,
+        });
+        (state, xs.flatten().collect::<Vec<Vec2>>())
+    };
+    // The middle 40 mm: no end of the line is left, and its cut ends are the line's body.
+    let middle = (min.x + max.x) * 0.5;
+    let (state, cut_at) = crop(&mut s, middle - 20.0, middle + 20.0);
+    assert!(state.ends.len() == 2 && state.ends.iter().all(|end| !state.shows(end.end_mm)), "{state:?}");
+    for at in cut_at {
+        let hit = centre_at(&mut s, sheet, at, 3.0).unwrap().unwrap();
+        assert_eq!(hit.object, CentreObject::Line(line), "{at:?}");
+    }
+    // The half with its left end, 5 mm more at 1:2: that end 2 mm inside the stroke's, and nothing at the cut.
+    let (state, drawn) = crop(&mut s, min.x - 5.0, middle);
+    assert_eq!(state.ends.iter().filter(|end| state.shows(end.end_mm)).count(), 1, "{state:?}");
+    let left = drawn.iter().copied().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    let right = drawn.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    let hit = centre_at(&mut s, sheet, left + Vec2::new(2.0, 0.0), 0.5).unwrap().unwrap();
+    assert!(matches!(hit.object, CentreObject::LineEnd(of, _) if of == line), "{hit:?}");
+    assert!(hit.centre.is_some_and(|at| at.dist(left + Vec2::new(2.0, 0.0)) < 1e-9), "{hit:?}");
+    assert_eq!(centre_at(&mut s, sheet, right, 3.0).unwrap().unwrap().object, CentreObject::Line(line));
 }

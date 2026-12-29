@@ -441,6 +441,16 @@ pub struct CentreState {
     /// A pitch circle's radial lines, each one's unit way out from the circle's centre, in its
     /// holes' order: what names the hole of a radial piece once gaps are cut. Empty for the others.
     pub rays: Vec<Vec2>,
+    /// The window of its detail or cropped view, which cuts what is drawn but not the ends: one
+    /// outside it isn't on the sheet ([`CentreState::shows`]).
+    pub window: Option<Shape>,
+}
+
+impl CentreState {
+    /// Whether its view draws the place `p` of it on the sheet.
+    pub fn shows(&self, p: Vec2) -> bool {
+        self.window.is_none_or(|window| window.contains(p))
+    }
 }
 
 /// One revision tag on a sheet: whether it is in the scene, with why not, or why its text is left out.
@@ -1032,7 +1042,8 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
     {
         let point_of = |(end, past): (&CentreEnd, f64)| circle_points::moved_along(end.from_mm, end.end_mm, -past);
         let near = state.ends.iter().zip(record.ends()).map(point_of).enumerate().filter_map(|(i, p)| Some((i, p?)));
-        if let Some((i, point)) = near.filter(|(_, p)| p.dist(point_mm) <= band_mm).min_by(|x, y| x.1.dist(point_mm).total_cmp(&y.1.dist(point_mm)))
+        if let Some((i, point)) =
+            near.filter(|(_, p)| p.dist(point_mm) <= band_mm && state.shows(*p)).min_by(|x, y| x.1.dist(point_mm).total_cmp(&y.1.dist(point_mm)))
             && let Ok(end) = u8::try_from(i)
         {
             object = CentreObject::LineEnd(line, end);
@@ -1597,8 +1608,8 @@ fn built_sheet(
     marks.sort_by_key(|mark| (matches!(mark.kind, ObjectKind::CentreLine), mark.object));
     let local_marks = marks.clone();
     for mark in &mut marks {
-        if let (Some(group), Some((_, centre))) = (&mark.group, assembly.placed.get(&mark.view)) {
-            mark.group = Some(moved(group, *centre));
+        if let Some((_, centre)) = assembly.placed.get(&mark.view) {
+            mark.move_by(*centre);
         }
     }
     assembly.add_text_obstacles(s, drawing, &texts, &labels);
@@ -5875,7 +5886,7 @@ fn provider_marks(
             s.drawing_scenes.views.get(view).map_or_else(Vec::new, |entry| entry.marks.clone())
         };
         groups.extend(local.into_iter().filter(|mark| owner(mark.object) == Some(*view)).map(|mut mark| {
-            mark.group = mark.group.as_ref().map(|group| moved(group, *centre));
+            mark.move_by(*centre);
             mark
         }));
     }

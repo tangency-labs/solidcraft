@@ -62,7 +62,8 @@ fn target(app: &SolveApp, drawing: &Drawing, centres: &[CentreState], stale: &[u
     }
     // The engine lists the ends in the record's order, so each pairs with its own length.
     let state = centres.iter().find(|state| state.object == *object).filter(|state| state.ends.len() == lengths.len())?;
-    Some((*object, state.kind, state.ends.iter().copied().zip(lengths).collect()))
+    // A cropped section draws no grip where the crop leaves the end out.
+    Some((*object, state.kind, state.ends.iter().copied().zip(lengths).filter(|(end, _)| state.shows(end.end_mm)).collect()))
 }
 
 /// The end a press at `screen` takes: the nearest grip in reach.
