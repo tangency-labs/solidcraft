@@ -328,6 +328,16 @@ pub struct FilletCorner {
     /// Such a cap has an edge for each piece, four or five in all
     /// ([`FilletCorner::turned_back_cap`]).
     pub(crate) turned_back_arcs: [Option<EdgeId>; 2],
+    /// Not upstream (#33644): the pieces of an Nx1 end's rib between a rail's end and the point
+    /// where the round passes the side edge's far vertex, where the end face stops
+    /// ([`PastEnd::short`](crate::blend::fillet_corner::topology::nx1_end::PastEnd)). The round
+    /// meets the face beyond that vertex there: they bound the round's face, not the cap, so
+    /// they are not among [`FilletCorner::edges`].
+    pub(crate) foot_ribs: Vec<EdgeId>,
+    /// Not upstream (#33644): for each of `foot_ribs`, the body's vertex where the end face stops
+    /// and the rail's end. The body's own edge between them bounds what the blend takes off: the
+    /// round's edge there is joined to it only by the last stitch.
+    pub(crate) foot_ends: Vec<(VertexId, Point3)>,
     /// The cap follows this boundary of the continued end face, up to the rail crossing.
     pub(crate) continued_foot: Option<Box<(EdgeId, Curve)>>,
     /// Not upstream (#10876): the corner is made by the second pass of the blend corner's
@@ -748,6 +758,8 @@ impl FilletCorner {
             met_at: None,
             refusal_carried_past: None,
             turned_back_arcs: [None, None],
+            foot_ribs: Vec::new(),
+            foot_ends: Vec::new(),
             continued_foot: None,
             roll_over: false,
             split_at_notch: false,
@@ -880,6 +892,8 @@ impl FilletCorner {
     /// (WR-710), [`SolidError::Unsupported`] with the reason [`MIXED_CORNER_RAILS_CROSS`] for a 3x2
     /// mixed-convexity corner whose two filleted edges leave the vertex along one
     /// tangent, so their rails cross before the corner. [`SolidError::Unsupported`] with
+    /// the reason [`MIXED_CORNER_RAILS_CROSS`] too for a vertex whose every edge is filleted,
+    /// a convex and a concave one leaving it so along one face; with
     /// the reason [`MIXED_CORNER_OF_FOUR_EDGES`] for a convex and a concave blend at a
     /// vertex of four edges that are not the blend corner's Mixed one (#10876). Those of
     /// the Mixed classification ([`crate::blend::blend_corner::mixed::classify_mixed`]),
@@ -1617,6 +1631,26 @@ impl FilletCorner {
                     if !is_chamfer_corner {
                         concave_eus = find_concave_edgeuses(k, b, vertex, &all_eus)?;
                     }
+                    // Not upstream (#39005): as for the 3x2 corner above (#2256), where a convex
+                    // and a concave edge of one face leave the vertex along one tangent, the
+                    // face closes to a point there and the rails cross before the corner. A
+                    // post whose foot touches its bar's rim does so twice over: the rim comes
+                    // in, touches the foot and leaves again. The corner patch over the four
+                    // sections, set back from the vertex, stood out past the bar's side. A
+                    // check that fails says nothing: the corner is classified as without it
+                    let rails_cross = !is_chamfer_corner
+                        && ignored(rails_cross_beside_a_closing_face(
+                            k,
+                            b,
+                            vertex,
+                            solver_eus,
+                            tan_tol_deg,
+                        ))?
+                        .unwrap_or(false);
+                    let crossing = || SolidError::Unsupported {
+                        operation: OP_CREATE,
+                        reason: MIXED_CORNER_RAILS_CROSS,
+                    };
                     if concave_eus.is_empty() {
                         let mut c = make(FilletCornerKind::ConvexNByN);
                         c.chamfer = is_chamfer_corner; // SetChamfer
@@ -1636,9 +1670,16 @@ impl FilletCorner {
                             pinched =
                                 p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false);
                         }
+                        // each blend shrinking to the vertex, no rail runs on past it
+                        if rails_cross && !pinched {
+                            return Err(crossing());
+                        }
                         c.pinch = pinched;
                         Some(c)
                     } else {
+                        if rails_cross {
+                            return Err(crossing());
+                        }
                         Some(make(FilletCornerKind::ConcaveNByN))
                     }
                 }
@@ -2194,6 +2235,10 @@ impl FilletCorner {
         let mut curve1 = bspline_curve(env.pseudo, fe_on_extended_edge)?;
         let mut curve2 = bspline_curve(env.pseudo, fe_on_edge)?;
 
+        // Not upstream: the patch takes the joined curve's parameter as its own, so the pieces
+        // meet at one speed
+        match_speed_at_join(&curve1, &mut curve2)?;
+
         // join the 2 curves (JoinWith is virtual: SmLine and SmEllipse override it)
         join_with(&*env.k, &mut curve1, true, &mut curve2, false)?;
         // upstream joins the edges' curve objects in place: the edits go back into the
@@ -2656,17 +2701,35 @@ impl FilletCorner {
                 .ok_or_else(|| invalid(OP_TOPO, "no rail vertex use"))?;
             let edge_param1 = pseudo.fillet_vertexuse(vu1)?.tsect_pnt().curve_parameter;
             let edge_param2 = pseudo.fillet_vertexuse(vu2)?.tsect_pnt().curve_parameter;
-            let side_edge = eu1::edge(target, side_eu1)?
+            // Not upstream (#36241): when a seam's vertex splits the side edge, each rail
+            // may have landed on a different piece of the seam chain; evaluate each rail's
+            // parameter on the edge its vertex use recorded, and compare chain step first.
+            let (side_eu_for_1, step1) = pseudo
+                .fillet_vertexuse(vu1)?
+                .side_edgeuse()
+                .unwrap_or((side_eu1, 0));
+            let (side_eu_for_2, step2) = match pseudo.fillet_vertexuse(vu2)?.side_edgeuse() {
+                Some(pair) => pair,
+                None => (side_eu1, 0),
+            };
+            let side_edge1 = eu1::edge(target, side_eu_for_1)?
                 .ok_or_else(|| invalid(OP_TOPO, "side edge use without edge"))?;
-            let side_edge_curve = target
-                .edge(side_edge)?
+            let side_edge2 = eu1::edge(target, side_eu_for_2)?
+                .ok_or_else(|| invalid(OP_TOPO, "side edge use without edge"))?;
+            let side_edge_curve1 = target
+                .edge(side_edge1)?
+                .curve
+                .as_ref()
+                .ok_or_else(|| invalid(OP_TOPO, "side edge without curve"))?;
+            let side_edge_curve2 = target
+                .edge(side_edge2)?
                 .curve
                 .as_ref()
                 .ok_or_else(|| invalid(OP_TOPO, "side edge without curve"))?;
 
             // fork 66b02de passes these on (SER)
-            let pnt1 = side_edge_curve.evaluate_point(k, edge_param1)?;
-            let pnt2 = side_edge_curve.evaluate_point(k, edge_param2)?;
+            let pnt1 = side_edge_curve1.evaluate_point(k, edge_param1)?;
+            let pnt2 = side_edge_curve2.evaluate_point(k, edge_param2)?;
 
             let dist = pnt1.distance(pnt2);
 
@@ -2726,33 +2789,67 @@ impl FilletCorner {
                         .ok_or_else(|| invalid(OP_TOPO, "m_cpVertex is NULL"))?,
                 )?
                 .point;
-            let (side_face, vu_on_side_face, small_rad_geom, large_rad_geom, pnt_on_side_face);
+            let (
+                side_face,
+                vu_on_side_face,
+                small_rad_geom,
+                large_rad_geom,
+                pnt_on_side_face,
+                kept_eu,
+            );
+            let near1 = if step1 == step2 {
+                pnt1.distance(vert_pnt) < pnt2.distance(vert_pnt)
+            } else {
+                step1 < step2
+            };
 
             // We'll split this vertex and keep the farther point (along the edge)
-            if pnt1.distance(vert_pnt) < pnt2.distance(vert_pnt) {
+            if near1 {
                 set_vertex_point(pseudo, adjust_vert, pnt2)?;
-                pseudo
-                    .fillet_vertex_mut(adjust_vert)?
-                    .set_original_t_param(edge_param2);
+                let rec = pseudo.fillet_vertex_mut(adjust_vert)?;
+                rec.set_original_t_param(edge_param2);
+                if side_edge2
+                    != eu1::edge(target, side_eu1)?
+                        .ok_or_else(|| invalid(OP_TOPO, "side edge use without edge"))?
+                {
+                    rec.set_point_class(
+                        PointClassType::Edgeuse,
+                        Some(EntityRef::Edgeuse(side_eu_for_2)),
+                    );
+                }
 
-                side_face = eu1::face(target, side_eu1)?;
+                side_face = eu1::face(target, side_eu_for_1)?;
                 vu_on_side_face = vu1;
                 small_rad_geom = fillet_geom1;
                 large_rad_geom = fillet_geom2;
                 pnt_on_side_face = pnt1;
+                kept_eu = side_eu_for_2;
             } else {
                 set_vertex_point(pseudo, adjust_vert, pnt1)?;
-                pseudo
-                    .fillet_vertex_mut(adjust_vert)?
-                    .set_original_t_param(edge_param1);
+                let rec = pseudo.fillet_vertex_mut(adjust_vert)?;
+                rec.set_original_t_param(edge_param1);
+                if side_edge1
+                    != eu1::edge(target, side_eu1)?
+                        .ok_or_else(|| invalid(OP_TOPO, "side edge use without edge"))?
+                {
+                    rec.set_point_class(
+                        PointClassType::Edgeuse,
+                        Some(EntityRef::Edgeuse(side_eu_for_1)),
+                    );
+                }
 
-                let radial = eu1::radial(target, side_eu1)?
-                    .ok_or_else(|| invalid(OP_TOPO, "side edge use without radial partner"))?;
-                side_face = eu1::face(target, radial)?;
+                let eu2_on_face = if pseudo.fillet_vertexuse(vu2)?.side_edgeuse().is_some() {
+                    side_eu_for_2
+                } else {
+                    eu1::radial(target, side_eu1)?
+                        .ok_or_else(|| invalid(OP_TOPO, "side edge use without radial partner"))?
+                };
+                side_face = eu1::face(target, eu2_on_face)?;
                 vu_on_side_face = vu2;
                 small_rad_geom = fillet_geom2;
                 large_rad_geom = fillet_geom1;
                 pnt_on_side_face = pnt2;
+                kept_eu = side_eu_for_1;
             }
 
             // The vert that is farther from the filleted vertex is now done.
@@ -2782,7 +2879,7 @@ impl FilletCorner {
                 )? && check_tangential_edgeuse_at_parameter(
                     k,
                     target,
-                    side_eu1,
+                    kept_eu,
                     pseudo.fillet_vertex(adjust_vert)?.original_t_param(),
                     self.join_tol_deg,
                 )?;
@@ -2894,6 +2991,43 @@ impl FilletCorner {
         // all done
         Ok(())
     }
+}
+
+/// Not upstream: rescales `next`'s parameter so that it starts at the speed `first` ends at;
+/// neither curve's shape changes. A join shifts the second piece's parameter to follow on the
+/// first's but keeps its scale. The two pieces of a 3x2 mixed corner's side edge come from
+/// different places (the traced intersection of its extended faces, and the body's own edge),
+/// so their speeds can differ twentyfold at the corner's vertex. A patch filled along a side
+/// with such a jump has the faster piece in a sliver of its domain, and its control net folds
+/// back on itself there. Two ellipses are left alone (their own join makes one of them), and
+/// so is a piece without a speed at the join.
+///
+/// # Errors
+/// Those of the evaluations.
+fn match_speed_at_join(first: &Curve, next: &mut Curve) -> Result<()> {
+    let CurveKind::BSpline(first) = first.kind() else {
+        return Ok(());
+    };
+    if let Some(net) = bspline_part(next) {
+        *next = Curve::from(net);
+    }
+    let CurveKind::BSpline(next) = next.kind_mut() else {
+        return Ok(());
+    };
+    let speed = |c: &BSplineCurve, t: f64, from_left: bool| -> Result<f64> {
+        let at = c.evaluate(t, 1, from_left, false)?;
+        Ok(at.get(1).map_or(0.0, |d| d.length()))
+    };
+    let span = next.natural_interval();
+    let ends_at = speed(first, first.natural_interval().max(), true)?;
+    let starts_at = speed(next, span.min(), false)?;
+    let length = span.length() * (starts_at / ends_at);
+    let end = span.min() + length;
+    // Far from zero a short length can round away: `end` is then the start itself.
+    if end.is_finite() && length > crate::math::EFF_ZERO && end > span.min() {
+        next.scale_knot_vector(span.min(), end)?;
+    }
+    Ok(())
 }
 
 /// `SmBSplineCurve::JoinWith` (virtual) on an edge's curve: the `SmLine` and `SmEllipse`
@@ -3081,6 +3215,43 @@ fn mixed_corner_rails_cross(
     };
     let ang = ignored(d1.angle_between(d2))?;
     Ok(ang.is_some_and(|a| rad_to_deg(a) < ang_tol_deg))
+}
+
+/// Not upstream: whether two of the filleted edges at `vertex`, one convex and one concave,
+/// bound one face there and leave the vertex along one tangent within `ang_tol_deg` degrees, so
+/// that face closes to a point between two rails that cross (as [`mixed_corner_rails_cross`]
+/// has it for the two edges of a 3x2 corner). An edge closed at the vertex leaves it twice.
+///
+/// # Errors
+///
+/// Those of the convexity tests, the topology reads and the curves' evaluations.
+fn rails_cross_beside_a_closing_face(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    let along = crate::math::det::cos(ang_tol_deg.to_radians());
+    let mut blended = Vec::new();
+    for &eu in solver_eus {
+        let e = eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))?;
+        let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
+        let ends = crate::blend::foot_touching_rim::leaving_ends(k, b, e, vertex)?;
+        blended.push((concave, edge::faces(b, e, None)?, ends));
+    }
+    Ok(blended
+        .iter()
+        .enumerate()
+        .any(|(i, (concave0, faces0, ends0))| {
+            blended.iter().skip(i + 1).any(|(concave1, faces1, ends1)| {
+                concave0 != concave1
+                    && faces0.iter().any(|f| faces1.contains(f))
+                    && ends0
+                        .iter()
+                        .any(|d0| ends1.iter().any(|d1| d0.dot(*d1) > along))
+            })
+        }))
 }
 
 /// An endpoint tangent for the face-closing test: an unevaluable tangent cannot match,
@@ -3702,13 +3873,13 @@ mod tests {
         let fil = add_eu(&mut b, e_fil, OrientType::Same, v);
         let fil_radial = add_eu(&mut b, e_fil, OrientType::Opposite, w);
         let side1 = add_eu(&mut b, e_side, OrientType::Same, v);
-        let _side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
+        let side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
         // the clockwise neighbour of the filleted edge use and the counter-clockwise
         // neighbour of its radial coincide: the 2x1 case, the second side is its mate
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
         // Create's walk closes through the mate's clockwise neighbour
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(
@@ -3818,7 +3989,7 @@ mod tests {
             v,
             EdgeuseOwner::Loopuse(None),
         );
-        let _side1_mate = add_eu(
+        let side1_mate = add_eu(
             &mut b,
             e_side,
             OrientType::Opposite,
@@ -3827,7 +3998,7 @@ mod tests {
         );
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(

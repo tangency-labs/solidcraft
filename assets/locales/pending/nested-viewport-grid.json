@@ -14,7 +14,7 @@
     "prefs.grid_match_design_unit_hint": "Ebene 0 entspricht einer Einheit der Längeneinheit des geöffneten Entwurfs; zum unabhängigen Wählen abschalten.",
     "prefs.grid_step": "Rasterschritt",
     "prefs.grid_unit": "Raster-Basiseinheit",
-    "prefs.grid_unit_hint": "Abstand auf Rasterebene 0 in dieser Einheit (eine Einheit pro Nebenlinie auf Ebene 0). Beim Vergrößern wird durch den Rasterschritt geteilt.",
+    "prefs.grid_unit_hint": "Abstand auf Rasterebene 0 in dieser Einheit (eine Einheit pro Nebenlinie auf Ebene 0). Beim Vergrößern wird durch den Rasterschritt geteilt, beim Verkleinern damit multipliziert.",
     "prefs.grid_subdivisions_hint": "Gleicher Faktor zwischen Rasterebenen (10 ergibt bei mm 1-mm-Nebenlinien und 10-mm-Hauptlinien auf Ebene 0)."
   },
   "ko": {

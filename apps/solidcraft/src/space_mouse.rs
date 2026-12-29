@@ -3468,6 +3468,7 @@ mod tests {
     fn the_display_says_paused_while_the_keys_do_nothing() {
         use smed_client::ClientMessage;
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.preferences.language = "en".into();
         app.home.open = false;
         let (mut mouse, _shared, drivers) = display_mouse(Source::Smed(Some((0x256f, 0xc633))));
         let ctx = Context::default();
@@ -3518,6 +3519,7 @@ mod tests {
         use smed_client::ClientMessage;
         use solidcraft_ui_egui::space_mouse::ButtonJob;
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.preferences.language = "en".into();
         app.home.open = false;
         let device = "smed 256f:c633";
         let key = |printed: &str| smed_client::key_id(printed).expect("a printed key");
@@ -3538,7 +3540,10 @@ mod tests {
         frame(&mut mouse, &mut app);
         // The first page goes out on the connection that is already there, and fresh again on a new one.
         for first in [drivers.take_display(false), drivers.take_display(true)] {
-            assert!(line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top"}"#), "the long job is in the catalogue: {first:?}");
+            assert!(
+                line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top","icon":"view_top"}"#),
+                "the long job is in the catalogue: {first:?}"
+            );
             assert!(line(&first, "set_environments").contains(r#""keys":{"1":"sketch.line"},"long_keys":{"2":"view.top"}"#), "{first:?}");
             assert_eq!(line(&first, "set_unavailable").trim_end(), r#"{"type":"set_unavailable","commands":["sketch.line"]}"#);
         }
@@ -3595,6 +3600,7 @@ mod tests {
     #[test]
     fn the_first_smed_page_shows_the_jobs_carried_over_from_a_direct_read() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        app.preferences.language = "en".into();
         app.home.open = false;
         let mut jobs = solidcraft_ui_egui::space_mouse::button_jobs(&app, "hid 256f:c633");
         jobs.insert(smed_client::key_id("1").unwrap(), solidcraft_ui_egui::space_mouse::ButtonJob::View("front".into()));
