@@ -315,7 +315,8 @@ fn a_tilted_sketch_stays_on_its_side() {
     run(&mut s, "sketch.redefine", json!({"sketch": "Flat", "plane": tipped(90.0)}));
     fails_saying(&s, &["now faces along the face's axis, which gives no side", "pick a corner, an edge or a sketch point"]);
     run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
-    run(&mut s, WRAP, json!({"source": "Flat", "face": [10, 0, 20], "link": link(&s).id}));
+    let id = link(&s).id;
+    run(&mut s, WRAP, json!({"source": "Flat", "face": [10, 0, 20], "link": id}));
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(place(&s).sense.side, WrapSide::Right);
     starts_at(&s, &w, [0.0, 10.0, 20.0]);
