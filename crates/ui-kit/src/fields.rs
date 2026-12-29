@@ -3209,6 +3209,8 @@ pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, row
     let mut response = ui.add_sized(
         vec2(dimension(ui.available_width()), row_height() * rows.clamp(1, 16) as f32),
         text_input(egui::TextEdit::multiline(value))
+            .align(egui::Align2::LEFT_TOP)
+            .margin(vec2(t.form_inset, t.form_inset))
             .id(id)
             .desired_rows(rows.clamp(1, 16))
             .char_limit(limit)

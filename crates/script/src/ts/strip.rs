@@ -415,7 +415,7 @@ fn nesting(source: &str) -> Result<(), StripError> {
 
 /// Line and column (from 1) of byte `at`: LF, CR, CRLF, U+2028 and U+2029 end a line, as in
 /// ECMAScript; the column counts bytes from the line's start.
-fn line_col(source: &str, at: usize) -> (usize, usize) {
+pub(super) fn line_col(source: &str, at: usize) -> (usize, usize) {
     let at = at.min(source.len());
     let (mut line, mut start) = (1, 0);
     let mut chars = source[..at].char_indices().peekable();

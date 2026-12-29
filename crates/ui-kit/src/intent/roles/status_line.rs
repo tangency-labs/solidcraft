@@ -11,6 +11,7 @@ pub const HEIGHT: f32 = 24.0;
 pub fn colour(t: &Tokens, tint: &str) -> Color32 {
     match tint {
         "error" => t.error,
+        "warning" => t.warning,
         "sketch" => t.sketch,
         "sketch_fixed" => t.sketch_fixed,
         _ => t.text_dim,

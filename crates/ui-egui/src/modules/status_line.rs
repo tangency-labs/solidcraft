@@ -11,6 +11,7 @@ pub(super) struct StatusLine {
     feature: NodeId,
     selection: NodeId,
     component: NodeId,
+    recorder: NodeId,
 }
 
 impl StatusLine {
@@ -24,6 +25,7 @@ impl StatusLine {
             feature: root.child("feature")?,
             selection: root.child("selection")?,
             component: root.child("component")?,
+            recorder: root.child("recorder")?,
             id,
         })
     }
@@ -103,6 +105,21 @@ impl Module<SolveApp> for StatusLine {
                     hints: Hints::default(),
                 });
             }
+        }
+        let rec_state = app.session.recorder.state;
+        if rec_state != solidcraft_engine::recorder::RecorderState::Idle {
+            let mut args = std::collections::BTreeMap::new();
+            args.insert("count".into(), Arg::Text(app.session.recorder.steps.len().to_string()));
+            let (key, severity, tint) = match rec_state {
+                solidcraft_engine::recorder::RecorderState::Recording => ("recorder.status_recording", Severity::Error, "error"),
+                solidcraft_engine::recorder::RecorderState::Paused => ("recorder.status_paused", Severity::Warning, "warning"),
+                solidcraft_engine::recorder::RecorderState::Idle => ("recorder.state_idle", Severity::Info, "text_dim"),
+            };
+            children.push(Node {
+                id: self.recorder.clone(),
+                kind: NodeKind::StatusItem { label: message("cmd.recorder_start"), value: Text::Msg { id: MessageId(key.into()), args }, severity },
+                hints: Hints { tint: Some(Tint(AccentRamp(tint.into()))), ..Hints::default() },
+            });
         }
         Node {
             id: self.id.as_node_id().clone(),

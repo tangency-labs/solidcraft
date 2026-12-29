@@ -536,7 +536,12 @@ fn described(c: &Selected) -> String {
 }
 
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
-    let s: &Session = s;
+    query(s, p)
+}
+
+/// Run a `model.select` query read-only against the current `Session` (used by Script Recorder
+/// pick synthesis to verify uniqueness against exact kernel geometry).
+pub(crate) fn query(s: &Session, p: &Value) -> Result<Value> {
     let args: SelectParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let body = args.body.clone();
     let q = Query::read(s, args)?;
