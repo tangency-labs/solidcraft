@@ -5914,6 +5914,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // leaving out what the outline holds already (#39416) rebuild once, with the features
         // after them: the flat they keep holds a flange's free side, or a hole's, as a cut too.
         "sheet-slit-along-the-outline-39416".hash(&mut h);
+        // So do those whose tear bend relief lies beside a part of the plate that runs on past the
+        // bend's end from an inside corner (#43001): their flat had no cut there.
+        "sheet-tear-beside-an-inside-corner-43001".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
