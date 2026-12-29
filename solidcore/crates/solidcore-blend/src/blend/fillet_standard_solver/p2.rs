@@ -1713,7 +1713,7 @@ fn set_law_arc_length(
 /// How far past each end of its edge, as a share of the edge's interval, the law of
 /// [`set_law_arc_length`] follows the curve's continuation: as far as the trace's run-on
 /// reaches (the solver's extension factor, at most a half).
-const LAW_RUN_ON: f64 = 0.5;
+pub(crate) const LAW_RUN_ON: f64 = 0.5;
 
 /// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
 const TURN_SPANS: usize = 64;
