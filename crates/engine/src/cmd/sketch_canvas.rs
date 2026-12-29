@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("canvas")
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<CanvasEdited>)
-        .params("canvas: id or name; center?, width?, height?: mm | null (null resets to the image's aspect), angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, height, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, height, angle, Calibrate and Straighten)"),
+        .params("canvas: id or name; center?, width?, height?: mm | null (null resets to the image's aspect), angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, height, angle, flip, Calibrate and Delete), whole? (an image on a face: true shows all of it, false, the default, only the part on the face); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, height, angle, Calibrate and Straighten)"),
     CommandSpec::new("canvas.frame_sketch", "Frame Sketch", crate::checked!("canvas.frame_sketch", frame_sketch))
         .begins_edit()
         .icon("canvas")
@@ -195,6 +195,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         flip: bool_(p, "flip").unwrap_or(false),
         visible: true,
         locked: false,
+        whole: false,
         component,
         anchor: None,
     });
@@ -362,6 +363,9 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(v) = bool_(p, "visible") {
         c.visible = v;
+    }
+    if let Some(w) = bool_(p, "whole") {
+        c.whole = w;
     }
     if let Some(n) = str_(p, "name").filter(|n| !n.trim().is_empty()) {
         c.name = n.to_string();
@@ -1282,6 +1286,25 @@ mod tests {
             assert_eq!(s.undo.len(), depth + 1, "{canvases}: one undo step");
             s.execute("edit.undo", &json!({})).unwrap();
         }
+    }
+
+    /// A picture on a face can show whole (#28785): off as it is placed, set by `canvas.edit` also
+    /// while the picture is locked, kept by an edit that does not name it, and saved only when on.
+    #[test]
+    fn a_picture_set_to_show_whole_is_saved_so() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        let id = s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [20, 15, 10], "width": 50})).unwrap()["canvas"].clone();
+        assert!(!s.doc.canvases[0].whole && serde_json::to_value(&s.doc.canvases[0]).unwrap().get("whole").is_none(), "saved as before");
+        let depth = s.undo.len();
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": true})).unwrap();
+        s.execute("canvas.edit", &json!({"canvas": id, "whole": true})).unwrap();
+        s.execute("canvas.edit", &json!({"canvas": id, "opacity": 0.5})).unwrap();
+        assert!(s.doc.canvases[0].whole);
+        assert_eq!(s.undo.len(), depth + 3, "one undo step each");
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().canvases[0].whole);
+        s.execute("canvas.edit", &json!({"canvas": id, "whole": false})).unwrap();
+        assert!(!s.doc.canvases[0].whole);
     }
 
     /// A locked canvas (#12310) refuses a move, a resize, a turn, a flip, Calibrate and Delete,

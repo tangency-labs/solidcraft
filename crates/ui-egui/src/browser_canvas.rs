@@ -749,6 +749,14 @@ pub(crate) fn lost_frame(doc: &solidcraft_engine::doc::Document, c: &solidcraft_
     doc.feature(anchor.sketch).is_none().then(|| tr!("browser.canvas_sketch_gone").to_string())
 }
 
+/// "Show the whole picture", for a picture on a face, which is cut to that face without it
+/// (#28785): its new state when clicked. One on a plane always shows whole and has no such row.
+fn whole_row(ui: &mut egui::Ui, c: &Canvas) -> Option<bool> {
+    let clicked =
+        c.on_face() && ui_kit::checkbox_row_with_help(ui, "canvas_whole", tr!("browser.canvas_whole"), c.whole, tr!("browser.canvas_whole_tip"));
+    clicked.then_some(!c.whole)
+}
+
 pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut m) = app.tree.canvas_panel.clone() else { return };
     let Some(c) = app.session.doc.canvases.iter().find(|c| c.id == m.canvas).cloned() else {
@@ -774,6 +782,8 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     // "Follow a frame in the sketch" clicked: Some(true) ties the image to a construction
     // rectangle in a sketch (Frame Sketch), Some(false) sets it free again (#18405).
     let mut follow: Option<bool> = None;
+    // "Show the whole picture" clicked: its new state.
+    let mut whole: Option<bool> = None;
     // Edit Sketch clicked: the sketch whose frame the image follows.
     let mut open_sketch: Option<u64> = None;
     let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
@@ -885,6 +895,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 if changed {
                     edit = Some(json!({ "canvas": name, "opacity": op, "flip": flip }));
                 }
+                whole = whole_row(ui, &c);
             } else {
                 if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), false) {
                     follow = Some(true);
@@ -927,8 +938,12 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     edit = Some(p);
                 }
+                whole = whole_row(ui, &c);
             }
         });
+    if let Some(whole) = whole {
+        edit.get_or_insert_with(|| json!({ "canvas": name }))["whole"] = json!(whole);
+    }
     if m.trace && !applying && !closed && action != ui_kit::Action::Cancel && action != ui_kit::Action::Ok {
         update_trace(app, ctx, &mut m, &c);
     }
