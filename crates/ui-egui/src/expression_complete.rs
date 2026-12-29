@@ -314,7 +314,11 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     if wants_completions {
         crate::params_dialog::request_completions(&ctx);
     }
-    let taken = (popup.accept || pressed_row.is_some()) && !popup.dismissed && !popup.shown.is_empty();
+    // Enter or Tab was taken for the list as it was drawn, armed: names gathered again since, by another
+    // window's pass, do not take that back (#34244 review). Typing starts a new popup, which accepts nothing.
+    let drawn = !popup.dismissed && !popup.shown.is_empty();
+    let accepting = popup.accept && drawn;
+    let taken = accepting || (pressed_row.is_some() && drawn);
     let list: std::sync::Arc<[_]> = if taken {
         popup.shown.clone()
     } else if popup.every {
@@ -330,7 +334,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     // A unit Enter would turn into a function submits as typed: `2 * m` is two metres, and
     // `min(` is one arrow key away. A longer parameter (`2 * mm`, `mm_wall`) still completes (#8862).
     let unit_to_function = unit_token(&ctx, &popup.word) && list.get(popup.selected).is_some_and(|s| s.kind == "function");
-    popup.armed = popup.keyed || (armed && !unit_to_function);
+    popup.armed = popup.keyed || accepting || (armed && !unit_to_function);
     if list.is_empty() || popup.dismissed {
         // Nothing drawn: a press where the rows were is not on one, and a stale accept must
         // never carry over to a later repaint with a different list.
@@ -1136,6 +1140,28 @@ mod tests {
         e.key(Key::Enter);
         assert!(e.accepted && !e.leaked.contains(&Key::Enter));
         assert_eq!((e.text.as_str(), drawn.selected), (second.as_str(), 1));
+    }
+
+    /// (#34244 review) The list on `wi` is armed by itself, and Enter takes its first row also when `wi` became a
+    /// parameter's name since it was drawn, as a change in the Parameters window makes it. Fails when `armed` is worked
+    /// out again from the new names: the Enter was taken and nothing was completed. The next box typed to `wi` is a
+    /// complete name, so Enter submits it as typed.
+    #[test]
+    fn enter_takes_the_suggestion_drawn_before_its_word_became_a_name() {
+        let mut e = Editor::new("wi");
+        assert!(e.popup().is_some_and(|(rows, armed)| rows > 1 && armed), "{:?}", e.popup());
+        let first = stored(&e.ctx).unwrap().shown.first().unwrap().text.clone();
+        e.app.run("parameters.add", json!({"name": "wi", "expression": "3 mm"})).unwrap();
+        e.key(Key::Enter);
+        assert!(e.accepted && !e.leaked.contains(&Key::Enter), "{:?}", e.leaked);
+        assert_eq!(e.text, first);
+
+        let mut e = Editor::new("wi");
+        e.app.run("parameters.add", json!({"name": "wi", "expression": "3 mm"})).unwrap();
+        e.frames(2);
+        e.key(Key::Enter);
+        assert!(!e.accepted && e.leaked.contains(&Key::Enter), "drawn with the new name, the word is complete");
+        assert_eq!(e.text, "wi");
     }
 
     #[test]

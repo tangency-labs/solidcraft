@@ -897,6 +897,12 @@ pub fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> EditMenu {
     }
 }
 
+/// Whether a text field or a table has the keyboard, in the dialog's own window while that has it and else in
+/// the main one: the menu bar's Undo and Redo are its own then ([`menu_edit`]).
+pub fn widget_has_keyboard(app: &SolveApp, ctx: &egui::Context) -> bool {
+    crate::dialog_window::edit_menu(app, ctx).map_or_else(|| ctx.egui_wants_keyboard_input(), |menu| menu.paste_text)
+}
+
 /// An Edit menu item chosen with the mouse (the macOS menu bar's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuEdit {
@@ -919,16 +925,24 @@ pub fn menu_edit(app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInp
         let modifiers = egui::Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), shift, ..Default::default() };
         [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers })
     };
-    let widget = ctx.egui_wants_keyboard_input();
     // The window with the keyboard: a dialog in a window of its own has its fields there.
     let window = raw.viewports.iter().find(|(_, v)| v.focused == Some(true)).map_or(raw.viewport_id, |(id, _)| *id);
+    let own = window == crate::dialog_window::viewport();
+    let widget = if own { crate::dialog_window::field_has_keyboard(app) } else { ctx.egui_wants_keyboard_input() };
+    let mut press = |app: &mut SolveApp, key: egui::Key, shift: bool| {
+        if own {
+            crate::dialog_window::press_there(app, shortcut(key, shift));
+        } else {
+            raw.events.extend(shortcut(key, shift));
+        }
+    };
     match edit {
         MenuEdit::Cut => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestCut),
         MenuEdit::Copy => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestCopy),
         MenuEdit::Paste => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestPaste),
-        MenuEdit::Undo if widget => raw.events.extend(shortcut(egui::Key::Z, false)),
-        MenuEdit::Redo if widget => raw.events.extend(shortcut(egui::Key::Z, true)),
-        MenuEdit::SelectAll if widget => raw.events.extend(shortcut(egui::Key::A, false)),
+        MenuEdit::Undo if widget => press(app, egui::Key::Z, false),
+        MenuEdit::Redo if widget => press(app, egui::Key::Z, true),
+        MenuEdit::SelectAll if widget => press(app, egui::Key::A, false),
         MenuEdit::Undo => crate::toolbar::FileAction::Undo.run(app),
         MenuEdit::Redo => crate::toolbar::FileAction::Redo.run(app),
         MenuEdit::SelectAll => app.start("select.all"),

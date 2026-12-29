@@ -74,6 +74,9 @@ pub(crate) struct DialogWindow {
     /// What the Edit menu's items would do in the window while it has the system's keyboard focus
     /// ([`edit_menu`]): its fields are its own, and the main window's pass does not see them.
     edit: Option<crate::edit_clipboard::EditMenu>,
+    /// The keys of an Edit menu item meant for a field of the window ([`press_there`]): the window's next
+    /// pass reads them as pressed in it.
+    menu_keys: Vec<egui::Event>,
 }
 
 /// How long the system may take to open the window before the dialog docks back.
@@ -176,6 +179,7 @@ pub(crate) fn end_showing(window: &mut DialogWindow) {
     window.dock_later = false;
     window.click_held = false;
     window.edit = None;
+    window.menu_keys.clear();
     clear_keys(window);
 }
 
@@ -187,6 +191,18 @@ pub(crate) fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> Option<crate::ed
     let menu = app.dialog_window.edit.filter(|_| app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d)))?;
     let left = ctx.input(|i| i.raw.viewports.get(&viewport()).is_some_and(|window| window.focused == Some(false)));
     (!left).then_some(menu)
+}
+
+/// Whether a text field or a table of the dialog's own window had the keyboard when the window was last drawn.
+pub(crate) fn field_has_keyboard(app: &SolveApp) -> bool {
+    let shown = app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d));
+    shown && app.dialog_window.edit.is_some_and(|menu| menu.paste_text)
+}
+
+/// Presses `keys` in the dialog's own window: the menu bar's Undo and Redo while a field there has the keyboard
+/// ([`crate::edit_clipboard::menu_edit`]). The main window's input does not reach that field (#34244 review).
+pub(crate) fn press_there(app: &mut SolveApp, keys: impl IntoIterator<Item = egui::Event>) {
+    app.dialog_window.menu_keys.extend(keys);
 }
 
 /// Whether a key pressed in the window still waits for the app.
@@ -587,6 +603,10 @@ pub(crate) fn show<R: Default>(
         // A window drawn inside the main one shares its frame; a native one begins its own.
         let _blur = (class != egui::ViewportClass::EmbeddedWindow).then(|| blur.begin(ui.ctx()));
         let ctx = ui.ctx().clone();
+        let chosen = std::mem::take(&mut window.menu_keys);
+        if !chosen.is_empty() {
+            ctx.input_mut(|i| i.events.extend(chosen));
+        }
         // While something else holds the app's input (Keyboard Shortcuts waiting for the key to
         // bind, a modal card), an Enter or Escape pressed here is not the dialog's: neither the
         // form, its footer nor the reading below sees it (#34244 review).
@@ -1543,6 +1563,52 @@ mod tests {
         let docked = h.app.dialog.as_ref().map(|d| d.opened).expect("the dialog");
         flip(&mut h.app.dialog_window, docked);
         assert!(!offered(&h).cut, "a docked card's fields are the main window's");
+    }
+
+    /// (#34244 review) The menu bar's Undo and Redo change the text of the field with the keyboard in the
+    /// dialog's window, and the design stays as it is; with no field there they are the design's. Fails when they
+    /// go by the main window's own fields alone: the design was undone, and the text stayed.
+    #[test]
+    fn the_edit_menus_undo_reaches_the_field_of_the_dialogs_window() {
+        use crate::edit_clipboard::{MenuEdit, menu_edit};
+        let mut h = box_dialog_out();
+        h.app.run("solid.box", serde_json::json!({"length": 5, "width": 5, "height": 5})).expect("a box to undo");
+        let depth = h.app.session.undo.len();
+        let ctx = host();
+        let field = egui::Id::unique("a field of the window");
+        let mut text = "12 mm".to_owned();
+        let mut frame = |h: &mut crate::scenario::Harness, events: &[egui::Event]| {
+            let info = egui::ViewportInfo { focused: Some(true), ..Default::default() };
+            let draw = |ctx: &egui::Context| {
+                egui::Area::new(egui::Id::unique("card")).show(ctx, |ui| ui.add(egui::TextEdit::singleline(&mut text).id(field)));
+                ((), None)
+            };
+            in_window_with(&ctx, (events, info), |_| {}, &Chords::default(), &mut h.app.dialog_window, draw);
+            text.clone()
+        };
+        let choose = |h: &mut crate::scenario::Harness, edit| {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.insert(viewport(), egui::ViewportInfo { focused: Some(true), ..Default::default() });
+            menu_edit(&mut h.app, &host(), &mut raw, edit);
+            assert!(raw.events.is_empty(), "nothing is pressed in the main window: {:?}", raw.events);
+        };
+        frame(&mut h, &[]);
+        focus_field(&mut h.app.dialog_window, field, 5);
+        for _ in 0..2 {
+            frame(&mut h, &[]);
+        }
+        assert_eq!(frame(&mut h, &[egui::Event::Text("7".into())]), "7", "typed over the selected value");
+        choose(&mut h, MenuEdit::Undo);
+        assert_eq!(frame(&mut h, &[]), "12 mm", "the field's text is undone");
+        assert_eq!(frame(&mut h, &[]), "12 mm", "once");
+        choose(&mut h, MenuEdit::Redo);
+        assert_eq!(frame(&mut h, &[]), "7");
+        assert_eq!((h.app.session.undo.len(), h.app.dialog_window.keys_out.len()), (depth, 0), "the design is left alone");
+
+        h.app.dialog_window.edit = Some(crate::edit_clipboard::EditMenu::default());
+        choose(&mut h, MenuEdit::Undo);
+        assert_eq!(h.app.session.undo.len(), depth - 1, "with no field, the design's Undo");
+        assert!(h.app.dialog_window.menu_keys.is_empty());
     }
 
     /// (#34244 review) A field of the dialog's window asks for the names it completes from as one of the

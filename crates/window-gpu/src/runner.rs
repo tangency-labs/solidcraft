@@ -366,6 +366,30 @@ impl Viewport {
         waiting::set_waiting(ctx, self.ids.this, Waiting::default());
     }
 
+    /// What waits for the window's next pass: input that has arrived, a click held back, and a Cut or a Paste
+    /// asked of the window, which becomes an event of it only after its next paint (#34244 review).
+    fn arrived(&self) -> Waiting {
+        let edits = self.actions.iter().any(|a| matches!(a, egui_winit::ActionRequested::Cut | egui_winit::ActionRequested::Paste));
+        let events = self.state.as_ref().map_or(&[][..], |state| &state.egui_input().events);
+        Waiting { typing: edits, ..Default::default() }.or(Waiting::of(events)).or(Waiting::of(&self.held))
+    }
+
+    /// Says what waits for a child window's next pass ([`Self::arrived`]). The main window reads its own input.
+    fn say_waiting(&self, ctx: &egui::Context) {
+        if self.ids.this != ViewportId::ROOT {
+            waiting::set_waiting(ctx, self.ids.this, self.arrived());
+        }
+    }
+
+    /// Runs `commands` on the window, if it is open. A Cut or a Paste among them waits from now on.
+    fn run_commands(&mut self, ctx: &egui::Context, commands: Vec<ViewportCommand>) {
+        let Some(window) = self.window.clone() else { return };
+        egui_winit::process_viewport_commands(ctx, &mut self.info, commands, &window, &mut self.actions);
+        if !self.actions.is_empty() {
+            self.say_waiting(ctx);
+        }
+    }
+
     /// A window that closes before its next paint passes the texture changes waiting for it to
     /// `other`: all windows share their textures, and egui sends each change only once. They are
     /// older than what `other` waits to paint, so they go first.
@@ -649,8 +673,8 @@ impl Shared {
         if id != ViewportId::ROOT {
             let holds = hold_click_after_typing(&mut viewport.held, &mut input.events);
             close_after_held(holds, &mut viewport.close_later, &mut viewport.info.events);
-            // This pass reads the rest: only what is held still waits.
-            waiting::set_waiting(&self.ctx, id, Waiting::of(&viewport.held));
+            // This pass reads the rest: only what is held, or asked of the window and no event yet, still waits.
+            viewport.say_waiting(&self.ctx);
             if holds {
                 self.ctx.request_repaint_of(id);
             }
@@ -722,9 +746,8 @@ impl Shared {
                     state.egui_input_mut().events.extend(event);
                 }
                 // A paste or a cut waits for the window's next pass as typing does.
-                if asked && child {
-                    let arrived = Waiting::of(&state.egui_input().events).or(Waiting::of(&viewport.held));
-                    waiting::set_waiting(&self.ctx, id, arrived);
+                if asked {
+                    viewport.say_waiting(&self.ctx);
                 }
             }
             // Each paint configures a refused surface again: painted until one is taken.
@@ -753,9 +776,7 @@ impl Shared {
             let class = shown_class(id, class, viewport_ui_cb.is_some());
             let viewport = self.viewport_for(ids, class, builder, viewport_ui_cb);
             let now = commands_now(viewport.window.is_some(), commands, &mut viewport.deferred_commands);
-            if let Some(window) = &viewport.window {
-                egui_winit::process_viewport_commands(&ctx, &mut viewport.info, now, window, &mut viewport.actions);
-            }
+            viewport.run_commands(&ctx, now);
             if repaint_delay < std::time::Duration::MAX {
                 viewport.ask_repaint_throttled(Instant::now() + repaint_delay);
             }
@@ -808,9 +829,7 @@ impl Shared {
                     }
                 }
                 let now = commands_now(viewport.window.is_some(), commands, &mut viewport.deferred_commands);
-                if let Some(window) = &viewport.window {
-                    egui_winit::process_viewport_commands(&self.ctx, &mut viewport.info, now, window, &mut viewport.actions);
-                }
+                viewport.run_commands(&self.ctx, now);
                 viewport
             }
         }
@@ -1101,9 +1120,10 @@ impl Runner<'_> {
         for (id, commands) in output.viewport_commands {
             let ctx = shared.ctx.clone();
             if let Some(viewport) = shared.viewports.get_mut(&id) {
-                match &viewport.window {
-                    Some(window) => egui_winit::process_viewport_commands(&ctx, &mut viewport.info, commands, window, &mut viewport.actions),
-                    None => viewport.deferred_commands.extend(commands),
+                if viewport.window.is_some() {
+                    viewport.run_commands(&ctx, commands);
+                } else {
+                    viewport.deferred_commands.extend(commands);
                 }
             }
         }
@@ -1219,10 +1239,8 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
                     }
                     Ak::ActionRequested(request) => {
                         state.on_accesskit_action_request(request);
-                        if id != ViewportId::ROOT {
-                            let arrived = Waiting::of(&state.egui_input().events).or(Waiting::of(&viewport.held));
-                            waiting::set_waiting(state.egui_ctx(), id, arrived);
-                        }
+                        let ctx = state.egui_ctx().clone();
+                        viewport.say_waiting(&ctx);
                         viewport.ask_repaint(Instant::now());
                     }
                     Ak::AccessibilityDeactivated => state.egui_ctx().disable_accesskit(),
@@ -1269,10 +1287,7 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
         }
         if let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut()) {
             let repaint = state.on_window_event(&window, &event).repaint;
-            if id != ViewportId::ROOT {
-                let arrived = Waiting::of(&state.egui_input().events).or(Waiting::of(&viewport.held));
-                waiting::set_waiting(ctx, id, arrived);
-            }
+            viewport.say_waiting(ctx);
             // The app may answer for the main window's events (pointer motion that changes nothing).
             let asked = match self.app.as_mut() {
                 Some(app) if id == ViewportId::ROOT => app.repaint_on_window_event(&event).unwrap_or(repaint),
@@ -1782,6 +1797,50 @@ mod tests {
         pop_out.drop_input(&ctx);
         assert!(pop_out.held.is_empty());
         assert_eq!(super::waiting::waiting(&ctx, id), super::Waiting::default());
+    }
+
+    /// (#34244 review) A Paste or a Cut asked of a child window (the Edit menu's) waits from the moment it is
+    /// asked for, not only once the window has painted and it is an event: a value shown before it is out of date.
+    /// A Copy and a screenshot change nothing there, and the main window reads its own input. Fails when only
+    /// events and what is held count.
+    #[test]
+    fn a_paste_asked_of_a_pop_out_waits_at_once() {
+        use egui::{ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair};
+        use egui_winit::ActionRequested;
+        let (ctx, id) = (egui::Context::default(), ViewportId::from_hash_of("pop-out view"));
+        let open = |this| {
+            super::Viewport::new(ViewportIdPair { this, parent: ViewportId::ROOT }, ViewportClass::Immediate, ViewportBuilder::default(), None)
+        };
+        let typing = super::Waiting { typing: true, ..Default::default() };
+        for (action, waits) in [
+            (ActionRequested::Paste, typing),
+            (ActionRequested::Cut, typing),
+            (ActionRequested::Copy, super::Waiting::default()),
+            (ActionRequested::Screenshot(egui::ScreenshotCallback::new(|_| {})), super::Waiting::default()),
+        ] {
+            let mut pop_out = open(id);
+            pop_out.actions.push(action);
+            pop_out.say_waiting(&ctx);
+            assert_eq!(super::waiting::waiting(&ctx, id), waits);
+        }
+        let mut pop_out = open(id);
+        pop_out.actions.push(ActionRequested::Paste);
+        pop_out.held.push(egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        pop_out.say_waiting(&ctx);
+        assert_eq!(super::waiting::waiting(&ctx, id), super::Waiting { click: true, ..typing }, "beside a click held back");
+        pop_out.actions.clear();
+        pop_out.held.clear();
+        pop_out.say_waiting(&ctx);
+        assert_eq!(super::waiting::waiting(&ctx, id), super::Waiting::default(), "and no longer once it is read");
+        let mut root = open(ViewportId::ROOT);
+        root.actions.push(ActionRequested::Paste);
+        root.say_waiting(&ctx);
+        assert_eq!(super::waiting::waiting(&ctx, ViewportId::ROOT), super::Waiting::default());
     }
 
     /// #25444: exercise the runner callback, not just the input constructor. Before #24651's
