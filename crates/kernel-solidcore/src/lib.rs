@@ -204,6 +204,8 @@ mod offset_curve_tests;
 pub mod ops;
 #[cfg(test)]
 mod outline_tests;
+#[cfg_attr(not(test), expect(dead_code, reason = "for the record read from a neutral model"))]
+mod own_order;
 mod par;
 mod pull_side;
 #[cfg(test)]
