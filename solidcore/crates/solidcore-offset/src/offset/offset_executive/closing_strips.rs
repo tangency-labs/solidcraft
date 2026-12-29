@@ -1526,7 +1526,8 @@ pub(super) mod tests {
     #[test]
     fn feet_that_step_to_and_fro_are_no_corner() {
         use super::{corner, Side};
-        use crate::math::{Extent2d, Point2};
+        use crate::geom::extent2d::Extent2d;
+        use crate::math::Point2;
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::math::CPoint;
         use crate::surface::surface::Surface;
