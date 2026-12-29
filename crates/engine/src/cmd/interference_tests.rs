@@ -429,7 +429,15 @@ fn cached_impossible_overlap_matches_uncached_and_reuses_body_mass() {
 
     let masses: Vec<super::MassSlot> = (0..3).map(|_| OnceLock::new()).collect();
     let bounds = |min: [f64; 3], max: [f64; 3]| Aabb3 { min: Vec3::new(min[0], min[1], min[2]), max: Vec3::new(max[0], max[1], max[2]) };
-    let meas = |volume: f64, bbox: Aabb3| MassMeasure { volume, area: 100.0, centroid: bbox.center(), bbox, measured_by: "smlib", notes: Vec::new() };
+    let meas = |volume: f64, bbox: Aabb3| MassMeasure {
+        volume,
+        area: 100.0,
+        centroid: bbox.center(),
+        bbox,
+        inertia: None,
+        measured_by: "smlib",
+        notes: Vec::new(),
+    };
 
     // Valid overlap of Plate (0) and PinA (1): 6 x 6 x 5 = 180 mm³ inside [10..16, 10..16, 5..10].
     let valid_a = meas(180.0, bounds([10.0, 10.0, 5.0], [16.0, 16.0, 10.0]));
@@ -468,6 +476,7 @@ fn unchecked_overlap_sanity_accepts_bounded_overlap_and_rejects_corrupted_result
         area,
         centroid: Vec3::new(centroid[0], centroid[1], centroid[2]),
         bbox,
+        inertia: None,
         measured_by: "smlib",
         notes: Vec::new(),
     };
@@ -547,6 +556,7 @@ fn result_only_check_refusal_falls_back_when_sane_and_stays_unchecked_otherwise(
         area: 1200.0,
         centroid: Vec3::new(85.0, 15.0, 15.0),
         bbox: Aabb3 { min: Vec3::new(80.0, 10.0, 10.0), max: Vec3::new(90.0, 20.0, 20.0) },
+        inertia: None,
         measured_by: "smlib",
         notes: Vec::new(),
     };
@@ -747,6 +757,7 @@ fn a_misread_order_falls_through_to_the_other_order() {
             area: 1.0,
             centroid: Vec3::new(5.0, 5.0, 5.0),
             bbox: Aabb3 { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(10.0, 10.0, 10.0) },
+            inertia: None,
             measured_by: "smlib",
             notes: Vec::new(),
         })
@@ -1451,7 +1462,8 @@ fn turned_bodies_keep_no_kernel_form_and_answer_the_same() {
     assert_eq!(world.bodies.len(), 6);
     let warm = world.bodies[0].name.clone();
     assert_eq!(holding_forms(&s), Vec::<String>::new(), "the bodies start without a kernel form");
-    world.bodies[0].body.exact_bounds().unwrap();
+    // (A measure of a placed copy keeps none, #26513; the check of the form does.)
+    world.bodies[0].body.native_form_check().unwrap();
     assert_eq!(holding_forms(&s), vec![warm.clone()]);
 
     let first = now(&mut s, &p);
@@ -2483,6 +2495,33 @@ fn motion_interference_lists_a_saved_intended_pair_apart() {
     let intended = r["intended"].as_array().unwrap();
     assert_eq!(intended.len(), 1, "{r}");
     assert_eq!(intended[0]["reason"], "pressed in", "{r}");
+}
+
+/// A study checked at fewer poses than its steps says so: a `clear` answer says nothing of the
+/// steps between them.
+#[test]
+fn motion_interference_says_when_it_does_not_check_every_step() {
+    let mut s = pressed_pin();
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Pin:1", "b": "Base:1", "reason": "pressed in"}));
+    // Every step has its pose: nothing to say.
+    let r = run(&mut s, "motion.interference", json!({"study": "Move"}));
+    assert!(r.get("note").is_none(), "{r}");
+
+    let r = run(&mut s, "motion.interference", json!({"study": "Move", "samples": 3}));
+    assert_eq!(r["clear"], true, "{r}");
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("4 steps") && n.contains("only 3 poses")), "{r}");
+
+    // The most poses a check takes is 1000: 999 steps have one each, 1000 steps do not.
+    for (steps, sampled) in [(999, false), (1000, true)] {
+        run(
+            &mut s,
+            "motion.study",
+            json!({"name": format!("Long{steps}"), "steps": steps, "keys": [{"joint": "Rail", "points": [[0, 0], [steps, 5]]}]}),
+        );
+        let r = run(&mut s, "motion.interference", json!({"study": format!("Long{steps}")}));
+        assert_eq!(r["samples"], 1000, "{r}");
+        assert_eq!(r.get("note").is_some(), sampled, "{r}");
+    }
 }
 
 /// #32248 review: a pair that a study's configuration brings in (a body suppressed in the base

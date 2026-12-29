@@ -66,9 +66,20 @@ impl SourceBudget {
 /// Parse once into the common owned file, under the explicitly named existing
 /// sketch-import admission. Strict read_dxf_file admission remains unchanged.
 pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfShape>> {
+    read_with_scale(parsed, input_bytes, None).map(|(file, _)| file)
+}
+
+/// Like [`read`], optionally overriding the file's `$INSUNITS` millimetre scale and returning the
+/// file's own detected millimetre scale alongside the parsed file.
+pub(super) fn read_with_scale(parsed: ParsedDxf, input_bytes: usize, unit_override_mm: Option<f64>) -> Result<(DxfFile<DxfShape>, f64)> {
     let p = parsed.pairs;
     let mut budget = SourceBudget::new(p.len(), input_bytes)?;
-    let k = units_scale(&p);
+    let detected = units_scale(&p);
+    let k = match unit_override_mm {
+        Some(v) if v.is_finite() && v > 0.0 && v <= 1e6 => v,
+        Some(_) => return Err(IoError::Invalid("DXF unit scale override must be a positive finite number".into())),
+        None => detected,
+    };
     let start = p.iter().position(|(c, v)| *c == 2 && v == "ENTITIES").ok_or_else(|| IoError::Invalid("no ENTITIES section".into()))?;
     let mut file = DxfFile::for_sketch_import()?;
     if let Some(bs) = p.iter().position(|(c, v)| *c == 2 && v == "BLOCKS") {
@@ -100,7 +111,7 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
         file.push_import_record(entity)?;
     }
     file.set_source_work(budget.work);
-    Ok(file)
+    Ok((file, detected))
 }
 
 /// The text records of `pairs`, an ENTITIES section that starts at its first pair, with `k`
@@ -113,7 +124,7 @@ pub(super) fn labels(pairs: &[(i32, String)], k: f64, input_bytes: usize) -> Res
     let mut out = Vec::new();
     for entity in &entities {
         let mut geometry = Vec::new();
-        project_records(&file, std::slice::from_ref(entity), 0, &mut geometry, &mut work, true)?;
+        project_records(&file, std::slice::from_ref(entity), None, 0, &mut geometry, &mut work, true)?;
         if let (Some(source), Some(text)) = (entity.source_text(), geometry.pop()) {
             out.push(DxfLabel { kind: source.kind(), layer: file.source_layer_name(entity.layer())?.to_string(), text });
         }
@@ -162,7 +173,16 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
     let mut result = Vec::new();
     result.try_reserve(entities.len()).map_err(|_| IoError::Invalid("DXF typed record allocation failed".into()))?;
     let mut iter = entities.into_iter().peekable();
+    // Whether the records before this one are an INSERT and its attributes.
+    let mut in_insert = false;
     while let Some(entity) = iter.next() {
+        // SEQEND closes the attributes of an INSERT, as it does a polyline's vertices: it is a mark,
+        // not an entity, so nothing is left out with it.
+        if in_insert && entity.kind == "SEQEND" {
+            in_insert = false;
+            continue;
+        }
+        in_insert = entity.kind == "INSERT" || (in_insert && entity.kind == "ATTRIB");
         let pt = |x: f64, y: f64| Vec2::new(x * k, y * k);
         let layer_name = entity.text(8).unwrap_or("0");
         budget.charge(layer_name.len(), 1)?;
@@ -304,13 +324,24 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         let text = text.trim();
                         budget.charge(text.len(), 1)?;
                         budget.copied(text.len())?;
-                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: text_angle_deg(&entity), text: paragraph_text(text)? }
+                        DxfShape::Text {
+                            at: pt(x, y),
+                            height: height * k,
+                            angle_deg: text_angle_deg(&entity),
+                            text: sketch_text(text, entity.kind == "TEXT")?,
+                        }
                     }
                     _ => omitted(&entity.kind)?,
                 },
                 _ => omitted(&entity.kind)?,
             }
         };
+        // Group 60 of 1 hides an entity (DXF reference, common group codes): AutoCAD keeps the
+        // unused visibility states of a dynamic block so. It is no part of the drawing, and not left
+        // out of it either. A polyline has read its vertices by now.
+        if !paper && entity.get(60) == Some(1.0) {
+            continue;
+        }
         // Retain only actual source text; missing or paper-space geometry is
         // still counted by its omitted record without keeping unrelated fields.
         let source = if !paper && matches!(geometry, DxfShape::Text { .. }) {
@@ -353,30 +384,52 @@ impl DxfFile<DxfShape> {
     /// Project the actual imported source records for the sketch consumer.
     /// Block expansion and metadata interpretation happen here, once per call.
     pub fn sketch_geometry(&self) -> Result<Vec<Geom2>> {
-        project(self, true)
+        project(self, None, true)
     }
 
     /// As [`Self::sketch_geometry`], but a SPLINE past the sketch's point cap is thinned to the cap
     /// as it was before #10875 (never split): for a drawing whose split splines would not fit the
     /// sketch's size limit.
     pub fn sketch_geometry_thinned(&self) -> Result<Vec<Geom2>> {
-        project(self, false)
+        project(self, None, false)
+    }
+
+    /// Like [`sketch_geometry`](Self::sketch_geometry), keeping only top-level entities on the
+    /// listed DXF layers when `allowed` is `Some`.
+    pub fn sketch_geometry_for_layers(&self, allowed: Option<&[String]>) -> Result<Vec<Geom2>> {
+        project(self, allowed, true)
+    }
+
+    /// Top-level non-omitted entity counts per DXF layer name, sorted by name.
+    pub fn source_layer_counts(&self) -> Vec<(String, usize)> {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for entity in self.entities() {
+            if matches!(entity.geometry(), DxfShape::SourceOmitted { .. }) {
+                continue;
+            }
+            if let Ok(name) = self.source_layer_name(entity.layer()) {
+                *counts.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
     }
 }
 
-pub(super) fn project(file: &DxfFile<DxfShape>, split_long: bool) -> Result<Vec<Geom2>> {
+pub(super) fn project(file: &DxfFile<DxfShape>, allowed: Option<&[String]>, split_long: bool) -> Result<Vec<Geom2>> {
     if !file.is_sketch_import() {
         return Err(IoError::Invalid("sketch source projection requires SketchImport admission".into()));
     }
+    let allowed_set: Option<std::collections::HashSet<&str>> = allowed.map(|list| list.iter().map(String::as_str).collect());
     let mut out = Vec::new();
     let mut work = file.source_work();
-    project_records(file, file.entities(), 0, &mut out, &mut work, split_long)?;
+    project_records(file, file.entities(), allowed_set.as_ref(), 0, &mut out, &mut work, split_long)?;
     Ok(out)
 }
 
 fn project_records(
     file: &DxfFile<DxfShape>,
     records: &[DxfFileEntity<DxfShape>],
+    allowed: Option<&std::collections::HashSet<&str>>,
     depth: usize,
     out: &mut Vec<Geom2>,
     work: &mut usize,
@@ -384,6 +437,12 @@ fn project_records(
 ) -> Result<()> {
     for entity in records {
         visit(work, 1)?;
+        if depth == 0
+            && let Some(layers) = allowed
+            && !file.source_layer_name(entity.layer()).is_ok_and(|name| layers.contains(name))
+        {
+            continue;
+        }
         match entity.geometry() {
             DxfShape::SourceOmitted { .. } => {}
             DxfShape::Insert { block, at, scale, angle_deg, columns, rows, column_spacing, row_spacing } => {
@@ -392,7 +451,7 @@ fn project_records(
                     continue;
                 }
                 let mut inner = Vec::new();
-                project_records(file, block.entities(), depth + 1, &mut inner, work, split_long)?;
+                project_records(file, block.entities(), None, depth + 1, &mut inner, work, split_long)?;
                 if inner.is_empty() {
                     continue;
                 }
@@ -641,18 +700,34 @@ fn legacy_text(text: &str, mtext: bool, work: &mut usize) -> Result<String> {
     if mtext && let Some(decoded) = super::text_value::mtext_or_raw(text) {
         return Ok(decoded);
     }
-    paragraph_text(text)
+    sketch_text(text, !mtext)
 }
-fn paragraph_text(text: &str) -> Result<String> {
-    let mut copied = String::new();
-    copied.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF sketch text allocation failed".into()))?;
-    for (index, part) in text.split("\\P").enumerate() {
-        if index > 0 {
-            copied.push('\n');
+
+// Sketch TEXT preserves other formatting codes. Consume a literal percent escape in full so its
+// tail cannot start %%c. A malformed MTEXT keeps its previous paragraph-only fallback.
+fn sketch_text(text: &str, diameter_codes: bool) -> Result<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF sketch text allocation failed".into()))?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix(r"\P") {
+            out.push('\n');
+            rest = tail;
+        } else if diameter_codes && let Some(tail) = rest.strip_prefix("%%%") {
+            out.push_str("%%%");
+            rest = tail;
+        } else if diameter_codes
+            && let Some(tail) = rest.strip_prefix("%%c").or_else(|| rest.strip_prefix("%%C")).or_else(|| rest.strip_prefix(r"\U+2300"))
+        {
+            out.push('⌀');
+            rest = tail;
+        } else {
+            let mut chars = rest.chars();
+            out.extend(chars.next());
+            rest = chars.as_str();
         }
-        copied.push_str(part);
     }
-    Ok(copied)
+    Ok(out)
 }
 
 #[cfg(test)]

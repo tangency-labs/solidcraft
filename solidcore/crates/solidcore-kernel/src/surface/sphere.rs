@@ -256,10 +256,43 @@ pub struct Sphere {
     /// Not upstream (solidcraft#37283): whether [`Sphere::step_inversion`] takes every point's
     /// latitude from its distance to the axis ([`Sphere::set_latitude_from_axis`]).
     pub(crate) latitude_from_axis: bool,
+    /// Not upstream (solidcraft#35230): whether the sphere of one face may be grown over
+    /// another up to a pole ([`Sphere::set_poles_in`]).
+    pub(crate) poles_in: bool,
 }
 
-/// The derived form, with `latitude_from_axis` only where it is set: it says how an operation
-/// reads the sphere, not which sphere it is.
+/// A turn of a whole ball about its centre ([`Sphere::turn_about_centre`]), not upstream
+/// (solidcraft#32271). Its axes are given in thirtieths along the ball's own, so a part turned
+/// with its tools is turned alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BallTurn {
+    /// The poles go to (-2, -1, 2) / 3 and its opposite.
+    First,
+    /// The poles go to (11, 2, 10) / 15 and its opposite.
+    Second,
+}
+
+impl BallTurn {
+    /// The turns, in the order to try them.
+    pub const ALL: [Self; 2] = [Self::First, Self::Second];
+
+    /// The turned x and y axes, each with its parts along the ball's own x, y and z axes.
+    const fn axes(self) -> [[f64; 3]; 2] {
+        match self {
+            Self::First => [
+                [-10.0 / 30.0, 28.0 / 30.0, 4.0 / 30.0],
+                [-20.0 / 30.0, -4.0 / 30.0, -22.0 / 30.0],
+            ],
+            Self::Second => [
+                [4.0 / 30.0, 28.0 / 30.0, -10.0 / 30.0],
+                [-20.0 / 30.0, 10.0 / 30.0, 20.0 / 30.0],
+            ],
+        }
+    }
+}
+
+/// The derived form, with `latitude_from_axis` and `poles_in` only where they are set: they say
+/// how an operation reads the sphere, not which sphere it is.
 impl std::fmt::Debug for Sphere {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Sphere");
@@ -268,6 +301,9 @@ impl std::fmt::Debug for Sphere {
             .field("inside_out", &self.inside_out);
         if self.latitude_from_axis {
             s.field("latitude_from_axis", &true);
+        }
+        if self.poles_in {
+            s.field("poles_in", &true);
         }
         s.finish()
     }
@@ -318,6 +354,7 @@ impl Sphere {
             radius: UNDEF_DOUBLE,
             inside_out: false,
             latitude_from_axis: false,
+            poles_in: false,
         }
     }
 
@@ -384,6 +421,7 @@ impl Sphere {
             radius,
             inside_out: opts.inside_out,
             latitude_from_axis: false,
+            poles_in: false,
         })
     }
 
@@ -590,6 +628,7 @@ impl Sphere {
             radius,
             inside_out: read.inside_out,
             latitude_from_axis: false,
+            poles_in: false,
         };
         sphere.rebuild_polar_converter(k)?;
         sphere.sync_domain_with_converters();
@@ -627,6 +666,27 @@ impl Sphere {
         self.latitude_from_axis = on;
     }
 
+    /// Not upstream (solidcraft#35230): with `on`, a face on this sphere is merged with another
+    /// where only the margin of the growth passes a pole: the margin is cut back to it. Some ball
+    /// parts join only with the pole on the merged face and some only without it: the operation
+    /// that tries the first sets this on its own copies of the operands and takes it off the
+    /// result.
+    pub const fn set_poles_in(&mut self, on: bool) {
+        self.poles_in = on;
+    }
+
+    /// Not upstream (solidcraft#32271): the rigid motion that turns the sphere about its centre by
+    /// `turn`. It maps the sphere onto itself, with its poles and its seam elsewhere.
+    #[must_use]
+    pub fn turn_about_centre(&self, turn: BallTurn) -> Axis2Placement {
+        let frame = self.base.position;
+        let (centre, x, y) = frame.canonical();
+        let z = x.cross(y);
+        let along = |[a, b, c]: [f64; 3]| x * a + y * b + z * c;
+        let [nx, ny] = turn.axes().map(along);
+        Axis2Placement::from_to(&frame, &Axis2Placement::new(centre, nx, ny))
+    }
+
     /// The `SmSurfOfRevolution` base object.
     #[must_use]
     pub const fn base(&self) -> &SurfOfRevolution {
@@ -642,6 +702,31 @@ impl Sphere {
     #[must_use]
     pub const fn radius(&self) -> f64 {
         self.radius
+    }
+
+    /// Not upstream: where the line through `origin` along unit `direction` crosses this sphere,
+    /// in closed form, as distances along it, nearest first, on the whole sphere whatever its
+    /// domain: `Some(vec![])` when the line passes farther than `reach` from it, `Some([s, t])`
+    /// when it crosses it at two clearly apart points. `None` (decide by a solve) for a line that
+    /// passes within `reach` of tangency, and anything not finite. As
+    /// [`Cone::line_crossings`](crate::surface::cone::Cone::line_crossings) for a cylinder.
+    #[must_use]
+    pub fn line_crossings(&self, origin: Point3, direction: Vec3, reach: f64) -> Option<Vec<f64>> {
+        let r = self.radius.abs();
+        let centre = self.base.position().origin() - origin;
+        let at = centre.dot(direction);
+        let nearest = (centre - direction * at).length();
+        if !(nearest.is_finite() && r.is_finite() && at.is_finite()) {
+            return None;
+        }
+        if nearest > r + reach {
+            return Some(Vec::new());
+        }
+        if nearest > r - reach {
+            return None;
+        }
+        let half = det::sqrt(r * r - nearest * nearest);
+        Some(vec![at - half, at + half])
     }
 
     /// Whether the generator runs from the +90 pole to the -90 pole (`GetInsideOut`).
@@ -3569,13 +3654,17 @@ impl crate::geom::content::Content for Sphere {
             radius,
             inside_out,
             latitude_from_axis,
+            poles_in,
         } = self;
         d.tag(0x5F);
         base.content(d)?;
         d.f64(*radius);
         d.bool(*inside_out);
-        // only where it is set, so that every other sphere keeps the digest it had
-        if *latitude_from_axis {
+        // only where they are set, so that every other sphere keeps the digest it had
+        if *latitude_from_axis || *poles_in {
+            d.bool(*latitude_from_axis);
+        }
+        if *poles_in {
             d.bool(true);
         }
         Some(())
@@ -3768,6 +3857,27 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Each turn keeps the centre and every length, so the ball stays where it is, and takes the
+    /// pole of a ball in the axes of the world to the point its description names.
+    #[test]
+    fn a_turn_about_the_centre_moves_only_the_poles() {
+        let k = Kernel::default();
+        let s = canonical(&k, 2.0);
+        let c = frame().origin();
+        for (turn, pole) in BallTurn::ALL.into_iter().zip([
+            Vec3::new(-2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0),
+            Vec3::new(11.0 / 15.0, 2.0 / 15.0, 10.0 / 15.0),
+        ]) {
+            let m = s.turn_about_centre(turn);
+            assert!((m.transform_point(c) - c).length() < 1e-15);
+            let to = |v: Vec3| (m.transform_point(c + v * 2.0) - c) / 2.0;
+            assert!((to(Vec3::Z) - pole).length() < 1e-15, "{:?}", to(Vec3::Z));
+            let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(to);
+            assert!((x.cross(y) - z).length() < 1e-15 && x.dot(y).abs() < 1e-15);
+            assert!((x.length() - 1.0).abs() < 1e-15 && (y.length() - 1.0).abs() < 1e-15);
+        }
     }
 
     #[test]

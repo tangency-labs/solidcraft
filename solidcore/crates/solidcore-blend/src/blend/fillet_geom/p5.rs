@@ -53,6 +53,11 @@
 //!   without edge uses trims too. Where the snap moves a rail end, the geometry's end
 //!   curves at that vertex follow it (`end_curves_follow_rail_end`); upstream's end curves
 //!   stay where the vertex is.
+//! - **A rail that passes an end twice (not upstream, solidcraft#41697).** Along the edge of
+//!   a face that closes on itself a rail built on past both ends of its edge runs round
+//!   again, and at a sharp closing corner it passes that corner twice. `TrimRailCurves` takes
+//!   the nearest place, which rounding decides; the rail's ends are the pair whose section
+//!   runs beside the edge (`rail_ends_on_one_pass`).
 //! - **Exact rail lines (not upstream, solidcraft#10850).** The rail's UV line on the
 //!   fillet surface that `TrimRailCurves` and `TrimCliffRails` make ends exactly on its
 //!   interval (`iso_v_line`), and after its trim with the rail its ends are put back on the
@@ -158,6 +163,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::solution_array::{SolutionArray, SolutionObject};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -188,10 +194,16 @@ const OP_INT_FILLET: &str = "blend::fillet_geom::p5::FilletBrep::calc_fillet_int
 const OP_CROSS: &str = "blend::fillet_geom::p5::FilletBrep::calc_cross_section";
 const OP_SIDE: &str = "blend::fillet_geom::p5::FilletBrep::calc_fillet_int_side_face";
 
-/// The parameters inside a cross section's interval at which its UV line on the other round of
-/// a pair is evaluated against the section ([`FilletBrep::section_trim_on_other_round`]): its
-/// interval in this many equal steps.
-const SLIP_SAMPLES: u32 = 16;
+/// The bounds, in the round's tolerance, a cross section's trim on the other round of a pair is
+/// proved within, the narrowest first ([`FilletBrep::section_trim_on_other_round`]): doubled up
+/// to the tolerance its ends are dropped with. The first [`SECTION_STATED`] are within the
+/// tolerance the edge's record states; a trim proved only within a later one may stand farther
+/// from its edge than the edge states, up to 50 times the round's tolerance.
+const SECTION_BOUNDS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 50.0];
+
+/// How many of [`SECTION_BOUNDS`] are within what the record of an edge states, twice its
+/// tolerance (`record_check` in solidcore-ops, which this crate cannot name).
+const SECTION_STATED: usize = 2;
 
 /// `SER(SM_ERR)` at a step that fails through the kernel's fault: a
 /// [`BlendFailure::Defect`] whose reason `why` (one of the named `const`s at the end of the
@@ -682,6 +694,28 @@ fn rail_solve_options(curve: &Curve) -> GlobalPointSolveOptions<'static, CurveOb
         analytic_handle: Some(CurveObjectHandle { id: 1, ivl }),
         ..GlobalPointSolveOptions::default()
     }
+}
+
+/// The places [`all_places_near`] finds.
+type PlacesNear = SolutionArray<CurveObjectHandle>;
+
+/// Every place on `rail`, within `ivl`, that is locally nearest to `point`.
+fn all_places_near(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: &Extent1d,
+    point: Point3,
+    app_tol: f64,
+) -> Result<PlacesNear> {
+    rail.global_point_solve(
+        k,
+        ivl,
+        SolverOperation::Minimize,
+        point,
+        app_tol,
+        SolutionRequested::All,
+        &rail_solve_options(rail),
+    )
 }
 
 /// Ignores a status upstream does not check, but never an [`SolidError::Unported`].
@@ -2020,21 +2054,36 @@ impl FilletBrep {
     /// only where their sections are built alike: beside a round kept as its definition (its
     /// section an arc in one rational span), a round built exactly (an arc in two) puts the
     /// line's points up to 0.15 mm from the edge's at the same parameter, though both lie on the
-    /// same arc, and the face is cut where the trim runs (its mesh left the face out). So the
-    /// line is evaluated on the round at [`SLIP_SAMPLES`] parameters inside the edge's interval:
-    /// one farther than the drop's own tolerance (`50 tol`, as [`super::p4::create_uv_curve`]
-    /// drops the ends) from the edge's point shows the line slipping along the section, and the
-    /// trim is then the edge lifted onto the round at its own parameters ([`lifted_trim`], as for
-    /// a section running across a round, #23151), proved within `tol`, else within `50 tol`. A
-    /// line that does not slip at any of them is kept, as before, and so is one no lifted trim
-    /// is proved for (a point of the section with no foot on the round: never refused here).
-    /// Bounded: the samples and [`lifted_trim`]'s own bound.
+    /// same arc, and the face is cut where the trim runs (its mesh left the face out).
+    ///
+    /// So a trim is proved against the edge at the edge's own parameters, over the whole
+    /// interval: a record whose trim stands farther from its edge than the edge states is
+    /// refused when it is read. It states the intersection tolerance, `2 tol` (two rounds within
+    /// `tol` each of the one ball the corner turns stand up to that apart, so a section lifted
+    /// from the first can have no trim on the second within `tol`). Within that, the narrower
+    /// bound first, the trim is
+    /// - the line, where it is proved ([`proved_trim_gap`]), else
+    /// - the line run at the edge's pace ([`paced_trim`]): the face is still cut where the line
+    ///   runs, along a side of the round's domain when it does. An edge lifted freely onto the
+    ///   round wanders off that side by its distance from the round, and leaves a sliver.
+    ///
+    /// Elsewhere the trim may stand farther from the edge than the edge states. It is the edge
+    /// lifted onto the round ([`lifted_trim`], as for a section running across a round, #23151),
+    /// or one of those two again, at the first of [`SECTION_BOUNDS`] one is proved within: up to
+    /// 50 `tol`. As a last resort, where none is proved at any (a point of the section with no
+    /// foot on the round), it is the line with nothing proved about its distance: the rounds of
+    /// a roll-over that replaces the section later pass through here, so it is not refused. No
+    /// tolerance is raised for either, so whether the finished edge agrees with its trim is for
+    /// the check of the body's record to say.
+    /// Bounded: the bounds, each with the two trims' own.
     ///
     /// # Errors
     ///
-    /// Those of the evaluations, the drops, the fit and the enclosure.
+    /// Those of the evaluations, the drops, the fits and the enclosures.
     ///
     /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
+    /// [`paced_trim`]: crate::blend::blend_corner::proved_trim::paced_trim
+    /// [`proved_trim_gap`]: crate::blend::blend_corner::proved_trim::proved_trim_gap
     fn section_trim_on_other_round(
         &self,
         k: &Kernel,
@@ -2043,36 +2092,35 @@ impl FilletBrep {
         line: Curve,
         tol: f64,
     ) -> Result<Curve> {
-        use crate::blend::blend_corner::proved_trim::lifted_trim;
+        use crate::blend::blend_corner::proved_trim::{lifted_trim, paced_trim, proved_trim_gap};
         let section = self
             .brep()
             .edge(e)?
             .curve
             .clone()
             .ok_or_else(|| broken_link(OP_CROSS, SECTION_NO_CURVE))?;
-        let reach = 50.0 * tol;
         let ivl = section.natural_interval();
-        let mut slips = false;
-        for i in 1..SLIP_SAMPLES {
-            let t = ivl.min() + (ivl.max() - ivl.min()) * (f64::from(i) / f64::from(SLIP_SAMPLES));
-            let uv = line.evaluate_point(k, t)?;
-            let on_round = surface2.evaluate_point(k, Point2::new(uv.x, uv.y))?;
-            // (NaN compares false: a point that does not evaluate is not a slip shown)
-            if on_round.distance(section.evaluate_point(k, t)?) > reach {
-                slips = true;
-                break;
+        let on_line = |within: f64| -> Result<Option<Curve>> {
+            if proved_trim_gap(k, surface2, &line, &section, ivl, within)?.is_some() {
+                return Ok(Some(line.clone()));
+            }
+            paced_trim(k, surface2, &line, &section, within)
+        };
+        for times in SECTION_BOUNDS.into_iter().take(SECTION_STATED) {
+            if let Some(trim) = on_line(times * tol)? {
+                return Ok(trim);
             }
         }
-        if !slips {
-            return Ok(line);
-        }
-        for within in [tol, reach] {
-            if let Some(lifted) = lifted_trim(k, surface2, &section, within)? {
+        for (nth, times) in SECTION_BOUNDS.into_iter().enumerate() {
+            if let Some(lifted) = lifted_trim(k, surface2, &section, times * tol)? {
                 return Ok(lifted);
             }
+            if nth >= SECTION_STATED {
+                if let Some(trim) = on_line(times * tol)? {
+                    return Ok(trim);
+                }
+            }
         }
-        // a section whose points have no foot on the round (along a side of its domain) keeps
-        // the line, as before
         Ok(line)
     }
 
@@ -3812,6 +3860,13 @@ impl FilletBrep {
                 }
             }
 
+            // the other rail's side of the fillet surface
+            let far_v = if iso_v == uv_domain.min().y {
+                uv_domain.max().y
+            } else {
+                uv_domain.min().y
+            };
+
             // clean out existing primaryEdgeuse->UVTrimCurve; create the filletSurface
             // UV-Min/Max Line for this rail->PrimaryEdgeuse->UVTrimCurve, from
             // (trim_ivl.min(), v) to (trim_ivl.max(), v), exact (#10850)
@@ -3825,6 +3880,10 @@ impl FilletBrep {
             let mut param1 = trim_ivl.min();
             let mut param2 = trim_ivl.max();
             if pnt0.distance(pnt1) > app_tol {
+                // Not upstream (solidcraft#41697): the rail's two ends on the pass its edge runs
+                // along, where the ends found by their points alone lie on two passes
+                let mut one_pass: Option<[f64; 2]> = None;
+                let mut end_found: Option<PlacesNear> = None;
                 if v0_processed {
                     // drop V0->point to rail->Curve over sequence of ranges until we
                     // get a hit
@@ -3868,13 +3927,30 @@ impl FilletBrep {
                         return Err(rail_end_not_dropped(OP_TRIM, last_err));
                     }
 
+                    if v1_processed {
+                        let found = all_places_near(k, &rail_curve, &trim_ivl, pnt1, app_tol)?;
+                        one_pass = rail_ends_on_one_pass(
+                            k,
+                            &rail_curve,
+                            &trim_ivl,
+                            ([pnt0, pnt1], &found),
+                            t,
+                            || solver_edge_middle(k, resolve(sid, OP_TRIM)?, target),
+                            app_tol,
+                        )?;
+                        end_found = Some(found);
+                        if let Some([start, _]) = one_pass {
+                            t = start;
+                        }
+                    }
+
                     // clean up dT value from 3.000000001 to 3.0
                     t = clean_up_noise(t);
 
                     // fork 7d79866: no end span shorter than the zone tolerance
                     let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
                     let dropped = t;
-                    t = snap_rail_end_to_knot(
+                    t = snap_rail_end(
                         k,
                         &rail_curve,
                         rail_tol,
@@ -3882,6 +3958,8 @@ impl FilletBrep {
                         zone_tol,
                         true,
                         t,
+                        (&fillet_surface, far_v),
+                        app_tol,
                     )?;
 
                     // set Vertexuse0->UVPoint on filletSurface
@@ -3902,38 +3980,22 @@ impl FilletBrep {
                 // when V1 vertex is processed
                 if v1_processed {
                     // find 3DCurve points close to V1
-                    let opts = rail_solve_options(&rail_curve);
-                    let sols = rail_curve.global_point_solve(
-                        k,
-                        &trim_ivl,
-                        SolverOperation::Minimize,
-                        pnt1,
-                        app_tol,
-                        SolutionRequested::All,
-                        &opts,
-                    )?;
-                    let n = sols.len();
-                    let first = sols
-                        .get(0)
-                        .ok_or_else(|| defect(OP_TRIM, RAIL_END_NO_SOLUTION))?;
-                    param2 = first.start.parameters[0];
-                    if n > 1 {
-                        let mut best = first.start.solution_value;
-                        for s in sols.as_slice().iter().skip(1) {
-                            // Check only those beyond dParam1
-                            if s.start.parameters[0] > param1 && s.start.solution_value <= best {
-                                param2 = s.start.parameters[0];
-                                best = s.start.solution_value;
-                            }
-                        }
-                    }
+                    let sols = match end_found {
+                        Some(found) => found,
+                        None => all_places_near(k, &rail_curve, &trim_ivl, pnt1, app_tol)?,
+                    };
+                    param2 = match one_pass {
+                        Some([_, end]) => end,
+                        None => rail_end_beyond(&sols, param1)
+                            .ok_or_else(|| defect(OP_TRIM, RAIL_END_NO_SOLUTION))?,
+                    };
 
                     // fork 7d79866: no end span shorter than the zone tolerance
                     let mut from_start = Extent1d::default();
                     from_start.set_min_max(param1, trim_ivl.max())?;
                     let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
                     let solved = param2;
-                    param2 = snap_rail_end_to_knot(
+                    param2 = snap_rail_end(
                         k,
                         &rail_curve,
                         rail_tol,
@@ -3941,6 +4003,8 @@ impl FilletBrep {
                         zone_tol,
                         false,
                         param2,
+                        (&fillet_surface, far_v),
+                        app_tol,
                     )?;
 
                     // set Vertexuse1->UVPoint on filletSurface
@@ -4548,6 +4612,185 @@ fn user_surface(
         .surface
         .clone()
         .map(|s| crate::intersect::surface_intersector::p1::UserSurface(std::sync::Arc::new(s))))
+}
+
+/// The middle of the edge `solver` rounds, over its interval in `target`: `None` for a solver
+/// without an edge use, or an edge without a curve.
+///
+/// # Errors
+/// Those of the topology lookups and the evaluation.
+fn solver_edge_middle(k: &Kernel, solver: &FilletSolver, target: &Brep) -> Result<Option<Point3>> {
+    let Some(eu) = solver.edgeuses.iter().flatten().next() else {
+        return Ok(None);
+    };
+    let Some(e) = eu1::edge(target, *eu)? else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(target, e)? else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(target, e)?;
+    Ok(Some(curve.evaluate_point(k, ivl.evaluate(0.5))?))
+}
+
+/// `TrimRailCurves`' choice among the end vertex's solutions `sols` on a rail whose start is at
+/// `start`: the first, or the nearest of the later ones beyond `start` that is no farther than
+/// it. `None` where there is no solution.
+fn rail_end_beyond<O>(sols: &SolutionArray<O>, start: f64) -> Option<f64>
+where
+    O: SolutionObject,
+{
+    let (first, later) = sols.as_slice().split_first()?;
+    let mut end = first.start.parameters[0];
+    let mut best = first.start.solution_value;
+    for s in later {
+        // Check only those beyond dParam1
+        if s.start.parameters[0] > start && s.start.solution_value <= best {
+            end = s.start.parameters[0];
+            best = s.start.solution_value;
+        }
+    }
+    Some(end)
+}
+
+/// Not upstream (solidcraft#41697): the parameters on `rail` of its two ends (`ends`, start then
+/// end, and the end's places [`all_places_near`] it), where the end found by its point alone
+/// ([`rail_end_beyond`]) lies before the start found so (`start`).
+///
+/// A rail is built on past both ends of its edge, and along the edge of a face that closes on
+/// itself it runs round again. Where the face closes in a sharp corner the round ends at that
+/// corner, and its rail passes the end's point twice, a whole turn apart and equally near: which
+/// of the two a search by the point alone returns is its rounding's, so it changed with the
+/// part's place. The section the edge rounds is the one that runs beside the edge: the nearest
+/// point to the edge's middle (`middle`), over the whole rail, lies inside it. Two corners that
+/// truly cut the rail back past each other leave no such section, since the way round between
+/// them does not pass the edge.
+///
+/// `None` where the ends are in order as found, and where no pair of the ends' places holds the
+/// middle's nearest point: the caller goes on as it did.
+///
+/// # Errors
+/// Those of the point solves, the evaluations and `middle`.
+fn rail_ends_on_one_pass(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: &Extent1d,
+    (ends, ends_found): ([Point3; 2], &PlacesNear),
+    start: f64,
+    middle: impl FnOnce() -> Result<Option<Point3>>,
+    app_tol: f64,
+) -> Result<Option<[f64; 2]>> {
+    // the places of `solved` where the rail passes `p`
+    let places = |solved: &SolutionArray<_>, p: Point3| -> Result<Vec<f64>> {
+        let mut at = Vec::new();
+        for s in solved.as_slice() {
+            let t = s.start.parameters[0];
+            if rail.evaluate_point(k, t)?.distance(p) <= app_tol {
+                at.push(t);
+            }
+        }
+        Ok(at)
+    };
+    let [start_pnt, end_pnt] = ends;
+    // (written to go on only for an end before the start: a NaN keeps the ends as found)
+    if !rail_end_beyond(ends_found, start).is_some_and(|end| end < start) {
+        return Ok(None);
+    }
+    let to = places(ends_found, end_pnt)?;
+    let from = places(
+        &all_places_near(k, rail, ivl, start_pnt, app_tol)?,
+        start_pnt,
+    )?;
+    if from.len() < 2 && to.len() < 2 {
+        return Ok(None);
+    }
+    let Some(middle) = middle()? else {
+        return Ok(None);
+    };
+    let nearest = |over: &Extent1d| {
+        rail.drop_point(
+            k,
+            over,
+            middle,
+            None,
+            app_tol,
+            None,
+            SolverOperation::Minimize,
+        )
+    };
+    let beside = nearest(ivl)?;
+    if !beside.success {
+        return Ok(None);
+    }
+    let mut found: Option<[f64; 2]> = None;
+    for &a in &from {
+        for &b in to.iter().filter(|&&b| b > a) {
+            let over = Extent1d::from_min_max(a, b);
+            let foot = nearest(&over)?;
+            let at = rail.evaluate_point(k, foot.parameter)?;
+            let holds = foot.success
+                && foot.distance <= beside.distance + app_tol
+                && at.distance(start_pnt) > app_tol
+                && at.distance(end_pnt) > app_tol;
+            if holds && found.is_none_or(|[from, to]| b - a < to - from) {
+                found = Some([a, b]);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Not upstream (#32353): where a rail of the fillet surface `across.0` ends for a vertex found
+/// at `param`, the surface's section there running to the other rail at `v = across.1`:
+/// [`snap_rail_end_to_knot`]'s answer, unless the section would end more than the zone tolerance
+/// from its place on the other rail. A rail 2e-5 off the axis its section turns about, beside
+/// one 4000 off it, moves the other end 2e8 times as far as its own. Then:
+///
+/// - an end within its point's rounding (`EFF_ZERO * (1 + |point|)`) of the rail's own end is
+///   that end;
+/// - a knot is not taken: one within the zone tolerance along the short rail can be 11 degrees
+///   round the axis.
+///
+/// Where the other rail is itself no wider than the part resolves (two approximation tolerances
+/// `app_tol`, as [`crate::blend::fillet_exact::rail_below_resolution`] reads it), its ends are
+/// one place to the part, and the knot is taken.
+///
+/// # Errors
+///
+/// Those of the evaluations and of [`snap_rail_end_to_knot`].
+#[allow(clippy::too_many_arguments)]
+fn snap_rail_end(
+    k: &Kernel,
+    rail: &Curve,
+    rail_tol: f64,
+    trim_ivl: &Extent1d,
+    zone_tol: f64,
+    start: bool,
+    param: f64,
+    across: (&Surface, f64),
+    app_tol: f64,
+) -> Result<f64> {
+    let (surface, far_v) = across;
+    let far_move = |u: f64| -> Result<f64> {
+        let far = |u: f64| surface.evaluate_point(k, Point2::new(u, far_v));
+        Ok(far(param)?.distance(far(u)?))
+    };
+    let whole = rail.natural_interval();
+    let own_end = if start { whole.min() } else { whole.max() };
+    let end_pnt = rail.evaluate_point(k, own_end)?;
+    let gap = rail.evaluate_point(k, param)?.distance(end_pnt);
+    if gap <= EFF_ZERO * (1.0 + end_pnt.max_dimension()) && far_move(own_end)? > zone_tol {
+        return Ok(own_end);
+    }
+    let knot = snap_rail_end_to_knot(k, rail, rail_tol, trim_ivl, zone_tol, start, param)?;
+    // (written to refuse only a move past the tolerance: a NaN keeps the knot)
+    if knot != param && far_move(knot)? > zone_tol {
+        let width = far_move(whole.min())?.max(far_move(whole.max())?);
+        if width > 2.0 * app_tol {
+            return Ok(param);
+        }
+    }
+    Ok(knot)
 }
 
 /// `SmTol::GetZoneTol3d(pCurve)` for a curve held by an edge, or by an edge use (a UV
@@ -5730,6 +5973,52 @@ mod tests {
         assert_eq!(snap(&fast, false, third + 1e-9), second);
         assert_eq!(snap(&fast, true, first - 1e-9), second);
         assert!(snap(&fast, false, f64::NAN).is_nan());
+    }
+
+    /// #32353: a rail of radius 2e-5 beside one of radius 4000, on one surface of revolution (a
+    /// full turn, u from 0 to 1, a knot at each quarter), so the other rail's end moves 2e8 times
+    /// as far as this one's. An end found 4e-6 along the small rail past the half turn stays: the
+    /// knot there is within the zone tolerance 1e-5 along that rail, but 800 away along the
+    /// other. One found 1e-11 along it (2e-3) stays too, and 2e-14 (4e-6) takes the knot. An end
+    /// 1e-12 along it from the rail's own end, within the point's rounding, is that end.
+    /// Where the part resolves nothing as wide as the other rail, every knot is taken.
+    #[test]
+    fn a_rail_far_shorter_than_the_other_takes_a_knot_only_with_the_whole_section() {
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = kernel();
+        let (r, far_r) = (2e-5, 4000.0);
+        let mut line = Line::from_points(Point3::new(r, 0.0, 1.0), Point3::new(far_r, 0.0, 0.0), 3);
+        line.make_nurb().unwrap();
+        let surface = Surface::from(
+            SurfOfRevolution::create_canonical(&k, Curve::from(line), Point3::ZERO, Vec3::Z, false)
+                .unwrap(),
+        );
+        let uv = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let rail = surface
+            .create_iso_parametric_curve(&k, SurfParamType::V, uv.min.y, 0.0, None, false)
+            .unwrap()
+            .curve;
+        let whole = rail.natural_interval();
+        assert_eq!((whole.min(), whole.max()), (0.0, 1.0));
+        let zone = 1e-5;
+        let snap = |start: bool, t: f64, app_tol: f64| {
+            let across = (&surface, uv.max.y);
+            snap_rail_end(&k, &rail, 0.0, &whole, zone, start, t, across, app_tol).unwrap()
+        };
+        let along = |d: f64| d / (2.0 * std::f64::consts::PI * r);
+        for d in [4e-6, 1e-11] {
+            assert_eq!(snap(false, 0.5 + along(d), zone), 0.5 + along(d));
+            assert_eq!(snap(true, 0.5 - along(d), zone), 0.5 - along(d));
+            assert_eq!(snap(false, 0.5 + along(d), 4000.0), 0.5);
+        }
+        assert_eq!(snap(false, 0.5 + along(2e-14), zone), 0.5);
+        assert_eq!(snap(true, 0.5 - along(2e-14), zone), 0.5);
+        // the rail's own ends (the point's rounding is 2e-12)
+        assert_eq!(snap(false, 1.0 - along(1e-12), zone), 1.0);
+        assert_eq!(snap(true, along(1e-12), zone), 0.0);
+        assert_eq!(snap(false, 1.0 - along(1e-10), zone), 1.0 - along(1e-10));
     }
 
     /// The read-only pre-filter of the tangent-seam check on an extended edge: a box's
