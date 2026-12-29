@@ -1118,12 +1118,12 @@ fn point_along_a_path() {
     // On an arc it is the arc's own point by arc length, to rounding: a third of a quarter turn
     // of radius 10 is 30° round. A t past either end is refused, not moved onto it.
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
-    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
         .as_str()
         .unwrap()
         .to_string();
     run(&mut s, "sketch.finish", json!({}));
-    let path = json!({"sketch": "Round", "curve": arc});
+    let path = json!({"sketch": "Round", "curve": "bend"});
     run(&mut s, "construct.point.along_path", json!({"path": path, "t": "1/3", "name": "Third"}));
     let third = point(&s, "Third");
     let want = Vec3::new(10.0 * (std::f64::consts::PI / 6.0).det_cos(), 5.0, 0.0);
@@ -3715,5 +3715,65 @@ fn reverse_must_be_true_or_false() {
     ] {
         assert!(s.execute(command, &params).is_err(), "{command} {params}");
         assert_eq!(*s.doc, before);
+    }
+}
+
+/// #14936: `sketch.create` with a `path` makes the plane across it and the sketch on that plane as
+/// one step: one undo takes both back, and so does cancelling the sketch.
+#[test]
+fn a_sketch_across_a_path_brings_its_plane_in_one_step() {
+    let mut s = part();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Route"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [100, 0], "start": [110, 0], "end": [100, 10], "id": "bend"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for (path, t, at, along) in [
+        (json!({"edge": [20, 0, 20]}), json!(0), None, Vec3::X),
+        (json!({"edge": [20, 0, 20]}), json!(null), Some(Vec3::new(20.0, 0.0, 20.0)), Vec3::X),
+        (
+            json!({"sketch": "Route", "curve": "bend"}),
+            json!("1 / 2"),
+            Some(Vec3::new(100.0 + 50f64.sqrt(), 50f64.sqrt(), 0.0)),
+            Vec3::new(-1.0, 1.0, 0.0),
+        ),
+    ] {
+        let mut p = json!({"path": path, "name": "Section"});
+        if !t.is_null() {
+            p["t"] = t;
+        }
+        let before = s.doc.clone();
+        let made = run(&mut s, "sketch.create", p.clone());
+        assert_eq!(s.doc.features.len(), features + 2, "the plane and the sketch: {p}");
+        let (id, plane_id) = (made["sketch"].as_u64().unwrap(), made["plane"].as_u64().unwrap());
+        assert_eq!(s.active_sketch, Some(id));
+        let name = s.doc.feature(plane_id).unwrap().name.clone();
+        let across = plane(&s, &name);
+        assert!(parallel(across.normal(), along), "square to the path: {p} {across:?}");
+        match at {
+            Some(at) => assert!(near(across.origin, at), "{p} {across:?}"),
+            None => assert!(near(across.origin, Vec3::new(0.0, 0.0, 20.0)) || near(across.origin, Vec3::new(40.0, 0.0, 20.0)), "an end: {across:?}"),
+        }
+        let on = s.model.state().sketch(id).unwrap().plane;
+        assert!(near(on.origin, across.origin) && parallel(on.normal(), along), "the sketch lies on it: {on:?}");
+        run(&mut s, "sketch.cancel", json!({}));
+        assert_eq!(s.doc.features, before.features, "Cancel takes both back: {p}");
+
+        let steps = s.undo.len();
+        run(&mut s, "sketch.create", p.clone());
+        assert_eq!((s.doc.features.len(), s.undo.len()), (features + 2, steps + 1), "one undo step: {p}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.features.len(), features, "one undo takes both back: {p}");
+    }
+    for p in [
+        json!({"path": {"edge": [20, 0, 20]}, "plane": "XY"}),
+        json!({"path": {"edge": [20, 0, 20]}, "frame": "world"}),
+        json!({"path": {"edge": [500, 0, 20]}}),
+        json!({"path": {"sketch": "Route", "curve": "none"}}),
+        json!({"t": 0.5}),
+    ] {
+        let before = s.doc.clone();
+        assert!(s.execute("sketch.create", &p).is_err(), "{p}");
+        assert_eq!((&s.doc, s.active_sketch), (&before, None), "{p}");
     }
 }

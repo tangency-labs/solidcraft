@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.sketch_across_path_end": "End",
+    "ui.sketch_across_path_hint": "Or start the sketch square across this path, at its:",
+    "ui.sketch_across_path_middle": "Middle",
+    "ui.sketch_across_path_start": "Start"
+  },
+  "ar": {
+    "ui.sketch_across_path_end": "النهاية",
+    "ui.sketch_across_path_hint": "أو ابدأ الرسم عموديًا على هذا المسار عند:",
+    "ui.sketch_across_path_middle": "المنتصف",
+    "ui.sketch_across_path_start": "البداية"
+  },
+  "de": {
+    "ui.sketch_across_path_end": "Ende",
+    "ui.sketch_across_path_hint": "Oder die Skizze quer zu diesem Pfad beginnen, an:",
+    "ui.sketch_across_path_middle": "Mitte",
+    "ui.sketch_across_path_start": "Anfang"
+  },
+  "fr": {
+    "ui.sketch_across_path_end": "Fin",
+    "ui.sketch_across_path_hint": "Ou commencer l’esquisse perpendiculairement à cette trajectoire, à :",
+    "ui.sketch_across_path_middle": "Milieu",
+    "ui.sketch_across_path_start": "Début"
+  },
+  "he": {
+    "ui.sketch_across_path_end": "סוף",
+    "ui.sketch_across_path_hint": "או התחלת הסקיצה בניצב למסלול הזה, ב:",
+    "ui.sketch_across_path_middle": "אמצע",
+    "ui.sketch_across_path_start": "התחלה"
+  },
+  "ja": {
+    "ui.sketch_across_path_end": "終点",
+    "ui.sketch_across_path_hint": "または、このパスに垂直にスケッチを開始する位置:",
+    "ui.sketch_across_path_middle": "中点",
+    "ui.sketch_across_path_start": "始点"
+  },
+  "vi": {
+    "ui.sketch_across_path_end": "Điểm cuối",
+    "ui.sketch_across_path_hint": "Hoặc bắt đầu bản phác thảo vuông góc với đường dẫn này, tại:",
+    "ui.sketch_across_path_middle": "Điểm giữa",
+    "ui.sketch_across_path_start": "Điểm đầu"
+  },
+  "zh": {
+    "ui.sketch_across_path_end": "终点",
+    "ui.sketch_across_path_hint": "或在此路径的以下位置垂直于路径开始草图：",
+    "ui.sketch_across_path_middle": "中点",
+    "ui.sketch_across_path_start": "起点"
+  }
+}

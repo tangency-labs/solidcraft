@@ -38,7 +38,7 @@ use super::check::{located, whole};
 use super::frame::SketchSolve;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
-use super::types::{Direction3, LengthExpr, Move2, Point2, Point3, PointExpr3, present};
+use super::types::{Direction3, GeoRefParam, LengthExpr, Move2, NumberExpr, Point2, Point3, PointExpr3, present};
 use crate::params;
 
 /// The words of `sketch.create`'s refusals, as `plane_frame` and `flip_param` give them.
@@ -376,6 +376,15 @@ pub struct CreateKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchPlane")]
     pub plane: Option<SketchPlane>,
+    /// Instead of `plane`: an edge or a sketch curve to stand the sketch across. A construction
+    /// plane square to it is made at `t`, and the sketch on that plane, as one undo step.
+    #[serde(default)]
+    pub path: Option<GeoRefParam>,
+    /// Only with `path`: how far along it, as a fraction of its length: 0 at its start, 1 at its
+    /// end (a value outside is taken as the nearer end). Default: 0.5.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "NumberExpr")]
+    pub t: Option<NumberExpr>,
     /// Move the plane this far along its normal (mm or a length expression), before `flip`.
     #[serde(default)]
     pub offset: Option<LengthExpr>,
@@ -506,6 +515,9 @@ pub struct CreateResult {
     pub sketch: u64,
     /// Its name.
     pub name: String,
+    /// With `path`: the id of the construction plane made for the sketch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
     /// On a face, the link id of the face's projected edges; null when none were projected.
     pub projected: Option<String>,
     /// How the sketch is attached to its plane.

@@ -1226,6 +1226,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 let text = tr!("sketch_panel.edge_on_hint", planes = &edge_on.join(", "));
                 render(host, [crate::tool_form::Field::hint("edge_on", &text)]);
             }
+            crate::command_sketch::across_path_rows(host, d);
             if d.error.is_some() && matches!(d.inputs.first().and_then(|i| i.items.first()), Some(Sel::Face { .. })) {
                 // What the button does, said plainly: the sketch is made on the face's plane as it is
                 // now, and does not follow later edits of the face (#16523).

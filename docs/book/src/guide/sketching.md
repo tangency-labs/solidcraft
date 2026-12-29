@@ -6,6 +6,9 @@ plane, in the view or on its browser row, offers **Create Sketch** on that plane
 While Create Sketch waits for its plane, the origin planes are shown, and the plane under the
 pointer (in the view, or its row in the browser) lights up and takes the grid, so you see which
 plane the sketch will lie on before you click.
+To draw square to an edge or a sketch line, such as the profile of a sweep, select it before
+**Create Sketch**: the window then also offers its **Start**, **Middle** and **End**. A click makes
+a construction plane there and opens the sketch on it, as one step (`path` and `t` in the command).
 **Finish Sketch** returns to the model. **Cancel Sketch** (`sketch.cancel`) returns without
 keeping what changed since the sketch was created or opened for editing: a new sketch is removed,
 an edited one goes back to how it was, as one step that Undo brings back.

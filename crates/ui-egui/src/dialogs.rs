@@ -1768,7 +1768,14 @@ impl Dialog {
                 let strokes = crate::brush_3d::selected_strokes(app)?;
                 return Some(Dialog::new(Kind::ScaleInk { strokes, factor: "2".into() }, vec![]));
             }
-            "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
+            "sketch.create" => {
+                let mut inputs = vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)];
+                // One edge or line selected: the sketch can also go across it (#14936).
+                if let [Sel::Edge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }] = s.selection.as_slice() {
+                    inputs.push(SelInput::new("Path", CURVES | EDGES, false));
+                }
+                Dialog::new(Kind::Sketch, inputs)
+            }
             "solid.parting_draft" => {
                 let mut d = Dialog::new(
                     Kind::PartingDraft {
@@ -9595,6 +9602,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if matches!(d.kind, Kind::Sketch)
         && !cancel
+        && let Some(t) = d.extra.remove(crate::command_sketch::ACROSS_PATH).and_then(|t| t.as_f64())
+    {
+        match start_sketch_across(app, d.inputs.get(1).and_then(|i| i.items.first()), t) {
+            Ok(()) => {
+                cancel = true;
+                then_start = d.then_start;
+            }
+            Err(error) => d.refuse(app, error),
+        }
+    }
+    if matches!(d.kind, Kind::Sketch)
+        && !cancel
         && d.error.is_none()
         && let Some(sel) = d.inputs.first().and_then(|i| i.items.first()).cloned()
     {
@@ -10942,9 +10961,44 @@ fn hole_defaults(s: &Session) -> Kind {
     }
 }
 
+/// The path a plane goes across, as a command names it: a curve of the finished sketch it was picked
+/// in (or `source`, for a pick that doesn't say which), or a model edge.
+pub(crate) fn path_ref(app: &SolveApp, pick: Option<&Sel>, source: Option<u64>) -> Result<Value, String> {
+    Ok(match pick {
+        Some(Sel::SketchCurve { id, sketch: Some(named) }) => json!({"sketch": named, "curve": id}),
+        Some(Sel::SketchCurve { id, .. }) => {
+            let st = crate::open_meshing::session_world(&app.session);
+            let matches: Vec<u64> = st
+                .sketches
+                .iter()
+                .filter(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some())
+                .map(|ss| ss.feature)
+                .collect();
+            let source = match source {
+                Some(source) if matches.contains(&source) => source,
+                None if matches.len() == 1 => *matches.first().ok_or("pick a path")?,
+                _ => return Err("pick the path in the viewport to identify its source sketch".into()),
+            };
+            json!({"sketch": source, "curve": id})
+        }
+        Some(Sel::Edge { point, .. }) => json!({"edge": pt(*point)}),
+        _ => return Err("pick a sketch curve or model edge".into()),
+    })
+}
+
 /// Start a sketch on a picked plane or planar face and turn the view to face it.
 pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
     start_sketch_in_view(app, sel, None)
+}
+
+/// Start a sketch on a new plane across the picked edge or sketch curve, at `t` of its length (0 to
+/// 1), and turn the view to face it (#14936).
+fn start_sketch_across(app: &mut SolveApp, path: Option<&Sel>, t: f64) -> Result<(), String> {
+    let path = path_ref(app, path, None)?;
+    let before = app.settled_cam();
+    app.run("sketch.create", json!({"path": path, "t": t})).map_err(|error| crate::friendly_error("sketch.create", &error))?;
+    app.look_at_opened_sketch(before);
+    Ok(())
 }
 
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
@@ -13291,25 +13345,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::ConstructAuto { .. } => return Err(auto::refusal(d)),
         Kind::PathPlane { t, sketch, chain, lie_along } => {
             need(0, "a path")?;
-            let path = match sels(d, 0).first() {
-                Some(Sel::SketchCurve { id, sketch: Some(named) }) => json!({"sketch": named, "curve": id}),
-                Some(Sel::SketchCurve { id, .. }) => {
-                    let st = crate::open_meshing::session_world(&app.session);
-                    let matches: Vec<u64> = st
-                        .sketches
-                        .iter()
-                        .filter(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some())
-                        .map(|ss| ss.feature)
-                        .collect();
-                    let source = match sketch {
-                        Some(source) if matches.contains(source) => *source,
-                        None if matches.len() == 1 => *matches.first().ok_or("pick a path")?,
-                        _ => return Err("pick the path in the viewport to identify its source sketch".into()),
-                    };
-                    json!({"sketch": source, "curve": id})
-                }
-                Some(Sel::Edge { point, .. }) => d.extra.get("path").cloned().unwrap_or_else(|| json!({"edge": pt(*point)})),
-                _ => return Err("pick a sketch curve or model edge".into()),
+            let path = match (sels(d, 0).first(), d.extra.get("path")) {
+                (Some(Sel::Edge { .. }), Some(saved)) => saved.clone(),
+                (pick, _) => path_ref(app, pick, *sketch)?,
             };
             let mut p = json!({"path": path, "t": t});
             if *chain {

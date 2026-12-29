@@ -1,4 +1,5 @@
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{FaceAttachmentStatus, FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
@@ -1165,4 +1166,58 @@ fn palette_plane_previews_without_changing_visibility_and_asks_before_finishing(
     h.step(&json!({"widget":"Use XZ plane"})).unwrap();
     crate::test_support::click(&mut h, "dialog:cancel");
     assert!(matches!(h.app.session.doc.feature(id).unwrap().kind, FeatureKind::Sketch { plane: PlaneRef::Offset { .. }, .. }));
+}
+
+/// #14936: with one edge or line selected, Create Sketch offers its start, middle and end, and the
+/// button makes the sketch across it there, with its plane, as one step. Without such a selection
+/// the window only waits for a plane, and a plane picked beside a selected edge still wins.
+#[test]
+fn create_sketch_on_a_selected_edge_or_line_goes_across_it() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Route"})).unwrap();
+    let line = h.app.run("sketch.line", json!({"points":[[60,0],[60,30]]})).unwrap()["curves"][0].clone();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let route = h.app.session.doc.features.last().unwrap().id;
+    let edge = json!({"type":"edge","body":"Block","point":[20,0,10]});
+    let curve = json!({"type":"sketch_curve","sketch":route,"id":line});
+    let undo = h.app.session.undo.len();
+    let features = h.app.session.doc.features.len();
+    for (selected, button, at, along) in [
+        (&edge, "across_path_middle", Vec3::new(20.0, 0.0, 10.0), Vec3::X),
+        (&curve, "across_path_middle", Vec3::new(60.0, 15.0, 0.0), Vec3::Y),
+        (&curve, "across_path_end", Vec3::new(60.0, 30.0, 0.0), Vec3::Y),
+        (&curve, "across_path_start", Vec3::new(60.0, 0.0, 0.0), Vec3::Y),
+    ] {
+        h.app.run("select.set", json!({"items":[selected]})).unwrap();
+        h.step(&json!({"start":"sketch.create"})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.active_sketch.is_none(), "it waits for the place");
+        crate::test_support::click(&mut h, &format!("dialog:action:{button}"));
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let sketch = h.app.session.active_sketch.expect("the sketch is open");
+        let plane = h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane;
+        assert!(plane.origin.dist(at) < 1e-9, "{button}: {:?}", plane.origin);
+        assert!((plane.normal().dot(along).abs() - 1.0).abs() < 1e-12, "{button}: {:?}", plane.normal());
+        assert_eq!(h.app.session.doc.features.len(), features + 2, "a plane and the sketch on it");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.features.len(), features, "one undo takes both back");
+    }
+
+    h.app.run("select.set", json!({"items":[edge]})).unwrap();
+    h.step(&json!({"start":"sketch.create"})).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None });
+    h.frames(2);
+    assert!(h.app.session.active_sketch.is_some(), "a picked plane starts the sketch as before");
+    assert_eq!(h.app.session.doc.features.len(), features + 1);
+    h.app.run("sketch.cancel", json!({})).unwrap();
+
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start":"sketch.create"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs.len(), 1);
+    assert!(h.widget("dialog:action:across_path_middle").is_none());
 }

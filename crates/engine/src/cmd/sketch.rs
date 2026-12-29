@@ -131,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::model_selection::sketch_plane)
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<CreateResult>)
-        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
+        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; or instead of plane, path: an edge or sketch curve ref, t?: expr, 0…1 along it (default 0.5): a construction plane square to the path there and the sketch on it, one undo step (the reply's `plane` is the plane's id); offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
     CommandSpec::new("sketch.edit", "Edit Sketch", crate::checked!("sketch.edit", edit_sketch)).begins_edit()
         .noundo().icon("sketch")
         .contract(&EDIT_CONTRACT).output(output_schema_for::<EditResult>)
@@ -1902,6 +1902,12 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
         Some(Value::Bool(on)) => *on,
         Some(_) => return Err(bad(cmd, "`activate_part` must be true or false")),
     };
+    if given(p, "path") {
+        return sketch_across_path(s, p, cmd);
+    }
+    if given(p, "t") {
+        return Err(bad(cmd, "`t` says where along `path` the sketch goes: give `path` too"));
+    }
     let frame = plane_frame(p, cmd)?;
     // On a face of another component's body, `activate_part` activates that component at the
     // picked placement first, as `component.activate` would, and the sketch is made there. It
@@ -1939,6 +1945,34 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
             Err(error)
         }
     }
+}
+
+fn given(p: &Value, key: &str) -> bool {
+    p.get(key).is_some_and(|v| !v.is_null())
+}
+
+/// `sketch.create` with a `path` (#14936): a construction plane square to it at `t`, and the sketch
+/// on that plane. The two are one step: one undo, or Cancel Sketch, takes both back.
+fn sketch_across_path(s: &mut Session, p: &Value, cmd: &str) -> Result<CreateResult> {
+    if given(p, "plane") {
+        return Err(bad(cmd, "give `plane` or `path`, not both"));
+    }
+    if given(p, "frame") {
+        return Err(bad(cmd, "`frame` is for an explicit plane {origin, x_dir, y_dir}, not for a `path`"));
+    }
+    let before = entry_point(s, Default::default());
+    let plane = super::construct::plane_across_path(s, p, cmd)?;
+    let mut on_plane = p.clone();
+    if let Some(keys) = on_plane.as_object_mut() {
+        keys.remove("path");
+        keys.remove("t");
+        keys.insert("plane".into(), json!(plane));
+    }
+    let at = plane_ref(s, &on_plane, cmd)?;
+    let mut out = create_sketch_on(s, &on_plane, at, None, cmd)?;
+    s.sketch_entry = Some(SketchEntry { sketch: out.sketch, ..before });
+    out.plane = Some(plane);
+    Ok(out)
 }
 
 /// The rest of `sketch.create` once the active component is settled: `flip`, the sketch, the reply's `frame`.
@@ -2064,6 +2098,7 @@ pub(super) fn sketch_on_plane_with_translation(
         sketch: id,
         sketching_view,
         name,
+        plane: None,
         projected: link,
         attachment,
         frame: None,

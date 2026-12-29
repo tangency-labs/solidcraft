@@ -74,6 +74,31 @@ pub fn offer_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     d.new_sketch |= create;
 }
 
+/// Where along its path Create Sketch was asked to put the sketch, in the dialog's `extra`.
+pub(crate) const ACROSS_PATH: &str = "across_path";
+
+/// Create Sketch with an edge or line selected: the places along it a sketch across it can start at,
+/// one button each. Picking a plane or face instead works as without a path (#14936).
+pub(crate) fn across_path_rows(host: &mut impl ToolBody, d: &mut Dialog) {
+    if d.inputs.get(1).is_none_or(|path| path.items.is_empty()) {
+        return;
+    }
+    let (mut start, mut middle, mut end) = (false, false, false);
+    render(
+        host,
+        [
+            Field::hint("across_path", tr!("ui.sketch_across_path_hint")),
+            Field::action("across_path_start", tr!("ui.sketch_across_path_start"), true, &mut start),
+            Field::action("across_path_middle", tr!("ui.sketch_across_path_middle"), true, &mut middle),
+            Field::action("across_path_end", tr!("ui.sketch_across_path_end"), true, &mut end),
+        ],
+    );
+    let picked = [(start, 0.0), (middle, 0.5), (end, 1.0)];
+    if let Some((_, t)) = picked.iter().find(|(pressed, _)| *pressed) {
+        d.extra.insert(ACROSS_PATH.into(), json!(t));
+    }
+}
+
 /// Put `d` aside and open a sketch: on `plane` when one was clicked, otherwise through Create
 /// Sketch's own plane pick. A dialog that offers no New Sketch stays as it is.
 pub fn begin(app: &mut SolveApp, d: Dialog, plane: Option<Sel>) {
