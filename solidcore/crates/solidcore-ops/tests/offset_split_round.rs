@@ -151,7 +151,8 @@ fn check_rear_round(body: &Body, width: f64, height: f64, radius: f64) {
         if let SurfaceKind::Cone(c) = s.kind() {
             if c.is_cylinder() {
                 let place = c.rev().position();
-                let (o, axis) = (place.origin(), place.z_axis());
+                let o = place.origin();
+                let axis = solidcore::Transform::of_placement(place).z_axis();
                 assert!((c.bot_radius() - radius).abs() < 1e-9);
                 assert!((o.y - (width - radius)).abs() < 1e-9);
                 assert!((o.z - (height - radius)).abs() < 1e-9);
@@ -204,8 +205,10 @@ fn front_round(case: RearMove) -> Body {
 /// a swapped pair and a straight UV line run at the wrong speed.
 #[test]
 fn the_front_round_keeps_both_section_trims_before_a_pick() {
+    use solidcore::query::api_queries::point_distance;
     use solidcore::surface::surface::SurfaceKind;
     use solidcore::topology::{edge, edgeuse::p1::uv_trim_curve, topology_traverser::face_edges};
+    use solidcore_nurbs::tspline::atlas_layout::interval_at;
     use solidcore_ops::session::with_body;
 
     // Observe the live uses. Reading an SMB copy checks trims and can raise tolerances.
@@ -236,16 +239,17 @@ fn the_front_round_keeps_both_section_trims_before_a_pick() {
             assert_eq!(holder, Some(eu));
             let arc = b.edge(e)?;
             before.push((e, arc.tolerance));
+            let range = [arc.interval.min(), arc.interval.max()];
             // At 7/16 the cubic Hermite fit on [3/8, 1/2] misses by about 0.000129 mm.
             // At 7/8 the two arcs themselves are more than 0.00032 mm apart.
             for s in [7.0 / 16.0, 7.0 / 8.0] {
-                let t = arc.interval.evaluate(s);
+                let t = interval_at(range, s, true);
                 let p = arc.curve.as_ref().unwrap().evaluate_point(k, t)?;
                 let uv = trim.evaluate_point(k, t)?;
                 let q = round.evaluate_point(k, solidcore::Point2::new(uv.x, uv.y))?;
                 // The same budget as attaching the trim, which doubles its distance.
                 assert!(
-                    2.0 * p.distance(q) <= arc.tolerance,
+                    2.0 * point_distance(p, q)?.value <= arc.tolerance,
                     "{e:?} at {t}: {p:?} vs {q:?}"
                 );
             }
