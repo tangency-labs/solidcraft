@@ -3,7 +3,6 @@
 
 use solidcraft_values::{Seg2, Vec2};
 
-use crate::Seg2Geom;
 use crate::vec_geom::Vec2Geom;
 
 /// Steps per exact piece of a free-form curve between which [`turning_gap`] looks for a turn.
