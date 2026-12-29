@@ -204,6 +204,24 @@ fn refusal(e: StripError) -> KernelError {
         StripError::Refused(r @ StripRefusal::CutAway { .. }) => {
             KernelError::Invalid(format!("ruled surface: the corners cut a strip away entirely: try a shorter distance ({r})"))
         }
+        // The law extension shortens these two as well ([`crate::surface_extend`]'s `strip_folds`).
+        StripError::Refused(StripRefusal::Folds { .. }) => KernelError::Invalid(
+            "ruled surface: the strip would fold over itself (its rulings cross before they end): use a shorter distance or a smaller angle".into(),
+        ),
+        StripError::Refused(StripRefusal::CrossesItself { at, .. }) => {
+            let p = Vec3::new(at.x, at.y, at.z);
+            let (words, site) = crate::failure::location::place(
+                format!(
+                    "ruled surface: the strip would run into itself at ({:.3}, {:.3}, {:.3}): use a shorter distance or another direction",
+                    p.x, p.y, p.z
+                ),
+                crate::FailureLocation { point: Some(p), ..Default::default() },
+            );
+            KernelError::Invalid(words).at(site)
+        }
+        StripError::Refused(StripRefusal::FarStrays { tol, .. }) => KernelError::Invalid(format!(
+            "ruled surface: the strip's far edge can't be made to follow its rulings within {tol} mm: use a shorter distance or a smaller angle"
+        )),
         StripError::Refused(r) => KernelError::Invalid(format!("ruled surface: {r}")),
         StripError::Unsupported(u) => KernelError::from(unported(Gap::ScxRefuses, format!("ruled surface: {u}"))),
         other => KernelError::Failed(other.to_string()),
@@ -572,6 +590,50 @@ mod tests {
             assert!(strip((0.0, 120.0), direction, 5.0).is_ok(), "{direction:?}");
         }
         assert!((area(&strip((0.0, 120.0), Vec3::Z, 5.0).unwrap()) - 5.0 * 10.0 * 120f64.to_radians()).abs() < 1e-6);
+    }
+
+    /// A flat strip into a bulb with a narrow mouth, off the top of a wall along the cubic Bezier
+    /// (-2, 0), (-12, 20), (12, 20), (2, 0). At the mouth's ends the edge runs along (-10, 20) and
+    /// (-10, -20), so a strip d wide comes in there by d · 20 / √500 from each side of the mouth, 4
+    /// wide: past d = √5 its two ends lie on each other. It folds only past the edge's least radius,
+    /// 21² / 120 = 3.675 at the top. So 2.2 wide it covers d · length - d² / 2 · turn, and wider
+    /// it is refused, saying where it meets itself.
+    #[test]
+    fn a_flat_strip_that_runs_into_itself_is_refused_with_the_place() {
+        let v = Vec2::new;
+        let mut p = [v(2.0, 0.0); 10];
+        p[..3].copy_from_slice(&[v(-2.0, 0.0), v(-12.0, 20.0), v(12.0, 20.0)]);
+        let sheet = crate::extrude_sheet(&Plane::XY, &[vec![solidcraft_values::Seg2::Bezier { n: 3, p }]], 0.0, 10.0).unwrap();
+        let top = [Vec3::new(0.0, 15.0, 10.0)];
+        let strip = |flip: bool, d: f64| {
+            let r = Ruled { distance: d, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None };
+            ruled_surface(&sheet, &top, &r)
+        };
+        // x' = 3 (-10 (1-t)² + 48 t (1-t) - 10 t²), y' = 60 (1 - 2t).
+        let steps = 4096;
+        let length = (0..steps)
+            .map(|k| {
+                let t = (f64::from(k) + 0.5) / f64::from(steps);
+                let s = 1.0 - t;
+                let (x, y) = (3.0 * (-10.0 * s * s + 48.0 * t * s - 10.0 * t * t), 60.0 * (s - t));
+                (x * x + y * y).sqrt()
+            })
+            .sum::<f64>()
+            / f64::from(steps);
+        let turn = PI + 2.0 * 0.5f64.det_atan();
+        let (into, out) = if area(&strip(false, 1.0).unwrap()) < length { (false, true) } else { (true, false) };
+        for (flip, d, sign) in [(into, 1.0, -1.0), (into, 2.2, -1.0), (out, 2.2, 1.0), (out, 3.0, 1.0)] {
+            let (got, want) = (area(&strip(flip, d).unwrap()), d * length + sign * d * d / 2.0 * turn);
+            assert!((got - want).abs() < 1e-3, "{d}: {got} for {want}");
+        }
+        for d in [2.3, 3.0] {
+            let e = strip(into, d).expect_err("it runs into itself");
+            assert!(e.to_string().contains("run into itself"), "{d}: {e}");
+            let at = e.location().and_then(|l| l.point).expect("the place");
+            assert!((at.z - 10.0).abs() < 1e-6 && at.y < 15.0 && at.x.abs() < 9.0, "{d}: {at:?}");
+        }
+        let e = strip(into, 4.0).expect_err("it folds").to_string();
+        assert!(e.contains("fold over itself") || e.contains("run into itself"), "{e}");
     }
 
     /// Hostile settings are refused, never a panic: a zero, negative or non-finite distance, a
