@@ -5536,12 +5536,16 @@ mod tests {
         let foot = Vec3::new(10.0, 10.0, 10.0);
         for (high, wide) in [(9.99, 9.99), (9.99, 9.9), (9.9, 9.99), (9.9, 9.9), (9.9991, 9.9), (9.9, 9.9991)] {
             let body = step(high, wide);
-            if let Ok((out, _)) = fillet_removing(&body, &[foot], 10.0, FilletTurn::Mitre) {
-                // the triangle of the corner and the two edges, less the ball's segment over it
-                let half = ((high * high + wide * wide).sqrt() / 20.0).det_asin();
-                let full = 20.0 * (0.5 * high * wide - 50.0 * (2.0 * half - 2.0 * half.det_sin() * half.det_cos()));
-                let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
-                assert!((added - full).abs() < 1e-4, "wall {high}, floor {wide}: added {added} of {full}");
+            match fillet_removing(&body, &[foot], 10.0, FilletTurn::Mitre) {
+                Ok((out, _)) => {
+                    // the triangle of the corner and the two edges, less the ball's segment over it
+                    let half = ((high * high + wide * wide).sqrt() / 20.0).det_asin();
+                    let full = 20.0 * (0.5 * high * wide - 50.0 * (2.0 * half - 2.0 * half.det_sin() * half.det_cos()));
+                    let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+                    assert!((added - full).abs() < 1e-4, "wall {high}, floor {wide}: added {added} of {full}");
+                }
+                // refused for its size, not for anything else
+                Err(e) => assert!(matches!(e, KernelError::TooLarge(_)), "wall {high}, floor {wide}: {e:?}"),
             }
         }
         let r = 10.0_f64;
