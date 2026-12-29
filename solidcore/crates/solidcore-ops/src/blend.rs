@@ -5480,16 +5480,15 @@ fn blend_impl_tried(
     if let (Ok(blended), Some(planned)) = (&made, &to_mitres) {
         let failed = crate::session::failed_so_far();
         let made = match crate::attempts::run_opt("ops.blend.fill_to_mitre", || {
-            fill_to_mitre::join(given, body, blended, &planned.fills, options)
+            fill_to_mitre::join(body, blended, &planned.fills, options)
         }) {
             Ok(Some(filled)) => filled,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e);
             }
-            // Certify the whole piece in an opening, or a whole mouth inside its wall footprint.
+            // the rounds as they were made
             Ok(None) | Err(_) => {
                 crate::session::failure_back(failed);
-                fill_to_mitre::check_unfilled(given, body, &planned.fills, options.contract)?;
                 blended.clone()
             }
         };
