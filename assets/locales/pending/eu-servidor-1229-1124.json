@@ -21,6 +21,6 @@
     "ui.rib_start_offset": "Hasierako desplazamendua",
     "ui.sheet_page.left_out": "Ikuspegi honetatik kanpo utzi da: {reason}",
     "ui.sheet_page.perforation_limit": "Zulatze-zuloak kanpo utzi dira ({count}). Orriaren erregistro-muga gaindituko lukete. Garapen lauaren DXFak zulo guztiak ditu.",
-    "ui.sheet_page.perforations_invalid": "Zulatze-zuloak kanpo utzi dira, haien ukitze-lerroak baliogabeak direlako."
+    "ui.sheet_page.perforations_invalid": "Zulatze-zuloak kanpo utzi dira, haien eskemak baliogabeak direlako."
   }
 }
