@@ -401,7 +401,10 @@ fn describe_returns_both_schemas() {
 fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "timeline"]);
     assert_keys(input_schema_for::<CheckBodyParams>(), &["bodies", "tiny_mm"]);
-    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
+    assert_keys(
+        input_schema_for::<MeasureParams>(),
+        &["bodies", "body", "count_only", "items", "limit", "mode", "names_only", "offset", "summary", "within"],
+    );
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
     assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
@@ -429,6 +432,10 @@ fn strict_keeps_todays_errors_of_the_inspect_commands() {
         ("inspect.measure", json!({"bodies": 5})),
         ("inspect.measure", json!({"bodies": [5]})),
         ("inspect.measure", json!({"bodies": ["Nope"]})),
+        ("inspect.measure", json!({"body": 5})),
+        ("inspect.measure", json!({"body": ["Block"]})),
+        ("inspect.measure", json!({"body": "Nope"})),
+        ("inspect.measure", json!({"body": "Block", "bodies": ["Block"]})),
         ("inspect.measure", json!({"items": null})),
         ("inspect.measure", json!({"items": "x"})),
         ("inspect.measure", json!({"items": {}})),
@@ -482,6 +489,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     let pick = json!([{"type": "face", "body": "A", "point": [1, 2, 3]}]);
     assert_eq!(issues("inspect.measure", json!({})), none);
     assert_eq!(issues("inspect.measure", json!({"bodies": ["A"], "names_only": true})), none);
+    assert_eq!(issues("inspect.measure", json!({"summary": true})), none);
+    assert_eq!(issues("inspect.measure", json!({"summary": false})), none);
+    assert_eq!(issues("inspect.measure", json!({"summary": null})), none);
+    assert_eq!(issues("inspect.measure", json!({"summary": "yes"})), ["`summary` must be true or false"]);
     assert_eq!(issues("inspect.measure", json!({"bodies": null, "names_only": null})), none);
     assert_eq!(issues("inspect.measure", json!({"items": pick})), none);
     assert_eq!(issues("inspect.measure", json!({"items": pick, "bodies": 5, "names_only": "yes"})), none);
@@ -960,10 +971,26 @@ fn measure_replies_match_its_schema() {
     for p in [json!({"bodies": ["Block"]}), json!({"bodies": "Shaft", "names_only": false}), json!({"bodies": null})] {
         matches::<MeasureResult>(id, &run(&mut s, id, p), false);
     }
+    // #40224: `body` measures that body alone, as `bodies` with its one name does. The block is
+    // 10 × 20 × 30.
+    let one = run(&mut s, id, json!({"body": "Block", "bodies": null}));
+    matches::<MeasureResult>(id, &one, false);
+    assert_eq!(one, run(&mut s, id, json!({"bodies": ["Block"]})));
+    assert_eq!(one["body_count"], 1, "{one}");
+    assert!((one["total"]["volume_mm3"].as_f64().unwrap_or_default() - 6000.0).abs() < 1e-6, "{one}");
+    assert_eq!(run(&mut s, id, json!({"body": "Block", "count_only": true})), json!({"body_count": 1}));
+    assert_eq!(run(&mut s, id, json!({"body": null}))["body_count"], 3);
     let names = run(&mut s, id, json!({"names_only": true}));
     assert_eq!(names["bodies"][0], json!({"name": "Block", "definition": "Block"}), "{names}");
     matches::<MeasureResult>(id, &names, false);
     matches::<MeasureResult>(id, &run(&mut s, id, json!({"bodies": ["Block"], "names_only": true})), false);
+    let summary = run(&mut s, id, json!({"summary": true}));
+    matches::<MeasureResult>(id, &summary, false);
+    assert_eq!(summary["body_count"], 3, "{summary}");
+    assert_eq!(summary["total"]["volume_mm3"], all["total"]["volume_mm3"], "{summary}");
+    assert_eq!(summary["total"]["bbox"], all["total"]["bbox"], "{summary}");
+    assert!(summary["total"]["bbox"]["min"].is_array() && summary["total"]["bbox"]["max"].is_array(), "{summary}");
+    assert!(summary["bodies"][0].get("material").is_none(), "summary drops full-only fields: {summary}");
 
     let face = |body: &str, p: [i32; 3]| json!({"type": "face", "body": body, "point": p});
     let curve = |c: &str| json!({"type": "sketch_curve", "id": c, "sketch": shapes});
@@ -1774,7 +1801,7 @@ fn document_inspection_lists_every_body_placement_without_changing_the_design() 
 #[test]
 fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
     use super::{BodyFailure, BodyMeasurement, BodyOutcome, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, UnmeasuredBody};
-    let total = || MeasureTotal { open_bodies_skipped: 0, volume_mm3: 0.0, area_mm2: 0.0, mass_g: 0.0, faces: 0, edges: 0, vertices: 0 };
+    let total = || MeasureTotal { open_bodies_skipped: 0, volume_mm3: 0.0, area_mm2: 0.0, mass_g: 0.0, faces: 0, edges: 0, vertices: 0, bbox: None };
     let body = MeasuredBody {
         measurement: BodyMeasurement {
             name: "Housing".into(),
@@ -2283,4 +2310,44 @@ fn check_body_refuses_hostile_input_in_every_mode() {
             assert_eq!((&r["verdict"], r["bodies"].as_array().unwrap().len()), (&json!("sound"), 1), "{mode:?}: {r}");
         }
     }
+}
+
+#[test]
+fn measure_summary_and_total_bbox_union_and_open_bodies() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    // Empty design omits total.bbox in both full and summary forms.
+    for params in [json!({}), json!({"summary": true})] {
+        let m = run(&mut s, "inspect.measure", params.clone());
+        matches::<MeasureResult>("inspect.measure", &m, false);
+        assert_eq!(m["body_count"], 0, "{params}: {m}");
+        assert!(m["total"].get("bbox").is_none(), "empty design must omit total.bbox: {params}: {m}");
+    }
+    // Two offset boxes: total.bbox is the exact union [0, -5, 0]..[30, 10, 15].
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 15, "corner": [20, -5, 0], "body_name": "B"}));
+    for params in [json!({}), json!({"summary": true})] {
+        let m = run(&mut s, "inspect.measure", params.clone());
+        matches::<MeasureResult>("inspect.measure", &m, false);
+        assert_eq!(m["body_count"], 2, "{params}: {m}");
+        assert_eq!(m["total"]["volume_mm3"].as_f64().map(f64::round), Some(2500.0), "{params}: {m}");
+        let min = m["total"]["bbox"]["min"].as_array().unwrap();
+        let max = m["total"]["bbox"]["max"].as_array().unwrap();
+        for (got, want) in min.iter().zip([0.0, -5.0, 0.0]).chain(max.iter().zip([30.0, 10.0, 15.0])) {
+            assert!((got.as_f64().unwrap() - want).abs() < 1e-6, "{params}: {m}");
+        }
+    }
+    // Open surface body preserves volume_mm3: null in summary mode (never fabricated 0.0).
+    let mut open = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut open, "sketch.create", json!({"plane": "XY"}));
+    run(&mut open, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut open, "sketch.finish", json!({}));
+    run(&mut open, "surface.extrude", json!({"curves": ["l1"], "distance": 5}));
+    let m = run(&mut open, "inspect.measure", json!({"summary": true}));
+    matches::<MeasureResult>("inspect.measure", &m, false);
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], false, "{m}");
+    assert!(m["bodies"][0]["volume_mm3"].is_null(), "open body volume must stay null: {m}");
+    assert!(m["total"]["bbox"].is_object(), "{m}");
+    // Non-boolean summary is refused under Strict.
+    assert!(open.execute("inspect.measure", &json!({"summary": "yes"})).is_err());
 }
