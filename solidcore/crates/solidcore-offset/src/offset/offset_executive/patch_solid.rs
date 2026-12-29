@@ -9,7 +9,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::{edge, face::p2 as face, Brep, EdgeId, FaceId};
 
-fn inherit(from: &Brep, old: EntityRef, to: &mut Brep, new: EntityRef) -> Result<()> {
+/// Gives `new` of `to` a copy of each attribute of `old` of `from` that a copy carries, but
+/// its offset role.
+pub(super) fn inherit(from: &Brep, old: EntityRef, to: &mut Brep, new: EntityRef) -> Result<()> {
     for (_, a) in from.entity_attributes(old) {
         if a.attribute_id() != ids::OFFSET_ROLE && a.behavior().is_copy() {
             to.add_attribute(new, a.make_copy())?;

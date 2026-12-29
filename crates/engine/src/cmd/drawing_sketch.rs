@@ -175,6 +175,7 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
 pub(super) fn finish(s: &mut Session, p: &Value) -> Result<Value> {
     let _: contract::Empty = parsed("sketch.finish", p)?;
     let entry = sketch_store::sheet_target(s, &Value::Null, "sketch.finish")?;
+    super::sketch_group::close_on_leaving_checked(s, "sketch.finish")?;
     let mut result = reading(s, entry.sketch, "sketch.finish")?;
     s.active_sheet_sketch = None;
     s.clear_selection();
