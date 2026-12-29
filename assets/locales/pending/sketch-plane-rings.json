@@ -1,0 +1,42 @@
+{
+  "en": {
+    "sketch.hint.line3d_turned_plane": "3D Line: turned plane. Click points at any angle in the plane; Tab turns the plane back; right-click or Esc to finish",
+    "ui.palette_plane_rings": "Rings to turn the plane",
+    "ui.palette_plane_rings_tip": "Two rings at the last point turn the plane that 3D Line draws in. Drag a ring or type its angle; the plane stays turned for the next points. Tab turns it back."
+  },
+  "ar": {
+    "sketch.hint.line3d_turned_plane": "خط ثلاثي الأبعاد: مستوى مُدار. انقر نقاطًا بأي زاوية في المستوى؛ اضغط Tab لإعادة المستوى كما كان؛ انقر بالزر الأيمن أو اضغط Esc للإنهاء",
+    "ui.palette_plane_rings": "حلقات لتدوير المستوى",
+    "ui.palette_plane_rings_tip": "حلقتان عند آخر نقطة تديران المستوى الذي يرسم فيه الخط ثلاثي الأبعاد. اسحب حلقة أو اكتب زاويتها؛ يبقى المستوى مُدارًا للنقاط التالية. يعيده Tab كما كان."
+  },
+  "he": {
+    "sketch.hint.line3d_turned_plane": "קו תלת־ממדי: מישור מסובב. לחצו על נקודות בכל זווית במישור; Tab מחזיר את המישור; לחיצה ימנית או Esc לסיום",
+    "ui.palette_plane_rings": "טבעות לסיבוב המישור",
+    "ui.palette_plane_rings_tip": "שתי טבעות בנקודה האחרונה מסובבות את המישור שבו הקו התלת־ממדי מצייר. גררו טבעת או הקלידו את הזווית שלה; המישור נשאר מסובב לנקודות הבאות. Tab מחזיר אותו."
+  },
+  "ja": {
+    "sketch.hint.line3d_turned_plane": "3D 線分: 回転した平面。平面内の任意の角度で点をクリックします。Tab で平面を元に戻します。右クリックまたは Esc で終了します",
+    "ui.palette_plane_rings": "平面を回転するリング",
+    "ui.palette_plane_rings_tip": "最後の点にある 2 つのリングで、3D 線分を描く平面を回転します。リングをドラッグするか角度を入力します。次の点でも平面は回転したままです。Tab で元に戻ります。"
+  },
+  "vi": {
+    "sketch.hint.line3d_turned_plane": "Đường thẳng 3D: mặt phẳng đã xoay. Nhấp các điểm theo góc bất kỳ trong mặt phẳng; nhấn Tab để đưa mặt phẳng về như cũ; nhấp chuột phải hoặc nhấn Esc để kết thúc",
+    "ui.palette_plane_rings": "Vòng xoay mặt phẳng",
+    "ui.palette_plane_rings_tip": "Hai vòng tại điểm cuối xoay mặt phẳng mà Đường thẳng 3D vẽ trên đó. Kéo một vòng hoặc nhập góc của nó; mặt phẳng giữ nguyên góc xoay cho các điểm tiếp theo. Tab đưa nó về như cũ."
+  },
+  "zh": {
+    "sketch.hint.line3d_turned_plane": "三维直线：已旋转的平面。在该平面内以任意角度单击各点；按 Tab 恢复平面；右键单击或按 Esc 结束",
+    "ui.palette_plane_rings": "旋转平面的圆环",
+    "ui.palette_plane_rings_tip": "最后一点处的两个圆环用于旋转三维直线所在的绘制平面。拖动圆环或输入角度；后续各点仍使用旋转后的平面。按 Tab 恢复。"
+  },
+  "de": {
+    "sketch.hint.line3d_turned_plane": "3D-Linie: gedrehte Ebene. Punkte in beliebigem Winkel in der Ebene anklicken; Tab dreht die Ebene zurück; Rechtsklick oder Esc zum Beenden",
+    "ui.palette_plane_rings": "Ringe zum Drehen der Ebene",
+    "ui.palette_plane_rings_tip": "Zwei Ringe am letzten Punkt drehen die Ebene, in der die 3D-Linie zeichnet. Ziehen Sie einen Ring oder geben Sie seinen Winkel ein; die Ebene bleibt für die nächsten Punkte gedreht. Tab dreht sie zurück."
+  },
+  "ko": {
+    "sketch.hint.line3d_turned_plane": "3D 선: 회전한 평면. 평면 안에서 원하는 각도로 점을 클릭하세요. Tab을 누르면 평면이 원래대로 돌아갑니다. 끝내려면 오른쪽 클릭하거나 Esc를 누르세요",
+    "ui.palette_plane_rings": "평면을 돌리는 링",
+    "ui.palette_plane_rings_tip": "마지막 점에 있는 두 링으로 3D 선을 그리는 평면을 돌립니다. 링을 끌거나 각도를 입력하세요. 다음 점에서도 평면은 돌아간 상태로 유지됩니다. Tab을 누르면 원래대로 돌아갑니다."
+  }
+}

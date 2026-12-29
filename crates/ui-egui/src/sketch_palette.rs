@@ -720,6 +720,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // on the face's surface. A mode of the tool, kept for the next time it runs.
     let surface_past_edge = crate::sketch_tools::surface_past_edge();
     let mut surface_past_edge_clicked = false;
+    // The rings that turn 3D Line's drawing plane (#11935): a mode of that tool, so it is here and
+    // not in Preferences; kept for the next time. With it, the angles they have turned the plane by.
+    let plane_tool = app.tool.as_ref().is_some_and(|t| t.cmd == crate::sketch3d::LINE3D) && crate::sketch3d::active(app);
+    let plane_rings = app.preferences.sketch_plane_rings;
+    let mut plane_rings_clicked = false;
+    let shown_angles = crate::sketch3d::plane_angles();
+    let mut plane_angles = shown_angles;
     let framing = app.preferences.frame_images_in_sketch;
     let mut frame_image = false;
     let fixed_offered = image_tool && crate::sketch_tools::fixed_plane_offered(app);
@@ -898,6 +905,24 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if image_tool {
             use_fixed = fixed_offered && fixed_plane_rows(ui);
             frame_image = frame_mode_row(ui, framing);
+            ui.add_space(t.space_6);
+        }
+        if plane_tool {
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                plane_rings_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "plane_rings",
+                    tr!(app, "ui.palette_plane_rings"),
+                    plane_rings,
+                    tr!(app, "ui.palette_plane_rings_tip"),
+                );
+                if plane_rings {
+                    for (label, angle) in ["X Angle", "Y Angle"].into_iter().zip(&mut plane_angles) {
+                        crate::ui_kit::row(ui, app.tr_label(label), |ui| crate::ui_kit::angle_field(ui, angle));
+                    }
+                }
+            });
+            section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
         }
         if blend_curve {
@@ -1192,6 +1217,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.set_status(error, true);
         }
         crate::sketch_dims::restore_box_focus(app, &ctx);
+    }
+    if plane_rings_clicked {
+        crate::sketch3d::show_plane_rings(app, !plane_rings);
+    } else if plane_angles != shown_angles {
+        crate::sketch3d::set_plane_angles(app, plane_angles);
     }
     if picks_inside_clicked {
         app.preferences.sketch_picks_inside_only = !picks_inside;

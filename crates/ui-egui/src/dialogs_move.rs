@@ -2512,7 +2512,7 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
             } else {
                 pivot(app, d).unwrap_or(j.pivot)
             };
-            Some(gizmo::Triad { center: base + world_t, translate, rotate, frame: j.frame, axes, rings })
+            Some(gizmo::Triad { center: base + world_t, translate, rotate, frame: j.frame, axes, rings, ball: true })
         }
         MoveConstraint::Free => {
             let t = Vec3::new(len(app, x).unwrap_or(0.0), len(app, y).unwrap_or(0.0), len(app, z).unwrap_or(0.0));

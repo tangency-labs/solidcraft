@@ -686,6 +686,12 @@ plane they draw in the same way.
 Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
 zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
 
+For a plane at any other angle, tick **Rings to turn the plane** in the Sketch Palette while 3D Line
+runs. Two rings show at the last point: drag the red one to turn the plane about its own X, the
+green one about its Y, or type **X Angle** and **Y Angle** in the palette. A ring stops at every
+5° when it is close to it. The plane stays turned for the next points, and while you orbit, pan or
+zoom; Tab turns it back to the plane it was before. The option is kept for the next time.
+
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in
 their plane joins them, tangent to both. The radius is a dimension with its own parameter, so

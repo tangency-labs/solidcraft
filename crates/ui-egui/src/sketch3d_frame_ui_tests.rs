@@ -2016,6 +2016,65 @@ fn a_square_shows_the_plane_a_3d_tool_draws_in() {
     assert_eq!(painted(&h), 0);
 }
 
+/// #11935: with the Sketch Palette's option on, two rings at the last point turn the plane 3D Line
+/// draws in, by a drag or a typed angle. The turn stays for the next points; Tab takes it back.
+#[test]
+fn rings_at_the_last_point_turn_the_plane_3d_line_draws_in() {
+    fn plane(h: &crate::scenario::Harness) -> Plane {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        crate::sketch3d::drawing_plane(&h.app, "sketch.line3d", &proj).unwrap().0
+    }
+    let near = |a: Vec3, b: Vec3| assert!(a.dist(b) < 1e-3, "{a:?} {b:?}");
+    let ring = |name: &str, turn: f64| json!({"gizmo":name,"turn":turn});
+    let toggle = json!({"click":{"handle":"sketch_palette:toggle:plane_rings"}});
+    let (mut h, sketch) = empty_3d_sketch("iso", "sketch.line3d");
+    h.step(&json!({"click":{"world":[10, 0, 0]}})).unwrap();
+    assert!(crate::scenario::handle_at("move_rx").is_none(), "no rings unless asked for");
+    h.step(&toggle).unwrap();
+    h.frames(3);
+    assert!(h.app.preferences.sketch_plane_rings);
+    near(plane(&h).normal(), Vec3::Z);
+    // The first ring turns the plane about its x, through the last point.
+    h.step(&json!({"drag":[ring("rx", 0.0), ring("rx", 30.0)]})).unwrap();
+    let (sin, cos) = 30f64.to_radians().det_sin_cos();
+    near(plane(&h).normal(), Vec3::new(0.0, -sin, cos));
+    near(plane(&h).origin, Vec3::new(10.0, 0.0, 0.0));
+    // A click on a ring draws nothing; one beside it lands on the turned plane.
+    h.step(&json!({"click":ring("ry", 200.0)})).unwrap();
+    let end = Vec3::new(10.0, 0.0, 0.0) + Vec3::X * 60.0 + Vec3::new(0.0, cos, sin) * 15.0;
+    h.step(&json!({"click":{"world":[end.x, end.y, end.z]}})).unwrap();
+    // The plane goes on to that point, as it is turned, also when the view turns to another side.
+    near(plane(&h).origin, end);
+    h.call("ui.view", json!({"view":"front"}));
+    h.frames(3);
+    near(plane(&h).normal(), Vec3::new(0.0, -sin, cos));
+    // An angle typed in the palette turns it about its y as well.
+    h.step(&json!({"click":{"handle":"dialog:angle:Y Angle"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"90"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    near(plane(&h).normal(), Vec3::X);
+    assert_eq!(crate::sketch3d::plane_angles(), [30.0, 90.0]);
+    // Tab gives the plane facing the view back, and the next Tab goes on from there.
+    h.step(&json!({"key":"Tab"})).unwrap();
+    assert_eq!(crate::sketch3d::plane_angles(), [0.0; 2]);
+    near(plane(&h).normal(), Vec3::Y);
+    h.step(&json!({"key":"Tab"})).unwrap();
+    near(plane(&h).normal(), Vec3::Z);
+    // Without the option the plane is not turned, and the line has the two points clicked.
+    crate::sketch3d::set_plane_angles(&mut h.app, [45.0, 0.0]);
+    assert!(plane(&h).normal().dist(Vec3::Z) > 0.1);
+    h.step(&toggle).unwrap();
+    h.frames(3);
+    near(plane(&h).normal(), Vec3::Z);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    let drawn = fit_points(&h, sketch);
+    assert_eq!((drawn.len(), drawn[0].len()), (1, 2), "{drawn:?}");
+    near(drawn[0][0], Vec3::new(10.0, 0.0, 0.0));
+    near(drawn[0][1], end);
+}
+
 /// From the iso view the 3D Point tool lands on the sketch plane, as it did before the drawing
 /// plane followed the view: the iso view faces the three planes alike and the sketch plane wins.
 #[test]

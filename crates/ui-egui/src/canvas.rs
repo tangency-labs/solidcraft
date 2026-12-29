@@ -675,6 +675,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // The triad only registers an egui hit widget after a handle is under the pointer.
     // Test its geometry before navigation, including the first frame entering a handle.
     crate::joint_handles::owns_pointer(app, proj, p)
+        || crate::sketch3d::on_plane_ring(app, proj, p)
         // Edit Canvas's image and grips: a press there drags the image, also where a preset's
         // left drag on empty space orbits (OpenSCAD).
         || crate::browser_canvas::owns_pointer(app, proj, p)
@@ -747,6 +748,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     quick_measure_paths(app, ui, painter, proj);
     let Some(mut d) = app.dialog.take() else {
         crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        crate::sketch3d::plane_rings(app, ui, painter, proj);
         return;
     };
     own_box_drag(ui.ctx(), d.opened);
@@ -1142,6 +1144,7 @@ pub(crate) fn sketch_move_triad(app: &SolveApp, d: &Dialog, pivot: Vec3) -> Opti
         frame: [px, py, pn],
         axes: [true, true, *three_d],
         rings: [false, false, true],
+        ball: true,
     })
 }
 

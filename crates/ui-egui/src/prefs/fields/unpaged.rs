@@ -202,6 +202,11 @@ macro_rules! unpaged_preferences {
             /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
             /// default): picks are as they always were.
             sketch_picks_inside_only: bool = false;
+            /// While 3D Line runs, two rings at its last point turn the plane it draws in, and their angles
+            /// show in the Sketch Palette (#11935). A mode of that tool, set there while it runs and kept for
+            /// the next time; no Preferences page shows or resets it. Off (the default): the tool draws in
+            /// the plane facing the view, or the one Tab chose, as it always has.
+            sketch_plane_rings: bool = false;
             /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
             /// straight onto the sketch plane (#14352). A drawing mode, set in the Sketch Palette beside
             /// Snap while a sketch is open and kept for the next sketch; no Preferences page shows or

@@ -65,11 +65,13 @@ pub struct Triad {
     pub axes: [bool; 3],
     /// Which rings show (with `rotate`).
     pub rings: [bool; 3],
+    /// Whether the centre ball shows.
+    pub ball: bool,
 }
 
 impl Triad {
     pub fn world(center: Vec3, translate: bool, rotate: bool) -> Triad {
-        Triad { center, translate, rotate, frame: DIRS, axes: [true; 3], rings: [true; 3] }
+        Triad { center, translate, rotate, frame: DIRS, axes: [true; 3], rings: [true; 3], ball: true }
     }
 
     /// In-plane directions of the ring about axis `i` (right-handed: e1 × e2 = axis).
@@ -159,7 +161,7 @@ pub fn handle_point(name: &str, by: Vec3, turn: f64) -> Option<Vec3> {
         "xz" => c + (fx + fz) * (0.35 * l),
         r if r.starts_with('r') => {
             let i = axis(&r[1..])?;
-            let (e1, e2) = Triad { center: c, translate: true, rotate: true, frame, axes: [true; 3], rings: [true; 3] }.basis(i);
+            let (e1, e2) = Triad { center: c, translate: true, rotate: true, frame, axes: [true; 3], rings: [true; 3], ball: true }.basis(i);
             let th = turn.to_radians();
             return Some(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l) + by);
         }
@@ -237,13 +239,15 @@ struct Shapes {
     arrows: Vec<(usize, Pos2, Pos2, Option<egui::Vec2>)>,
     planes: Vec<(usize, Ring<Pos2>)>,
     rings: Vec<(usize, Vec<Pos2>)>,
+    /// The centre, and whether its ball shows there.
     ball: Pos2,
+    has_ball: bool,
 }
 
 fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     let c = t.center;
     let ball = proj.to_screen(c)?;
-    let mut s = Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball };
+    let mut s = Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball, has_ball: t.ball };
     if t.translate {
         for (i, d) in t.frame.iter().enumerate().filter(|(i, _)| t.axes[*i]) {
             if let (Some(a), Some(b)) = (proj.to_screen(c + *d * (0.18 * l)), proj.to_screen(c + *d * l)) {
@@ -286,7 +290,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
 }
 
 fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
-    if s.ball.distance(p) < HIT_TOLERANCE {
+    if s.has_ball && s.ball.distance(p) < HIT_TOLERANCE {
         return Some(Handle::Ball);
     }
     if let Some((i, ..)) = s.arrows.iter().find(|(_, a, b, _)| seg_dist(p, *a, *b) < 6.0) {
@@ -362,7 +366,9 @@ pub(crate) fn paint_preview(painter: &egui::Painter, proj: &Proj, t: &Triad) {
     for (i, a, b, _) in &sh.arrows {
         arrow(painter, *a, *b, col(*i), false);
     }
-    painter.circle(sh.ball, 6.0, BALL, Stroke::new(1.5, BALL_RIM));
+    if sh.has_ball {
+        painter.circle(sh.ball, 6.0, BALL, Stroke::new(1.5, BALL_RIM));
+    }
 }
 
 /// Hit-test before registering the dynamic egui drag widget or changing the camera.
@@ -459,7 +465,7 @@ fn show_with(
         "rx" => t.rotate && t.rings[0],
         "ry" => t.rotate && t.rings[1],
         "rz" => t.rotate && t.rings[2],
-        "ball" => true,
+        "ball" => t.ball,
         _ => {
             t.translate
                 && n.chars().all(|c| match c {
@@ -506,7 +512,9 @@ fn show_with(
         }
     }
     let bc = if hot(Handle::Ball) { tk.accent } else { BALL };
-    if scale {
+    if !sh.has_ball {
+        // Rings alone.
+    } else if scale {
         painter.rect_filled(Rect::from_center_size(sh.ball, vec2(12.0, 12.0)), 1.0, bc);
     } else {
         painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, BALL_RIM));
