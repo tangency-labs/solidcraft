@@ -85,6 +85,9 @@ impl Movable {
 pub(crate) struct Placing {
     movable: std::sync::OnceLock<Movable>,
     identity: std::sync::OnceLock<std::sync::Arc<crate::history::History>>,
+    /// The record last asked for [`crate::placement::near_origin`], with its answer: the placed
+    /// copies of a part are all placed from the same record.
+    near: std::sync::Mutex<Option<(std::sync::Weak<Brep>, bool)>>,
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`crate::rigor::Rigor::Fast`] and has not proved ([`Body::unchecked_faces`]); empty: every
     /// face is proved, as every body was before the setting. Kept here, on the application's
@@ -95,6 +98,20 @@ pub(crate) struct Placing {
 }
 
 impl Placing {
+    /// [`crate::placement::near_origin`] of `source`, walked once for each record asked.
+    fn near_origin(&self, source: &std::sync::Arc<Brep>) -> bool {
+        let this = std::sync::Arc::downgrade(source);
+        let mut kept = self.near.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((record, near)) = kept.as_ref()
+            && record.ptr_eq(&this)
+        {
+            return *near;
+        }
+        let near = crate::placement::near_origin(source);
+        *kept = Some((this, near));
+        near
+    }
+
     /// A record's placing, nothing worked out yet, its faces `fast` unchecked.
     pub(crate) fn unchecked(fast: Vec<usize>) -> Placing {
         Placing { fast, ..Placing::default() }
@@ -3847,7 +3864,7 @@ impl Body {
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
         // would store the vertex before that check. `source` is the unmoved record.
-        if !crate::placement::within_coordinate_ceiling(&source, &motion) {
+        if !(motion.is_short() && self.placing.near_origin(&source)) && !crate::placement::within_coordinate_ceiling(&source, &motion) {
             return None;
         }
         Some(Body {
