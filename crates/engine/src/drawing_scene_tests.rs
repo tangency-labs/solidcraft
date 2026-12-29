@@ -233,7 +233,7 @@ fn built(s: &Session, sheet: u64) -> SheetScene {
 
 /// The provider's scene of `sheet` once nothing is waiting, asked for as the window does: what it
 /// shows, then a short piece of work, until there is none and no text waits for its font.
-fn settled(s: &mut Session, sheet: u64) -> SheetView {
+pub(crate) fn settled(s: &mut Session, sheet: u64) -> SheetView {
     let started = std::time::Instant::now();
     extract(s, sheet).unwrap();
     loop {
@@ -8183,7 +8183,7 @@ fn automatic_mark_inspect_reads_the_model_now_while_a_held_sheet_keeps_its_accep
 
 /// A block with a cross hole as two occurrences of one component and an exploded view, Apart, that moves
 /// the second: the session, the component, the first occurrence and Apart's id.
-fn holed_pair() -> (Session, u64, u64, u64) {
+pub(crate) fn holed_pair() -> (Session, u64, u64, u64) {
     let mut s = Session::default();
     let made = run(&mut s, "component.create", json!({"name": "Part"}));
     let (comp, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());

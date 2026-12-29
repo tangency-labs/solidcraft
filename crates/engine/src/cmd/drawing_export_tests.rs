@@ -1,12 +1,13 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
-use solidcraft_geom::Vec2Geom;
 use solidcraft_geom::paper::NoPictures;
+use solidcraft_geom::{Seg2Geom, Vec2Geom};
 use solidcraft_io::paper::{PngColour, paper_png};
+use solidcraft_kernel::api::Vec2;
 
 use super::*;
-use crate::drawing_scene::tests::{front_and_top, in_the_model, milestone_plate_script, nest, reopened};
+use crate::drawing_scene::tests::{front_and_top, holed_pair, in_the_model, milestone_plate_script, nest, reopened};
 use crate::schema::output_schema_for;
 use crate::schema::tests::conforms;
 use crate::tests::{Folder, png_size};
@@ -2337,6 +2338,214 @@ fn pdf_text(bytes: &[u8]) -> Vec<String> {
     runs
 }
 
+/// Two copies of the same drilled block. Let the timing probe observe each completed command
+/// without maintaining a second script. Return the sheet and the dimension on the first copy.
+fn assembly_sheet(s: &mut Session, first: u64, mut step: impl FnMut(&mut Session, &str, Value) -> Value) -> (Value, Value) {
+    let sheet = step(s, "drawing.create", json!({"template": "iso-a2-assembly"}))["sheets"][0]["id"].clone();
+    let front = step(s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [200, 200]}))["view"].clone();
+    let line = json!({"kind": "full", "points": [[65, 200], [335, 200]], "arrows": "right"});
+    step(s, "drawing.view.section", json!({"parent": front, "line_mm": line, "place": {"at": [200, 100]}}));
+    let point = |x| json!({"point": [x, 0, 20], "path": [first]});
+    let kind = json!({"linear": {"a": point(0), "b": point(100)}});
+    let dimension = step(s, "drawing.dimension.add", json!({"view": front, "kind": kind, "offset_mm": 12, "decimals": 0}));
+    step(s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    let balloon = step(s, "drawing.balloon.add", json!({"view": front, "edge": point(50), "at": [-140, 40]}));
+    assert_eq!(balloon["item"], "1");
+    (sheet, dimension["dimension"].clone())
+}
+
+/// Measurements from the files, in sheet millimetres. A hole centre is recorded only for
+/// a complete 12 mm contour. Text points are glyph origins in PDF and outline vertices in DXF.
+#[derive(Default)]
+struct PrintedPair {
+    edges: Vec<[Vec2; 2]>,
+    holes: Vec<Vec2>,
+    text: Vec<Vec2>,
+}
+
+impl PrintedPair {
+    fn check(mut self, format: &str, lettering: &[Vec2]) {
+        // Two 100 x 50 x 20 blocks, 150 apart, at 1:1 about (200, 200). The cut through
+        // the hole centres shows both walls of each bore across the full 50 mm depth.
+        let p = Vec2::new;
+        let missing = |sheet: &Self| {
+            let edge = |a, b| sheet.edges.contains(&[a, b]) || sheet.edges.contains(&[b, a]);
+            if ![125.0, 275.0].iter().all(|&x| sheet.holes.contains(&p(x, 200.0))) {
+                return Some("hole");
+            }
+            if !edge(p(75.0, 210.0), p(175.0, 210.0)) {
+                return Some("100 mm edge");
+            }
+            if ![119.0, 131.0, 269.0, 281.0].iter().all(|&x| edge(p(x, 75.0), p(x, 125.0))) {
+                return Some("section");
+            }
+            if !lettering.iter().all(|at| sheet.text.iter().any(|v| v.dist(*at) < 0.001)) {
+                return Some("lettering");
+            }
+            None
+        };
+        assert_eq!(missing(&self), None, "{format}");
+        // Damage the actual readback one feature at a time. Keeping the other copy must
+        // not hide a missing hole. The same line length at the wrong place must fail too.
+        let holes = self.holes.clone();
+        self.holes.retain(|v| v.x != 125.0);
+        assert_eq!(missing(&self), Some("hole"), "{format}");
+        self.holes = holes;
+        let edges = self.edges.clone();
+        for edge in &mut self.edges {
+            if edge.iter().all(|v| v.y == 210.0 && v.x < 200.0) {
+                edge.iter_mut().for_each(|v| v.x += 0.5);
+            }
+        }
+        assert_eq!(missing(&self), Some("100 mm edge"), "{format}");
+        self.edges = edges.clone();
+        self.edges.retain(|edge| !edge.iter().all(|v| v.x == 119.0));
+        assert_eq!(missing(&self), Some("section"), "{format}");
+        self.edges = edges;
+        for at in &mut self.text {
+            at.y += 0.5;
+        }
+        assert_eq!(missing(&self), Some("lettering"), "{format}");
+    }
+}
+
+fn pair_pdf(bytes: &[u8]) -> PrintedPair {
+    let pages = pdf_pages(bytes);
+    let [([0.0, 0.0, width, height], content)] = pages.as_slice() else { panic!("expected one A2 sheet") };
+    let unit = 72.0 / 25.4;
+    assert!((width / unit - 594.0).abs() < 0.001 && (height / unit - 420.0).abs() < 0.001);
+    assert!(content.starts_with(&format!("q {unit:.9} 0 0 {unit:.9} 0 0 cm")));
+    let mut print = PrintedPair::default();
+    let mut words = pdf_text(bytes).into_iter();
+    let (mut path, mut glyphs) = (Vec::new(), Vec::new());
+    let mut curved = false;
+    for line in content.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let point = |x: &str, y: &str| Vec2::new(x.parse().unwrap(), y.parse().unwrap());
+        match fields.as_slice() {
+            [x, y, "m"] => {
+                path.clear();
+                path.push(point(x, y));
+                curved = true;
+            }
+            [x, y, "l"] => {
+                path.push(point(x, y));
+                curved = false;
+            }
+            ["S"] if !curved && path.len() == 2 => print.edges.push([path[0], path[1]]),
+            [_, _, _, _, x, y, "c"] => path.push(point(x, y)),
+            ["s"] if curved && path.len() >= 5 && path.first() == path.last() => {
+                // The circle may start at any angle. Require a full turn of cubic endpoints
+                // on the circle, within the PDF writer's rounding.
+                for centre in [Vec2::new(125.0, 200.0), Vec2::new(275.0, 200.0)] {
+                    let on_circle = path.iter().all(|v| (v.dist(centre) - 6.0).abs() < 0.001);
+                    let turn: f64 = path
+                        .windows(2)
+                        .map(|w| {
+                            let (a, b) = (w[0] - centre, w[1] - centre);
+                            cad_geom::det::atan2(a.cross(b), a.dot(b))
+                        })
+                        .sum();
+                    if on_circle && (turn.abs() - std::f64::consts::TAU).abs() < 0.001 {
+                        print.holes.push(centre);
+                    }
+                }
+            }
+            [_, _, _, _, x, y, "Tm", _, "Tj"] => glyphs.push(point(x, y)),
+            ["ET"] => {
+                if matches!((words.next().as_deref(), glyphs.len()), (Some("100"), 3) | (Some("1"), 1)) {
+                    print.text.append(&mut glyphs);
+                }
+                glyphs.clear();
+            }
+            _ => {}
+        }
+    }
+    print
+}
+
+fn check_dxf_paper(text: &str, paper_mm: [f64; 2]) {
+    let header = |key: &str| text.split_once(key).unwrap().1.split_whitespace();
+    assert_eq!(header("$INSUNITS").take(2).collect::<Vec<_>>(), ["70", "4"]);
+    for (key, size) in [("$EXTMIN", [0.0, 0.0]), ("$EXTMAX", paper_mm)] {
+        let mut values = header(key);
+        for (code, mm) in ["10", "20"].into_iter().zip(size) {
+            assert_eq!(values.next(), Some(code));
+            assert_eq!(values.next().unwrap().parse::<f64>().unwrap(), mm);
+        }
+    }
+}
+
+/// A saved drawing with two paper sizes. The second export must not inherit the first sheet's size.
+#[test]
+fn the_ansi_b_and_a3_sheets_saved_by_0_69_0_keep_their_printed_sizes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/asme-tables-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "drawing.open", json!({"drawing": "Saved ASME"}));
+    let pages = pdf_pages(&exported(&mut s, json!({"format": "pdf"})));
+    assert_eq!(pages.len(), 2);
+    for (index, [width, height]) in [[431.8, 279.4], [420.0, 297.0]].into_iter().enumerate() {
+        let [x, y, w, h] = pages[index].0;
+        assert_eq!([x, y], [0.0, 0.0]);
+        assert!((w * 25.4 / 72.0 - width).abs() < 0.001 && (h * 25.4 / 72.0 - height).abs() < 0.001);
+        let sheet = ids::encode(s.drawing("test").unwrap().sheets[index].id);
+        let bytes = exported(&mut s, json!({"format": "dxf", "sheet": sheet}));
+        check_dxf_paper(std::str::from_utf8(&bytes).unwrap(), [width, height]);
+    }
+}
+
+fn pair_dxf(bytes: &[u8]) -> PrintedPair {
+    use solidcraft_io::DxfShape;
+    let text = std::str::from_utf8(bytes).unwrap();
+    check_dxf_paper(text, [594.0, 420.0]);
+    let file = solidcraft_io::read_dxf_file(text).unwrap();
+    let mut print = PrintedPair::default();
+    for entity in file.entities() {
+        match (file.layer(entity.layer()).unwrap().name(), entity.geometry()) {
+            ("VISIBLE", DxfShape::Polyline { points }) if points.len() == 2 => print.edges.push([points[0], points[1]]),
+            ("VISIBLE", DxfShape::Circle { c, r }) if *r == 6.0 => print.holes.push(*c),
+            ("TEXT", DxfShape::BulgedPolyline { vertices, .. }) => print.text.extend(vertices.iter().map(|v| v.at)),
+            ("TEXT", DxfShape::Spline { ctrl, .. } | DxfShape::Polyline { points: ctrl }) => print.text.extend_from_slice(ctrl),
+            _ => {}
+        }
+    }
+    print
+}
+
+#[test]
+fn the_reopened_assembly_prints_its_bores_section_and_dimension_in_place() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let (mut s, _, first, _) = holed_pair();
+    let (sheet, _) = assembly_sheet(&mut s, first, run);
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "pair.sc");
+    let scene = sheet_scene(&opened, ids::decode(sheet.as_str().unwrap()).unwrap());
+    let prepared = scene.prepare().unwrap();
+    let (mut pdf, mut dxf) = (Vec::new(), Vec::new());
+    // 12 mm offset and 1 mm gap above the edge. The balloon at (60, 240) centres
+    // 3.5 mm capitals. Use the sheet's font for the glyph outlines, not a reference export.
+    for (kind, label, x, baseline) in [(ObjectKind::Dimension, "100", 125.0, 223.0), (ObjectKind::Balloon, "1", 60.0, 238.25)] {
+        let group = prepared.groups().iter().find(|g| g.kind == kind).unwrap();
+        let run = group
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Text(run) if run.text == label => Some(run),
+                _ => None,
+            })
+            .unwrap();
+        assert!((run.origin.x + run.reach() / 2.0 - x).abs() < 0.001 && (run.origin.y - baseline).abs() < 0.001, "{label}");
+        pdf.extend(run.glyphs.iter().map(|g| run.placement(g)(Vec2::ZERO)));
+        for outline in run.outlines(prepared.font(run).unwrap()) {
+            dxf.extend(outline.segs.iter().map(|seg| seg.start()));
+        }
+    }
+    pair_pdf(&exported(&mut opened, json!({"sheet": sheet, "format": "pdf"}))).check("PDF", &pdf);
+    pair_dxf(&exported(&mut opened, json!({"sheet": sheet, "format": "dxf"}))).check("DXF", &dxf);
+}
+
 /// A PDF read back: each page's MediaBox in points and its content stream, inflated, in page order.
 fn pdf_pages(bytes: &[u8]) -> Vec<([f64; 4], String)> {
     use std::io::Read;
@@ -3349,5 +3558,66 @@ fn views_sharing_a_centre_export_the_same_bytes_too() {
     let first = export();
     for _ in 0..11 {
         assert_eq!(export(), first);
+    }
+}
+
+/// Measure through the last provider update, including text. These are engine timings in new
+/// sessions in one process. They exclude window presentation and have no machine-specific limit.
+#[test]
+#[ignore = "prints drawing timings on the assembly used for the paper checks"]
+fn assembly_sheet_timings() {
+    use crate::drawing_scene::{Status, tests::settled};
+    use std::time::Instant;
+
+    for trial in 1..=5 {
+        let (mut s, _, first, _) = holed_pair();
+        let report = |name: &str, start: Instant| {
+            println!("assembly {trial} {name} {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
+        };
+        let complete = |s: &mut Session| {
+            let drawing = s.drawing("test").unwrap();
+            let (sheet, count) = (drawing.sheets[0].id, drawing.views.len());
+            let shown = settled(s, sheet);
+            assert!(shown.stale.is_empty() && shown.stale_dimensions.is_empty());
+            assert_eq!(shown.views.len(), count);
+            assert!(shown.views.iter().all(|v| v.status == Status::Drawn));
+            assert!(shown.dimensions.iter().all(|d| d.drawn));
+        };
+        let (sheet, dimension) = assembly_sheet(&mut s, first, |s, name, params| {
+            let start = Instant::now();
+            let reply = run(s, name, params);
+            complete(s);
+            report(name, start);
+            reply
+        });
+        let drawing = ids::encode(s.drawing("test").unwrap().id);
+        let folder = Folder::new(&format!("drawing-timings-{trial}"));
+        let path = folder.path("assembly.sc");
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut opened = Session::default();
+        let start = Instant::now();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        run(&mut opened, "drawing.open", json!({"drawing": drawing}));
+        complete(&mut opened);
+        report("reopen", start);
+        let inspect = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": dimension}));
+        let before = inspect(&mut opened);
+        let start = Instant::now();
+        in_the_model(&mut opened, "occurrence.move", json!({"occurrence": first, "translate": [5, 0, 0], "capture": true, "move_grounded": true}));
+        complete(&mut opened);
+        let after = inspect(&mut opened);
+        report("move and track dimension", start);
+        assert_eq!(after["exact"], true);
+        assert!((after["value"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+        assert_ne!(before["layout"]["extension_lines"], after["layout"]["extension_lines"]);
+        for format in ["pdf", "dxf"] {
+            let mut params = json!({"sheet": sheet, "format": format});
+            let path = folder.path(&format!("assembly.{format}"));
+            params["path"] = json!(path);
+            let start = Instant::now();
+            run(&mut opened, CMD, params);
+            report(format, start);
+            assert!(std::fs::metadata(path).unwrap().len() > 0);
+        }
     }
 }
