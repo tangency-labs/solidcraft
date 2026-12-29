@@ -27425,6 +27425,9 @@ mod tests {
         // Hidden while its mesh is made, then shown.
         show(&mut app, false);
         assert_eq!(thin_now(&app), ["Ink1", "Ink2"]);
+        let walks = thin_walks(&app);
+        assert_eq!(thin_now(&app), ["Ink1", "Ink2"]);
+        assert_eq!(thin_walks(&app), walks, "a hidden body with no mesh costs no more than a shown one");
         drop(held);
         ink_made(&app);
         show(&mut app, true);
@@ -27445,11 +27448,11 @@ mod tests {
         assert!((height("Ink1") - 75.62).abs() < 1e-3 && (height("Ink2") - 1.64).abs() < 1e-3);
         // Deleted, the others stay in their places.
         app.run("solid.remove", json!({"bodies": ["Ink2"]})).unwrap();
-        assert_eq!(thin_now(&app), ["Ink"]);
+        assert_eq!(thin_now(&app), ["Ink", "Ink1"]);
         // Replaced under its name by a wide body.
         app.run("solid.remove", json!({"bodies": ["Ink"]})).unwrap();
         app.run("solid.box", json!({"length": 20, "width": 9, "height": 1, "corner": [15, 12, 3], "body_name": "Ink", "operation": "new"})).unwrap();
-        assert!(thin_now(&app).is_empty());
+        assert_eq!(thin_now(&app), ["Ink1"]);
     }
 
     /// A zoom back before a zoom's blocks are all rebuilt brings the scene key back to the
