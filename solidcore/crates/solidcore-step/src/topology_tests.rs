@@ -5932,6 +5932,23 @@ fn a_straight_spline_edge_that_turns_back_is_the_segment_between_its_vertices() 
     assert!(!s.notes.iter().any(|n| n == note), "{:?}", s.notes);
 }
 
+/// Only the part of a spline between an edge's vertices is asked whether it turns back: this one,
+/// of degree 1, runs back from its start to (-1, 0) and only forward from there. A rational one with
+/// the same points says the same.
+#[test]
+fn a_straight_spline_turns_back_only_where_the_edge_runs() {
+    use solidcore_record::brep::Curve;
+    let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0];
+    let points = vec![[0.0; 3], [-1.0, 0.0, 0.0], [1.0, -0.001, 0.0], [2.0, 0.001, 0.0], [3.0, -0.001, 0.0], [4.0, 0.0, 0.0]];
+    let homogeneous = points.iter().map(|p: &[f64; 3]| [2.0 * p[0], 2.0 * p[1], 2.0 * p[2], 2.0]).collect();
+    let rational = Curve::RationalSpline { knots: knots.clone(), homogeneous };
+    for c in [Curve::Spline { knots, points }, rational] {
+        assert!(straight_spline(&c, 0.0011), "{c:?}");
+        assert!(straight_spline_turns_back(&c, [0.0, 5.0], 0.0011), "{c:?}");
+        assert!(!straight_spline_turns_back(&c, [2.0, 4.0], 0.0011), "{c:?}");
+    }
+}
+
 /// Two blocks, 12 x 12 x 5 below z = 0 and 8 x 8 x 5 above it, joined through a round hole of
 /// radius `r` in the faces where they meet, whose rim is loose: it keeps two opposite quarter arcs
 /// of its four, and each of their two vertices stands midway between the arc ends it joins,

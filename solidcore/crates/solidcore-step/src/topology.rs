@@ -1383,7 +1383,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         // (`raise_vertex`).
         // A straight B-spline that turns back on its line is that segment too (#12805).
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
-        let turns_back = straight_spline_turns_back(&curve, self.asm.tol);
+        let turns_back = straight_spline_turns_back(&curve, interval, self.asm.tol);
         if (far || turns_back) && !closed && ps != pe {
             let line = matches!(curve, BCurve::Line { .. });
             if line || straight_spline(&curve, self.asm.tol) {
@@ -2971,23 +2971,18 @@ fn control_points(c: &BCurve) -> Option<Vec<Vec3>> {
     }
 }
 
-/// Whether `c` is a [`straight_spline`] whose control points step back along its line by more than
-/// `tol` (mm) from one they have passed. The curve can then run past an end or over itself, and as
-/// an edge it has a point where it stops and turns round, which nothing can be cut along.
-fn straight_spline_turns_back(c: &BCurve, tol: f64) -> bool {
-    if !straight_spline(c, tol) {
-        return false;
-    }
-    let Some(points) = control_points(c) else { return false };
-    let (Some(&a), Some(&z)) = (points.first(), points.last()) else { return false };
-    let span = z - a;
-    let along = span * (1.0 / span.len());
-    let mut farthest = f64::NEG_INFINITY;
-    points.iter().any(|&p| {
-        let at = (p - a).dot(along);
-        farthest = farthest.max(at);
-        farthest - at > tol
-    })
+/// Whether `c` is a [`straight_spline`] whose piece on `interval`, the part the edge uses, steps back
+/// along its line by more than `tol` (mm). The edge can then run past an end or over itself, and has
+/// a point where it stops and turns round, which nothing can be cut along.
+fn straight_spline_turns_back(c: &BCurve, interval: [f64; 2], tol: f64) -> bool {
+    use solidcore_nurbs::spline::{HPoint, piece_steps_back};
+    let (knots, ctrl): (_, Vec<HPoint>) = match c {
+        BCurve::Spline { knots, points, .. } => (knots, points.iter().map(|&[x, y, z]| HPoint { x, y, z, w: 1.0 }).collect()),
+        BCurve::RationalSpline { knots, homogeneous, .. } => (knots, homogeneous.iter().map(|&[x, y, z, w]| HPoint { x, y, z, w }).collect()),
+        _ => return false,
+    };
+    let Some(degree) = knots.len().checked_sub(ctrl.len() + 1) else { return false };
+    straight_spline(c, tol) && piece_steps_back(degree, knots, &ctrl, interval, tol)
 }
 
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those
