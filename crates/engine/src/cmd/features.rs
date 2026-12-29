@@ -2183,7 +2183,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         param_warnings: Vec::new(),
         picks,
         error: failure,
-        material: None,
+        material: s.doc.feature(id).and_then(super::step_material::text),
         entry: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
