@@ -8760,3 +8760,83 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
 }
+
+/// Closing an offset's ends with half circles leaves its source where it is when the distance
+/// changes (#14925): the half circles go along with the ends, and the solve has nothing to do.
+#[test]
+fn half_circles_on_an_offsets_ends_leave_its_source_where_it_is() {
+    let line = |sk: &mut Sketch, p: usize, q: usize| sk.add_line_pts(p, q, None).unwrap();
+    // Each case: the source's corners, or the centre and ends of an arc.
+    for (what, at) in [
+        ("line", vec![v(5., 5.), v(35., 12.)]),
+        ("corner", vec![v(5., 5.), v(35., 12.), v(30., 40.)]),
+        ("arc", vec![v(3., -20.), v(23., -5.), v(-12., 0.)]),
+    ] {
+        let mut sk = Sketch::new();
+        let (mut sources, mut outputs, mut centre) = (Vec::new(), Vec::new(), None);
+        // The offset is drawn anywhere: its refresh places it.
+        for (own, by) in [(true, v(0., 0.)), (false, v(1., 3.))] {
+            let p: Vec<usize> = at.iter().map(|p| sk.add_point(*p + by, None).unwrap()).collect();
+            let list = if own { &mut sources } else { &mut outputs };
+            if what == "arc" {
+                // Round the source's own centre.
+                let c = *centre.get_or_insert(p[0]);
+                list.push(sk.add_arc(at[0], at[1], at[2], [Some(c), Some(p[1]), Some(p[2])], None).unwrap());
+            } else {
+                list.extend(p.windows(2).map(|w| line(&mut sk, w[0], w[1])));
+            }
+        }
+        let id = |sk: &Sketch, c: &usize| sk.curves[*c].id.clone();
+        let distance = if what == "arc" { -2. } else { 2. };
+        sk.offsets.push(crate::OffsetChain {
+            sources: sources.iter().map(|c| (id(&sk, c), true)).collect(),
+            outputs: outputs.iter().map(|c| id(&sk, c)).collect(),
+            distance,
+            closed: false,
+            free_ends: false,
+            topology: None,
+            left_out: Default::default(),
+        });
+        let output = id(&sk, &outputs[0]);
+        sk.add_constraint(ConstraintKind::OffsetDistance { output, value: 2., reverse: distance < 0. }, None).unwrap();
+        sk.refresh_offsets().unwrap();
+        let ends = |sk: &Sketch, list: &[usize]| {
+            let (first, last) = (sk.curves[list[0]].kind.ends().unwrap(), sk.curves[*list.last().unwrap()].kind.ends().unwrap());
+            [first.0, last.1]
+        };
+        let (from, to) = (ends(&sk, &sources), ends(&sk, &outputs));
+        let mut caps = Vec::new();
+        for (k, curve) in [outputs[0], *outputs.last().unwrap()].into_iter().enumerate() {
+            let (p, q) = (sk.points[from[k]].pos, sk.points[to[k]].pos);
+            // Counter-clockwise round the end, away from the source.
+            let (p, q, own, other) = if (k == 0) == (distance > 0.) { (q, p, to[k], from[k]) } else { (p, q, from[k], to[k]) };
+            let arc = sk.add_arc(p.lerp(q, 0.5), p, q, [None, Some(own), Some(other)], None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: curve, b: arc }, None).unwrap();
+            caps.push(arc);
+        }
+        let source_points: Vec<usize> = sources.iter().flat_map(|c| sk.curves[*c].kind.point_ids()).collect();
+        let before: Vec<Vec2> = source_points.iter().map(|p| sk.points[*p].pos).collect();
+        for wanted in [3., 0.5, 8.] {
+            let old = sk.driving_values();
+            let stored: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+            for c in &mut sk.constraints {
+                if matches!(c.kind, ConstraintKind::OffsetDistance { .. }) {
+                    c.kind.set_value(wanted);
+                }
+            }
+            sk.refresh_offsets().unwrap();
+            let report = solve_after_edit(&mut sk, &old, Some(&stored));
+            assert!(report.keeps_orientation(), "{what} {wanted}: {report:?}");
+            let now: Vec<Vec2> = source_points.iter().map(|p| sk.points[*p].pos).collect();
+            assert!(before.iter().zip(&now).all(|(a, b)| a.dist(*b) < 1e-9), "{what} {wanted}: {before:?} became {now:?}");
+            for (arc, own) in caps.iter().zip([sources[0], *sources.last().unwrap()]) {
+                assert!((sk.radius(*arc).unwrap() - wanted / 2.).abs() < 1e-9, "{what} {wanted}: {:?}", sk.radius(*arc));
+                // It goes round outside the end.
+                let [c, a, _] = sk.curves[*arc].kind.point_ids()[..] else { panic!("an arc") };
+                let (c, a, (p, q)) = (sk.points[c].pos, sk.points[a].pos, sk.curves[own].kind.ends().unwrap());
+                let middle = sk.points[p].pos.lerp(sk.points[q].pos, 0.5);
+                assert!((c + (a - c).perp()).dist(middle) > c.dist(middle), "{what} {wanted}");
+            }
+        }
+    }
+}

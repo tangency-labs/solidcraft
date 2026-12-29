@@ -6680,7 +6680,8 @@ struct Caps {
 }
 
 /// The two free ends of the open chain `ids` form, each as its curve and end point. `None` for a
-/// closed chain, a circle or an infinite line.
+/// closed chain, a circle or an infinite line. Ends join as in [`chain`]: at one point or at most
+/// [`ENDPOINT_JOIN`] apart.
 fn chain_ends(sk: &Sketch, ids: &[String]) -> Option<[(usize, usize); 2]> {
     let mut all = Vec::new();
     // A picked curve can be listed twice.
@@ -6695,7 +6696,7 @@ fn chain_ends(sk: &Sketch, ids: &[String]) -> Option<[(usize, usize); 2]> {
             all.extend([(c, a, sk.point(a)?), (c, b, sk.point(b)?)]);
         }
     }
-    let free = |i: usize, q: Vec2| !all.iter().enumerate().any(|(k, (_, _, other))| k != i && other.dist(q) < TOL * 10.0);
+    let free = |i: usize, q: Vec2| !all.iter().enumerate().any(|(k, (_, _, other))| k != i && other.dist(q) <= ENDPOINT_JOIN);
     let mut ends = all.iter().enumerate().filter(|(i, (_, _, q))| free(*i, *q)).map(|(_, (c, p, _))| (*c, *p));
     let found = [ends.next()?, ends.next()?];
     ends.next().is_none().then_some(found)
@@ -6730,7 +6731,7 @@ fn close_offset_ends(sk: &mut Sketch, cmd: &str, sources: &[String], outer: &[(V
         if pair.len() == 1 {
             pair.push(own);
         }
-        let [(curve, p), (_, q)] = pair[..] else { return Err(short()) };
+        let [(curve, p), (facing, q)] = pair[..] else { return Err(short()) };
         let (a, b) = (at(sk, p)?, at(sk, q)?);
         if ends == OffsetEnds::Line {
             caps.curves.push(sk.add_line_pts(p, q, None)?);
@@ -6750,6 +6751,12 @@ fn close_offset_ends(sk: &mut Sketch, cmd: &str, sources: &[String], outer: &[(V
         caps.curves.push(arc);
         // Its ends are the offset's; the tangency holds its centre halfway between them.
         caps.constraints.push(add_c(sk, ConstraintKind::Tangent { a: curve, b: arc })?);
+        // An offset's free end could slide past the end it faces and leave a kink there: the
+        // tangency at that end too keeps the arc a half circle, and the two ends together. An
+        // offset that places its ends itself (always so for a spline) needs none.
+        if sk.offset_pinned_point_curve(p).is_none() {
+            caps.constraints.push(add_c(sk, ConstraintKind::Tangent { a: facing, b: arc })?);
+        }
     }
     Ok(())
 }

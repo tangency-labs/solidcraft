@@ -526,7 +526,8 @@ room again is refused, and the offset has to be deleted and made again.
 **Ends** closes an offset of an open chain, with straight lines (**Line**) or half circles
 (**Arc**) at both ends. A one-sided offset is joined to the curves you picked, a symmetric or
 two-sided one to its other side. The new curves are ordinary sketch geometry and follow the
-distance. **Open** leaves the ends as they are.
+distance. **Open** leaves the ends as they are. With **Free endpoints**, a half circle keeps
+the two ends it joins straight across from each other; a line lets them slide.
 
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one

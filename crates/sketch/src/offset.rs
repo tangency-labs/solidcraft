@@ -732,8 +732,50 @@ impl Sketch {
         // it would put the joined line back on its exact parallel.
         candidate.refresh_freeform_offsets()?;
         candidate.refresh_freeform_chain_offsets()?;
+        candidate.carry_offset_end_arcs();
         *self = candidate;
         Ok(())
+    }
+
+    /// Put the centre of each half circle that closes an offset's end between its ends again
+    /// (#14925). The refresh above moved only the offset's own points. Left to the solve, the
+    /// half circle would pull the source along with its centre, although nothing asked the
+    /// source to move.
+    ///
+    /// The ends and the tangency at one of them settle the centre: it is on the curve's normal
+    /// there, as far from one end as from the other. An arc that would not be a half circle is
+    /// left to the solve as it was.
+    fn carry_offset_end_arcs(&mut self) {
+        /// A fitted spline's end stands across from its source's only nearly: how far off the
+        /// middle the centre may be, by the distance between the ends.
+        const ACROSS: f64 = 0.01;
+        let output = |curve: &crate::Curve| self.offsets.iter().any(|o| o.owns_output(&curve.id)) || self.is_freeform_offset_output(&curve.id);
+        let centred = |curve: usize, arc: usize| -> Option<(usize, Vec2)> {
+            let (made, closing) = (self.curves.get(curve)?, self.curves.get(arc)?);
+            let ((p, q), CurveKind::Arc { c, a, b }) = (made.kind.ends()?, &closing.kind) else { return None };
+            let (shared, other) = if [p, q].contains(a) { (*a, *b) } else { (*b, *a) };
+            if ![p, q].contains(&shared) || !output(made) || output(closing) || self.points.get(*c)?.fixed {
+                return None;
+            }
+            let (from, to) = (self.point(shared)?, self.point(other)?);
+            let normal = crate::solver::direction_at(self, curve, shared)?.perp();
+            let middle = from.lerp(to, 0.5);
+            let centre = crate::intersect_infinite_lines(from, normal, middle, (to - from).perp())?;
+            (centre.dist(middle) <= ACROSS * from.dist(to)).then_some((*c, centre))
+        };
+        let centres: Vec<(usize, Vec2)> = self
+            .constraints
+            .iter()
+            .filter_map(|constraint| match constraint.kind {
+                ConstraintKind::Tangent { a, b } if !constraint.driven => centred(a, b).or_else(|| centred(b, a)),
+                _ => None,
+            })
+            .collect();
+        for (c, at) in centres {
+            if let Some(centre) = self.points.get_mut(c) {
+                centre.pos = at;
+            }
+        }
     }
 
     /// Pull a tangent line's offset onto the offset of the curve it ends on.

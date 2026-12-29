@@ -3524,6 +3524,11 @@ pub fn joints_doubled_back(before: &Sketch, after: &Sketch) -> Vec<String> {
     doubled_joints(after, &joints)
 }
 
+/// Unit tangent of curve `c` at its point `p`, where the sketch is now.
+pub(crate) fn direction_at(sk: &Sketch, c: usize, p: usize) -> Option<Vec2> {
+    State { sk, lay: &as_it_stands(sk), x: &[] }.tangent_at(c, p)
+}
+
 /// The layout that reads every point and radius of `sk` where it is, with no variables.
 fn as_it_stands(sk: &Sketch) -> Layout {
     Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() }
