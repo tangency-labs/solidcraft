@@ -241,8 +241,8 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     candidates.next().is_none().then_some(found)
 }
 
-/// Whether, and how surely, a joint picked at `point` on the face `name` of `old` may go to face `index` of `new`, which
-/// lies there now: it still has the name, is the same face, or is the only one on that surface that can
+/// Whether, and how surely, a joint picked at `point` on the face `name` of `old` may go to face
+/// `index` of `new`, which lies there now: it still has the name, is the same face, or is the only one on that surface that can
 /// be it, since every other one there is accounted for.
 fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&ModelBody, usize)) -> Option<Follows> {
     if crate::naming::faces_with_stem(new, name).contains(&index) {
@@ -263,6 +263,41 @@ enum Follows {
     Surely,
     /// It is not in the same place and of the same size, but no other face is left that could be it.
     OnlyOneLeft,
+}
+
+/// A joint or named joint origin that went to a face which is not in the same place and of the same
+/// size as the one it was on ([`Follows::OnlyOneLeft`]), or a joint origin whose face is lost.
+struct ChangedFace {
+    /// The first of the updated links it did so for.
+    link: usize,
+    /// The joint's id; `None` for a named joint origin.
+    joint: Option<u64>,
+    name: String,
+    constraint: bool,
+    /// Which of the joint's two sides, 1 or 2.
+    sides: Vec<u8>,
+    /// Another face lies where a joint origin was: it did not go there, and its own is lost.
+    lost: bool,
+}
+
+impl ChangedFace {
+    /// What Update Links says of it: which joint, and how to pick the face again.
+    fn line(&self) -> String {
+        let (what, again) = if self.joint.is_none() {
+            ("joint origin", "delete this joint origin and place it again with Joint Origin".to_string())
+        } else {
+            let (command, field) = if self.constraint { ("Edit Constraint", "Reference") } else { ("Edit Joint", "Component") };
+            let fields: Vec<String> = self.sides.iter().map(|side| format!("{field} {side}")).collect();
+            ("joint", format!("pick {} again in {command}", fields.join(" and ")))
+        };
+        let name = &self.name;
+        if self.lost {
+            return format!("{what} {name}: the face it was on is lost. To put it on a face, {again}");
+        }
+        format!(
+            "{what} {name} is now on a face that is not in the same place and of the same size as the one it was on. If it is the wrong face, {again}"
+        )
+    }
 }
 
 /// Whether faces `was` of `old` and `index` of `new` are the only ones on `was`'s surface that no other
@@ -375,13 +410,14 @@ impl Document {
             None
         };
         // A joint face that Update Links split follows the piece at its own pick, per source.
-        for (note, &(feature, before, after)) in notes.iter_mut().zip(links) {
+        let mut changed: Vec<ChangedFace> = Vec::new();
+        for (link, &(feature, before, after)) in links.iter().enumerate() {
             let joints = self.assembly.joints.iter_mut().flat_map(|joint| {
-                let label = format!("joint {}", joint.name);
-                [(label.clone(), &mut joint.a), (label, &mut joint.b)]
+                let (id, name, constraint) = (Some(joint.id), joint.name.as_str(), joint.constraint.is_some());
+                [(id, name, constraint, 1, &mut joint.a), (id, name, constraint, 2, &mut joint.b)]
             });
-            let origins = self.assembly.origins.iter_mut().map(|named| (format!("joint origin {}", named.name), &mut named.origin));
-            for (label, origin) in joints.chain(origins) {
+            let origins = self.assembly.origins.iter_mut().map(|named| (None, named.name.as_str(), false, 1, &mut named.origin));
+            for (joint, holder, constraint, side, origin) in joints.chain(origins) {
                 let Some(component) = self.occurrences.iter().find(|o| o.id == origin.part()).map(|o| o.component) else { continue };
                 for (name, pick) in joint_face_picks(&mut origin.snap) {
                     for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
@@ -391,20 +427,32 @@ impl Document {
                         }
                         let local =
                             self.body_offsets.get(old.definition_name()).and_then(crate::mat_inverse).map_or(pick, |m| crate::apply_point(&m, pick));
-                        if let Some(index) = linked_face_at(old, new, name, local)
-                            && let Some(follows) = joint_follows((old, name, local), (new, index))
-                            && let Some(replacement) = crate::naming::face_names(new).get(index)
-                        {
+                        let Some(index) = linked_face_at(old, new, name, local) else { continue };
+                        let follows = joint_follows((old, name, local), (new, index));
+                        let lost = follows.is_none();
+                        if !lost && let Some(replacement) = crate::naming::face_names(new).get(index) {
                             *name = replacement.clone();
-                            let line = format!(
-                                "{label} is now on a face that is not in the same place and of the same size as the one it was on. Check that it is the right face"
-                            );
-                            if follows == Follows::OnlyOneLeft && !note.contains(&line) {
-                                note.push(line);
+                        }
+                        // A joint whose face is lost is an error of its own; a joint origin has none.
+                        if follows == Some(Follows::Surely) || lost && joint.is_some() {
+                            continue;
+                        }
+                        match changed.iter_mut().find(|c| c.joint == joint && c.name == holder) {
+                            Some(c) => {
+                                c.lost |= lost;
+                                if !c.sides.contains(&side) {
+                                    c.sides.push(side);
+                                }
                             }
+                            None => changed.push(ChangedFace { link, joint, name: holder.to_string(), constraint, sides: vec![side], lost }),
                         }
                     }
                 }
+            }
+        }
+        for face in &changed {
+            if let Some(note) = notes.get_mut(face.link) {
+                note.push(face.line());
             }
         }
         // The same walk as the renewal, which renews nothing without a design to read.

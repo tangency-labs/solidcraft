@@ -11429,6 +11429,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What becomes of a joint, and of a named joint origin, on top of a linked part's boss when the
+    /// part changes (#44006). It never goes to another boss that came to the place without a word:
+    /// it stays where the face is the one it was or can be no other, and where that face is not in
+    /// the same place and of the same size, one line names the joint and says how to pick again.
+    #[test]
+    fn a_joint_on_a_linked_face_does_not_go_to_another_one_without_a_word() {
+        #[derive(PartialEq, Debug)]
+        enum Then {
+            /// It stays, with nothing to say.
+            Stays,
+            /// It stays, and the line says that the face is another one.
+            Said,
+            /// Its face is lost, and that is said.
+            Lost,
+        }
+        use Then::{Lost, Said, Stays};
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-joint-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A boss 10 deep and 10 high, by where it starts and how wide it is.
+        let boss = |s: &mut Session, name: &str, (x, width): (f64, f64)| {
+            let at = json!({"length": width, "width": 10, "height": 10, "corner": [x, 15, 10], "operation": "join", "name": name});
+            run(s, "solid.box", at);
+        };
+        let hole = |s: &mut Session| {
+            run(s, "solid.cylinder", json!({"radius": 1, "height": 40, "base": [21.5, 16.5, -5], "operation": "cut", "name": "Hole"}));
+        };
+        let slot = |s: &mut Session| {
+            let cut = json!({"length": 1, "width": 30, "height": 5, "corner": [22, 5, 16], "operation": "cut", "name": "Slot"});
+            run(s, "solid.box", cut);
+        };
+        let own = (20.0, 10.0);
+        // The second boss as it was made, what is made again (own boss, second boss), what is cut
+        // then, and what becomes of the joint. `None` for a boss that is not touched, a width of
+        // nothing for one that is deleted and not made again.
+        type Made = Option<(f64, f64)>;
+        let gone = Some((0.0, 0.0));
+        let cases: [(&str, Made, [Made; 2], &str, Then); 21] = [
+            ("as it was", None, [Some(own), None], "", Stays),
+            ("as it was beside another", Some((45.0, 10.0)), [Some(own), None], "", Stays),
+            ("both as they were", Some((45.0, 10.0)), [Some(own), Some((45.0, 10.0))], "", Stays),
+            ("only cut in two", None, [None, None], "slot", Stays),
+            ("only cut in two beside another", Some((45.0, 10.0)), [None, None], "slot", Stays),
+            ("moved", None, [Some((23.0, 10.0)), None], "", Said),
+            ("moved beside another", Some((45.0, 10.0)), [Some((23.0, 10.0)), None], "", Said),
+            ("wider", None, [Some((18.0, 14.0)), None], "", Said),
+            ("wider beside another", Some((45.0, 10.0)), [Some((18.0, 14.0)), None], "", Said),
+            ("narrower beside another", Some((45.0, 10.0)), [Some((22.0, 6.0)), None], "", Said),
+            ("a hole beside another", Some((45.0, 10.0)), [Some(own), None], "hole", Said),
+            ("moved, the other made again as it was", Some((45.0, 10.0)), [Some((23.0, 10.0)), Some((45.0, 10.0))], "", Said),
+            ("made again and cut in two", None, [Some(own), None], "slot", Lost),
+            ("made again and cut in two beside another", Some((45.0, 10.0)), [Some(own), None], "slot", Lost),
+            ("two equal ones both moved a little", Some((45.0, 10.0)), [Some((23.0, 10.0)), Some((48.0, 10.0))], "", Lost),
+            ("two equal ones moved, the other under the pick", Some((45.0, 10.0)), [Some((0.0, 10.0)), Some((22.0, 10.0))], "", Lost),
+            ("the other one under the pick", Some((45.0, 14.0)), [Some((2.0, 10.0)), Some((22.0, 14.0))], "", Lost),
+            ("a narrower one inside its place", Some((45.0, 14.0)), [Some((2.0, 10.0)), Some((23.0, 6.0))], "", Lost),
+            ("gone, the other one in its place", Some((45.0, 14.0)), [gone, Some((22.0, 14.0))], "", Lost),
+            // No shape tells these from the boss made again wider: the line says it.
+            ("gone, a new one in its place", None, [gone, Some((22.0, 14.0))], "", Said),
+            ("another part of the plate only", None, [None, Some((45.0, 10.0))], "", Stays),
+        ];
+        for (case, second, again, cut, then) in cases {
+            let path = dir.join(format!("{}.sc", case.replace([' ', ','], "-")));
+            let mut part = Session::default();
+            run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+            boss(&mut part, "Boss", own);
+            if let Some(at) = second {
+                boss(&mut part, "Second", at);
+            }
+            run(&mut part, "file.save", json!({"path": path}));
+
+            let mut s = Session::default();
+            run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}));
+            run(&mut s, "component.create", json!({"name": "Peg", "parent": "root", "grounded": false}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 5, "base": [100, 0, 0], "operation": "new", "body_name": "Peg"}));
+            let sides = json!({"type": "rigid", "name": "Hold", "a": {"occurrence": "Base:1", "face": [25, 20, 20]}, "b": {"occurrence": "Peg:1", "face": [100, 0, 0]}});
+            run(&mut s, "joint.create", sides);
+            run(&mut s, "joint.origin", json!({"name": "Seat", "occurrence": "Base:1", "face": [25, 20, 20]}));
+
+            for (name, there, at) in [("Boss", true, again[0]), ("Second", second.is_some(), again[1])] {
+                let Some(at) = at else { continue };
+                if there {
+                    run(&mut part, "timeline.delete", json!({"feature": name}));
+                }
+                if at.1 > 0.0 {
+                    boss(&mut part, name, at);
+                }
+            }
+            match cut {
+                "hole" => hole(&mut part),
+                "slot" => slot(&mut part),
+                _ => {}
+            }
+            run(&mut part, "file.save", json!({}));
+            let update = run(&mut s, "component.update_links", json!({}));
+            let said = |what: &str| -> Vec<String> {
+                let lines = update["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str());
+                lines.filter(|w| w.starts_with(what)).map(str::to_string).collect()
+            };
+            let (joint, origin) = (said("joint Hold"), said("joint origin Seat"));
+            let errors = run(&mut s, "joint.list", json!({}))["errors"].as_array().unwrap().len();
+            assert_eq!(errors, usize::from(then == Lost), "{case}: {update}");
+            let another = "is now on a face that is not in the same place and of the same size as the one it was on. If it is the wrong face,";
+            match then {
+                Stays => assert_eq!((joint, origin), (vec![], vec![]), "{case}"),
+                Said => {
+                    assert_eq!(joint, [format!("joint Hold {another} pick Component 1 again in Edit Joint")], "{case}");
+                    let place = "delete this joint origin and place it again with Joint Origin";
+                    assert_eq!(origin, [format!("joint origin Seat {another} {place}")], "{case}");
+                }
+                Lost => {
+                    assert!(matches!(joint.as_slice(), [one] if one.contains("edit the joint to pick again")), "{case}: {joint:?}");
+                    assert!(matches!(origin.as_slice(), [one] if one.contains("the face it was on is lost")), "{case}: {origin:?}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A sketch on a feature of a linked part stays too when that feature is deleted and made again as
     /// it was: the outline it projected from the face takes the face's new name with its plane, so
     /// the sketch and what is extruded from it are as they were (#43684). Also when the part changed
