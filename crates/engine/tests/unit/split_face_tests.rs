@@ -589,10 +589,10 @@ fn split_pieces_of_a_flange_on_a_flange_keep_their_former_names() {
     for (z, name) in [40., 38.].into_iter().zip(&faces) {
         let (disc, now) = face_at(&s, "Body1", [50., -15., z]);
         assert!(now.starts_with(name.as_str()) && now.ends_with(":split:in]"), "{now}");
-        let found = solidcraft_doc::naming::locate_face(&st, name, solidcraft_kernel::api::record::Vec3::new(50., -15., z));
+        let found = solidcraft_doc::naming::locate_face(&st, name, solidcraft_values::Vec3::new(50., -15., z));
         assert_eq!(found.map(|hit| hit.face), Some(disc), "{name}");
         // The name finds the disc by itself, not by the point beside it.
-        let found = solidcraft_doc::naming::locate_face(&st, name, solidcraft_kernel::api::record::Vec3::new(20., -15., z));
+        let found = solidcraft_doc::naming::locate_face(&st, name, solidcraft_values::Vec3::new(20., -15., z));
         assert_eq!(found.map(|hit| hit.face), Some(disc), "{name}, picked on the ring");
     }
 }

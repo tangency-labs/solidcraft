@@ -9675,7 +9675,7 @@ fn corner_trim_to_angle_rails_leaves_a_sound_round_post() {
         run(&mut s, "frame.trim", json!({"members": [post], "to": rails, "gap": 2}));
         let state = s.model.state();
         let body = &state.body(&post).unwrap().body;
-        assert!(body.is_manifold_solid().unwrap() && body.validity().is_empty());
+        assert!(body.view().unwrap().is_manifold_solid() && body.validity().is_empty());
         assert_eq!(body.lumps().unwrap().len(), 1);
     }
 }
@@ -9715,7 +9715,7 @@ fn corner_post(s: &mut Session, profile: &Value, x: i32) -> String {
 fn check_corner_trim(s: &mut Session, post: &str, rails: &[String], gap: f64) {
     let state = s.model.state();
     let body = &state.body(post).unwrap().body;
-    assert!(!body.is_mesh() && body.is_manifold_solid().unwrap());
+    assert!(!body.is_mesh() && body.view().unwrap().is_manifold_solid());
     assert!(body.validity().is_empty(), "{:?}", body.validity());
     for rail in rails {
         let target = &state.body(rail).unwrap().body;
