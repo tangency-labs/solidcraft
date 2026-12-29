@@ -4705,6 +4705,41 @@ mod tests {
         assert_eq!(states(one.0 + one.1 - 1), None);
     }
 
+    /// A model whose bodies alone are over the design file limit keeps as many states as fit it, found at
+    /// the first try and with nothing packed only to learn its size (#41291). It counted the room for
+    /// the records too, was refused, and went on with half: 144 MB of the 256 allowed.
+    #[test]
+    fn a_model_whose_bodies_pass_the_design_limit_fills_it() {
+        let model = timeline_model();
+        let document = b"{}";
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        // What the bodies take of the states room for so many picks.
+        let bodies = |count: usize| {
+            let (thin, _, _) = model.thinned(&pieces, count * BODY + BODY / 2).unwrap();
+            native_cache::encode_model(&thin, document, usize::MAX).unwrap().1.len()
+        };
+        let (all, three, two) = (bodies(40), bodies(32), bodies(24));
+        // The last: a file with about as much room as the limit, as one without other large parts has.
+        for (limit, file_space, states) in [
+            (all, usize::MAX, [true; 4]),
+            (all - 1, usize::MAX, [false, true, true, true]),
+            (three, usize::MAX, [false, true, true, true]),
+            (three - 1, usize::MAX, [false, true, false, true]),
+            (two - 1, usize::MAX, [false, false, false, true]),
+            (all - 1, all, [false, true, true, true]),
+        ] {
+            crate::limits::test_cap::set(Some(limit));
+            native_cache::tries::take();
+            let cache = native_cache::encode_model_with_budget(&model, document, file_space, usize::MAX);
+            let tries = native_cache::tries::take();
+            crate::limits::test_cap::set(None);
+            let (manifest, payload) = cache.unwrap();
+            assert!(payload.len() <= limit && manifest.len() + payload.len() <= file_space, "{} bytes, limit {limit}", payload.len());
+            assert_eq!(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]), states, "limit {limit} of {all}");
+            assert_eq!(tries, (1, 0), "made once, nothing packed to measure it: limit {limit} of {all}");
+        }
+    }
+
     /// A cache that leaves states out keeps its features' times, so a design opened from it and
     /// saved again keeps the same states: the slowest features', which opening would take longest
     /// to evaluate again. With zeros there too, the features taken from the file had no time, the
@@ -5374,6 +5409,29 @@ mod tests {
         let per_read = (validated() - before) / reads;
         println!("KEPT_DESIGN_READ document_bytes={document} reads={reads} validated_per_read={per_read} best_ms={best:.1}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_cache_marks_inclined_walls_even_for_stale_recovery() {
+        let doc = document();
+        let mut model = native_geometry();
+        for (inclined, expected) in [(false, "solidcraft-model-cache/10"), (true, "solidcraft-model-cache/11")] {
+            if inclined {
+                model.records["rib_growth_records"] = json!(1);
+            }
+            let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)).unwrap();
+            let mut entries = parts(&bytes);
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            assert_eq!(manifest["format"], expected);
+            manifest["evaluation"] = json!("a-different-build");
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            assert!(read_design_with_stale_model(&package(&entries)).is_some());
+            if inclined {
+                manifest["format"] = json!("solidcraft-model-cache/10");
+                entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+                assert!(read_design_with_stale_model(&package(&entries)).is_none());
+            }
+        }
     }
 
     #[test]

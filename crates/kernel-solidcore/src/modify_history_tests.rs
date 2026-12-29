@@ -317,6 +317,18 @@ fn shell_of_a_painted_body() {
     assert!(with(h, &[FaceOrigin::Offset { operand: 0, face: top }]).is_empty());
 }
 
+/// #42979: a cylinder's wall with a rib is stored in two pieces, split at its seam. One point
+/// drafts the whole wall, as both points do.
+#[test]
+fn one_point_drafts_a_round_wall_stored_in_pieces() {
+    let pin = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let rib = box_solid(Vec3::new(0.0, -4.0, 0.0), Vec3::new(16.0, 4.0, 20.0)).unwrap();
+    let part = crate::boolean(&pin, &rib, crate::BoolOp::Union).unwrap().unwrap();
+    let drafted = crate::draft(&part, &[Vec3::new(-10.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 1f64.to_radians()).unwrap();
+    let volume = crate::measure_mass(&drafted).unwrap().volume;
+    assert!((volume - 7098.8982).abs() < 0.01, "{volume}");
+}
+
 #[test]
 fn draft_tilts_faces() {
     let b = cube();
@@ -1583,6 +1595,35 @@ fn thicken_a_skewed_corner_keeps_the_sides_of_the_sheet() {
     // The walls on the floor's edge y = 0 and on the wall's top edge, halfway through.
     assert_eq!(origins(Vec3::new(50.0, 0.0, 1.5)), [edge(edge_at(&s, Vec3::new(50.0, 0.0, 0.0)))], "{h:?}");
     assert_eq!(origins(Vec3::new(50.149_256, 43.507_444, 50.0)), [edge(edge_at(&s, Vec3::new(50.0, 45.0, 50.0)))], "{h:?}");
+}
+
+/// tangency-labs/solidcraft#13618: a hull's bottom and topside, meeting along a sharp chine and
+/// narrowing along it, thickened half each way: two half walls joined across the skin. Each face's
+/// two skins are named as one wall's are: the one in front its offset, the one behind the face
+/// itself, moved. Nothing of the skin is left inside, and every other face stands on an edge of
+/// it, the steps at the chine's two ends on the chine.
+#[test]
+fn thicken_a_narrowing_hull_half_each_way_names_both_skins() {
+    use solidcraft_kernel_api::nets::{ControlNets as _, NetInput};
+    let patch = |point: &dyn Fn(f64, f64) -> [f64; 3]| {
+        let thirds = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let points = thirds.iter().map(|s| thirds.iter().map(|v| point(*s, *v)).collect()).collect();
+        crate::backend::Solidcore.sheet_from_net(&NetInput { degree: [3, 3], knots: None, points, weights: None }).unwrap().0
+    };
+    let beam = |s: f64| 100.0 * (1.0 - 0.3 * s * s);
+    let bottom = patch(&|s, v| [300.0 * s, beam(s) * v, 20.0 * v]);
+    let topside = patch(&|s, v| [300.0 * s, beam(s) + 15.0 * v, 20.0 + 60.0 * v]);
+    let skin = crate::stitch(&[&bottom, &topside], 1e-6).unwrap();
+    let hull = crate::thicken(&skin, 2.0, true).unwrap();
+    let h = hull.history().unwrap();
+    h.check(&hull, &[&skin]).unwrap();
+    for f in 0..2 {
+        assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: f }]).len(), 1, "{h:?}");
+        assert_eq!(with(h, &[face(f)]).len(), 1, "{h:?}");
+    }
+    assert_eq!(blends(h).len(), h.faces.len() - 4, "{h:?}");
+    let on_edges: std::collections::BTreeSet<Vec<FaceOrigin>> = blends(h).into_iter().collect();
+    assert_eq!(on_edges.len(), 7, "walls on the skin's six rim edges, and the steps on its chine: {h:?}");
 }
 
 #[test]

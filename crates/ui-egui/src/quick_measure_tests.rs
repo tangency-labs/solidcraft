@@ -370,6 +370,40 @@ fn a_click_on_a_distance_opens_its_x_y_and_z_distances() {
     assert_eq!(h.app.quick_measure.lines(&h.app), one);
 }
 
+/// #42541: a round sketch ellipse is as far from a circle about its centre all the way round, so
+/// the measurement can't prove its closest distance. Quick measurement marks the distance and the
+/// Measure panel says that it is approximate, with the reason. An exact distance has neither.
+#[test]
+fn an_approximate_closest_distance_says_so() {
+    let mut h = harness();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let curve = |r: serde_json::Value| r["curves"][0].as_str().unwrap().to_string();
+    let ellipse = curve(h.app.run("sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 10})).unwrap());
+    let circle = curve(h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 20})).unwrap());
+    let other = curve(h.app.run("sketch.circle.center", json!({"center": [50, 0], "radius": 5})).unwrap());
+    h.frames(2);
+    let distance = |h: &Harness, d: f64, about: &str| row("Distance", format!("{about}{}", crate::prefs::show_mm(&h.app, d, 1)));
+    for (with, d, exact) in [(&ellipse, 10.0, false), (&other, 25.0, true)] {
+        h.app.session.selection = [with, &circle].map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).to_vec();
+        let rows = readout(&mut h);
+        assert!(rows.contains(&distance(&h, d, if exact { "" } else { "≈ " })), "{rows:?}");
+        let r = h.app.session.measure_items(&h.app.session.selection);
+        let note = crate::quick_measure::approximate_note(&r);
+        if exact {
+            assert_eq!(note, None, "{r}");
+        } else {
+            let note = note.unwrap();
+            assert!(note.starts_with("The closest distance is approximate: the search") && note.contains("mm less"), "{note}");
+        }
+        h.app.start("inspect.measure");
+        h.frames(4);
+        assert!(crate::scenario::rect_of("dialog:report:distance").is_some() || crate::scenario::rect_of("dialog:list:distance_mm").is_some());
+        assert_eq!(crate::scenario::rect_of("measure:closest_approximate").is_some(), !exact, "the panel's note, exact: {exact}");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(h.app.dialog.is_none());
+    }
+}
+
 /// The measurement is computed off the window thread and lands a frame or so after the selection
 /// changes. The thread may already be done when the first poll looks, so only the arrival is
 /// asserted, never that it is still coming.
