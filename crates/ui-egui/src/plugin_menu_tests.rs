@@ -4541,6 +4541,53 @@ fn a_directory_field_browses_a_folder_and_an_outside_folder_stays_ungranted() {
     assert_eq!(request.params["params"]["params"], sent);
 }
 
+/// `"format": "color"` draws a text box with the colour picker beside it (#38392). The value stays
+/// a plain string, and only `#rrggbb` is sent.
+#[test]
+fn a_color_field_sends_the_typed_or_picked_rrggbb() {
+    let schema = json!({"type":"object","properties":{
+        "over":{"type":"string","title":"Over limit","format":"color","default":"#F0555F"},
+        "under":{"type":"string","title":"Under limit","format":"color"},
+        "note":{"type":"string","title":"Note"}
+    }});
+    let mut fields = form(&schema).expect("drawn");
+    let at = |fields: &[(Field, Input)], key: &str| fields.iter().position(|(f, _)| f.key == key).unwrap();
+    let (over, under, note) = (at(&fields, "over"), at(&fields, "under"), at(&fields, "note"));
+    assert!(fields[over].0.color && fields[under].0.color && !fields[note].0.color);
+    assert_eq!(params(&fields), Ok(json!({"over":"#F0555F"})), "the default is sent as written, an empty field is left out");
+    for wrong in ["red", "#12345", "#F0555F80", "F0555F"] {
+        fields[over].1 = Input::Text(wrong.into());
+        assert_eq!(params(&fields), Err(Problem::Invalid("Over limit".into())), "{wrong}");
+    }
+    // Any other default, or a fixed list, keeps the control it had.
+    for property in [
+        json!({"type":"string","format":"color","default":"red"}),
+        json!({"type":"string","format":"color","enum":["#ff0000","#00ff00"]}),
+        json!({"type":"string","format":"date","default":"#ff0000"}),
+    ] {
+        assert!(!form(&json!({"properties":{"c":property}})).unwrap()[0].0.color, "{property}");
+    }
+
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("paint", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("colors", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    h.frames(2);
+    let sent = |h: &crate::scenario::Harness| params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap());
+    assert!(crate::scenario::handle_at("dialog:color:Note").is_none(), "a plain string has no picker");
+    h.step(&json!({"click":{"handle":"dialog:color:Under limit"}})).unwrap();
+    h.frames(2);
+    assert_eq!(sent(&h), Ok(json!({"over":"#F0555F"})), "opening the picker picks nothing");
+    h.step(&json!({"click":{"handle":"color:format:Hex"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"color:hex"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true,"ctrl":true})).unwrap();
+    h.step(&json!({"text":"#1A2b3c"})).unwrap();
+    h.frames(2);
+    assert_eq!(sent(&h), Ok(json!({"over":"#F0555F","under":"#1a2b3c"})), "the picked colour is the field's value");
+}
+
 /// A folder a plugin may read for one run is one the person picked: with Browse, or by typing it
 /// in the window. Any other path needs a folder granted before.
 #[test]

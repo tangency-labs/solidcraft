@@ -424,6 +424,14 @@ pub enum Accessory<'a> {
         target: &'a str,
         clicked: &'a mut bool,
     },
+    /// A colour's text with a picker beside it. `rgb` is the colour the text names, `None` when it
+    /// names none; the host sets it only when the user picks one.
+    TextColor {
+        label: &'a str,
+        value: &'a mut String,
+        hint: &'a str,
+        rgb: &'a mut Option<[u8; 3]>,
+    },
     IconChoice {
         label: &'a str,
         options: Vec<(&'a str, &'a str)>,

@@ -172,6 +172,8 @@ pub(crate) struct Field {
     pub(crate) kind: Kind,
     /// Installed-family picker for an otherwise ordinary string.
     pub(crate) font: bool,
+    /// `"format": "color"`: a text box for `#rrggbb` beside the colour picker (#38392).
+    pub(crate) color: bool,
     /// A string whose choices the dialog hook lists, each with its title
     /// (`craft_plugin::HOOK_CHOICES_KEY`): a dropdown while the hook's reply lists some, else a
     /// text box. The value stays the string sent.
@@ -430,6 +432,12 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
     let mut swatches = Vec::new();
     let mut pictures = Vec::new();
     let mut pictured = false;
+    // A default that is no `#rrggbb` keeps the plain text box, so the entry stays usable.
+    let color = kind == "string"
+        && !choice
+        && !font
+        && text("format").as_deref() == Some("color")
+        && default.and_then(Value::as_str).is_none_or(|d| d.is_empty() || opaque_color(d).is_some());
     let (kind, input) = match kind {
         "number" if !choice => {
             // `exclusiveMinimum` as a number (draft 6+); a boolean beside `minimum` (draft 4).
@@ -523,6 +531,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             required,
             kind,
             font,
+            color,
             listed,
             images,
             swatches,
@@ -611,6 +620,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             required,
             kind,
             font: false,
+            color: false,
             listed: false,
             images: Vec::new(),
             swatches: Vec::new(),
@@ -890,6 +900,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
                 Some(json!(values.get(*index).ok_or_else(invalid)?))
             }
             (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled && !lists_empty(field) => None,
+            (Kind::Text { .. }, Input::Text(text)) if field.color && !text.is_empty() && opaque_color(text).is_none() => return Err(invalid()),
             (Kind::Text { .. }, Input::Text(text)) => Some(json!(text)),
             // An optional field with nothing picked is left out; a required one is sent, empty
             // only when `minItems` allows it.
@@ -928,6 +939,14 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
         out.insert(field.key.clone(), value);
     }
     Ok(Value::Object(out))
+}
+
+/// The colour a color field's text names: `#rrggbb`, in either case. Opacity is not part of it.
+pub(crate) fn opaque_color(text: &str) -> Option<[u8; 3]> {
+    match solidcraft_color::hex::parse(text)? {
+        (rgb, None) => Some(rgb),
+        _ => None,
+    }
 }
 
 /// A hook hides presentation only; declarative visibility decides whether a value is sent.

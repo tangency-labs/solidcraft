@@ -908,6 +908,27 @@ while the picker stays open. Enter or a click accepts the font into the
 form. Escape dismisses the picker and restores the previous preview.
 The final button runs the command with the accepted font.
 
+### Color fields
+
+Mark a string property with `"format": "color"` to let the person pick a color in the entry
+dialog:
+
+```json
+"over_color": {"type": "string", "title": "Over the limit", "format": "color",
+               "default": "#F0555F"}
+```
+
+The field has a text box and a swatch of its color. A click on the swatch opens the application's
+own color picker. The plugin receives a `#rrggbb` string: a picked color in lower case, a typed one
+or the default as written. Opacity is not part of the value. An optional field left empty is
+omitted.
+
+The dialog runs only with an empty optional field or a `#rrggbb` value. A `default` in any other
+form keeps the plain text box and that text. A property with `enum` or `oneOf` stays a dropdown,
+which can show colors with `x-solidcraft-swatch`. Over MCP and scripts the value is still an
+ordinary string and is not checked, so the plugin must check it. Older versions show a plain text
+box.
+
 ### Edit a stored operation through its normal form
 
 This host adds `forms@0.1` alongside the existing `commands@0.1` and `commands@0.2`

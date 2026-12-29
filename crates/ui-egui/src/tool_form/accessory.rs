@@ -33,6 +33,18 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             });
             *control_rect = Some(response.rect);
         }
+        Accessory::TextColor { label, value, hint, rgb } => {
+            let response = kit::row(ui, label, |ui| {
+                // No colour yet: the swatch is as empty as the box beside it.
+                let [r, g, b, _] = solidcraft_theme::Tokens::get().control_fill.to_array();
+                let mut shown = rgb.unwrap_or([r, g, b]);
+                if kit::color_field(ui, &mut shown).changed() {
+                    *rgb = Some(shown);
+                }
+                kit::text_field_reserving(ui, value, hint, 0.0).1
+            });
+            *control_rect = Some(response.rect);
+        }
         Accessory::IconChoice { label, options, selected } => {
             *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_icons(ui, id, selected, &options)).rect);
         }
