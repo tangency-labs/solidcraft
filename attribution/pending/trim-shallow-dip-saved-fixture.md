@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/trim-shallow-dip-keeps-strip-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: a sheet with a shallow dip in one curved edge, trimmed by a plane across the dip, saved by SolidCraft 0.76.0 | MIT OR Apache-2.0 |
