@@ -2734,6 +2734,7 @@ impl<O: ClassObject> CurveClassification<O> {
             // Not upstream (#18065): a curved piece leaving the edge tangentially into the ball
             // of one of its vertices, past the band but within that vertex's tolerance
             if !straight {
+                let can_raise = first_raise.is_none() && self.ok_to_set_tolerance();
                 if let Some(gap) = tail_gap_within_vertex_ball(
                     k,
                     geometry,
@@ -2741,6 +2742,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     curve,
                     &ivl.interval,
                     xsect_tol_3d,
+                    can_raise,
                 )? {
                     if gap < xsect_tol_3d {
                         // proved within the band after all (a finer cut than `curve_runs_along`'s)
@@ -2750,7 +2752,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     }
                     // a classification that may not set tolerances (the seam checks) gets
                     // no raise: the interval is left for the face classification
-                    if first_raise.is_none() && self.ok_to_set_tolerance() {
+                    if can_raise {
                         first_raise = Some(EdgeToleranceRaise {
                             index,
                             edge,
@@ -2826,6 +2828,7 @@ impl<O: ClassObject> CurveClassification<O> {
             target,
             &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
             tol,
+            f64::INFINITY,
         )?;
         Ok(gap.map(|g| (g, params)))
     }
@@ -3290,7 +3293,7 @@ fn piece_within_band(
         edge_params,
         band,
     )?
-    .is_some_and(|d| d < band))
+    .is_some_and(|gap| gap.bound < band))
 }
 
 /// A piece of a curve enclosed about its chord `[a, b]`: every point of the piece within
@@ -3472,6 +3475,25 @@ fn chord_line(a: Point3, b: Point3, t0: f64, t1: f64, dim: u64) -> Option<Curve>
     Some(Curve::from(BSplineCurve::from_nurb(nurb, dim, false)))
 }
 
+struct PieceGap {
+    bound: f64,
+    ends: f64,
+}
+
+impl PieceGap {
+    /// A cut preserves each paired end in one child. Its contribution to the bound
+    /// cannot shrink below `ends` except for rounding. A surface chord or line
+    /// evaluates that end identically. A split spline may move it by at most
+    /// `2 sqrt(3) e` between splits (`CrvPieces` uses the same coordinate error
+    /// `e` throughout). Its child's `rho` includes at least `4 e` at that control
+    /// point, covering this movement and the change in the scale term of
+    /// `segment_distance_bound`. Allow γ32 for both norms and the rounded sums.
+    /// This rules out a *certificate*, not geometric proximity.
+    fn cannot_prove(&self, limit: f64) -> bool {
+        self.ends.is_normal() && self.ends * (1.0 - gamma(32)) > limit
+    }
+}
+
 /// Not upstream: a bound `d` such that every point of `curve` over `interval` is within `d`
 /// of the piece of `other` between `other_params` and every point of that piece within `d`
 /// of the curve over `interval`, the first of `other_params` paired with `interval`'s start.
@@ -3494,7 +3516,7 @@ fn pieces_apart_bound(
     other: &Pieces<'_>,
     other_params: [f64; 2],
     tol: f64,
-) -> Result<Option<f64>> {
+) -> Result<Option<PieceGap>> {
     let [s0, s1] = other_params;
     let Some(c) = piece_tube(k, curve, interval, tol)? else {
         return Ok(None);
@@ -3517,7 +3539,10 @@ fn pieces_apart_bound(
     } else {
         gap_b
     };
-    Ok(Some((c.rho + ends + e.rho) * (1.0 + gamma(3))))
+    Ok(Some(PieceGap {
+        bound: (c.rho + ends + e.rho) * (1.0 + gamma(3)),
+        ends,
+    }))
 }
 
 /// Pieces [`curve_runs_along`] bounds before it refuses.
@@ -3618,13 +3643,18 @@ fn runs_along(
         let piece = Extent1d::from_min_max(t0, t1);
         // written so that a NaN bound refuses; two coplanar circles' arcs are proved in closed
         // form when their chords' enclosures are not tight enough
-        if pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol)?.is_some_and(|d| d < tol)
+        let gap = pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol)?;
+        if gap.as_ref().is_some_and(|g| g.bound < tol)
             || circle_pair
                 .get_or_insert_with(|| circles(curve, other, tol))
                 .as_mut()
                 .is_some_and(|pair| pair.arcs_within(curve, &piece, other, [s0, s1], tol))
         {
             continue;
+        }
+        // Coplanar arcs can still pass by their separate closed-form proof.
+        if matches!(circle_pair, Some(None)) && gap.is_some_and(|g| g.cannot_prove(tol)) {
+            return Ok(false);
         }
         bounded += 1;
         let tm = 0.5 * (t0 + t1);
@@ -4459,7 +4489,8 @@ fn circle_arcs_within(
 /// and halved as in [`curve_runs_along`], the pair with the widest bound halved first, until
 /// every pair is below `tol`, a pair cannot be cut, or [`RUN_ALONG_PIECES`] pairs are halved.
 /// Every pair's bound holds whatever the cuts ([`pieces_apart_bound`]), so the widest of them
-/// bounds the whole. `None` for a curve of a kind with no enclosure or a NaN bound.
+/// bounds the whole. `None` for a curve of a kind with no enclosure, a NaN bound, or
+/// a paired end that prevents any subdivision from proving a bound at most `limit`.
 ///
 /// # Errors
 ///
@@ -4471,6 +4502,7 @@ fn run_along_gap_bound(
     other: &Curve,
     other_interval: &Extent1d,
     tol: f64,
+    limit: f64,
 ) -> Result<Option<f64>> {
     let (t0, t1) = (interval.min(), interval.max());
     let (u0, u1) = (other_interval.min(), other_interval.max());
@@ -4488,7 +4520,8 @@ fn run_along_gap_bound(
             [s0, s1],
             tol,
         )?;
-        Ok(b.filter(|b| !b.is_nan()))
+        Ok(b.filter(|g| !g.bound.is_nan() && !g.cannot_prove(limit))
+            .map(|g| g.bound))
     };
     let Some(first) = bound(t0, t1, s0, s1)? else {
         return Ok(None);
@@ -4935,6 +4968,7 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
     curve: &Curve,
     interval: &Extent1d,
     tol: f64,
+    can_raise: bool,
 ) -> Result<Option<f64>> {
     if closed_edge(geometry, edge)? {
         return Ok(None);
@@ -4983,6 +5017,7 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
         edge_crv,
         &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
         tol,
+        if can_raise { ball } else { tol },
     )?;
     Ok(gap.filter(|&g| g <= ball))
 }
@@ -6638,6 +6673,61 @@ mod tests {
         );
     }
 
+    /// At the seam of a ring, two parallel pieces can be just inside the band,
+    /// but closer to its limit than the rounding allowance on their ends.
+    #[test]
+    fn a_seam_at_the_rounding_limit_does_not_exhaust_the_subdivision_budget() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let p = Point3::new;
+        let patch = BSplineSurface::create_bilinear_surface(
+            p(0.0, 0.0, 48.0276),
+            p(1.0, 0.0, 48.0276),
+            p(0.0, 1.0, 48.0276),
+            p(1.0, 1.0, 48.0276),
+        )
+        .expect("patch");
+        // Two copies of y = x(1-x), traversed in opposite directions.
+        let arc = |x, z, dim| {
+            let points = vec![
+                CPoint::new(x, 0.0, z, NOW),
+                CPoint::new(0.5, 0.5, z, NOW),
+                CPoint::new(1.0 - x, 0.0, z, NOW),
+            ];
+            let spline = NurbCurve::new(points, 2, vec![0., 0., 0., 1., 1., 1.]).expect("arc");
+            Curve::from(BSplineCurve::from_nurb(spline, dim, false))
+        };
+        let uv = arc(0.0, 0.0, 2);
+        let seam = Curve::from(CrvOnSurf::new(&k, uv, patch.into(), None, 3).expect("seam"));
+        let edge = arc(1.0, 48.02758, 3);
+        // Each arc bows 1e-6 from its chord. The wider band admits both
+        // bows, but even a zero bow cannot prove the narrow one.
+        let ivl = Extent1d::from_min_max(0.499, 0.501);
+        let tol = 2.0e-5;
+        // A single enclosure may itself bisect the trim. Neither query
+        // needs to enclose a child of this pair.
+        piece_tube(&k, &Pieces::of(&seam), &ivl, tol)
+            .expect("tube")
+            .expect("enclosed");
+        let one = k.work_counters.trim_bisection_pieces();
+        let gap = |band| run_along_gap_bound(&k, &seam, &ivl, &edge, &ivl, band, band);
+        assert!(gap(tol).expect("seam check").is_none());
+        assert!(!curve_runs_along(&k, &seam, &ivl, &edge, &ivl, tol).expect("run"));
+        let pieces = k.work_counters.trim_bisection_pieces() - one;
+        assert!(
+            one > 0 && pieces <= 2 * one,
+            "{pieces} pieces, {one} per enclosure"
+        );
+        let bound = gap(2.0 * tol).expect("wider band").expect("bound");
+        assert!(bound > tol && bound < 2.0 * tol);
+        assert!(curve_runs_along(&k, &seam, &ivl, &edge, &ivl, 2.0 * tol).expect("run"));
+    }
+
     /// The circles of #18065's half-torus seam test: a boss's top circle (its radius as the
     /// design's record round trip left it) overhanging the face's closed circular edge by the
     /// band `tol`, the edge's seam turned away from the overhang.
@@ -6719,9 +6809,10 @@ mod tests {
         );
         assert!((resolution - 7.69e-16).abs() < 1e-18, "{resolution:e}");
         let (piece, edge_piece) = apex_piece(&k, &boss, &edge, tol);
-        let certified = run_along_gap_bound(&k, &boss, &piece, &edge, &edge_piece, tol)
-            .expect("bound")
-            .expect("certified");
+        let certified =
+            run_along_gap_bound(&k, &boss, &piece, &edge, &edge_piece, tol, f64::INFINITY)
+                .expect("bound")
+                .expect("certified");
         assert!(
             certified >= tol + to_f64(&excess),
             "the certificate {certified:e} bounds the closed-form gap"
