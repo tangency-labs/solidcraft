@@ -8,6 +8,9 @@
 //! point slides along it, anything else keeps it where it is. The click places the point with the
 //! constraint the same snap always makes.
 //!
+//! `sketch.snap.hold` (`\` by default) holds the snap already taken instead (#18110). While its key
+//! is down the snap stays, however far the cursor goes; the key coming up lets go of it.
+//!
 //! A held snap is let go by the click, by Esc, by another tool or sketch, and when the cursor is
 //! more than [`RELEASE_PX`] from it.
 
@@ -24,6 +27,9 @@ const REACH_PX: f32 = 30.0;
 /// How far (screen points) the cursor may go from the held snap before it is let go.
 const RELEASE_PX: f32 = 80.0;
 
+/// Holds the snap the cursor is on.
+pub(crate) const HOLD: &str = "sketch.snap.hold";
+
 /// Something a point can be placed on, by the ids the drawing commands take.
 #[derive(Clone, Debug, PartialEq)]
 enum Element {
@@ -33,6 +39,13 @@ enum Element {
     /// The middle of a line.
     Middle(String),
     Curve(String),
+    /// Any other place the snap found (a corner of the model, say), with its badge and point
+    /// argument. Only [`hold`] takes these: a step never offers them.
+    Place {
+        at: Vec2,
+        label: &'static str,
+        arg: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +60,8 @@ struct Held {
 #[derive(Default)]
 pub struct State {
     held: Option<Held>,
+    /// The key that holds it while it is down; none when it stays until the click.
+    key: Option<egui::Key>,
 }
 
 /// Where a held snap puts the point for the cursor.
@@ -107,6 +122,7 @@ fn resolve(sk: &Sketch, element: &Element, lp: Vec2) -> Option<Snap> {
             let index = sk.curve_index(id)?;
             Some(Snap::On { at: nearest_on(sk, index, lp)?, index, id: id.clone() })
         }
+        Element::Place { at, label, arg } => Some(Snap::At { at: *at, label, arg: arg.clone(), curves: Vec::new() }),
     }
 }
 
@@ -245,7 +261,40 @@ fn next(elements: &[Element], from: Option<&Element>, step: i64) -> Option<usize
 /// Nothing happens without a tool placing points or with the cursor off the view.
 pub(crate) fn step(app: &mut SolveApp, step: i64) {
     let Some(found) = target(app, step) else { return };
-    app.viewport.snap_cycle.held = Some(found);
+    app.viewport.snap_cycle = State { held: Some(found), key: None };
+}
+
+/// `sketch.snap.hold`: hold the snap the cursor is on. One that is held stays as it is, and where
+/// the snap has found nothing there is nothing to hold.
+pub(crate) fn hold(app: &mut SolveApp) {
+    if app.viewport.snap_cycle.held.is_none() {
+        app.viewport.snap_cycle = State { held: taken(app), key: None };
+    }
+}
+
+/// The key of `sketch.snap.hold` went down: hold the snap until it comes up. A snap that `]` or `[`
+/// holds already stays until the click, and the key's own repeats take no new one.
+pub(crate) fn press(app: &mut SolveApp, chord: &str, repeat: bool) {
+    if repeat || app.viewport.snap_cycle.held.is_some() {
+        return;
+    }
+    drop(app.run(HOLD, serde_json::json!({})));
+    app.viewport.snap_cycle.key = chord.rsplit('+').next().and_then(egui::Key::from_name).filter(|_| app.viewport.snap_cycle.held.is_some());
+}
+
+/// What the snap has taken at the cursor by itself.
+fn taken(app: &SolveApp) -> Option<Held> {
+    let tool = placing(app)?;
+    let sketch = crate::sketch_view::active_sketch(app)?;
+    let (pos, rect) = (app.viewport.mouse?, app.viewport.rect?);
+    let proj = crate::viewport::projection(app, rect);
+    let (at, arg) = crate::viewport::sketch_point_at(app, &proj, pos)?;
+    let arg = arg?;
+    let label = crate::sketch_tools::current_snap_labels().first().copied().unwrap_or("Pt");
+    let state = crate::open_meshing::shown_world(app);
+    let sk = &state.sketch(sketch)?.sketch;
+    let element = of_arg(sk, at, &arg).filter(|e| resolve(sk, e, at).is_some()).unwrap_or(Element::Place { at, label, arg });
+    Some(Held { design: app.session.uid, sketch, tool, element })
 }
 
 fn target(app: &mut SolveApp, step: i64) -> Option<Held> {
@@ -272,16 +321,17 @@ fn target(app: &mut SolveApp, step: i64) -> Option<Held> {
 }
 
 /// Each frame, before the tool follows the cursor: let go of a snap whose element, tool or sketch
-/// is gone, or that the cursor has left behind.
-pub(crate) fn update(app: &mut SolveApp, proj: &Proj, pointer: Option<Pos2>) {
+/// is gone, that the cursor has left behind, or whose key came up.
+pub(crate) fn update(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pointer: Option<Pos2>) {
     if app.viewport.snap_cycle.held.is_none() {
         return;
     }
-    let keep = {
+    let key = app.viewport.snap_cycle.key;
+    let keep = key.is_none_or(|key| ctx.input(|i| i.key_down(key))) && {
         let state = crate::open_meshing::shown_world(app);
         crate::sketch_view::active_sketch(app).and_then(|id| state.sketch(id)).is_some_and(|ss| {
-            // Off the view the pointer is on a panel: the snap waits for it.
-            let Some(pos) = pointer else { return held(app, &ss.sketch, Vec2::ZERO).is_some() };
+            // Off the view the pointer is on a panel: the snap waits for it. So does one its key holds.
+            let Some(pos) = pointer.filter(|_| key.is_none()) else { return held(app, &ss.sketch, Vec2::ZERO).is_some() };
             let Some(cursor) = Cursor::new(proj, &ss.plane, pos) else { return false };
             held(app, &ss.sketch, cursor.at).and_then(|snap| cursor.off(snap.at())).is_some_and(|d| d <= f64::from(RELEASE_PX))
         })
@@ -293,5 +343,5 @@ pub(crate) fn update(app: &mut SolveApp, proj: &Proj, pointer: Option<Pos2>) {
 
 /// Let go of the held snap; whether there was one.
 pub(crate) fn release(app: &mut SolveApp) -> bool {
-    app.viewport.snap_cycle.held.take().is_some()
+    std::mem::take(&mut app.viewport.snap_cycle).held.is_some()
 }

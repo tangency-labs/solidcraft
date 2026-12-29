@@ -4085,8 +4085,7 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
     }
 }
 
-/// Active snap/constraint labels at the cursor (in display order), for tests.
-#[cfg(test)]
+/// Active snap/constraint labels at the cursor (in display order).
 pub(crate) fn current_snap_labels() -> Vec<&'static str> {
     SNAP.with(|s| s.borrow().as_ref().map(|snap| snap.labels.clone()).unwrap_or_default())
 }

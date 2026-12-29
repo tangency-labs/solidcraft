@@ -782,6 +782,7 @@ sketch.slot.arc_center            2D sketch only (the sketch solver and engine t
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.snap                       2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.snap.hold                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.next                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.previous              2D sketch only (the window's drawing snap); no kernel operation
 sketch.solve                      2D sketch only (the sketch solver and engine tests); no kernel operation

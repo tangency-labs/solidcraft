@@ -137,6 +137,10 @@ boxes show, until you type a value: then the box takes them as typing. They are 
 you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
 `.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
 
+To keep the snap the tool has taken by itself, hold down `\` (**Hold Snap**). While the key is
+down, the snap doesn't jump to a neighbour, however far you move: on a curve the point slides along
+it, anything else stays where it is. Click to place the point, or release the key to let go.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then

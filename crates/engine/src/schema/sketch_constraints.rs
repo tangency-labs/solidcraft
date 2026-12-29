@@ -328,17 +328,17 @@ pub struct GlyphsParams {
     pub sketch: Option<SketchTarget>,
 }
 
-/// `sketch.snap.next` and `sketch.snap.previous` take no parameters.
+/// `sketch.snap.next`, `sketch.snap.previous` and `sketch.snap.hold` take no parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SnapStepParams {}
 
-/// What `sketch.snap.next` and `sketch.snap.previous` return. The window moves the snap of the
+/// What `sketch.snap.next`, `sketch.snap.previous` and `sketch.snap.hold` return. The window moves the snap of the
 /// point being placed `step` places along what lies near the cursor; the design is not changed
 /// and nothing is added to undo.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SnapStep {
-    /// 1: the next element, further from the cursor; -1: the one before.
+    /// 1: the next element, further from the cursor; -1: the one before; 0: the one it is on.
     pub step: i8,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

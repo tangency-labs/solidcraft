@@ -731,6 +731,10 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
+        if id == crate::snap_cycle::HOLD {
+            crate::snap_cycle::press(app, key, repeat);
+            return;
+        }
         if repeat && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
             return;
         }
