@@ -130,13 +130,18 @@ impl<'a> Query<'a> {
 
     /// The curve edge `e`'s parameter is on: the one its intervals and [`Query::outline_stretches`]
     /// are on. A kernel may give a curve on a parameter of its own, so where the record answers these
-    /// queries, the curve is the record's, whatever the kernel holding the body gives
-    /// ([`crate::Body::edge_exact`]).
+    /// queries, the curve is the record's, whatever the kernel holding the body gives. Where that
+    /// kernel answers them, the curve is its own, never the record's in its place
+    /// ([`crate::Body::edge_exact`] takes that one): `None` when it gives no exact curve, or one over
+    /// another interval than it answers here.
     #[must_use]
     pub fn edge_parameters(&self, e: usize) -> Option<Cow<'a, Curve>> {
         match &self.form {
             Form::Record { record, .. } => record.edges.get(e).map(|x| Cow::Borrowed(x.parameters())),
-            Form::Held { body, .. } => body.edge_exact(e).map(|x| Cow::Owned(x.form.unwrap_or(x.curve))),
+            Form::Held { body, held } => {
+                let exact = body.edge_curve(e)?.exact().filter(|x| held.edge_interval(e) == Some(x.interval))?;
+                Some(Cow::Owned(exact.form.unwrap_or(exact.curve)))
+            }
         }
     }
 

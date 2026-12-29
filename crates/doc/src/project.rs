@@ -9109,14 +9109,15 @@ mod projection_cache_tests {
         let points: Vec<Vec2> = outline.iter().filter_map(piece_ends).flatten().collect();
         let Some([lo, hi]) = ends else {
             assert!(
-                points.is_empty() && matches!(outline, [LinkGeom::Circle(c, r)] if c.len() < 1e-9 && (r - 5.0).abs() < 1e-9),
+                points.is_empty() && matches!(outline, [LinkGeom::Circle(c, r)] if [c.x, c.y, r - 5.0].iter().all(|d| d.abs() < 1e-9)),
                 "{what}: {outline:?}"
             );
             return;
         };
         let reach = |of: fn(f64, f64) -> f64| points.iter().skip(1).fold(points[0], |a, p| Vec2::new(of(a.x, p.x), of(a.y, p.y)));
         let (least, most) = (reach(f64::min), reach(f64::max));
-        assert!(least.dist(lo) < 1e-6 && most.dist(hi) < 1e-6, "{what}: {least:?} to {most:?}");
+        let off = [least.x - lo.x, least.y - lo.y, most.x - hi.x, most.y - hi.y];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {least:?} to {most:?}");
     }
 
     /// Tracing the outline of a body another kernel holds gives the one of the same body in solidcore,
@@ -9148,6 +9149,24 @@ mod projection_cache_tests {
             let outline = outline_of(&held, &plane).unwrap_or_else(|| panic!("{what}: no exact outline"));
             assert_outline(what, &outline, curves, ends);
         }
+    }
+
+    /// A kernel that answers for the edges on the outline but gives no exact curves: the parameter of its
+    /// answers need not be the record's, so an edge partly on the outline isn't cut on the record's curve.
+    /// The outline is left to the mesh then. One of whole edges is exact.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn an_edge_partly_on_the_outline_is_not_cut_on_a_curve_its_kernel_did_not_give() {
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        let mut cut = 0;
+        for (what, body, plane, ..) in outlined_bodies() {
+            let stretches = solidcraft_kernel::query::Query::of(&body).outline_stretches(plane.normal(), body.size()).unwrap();
+            let partly = stretches.iter().any(|s| !s.whole);
+            cut += usize::from(partly);
+            let held = hold_giving(&body, Gives { curves: false, ..Gives::ALL });
+            assert_eq!(outline_of(&held, &plane).is_none(), partly, "{what}");
+        }
+        assert!(cut >= 3, "the slanted shafts and the bored block each have such an edge: {cut}");
     }
 
     /// A kernel that gives no record of a body gives no hidden lines of it either, so the silhouettes

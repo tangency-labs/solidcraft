@@ -1889,6 +1889,8 @@ pub(crate) mod tests {
             /// Its queries. Without them the record answers those, and the kernel's circles run by their
             /// angle, a parameter of its own, not by the record's.
             pub queries: bool,
+            /// The exact curves of its edges.
+            pub curves: bool,
             /// Where its vertices are.
             pub vertices: bool,
             /// Its record.
@@ -1896,7 +1898,7 @@ pub(crate) mod tests {
         }
 
         impl Gives {
-            pub(crate) const ALL: Gives = Gives { points: true, queries: true, vertices: true, record: true };
+            pub(crate) const ALL: Gives = Gives { points: true, queries: true, curves: true, vertices: true, record: true };
         }
 
         /// `b` held by [`Held`]: the router asks its queries, not its record.
@@ -1972,7 +1974,7 @@ pub(crate) mod tests {
                     EdgeCurveKind::Spline => HeldCurveKind::Spline,
                     EdgeCurveKind::Other => HeldCurveKind::Other,
                 };
-                Some(Ok(Box::new(Along(exact, kind))))
+                Some(Ok(Box::new(Along { edge: exact, kind, gives_exact: self.gives.curves })))
             }
             fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
                 Some(Ok(self.record.edges.get(ix(edge)?)?.tolerance))
@@ -1984,23 +1986,27 @@ pub(crate) mod tests {
 
         /// [`Held`]'s curve of one edge: the record's.
         #[derive(Debug)]
-        struct Along(EdgeExact, HeldCurveKind);
+        struct Along {
+            edge: EdgeExact,
+            kind: HeldCurveKind,
+            gives_exact: bool,
+        }
 
         impl HeldCurve for Along {
             fn interval(&self) -> [f64; 2] {
-                self.0.interval
+                self.edge.interval
             }
             fn point(&self, t: f64) -> Option<[f64; 3]> {
-                RecordEvaluator::default().curve(self.0.parameters()).ok()?.point(t).map(arr)
+                RecordEvaluator::default().curve(self.edge.parameters()).ok()?.point(t).map(arr)
             }
             fn tangent(&self, _: f64) -> Option<[f64; 3]> {
                 None
             }
             fn kind(&self) -> HeldCurveKind {
-                self.1
+                self.kind
             }
             fn exact(&self) -> Option<EdgeExact> {
-                Some(self.0.clone())
+                self.gives_exact.then(|| self.edge.clone())
             }
         }
 
