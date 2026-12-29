@@ -19647,6 +19647,7 @@ fn a_flange_copied_beside_an_edge_says_how_far() {
 /// twice. With the other wall notched, 5 along and 10 down (100 mm3), at the end the lip was picked
 /// near, the copied pick is 2 mm past the end of that wall's top, which is still the edge on the
 /// copied edge's line: the copy goes on the 75 left of it, not on the notch's side, as near the pick.
+/// That edge ends 5 before the copied one does, which the copy says (#43327).
 #[test]
 fn a_flange_is_copied_onto_the_opposite_wall_without_a_tab() {
     for (notched, y) in [(false, 40.0), (true, 40.0), (true, 3.0)] {
@@ -19656,7 +19657,14 @@ fn a_flange_is_copied_onto_the_opposite_wall_without_a_tab() {
         }
         lip_on_the_wall(&mut s, y, 20.0);
         run(&mut s, "solid.mirror", json!({"features": ["Lip"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
-        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let said: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+        let as_expected = match said.as_slice() {
+            [] => !notched,
+            [note] => notched && note.contains("5.000 mm short of the end of the copied edge"),
+            _ => false,
+        };
+        assert!(as_expected, "notched: {notched}, picked at y = {y}: {said:?}");
         let want = WALLED + if notched { lip_adds(80.0 + 75.0) - 100.0 } else { lip_adds(160.0) };
         assert!(rel(volume(&mut s), want) < 1e-9, "picked at y = {y}: {}, not {want}", volume(&mut s));
     }
