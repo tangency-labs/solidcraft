@@ -413,8 +413,8 @@ pub(super) fn depths(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<usize>> {
 /// loop of its own.
 fn one_chain(curves: &[LCurve], points: usize) -> bool {
     let ends = |curve: &LCurve| match *curve {
-        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
-        LCurve::Circle(..) | LCurve::Ellipse(..) => None,
+        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, _, _, _, _, false, _) => Some([a, b]),
+        LCurve::Circle(..) | LCurve::Ellipse(..) | LCurve::Spline(.., true, _) => None,
     };
     let mut at = vec![Vec::new(); points];
     for (i, curve) in curves.iter().enumerate() {
