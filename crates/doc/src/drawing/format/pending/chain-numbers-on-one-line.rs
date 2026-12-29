@@ -1,7 +1,7 @@
 //! A chain member's number that is too long to stand between its extension lines now goes on a line
 //! of its own, further out (#29387). An older drawing's chains are marked `numbers_on_one_line` as it
 //! opens, so their numbers stay where they were. A chain placed from now on saves no mark. The last
-//! release (v0.73.0) doesn't know the key: it warns about the newer format, sets aside only the
+//! release (v0.76.0) doesn't know the key: it warns about the newer format, sets aside only the
 //! marked chains, keeps them through a save, and opens the rest.
 use serde_json::Value;
 

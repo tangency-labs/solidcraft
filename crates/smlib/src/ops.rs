@@ -6,6 +6,8 @@
 //! edge (face) nearest to it, which must lie within `tolerance` of it and be nearer than any other
 //! by more than the body's modelling tolerance ([`Error::NoMatch`], [`Error::Ambiguous`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::json;
 
 use crate::trace::{self, PickKind};
@@ -86,37 +88,69 @@ thread_local! {
 #[derive(Debug)]
 pub struct OverflowScope {
     before: Overflow,
+    overflow: Overflow,
+    worker_kept: AtomicBool,
+    worker_left_ride: AtomicBool,
+    worker_cut_past: AtomicBool,
+    worker_rolled_past: AtomicBool,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
     /// [`solidcore_ops::edge_rides_left`] when the scope was made.
     rides_at: u64,
     /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
     cut_at: u64,
+    /// [`solidcore_ops::rounds_rolled_past`] when the scope was made.
+    rolled_at: u64,
 }
 
 impl OverflowScope {
-    /// Whether a blend made on this thread since the scope was made kept edges
+    /// What `build` gives on a worker thread, whose blends take this scope's overflow meanwhile.
+    /// What they did counts as done in this scope, also where one of them was refused.
+    pub fn on_worker<T>(&self, build: impl FnOnce() -> T) -> T {
+        let scope = overflow_scope(self.overflow);
+        let result = build();
+        for (seen, noted) in [
+            (scope.kept_edges(), &self.worker_kept),
+            (scope.left_a_ride(), &self.worker_left_ride),
+            (scope.cut_past(), &self.worker_cut_past),
+            (scope.rolled_past(), &self.worker_rolled_past),
+        ] {
+            if seen {
+                noted.store(true, Ordering::Relaxed);
+            }
+        }
+        result
+    }
+
+    /// Whether a blend made on this thread or on a worker ([`Self::on_worker`]) since the scope was made kept edges
     /// ([`solidcore_ops::edges_kept`]). Where none did, every blend made meanwhile ran as it runs
     /// with [`Overflow::RollPast`]: [`Overflow::KeepEdges`] changed nothing.
     #[must_use]
     pub fn kept_edges(&self) -> bool {
-        solidcore_ops::edges_kept() != self.kept_at
+        self.worker_kept.load(Ordering::Relaxed) || solidcore_ops::edges_kept() != self.kept_at
     }
 
-    /// Whether a round made on this thread since the scope was made was judged as running off
+    /// Whether a round made here or on a worker since the scope was made was judged as running off
     /// its face where [`Overflow::RideEdges`] may roll it on an edge
     /// ([`solidcore_ops::edge_rides_left`]). Where none was, asking for it changes nothing.
     #[must_use]
     pub fn left_a_ride(&self) -> bool {
-        solidcore_ops::edge_rides_left() != self.rides_at
+        self.worker_left_ride.load(Ordering::Relaxed) || solidcore_ops::edge_rides_left() != self.rides_at
     }
 
-    /// Whether a chamfer made on this thread since the scope was made was to keep edges, was
+    /// Whether a chamfer made here or on a worker since the scope was made was to keep edges, was
     /// wider than a face beside its edge and cut past that face's far edge all the same
     /// ([`solidcore_ops::chamfers_cut_past`]).
     #[must_use]
     pub fn cut_past(&self) -> bool {
-        solidcore_ops::chamfers_cut_past() != self.cut_at
+        self.worker_cut_past.load(Ordering::Relaxed) || solidcore_ops::chamfers_cut_past() != self.cut_at
+    }
+
+    /// Whether a lone round made here or on a worker since the scope was made was to keep edges and
+    /// rolled past a far edge of its faces all the same ([`solidcore_ops::rounds_rolled_past`]).
+    #[must_use]
+    pub fn rolled_past(&self) -> bool {
+        self.worker_rolled_past.load(Ordering::Relaxed) || solidcore_ops::rounds_rolled_past() != self.rolled_at
     }
 }
 
@@ -130,9 +164,15 @@ impl Drop for OverflowScope {
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
     OverflowScope {
         before: OVERFLOW.with(|o| o.replace(overflow)),
+        overflow,
+        worker_kept: AtomicBool::new(false),
+        worker_left_ride: AtomicBool::new(false),
+        worker_cut_past: AtomicBool::new(false),
+        worker_rolled_past: AtomicBool::new(false),
         kept_at: solidcore_ops::edges_kept(),
         rides_at: solidcore_ops::edge_rides_left(),
         cut_at: solidcore_ops::chamfers_cut_past(),
+        rolled_at: solidcore_ops::rounds_rolled_past(),
     }
 }
 
@@ -323,8 +363,14 @@ impl Brep {
 
     /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
     /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
-    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
-        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]], reach: f64) -> Result<Option<[f64; 3]>> {
+        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points, reach)
+    }
+
+    /// Whether every one of `points` shows that `result` is `self` and `other` combined by `op` there,
+    /// as [`solidcore_ops::boolean::right_at_every_point`] tells it.
+    pub fn right_at_every_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<bool> {
+        core::boolean::right_at_every_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
@@ -997,6 +1043,14 @@ impl Brep {
         r
     }
 
+    /// The faces, by index in this body's face order, that look like a round resting on a sharp
+    /// edge and that a move of `faces` leaves behind; `motion` is [`Brep::transform_face`]'s
+    /// translation, origin, axis and angle, none for [`Brep::offset_faces`]. With each the moved
+    /// face that holds the edge, none where the wall the round is tangent to moves.
+    pub fn rounds_left_on_edges(&self, faces: &[usize], motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+        core::offset::rounds_left_on_edges(self.core(), faces, motion)
+    }
+
     /// Rotate the selected support about `axis` through `origin`, then translate it. The
     /// boolean is false if the support was unchanged; no retrim took place in that case.
     pub fn transform_face(&self, face: PickedFace, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<(Brep, bool)> {
@@ -1036,6 +1090,14 @@ impl Brep {
     /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
     pub fn has_rim_joints(&self) -> Result<bool> {
         core::offset::has_rim_joints(self.core())
+    }
+
+    /// [`Self::thicken`] with the sheet's trims lifted onto its planes exactly, for a sheet that
+    /// is refused without it. The walls can come out in fewer faces.
+    pub fn thicken_lifting_exactly(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_lifting_exactly(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_lifting_exactly", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
     }
 
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
