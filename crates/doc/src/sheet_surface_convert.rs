@@ -7042,6 +7042,59 @@ mod tests {
         assert_eq!(own.1, other.1);
     }
 
+    /// A plate 100 x 60 x 2 with a pocket 20 x 10, 0.5 deep, in its top. Recognize reads it as one
+    /// panel with a recess, and Convert keeps the pocket as an engraving where its floor and walls
+    /// are picked: both find it from the loops of the top. A body another kernel holds that has no
+    /// record to give reads the same (#42580).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_pocket_is_read_in_a_plate_without_a_record() {
+        use solidcraft_geom::Region2Geom;
+
+        use super::{ConvertRule, ReliefShape, SheetFaces};
+        use crate::midsurface::tests::no_record;
+        let solid = |lo: [f64; 3], hi: [f64; 3]| solidcraft_kernel::box_solid(lo.into(), hi.into()).unwrap();
+        let plate = solid([0.0; 3], [100.0, 60.0, 2.0]);
+        let pocket = solid([40.0, 25.0, 1.5], [60.0, 35.0, 3.0]);
+        let part = solidcraft_kernel::boolean(&plate, &pocket, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(part.face_count(), 11);
+        let own = crate::ModelBody::new("Plate".into(), part, 1);
+        let mut held = crate::ModelBody::new("Plate".into(), no_record::hold(&own.body), 1);
+        held.names = crate::naming::NameCell::known(crate::naming::face_names(&own));
+        let rule = ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 2.0,
+            gap: 0.1,
+            corner_relief: ReliefShape::Notch,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let top = [Vec3::new(10.0, 10.0, 2.0)];
+        let floor_and_walls = [(50.0, 30.0, 1.5), (40.0, 30.0, 1.75), (60.0, 30.0, 1.75), (50.0, 25.0, 1.75), (50.0, 35.0, 1.75)];
+        let engrave = floor_and_walls.map(|(x, y, z)| Vec3::new(x, y, z));
+        let here = crate::assembly::IDENTITY;
+        let read = |mb: &crate::ModelBody, faces: SheetFaces, engrave: &[Vec3]| {
+            let c = super::convert_surfaces(mb, &|_| Ok(rule), &[], faces, engrave, false, &here).unwrap();
+            (c.faces, c.sheet, c.recesses, c.thickness, c.own_thickness, c.notes)
+        };
+        let recognize = |mb: &crate::ModelBody| read(mb, SheetFaces::Sheet { face: Some(top[0]), skip: &[], keep_radii: false }, &[]);
+        let convert = |mb: &crate::ModelBody| read(mb, SheetFaces::Picked(&top), &engrave);
+
+        let (faces, _, _, _, thickness, _) = recognize(&own);
+        assert_eq!((faces.len(), thickness), (1, Some(2.0)));
+        assert_eq!(format!("{:?}", recognize(&held)), format!("{:?}", recognize(&own)));
+        assert_eq!(held.body.held_record_reads(), Some((false, 0)), "recognized: {:?}", solidcraft_kernel::record_reads().sites);
+
+        let (faces, _, recesses, ..) = convert(&own);
+        assert_eq!((faces.len(), recesses.len()), (1, 1));
+        assert!((recesses[0].depth - 0.5).abs() < 1e-9 && (recesses[0].region.area() - 200.0).abs() < 1e-6, "{recesses:?}");
+        assert_eq!(format!("{:?}", convert(&held)), format!("{:?}", convert(&own)));
+        assert_eq!(held.body.held_record_reads(), Some((false, 0)), "converted: {:?}", solidcraft_kernel::record_reads().sites);
+    }
+
     #[test]
     fn the_highest_key_is_the_same_in_any_order() {
         // Each is within the slack of its neighbour on the first value, the ends are not.
