@@ -33,10 +33,12 @@ use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::split::{split_faces, Tool};
+use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{
-    blend_with, carried_faces, carry_on, edge_rides_left, make_box, make_cylinder, make_sphere,
-    session, BlendOptions, Body, BooleanOp, CarriedFace, CarryOnBool, CarryOnOps, CheckLevel,
-    Contract, EdgeOverflow, Error, FitKind, Lids, PastTurn, Raised, RoomReason,
+    blend_with, carried_faces, carry_on, edge_rides_left, lost_beside, make_box, make_cylinder,
+    make_sphere, session, with_bores_unread, BlendOptions, Body, BooleanOp, CarriedFace,
+    CarryOnBool, CarryOnOps, CheckLevel, Contract, EdgeOverflow, Error, FitKind, Lids, PastTurn,
+    Raised, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -394,7 +396,11 @@ fn curvature_and_chord_rounds_past_the_flat_roll_onto_the_rim_s_round() {
 
 /// [`solidcore_ops::carry_on`]'s operations straight on ops bodies, as far as a blend built between
 /// its edge's ends needs them: keeping what stands over the face's outline fails.
-struct Steps;
+#[derive(Default)]
+struct Steps {
+    /// The asked body, its edge and how far the blend reaches, where the holes in its bosses are read.
+    beside: Option<(Body, usize, f64)>,
+}
 
 impl CarryOnOps for Steps {
     type Body = Body;
@@ -474,9 +480,11 @@ impl CarryOnOps for Steps {
         valid.then_some(b).ok_or(Error::Argument)
     }
 
-    // no part here has a boss
-    fn keeps_features(&self, _: &Body) -> Result<bool, Error> {
-        Ok(true)
+    fn keeps_features(&self, made: &Body) -> Result<bool, Error> {
+        let Some((asked, edge, reach)) = &self.beside else {
+            return Ok(true);
+        };
+        lost_beside(asked, &asked.own_order(), *edge, *reach, made).map(|lost| lost.is_none())
     }
 
     fn rolled_off_other_face(&self, _: &CarriedFace, _: &Body, _: &Body) -> Result<bool, Error> {
@@ -536,7 +544,7 @@ fn blends_past_the_flat_on_a_strip_longer_than_the_wall_roll_onto_the_rim_s_roun
                 };
                 assert!(build(&b).is_err(), "{what}: built without carrying on");
                 let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-                let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build)
+                let made = carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build)
                     .unwrap_or_else(|err| panic!("{what}: {err:?}"))
                     .unwrap_or_else(|| panic!("{what}: refused"))
                     .body;
@@ -571,11 +579,86 @@ fn a_blend_past_the_flat_is_not_built_over_a_slot_in_a_strip_longer_than_the_wal
             Ok(b)
         };
         let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-        let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build);
+        let made = carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build);
         assert!(
             !matches!(made, Ok(Some(_))),
             "{kind:?}: built over the slot"
         );
+    }
+}
+
+/// solidcraft#43090: a boss of radius 0.5 stands 1 high beside the foot, on the strip or on the wall, with
+/// a blind hole of radius 0.25 in its top. The blend is made with such holes left to the caller, as
+/// SolidCraft makes it with a face carried on ([`with_bores_unread`]), and fills the hole between the
+/// wall's ends: the strip gives way. Without the hole the blend covers the boss, and adds its section times
+/// the wall's length less the boss, `pi / 4`.
+#[test]
+fn a_blend_past_the_flat_that_fills_a_hole_in_a_boss_gives_way() {
+    fixes();
+    let (w, r1) = (8.0, 3.0);
+    let foot = [0.0, 0.0, LENGTH / 2.0];
+    // a cylinder off the strip, or off the wall, from `from` to `to` over it
+    let stands = |on_strip: bool, radius: f64, from: f64, to: f64| {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let plane = Plane {
+            origin: if on_strip {
+                Vec3::new(1.5, 0.0, 5.0)
+            } else {
+                Vec3::new(0.0, 1.5, 5.0)
+            },
+            x: if on_strip { z } else { y },
+            y: if on_strip { x } else { z },
+        };
+        let circle = Region2 {
+            outer: Loop2::circle(Vec2::new(0.0, 0.0), radius),
+            holes: vec![],
+        };
+        extrude_planar_regions(&plane, &[circle], from, to).unwrap()
+    };
+    for on_strip in [true, false] {
+        let boss = stands(on_strip, 0.5, -1.0, 1.0);
+        let bossed = boolean(longer_strip(w, r1, [3.0, 3.0]), boss, BooleanOp::Union);
+        let bossed = bossed.unwrap().unwrap();
+        let hole = stands(on_strip, 0.25, 0.5, 9.0);
+        let bored = boolean(bossed.copy().unwrap(), hole, BooleanOp::Subtract);
+        let bored = bored.unwrap().unwrap();
+        for r in [5.75, 6.75] {
+            for kind in [Blend::Round, Blend::Curvature] {
+                let build = |b: &Body| {
+                    let b = b.copy()?;
+                    let e = edge_at(&b, foot);
+                    with_bores_unread(|| {
+                        blend(&b, kind, &[e], &[r], &[], Corners::Filled).map(drop)
+                    })?;
+                    Ok(b)
+                };
+                let carried = |b: &Body| {
+                    let edge = edge_at(b, foot);
+                    let mut found = carried_faces(b, edge, r).unwrap();
+                    // the wall is carried on too, which `Steps` can't
+                    found.retain(|c| c.turn.is_some());
+                    assert_eq!(found.len(), 1);
+                    let steps = Steps {
+                        beside: Some((b.copy().unwrap(), edge, r)),
+                    };
+                    carry_on(&steps, b, &found, 30.0, section(kind), build)
+                };
+                let what = format!("{kind:?} {r}, the boss on the strip: {on_strip}");
+                let made = carried(&bossed).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let made = made.unwrap_or_else(|| panic!("{what}: refused with no hole"));
+                let added = made.body.volume(1e-9).unwrap() - bossed.volume(1e-9).unwrap();
+                let expected = LENGTH * blend_added_area(kind, w - r1, r1, r) - PI / 4.0;
+                assert!(
+                    (added - expected).abs() < 1e-4,
+                    "{what}: adds {added}, expected {expected}"
+                );
+                assert!(
+                    matches!(carried(&bored), Ok(None)),
+                    "{what}: the hole was filled"
+                );
+            }
+        }
     }
 }
 
@@ -635,7 +718,7 @@ fn a_blend_past_the_flat_that_a_hole_stops_gives_way_whichever_face_comes_first(
                     if tried.iter().all(|c| c.turn.is_none()) {
                         continue;
                     }
-                    let made = carry_on(&Steps, &b, tried, 30.0, section(kind), build);
+                    let made = carry_on(&Steps::default(), &b, tried, 30.0, section(kind), build);
                     assert!(
                         matches!(made, Ok(None)),
                         "{kind:?}, the strip {ends:?} longer, the wall made first: {wall_first}, \
@@ -698,7 +781,7 @@ fn only_a_blend_that_keeps_its_section_is_cut_off_just_past_the_flat() {
             // the wall is carried on too, which `Steps` can't
             found.retain(|c| c.turn.is_some());
             assert_eq!(found.len(), 1);
-            let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build);
+            let made = carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build);
             let what = format!("{kind:?}, {past} times the flat");
             if kind == Blend::Round && thin {
                 // kept as far as the flat, which goes on to the step that `Steps` hasn't
@@ -756,7 +839,14 @@ fn a_curvature_round_past_the_flat_beside_a_leaning_wall_is_not_cut_off() {
         let mut found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
         found.retain(|c| c.turn.is_some());
         assert_eq!(found.len(), 1);
-        let made = carry_on(&Steps, &b, &found, 60.0, PastTurn::OtherSection, build);
+        let made = carry_on(
+            &Steps::default(),
+            &b,
+            &found,
+            60.0,
+            PastTurn::OtherSection,
+            build,
+        );
         assert!(
             matches!(made, Ok(None)),
             "{past}: {}",
@@ -806,7 +896,7 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
             };
             let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
             match (
-                carry_on(&Steps, &b, &found, 30.0, section(kind), build),
+                carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build),
                 buried,
             ) {
                 (Ok(Some(made)), Some(buried)) => {
@@ -4477,7 +4567,13 @@ fn slot_roots_on_both_sides_of_a_hole_s_seam_build_apart_or_are_refused_overlapp
         let result = blend(&b, Blend::Round, &edges, &[r; 4], &[], Corners::Filled);
         if past < 10.0 {
             assert!(
-                matches!(result, Err(Error::NoRoom)),
+                matches!(
+                    result,
+                    Err(Error::NoRoomBecause {
+                        why: RoomReason::BandsOverlap,
+                        ..
+                    })
+                ),
                 "side {past} degrees past the seam: {result:?}"
             );
             continue;
@@ -4515,7 +4611,10 @@ fn slot_roots_rolling_over_one_seam_from_both_sides_are_not_apart() {
             edges.reverse();
         }
         match blend(&b, Blend::Round, &edges, &[0.5; 4], &[], Corners::Filled) {
-            Err(Error::NoRoom) => {}
+            Err(Error::NoRoomBecause {
+                why: RoomReason::BandsOverlap,
+                ..
+            }) => {}
             other => panic!("edges reversed {reversed}: {other:?}"),
         }
     }
@@ -4554,7 +4653,10 @@ fn slot_roots_beside_a_hole_s_seam_have_their_bands_checked() {
             b.volume(1e-9).unwrap()
         });
         match result {
-            Err(Error::NoRoom) if !builds => {}
+            Err(Error::NoRoomBecause {
+                why: RoomReason::BandsOverlap,
+                ..
+            }) if !builds => {}
             Ok(v) if builds => assert!(v.is_finite() && v > 0.0, "slots {slots:?}: volume {v}"),
             other => panic!("slots {slots:?}: {other:?}"),
         }
@@ -11401,6 +11503,245 @@ mod seam_beside_a_slanted_end {
                 assert_eq!(faces(&b), n);
             }
         }
+    }
+}
+
+/// The radius of the round between the pocket's floor and its long side ([`strip_part`]).
+const POCKET_R: f64 = 10.0;
+
+/// How deep the pocket is ([`strip_part`]).
+const POCKET_DEPTH: f64 = 6.0;
+
+/// SolidCraft #40562: a pocket [`POCKET_DEPTH`] deep, its floor and long side joined by a round of
+/// [`POCKET_R`] and the floor flat for 1 mm between that round and the end wall x = 13; or, where
+/// `pad`, the raised part that fills it. With it, its three edges at the corner (13, 2, 4): the
+/// foot of the back wall z = 4 along the flat and along the round, the end wall's foot, and the
+/// end wall's edge at the back wall.
+fn strip_part(pad: bool) -> (Body, Vec<usize>) {
+    let r = POCKET_R;
+    let top = 4.0 + POCKET_DEPTH;
+    let block = || make_box([0.0; 3], [16.0, 12.0, top]).unwrap();
+    let slot = make_box([2.0, 2.0, 0.0], [11.0, 10.0, top]).unwrap();
+    let b = boolean(block(), slot, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e = edge_at(&b, [2.0, 2.0, 7.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    let back = make_box([2.0, 2.0, 0.0], [11.0, 10.0, 4.0]).unwrap();
+    let mut b = boolean(b, back, BooleanOp::Union).unwrap().unwrap();
+    if pad {
+        b = boolean(block(), b, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let along = (2.0 + r) - r * det::cos(PI / 4.0);
+    let edges = [
+        [12.5, 2.0, 4.0],
+        [along, along, 4.0],
+        [13.0, 2.0, 7.0],
+        [13.0, 7.0, 4.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    (b, edges.to_vec())
+}
+
+/// The volume rounds of radius `r` on all of [`strip_part`]'s edges take up: the pocket less what
+/// a ball of that radius reaches in it. Moved in by `r`, the pocket's section has an area `A`
+/// and, away from its open sides, an outline of length `L`: the quarter circle of radius
+/// `q = R - r`, cut short where the end wall moved in crosses it, and the straight runs. The ball
+/// reaches that moved out again by `p`, an area `A + L p + pi p^2 / 2`, with `p = r` higher than
+/// `r` over the back wall and `p = sqrt(2 r z - z^2)` at the height `z` below that.
+fn strip_rounds(r: f64) -> f64 {
+    let (big, w, h) = (POCKET_R, 1.0, POCKET_DEPTH);
+    let q = big - r;
+    let e = w - r;
+    let (area, outline) = if e >= 0.0 {
+        (PI * q * q / 4.0 + q * e, PI * q / 2.0 + e + q)
+    } else {
+        let reach = (q * q - e * e).sqrt();
+        let turn = det::asin(e / q);
+        (
+            0.5 * (e * reach + q * q * turn) + PI * q * q / 4.0,
+            q * (PI / 2.0 + turn) + reach,
+        )
+    };
+    let straight = (area + outline * r + PI * r * r / 2.0) * (h - r);
+    let rounded = area * r + outline * PI * r * r / 4.0 + PI * r * r * r / 3.0;
+    let pocket = (big + w) * big - (1.0 - PI / 4.0) * big * big;
+    pocket * h - straight - rounded
+}
+
+/// SolidCraft #40562: the end wall's round rolls right across the flat, whose own short edge is
+/// rounded too, from the radius of the flat's width up. Refused before at every such radius
+/// (`trim_leaks` at 1, "no corner" past it), each round alone built. A radius short of the flat's
+/// far edge built before and is the control. On the raised part the edges are convex and the same
+/// volume comes off.
+#[test]
+fn a_corner_s_rounds_past_a_flat_strip_build() {
+    fixes();
+    for pad in [false, true] {
+        for r in [0.99, 1.0, 1.001, 1.2, 1.5, 2.0, 3.0] {
+            let (b, edges) = strip_part(pad);
+            let before = b.volume(1e-10).unwrap();
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("pad {pad} r {r}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "pad {pad} r {r}: {report}");
+            let took = (b.volume(1e-10).unwrap() - before).abs();
+            let expected = strip_rounds(r);
+            assert!(
+                (took - expected).abs() < 1e-6,
+                "pad {pad} r {r}: {took}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// [`a_corner_s_rounds_past_a_flat_strip_build`] with the end wall's edge at the back wall left
+/// sharp, and with the part turned, far from the origin and 0.01 or 10 times the size.
+#[test]
+fn a_corner_s_rounds_past_a_flat_strip_build_wherever_the_part_is() {
+    fixes();
+    let (b, edges) = strip_part(false);
+    let before = b.volume(1e-10).unwrap();
+    let edges_of_two = &edges[..3];
+    blend(&b, Blend::Round, edges_of_two, &[1.5], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let two = b.volume(1e-10).unwrap() - before;
+    // the end wall's edge takes the round's section, and gives back the corner's
+    assert!(two > 0.0 && two < strip_rounds(1.5), "{two}");
+    let (s, c) = det::sin_cos(0.7);
+    for (size, far) in [(1.0, 4000.0), (0.01, 0.0), (10.0, 0.0)] {
+        let (b, edges) = strip_part(false);
+        b.transform(&[
+            [size * c, size * s, 0.0, 0.0],
+            [-size * s, size * c, 0.0, 0.0],
+            [0.0, 0.0, size, 0.0],
+            [far, -far, 0.5 * far, 1.0],
+        ])
+        .unwrap();
+        let before = b.volume(1e-11).unwrap();
+        let r = 1.5 * size;
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("size {size} far {far}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let took = (b.volume(1e-11).unwrap() - before) / (size * size * size);
+        let expected = strip_rounds(1.5);
+        assert!(
+            (took - expected).abs() < 1e-5,
+            "size {size} far {far}: {took}, expected {expected}"
+        );
+    }
+}
+
+/// SolidCraft #40562 where the flat runs on into a rim's round, which curves away from the ball:
+/// a wall x = 0 on a flat 1 mm wide, the rim's round of radius 1.5 beyond it, a back wall z = 4
+/// behind both. The flat does not matter once the wall's round has rolled off it, so the volume
+/// is that of the part drawn without it, the rim's round carried on down to the wall.
+#[test]
+fn a_corner_s_rounds_past_a_flat_strip_onto_a_rim_s_round_build() {
+    fixes();
+    let (w, rim) = (1.0_f64, 1.5_f64);
+    let part = |flat: bool| {
+        let union = |a, b| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+            start: [a[0], a[1], 0.0],
+            end: [b[0], b[1], 0.0],
+        };
+        // where the round carried on meets the wall, and how far round that is
+        let drop = rim - (rim * rim - w * w).sqrt();
+        let from = if flat { 0.0 } else { det::asin(w / rim) };
+        let start = if flat { [-w, 0.0] } else { [0.0, -drop] };
+        let foot = [0.0, if flat { 0.0 } else { -drop }];
+        let mut profile = vec![Curve::Arc {
+            center: [-w, -rim, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [det::sin(from), det::cos(from), 0.0],
+            radius: rim,
+            start: 0.0,
+            end: PI / 2.0 + from,
+        }];
+        profile.extend([
+            line([-w - rim, -rim], [-w - rim, -8.0]),
+            line([-w - rim, -8.0], [5.0, -8.0]),
+            line([5.0, -8.0], [5.0, 20.0]),
+            line([5.0, 20.0], [0.0, 20.0]),
+            line([0.0, 20.0], foot),
+        ]);
+        if flat {
+            profile.push(line(foot, start));
+        }
+        let front = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let back = make_box([-20.0, -8.0, 0.0], [25.0, 28.0, 4.0]).unwrap();
+        (union(front, back), foot[1])
+    };
+    for r in [1.0, 1.2, 2.0] {
+        let volume = |flat: bool| {
+            let (b, foot) = part(flat);
+            let t = PI / 4.0;
+            let mut at = vec![
+                [0.0, foot, 12.0],
+                [0.0, 6.0, 4.0],
+                [-w - rim * det::sin(t), -rim + rim * det::cos(t), 4.0],
+                [-w - rim, -4.0, 4.0],
+            ];
+            if flat {
+                at.push([-0.5 * w, 0.0, 4.0]);
+            }
+            let edges: Vec<usize> = at.into_iter().map(|p| edge_at(&b, p)).collect();
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r {r} flat {flat}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            b.volume(1e-10).unwrap()
+        };
+        let (with, without) = (volume(true), volume(false));
+        assert!((with - without).abs() < 1e-5, "r {r}: {with}, {without}");
+    }
+}
+
+/// [`strip_part`]'s rounds are of one size or of one for each edge: a list of any other length is
+/// refused as an argument, equal sizes or not, and the body is left as it was.
+#[test]
+fn a_corner_s_rounds_past_a_flat_strip_take_one_size_or_one_an_edge() {
+    fixes();
+    for count in [0, 2, 3, 5] {
+        let (b, edges) = strip_part(false);
+        let before = b.volume(1e-10).unwrap();
+        let sizes = vec![1.5; count];
+        let refused = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled);
+        assert!(
+            matches!(refused, Err(Error::Argument)),
+            "{count} sizes: {refused:?}"
+        );
+        assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+    }
+    let (b, edges) = strip_part(false);
+    let before = b.volume(1e-10).unwrap();
+    blend(&b, Blend::Round, &edges, &[1.5; 4], &[], Corners::Filled).unwrap();
+    let took = b.volume(1e-10).unwrap() - before;
+    assert!((took - strip_rounds(1.5)).abs() < 1e-6, "{took}");
+}
+
+/// [`strip_part`]'s rounds on both sides of the radius that just reaches the flat's far edge,
+/// where the strip is taken out: one volume runs through it.
+#[test]
+fn a_corner_s_rounds_past_a_flat_strip_run_on_through_its_width() {
+    fixes();
+    for off in [-1e-3, -1e-4, -1e-6, 0.0, 1e-6, 1e-4, 1e-3] {
+        let r = 1.0 + off;
+        let (b, edges) = strip_part(false);
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let took = b.volume(1e-10).unwrap() - before;
+        assert!((took - strip_rounds(r)).abs() < 1e-6, "r {r}: {took}");
     }
 }
 
