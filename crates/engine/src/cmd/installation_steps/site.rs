@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use cad_geom::facing::opposed;
 use cad_geom::standing::Patch;
 use cad_geom::vec_geom::span_along;
 use solidcraft_doc::joints::{JointKind, MAX_JOINTS};
@@ -317,7 +318,7 @@ fn flat_patches(a: &Body, b: &Body, tolerance: f64) -> kernel::Result<Vec<Patch>
             continue;
         }
         for mine in kernel::planar_faces_on(a, &plane, tolerance)? {
-            for other in theirs.iter().filter(|o| o.outward.dot(mine.outward) < 0.0) {
+            for other in theirs.iter().filter(|o| opposed(o.outward, mine.outward)) {
                 let shared = kernel::planar_regions_boolean(&mine.regions, &other.regions, BoolOp::Intersect, tolerance)?;
                 out.extend(Patch::of_regions(&plane, &shared, other.outward.into(), sag, tolerance * tolerance));
             }
