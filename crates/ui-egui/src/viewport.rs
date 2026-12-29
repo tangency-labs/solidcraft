@@ -8587,6 +8587,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     hits.extend(best.hits());
     // A short line's MID target can cover both ends. Give the nearer end priority,
     // but keep MID first on a tie or over its helper point. Select Other keeps both.
+    let screen_point = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
     if let Some(Hit::SketchMidpoint { sketch, id: line, at: mid }) = hits.first()
         && let Some(Hit::SketchPoint { sketch: owner, id, at }) = hits.get(after_midpoints)
         && sketch == owner
@@ -8594,7 +8595,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && !ss.sketch.view.hide_points
         && let Some(middle) = proj.to_screen(ss.plane.to_world(*mid))
         && let Some(end) = proj.to_screen(ss.plane.to_world(*at))
-        && end.distance_sq(pos) < middle.distance_sq(pos)
+        && cad_geom::dimension::nearest_within([middle, end].map(screen_point), screen_point(pos), f64::MAX) == Some(1)
         && let Some(curve) = ss.sketch.curve_index(line).and_then(|i| ss.sketch.curves.get(i))
         && let Some((a, b)) = curve.kind.ends()
         && [a, b].iter().any(|&i| ss.sketch.points.get(i).is_some_and(|p| p.id == *id && !(ss.sketch.view.hide_projected && p.link.is_some())))

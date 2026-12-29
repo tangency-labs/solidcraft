@@ -445,6 +445,9 @@ impl SolveApp {
         if id == "timeline.play" {
             return self.run(id, params);
         }
+        if crate::viewport::sketch_endpoint::take_history(self, id) {
+            return Ok(Value::Null);
+        }
         if matches!(id, "edit.undo" | "edit.redo" | "timeline.roll_to") {
             self.close_editor_for_history()?;
         }

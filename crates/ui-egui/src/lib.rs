@@ -2637,6 +2637,9 @@ impl SolveApp {
         if matches!(id, "file.new" | "doc.open") && documents::take_new_tab(&mut params) {
             return documents::run_in_new_tab(self, id, params);
         }
+        if viewport::sketch_endpoint::take_history(self, id) {
+            return Ok(Value::Null);
+        }
         // The editor's own marker moves come through here, so only Undo, Redo and Play close it.
         if matches!(id, "edit.undo" | "edit.redo" | "timeline.play") {
             self.close_editor_for_history()?;

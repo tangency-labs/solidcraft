@@ -641,6 +641,52 @@ pub fn line_direction(a: Vec2, b: Vec2) -> Option<Vec2> {
     crate::vec_geom::Vec2Geom::normalized(b - a)
 }
 
+/// Length and signed angle in radians from +X, measured from the first end to the second.
+pub fn line_dimensions([base, end]: [Vec2; 2]) -> (f64, f64) {
+    let v = end - base;
+    (len2d(v), crate::det::atan2(v.y, v.x))
+}
+
+/// The end of a segment from `base` towards `at`, with either polar coordinate
+/// optionally specified. Project `at` onto the horizontal (true) or vertical (false)
+/// through the base when aligned. At the base itself, retain the original direction.
+pub fn line_endpoint(
+    [base, original]: [Vec2; 2],
+    at: Vec2,
+    horizontal: Option<bool>,
+    length: Option<f64>,
+    angle: Option<f64>,
+) -> Vec2 {
+    let at = match horizontal {
+        Some(true) => Vec2::new(at.x, base.y),
+        Some(false) => Vec2::new(base.x, at.y),
+        None => at,
+    };
+    if length.is_none() && angle.is_none() {
+        return at;
+    }
+    let (distance, direction) = line_dimensions([base, at]);
+    let heading = angle.unwrap_or_else(|| {
+        if distance > DIRECTION_EPS {
+            direction
+        } else {
+            line_dimensions([base, original]).1
+        }
+    });
+    base + from_angle(heading) * length.unwrap_or(distance)
+}
+
+/// Whether a solved segment has the specified dimensions. Compare directions by
+/// their chord on the unit circle so the angle wraps across ±π. The length tolerance
+/// is one part per million with a floor of a millionth of a millimetre.
+pub fn line_matches_dimensions(line: [Vec2; 2], length: Option<f64>, angle: Option<f64>) -> bool {
+    let (distance, direction) = line_dimensions(line);
+    length.is_none_or(|d| (distance - d).abs() <= 1e-6 * d.max(1.0))
+        && angle.is_none_or(|a| {
+            distance > DIRECTION_EPS && len2d(from_angle(direction) - from_angle(a)) <= 1e-6
+        })
+}
+
 /// How far `v` reaches along the unit direction `d` (`v · d`): what moving a point along `d`
 /// changes a value whose gradient on the point is `v` by, per unit moved.
 pub fn along(v: Vec2, d: Vec2) -> f64 {
@@ -1509,6 +1555,35 @@ pub fn cut_leaves_line(corner: Vec2, far: Vec2, end: Vec2, other: Vec2) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_endpoint_uses_the_unspecified_coordinate_from_the_target() {
+        let v = Vec2::new;
+        let line = [v(7.0, 9.0), v(10.0, 13.0)];
+        let at = v(4.0, 5.0);
+        let length = line_endpoint(line, at, None, Some(10.0), None);
+        assert!(len2d(length - v(1.0, 1.0)) < 1e-12);
+        let angle = line_endpoint(line, at, None, None, Some(0.0));
+        assert_eq!(angle, v(12.0, 9.0));
+        let at_base = line_endpoint(line, line[0], None, Some(10.0), None);
+        assert!(len2d(at_base - v(13.0, 17.0)) < 1e-12);
+        assert_eq!(line_endpoint(line, at, Some(true), None, None), v(4.0, 9.0));
+        assert_eq!(
+            line_endpoint(line, at, Some(false), None, None),
+            v(7.0, 5.0)
+        );
+    }
+
+    #[test]
+    fn line_dimensions_wrap_angles_and_reject_a_direction_for_a_point() {
+        use std::f64::consts::PI;
+        let line = [Vec2::new(12.0, 2.0), Vec2::new(2.0, 2.0)];
+        assert_eq!(line_dimensions(line), (10.0, PI));
+        assert!(line_matches_dimensions(line, Some(10.000_001), Some(-PI)));
+        assert!(!line_matches_dimensions(line, Some(10.001), None));
+        assert!(!line_matches_dimensions(line, None, Some(0.0)));
+        assert!(!line_matches_dimensions([Vec2::ZERO; 2], None, Some(0.0)));
+    }
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.

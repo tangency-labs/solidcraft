@@ -284,6 +284,31 @@ fn stretching_an_aligned_line_leaves_its_far_end_and_constraint_in_place() {
 }
 
 #[test]
+fn history_during_an_endpoint_drag_cannot_be_rewound_by_release_or_escape() {
+    for path in ["keyboard", "button", "deferred", "redo"] {
+        let (mut h, moved, undo) = drag_line_end([[15, 12], [45, 29]], false);
+        h.step(&json!({"text":"0"})).unwrap();
+        match path {
+            "keyboard" => h.step(&json!({"key":"Z","cmd":true})).unwrap(),
+            "button" => crate::toolbar::FileAction::Undo.run(&mut h.app),
+            "deferred" => {
+                h.app.run_heavy("edit.undo", json!({})).unwrap();
+            }
+            _ => run(&mut h, "EDIT.REDO", json!({})),
+        }
+        assert!(h.app.viewport.point_drag.is_none(), "{path}");
+        assert!(!h.app.session.live_drag_open(), "{path}");
+        assert_eq!(h.app.session.undo.len(), undo, "{path}");
+        assert!(point(&h, "l1.end").dist(Vec2::new(45.0, 29.0)) < 1e-6);
+        // A subsequent real undo must survive the original pointer release.
+        run(&mut h, "edit.undo", json!({}));
+        release(&mut h, moved);
+        assert!(h.app.session.doc.sketch(1).unwrap().curves.is_empty());
+        assert_eq!(h.app.session.undo.len(), undo - 1);
+    }
+}
+
+#[test]
 fn an_invalid_endpoint_length_leaves_the_original_line() {
     let (mut h, moved, undo) = drag_line_end([[15, 12], [45, 29]], false);
     h.step(&json!({"text":"0"})).unwrap();

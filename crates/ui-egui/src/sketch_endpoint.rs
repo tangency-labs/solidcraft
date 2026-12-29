@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::sketch::{line_dimensions, line_endpoint, line_matches_dimensions};
 use solidcraft_engine::doc::{SolvedSketch, expr::Kind};
 use solidcraft_engine::sketch::{ConstraintKind, Sketch};
 
@@ -53,8 +54,7 @@ fn movable(ss: &SolvedSketch, i: usize) -> bool {
 pub(super) struct Drag {
     viewport: egui::ViewportId,
     ends: [usize; 2],
-    anchor: Vec2,
-    initial: Vec2,
+    original: [Vec2; 2],
     fixed: [bool; 2],
     axis: Option<bool>,
     field: usize,
@@ -74,8 +74,7 @@ pub(super) fn begin(app: &mut SolveApp, viewport: egui::ViewportId) -> Option<Dr
     let index = owner(app, ss, tip)?;
     let [a, b] = line(sk, index)?;
     let base = if a == tip { b } else { a };
-    let anchor = sk.point(base)?;
-    let initial = sk.point(tip)? - anchor;
+    let original = [sk.point(base)?, sk.point(tip)?];
     let pair = |p, q| (p == a && q == b) || (p == b && q == a);
     let mut axis = None;
     let mut fixed = [false; 2];
@@ -96,7 +95,7 @@ pub(super) fn begin(app: &mut SolveApp, viewport: egui::ViewportId) -> Option<Dr
         return None;
     }
     let checkpoint = app.session.execute("edit.checkpoint", &json!({"held":true})).ok()?["checkpoint"].as_u64()?;
-    Some(Drag { viewport, ends: [base, tip], anchor, initial, fixed, axis, field: usize::from(fixed[0]), typed: Default::default(), checkpoint })
+    Some(Drag { viewport, ends: [base, tip], original, fixed, axis, field: usize::from(fixed[0]), typed: Default::default(), checkpoint })
 }
 
 impl Drag {
@@ -124,20 +123,13 @@ impl Drag {
     /// With one value supplied the other continues to come from the pointer.
     /// On an aligned line, keep the far end still even if the hand wanders off axis.
     pub(super) fn target(&self, app: &SolveApp, pointer: Vec2) -> Vec2 {
-        let mut delta = pointer - self.anchor;
-        match self.axis {
-            Some(true) => delta.y = 0.0,
-            Some(false) => delta.x = 0.0,
-            None => {}
+        let Some([mut length, mut angle]) = self.values(app) else { return self.original[1] };
+        if self.fixed[0] {
+            length = Some(line_dimensions(self.original).0);
+        } else if self.fixed[1] && self.axis.is_none() {
+            angle = Some(line_dimensions(self.original).1);
         }
-        let Some([length, angle]) = self.values(app) else { return self.anchor + self.initial };
-        if !self.typing() && self.fixed == [false, false] {
-            return pointer;
-        }
-        let direction = if delta.len() > 1e-9 { delta } else { self.initial };
-        let angle = if self.fixed[1] && self.axis.is_none() { Some(self.initial.angle()) } else { angle };
-        let length = if self.fixed[0] { self.initial.len() } else { length.unwrap_or(delta.len()) };
-        self.anchor + Vec2::from_angle(angle.unwrap_or_else(|| direction.angle())) * length
+        line_endpoint(self.original, pointer, self.axis, length, angle)
     }
 
     fn solved(&self, app: &SolveApp) -> Option<(Vec2, Vec2)> {
@@ -149,15 +141,31 @@ impl Drag {
     fn matches(&self, app: &SolveApp) -> bool {
         let Some([length, angle]) = self.values(app) else { return false };
         let Some((base, tip)) = self.solved(app) else { return false };
-        let v = tip - base;
-        length.is_none_or(|d| (v.len() - d).abs() <= 1e-6 * d.max(1.0))
-            && angle.is_none_or(|a| v.len() > 1e-9 && (Vec2::from_angle(v.angle()) - Vec2::from_angle(a)).len() <= 1e-6)
+        line_matches_dimensions([base, tip], length, angle)
     }
+}
+
+/// The first history command during a gesture gives up just that gesture.
+/// Both immediate and deferred commands pass here before the undo stack moves.
+/// Otherwise a later Escape could restore a checkpoint from before Undo.
+pub(crate) fn take_history(app: &mut SolveApp, id: &str) -> bool {
+    if app.viewport.endpoint_drag.is_none() || !(id.eq_ignore_ascii_case("edit.undo") || id.eq_ignore_ascii_case("edit.redo")) {
+        return false;
+    }
+    cancel_drag(app);
+    true
+}
+
+fn cancel_drag(app: &mut SolveApp) {
+    let _ = app.session.execute("sketch.drag_end", &json!({}));
+    end(app, true);
+    app.viewport.point_drag = None;
+    crate::drag_snap::reset_drag();
 }
 
 /// Reserve keys only for the canvas that owns this gesture, before CAD shortcuts.
 pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
-    let Some(drag) = app.viewport.endpoint_drag.as_mut() else { return false };
+    let Some(drag) = app.viewport.endpoint_drag.as_ref() else { return false };
     if drag.viewport != ctx.viewport_id()
         || app.viewport.point_drag.is_none()
         || app.tool.is_some()
@@ -165,16 +173,32 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
         || crate::ui_kit::input_blocked()
         || ctx.text_edit_focused()
         || app.ui.palette_open
-        || ctx.input(|input| input.modifiers.command && !input.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
     {
         return false;
     }
-    let mut cancel = false;
+    // Handle the chord here too. While a button is held, the toolbar can
+    // defer keyboard commands. A tap may also release Ctrl in this frame.
+    let history = ctx.input(|input| {
+        input.events.iter().any(|e| {
+            let egui::Event::Key { key, modifiers, pressed: true, .. } = e else { return false };
+            modifiers.command
+                && !modifiers.alt
+                && crate::keymap::commands_for(app, &crate::keymap::key_name(*key, *modifiers))
+                    .iter()
+                    .any(|id| matches!(*id, "edit.undo" | "edit.redo"))
+        })
+    });
+    if !history && ctx.input(|input| input.modifiers.command && !input.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+        return false;
+    }
+    let Some(drag) = app.viewport.endpoint_drag.as_mut() else { return false };
+    let mut cancel = history;
     let mut accept = false;
     ctx.input_mut(|input| {
         input.events.retain(|event| {
             let value = &mut drag.typed[drag.field];
             match event {
+                egui::Event::Key { modifiers, .. } if history && modifiers.command => return false,
                 egui::Event::Key { key, pressed: true, modifiers, .. } if !modifiers.command && !modifiers.alt => match key {
                     egui::Key::Escape => cancel = true,
                     egui::Key::Enter => accept = true,
@@ -205,9 +229,7 @@ pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
         });
     });
     if cancel {
-        end(app, true);
-        app.viewport.point_drag = None;
-        crate::drag_snap::reset_drag();
+        cancel_drag(app);
         app.esc_handled = true;
     }
     if cancel || accept {
@@ -276,16 +298,17 @@ pub(super) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 .filter(|p| p.is_finite())
                 .unwrap_or_else(|| painter.ctx().pointer_hover_pos().unwrap_or(proj.rect.center()))
         };
-        readout(app, painter, drag, [project(base), project(tip)], tip - base);
+        readout(app, painter, drag, [project(base), project(tip)], [base, tip]);
     }
 }
 
-fn readout(app: &SolveApp, painter: &egui::Painter, drag: &Drag, segment: [Pos2; 2], v: Vec2) {
+fn readout(app: &SolveApp, painter: &egui::Painter, drag: &Drag, segment: [Pos2; 2], ends: [Vec2; 2]) {
     let t = Tokens::get();
     let mut text = egui::text::LayoutJob::default();
-    let degrees = v.angle().to_degrees();
+    let (length, angle) = line_dimensions(ends);
+    let degrees = angle.to_degrees();
     let precision = usize::from(app.preferences.angle_decimals).min(6);
-    let live = [crate::prefs::show_mm(app, v.len(), 1), format!("{degrees:.precision$}°")];
+    let live = [crate::prefs::show_mm(app, length, 1), format!("{degrees:.precision$}°")];
     let valid = !drag.typing() || drag.matches(app);
     for (i, label) in [tr!("ui.length"), tr!("ui.angle")].into_iter().enumerate() {
         let typed = &drag.typed[i];
