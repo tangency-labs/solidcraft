@@ -629,8 +629,8 @@ mod tests {
         for d in [2.3, 3.0] {
             let e = strip(into, d).expect_err("it runs into itself");
             assert!(e.to_string().contains("run into itself"), "{d}: {e}");
-            let at = e.location().and_then(|l| l.point).expect("the place");
-            assert!((at.z - 10.0).abs() < 1e-6 && at.y < 15.0 && at.x.abs() < 9.0, "{d}: {at:?}");
+            let [x, y, z] = e.location().and_then(|l| l.point).expect("the place");
+            assert!((z - 10.0).abs() < 1e-6 && y < 15.0 && x.abs() < 9.0, "{d}: ({x}, {y}, {z})");
         }
         let e = strip(into, 4.0).expect_err("it folds").to_string();
         assert!(e.contains("fold over itself") || e.contains("run into itself"), "{e}");
