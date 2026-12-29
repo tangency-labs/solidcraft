@@ -6417,7 +6417,7 @@ fn shell_cutting_zone_ends(
 ///
 /// # Errors
 ///
-/// `refused`; a cancellation.
+/// `refused`; a cancellation, or a fault of the kernel in that try ([`fault_ends`]).
 fn whole_or_refused(
     kernel: &mut Kernel,
     original: &Brep,
@@ -6436,7 +6436,7 @@ fn whole_or_refused(
     });
     match kept {
         Ok(Some(made)) => Ok(made),
-        Err(e) if e.is_cancelled() => Err(e),
+        Err(e) if fault_ends(&e) => Err(e),
         _ => Err(refused),
     }
 }
@@ -6504,7 +6504,7 @@ fn shell_cutting_again(
             {
                 return Ok(made)
             }
-            Err(e) if e.is_cancelled() || refused.is_none() => return Err(e),
+            Err(e) if fault_ends(&e) || refused.is_none() => return Err(e),
             _ => {}
         }
     }
@@ -6568,7 +6568,7 @@ fn shell_trying_splits(
         Ok(true) | Err(_) => {}
     }
     match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
-        Err(e) if !e.is_cancelled() => Err(refused),
+        Err(e) if !fault_ends(&e) => Err(refused),
         r => r,
     }
 }
@@ -6705,7 +6705,21 @@ fn ends_the_tries(e: &SolidError) -> bool {
 /// fault of the kernel stays, whatever is refused after it (#39522 review). Pinned by
 /// `a_fault_among_the_tries_with_seams_turned_is_kept`.
 fn last_refusal(refusal: Option<SolidError>, e: SolidError) -> Option<SolidError> {
-    refusal.filter(is_fault).or(Some(e))
+    refusal
+        .filter(|kept| is_fault(kept) && !trims_missing(kept))
+        .or(Some(e))
+}
+
+/// Whether `e` says that a face of the shell in work had no trims to be read against: another way of
+/// making that shell may give it some (#24729), so it ends no search and hides no later fault.
+fn trims_missing(e: &SolidError) -> bool {
+    matches!(e, SolidError::FaceTrimsUnavailable { .. })
+}
+
+/// Whether the failure `e` of a later try goes out in place of the first refusal
+/// ([`ends_the_tries`], #39522 review). Pinned by `a_fault_of_a_second_try_goes_out`.
+fn fault_ends(e: &SolidError) -> bool {
+    ends_the_tries(e) && !trims_missing(e)
 }
 
 /// Whether the full check finds faults in the shell `made` that `original` does not have. A check
@@ -11857,6 +11871,50 @@ mod tests {
         let retry = failure(OffsetFailure::ShellTangentCurveUncertified);
         assert!(!retry.is_defect());
         assert_eq!(refused_beside_retry(refused(), retry), Ok(refused()));
+    }
+
+    /// (#39522 review) A second try of a shell that ends in a fault of the kernel, itself or beside its
+    /// refusal, says so; one that is refused, or has no trims to read a face against, leaves the first
+    /// refusal. Before, the fault was dropped. Nor do missing trims keep the place of a later defect.
+    #[test]
+    fn a_fault_of_a_second_try_goes_out() {
+        use crate::offset::offset_executive::closing_strips::tests::widening_chamfer;
+        let failure = |cause: OffsetFailure| Failure::new(OP_SHELL, cause).into_error();
+        let refused = || failure(OffsetFailure::LoopGapUncertified { face: None });
+        let later = || failure(OffsetFailure::ShellTangentCurveUncertified);
+        let why = "a face lost its loop";
+        let defect = failure(OffsetFailure::Defect { why });
+        let trims = SolidError::FaceTrimsUnavailable {
+            operation: OP_SHELL,
+            entity: EntityRef::Face(FaceId::from_index(0)),
+        };
+        let mut k = Kernel::default();
+        let b = widening_chamfer(&mut k);
+        let options = ShellOptions {
+            offset: OffsetOptions {
+                distance: -1.0,
+                extend_convex_edges: true,
+                merge_results: true,
+            },
+            create_offset_solid: false,
+            merge_sheet_side_walls: false,
+        };
+        let mut left = |e: SolidError| {
+            whole_or_refused(&mut k, &b, options, &[], Err(e), refused())
+                .map(|_| ())
+                .unwrap_err()
+        };
+        let beside = later().with_retry("with its closing strips split", defect.clone());
+        for fault in [
+            defect.clone(),
+            beside,
+            SolidError::unported("a_call", "not ported"),
+        ] {
+            assert_eq!(left(fault.clone()), fault);
+        }
+        assert_eq!(left(later()), refused());
+        assert_eq!(left(trims.clone()), refused());
+        assert_eq!(faulted(Some(trims), defect.clone()), Some(defect));
     }
 
     /// (#39522 review) A fault of the kernel met by one of the tries with the seams turned clear is kept
