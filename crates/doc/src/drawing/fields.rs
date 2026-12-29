@@ -232,10 +232,8 @@ pub fn unknown_field(content: &Content) -> Option<String> {
 /// Whether `block` has a text cell `name`, or a GOST frame carries the field `name`: what a
 /// sheet's override may name. `gost_frame` is whether the sheet's border lays out that frame.
 pub fn overridable(block: Option<&TitleBlock>, gost_frame: bool, name: &str) -> bool {
-    block.is_some_and(|block| {
-        block.cells.iter().any(|cell| cell.name == name && matches!(cell.kind, CellKind::Text(_)))
-            || (gost_frame && solidcraft_geom::drawing_sheet::is_gost_frame_field(name))
-    })
+    block.is_some_and(|block| block.cells.iter().any(|cell| cell.name == name && matches!(cell.kind, CellKind::Text(_))))
+        || (gost_frame && solidcraft_geom::drawing_sheet::is_gost_frame_field(name))
 }
 
 /// The standard block with a text cell `name`, by the name a script asks for it with (`title_block`): the
