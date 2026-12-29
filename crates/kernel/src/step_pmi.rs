@@ -6,6 +6,8 @@
 
 #![allow(missing_docs)]
 
+use std::collections::BTreeSet;
+
 use scx_step::pmi as sp;
 
 use crate::body::Body;
@@ -295,11 +297,29 @@ fn kind_of(k: PmiToleranceKind) -> sp::ToleranceKind {
     }
 }
 
+/// The file's own `DATUM` (its entity id) behind each letter of a [`ReadPmi`]: two parts of an
+/// assembly may each have a datum A, so the letters alone don't say which one a tolerance names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PmiDatumIds {
+    /// The datum each of [`StepPmi::datums`] establishes, in their order; none when the file gives
+    /// its datum feature letters but no `DATUM`.
+    pub datums: Vec<Option<u64>>,
+    /// The datum each of [`StepPmi::dimensions`] establishes, in their order; none for most.
+    pub dimensions: Vec<Option<u64>>,
+    /// The datums each of [`StepPmi::tolerances`] names, in their order and that of its `datums`.
+    pub tolerances: Vec<Vec<u64>>,
+    /// Every datum the file ties to a shape aspect of any kind, also one that was left out of
+    /// [`StepPmi`]; a tolerance may name a datum that is not here, by its letters alone.
+    pub established: BTreeSet<u64>,
+}
+
 /// The PMI a STEP file holds, on the imported bodies, and what of it was not read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadPmi {
     /// Items are indices into the bodies given to [`step_read_pmi`] and their records.
     pub pmi: StepPmi,
+    /// Which of the file's datums the records of `pmi` establish and name.
+    pub datum_ids: PmiDatumIds,
     /// One line for each record left out, saying which and why.
     pub not_read: Vec<String>,
 }

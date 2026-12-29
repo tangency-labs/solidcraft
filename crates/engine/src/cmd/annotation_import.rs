@@ -22,8 +22,8 @@ use solidcraft_doc::naming::{edge_names, face_names, face_spot};
 use solidcraft_doc::{Document, ModelBody, PlaneRef};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, DatumReference, MaterialModifier, Zone, ZoneShape};
-use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_kernel::{PmiItem, PmiMaterial, PmiMeasured, PmiToleranceKind, PmiZone, StepImport};
+use solidcraft_values::{Plane, Vec3};
 
 use super::standard_of;
 use crate::schema::insert_step::PmiRead;

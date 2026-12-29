@@ -144,15 +144,15 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
     // a conic of large weight. An arc lies in the triangle of its ends and its control point (its
     // weights are positive), so the three on the plane put it there. A conic is read before the
     // circle below, which is found from points along the edge: a conic near a circle is no circle.
-    if let Some((Curve::Nurbs(spline), [t0, t1])) = &exact
+    if let Some((curve @ Curve::Nurbs(spline), [t0, t1])) = &exact
         && spline.degree() == 2
         && spline.weights().is_some()
     {
         let e_tolerance = body.edge_tolerance(edge)?;
         // The edge's ends as its curve gives them, as a line's are.
-        let (start, end) = (v3(spline.point(*t0)), v3(spline.point(*t1)));
+        let (start, end) = (v3(curve.point(*t0)), v3(curve.point(*t1)));
         let mut arcs = Vec::new();
-        let part = spline.trimmed(scx_num::Extent1d::new(*t0, *t1).ok()?).ok()?;
+        let part = spline.trimmed(scx_num::extent1d::Extent1d::new(*t0, *t1)?).ok()?;
         for span in scx_nurbs::bezier::bezier_spans(&part)? {
             let piece: Vec<[f64; 4]> = span.into_iter().map(|([x, y, z], w)| [x, y, z, w]).collect();
             let ([a, apex, b], w) = solidcraft_math::conic_segment::arc(&piece)?;

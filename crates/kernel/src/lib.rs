@@ -1147,6 +1147,7 @@ pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use step_out::step_export_products_with_curves;
 pub use step_pmi::PmiDatum;
+pub use step_pmi::PmiDatumIds;
 pub use step_pmi::PmiDatumRef;
 pub use step_pmi::PmiDimension;
 pub use step_pmi::PmiEdge;
