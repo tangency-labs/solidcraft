@@ -84,9 +84,11 @@ impl SideBy {
 /// A flat where it stands in space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlatPose {
+    /// Where its origin is.
     pub origin: [f64; 3],
-    /// Its x and y axes, unit and square to each other.
+    /// Its x axis, unit.
     pub x: [f64; 3],
+    /// Its y axis, unit and square to x.
     pub y: [f64; 3],
 }
 

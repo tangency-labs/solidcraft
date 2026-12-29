@@ -1422,7 +1422,6 @@ fn resolve_uncached(
             // A new link: from here on it is found by the names (`wrap::wrap_by_name`).
             let (picked, names) = pick_wrap(st, src, None)?;
             return resolve_wrap(st, &picked, names);
-            Vec::new()
         }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
