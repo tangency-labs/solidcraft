@@ -81,7 +81,7 @@
 //!   `SmCurveTessDriver` (other units).
 
 use crate::error::query::QueryFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::attribute::{Attribute, AttributeValue, Behavior, ObjectKey};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -130,15 +130,6 @@ pub const fn is_kind_of(t: i64) -> bool {
 
 fn invalid(operation: &'static str, reason: &'static str) -> SolidError {
     SolidError::InvalidInput { operation, reason }
-}
-
-/// Keeps [`SolidError::Unported`], drops any other error of an ignored status.
-fn ignore<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 // ---- attributes ---------------------------------------------------------------------
@@ -534,7 +525,7 @@ impl TessSrfCache {
         let handle = base
             .new_subdivision_handle()
             .ok_or_else(|| invalid(OP_SUB, "cache cannot name subdivision surfaces"))?;
-        let bbox = ignore(copy.calculate_bounding_box(
+        let bbox = ignored(copy.calculate_bounding_box(
             k,
             &domain,
             &BoundingBoxRequest {
@@ -615,7 +606,7 @@ impl TessSrfCache {
                     let b = bp.net();
                     Some(b.clone())
                 }
-                SurfaceKind::Plane(p) => Some(match ignore(p.base_with_nurb())? {
+                SurfaceKind::Plane(p) => Some(match ignored(p.base_with_nurb())? {
                     Some(b) => b.into_owned(),
                     None => p.base().clone(),
                 }),
@@ -630,7 +621,7 @@ impl TessSrfCache {
                     s.base().clone()
                 } else {
                     let mut c = s.as_ref().clone();
-                    match ignore(c.make_nurb(k))? {
+                    match ignored(c.make_nurb(k))? {
                         Some(()) => c.base().clone(),
                         None => s.base().clone(),
                     }
@@ -645,7 +636,7 @@ impl TessSrfCache {
             } else {
                 // surface is not a B-spline surface: starter Bezier approximations
                 let driver = self.driver;
-                ignore(
+                ignored(
                     self.trim
                         .base_mut()
                         .build_tree_with(k, false, &mut |c, k, n| {

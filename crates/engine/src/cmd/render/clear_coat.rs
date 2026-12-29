@@ -244,13 +244,15 @@ mod stable_tests {
             assert!(super::super::coat_bindings::apply(&s, &mut glass, &saved, None, "check").unwrap_err().to_string().contains("opaque"));
             s.execute("browser.visibility", &json!({"items":["Housing"],"visible":false})).unwrap();
             let mut hidden = crate::product_scene::extract(&s).unwrap();
-            assert!(super::super::coat_bindings::apply(&s, &mut hidden, &saved, None, "check").unwrap_err().to_string().contains("hidden"));
+            let error = super::super::coat_bindings::apply(&s, &mut hidden, &saved, None, "check").unwrap_err().to_string();
+            assert!(error.contains("hidden") && error.contains("target `Housing`"), "{error}");
             s.execute("edit.undo", &json!({})).unwrap();
             s.execute("timeline.delete", &json!({"feature":target.feature.to_string()})).unwrap();
             s.execute("solid.box", &json!({"length":4,"width":4,"height":2,"body_name":"Housing"})).unwrap();
             let mut replaced = crate::product_scene::extract(&s).unwrap();
             assert_eq!((replaced.meshes.len(), replaced.meshes[0].name.as_str()), (1, "Housing"));
-            assert!(super::super::coat_bindings::apply(&s, &mut replaced, &saved, None, "check").unwrap_err().to_string().contains("changed"));
+            let error = super::super::coat_bindings::apply(&s, &mut replaced, &saved, None, "check").unwrap_err().to_string();
+            assert!(error.contains("changed") && error.contains("target `Housing`"), "{error}");
             assert_eq!(s.doc.render.setups["Coat"].coats, saved);
             // Empty means the original capture path, even when no old target survives.
             super::super::coat_bindings::apply(&s, &mut replaced, &CoatBindings::default(), None, "check").unwrap();
