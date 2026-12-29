@@ -711,12 +711,13 @@ fn continued(
             return Ok((out, grow.clone(), BTreeSet::new(), Vec::new(), grew));
         }
         let (out, splits) = if shells.len() == 1 {
-            crate::surfaces::sheet_of_split(shells.into_iter().flat_map(|(pieces, _)| pieces).collect(), &[body]).map_err(|e| (e.into(), true))?
+            let pieces = shells.into_iter().flat_map(|(pieces, _)| pieces).collect();
+            crate::surfaces::sheet_of_split(pieces, &[], &[body], 0.0).map_err(|e| (e.into(), true))?
         } else {
             let (mut joined, mut splits) = (Vec::new(), Vec::new());
             for (pieces, _) in shells {
                 if pieces.len() > 1 {
-                    let (piece, made) = crate::surfaces::sewn_split(pieces).map_err(|e| (e.into(), true))?;
+                    let (piece, _, made) = crate::surfaces::sewn_split(pieces, &[], 0.0).map_err(|e| (e.into(), true))?;
                     joined.push(piece);
                     splits.extend(made);
                 } else {
@@ -957,10 +958,10 @@ fn crease(side: usize, cont: usize) -> KernelError {
 }
 
 /// A face's faces with their histories, as [`crate::surfaces::sheet_of`] takes them.
-type Piece = (brep::Brep, Vec<FaceProv>);
+pub(crate) type Piece = (brep::Brep, Vec<FaceProv>);
 
 /// The faces `rest` of `r` (each with whether to turn it over) as one piece, each face kept.
-fn kept_piece(r: &brep::Brep, rest: &[(usize, bool)]) -> Result<Piece> {
+pub(crate) fn kept_piece(r: &brep::Brep, rest: &[(usize, bool)]) -> Result<Piece> {
     let c = Parts::of(r, rest)?.canonical()?;
     let kept = c
         .faces
@@ -1336,7 +1337,7 @@ fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<Grown
 }
 
 /// The faces that share an edge with face `f` of `r`.
-fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
+pub(crate) fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
     r.edges
         .iter()
         .filter(|e| e.uses.iter().any(|u| u.face as usize == f))
@@ -1351,50 +1352,130 @@ fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
 /// the edges they share ([`meets_off_shared`]); at the corners its sides run past it is read
 /// too ([`runs_free`]).
 fn crosses_nothing(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[usize]) -> Result<()> {
+    match crossed_face(body, r, f, piece, skip, 0.0)? {
+        Some((h, _)) => Err(KernelError::Invalid(format!("the extended face would cross face {h} of the surface"))),
+        None => Ok(()),
+    }
+}
+
+/// The first face of `body` (record `r`), but those in `skip`, that `piece` (made from its face
+/// `f`) crosses or ends on, as [`crosses_nothing`] tells it, and `true`; where there is none, the first
+/// that `piece` meets in a curve not proved to lie on the edges `f` shares with it nor off them, and
+/// `false`. `reach` is how near the edges `f` shares the piece's own may run and still be those edges
+/// ([`meets_off_shared`]).
+pub(crate) fn crossed_face(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[usize], reach: f64) -> Result<Option<(usize, bool)>> {
     let near = neighbours(r, f);
+    let mut unproved = None;
     for h in 0..r.faces.len() {
         if h == f || skip.contains(&h) {
             continue;
         }
-        let crosses =
-            if near.contains(&h) { meets_off_shared(piece, body, h, &shared_edges(r, f, h))? } else { meet(piece, None, body, Some(&[h]))? };
-        if crosses {
-            return Err(KernelError::Invalid(format!("the extended face would cross face {h} of the surface")));
+        let crosses = if near.contains(&h) {
+            meets_off_shared(piece, body, h, &shared_edges(r, f, h), reach)?
+        } else {
+            Some(meet(piece, None, body, Some(&[h]))?)
+        };
+        match crosses {
+            Some(false) => {}
+            Some(true) => return Ok(Some((h, true))),
+            None => unproved = unproved.or(Some((h, false))),
         }
     }
-    Ok(())
+    Ok(unproved)
 }
 
 /// The edges of `r` faces `f` and `g` both use.
-fn shared_edges(r: &brep::Brep, f: usize, g: usize) -> Vec<usize> {
+pub(crate) fn shared_edges(r: &brep::Brep, f: usize, g: usize) -> Vec<usize> {
     let uses = |e: &brep::Edge, x: usize| e.uses.iter().any(|u| u.face as usize == x);
     r.edges.iter().enumerate().filter(|(_, e)| uses(e, f) && uses(e, g)).map(|(i, _)| i).collect()
 }
 
+/// How an edge runs against some edges of a body, within a distance ([`runs_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunsOn {
+    /// On one of them over its whole interval, proved.
+    On,
+    /// Not on any one of them: a point of it is farther than that from each.
+    Off,
+    /// Neither was shown.
+    Unproved,
+}
+
+/// Points of an edge read for one that lies off the others ([`runs_on`]).
+const OFF_STATIONS: usize = 8;
+
+/// How `e` (an edge of any record) runs against the edges `shared` of `body`, within `tol`. On one
+/// of them where it is the very curve of it over a part of its interval (as an edge is that a
+/// sewing left as it was, or split), or where solidcore proves it. That proof answers `false` both
+/// for a curve that leaves the edge and for one it cannot prove in the halvings it allows itself,
+/// which a long curved edge needs more of even against itself: a point farther than `tol` from every
+/// one of `shared` tells the two apart.
+pub(crate) fn runs_on(body: &Body, shared: &[usize], e: &brep::Edge, tol: f64) -> Result<RunsOn> {
+    let r = body.record();
+    let edges = shared.iter().map(|s| record_edge(r, *s)).collect::<Result<Vec<_>>>()?;
+    let part_of = |s: &brep::Edge| s.parameters() == e.parameters() && s.interval[0] <= e.interval[0] && e.interval[1] <= s.interval[1];
+    if edges.iter().any(|s| part_of(s)) {
+        return Ok(RunsOn::On);
+    }
+    let form = body.ops_body().ok_or_else(|| failed("shared edge", "the surface has no solidcore form"))?;
+    let (ops, order) = &*form;
+    if ops.curve_on_edges(order, shared, e.parameters(), e.interval, tol).map_err(|err| crate::body::ops_failure("shared edge", err))? {
+        return Ok(RunsOn::On);
+    }
+    let Ok(own) = ExactCurve::read(e.parameters()) else {
+        return Ok(RunsOn::Unproved);
+    };
+    // Whether `p` is farther than `tol` from each of the edges, by solidcore's own closest points. One
+    // that is not found, or fails, shows nothing.
+    let clear = |p: Vec3| -> Result<bool> {
+        for s in shared {
+            match ops.edge_closest_point(order, *s, [p.x, p.y, p.z]) {
+                Ok(Some(near)) if near.distance > tol => {}
+                Err(err) if crate::body::ops_stopped(&err) => return Err(crate::body::ops_failure("shared edge", err)),
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    };
+    let [a, b] = e.interval;
+    let mut off = false;
+    for k in 0..=OFF_STATIONS {
+        if let Some(p) = own.point(a + (b - a) * k as f64 / OFF_STATIONS as f64)
+            && clear(p)?
+        {
+            off = true;
+            break;
+        }
+    }
+    Ok(if off { RunsOn::Off } else { RunsOn::Unproved })
+}
+
 /// Whether `piece` meets face `g` of `body`, a face it is sewn to along `body`'s edges `shared`,
-/// anywhere but along those edges: SMLib's imprint each way, less every meeting curve proved to
-/// lie on one of `shared` over its whole interval (within [`on_tolerance`]). The imprint splits
+/// anywhere but along those edges: SMLib's imprint each way, less every meeting curve that lies on
+/// one of `shared` over its whole interval ([`runs_on`], within [`on_tolerance`], or `reach` where the
+/// piece was built to be sewn along them from farther off than that); `None` where that is shown of
+/// some curve neither way, and of none that it leaves them. The imprint splits
 /// curves at the operands' edge boundaries. A side run on past a corner and back into another
 /// part of the face it stands on (the far arm of a U) meets it off the edges they share.
-fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize]) -> Result<bool> {
+pub(crate) fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize], reach: f64) -> Result<Option<bool>> {
     let [cut_piece, cut_body] = crate::intersection::imprinted_both_ways(piece, body, g);
     let met = [cut_piece?, cut_body?];
     if met.iter().all(Option::is_none) {
-        return Ok(false);
+        return Ok(Some(false));
     }
-    let form = body.ops_body().ok_or_else(|| failed("crossing", "the surface has no solidcore form"))?;
-    let (ops, order) = &*form;
-    let tol = on_tolerance(piece, body);
+    let tol = on_tolerance(piece, body).max(reach);
+    let mut proved = true;
     for (cut, indices) in met.into_iter().flatten() {
         for i in indices {
             let e = cut.record().edges.get(i).ok_or_else(|| failed("crossing", "the imprint edge is missing"))?;
-            let on = ops.curve_on_edges(order, shared, e.parameters(), e.interval, tol).map_err(|err| failed("crossing", err.to_string()))?;
-            if !on {
-                return Ok(true);
+            match runs_on(body, shared, e, tol)? {
+                RunsOn::On => {}
+                RunsOn::Off => return Ok(Some(true)),
+                RunsOn::Unproved => proved = false,
             }
         }
     }
-    Ok(false)
+    Ok(proved.then_some(false))
 }
 
 /// Whether `a` (or its faces `a_face`) and `b` (or its faces `b_face`) meet anywhere their own
@@ -1423,8 +1504,11 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
         let piece = crate::surfaces::taken(out, o, &[(i, false)])?;
         let near = neighbours(o, i);
         for g in (0..o.faces.len()).filter(|g| *g != i) {
-            let crosses =
-                if near.contains(&g) { meets_off_shared(&piece, out, g, &shared_edges(o, i, g))? } else { meet(&piece, None, out, Some(&[g]))? };
+            let crosses = if near.contains(&g) {
+                meets_off_shared(&piece, out, g, &shared_edges(o, i, g), 0.0)? != Some(false)
+            } else {
+                meet(&piece, None, out, Some(&[g]))?
+            };
             if crosses {
                 return Err(KernelError::Invalid(format!("the extended face would cross face {g} of the surface")));
             }
@@ -5191,6 +5275,38 @@ mod tests {
         assert!((measure(&up).unwrap().bbox.max.z - 25.0).abs() < 1e-6);
     }
 
+    /// A spline wall cut square at half its height, turned any way, grows as the level one does
+    /// (#41915): its cut edge is the wall's own cubic, not a curve fitted along it in a hundred
+    /// pieces that every later step works through, so the grown sheet's edges have as many
+    /// control points as the level one's. By hand its area is the profile's length times 180,
+    /// and the uncut wall's is that length times 300.
+    #[test]
+    fn a_turned_wall_cut_square_grows_with_as_few_points_as_a_level_one() {
+        let v = Vec2::new;
+        let profile = Seg2::Cubic { p0: v(0.0, -80.0), p1: v(250.0, 260.0), p2: v(350.0, -330.0), p3: v(600.0, -40.0) };
+        let grown = |plane: &Plane| -> (usize, f64) {
+            let at = |x: f64, y: f64, z: f64| plane.origin + plane.x * x + plane.y * y + plane.normal() * z;
+            let wall = crate::extrude_sheet(plane, &[vec![profile]], 0.0, 300.0).unwrap();
+            let mut level = *plane;
+            level.origin = at(0.0, 0.0, 150.0);
+            let half = crate::trim(&wall, &SplitTool::Plane(level), at(0.0, -80.0, 20.0)).unwrap();
+            let out = extend_surface(&half, &[at(300.0, -41.25, 150.0)], &natural(30.0)).unwrap();
+            let count = |e: &brep::Edge| match &e.curve {
+                brep::Curve::Spline { points, .. } => points.len(),
+                _ => 0,
+            };
+            let points = out.record().edges.iter().map(count).sum();
+            (points, area(&out) * 300.0 / (area(&wall) * 180.0))
+        };
+        let (level, share) = grown(&Plane::XY);
+        assert!((share - 1.0).abs() < 1e-6, "{share}");
+        for normal in [Vec3::new(0.36, -0.07, 0.93), Vec3::new(1.0, 2.0, 3.0), Vec3::new(-0.3, 0.8, -0.1)] {
+            let (turned, share) = grown(&Plane::from_normal(Vec3::new(3.0, -7.0, 11.0), normal).unwrap());
+            assert!(turned <= level, "{normal:?}: {turned} control points, {level} on the level wall");
+            assert!((share - 1.0).abs() < 1e-6, "{normal:?}: {share}");
+        }
+    }
+
     /// Across a crease the face next door grows only when its edge is picked too: an L of two
     /// planes, one top edge refused (it would run past the other wall), both 5 up, 25 · 20.
     #[test]
@@ -7399,7 +7515,7 @@ mod tests {
 
         assert_eq!(disk.face_count(), 1);
         assert_eq!(wall.face_count(), 1);
-        assert!(meets_off_shared(&wall, &disk, 0, &rim).unwrap());
+        assert_eq!(meets_off_shared(&wall, &disk, 0, &rim, 0.0).unwrap(), Some(true));
     }
 
     /// Up to a target running along the face grown, not across it, the extension is refused, not
