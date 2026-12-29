@@ -127,6 +127,7 @@ for action in out.actions { if let ui_kit::ribbon::Action::Run { id, .. } = acti
             commands: buttons.iter().map(|b| b.id).collect(),
             buttons,
             cells: Vec::new(),
+            moves: ribbon::Moves::Free,
             icon: Some("box"),
             enabled: true,
             open: false,
