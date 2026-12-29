@@ -69,12 +69,12 @@ fn inputs_ok(what: What, edges: &[Vec3], sizes: &[f64]) -> Result<(), BackendErr
     Ok(())
 }
 
-/// scx's refusal of a blend as SolidCraft's kind of refusal ([`super::refusal::sort`], shared
+/// scx's refusal of a blend as SolidCraft's kind of refusal ([`super::refusal::sort_on`], shared
 /// with the kernel's own blends so the two classify alike).
-fn refusal(what: What, e: &InsertError) -> BackendError {
+fn refusal(on: &scx_brep::Brep, what: What, e: &InsertError) -> BackendError {
     use super::refusal::Refusal;
-    match super::refusal::sort(what.word(), matches!(what, What::ChamferSides), e) {
-        Refusal::TooLarge { why, largest } => BackendError::TooLarge { why, largest },
+    match super::refusal::sort_on(Some(on), what.word(), matches!(what, What::ChamferSides), e) {
+        Refusal::TooLarge { why, largest } => BackendError::TooLarge { why, largest }.at(super::refusal::edge_place(on, e).located()),
         Refusal::TooSmall(why) => BackendError::Invalid(why),
         Refusal::Refused(why) => BackendError::Refused(why),
         Refusal::Unported(why) => unported(Gap::ScxRefuses, why),
@@ -106,7 +106,7 @@ fn blended(b: &ScxBody, what: What, asks: &[BlendAsk], opts: &BlendOptions) -> R
     let done =
         super::blend_keeping_or_rolling_past(&b.body, asks, opts).map_err(|e| match super::refusal::of_many_faces(&b.body, what.word(), &e) {
             Some(why) => BackendError::Refused(why),
-            None => refusal(what, &e),
+            None => refusal(&b.body, what, &e),
         })?;
     if done.made.is_empty() {
         return Err(BackendError::Failed(format!("scx: the {} made no face", what.word())));

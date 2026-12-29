@@ -1823,6 +1823,42 @@ fn an_extended_sheets_face_saved_by_its_place_is_the_wall_under_its_point() {
     assert!(other.starts_with(LEGACY_MARK), "another feature's face: {other}");
 }
 
+/// The face a sheet is trimmed or a body is split with is on the tool's body, which the feature
+/// names beside the point: it is looked for there, though the point is on the sheet that is cut as
+/// well (`trim-spline-tool-on-rim-0.75.0.sc`). A place that tells of a feature which made no face
+/// of the tool is still asked for again.
+#[test]
+fn a_tool_face_saved_by_its_place_is_looked_for_on_the_tools_body() {
+    let line = |a: [f64; 2], b: [f64; 2]| {
+        json!({"type": "sketch", "plane": {"type": "origin", "name": "XY"}, "sketch": {"counters": {"l": 1}, "constraints": [],
+            "points": [{"id": "origin", "fixed": true, "pos": [0.0, 0.0]}, {"id": "l1.start", "fixed": false, "pos": a},
+                {"id": "l1.end", "fixed": false, "pos": b}],
+            "curves": [{"id": "l1", "type": "line", "construction": false, "a": 1, "b": 2}]}})
+    };
+    let wall = |sketch: u64, name: &str| {
+        json!({"type": "surface_extrude", "sketch": sketch, "curves": ["l1"], "whole_curves": true, "body_names": [name],
+            "extent": {"convention": "total_distance", "direction": "positive", "distance": "20"}})
+    };
+    let walls = [line([0.0, 0.0], [20.0, 0.0]), wall(1, "Cut"), line([10.0, -10.0], [10.0, 10.0]), wall(3, "Tool")];
+    // On both sheets: they cross at x = 10, y = 0.
+    let tool = json!({"body": "Tool", "point": [10.0, 0.0, 10.0]});
+    let plane = json!({"type": "origin", "name": "XY"});
+    let picked = |last: Value, name: &str| {
+        let mut doc = design(walls.to_vec());
+        doc.add_feature(kind(last), None).unwrap();
+        let mut file = saved(&doc, By::Release);
+        file["features"][walls.len()]["face_names"] = json!([name]);
+        open(&file).features.last().unwrap().face_names[0].clone()
+    };
+    let trim = json!({"type": "surface_trim", "body": "Cut", "keep": [2.0, 0.0, 10.0], "plane": plane, "tool": tool});
+    let split = json!({"type": "split", "body": "Cut", "plane": plane, "tool": tool});
+    for cut in [trim, split] {
+        assert_eq!(picked(cut.clone(), "F4:face:0"), "F4:side:l1", "{cut}");
+        let other = picked(cut.clone(), "F2:face:0");
+        assert!(other.starts_with(LEGACY_MARK), "the cut sheet's own face, {cut}: {other}");
+    }
+}
+
 /// 0.69.0 made some rounds along an arc in two faces, both named after the first edge of the chain:
 /// `F2:blend(F1:side:l1|F1:top)#[F1:side:a1]#2`. Here each round is one face, named after its own
 /// edge. An extrude that ends on such a piece takes the one face under the saved point. A point on

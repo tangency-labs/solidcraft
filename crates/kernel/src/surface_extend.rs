@@ -573,7 +573,7 @@ fn refusal(e: scx_local::LocalError, distance: f64) -> KernelError {
         // Too long to build (the pin's `too_long`): a shorter extension may build, so an
         // up-to search shortens it ([`too_long`]).
         scx_local::LocalError::Refused(scx_local::LocalRefusal::Extend(why)) if too_far(&why) => {
-            KernelError::TooLarge(format!("{TOO_LONG} {distance} mm there: {why}").into())
+            KernelError::TooLarge(format!("{TOO_LONG} {distance} mm there: {}", too_far_words(&why)).into())
         }
         scx_local::LocalError::Refused(scx_local::LocalRefusal::Extend(why)) => {
             KernelError::Invalid(format!("the surface cannot be extended {distance} mm there: {why}"))
@@ -606,10 +606,17 @@ fn up_to(body: &Body, picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendM
     faces.dedup();
     let inside = faces.iter().map(|f| crate::surface_untrim::face_point(body, *f)).collect::<Result<Vec<_>>>()?;
     let mut reached = Vec::new();
+    // Why the last length refused as too long was: the search closes in on the longest that builds,
+    // so it is what stops the extension there.
+    let mut folded: Option<String> = None;
     // The extension `length` long cut at the target, or `None` where a target it never reaches
     // (behind the edge, or beside it) leaves its far end on what is kept.
     let attempt = |length: f64| -> Result<Option<(Body, Body, f64)>> {
-        let (long, _) = continued(body, picked, length, mode)?;
+        let (long, _) = continued(body, picked, length, mode).inspect_err(|e| {
+            if let Some(why) = too_long_cause(e) {
+                folded = Some(why);
+            }
+        })?;
         let cut = match crate::surface_trim::trim_keep_if_crossed(&long, tool, TrimKeep::Regions(&inside))? {
             Some(cut) => cut,
             // a shortened extension the target does not cross yet: too short
@@ -632,7 +639,8 @@ fn up_to(body: &Body, picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendM
         }
         Reach::Missed => Err(KernelError::Invalid("part of the extension never reaches the face it extends up to".into())),
         Reach::Folded => {
-            Err(KernelError::TooLarge("the surface cannot be extended up to that face: it is too long to build before it gets there".into()))
+            let why = folded.unwrap_or_else(|| "it is too long to build before it gets there".to_owned());
+            Err(KernelError::TooLarge(format!("the surface cannot be extended up to that face: {why}").into()))
         }
     }
 }
@@ -673,6 +681,21 @@ fn too_far(why: &scx_local::ExtendRefusal) -> bool {
             | R::SurfaceEnds { .. }
             | R::NeighbourEnds { .. }
     )
+}
+
+/// Why an extension is too long to build ([`too_far`]): scx's words, but of moved ends that cross
+/// SolidCraft's own, which say what crosses.
+fn too_far_words(why: &scx_local::ExtendRefusal) -> String {
+    match why {
+        scx_local::ExtendRefusal::Flips(_) => "the neighbours cross before the distance".to_owned(),
+        why => why.to_string(),
+    }
+}
+
+/// The reason in a refusal of an extension too long to build ([`too_long`]), without its length.
+fn too_long_cause(e: &KernelError) -> Option<String> {
+    let KernelError::TooLarge(m) = e else { return None };
+    m.strip_prefix(TOO_LONG)?.split_once(" mm there: ").map(|(_, why)| why.to_owned())
 }
 
 /// How [`continued`] begins its refusal of an extension too long to build ([`too_far`]), read

@@ -455,8 +455,22 @@ fn runs_on(o: &Map<String, Value>) -> Option<bool> {
     blend.then(|| !varies && o.get("tangent_chain").and_then(Value::as_bool) != Some(false))
 }
 
+/// Where a feature's face name says its face is: the point picked, and the body the face is on
+/// where the feature says so for that pick. A trim's tool face is on the tool's body, not on the
+/// body trimmed.
+struct FaceAt {
+    at: Vec3,
+    body: Option<String>,
+}
+
+/// The face picks of `kind`, in the order of its face names, each on the body a rebuild looks for it on.
+fn faces_at(kind: &crate::FeatureKind) -> Vec<FaceAt> {
+    let on = |slot: usize| kind.face_slot_body(slot).or_else(|| kind.face_body()).map(str::to_owned);
+    kind.face_points().into_iter().enumerate().map(|(slot, at)| FaceAt { at, body: on(slot) }).collect()
+}
+
 /// Visit the references of `slot`, a feature's record: the picks of its lists are those of `kind`.
-fn visit_feature(slot: &mut Value, face_points: &[Vec3], f: &mut dyn FnMut(Saved<'_>)) {
+fn visit_feature(slot: &mut Value, face_picks: &[FaceAt], f: &mut dyn FnMut(Saved<'_>)) {
     let Value::Object(o) = slot else { return };
     // Other features' edge names are sheet metal's own.
     let (blend, chained) = (runs_on(o).is_some(), runs_on(o) == Some(true));
@@ -474,9 +488,10 @@ fn visit_feature(slot: &mut Value, face_points: &[Vec3], f: &mut dyn FnMut(Saved
         let paired = names.len();
         for (i, name) in names.iter_mut().enumerate() {
             let Value::String(name) = name else { continue };
+            let pick = face_picks.get(i).filter(|_| *key == "face_names" && face_picks.len() == paired);
             let at = match *key {
                 "edge_names" => picks.get(i).copied().flatten().filter(|_| picks.len() == paired),
-                "face_names" => face_points.get(i).copied().filter(|_| face_points.len() == paired),
+                "face_names" => pick.map(|pick| pick.at),
                 // One of the faces above, whose name it keeps.
                 _ => match faces.get(name.as_str()) {
                     Some(now) => {
@@ -489,7 +504,7 @@ fn visit_feature(slot: &mut Value, face_points: &[Vec3], f: &mut dyn FnMut(Saved
             let was = name.clone();
             f(Saved {
                 name,
-                body: body.as_deref(),
+                body: pick.and_then(|pick| pick.body.as_deref()).or(body.as_deref()),
                 at,
                 made_by: None,
                 frame: Frame::Body,
@@ -1557,7 +1572,7 @@ fn rewrite(
             *s.name = now;
         };
         if index < end {
-            let (what, points) = own.doc.features.get(index).map(|f| (f.name.clone(), f.kind.face_points())).unwrap_or_default();
+            let (what, picks) = own.doc.features.get(index).map(|f| (f.name.clone(), faces_at(&f.kind))).unwrap_or_default();
             let (mut turned, mut whole) = (false, None);
             design.edit(index, |slot| {
                 let held = kept_walls(slot);
@@ -1572,10 +1587,10 @@ fn rewrite(
                         }
                     }
                 }
-                visit_feature(slot, &points, &mut |s| one(&what, s));
+                visit_feature(slot, &picks, &mut |s| one(&what, s));
                 if seams.as_ref().is_some_and(|s| !s.found.borrow().is_empty()) {
                     beside.set(true);
-                    visit_feature(slot, &points, &mut |s| one(&what, s));
+                    visit_feature(slot, &picks, &mut |s| one(&what, s));
                 }
                 if let (Some(whole), Value::Object(o)) = (&whole, &mut *slot) {
                     o.insert("edge_names".into(), vec![whole.clone()].into());

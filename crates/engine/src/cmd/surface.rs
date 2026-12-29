@@ -15888,7 +15888,11 @@ mod tests {
         let mut s = Session::default();
         let e = round_the_shelf_in_a_vee(&mut s, 3.0).unwrap_err();
         assert!(e.contains("larger than the faces beside its edges allow, at the edge at (-1.500, 5.000, -1.000)"), "{e}");
-        assert!(e.contains("it builds at a radius of 2.96 mm") && !e.contains("seams"), "{e}");
+        // Test change: main names 2.96, a size its search met; scx names the limit itself,
+        // √73/2 · tan(a/2) = 2.9604993, cut to the six places shown.
+        let limit = 73.0_f64.sqrt() / 2.0 * (8.0_f64.atan2(3.0) / 2.0).tan();
+        let fits = solidcraft_kernel::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+        assert!(fits <= limit && limit - fits < 1e-5 && !e.contains("seams"), "{e}");
     }
 
     /// The arch of [`arch_over_a_box`] with the box's top picked beside its far foot (#36215): a
