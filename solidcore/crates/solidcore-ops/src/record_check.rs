@@ -189,21 +189,34 @@ pub fn parts_meeting_at_a_vertex(b: &Brep) -> Option<u32> {
 /// edge are one piece, read from the edges' uses (a record shell can also be joined at a vertex
 /// alone); a piece is closed when a patch runs along every edge only one face uses. The faces of a
 /// closed piece all in one plane, within the record's tolerance inside the box from `min` to `max`
-/// ([`crate::face_surface::same_surface`]; the body's box), are such a sheet: the patches between
-/// edges of that plane are taken to lie in it. A patch along some of a sheet's edges, or one that
+/// ([`crate::face_surface::same_surface`]; the body's box), are such a sheet. For explicit planes
+/// the patches between edges of that plane are taken to lie in it. A spline can ask for a tangent
+/// fill, so its piece also needs the actual `fills` (one per patch in order), all in that plane.
+/// With no fills supplied only explicit planes qualify. A patch along some edges only, or one that
 /// joins it to faces out of its plane, does not double it. Of several sheets the one with the
 /// lowest face, its faces ascending; `None` where no patch does so.
 ///
 /// # Errors
-/// [`crate::Error::Argument`] for a patch along an edge past the record's; the kernel's for a
-/// plane of no normal or a box that is empty or not finite.
+/// [`crate::Error::Argument`] for a patch along an edge past the record's or a mismatched
+/// number of fills; the kernel's for a plane of no normal or an empty or nonfinite box.
 pub fn sheet_doubled_by(
     b: &Brep,
     patches: &[Vec<usize>],
+    fills: &[&Brep],
     min: [f64; 3],
     max: [f64; 3],
 ) -> crate::Result<Option<Vec<usize>>> {
     use cad_geom::disjoint::{join_least, root};
+    #[derive(Default)]
+    struct Piece {
+        faces: Vec<usize>,
+        patches: Vec<usize>,
+    }
+
+    if !fills.is_empty() && fills.len() != patches.len() {
+        return Err(crate::Error::Argument);
+    }
+
     // The faces, then the patches, as one union-find whose roots are each piece's lowest index.
     let faces = b.faces.len();
     let mut parent: Vec<usize> = (0..faces + patches.len()).collect();
@@ -227,9 +240,10 @@ pub fn sheet_doubled_by(
             join_least(&mut parent, first, side);
         }
     }
-    let mut closed = std::collections::BTreeMap::new();
-    for patch in faces..parent.len() {
-        closed.insert(root(&mut parent, patch), Vec::new());
+    let mut closed = std::collections::BTreeMap::<_, Piece>::new();
+    for i in 0..patches.len() {
+        let piece = closed.entry(root(&mut parent, faces + i)).or_default();
+        piece.patches.push(i);
     }
     for (edge, by) in b.edges.iter().zip(&along) {
         if let ([open], []) = (edge.uses.as_slice(), by.as_slice()) {
@@ -238,49 +252,92 @@ pub fn sheet_doubled_by(
     }
     for f in 0..faces {
         if let Some(piece) = closed.get_mut(&root(&mut parent, f)) {
-            piece.push(f);
+            piece.faces.push(f);
         }
     }
     for piece in closed.into_values() {
-        if in_one_plane(b, &piece, min, max)? {
-            return Ok(Some(piece));
+        if in_one_plane(b, &piece.faces, &piece.patches, fills, min, max)? {
+            return Ok(Some(piece.faces));
         }
     }
     Ok(None)
 }
 
-/// Whether `faces` are all planes, and one plane within the record's tolerance inside the box
-/// from `min` to `max` ([`crate::face_surface::same_surface`]); not for no faces.
-fn in_one_plane(b: &Brep, faces: &[usize], min: [f64; 3], max: [f64; 3]) -> crate::Result<bool> {
-    use crate::datum::{face_analytic, Analytic as Datum};
-    use crate::face_surface::{same_surface, Analytic};
-    let plane = |f: usize| -> crate::Result<Option<Analytic>> {
-        let planar = b.faces.get(f).is_some_and(|f| {
-            matches!(
-                f.surface,
-                Surface::Plane { .. } | Surface::PlaneThrough { .. }
-            )
-        });
-        if !planar {
-            return Ok(None);
-        }
-        Ok(match face_analytic(b, f)? {
+/// A spline must be a plane over its whole positive-weight control hull, to roundoff.
+/// Neither a flat boundary nor a face tolerance large enough to hide a bow is a proof.
+fn sheet_plane(b: &Brep, f: usize) -> crate::Result<Option<crate::face_surface::Analytic>> {
+    use crate::datum::{face_analytic, plane_from_axes, Analytic as Datum};
+    use crate::face_surface::Analytic;
+    use solidcore::eval::{planar_tensor::PlanarTensor, SurfaceEval};
+
+    let face = b.faces.get(f).ok_or(crate::Error::Argument)?;
+    match &face.surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => Ok(match face_analytic(b, f)? {
             Datum::Plane { point, normal } => Some(Analytic::Plane { point, normal }),
             _ => None,
-        })
-    };
+        }),
+        Surface::Spline { .. } | Surface::RationalSpline { .. } => {
+            let surface =
+                solidcore_convert::surface(&face.surface).map_err(|_| crate::Error::Argument)?;
+            let Ok(eval) = SurfaceEval::new(&surface) else {
+                return Ok(None);
+            };
+            let Some(net) = PlanarTensor::of(&eval, face.domain) else {
+                return Ok(None);
+            };
+            let plane = plane_from_axes(net.origin.to_array(), net.u.to_array(), net.v.to_array())?;
+            Ok(Some(Analytic::Plane {
+                point: plane.origin,
+                normal: plane.normal,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn in_one_plane(
+    b: &Brep,
+    faces: &[usize],
+    patches: &[usize],
+    fills: &[&Brep],
+    min: [f64; 3],
+    max: [f64; 3],
+) -> crate::Result<bool> {
     let Some((&first, rest)) = faces.split_first() else {
         return Ok(false);
     };
-    let Some(support) = plane(first)? else {
+    let Some(support) = sheet_plane(b, first)? else {
         return Ok(false);
     };
-    for &f in rest {
-        let Some(other) = plane(f)? else {
+    let on_plane = |record: &Brep, f| {
+        let Some(other) = sheet_plane(record, f)? else {
             return Ok(false);
         };
-        if !same_surface(support, other, b.tolerance, min, max)? {
+        crate::face_surface::same_surface(support, other, b.tolerance, min, max)
+    };
+    for &f in rest {
+        if !on_plane(b, f)? {
             return Ok(false);
+        }
+    }
+    if faces.iter().any(|&f| {
+        matches!(
+            b.faces.get(f).map(|face| &face.surface),
+            Some(Surface::Spline { .. } | Surface::RationalSpline { .. })
+        )
+    }) {
+        for &i in patches {
+            let Some(fill) = fills.get(i) else {
+                return Ok(false);
+            };
+            if fill.faces.is_empty() {
+                return Ok(false);
+            }
+            for f in 0..fill.faces.len() {
+                if !on_plane(fill, f)? {
+                    return Ok(false);
+                }
+            }
         }
     }
     Ok(true)

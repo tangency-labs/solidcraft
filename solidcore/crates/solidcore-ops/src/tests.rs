@@ -487,7 +487,7 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
         }
         r
     };
-    let doubled = |r: &Record, patches: &[Vec<usize>]| sheet_doubled_by(r, patches, lo, hi);
+    let doubled = |r: &Record, patches: &[Vec<usize>]| sheet_doubled_by(r, patches, &[], lo, hi);
 
     let (sheet, rim) = (only(&[top]), edges_of(top));
     assert_eq!(rim.len(), 4);
@@ -517,6 +517,50 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
         doubled(&sheet, from_ref(&past)),
         Err(Error::Argument)
     ));
+
+    // A rational biquadratic on the same square. Only the middle weight is two.
+    // Lifting its control point leaves all four sides flat but lifts the centre
+    // by 2/5 of the move. Neither the sheet nor its fill may hide such a bow.
+    let net = |lift: f64| {
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut homogeneous: Vec<Vec<_>> = [0.0, 10.0, 20.0]
+            .into_iter()
+            .map(|x| [0.0, 10.0, 20.0].map(|y| [x, y, 10.0, 1.0]).to_vec())
+            .collect();
+        homogeneous[1][1] = [20.0, 20.0, 2.0 * (10.0 + lift), 2.0];
+        let mut face = record.faces[top].clone();
+        face.surface = solidcore_record::brep::Surface::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            homogeneous,
+        };
+        face.nurbs = None;
+        face.domain = [[0.0, 1.0]; 2];
+        face
+    };
+    let mut flat = sheet.clone();
+    flat.faces[top] = net(0.0);
+    let mut bent = flat.clone();
+    bent.faces[top] = net(0.01);
+    let mut fill = sheet.clone();
+    fill.faces = vec![record.faces[top].clone()];
+    let check = |r: &Record, patches: &[Vec<usize>], fills: &[&Record]| {
+        sheet_doubled_by(r, patches, fills, lo, hi).unwrap()
+    };
+    let full = from_ref(&rims[1]);
+    assert_eq!(check(&flat, full, &[&fill]), Some(vec![top]));
+    assert_eq!(check(&flat, &halves[..1], &[&fill]), None);
+    assert_eq!(check(&flat, full, &[]), None);
+    assert_eq!(check(&bent, full, &[&fill]), None);
+    fill.faces = vec![record.faces[bottom].clone()];
+    assert_eq!(check(&flat, full, &[&fill]), None);
+    fill.faces = vec![net(0.0)];
+    assert_eq!(check(&flat, full, &[&fill]), Some(vec![top]));
+    let planar = fill.clone();
+    assert_eq!(check(&flat, &halves, &[&planar, &fill]), Some(vec![top]));
+    fill.faces.push(net(0.01));
+    assert_eq!(check(&flat, full, &[&fill]), None);
+    assert_eq!(check(&flat, &halves, &[&planar, &fill]), None);
 }
 
 #[test]
