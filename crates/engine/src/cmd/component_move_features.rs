@@ -1,8 +1,8 @@
 //! Moving timeline features (sketches included) into another component.
 //!
 //! It is an organisational change: ids, names and timeline positions stay, nothing is copied, and
-//! the geometry stays where it is in the world (a moved feature's picks, planes and directions are
-//! re-expressed in the new component's frame). Bodies follow the feature that made them. The move
+//! the geometry stays where it is in the world. Picks, planes and directions are re-expressed in
+//! the frame that owns them: the feature's or the edited body's. Bodies follow the feature that made them. The move
 //! is made on a scratch copy and the whole timeline is evaluated; the result is adopted only when
 //! no feature, moved or left behind, gained an error and every body is where it was in the world.
 //! Otherwise nothing changes.
@@ -127,9 +127,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
-            f.kind.transform_geometry_with_bodies(&delta, &body_delta);
+            s.model.state_before(old.id).reframe_feature_geometry(&mut f.kind, &delta, &body_delta);
         } else if f.kind.keeps_picks_on_bodies() {
-            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
+            s.model.state_before(f.id).reframe_feature_geometry(&mut f.kind, &solidcraft_doc::IDENTITY, &body_delta);
         }
         // A Boundary Fill's cells are in its first tool's frame: they move with the tool, below.
         if let (FeatureKind::BoundaryFill { cells, .. }, FeatureKind::BoundaryFill { cells: kept, .. }) = (&mut f.kind, &old.kind) {
@@ -162,7 +162,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         if f.kind.keeps_picks_on_bodies() {
-            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
+            s.model.state_before(f.id).reframe_feature_geometry(&mut f.kind, &solidcraft_doc::IDENTITY, &body_delta);
         }
         if let Some(bodies) = scaled_delta(f) {
             f.kind.transform_geometry_on_bodies(&solidcraft_doc::IDENTITY, &bodies);
