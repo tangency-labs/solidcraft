@@ -476,6 +476,9 @@ fn plan_with_stations(
         stats.averaged_poles = averaged;
         Ok((Planned::Face(FacePlan { poles, ..fp }), stats))
     };
+    // A face [`untangle`] gave up on. More nodes on its edges do not part its curves, they only
+    // multiply its crossings, so it asks for none and is not untangled again.
+    let crosses = |fi: usize| tangled.iter().any(|(f, _)| *f == fi);
     // Every face once; on the mesh path, the boundary sides a face's shaping splits are put on
     // their edges as nodes, and every face of those edges is planned again, until none splits
     // one (or the rounds run out, when the faces left keep their sides whole and are named).
@@ -530,7 +533,7 @@ fn plan_with_stations(
                 // The mesh path's rounds plan faces again anyway, for their shape. A face whose
                 // shaping is done asks up to [`MESH_HALVINGS`] times, in the first [`HALVING_ROUNDS`].
                 let may_halve = if shape.is_none() {
-                    round == 0
+                    round == 0 && !crosses(fi)
                 } else {
                     round < HALVING_ROUNDS
                         && capped.get(fi) == Some(&false)
@@ -693,7 +696,9 @@ fn plan_with_stations(
         // (two arcs leaving a vertex tangentially), a chord from a node put in may cross a chord
         // of the other curve that crossed none before. The faces that moved are untangled as
         // every face was before planning ([`untangle`]), and every face of an edge that takes
-        // nodes doing so is planned again; a face that still crosses itself is left out, named.
+        // nodes doing so is planned again; a face that still crosses itself is left out, named. A
+        // face that crossed itself before planning already has its reason, and keeps its fill.
+        moved.retain(|&fi| !crosses(fi));
         if !moved.is_empty() {
             // Left out: faces left out before planning, and faces whose slot holds an error that
             // stands (not planned again this round: an edge that could not take its nodes, a
@@ -790,7 +795,7 @@ fn plan_with_stations(
     let pinched: Vec<usize> = (0..faces.len())
         .filter(|&fi| {
             matches!(slots.get(fi), Some(Some(Ok(_))))
-                && !tangled.iter().any(|(f, _)| *f == fi)
+                && !crosses(fi)
                 && evals
                     .get(fi)
                     .zip(boundaries.get(fi))
@@ -803,9 +808,7 @@ fn plan_with_stations(
         let mut left: Vec<Option<TessError>> = (0..faces.len())
             .map(|fi| match slots.get(fi) {
                 Some(Some(Err(e))) => Some(e.clone()),
-                _ if tangled.iter().any(|(f, _)| *f == fi) => {
-                    Some(unsupported(format!("face {fi}: tangled")))
-                }
+                _ if crosses(fi) => Some(unsupported(format!("face {fi}: tangled"))),
                 Some(Some(Ok(_))) => None,
                 _ => Some(unsupported(format!("face {fi}: not planned"))),
             })
@@ -2477,7 +2480,7 @@ fn touch(
                 segs.get(k).map(|s| s.0),
                 segs.get((k + m - 1) % m).map(|s| s.0),
             ];
-            if edges_at.contains(&Some(e)) || n.points.contains(&p) {
+            if edges_at.contains(&Some(e)) {
                 continue;
             }
             let f = (p - a).dot(ac) / len2;
@@ -2488,7 +2491,8 @@ fn touch(
             {
                 continue;
             }
-            if l == at.0 && inside_out(lp, at.1, k, tol) {
+            // Asked last: each walks a whole edge or loop, and few nodes come this near the chord.
+            if n.points.contains(&p) || (l == at.0 && inside_out(lp, at.1, k, tol)) {
                 continue;
             }
             best = Some((d, t, p));

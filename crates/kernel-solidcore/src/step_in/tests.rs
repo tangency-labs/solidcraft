@@ -16704,3 +16704,25 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
         }
     }
 }
+
+/// A plate whose corners lie up to 0.004 mm off its faces, one short edge written as a spline: the
+/// boundary of the face beside it crosses itself however finely it is sampled, so its display is
+/// filled leniently (#44268). That face asked for more nodes on the edges it crosses at, which took
+/// them to 7205 and 5204 nodes and the import to 94 s, and was then left out. The volume is the
+/// file's own, as 0.60 to 0.69 read it.
+#[test]
+fn a_face_that_crosses_itself_is_displayed_without_thousands_of_nodes() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/plate_spline_edge_crosses_its_faces.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let part = &imp.bodies[0].body;
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    assert_eq!(part.face_count(), 9);
+    let volume = measure(part).unwrap().volume;
+    assert!(rel(volume, 6.117_569_845_851_798) < 1e-9, "volume {volume}");
+    let t = crate::display_tolerance(part.size());
+    let plan = part.mesh_plan_shared(&t).unwrap();
+    let shown = solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&*plan, 9);
+    assert!(shown.iter().all(|s| *s), "faces with triangles: {shown:?}");
+    let nodes = part.mesh(&t).unwrap().positions.len();
+    assert!(nodes < 500, "{nodes} nodes for nine small faces");
+}
