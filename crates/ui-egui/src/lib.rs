@@ -2765,6 +2765,12 @@ impl SolveApp {
             if id == "select.set" {
                 sketch_attachment_ui::selection_picked(self);
             }
+            // It replaces the selection: what was picked in the Browser before is not part of it,
+            // and Delete would take that too.
+            if id == "select.components" {
+                browser::let_go_of_picks(self);
+                self.tree.picked_components.clear();
+            }
         }
         // Render focus already applies its semantic selection after clearing object picks.
         // A tab switch brings in the other design's own Render selection.

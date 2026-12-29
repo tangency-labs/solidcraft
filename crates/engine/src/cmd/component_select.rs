@@ -62,7 +62,9 @@ impl Origin<'_> {
 /// Each component of the design that a link or a standard part made, with what it was made from.
 fn origins(s: &Session) -> Vec<(u64, Origin<'_>)> {
     let mut out: Vec<(u64, Origin<'_>)> = s.doc.parts.iter().map(|(id, part)| (*id, Origin::Standard(part))).collect();
-    for (id, link) in &s.doc.links {
+    // A design inserted from memory has no file (`component.insert_design`): two such links name
+    // nothing they could have in common.
+    for (id, link) in s.doc.links.iter().filter(|(_, link)| !link.path.is_empty()) {
         let file = link_target(&resolve(s.path.as_deref(), &link.path));
         let configuration = selected_configuration(link);
         let importer = link.importer.as_ref().map(|i| (i.format.as_str(), linked_options(&i.options)));

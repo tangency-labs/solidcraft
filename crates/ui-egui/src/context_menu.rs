@@ -6773,6 +6773,12 @@ mod tests {
             run_item(&mut h.app, &view, Pos2::ZERO);
             assert_eq!(h.app.session.selection, placed(&[occ_a, copy]), "{picked:?}");
         }
+
+        // A component picked in the Browser before is let go of: Delete takes the instances only.
+        h.app.tree.picked_components = vec![h.app.session.occurrence_placement(&[occ_c]).unwrap().component];
+        h.app.run("select.components", json!({"component": part})).unwrap();
+        let delete = crate::delete::selection_params(&h.app);
+        assert_eq!((delete["items"].as_array().map(Vec::len), &delete["occurrences"]), (Some(2), &json!([])), "{delete}");
     }
 
     #[test]

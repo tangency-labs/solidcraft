@@ -5749,3 +5749,30 @@ fn select_components_joins_separate_inserts_of_one_file_or_standard_part() {
     assert_eq!(run(&mut s, "select.components", json!({"component": screws[2]}))["selected"], 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two designs inserted from memory have no file, and are two parts (#30151); the placements of
+/// one are still found.
+#[test]
+fn select_components_keeps_two_unsaved_designs_apart() {
+    let mut s = Session::default();
+    let mut placed = Vec::new();
+    for (x, length) in [(0, 10), (50, 30)] {
+        let mut part = Session::default();
+        run(&mut part, "component.create", json!({"name": "Inner"}));
+        run(&mut part, "solid.box", json!({"length": length, "width": 1, "height": 1}));
+        let r = run(&mut s, "component.insert_design", json!({"document": part.doc.to_json(), "translate": [x, 0, 0]}));
+        placed.push((r["component"].as_u64().unwrap(), r["occurrence"].as_u64().unwrap()));
+    }
+    let [(short, a), (long, b)] = placed[..] else { panic!("two inserts") };
+    let copy = run(&mut s, "occurrence.copy", json!({"component": short, "translate": [0, 90, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "select.components", json!({"component": short}));
+    assert_eq!(selected_paths(&s), [vec![a], vec![copy]]);
+    run(&mut s, "select.components", json!({"component": long}));
+    assert_eq!(selected_paths(&s), [vec![b]]);
+    // The component inside one is not the one inside the other.
+    let inside: Vec<u64> = s.doc.links.values().flat_map(|link| &link.tree).flat_map(|tree| tree.components.values().copied()).collect();
+    for component in inside {
+        let placements = s.doc.component_placement_paths(component).unwrap().len();
+        assert_eq!(run(&mut s, "select.components", json!({"component": component}))["selected"], placements);
+    }
+}
