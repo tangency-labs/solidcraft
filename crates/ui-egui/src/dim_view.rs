@@ -462,9 +462,14 @@ pub(crate) fn ellipse_as_before(half_axes: bool, params: &mut serde_json::Value)
 /// is drawn as a radius, as before, instead of to its minor axis end. `text` is the stored text
 /// position: an angle's arc goes in the sector of its value that the text sits in.
 pub(crate) fn shown_frame(half_axes: bool, sk: &solidcraft_engine::sketch::Sketch, k: &ConstraintKind, text: Option<Vec2>) -> Option<DimFrame> {
-    match dim_frame_at(sk, k, text)? {
-        DimFrame::HalfAxis { center, len, .. } if !half_axes => Some(DimFrame::Radial { center, radius: len, diameter: false, arc: None }),
-        frame => Some(frame),
+    dim_frame_at(sk, k, text).map(|frame| frame_as_drawn(half_axes, frame))
+}
+
+/// `frame` as [`shown_frame`] draws it.
+fn frame_as_drawn(half_axes: bool, frame: DimFrame) -> DimFrame {
+    match frame {
+        DimFrame::HalfAxis { center, len, .. } if !half_axes => DimFrame::Radial { center, radius: len, diameter: false, arc: None },
+        frame => frame,
     }
 }
 
@@ -522,7 +527,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
             }
         };
         if let Some(kind) = draft.kind(&param) {
-            middle_spot_follows_click(app, &param, &kind, at);
+            middle_spot_follows_click(app, &param, &draft, &kind, at);
         }
         if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind, |stored, pointer| in_clicked_sector(&kind, stored, pointer))) {
             apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
@@ -1921,12 +1926,16 @@ fn places_value(app: &SolveApp) -> bool {
 
 /// Moves the spot kept for `key` to where a click at `at` puts it when only the middle is chosen
 /// for the dimension (#26661): at the click's distance, which the preview may not have caught up
-/// with.
-fn middle_spot_follows_click(app: &SolveApp, key: &str, kind: &ConstraintKind, at: Vec2) {
+/// with. The middle is that of the dimension as `draft`'s preview draws it: an ellipse's radius
+/// has none with Draw ellipses with their axes off. One between midpoints, which the design does
+/// not hold yet, is read from the preview.
+fn middle_spot_follows_click(app: &SolveApp, key: &str, draft: &DimensionDraft, kind: &ConstraintKind, at: Vec2) {
     if auto_place() || !app.preferences.dimension_values_centred {
         return;
     }
-    let Some(frame) = unsolved_frame(app, kind) else { return };
+    let previewed = || solidcraft_engine::sketch::dim_frame(&draft.preview.sketch(draft.sketch)?.sketch, kind);
+    let Some(frame) = unsolved_frame(app, kind).or_else(previewed) else { return };
+    let frame = frame_as_drawn(draft.half_axes, frame);
     let clicked = solidcraft_engine::sketch::encode_text(&frame, at);
     let frame = unsolved_sector(app, kind, clicked).unwrap_or(frame);
     let spot = auto_place::in_the_middle(&frame, clicked);

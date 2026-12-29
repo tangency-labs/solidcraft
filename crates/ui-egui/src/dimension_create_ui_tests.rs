@@ -577,8 +577,34 @@ fn values_in_the_middle_centres_new_dimensions_only() {
         h.frames(3);
         let made = added(&h, 1);
         let text = made[0].text.unwrap();
-        assert!(made[0].driven && (text.x.abs() < 0.1) == centred && (text.y - 9.0).abs() < 0.1, "centred {centred}: {text:?}");
+        let along = if centred { 0.0 } else { 7.5 };
+        assert!(made[0].driven && (text.x - along).abs() < 0.1 && (text.y - 9.0).abs() < 0.1, "centred {centred}: {text:?}");
         crate::dim_view::cancel();
+        // An ellipse's half-axis has a middle; with Draw ellipses with their axes off it is drawn
+        // as a radius, which has none, so a click adds the value at the pointer, where it showed.
+        for axes in [true, false] {
+            let mut h = line([25., 0.]);
+            h.app.preferences.dimension_values_centred = centred;
+            h.app.preferences.ellipse_axes = axes;
+            h.app.run("sketch.ellipse", json!({"center":[12,0],"major":[22,0],"minor_radius":8,"axes":false})).unwrap();
+            h.app.run("sketch.dimension", json!({"entities":["l1"],"value":25,"text_at":[12.5,-12]})).unwrap();
+            for (axis, y) in [("minor", -16), ("major", -20)] {
+                h.app.run("sketch.dimension", json!({"entities":["e1"],"type":axis,"text_at":[12,y]})).unwrap();
+            }
+            h.settle();
+            h.step(&json!({"start":"sketch.dimension"})).unwrap();
+            h.step(&json!({"click":{"world":[12.0 + 50f64.sqrt(), 32f64.sqrt(), 0]}})).unwrap();
+            h.step(&json!({"move":{"world":[28.0, 1.5, 0]}})).unwrap();
+            h.frames(40);
+            h.step(&json!({"click":{"world":[29.0, 2.0, 0]}})).unwrap();
+            h.frames(3);
+            let made = added(&h, 3);
+            let text = made[0].text.unwrap();
+            let expected = if centred && axes { [17.0, 4.0] } else { [17.0, 2.0] };
+            assert!(made[0].driven, "{made:?}");
+            assert!((text.x - expected[0]).abs() < 0.1 && (text.y - expected[1]).abs() < 0.1, "centred {centred}, axes {axes}: {text:?}");
+            crate::dim_view::cancel();
+        }
         let mut h = line([25., 0.]);
         h.app.run("sketch.line", json!({"points":[[0,0],[0,25]]})).unwrap();
         h.app.cam.target = cad_values::Vec3::new(12.0, 12.0, 0.0);
@@ -593,8 +619,9 @@ fn values_in_the_middle_centres_new_dimensions_only() {
         h.step(&json!({"key":"Enter"})).unwrap();
         h.frames(3);
         let text = added(&h, 0).first().and_then(|c| c.text).unwrap();
-        assert!((text.len() - 292f64.sqrt()).abs() < 0.2, "at the pointer's distance: {text:?}");
-        assert_eq!((text.x - text.y).abs() < 1e-6, centred, "on the bisector only with the option: {text:?}");
+        // On the bisector at the pointer's distance, or at the pointer.
+        let expected = if centred { [146f64.sqrt(); 2] } else { [16.0, 6.0] };
+        assert!((text.x - expected[0]).abs() < 0.2 && (text.y - expected[1]).abs() < 0.2, "centred {centred}: {text:?}");
         crate::dim_view::cancel();
     }
 }
