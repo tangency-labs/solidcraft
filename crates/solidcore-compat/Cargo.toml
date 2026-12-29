@@ -32,6 +32,6 @@ scx-boolean = { workspace = true }
 scx-check = { workspace = true }
 # solidcore's #25631 records opened by a heal, then held.
 scx-repair = { workspace = true }
-# scx's test bodies; never published, so a later change takes it out again.
-scx-testkit = { path = "../../../scx/crates/scx-testkit", features = ["bodies"] }
+# The tools those Booleans cut and join with.
+scx-make = { workspace = true }
 proptest = { version = "1", default-features = false, features = ["std"] }

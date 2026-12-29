@@ -14,12 +14,12 @@
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::PlainCx;
 use scx_brep::{Brep, Document};
+use scx_make::{block, cylinder};
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Definition, Motion, Surface};
-use scx_testkit::bodies::made::{block, cylinder};
 use solidcraft_solidcore_compat::build::Why;
 use solidcraft_solidcore_compat::{Limits, Opened, Trust, open, read};
 
@@ -60,9 +60,9 @@ fn booleans(body: &Brep, doc: Document, want: [f64; 3]) {
     let fr = |x: f64, y: f64, z: f64| Frame::new(Point3::new(x, y, z), Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)).unwrap();
     let mm = Length::from_mm;
     let tools = [
-        (block(&fr(0.0, -8.0, -1.0), [8.0, 16.0, 22.0].map(mm), &doc).unwrap().body, BooleanOp::Subtract),
-        (block(&fr(-8.0, -8.0, -1.0), [16.0, 16.0, 4.0].map(mm), &doc).unwrap().body, BooleanOp::Subtract),
-        (cylinder(&fr(0.0, 0.0, 15.0), mm(8.0), mm(10.0), &doc).unwrap().body, BooleanOp::Union),
+        (block(&fr(0.0, -8.0, -1.0), [8.0, 16.0, 22.0].map(mm), &mut PlainCx::new().cx(&doc)).unwrap().body, BooleanOp::Subtract),
+        (block(&fr(-8.0, -8.0, -1.0), [16.0, 16.0, 4.0].map(mm), &mut PlainCx::new().cx(&doc)).unwrap().body, BooleanOp::Subtract),
+        (cylinder(&fr(0.0, 0.0, 15.0), mm(8.0), mm(10.0), &mut PlainCx::new().cx(&doc)).unwrap().body, BooleanOp::Union),
     ];
     for ((tool, op), want) in tools.iter().zip(want) {
         let r = boolean(body, tool, *op, &mut PlainCx::new().cx(&doc)).unwrap();

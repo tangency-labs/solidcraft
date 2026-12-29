@@ -6679,20 +6679,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scx-testkit"
-version = "0.1.0"
-dependencies = [
- "scx-base",
- "scx-brep",
- "scx-curve",
- "scx-num",
- "scx-nurbs",
- "scx-nurbs-surface",
- "scx-planar",
- "scx-surface",
-]
-
-[[package]]
 name = "scx-threads"
 version = "0.1.0"
 dependencies = [
@@ -8167,6 +8153,7 @@ dependencies = [
  "scx-brep",
  "scx-check",
  "scx-curve",
+ "scx-make",
  "scx-mass",
  "scx-num",
  "scx-nurbs",
@@ -8174,7 +8161,6 @@ dependencies = [
  "scx-repair",
  "scx-stitch",
  "scx-surface",
- "scx-testkit",
  "sha2 0.10.9",
 ]
 
