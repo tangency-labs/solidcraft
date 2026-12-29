@@ -1491,7 +1491,7 @@ pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam:
 ///
 /// # Errors
 /// Never.
-pub fn rounds_left_on_edges(_b: &Body, _at: &[Vec3], _motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+pub fn rounds_left_on_edges(_b: &Body, _at: &[Vec3], _motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>, Option<usize>)>> {
     Ok(Vec::new())
 }
 

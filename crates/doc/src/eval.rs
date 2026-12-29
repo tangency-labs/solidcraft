@@ -2066,7 +2066,8 @@ fn before_this<'a>(bodies: Option<&'a [ModelBody]>, mb: &ModelBody) -> Option<&'
 /// faces that lie so by their shape, and a face's name says that a fillet made it: an arc that was
 /// drawn stays where it was drawn, and a face with no such name (in an imported file) is let be.
 /// So is a fillet that the moved face cut into after it was made ([`crate::cut_later`]): it ends
-/// where that face is, wherever it goes. `f` is the feature that moves the faces.
+/// where that face is, wherever it goes. The wall such a fillet touches is refused: what the fillet
+/// lay on is gone, and its edge is only where the cut met it. `f` is the feature that moves the faces.
 /// `motion` is Transform Face's translation, origin, axis and angle. `step` is what the feature has
 /// made of `mb` so far, where it has changed it: such a body has no names yet, so its faces are
 /// followed back to those of `mb`.
@@ -2135,14 +2136,14 @@ fn move_rounds_on_edges(
             .filter(|round| crate::cut_later::copied_round(doc, round))
             .any(|round| holds.is_none_or(|face| named(face).into_iter().any(|face| crate::cut_later::was_there_first(doc, f, face, round))))
     };
-    if left.iter().any(|&(round, holds)| stays_behind(round, holds)) {
+    if left.iter().any(|&(round, holds, _)| stays_behind(round, holds)) {
         return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
     }
     // Compare names, not positions: only surviving pieces of the original supports may
     // establish the ledge. Include the copy suffix so a different instance cannot supply it.
     let plain = |name: &str| crate::naming::strip_piece(&crate::piece_names::strip_qualifiers(name)).to_string();
     let mut rounds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (round, holds) in left {
+    for (round, holds, past) in left {
         let mut ledges = Vec::new();
         let mut follows = false;
         for name in named(round) {
@@ -2151,6 +2152,10 @@ fn move_rounds_on_edges(
             let Some((one, two)) = crate::naming::blend_sides(core) else { continue };
             if holds.is_some_and(|face| !named(face).into_iter().any(|face| crate::cut_later::was_there_first(doc, f, face, name))) {
                 continue;
+            }
+            let rests = || past.is_some_and(|face| named(face).into_iter().any(|face| crate::cut_later::was_there_first(doc, f, face, name)));
+            if holds.is_none() && !rests() {
+                return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
             }
             follows = true;
             let supports = [plain(&format!("{one}{copy}")), plain(&format!("{two}{copy}"))];

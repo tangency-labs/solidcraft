@@ -245,7 +245,7 @@ pub(crate) fn rounds_left_on_edges(
     body: &Body,
     faces: &[usize],
     motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>,
-) -> Result<Vec<(usize, Option<usize>)>> {
+) -> Result<Vec<solidcore_ops::offset::LeftOnEdge>> {
     const CALL: &str = "smlib_rounds_left_on_edges";
     require_finished(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || {

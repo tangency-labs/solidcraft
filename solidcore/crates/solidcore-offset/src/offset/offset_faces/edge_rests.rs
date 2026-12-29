@@ -14,13 +14,15 @@ use super::{
 };
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{Result, SolidError};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3};
+use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::offset::offset_executive::consumed;
 use crate::surface::implicit::Implicit;
-use crate::surface::recognise::{analytic_of, analytic_of_form};
+use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -42,6 +44,12 @@ const NEARLY_STRAIGHT: f64 = 1e-4;
 /// for, and a place along one of its edges may vary. A blend's spline is only close to the true
 /// round; that the face is a fillet's is known from elsewhere.
 const ROUGH: f64 = 100.0;
+
+/// The fewest steps each way at which a moved round's surface is measured against its cylinder.
+const LEAST_STEPS: usize = 12;
+
+/// A round a move leaves behind, the moved face that holds its edge, and the face past the edge.
+pub type LeftOnEdge = (FaceId, Option<FaceId>, Option<FaceId>);
 
 /// A point of a face and the normal there.
 type Touch = (Point3, Vec3);
@@ -277,8 +285,9 @@ fn defined_round(b: &Brep, f: FaceId) -> Result<bool> {
 /// round covers the ledge beside it. `onto` is the surface the faces move onto, where that is known:
 /// a face that turns about the edge itself leaves the ball where it was.
 ///
-/// With each round the moved face that holds the edge, none where the wall moves. A round that was
-/// cut off at that face later looks the same, and only such a face may still move beside it.
+/// With each round the moved face that holds the edge, none where the wall moves, and the face past
+/// the edge, where there is one. A round that was cut off at that face later looks the same, and
+/// only such a face may still move beside it.
 ///
 /// # Errors
 ///
@@ -289,13 +298,17 @@ pub fn rounds_left_on_edges(
     rounds: &[FaceId],
     faces: &[FaceId],
     onto: Option<&Surface>,
-) -> Result<Vec<(FaceId, Option<FaceId>)>> {
+) -> Result<Vec<LeftOnEdge>> {
     let tol: f64 = b.tolerance();
     let mut out = Vec::new();
     for &round in rounds {
         if let Some(rest) = rest_of(k, b, round, tol)? {
             let left = hangs_on(k, b, round, &rest, faces, onto, tol)?;
-            out.extend(left.into_iter().map(|by| (round, by)));
+            let past = match rest.rim {
+                Some(rim) => face_across(b, rim, round)?,
+                None => None,
+            };
+            out.extend(left.into_iter().map(|by| (round, by, past)));
         }
     }
     Ok(out)
@@ -610,17 +623,11 @@ impl Contacts {
             return Ok(false);
         };
         // The surface was proved to be the cylinder before the move; this only finds it again, so
-        // within the tolerance is enough.
-        let part = form.copy_sub_patch(&covered)?;
-        let Some((origin, axis, radius)) =
-            analytic_of_form(k, &part, tol)?.and_then(|found| cylinder_in(&found.implicit))
-        else {
-            return Ok(false);
-        };
-        if (radius - self.radius).abs() > tol
-            || axis.cross(self.axis).length() * radius > tol
-            || (origin - self.centre).cross(self.axis).length() > tol
-            || ((self.edge - origin).cross(axis).length() - radius).abs() > tol
+        // within the tolerance is enough. It is measured against the known cylinder: a shape fitted
+        // to a short strip has an axis that rounding decides.
+        let (axis, radius) = (self.axis, self.radius);
+        if !self.covers(&form, &covered, tol)?
+            || ((self.edge - self.centre).cross(axis).length() - radius).abs() > tol
         {
             return Ok(false);
         }
@@ -658,6 +665,24 @@ impl Contacts {
             });
         }
         Ok(touches_wall && through_edge)
+    }
+
+    /// Whether the part of `form` over `domain` lies within `tol` of the cylinder, on a grid of at
+    /// least four samples per control point each way.
+    fn covers(&self, form: &BSplineSurface, domain: &Extent2d, tol: f64) -> Result<bool> {
+        let steps = |dir| (4 * form.number_control_points(dir)).max(LEAST_STEPS);
+        let (across, along) = (steps(SurfParamType::U), steps(SurfParamType::V));
+        for i in 0..=across {
+            for j in 0..=along {
+                let (u, v) = (i as f64 / across as f64, j as f64 / along as f64);
+                let p = form.evaluate_point(domain.evaluate(u, v))?;
+                let off = ((p - self.centre).cross(self.axis).length() - self.radius).abs();
+                if !off.is_finite() || off > tol {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 }
 

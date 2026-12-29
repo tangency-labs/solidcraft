@@ -770,11 +770,11 @@ pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) ->
 /// make it again. `motion` is [`transform_face`]'s translation, origin, axis and angle, none for
 /// [`offset_faces`]. An arc somebody drew can look the same: only the design knows. None for a mesh,
 /// a body another kernel holds, or one whose face order is not known. With each the moved face
-/// that holds the edge, none where the wall the round is tangent to moves.
+/// that holds the edge, none where the wall the round is tangent to moves, and the face past the edge.
 ///
 /// # Errors
 /// A point on no face; the kernel's failure.
-pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>, Option<usize>)>> {
     const NAME: &str = "rounds on edges";
     if b.is_mesh() || b.held_body().is_some() {
         return Ok(Vec::new());
@@ -788,7 +788,7 @@ pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, V
         return Ok(left);
     }
     let own = |f: usize| order.faces.get(f).copied();
-    Ok(left.into_iter().filter_map(|(round, by)| Some((own(round)?, by.and_then(own)))).collect())
+    Ok(left.into_iter().filter_map(|(round, by, past)| Some((own(round)?, by.and_then(own), past.and_then(own)))).collect())
 }
 
 /// Move the selected faces with the fillet faces `rounds`, carrying the surviving faces named
