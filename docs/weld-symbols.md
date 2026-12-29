@@ -129,9 +129,12 @@ component's occurrence is found where it stands.
   ISO fillet sized by its throat has none in AWS A2.4): then nothing is drawn for it, and inspect
   says why in its warnings.
 - **Arrow and other side:** worked out for each view by one function
-  (`feature-weld` `symbol_place::across`): the side the weld is on, as the view sees it, against the
-  way the leader leaves the joint. A one-sided weld seen from the far side reads as the other side
-  (ISO 2553:2019 4.7.2.1).
+  (`feature-weld` `symbol_place::across`), from the joint's picked side: for a fillet, the way the
+  face of the part standing on the other looks; for a groove, out of its open faces. A view facing
+  that side sees the arrow side, one facing away the other side, wherever the elbow sits; only a
+  view square to it (the joint end-on) goes by the way the leader leaves the joint. A weld set to
+  the other side is read from the corner that was picked, as its saved symbol already says
+  "other". A one-sided weld seen from the far side reads as the other side (ISO 2553:2019 4.7.2.1).
 - **Hidden joints:** the arrow must point at the joint as drawn (ISO 2553:2019 4.6.1). Adding a
   symbol, or moving its arrow along the joint, where the view shows the joint only dashed or not
   at all is refused. A section view is allowed wherever the joint is seen, cut or behind the cut,

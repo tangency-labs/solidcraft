@@ -59,36 +59,39 @@ pub fn elbow(run: [[f64; 3]; 2], side: [f64; 3], arrow: [f64; 3], offset: [f64; 
     (Vec3::from(arrow) + u * offset[0] + s * offset[1] + w * offset[2]).into()
 }
 
-/// How much of the leader's side must lie across a view, as a part of its length, for the way the
-/// leader comes in to decide which side of the joint the arrow is on ([`across`]).
-pub const SIDE_ACROSS_VIEW: f64 = 0.2;
+/// How far the way a view faces may lean toward or away from a joint's side, as the cosine of the
+/// angle between them, for the view still to look square to the side ([`across`]): only then does
+/// the way the leader comes in decide.
+pub const SQUARE_TO_SIDE: f64 = 0.05;
 
 /// How square to the leader's side a leader may come in and still decide it, as the cosine of the
 /// angle between them on the view: a leader along the joint reaches neither side.
 pub const LEADER_DECIDES: f64 = 0.05;
 
-/// Whether an arrow that reaches a joint whose leader comes from unit `side` is on the joint's
-/// other side, as a view sees it (ISO 2553:2019 4.7.2.1: the arrow side is the side of the joint
-/// the arrow is on). `leader` is the way from the arrow to the elbow, in the design's frame and in
-/// the view's plane; `toward_viewer` the way the view faces, toward whoever looks at it.
+/// Whether an arrow that reaches a joint whose picked side looks the way of unit `side` is on the
+/// joint's other side, as a view sees it (ISO 2553:2019 4.7.2.1: the arrow side is the side of the
+/// joint the arrow is on). `leader` is the way from the arrow to the elbow, in the design's frame
+/// and in the view's plane; `toward_viewer` the way the view faces, toward whoever looks at it.
 ///
-/// Where `side` lies across the view, the leader decides: from `side`'s half, the arrow side; from
-/// the other half, across. Where the view looks along `side`, or the leader comes in along the
-/// joint, the way the view faces decides: a view facing `side` is on its side.
+/// The way the view faces decides first: a view facing `side` sees the arrow on that side, one
+/// facing away sees it across. Only where the view looks square to `side`, both sides of the joint
+/// lying across it, does the leader decide: from `side`'s half, the arrow side; from the other
+/// half, across. A leader along the joint there reaches neither side, and the saved reading stands.
 pub fn across(side: [f64; 3], leader: [f64; 3], toward_viewer: [f64; 3]) -> bool {
     let Some(n) = directed_unit(toward_viewer) else { return false };
+    let facing = distance_along([0.0; 3], n, side);
+    if facing.abs() > SQUARE_TO_SIDE {
+        return facing < 0.0;
+    }
     // A direction as the view sees it: its part along the way the view faces taken out.
     let flat = |v: [f64; 3]| Vec3::from(v) - Vec3::from(n) * distance_along([0.0; 3], n, v);
-    let in_view = flat(side);
-    if in_view.len() > SIDE_ACROSS_VIEW
-        && let (Some(on), Some(l)) = (directed_unit(in_view.into()), directed_unit(flat(leader).into()))
-    {
+    if let (Some(on), Some(l)) = (directed_unit(flat(side).into()), directed_unit(flat(leader).into())) {
         let cos = distance_along([0.0; 3], on, l);
         if cos.abs() > LEADER_DECIDES {
             return cos < 0.0;
         }
     }
-    distance_along([0.0; 3], n, side) < 0.0
+    false
 }
 
 #[cfg(test)]

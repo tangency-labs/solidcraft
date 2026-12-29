@@ -2,10 +2,10 @@
 //! placements refused and nothing saved by default; the tie on a fillet's joint, leaning into the
 //! weld's corner or across the joint for the other side, moving and turning with the parts and its
 //! placement with it (T216); none for a joint no longer found; a spot at its saved point, not at
-//! the sheet its area pick names.
+//! the sheet its area pick names; a fillet read by the face of the part standing on the other,
+//! wherever its elbow sits, and from the picked corner for a weld on the other side.
 
 use cad_values::Vec3;
-use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{affine, box_solid, transform_matrix};
 
 use super::*;
@@ -191,4 +191,42 @@ fn a_one_sided_weld_seen_from_both_sides_keeps_its_meaning() {
     assert_eq!((seen.arrow_side, seen.other_side.as_ref()), (None, Some(&v)));
     assert_eq!((seen.field, seen.tail.as_deref()), (true, Some("111")), "marks and tail stay with the weld");
     assert_eq!(as_seen(&as_seen(&symbol, true), true), symbol, "seen across twice is as saved");
+}
+
+/// A fillet reads the same weld wherever its elbow sits (#33890 review): the plate standing on the
+/// base, the fillet along its +x foot. A view looking at the bead sees the arrow on the weld's side,
+/// one from behind the plate on its other side, whether the elbow is above or below the joint; only
+/// an end-on view, both sides lying across it, goes by the way the leader comes in.
+#[test]
+fn a_fillet_reads_the_same_weld_wherever_its_elbow_sits() {
+    let (base, plate) = tee();
+    let tie = tie_of(&fillet(&base, &plate, "arrow"), &base, &plate).unwrap();
+    assert!(near(tie.faces, [1.0, 0.0, 0.0]), "the standing plate's face: {:?}", tie.faces);
+    let (right, left, front) = ([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    let (above, below) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]);
+    assert!(!tie.seen_from_across(above, right), "right view, elbow above: arrow side");
+    assert!(!tie.seen_from_across(below, right), "right view, elbow below: arrow side");
+    assert!(tie.seen_from_across(above, left), "left view, elbow above: other side");
+    assert!(tie.seen_from_across(below, left), "left view, elbow below: other side");
+    assert!(!tie.seen_from_across([36.0, 0.0, -45.0], front), "front view, elbow 36 right and 45 down: arrow side");
+    assert!(tie.seen_from_across([-36.0, 0.0, -45.0], front), "front view, elbow behind the plate: other side");
+}
+
+/// A fillet set on the other side is read from the corner that was picked (#33890 review): its
+/// saved symbol already says "other", so the view looking at the picked corner reads it as saved,
+/// and the view from behind the plate reads the weld on the arrow side, where it is built.
+#[test]
+fn a_fillet_on_the_other_side_is_read_from_the_picked_corner() {
+    use crate::symbol_drawing::{Kind, Size, WeldSide};
+    let (base, plate) = tee();
+    let tie = tie_of(&fillet(&base, &plate, "other"), &base, &plate).unwrap();
+    assert!(near(tie.faces, [1.0, 0.0, 0.0]), "not turned round: {:?}", tie.faces);
+    let bead = WeldSide { kind: Kind::Fillet, size: Some(Size::Throat(3.0)), length_mm: None, intermittent: None, contour: None };
+    let saved = crate::symbol_drawing::Weld { arrow_side: None, other_side: Some(bead.clone()), all_round: false, field: false, tail: None };
+    for leader in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+        let right = as_seen(&saved, tie.seen_from_across(leader, [1.0, 0.0, 0.0]));
+        assert_eq!((right.arrow_side, right.other_side.as_ref()), (None, Some(&bead)), "right view, leader {leader:?}: other side");
+        let left = as_seen(&saved, tie.seen_from_across(leader, [-1.0, 0.0, 0.0]));
+        assert_eq!((left.arrow_side.as_ref(), left.other_side), (Some(&bead), None), "left view, leader {leader:?}: arrow side");
+    }
 }

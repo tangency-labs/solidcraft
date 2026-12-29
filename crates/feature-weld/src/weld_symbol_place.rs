@@ -22,11 +22,13 @@
 
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::{Body, Result};
+use solidcraft_math::Vec3;
+use solidcraft_math::prelude::*;
 
 use crate::symbol_drawing::Weld;
 use crate::symbol_place as place;
 use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_joints::{DEFAULT_REACH_MM, joint_group, joint_of};
+use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, joint_group, joint_of};
 
 /// The farthest an elbow may sit from its arrow, mm.
 pub const MAX_OFFSET_MM: f64 = 1.0e6;
@@ -78,6 +80,11 @@ pub struct Tie {
     pub run: [[f64; 3]; 2],
     /// Unit direction off the joint toward the side the leader comes from.
     pub side: [f64; 3],
+    /// Unit direction the joint's picked side looks, which a view reads the symbol's sides by
+    /// ([`Tie::seen_from_across`]): for a fillet, out of the face of the part standing on the
+    /// other; for a groove, out of its open faces. Unlike `side`, never turned round for a weld on
+    /// the other side: its saved symbol already says so. As `side` for a tie made by [`Tie::new`].
+    pub faces: [f64; 3],
 }
 
 /// A tie with a placement applied: where the display draws the arrow and the elbow.
@@ -96,7 +103,13 @@ impl Tie {
     /// the side has no length.
     pub fn new(run: [[f64; 3]; 2], side: [f64; 3]) -> Option<Self> {
         let side = place::unit_side(side)?;
-        place::finite_run(run).then_some(Self { run, side })
+        place::finite_run(run).then_some(Self { run, side, faces: side })
+    }
+
+    /// This tie with its picked side looking the way of `faces` ([`Tie::faces`]); None when
+    /// `faces` is not finite or has no length.
+    pub fn facing(self, faces: [f64; 3]) -> Option<Self> {
+        Some(Self { faces: place::unit_side(faces)?, ..self })
     }
 
     /// The joint's frame: along the run, toward the side, across both (right-handed, unit).
@@ -110,10 +123,11 @@ impl Tie {
     }
 
     /// Whether a view whose leader reaches this joint from `leader` (from the arrow toward the
-    /// elbow, in the design's frame) and that faces `toward_viewer` sees the arrow on the joint's
-    /// other side ([`place::across`]): its symbol reads the weld's sides swapped ([`as_seen`]).
+    /// elbow, in the design's frame) and that faces `toward_viewer` sees the arrow on the other
+    /// side of the joint from its picked side ([`Tie::faces`], [`place::across`]): its symbol
+    /// reads the weld's sides swapped ([`as_seen`]).
     pub fn seen_from_across(&self, leader: [f64; 3], toward_viewer: [f64; 3]) -> bool {
-        place::across(self.side, leader, toward_viewer)
+        place::across(self.faces, leader, toward_viewer)
     }
 
     /// The arrow and elbow `placement` puts on this tie.
@@ -155,7 +169,22 @@ pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Opti
     };
     let across = settings.side == "other" && !settings.both_sides;
     let side = if across { joint.air.map(|v| -v) } else { joint.air };
-    Ok(Tie::new(joint.path, side))
+    let faces = match joint.kind {
+        JointKind::InsideCorner => standing_face([pa, pb], &joint),
+        JointKind::Flush => None,
+    };
+    Ok(Tie::new(joint.path, side).and_then(|tie| tie.facing(faces.unwrap_or(joint.air))))
+}
+
+/// The way the face of the part standing in an inside corner looks: the way `joint.air` leans
+/// into the corner, with its part along the face the standing part's edge lies against taken out.
+/// None when that face is not flat, or `air` points straight off it.
+fn standing_face(parts: [&Body; 2], joint: &FoundJoint) -> Option<[f64; 3]> {
+    let on = joint.faces[0];
+    let plane = parts.get(on.part)?.planar_face(on.face)?;
+    let n = plane.x.cross(plane.y).normalized()?;
+    let air = Vec3::from(joint.air);
+    place::unit_side((air - n * n.dot(air)).into())
 }
 
 /// `symbol` as a view reads it: with its arrow and other sides swapped when the view's arrow is on
