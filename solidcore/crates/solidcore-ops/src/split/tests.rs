@@ -348,7 +348,7 @@ fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
     };
     let (b, o) = cube();
     assert_eq!(
-        face_tool(&tube, &b, &o, &[], true).unwrap(),
+        face_tool(&tube, &b, &o, &[], true, None).unwrap(),
         Reached::AsItIs
     );
 }
@@ -1542,4 +1542,72 @@ fn post_side_split(
         return Err(report.text);
     }
     Ok((kernel_order(&r).faces.len() - faces, rel(area(&r), whole)))
+}
+
+/// A cubic spline sheet over `[0, 1]^2`, its rows of control points at (x, z), straight along y
+/// from 0 to 10, the first row's inner points `waver` to both sides along x.
+fn cubic_sheet(rows: [[f64; 2]; 4], waver: f64) -> Tool {
+    let bezier = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let mut points: Vec<Vec<[f64; 3]>> = rows
+        .iter()
+        .map(|[x, z]| {
+            (0..4)
+                .map(|j| [*x, f64::from(j) * 10.0 / 3.0, *z])
+                .collect()
+        })
+        .collect();
+    points[0][1][0] += waver;
+    points[0][2][0] -= waver;
+    Tool {
+        surface: RecordSurface::Spline {
+            u_knots: bezier.clone(),
+            v_knots: bezier,
+            points,
+        },
+        domain: [[0.0, 1.0]; 2],
+    }
+}
+
+/// A sheet from one edge of the cube to the edge across from it, a fit's error off the first,
+/// is put on it; over a part of its box it is left alone, as what came back would cover it all
+/// (solidcraft#41734).
+#[test]
+fn a_tool_is_fitted_over_its_whole_box_only() {
+    let (c, _) = cube();
+    let mut tool = cubic_sheet([[0.0, 10.0], [3.0, 7.0], [6.0, 4.0], [10.0, 0.0]], 1e-3);
+    let made = fitted_tool(&tool, &c, 5e-3).unwrap().expect("a hair off");
+    let RecordSurface::Spline { points, .. } = &made.surface else {
+        panic!("a spline")
+    };
+    let side: Vec<_> = points[0].iter().collect();
+    assert!(
+        side.iter()
+            .all(|p| p[0].abs() < 1e-6 && (p[2] - 10.0).abs() < 1e-6),
+        "{side:?}"
+    );
+    for part in [[[0.25, 0.75], [0.0, 1.0]], [[0.0, 1.0], [0.0, 0.5]]] {
+        tool.domain = part;
+        assert!(fitted_tool(&tool, &c, 5e-3).unwrap().is_none(), "{part:?}");
+    }
+}
+
+/// A sheet that starts at a sharp edge and first runs a hair out of it is past both walls there:
+/// put behind one it is past the other again, so it is left alone (solidcraft#41734). At one
+/// wall only it is kept behind it.
+#[test]
+fn a_tool_past_both_walls_of_a_sharp_edge_is_not_fitted() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let tip = [[0.0, 0.0, 0.0], [20.0, 0.0, 3.5], [20.0, 0.0, -3.5]];
+    let lines: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: tip[i],
+            end: tip[(i + 1) % 3],
+        })
+        .collect();
+    let up = [0.0, 1.0, 0.0];
+    let wedge = extrude(&lines, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let out = cubic_sheet([[0.0, 0.0], [-1e-3, 0.0], [5.0, 0.0], [12.0, 0.0]], 0.0);
+    assert!(fitted_tool(&out, &wedge, 1e-3).unwrap().is_none());
+    let one = cubic_sheet([[0.0, 0.0], [1e-3, 4e-4], [5.0, 0.0], [12.0, 0.0]], 0.0);
+    assert!(fitted_tool(&one, &wedge, 1e-3).unwrap().is_some());
 }
