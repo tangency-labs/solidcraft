@@ -57,6 +57,17 @@ impl FaceNet {
         }
         i.checked_mul(cols).and_then(|row| row.checked_add(j)).and_then(|n| self.points.get(n)).copied()
     }
+
+    /// The spans along u and v: the knot intervals of non-zero length in the surface's own
+    /// domain, which runs from the knot at index `degree` to the one at index `count` (the knots
+    /// past them, in an unclamped vector, bound no part of the surface).
+    pub fn spans(&self) -> [usize; 2] {
+        let along = |knots: &[f64], degree: usize, count: usize| {
+            knots.get(degree..=count).map_or(0, |own| own.iter().zip(own.iter().skip(1)).filter(|(a, b)| a < b).count())
+        };
+        let ([u, v], [p, q], [m, n]) = (&self.knots, self.degree, self.count);
+        [along(u, p, m), along(v, q, n)]
+    }
 }
 
 /// Why a kernel does not read a face's control net, or why an edit of it would not take the face
@@ -390,6 +401,25 @@ pub struct WeightedMove {
     pub by: [f64; 3],
 }
 
+/// How a falloff's weight goes from 1 at the picked points to 0 past its radius.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FalloffShape {
+    /// Flat at the picks and at the radius's edge.
+    #[default]
+    Smooth,
+    /// Straight down.
+    Linear,
+}
+
+/// The points around the picked ones move too, by a weight that falls with the steps between them
+/// on the net ([`ControlNets::soft_points`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Falloff {
+    /// The most steps from a pick a point moves at: 0 moves the picks alone.
+    pub radius: u32,
+    pub shape: FalloffShape,
+}
+
 /// One face's edit: its index in the body's record and the edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaceEdit {
@@ -423,6 +453,10 @@ pub struct EditLimits {
     /// parameter, by the kernel's certified bound: positive and finite.
     pub tolerance: f64,
     pub continuity: Continuity,
+    /// Each edited face keeps its u, v, and sense, as it keeps its edges. Without it, as the
+    /// edits saved before were made, a face that a sheet's shell uses backward comes back with
+    /// its u and v swapped and its sense turned (the same surface, read the other way round).
+    pub keep_directions: bool,
 }
 
 /// A net's degrees and control-point counts along u and v.
@@ -604,6 +638,81 @@ impl NetEditRefused {
     }
 }
 
+/// What a conversion to NURBS did to one face ([`ControlNets::convert_to_nurbs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaceConverted {
+    /// The face, by its index in the body's record.
+    pub face: usize,
+    /// What its surface was (`plane`, `cylinder`, `cone`, `sphere`, `torus`, `spline`, ...).
+    pub was: &'static str,
+    /// What it is now (`spline` or `rational_spline`); `was` for a face that was on a B-spline
+    /// surface already and is left as it is.
+    pub now: &'static str,
+}
+
+impl FaceConverted {
+    /// Whether the face was on a B-spline surface already, and is unchanged.
+    pub fn already(&self) -> bool {
+        self.was == self.now
+    }
+}
+
+/// Why a kernel made no conversion to NURBS ([`ControlNets::convert_to_nurbs`]).
+/// A face is named as people count it, from 1, with its index beside it, as `face_numbers` in the
+/// design crate words it.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConvertRefused {
+    /// No face was asked for.
+    #[error("no face was asked for")]
+    NoFaces,
+    /// The body has no face of that index.
+    #[error("the body has no face {number} (index {face}; it has {faces})", number = .face.saturating_add(1))]
+    NoFace { face: usize, faces: usize },
+    /// The face is a blend or a sweep by its definition: its net only stands in for that
+    /// definition, so it is not the face's exact surface.
+    #[error("face {number} (index {face}) is a {kind} by its definition, which has no exact NURBS form", number = .face.saturating_add(1))]
+    Definition { face: usize, kind: &'static str },
+    /// The face's surface has no exact NURBS form the kernel holds.
+    #[error("face {number} (index {face}) is a {kind} surface with no exact NURBS form", number = .face.saturating_add(1))]
+    NoForm { face: usize, kind: &'static str },
+    /// The converted body fails tests of the kernel's check that the body passed, so the next
+    /// operation on it would be refused: the tests, by the kernel's names.
+    #[error(
+        "the converted body would fail the kernel's check, and the next feature on it would be refused ({0}): convert fewer faces, or repair the body first"
+    )]
+    Check(String),
+    /// The body has no exact faces (a mesh body).
+    #[error("the body has no exact faces")]
+    NoRecord,
+    /// The kernel does not convert faces.
+    #[error("this kernel does not convert faces to NURBS")]
+    Unsupported,
+    /// The kernel's failure, in its words.
+    #[error("{0}")]
+    Failed(String),
+    /// The work was stopped (cancelled, out of fuel), in the kernel's words.
+    #[error("{0}")]
+    Stopped(String),
+}
+
+impl ConvertRefused {
+    /// The refusal's stable code, for a reply a client reads.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            ConvertRefused::NoFaces => "no_faces",
+            ConvertRefused::NoFace { .. } => "no_face",
+            ConvertRefused::Definition { .. } => "definition",
+            ConvertRefused::NoForm { .. } => "no_form",
+            ConvertRefused::Check(_) => "check",
+            ConvertRefused::NoRecord => "no_record",
+            ConvertRefused::Unsupported => "unsupported",
+            ConvertRefused::Failed(_) => "failed",
+            ConvertRefused::Stopped(_) => "stopped",
+        }
+    }
+}
+
 /// The most control points a given net has along u or v ([`ControlNets::sheet_from_net`]): a
 /// face of more cannot be picked (the spline ray-pick bound).
 pub const MAX_NET_LINE_POINTS: usize = 16_384;
@@ -771,6 +880,28 @@ pub trait ControlNets: Backend {
         Err(NetEditRefused::Unsupported)
     }
 
+    /// `body` with the faces `faces` names (indices into its record; a repeat is one) on their
+    /// exact NURBS forms: a plane, cylinder, cone, sphere or torus face put on the B-spline surface
+    /// it is, the same faces, edges, vertices and loops in the same order, every point where it
+    /// was. A face [`ControlNets::edit_net`] reads a net of is on that net after, untrimmed, its
+    /// points at the same indices, but for a plane with an edge that does not run along the net's
+    /// side at its own pace within its tolerance (an arc cut from a longer arc), or whose net the
+    /// kernel's check refuses (two edges that run on smoothly at a corner): that
+    /// plane, and a face with no such net (a plane with a hole, or of five edges, a round face that
+    /// is only a part of its surface), keeps its own box and trims, and an edit of its net is refused ([`NetRefused::Trimmed`]). A face on a B-spline surface already is left as it is. With the
+    /// result, what was done to each face, in the order asked.
+    ///
+    /// A kernel without the conversion refuses it ([`ConvertRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact
+    /// NURBS form, a result that fails a test of the kernel's check the body passed, a mesh body,
+    /// the kernel's failure.
+    fn convert_to_nurbs(&self, body: &Self::Form, faces: &[usize]) -> Result<(Self::Form, Vec<FaceConverted>), ConvertRefused> {
+        let _ = (body, faces);
+        Err(ConvertRefused::Unsupported)
+    }
+
     /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
     /// natural box: its sides are its edges, a side collapsed to a point has none, a closed
     /// direction has one seam edge used twice, and the face faces the surface's natural normal
@@ -798,14 +929,15 @@ pub trait ControlNets: Backend {
     /// face must be on a B-spline surface of its own and be that surface's whole box; an analytic
     /// face is refused (not supported yet). A side the field does not move keeps its edge exactly;
     /// a side it moves is followed by the face across it.
+    /// `keep_directions` is as [`EditLimits::keep_directions`].
     ///
     /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
     ///
     /// # Errors
     /// [`NetEditRefused`]: a face the edit does not take, a field that does not fit its knots, a
     /// moved side the faces across it cannot follow.
-    fn field_face(&self, body: &Self::Form, face: usize, field: &FaceField) -> Result<Self::Form, NetEditRefused> {
-        let _ = (body, face, field);
+    fn field_face(&self, body: &Self::Form, face: usize, field: &FaceField, keep_directions: bool) -> Result<Self::Form, NetEditRefused> {
+        let _ = (body, face, field, keep_directions);
         Err(NetEditRefused::Unsupported)
     }
 
@@ -836,6 +968,27 @@ pub trait ControlNets: Backend {
         let _ = (field, moves);
         Err(NetEditRefused::Unsupported)
     }
+
+    /// The points a move of `picks` with `falloff` takes on a net of `count` points, each with its
+    /// weight: 1 at a pick, less at each step from the nearest one. The points of each of `ties`
+    /// are one point ([`FaceNet::ties`]), so a closed face has no end at its seam. A point `locks`
+    /// holds stays, and so do the points tied to it, unless it is a pick.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: no picks, or one outside the net.
+    fn soft_points(
+        &self,
+        count: [usize; 2],
+        ties: &[Vec<[usize; 2]>],
+        picks: &[[usize; 2]],
+        falloff: Falloff,
+        locks: FieldLocks,
+    ) -> Result<Vec<([usize; 2], f64)>, NetEditRefused> {
+        let _ = (count, ties, picks, falloff, locks);
+        Err(NetEditRefused::Unsupported)
+    }
 }
 
 #[cfg(test)]
@@ -864,6 +1017,34 @@ mod tests {
         assert_eq!(net.point(2, 0), None);
         assert_eq!(net.point(0, 3), None);
         assert_eq!(net.point(usize::MAX, usize::MAX), None);
+        // u: one interval, 0 to 1; v: 0 to 0.5 and 0.5 to 1
+        assert_eq!(net.spans(), [1, 2]);
+    }
+
+    /// A full circle as four rational quadratic quarter arcs has 9 points and each inner knot
+    /// twice: 4 spans, a repeated knot bounding no span of its own. A periodic cubic of 4 spans
+    /// has 7 points on the 11 knots -3..=7: its domain is 0 to 4, so the 3 intervals before and
+    /// after it are not spans. A knot vector shorter than its count says has none.
+    #[test]
+    fn spans_are_the_intervals_of_the_surface_s_own_domain() {
+        let mut net = FaceNet {
+            rational: true,
+            trimmed: false,
+            same_sense: Some(true),
+            degree: [2, 3],
+            count: [9, 7],
+            knots: [vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0], (-3..=7).map(f64::from).collect()],
+            clamped: [true, false],
+            periodic: [false, true],
+            domain: [[0.0, 4.0], [0.0, 4.0]],
+            points: vec![[0.0; 3]; 63],
+            weights: Some(vec![1.0; 63]),
+            ties: Vec::new(),
+            editable: Err(NetRefused::Periodic),
+        };
+        assert_eq!(net.spans(), [4, 4]);
+        net.knots[0].truncate(5);
+        assert_eq!(net.spans(), [0, 4]);
     }
 
     #[test]

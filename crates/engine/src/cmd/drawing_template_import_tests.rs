@@ -127,6 +127,7 @@ fn an_svg_sheet_format_becomes_a_template() {
 fn a_field_finds_its_cell_by_name() {
     let cell = |name: &str| cell_named(name).map(|(cell, _)| cell);
     assert_eq!(cell("DWG NO").as_deref(), Some("identification_number"));
+    assert_eq!(cell("File Name").as_deref(), Some("reference"));
     assert_eq!(cell("Scale").as_deref(), Some("scale"));
     assert_eq!((cell("general_tolerances"), cell("projection"), cell("customer")), (None, None, None));
     assert_eq!((property_named("Project"), property_named("customer")), (Some("project"), None));

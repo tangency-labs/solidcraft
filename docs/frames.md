@@ -268,10 +268,9 @@ feature's type.
 A member cut away completely fails with "the member on line `id` was cut away completely", and one
 its corners cut into pieces with "the member on line `id` is cut into pieces by its corners".
 
-An **End Cap** goes on an uncut end, or on the through member's square cut end of a Butt corner
-(coped or not) at a 90° corner, which is cut square to its own line. It refuses every other end: a mitre, the butting member's end of a
-Butt (it lies against the through member), the cope face of a coped Butt, and the end of a tube fitted
-where three or more end.
+An **End Cap** needs a square open end. This includes an uncut end and the through member's
+square end at a 90° Butt corner. A mitre, the butting member's end, a cope and a fit where
+three or more tubes meet do not give a square open end.
 
 In the dialog, a box drag in the view picks the frame sketch's straight lines (not construction,
 projected lines or arcs), and the corner points when Corner Overrides is active (Shift adds). Each
@@ -342,6 +341,9 @@ ends are fitted where they meet this frame's tubes or, with Fit Ends to Earlier 
 A tube of this kind that ends on one of the frame's sketch tubes, or where sketch tubes end, is fitted
 to it, not mitred, whether or not Fit Ends is ticked; when two of them end at such a point, the second
 is fitted to the sketch tubes and the first.
+The same goes for tubes of this kind that end on the middle of one of their own kind: two posts of a
+3D sketch on either side of a rail both end at it. A corner override naming the two still joins them to
+each other.
 
 In the dialog a point-to-point tube is one **Path** row ("Tube n: a → b"). A first point waits with the
 prompt "Pick the second point" and is not a row yet.
@@ -628,9 +630,11 @@ placement axes, expressions and hole-pattern limits.
   (cut to the tubes it meets: a butt's short tube under Auto, a T-junction, a third end at a point, a crossing,
   an end fitted to an earlier frame, or the end of a piece where an overlapping tube split it) or `square`. A cut
   list reads its end angles from it. An overlap notch is not recorded, nor an end an overlap cuts away: that
-  end keeps its own finish. Later features (End Cap, cuts, Trim/Extend) do not change the record: a member
-  `frame.trim` trims or extends keeps its new end planes on its member record (`ModelState::frame_member`, normals
-  out of the member). Stock along a path or an arc records no ends.
+  end keeps its own finish. Later features leave the original end cuts in place on this record.
+  Trim/Extend stores the current end planes separately on the member record
+  (`ModelState::frame_member`, normals out of the member). For a fitted end, the plane locates
+  its tip and the member record also keeps the cut needed to rebuild the fit. Stock along a path
+  or an arc records no ends.
 
 ### A bent chassis tube
 
@@ -656,10 +660,12 @@ vendor's aluminium extrusion for example, comes from a sketch: draw it or insert
 ## End caps
 
 **End Cap** (WELDMENTS › CREATE, `frame.end_cap`) closes open ends of members with plates, one
-separate body per end, named after the member (`Post End Cap`). Pick the end faces in the view:
-each must be a flat open end of a frame member, square to its line: an uncut end, or the through
-member's end of a Butt corner, coped or not. The butting member's end and a cope face are refused ("not
-an open end of the member"), as is a mitre ("not square to the member's line").
+separate body per end, named after the member (`Post End Cap`). Pick a complete flat end face
+square to the member's line. An open end can still take a cap after a square trim,
+including a trim to several rails with a gap for the plate. A level patch
+on a ridge or valley cut covers only part of the section and cannot take a cap. You can still
+cap the other end if it is open and square. A mitre, a cope and the butting member's end
+at a Butt corner are refused.
 Curved or multi-piece continuous members are refused until End Cap supports their transported
 terminal frames. A continuous member consisting of one straight line retains both open ends.
 
@@ -731,8 +737,16 @@ centre of its profile's bounding box, so it stays where it is.
   may be a straight edge, a sketch line or an axis; a line along the member, or a curve, is refused.
 - A side can lie parallel to a line in two ways, 180° apart. The command takes the one nearest the
   member's current turn; to get the other, type the angle yourself and add 180.
+- **Line 1** and **Line 2** move the turned member square to its own line, without tilting it, until its outside just
+  touches both, seen along the member. It stays on the side of each line its centre is on. With only one of them
+  picked, the Parallel To line is the second; with no Parallel To either, the member moves straight to the one line.
+  The outside is the profile's real outline, rounded corners included. Lines that are parallel, run along the member
+  or pass through its centre are refused.
+- The move is worked out once and stored as **Move Across** and **Move Up**, along the profile's x and y as they lie
+  before this turn; the lines are not stored. Edit the two lengths, or set them to 0 to put the member back on its
+  line. Its corners, trims, end caps and connectors follow it.
 - Each OK adds one **Rotate** step to the timeline after the Frame Member. A later step for the
-  same member wins over an earlier one. A step whose angle does not evaluate reports its error
+  same member wins over an earlier one, its move included. A step whose angle or move does not evaluate reports its error
   alone, and the member stays as the steps before it left it.
 - Names don't change: the member keeps its body name, and its end caps and other references follow.
 - Members inside components are not supported yet: the command refuses a member in another
@@ -745,17 +759,18 @@ centre of its profile's bounding box, so it stays where it is.
 
 `face` is a pick as the view makes it (a world point on the face, its body and face index);
 `parallel_to` is a `{sketch, curve}` line or an edge or axis pick. Give `angle` or `parallel_to`;
-when both are given, `parallel_to` wins. **Edit Feature** reopens the step with its angle.
+when both are given, `parallel_to` wins. `line_1` and `line_2` take the same picks as `parallel_to`; without them
+`move_across` and `move_up` give the move (default 0). **Edit Feature** reopens the step with its angle and move.
 
 ## Trim/Extend
 
 **Trim/Extend** (WELDMENTS › MODIFY, `frame.trim`) moves the ends of members to what they meet.
-It takes jointed, fitted, coped and split members as well as plain ones, both to trim and as
-targets: the end it moves is rebuilt, and the member's other end keeps its corner cut, fit or cope.
+It accepts straight members, including pieces split at crossings and members with joints, fits
+or copes made by **Frame Member**. You can pick these as members to trim or as targets.
 
-- **Another member** (a butt joint): the end stops flat against that member's side. The side is
-  worked out from the other member's line and profile, not from a face of its body, so the joint
-  follows sketch and parameter edits: widen the frame and the rails between the posts grow with it.
+- **Another member** gives a flat butt joint. Its line and profile determine the side, so the
+  joint follows sketch and parameter edits. Widen the frame and the rails between the posts grow
+  with it. Several members meeting at a corner can shape one end together.
 - **A plane or a planar face**: an origin or construction plane, or a flat face of any body. A
   face that slants across the member cuts its end at that slant. A face is attached as a sketch on
   it is, so the trim follows the face: make the plate under a post thicker and the post stands on
@@ -769,9 +784,8 @@ targets: the end it moves is rebuilt, and the member's other end keeps its corne
 - **A curved face or a body**: the end is run on past it and cut by the face's surface, or
   coped to the body's real shape.
 
-A member trims or extends alike: an end short of its target grows to it. Each member keeps its
-body and its name, and later trims see it as it now is (trim the cross members to rails that were
-themselves trimmed to the posts).
+An end short of its target grows to it. The member keeps its body name. You can butt cross
+members against rails that you have already trimmed to the posts.
 
 ```json
 {"command": "frame.trim", "params": {"members": ["Rail", "Rail (2)", "Rail (3)", "Rail (4)"], "to": ["Post", "Post (2)", "Post (3)", "Post (4)"]}}
@@ -800,20 +814,53 @@ themselves trimmed to the posts).
 - `gap`: the weld gap between each end and its target, a length expression (default 0, at most
   1 m).
 
-A member meets a member target when the line through the middle of its profile passes through the
-target's profile and along the target's length; a plane it crosses. With several targets, each
-moves the end it meets, so one trim can butt every rail of a frame against its posts. It is refused,
-with the reason, when a member meets none of the targets, when two targets would move the same end
-(trim them in separate features), when a chosen side faces away from the member, when a line target
-runs along the member (it gives no end) or is a round edge (only a straight edge is a line), when a
-curved face or body doesn't cut across the member's whole section, and when the
-member's body was changed after it was made (a hole drilled in it, say): a trim rebuilds the member
-from its line and profile, and would lose that change, so trim it before the features that change
-it. A changed member is also refused as a member target, because its sketch line and profile
-may no longer describe its actual side. Use a planar face target to follow the modified body.
-This includes symmetric rotations whose outline stays the same and bodies transferred into
-another component after the member was made. Members of another component
-are not supported yet.
+For a single member target the line through the middle of the trimmed profile must pass
+through the target's profile box within its length. When you select several rails, the
+section can reach a corner or an adjacent parallel rail even if its middle line misses one rail.
+
+- Level rails, including pipes, can share one cut. A picked planar face, plane, named
+  side, straight edge or point sets the furthest the post can extend, allowing for
+  the weld gap. For example, pick the top edge of a drilled rail and a pipe beside
+  it. The post stops at the edge unless it needs to stop sooner to clear the pipe.
+  On a sloping face, side, edge or plane, the cut keeps the slope and moves back
+  only as far as needed to keep the gap. For example, a cut that rises toward
+  a spliced square tube stays in place if it clears both lengths by at least
+  the requested gap.
+- A post on a beam stops on the beam when the legs end below it. A lower joint or a
+  neighbouring ridge that just touches the cut at its crest leaves that cut in place.
+- A diagonal brace can butt against a split rail even where its wall thickness or size
+  changes. The cut must clear both lengths and any other member selected at the joint.
+- At a mitred ridge or valley with flat sides the cut follows the exposed planes. The gap
+  moves each plane along its normal. At a butt or an unmitred ridge one supporting plane
+  can stop the post clear of the other rail. At a joint with rails running in different
+  planes, a square cut can seat the post on the first material its walls reach.
+- At a straight splice between two pipes of the same diameter on one axis, older trims
+  keep their flat tangent cut. Sketches and End Caps stay on the original face. A new
+  trim to both lengths can follow the cylinder when the post crosses the splice at right
+  angles and fits strictly inside the pipe's width. A centred post as wide as the pipe
+  or wider stops flat. A rectangular tube also keeps a flat foot if the splice crosses
+  only its rounded corners.
+- At a mitred pipe corner the lengths change direction. The cut can use a flat butt
+  or two supporting planes. Sloping pipes without a shared seat can require separate trims.
+- For a sketched oval or upright slot with no flat side facing the post, Trim/Extend
+  uses the ordinary profile box. The middle line must meet the chosen length.
+- Picking whole bodies explicitly requests a cope. Two flat-sided frame bodies can supply
+  a pair of cutting planes across the section. You can trim that planar fit again.
+  Separate partial body cuts that would leave material sticking past the rails are refused.
+
+On plain and jointed members, trimming a fitted end again replaces that cut. Trimming the
+opposite end keeps the fit. A warning names targets that no member in the batch used,
+including a rail that lies short of a common flat cut.
+
+A trim is refused when a member meets none of the targets, when the same end needs incompatible
+cuts, when a chosen side faces away, or when a line target runs along the member or is curved.
+A single body or surface must cut across the whole section.
+
+A body changed after its member was made cannot be trimmed or used as a member target.
+This includes drilling, symmetric rotations that leave the outline unchanged, transfers to
+another component and free-form copes to a body or surface made by Trim/Extend. Trim before those
+steps, or pick a planar face to follow the modified target. Members in another component
+are unsupported.
 
 ### The Trim/Extend dialog
 
