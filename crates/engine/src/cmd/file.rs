@@ -6326,13 +6326,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("options").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`options` applies to formats an exporter plugin writes"));
     }
-    let format = match Format::from_name(named.unwrap_or(path)) {
-        // A trailing separator names a folder: `Path::extension` skips it and reads `my.dir/` as `dir`.
-        Err(_) if named.is_none() && (path.ends_with(['/', '\\']) || std::path::Path::new(path).extension().is_none_or(|e| e.is_empty())) => {
-            return Err(bad(cmd, no_extension(path)));
-        }
-        format => format?,
-    };
+    let format = native_format(named, path, cmd)?;
     if format == Format::STEP {
         refuse_step_xml_path(path, cmd)?;
     }
@@ -6472,6 +6466,30 @@ fn no_extension(path: &str) -> String {
     format!(
         "`{path}` has no file extension, so the format is not known: give a file name ending .stl, .obj, .step, .igs, .3mf, .glb, .usd or .3dm, or name the format with `format`"
     )
+}
+
+/// Whether `file.export` knows what to write at `path` when no `format` is named: by its own
+/// writers, or an installed exporter plugin that claims the extension. Writes nothing, so a
+/// caller can ask before it does the work the export would follow.
+///
+/// # Errors
+/// What `file.export` would say of that path.
+pub fn check_export_path(s: &Session, path: &str) -> Result<()> {
+    if Format::from_name(path).is_err() && crate::plugin::exporter_for(s, path, None)?.is_some() {
+        return Ok(());
+    }
+    native_format(None, path, "file.export").map(|_| ())
+}
+
+/// The format of SolidCraft's own writers that `named`, or else `path`'s extension, asks for.
+fn native_format(named: Option<&str>, path: &str, cmd: &str) -> Result<Format> {
+    match Format::from_name(named.unwrap_or(path)) {
+        // A trailing separator names a folder: `Path::extension` skips it and reads `my.dir/` as `dir`.
+        Err(_) if named.is_none() && (path.ends_with(['/', '\\']) || std::path::Path::new(path).extension().is_none_or(|e| e.is_empty())) => {
+            Err(bad(cmd, no_extension(path)))
+        }
+        format => Ok(format?),
+    }
 }
 
 /// `hierarchy` (GLB only, not read for the other formats): true, the default, writes each

@@ -1130,6 +1130,21 @@ fn parse_param_check(cmd: &str, args: &[String]) -> Result<solidcraft_engine::sc
     }
 }
 
+/// Refuse an `--out` name nothing writes before anything is loaded or run, so no other output of
+/// the same run is left behind. A script that may install an exporter plugin, or one read from
+/// stdin, is left to the export itself.
+fn check_out_names(args: &[String], script: Option<&String>) -> Result<(), String> {
+    let may_install = script.is_some_and(|p| p == "-" || std::fs::read_to_string(p).is_ok_and(|text| text.contains("plugin.install")));
+    if may_install {
+        return Ok(());
+    }
+    let session = Session::default();
+    for out in flags(args, "--out") {
+        solidcraft_engine::cmd::check_export_path(&session, out).map_err(|e| format!("run: --out {out}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -1376,6 +1391,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if path.is_none() && base.is_none() {
         return Err(usage());
     }
+    check_out_names(args, path)?;
     let want_results = args.iter().any(|a| a == "--results");
     let allow_errors = args.iter().any(|a| a == "--allow-errors");
     // `--profile` records the profiler's spans (the table goes to stderr, `profiling.rs`); for a

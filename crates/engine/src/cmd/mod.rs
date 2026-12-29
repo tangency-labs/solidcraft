@@ -346,6 +346,7 @@ pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
+pub use file::check_export_path;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 pub use file::{save_all_failure, save_all_skip_reason};

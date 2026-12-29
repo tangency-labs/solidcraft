@@ -389,6 +389,26 @@ fn a_script_named_as_a_design_runs_none_of_its_commands() {
 }
 
 #[test]
+fn an_out_name_that_cannot_be_written_is_refused_before_the_work() {
+    let scratch = Scratch::new("out-refused-early");
+    let design = parametric_design(&scratch);
+    let good = scratch.0.join("part.stl");
+    // The design is read for neither refusal: one that does not exist is not what is reported.
+    let missing = scratch.0.join("missing.sc");
+    let bad = scratch.0.join("part.xyz");
+    let output = cli().arg("run").arg("--in").arg(&design).arg("--out").arg(&good).arg("--out").arg(&bad).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("part.xyz"));
+    assert!(!good.exists(), "the run wrote one output before refusing the other");
+    for (out, said) in [(scratch.0.join("nowhere").join("view.png"), "there is no folder"), (scratch.0.join("view.jpg"), "ending .png")] {
+        let output = cli().env("SOLIDCRAFT_GPU", "cpu").arg("render").arg(&missing).arg("--out").arg(&out).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(said), "{stderr}");
+    }
+}
+
+#[test]
 fn run_flat_and_curved_faces_control_mesh_export_and_reject_invalid_values() {
     // #25950's strip: a 120 x 3 mm rectangle at a radius of 5.88 m revolved through 45 degrees.
     let dir = Scratch::new("run-face-modes");
