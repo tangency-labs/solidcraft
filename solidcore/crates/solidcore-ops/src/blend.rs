@@ -647,6 +647,12 @@ impl Section<'_> {
     const fn chamfer(self) -> bool {
         matches!(self, Section::Chamfer { .. })
     }
+
+    /// Whether a refusal is not tried again with the vertices of smooth touching edges set
+    /// apart ([`pass_or_touches_apart`]): a chamfer, or a curvature round (#42324).
+    const fn skips_touches_apart(self) -> bool {
+        matches!(self, Section::Chamfer { .. } | Section::Curvature(_))
+    }
 }
 
 /// The session's overflow-first switches ([`blend_edges`]): with them it stops, nothing
@@ -1935,10 +1941,10 @@ fn pass_as_asked(
 /// was given with that edge on a vertex of its own there: the chain runs on through the point,
 /// where the one vertex asks for a corner of more edges than any kind builds. A round of one
 /// radius an edge takes the other pieces of its creases with it, each at the radius of the edge it
-/// follows; another section is tried only where the chain has them all, and a chamfer not at all:
-/// none was found that builds this way, and trying made its refusal many times as long. The
-/// second pass is kept only where it builds; otherwise the first refusal stands, and the body as
-/// it left it.
+/// follows; another section is tried only where the chain has them all, and a chamfer or a
+/// curvature round not at all (#42324: the second try never built a curvature round in 41 parts,
+/// and doubled the time to refuse). The second pass is kept only where it builds; otherwise the
+/// first refusal stands, and the body as it left it.
 fn pass_or_touches_apart(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1947,7 +1953,7 @@ fn pass_or_touches_apart(
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     // (the question only decides whether a refusal is tried again: where it cannot be answered
     // the pass runs as without it)
-    if p.section.chamfer() {
+    if p.section.skips_touches_apart() {
         return pass_from_seam(k, b, p, stopped);
     }
     let touched = match touches_smooth_edges(k, b, p.edges, SMOOTH_TOUCH_DEG) {

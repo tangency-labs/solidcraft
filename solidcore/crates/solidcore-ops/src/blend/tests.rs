@@ -1195,3 +1195,29 @@ fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
         Err(Error::ChangedMeanwhile)
     ));
 }
+
+/// #42324: a curvature round is not tried a second time with the vertices of smooth touching
+/// edges set apart, as chamfers are not. The second try is only for rounds.
+#[test]
+fn curvature_rounds_skip_the_touches_apart_second_try() {
+    assert!(Section::Chamfer {
+        sizes: &[],
+        along: &[]
+    }
+    .skips_touches_apart());
+    assert!(Section::Curvature(&[1.0]).skips_touches_apart());
+    for (what, section) in [
+        ("round", Section::Round(&[1.0])),
+        ("chord", Section::Chord(&[1.0])),
+        ("variable", Section::Variable(1.0)),
+        (
+            "conic",
+            Section::Conic {
+                sizes: &[],
+                along: &[],
+            },
+        ),
+    ] {
+        assert!(!section.skips_touches_apart(), "{what}");
+    }
+}
