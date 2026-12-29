@@ -200,7 +200,7 @@ fn an_archive_in_an_archive_is_let_through_wherever_it_ends() {
     for window in [1, 2] {
         let mut cut_off = 0;
         for past in 0..300 {
-            let after = vec![0; window * TAIL as usize - list + past];
+            let after = vec![0; window * TAIL as usize - list - 100 + past];
             let file = package(&[("before", &before), ("inner", &inner), ("after", &after)]);
             assert_eq!(zip::ZipArchive::new(Cursor::new(&file)).unwrap().len(), 3);
             assert_eq!((check_bytes(&file), super::check(&mut Cursor::new(&file))), (Ok(()), Ok(())), "{window} {past}");
