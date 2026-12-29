@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
+use cad_geom::plane_geom::PlaneGeom;
 use cad_geom::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
@@ -1522,6 +1523,30 @@ fn a_surface_sweep_s_edge_profile_lies_on_the_face_its_path_leaves() {
     assert!((top - 540.0).abs() < 1e-6, "{top}");
 }
 
+/// #14313: round a closed path, whose sketch curve has no ends, the profile lies on the face the path
+/// leaves at the edge. The block's upright edge at (40, 0) goes round a circle that runs along x there,
+/// and round one that runs along y: each time a tube of radius 20, 10 high. The edge is picked twice
+/// and is one curve of the sketch.
+#[test]
+fn a_surface_sweep_s_edge_profile_lies_across_a_closed_path() {
+    for (center, across) in [([40, 20], Vec3::X), ([60, 0], Vec3::Y)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+        run(&mut s, "sketch.circle.center", json!({"center": center, "radius": 20, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.sweep", json!({"profile_edges": [[40, 0, 3], [40, 0, 7]], "path_sketch": "Round", "path": ["c"], "body_name": "Tube"}));
+        let area = measure(&s, "Tube").area;
+        assert!((area - 400.0 * std::f64::consts::PI).abs() < 1e-3, "{center:?}: {area}");
+        let made = s.doc.features[s.doc.features.len() - 2].id;
+        let state = s.model.state();
+        let sketch = state.sketch(made).unwrap();
+        let normal = sketch.plane.normal();
+        assert!(normal.dist(across) < 1e-9 || normal.dist(-across) < 1e-9, "{center:?}: {normal:?}");
+        assert_eq!(sketch.sketch.curves.len(), 1, "one curve for two picks on one edge");
+    }
+}
+
 /// #14313: the edge is picked where the body is shown, whichever component is active and whether or
 /// not the part's move is captured: the wall's 60 long foot edge, swept up its 40 high upright one,
 /// gives the wall's own side where the wall stands. So does its foot, swept up the same edge by
@@ -1544,12 +1569,9 @@ fn a_surface_sweep_takes_an_edge_of_a_moved_and_turned_part() {
             if active != "root" {
                 run(&mut s, "component.activate", json!({"component": active}));
             }
+            let turn = solidcraft_kernel::affine::rotation([3.0, 4.0, 5.0], [1.0, 2.0, 3.0], 30f64.to_radians()).unwrap();
             // The wall's corners as shown: its side at its own x = 0 is the one the sheet lies on.
-            let turned = |x: f64, y: f64, z: f64| {
-                let (at, k) = (Vec3::new(x + 34.0, y - 16.0, z), Vec3::new(1.0, 2.0, 3.0) * (1.0 / 14f64.sqrt()));
-                let (sin, cos) = (0.5, 0.75f64.sqrt());
-                at * cos + k.cross(at) * sin + k * (k.dot(at) * (1.0 - cos)) + Vec3::new(3.0, 4.0, 5.0)
-            };
+            let turned = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&turn, Vec3::new(x + 37.0, y - 12.0, z + 5.0));
             let case = format!("{active} active, captured {captured}");
             run(
                 &mut s,

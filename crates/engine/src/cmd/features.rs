@@ -4733,9 +4733,13 @@ pub(crate) fn and_list(names: &[String], most: usize) -> String {
 /// The distance from `q` to edge `index` of `body` on its exact curve, and the point there:
 /// samples, then a golden-section search between the best one's neighbours.
 pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -> Option<(f64, Vec3)> {
+    curve_foot(&body.edge_curve(index)?, q).map(|(d, foot, _)| (d, foot))
+}
+
+/// [`edge_foot`] on an edge's curve `c`, with the parameter of the point.
+pub(super) fn curve_foot(c: &solidcraft_kernel::EdgeCurve, q: Vec3) -> Option<(f64, Vec3, f64)> {
     const SAMPLES: usize = 32;
     const STEPS: usize = 40;
-    let c = body.edge_curve(index)?;
     let [t0, t1] = c.interval();
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
@@ -4753,9 +4757,10 @@ pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -
             lo = a;
         }
     }
-    let foot = c.point((lo + hi) / 2.0)?;
+    let t = (lo + hi) / 2.0;
+    let foot = c.point(t)?;
     let d = foot.dist(q);
-    d.is_finite().then_some((d, foot))
+    d.is_finite().then_some((d, foot, t))
 }
 
 /// What a pick is refused with when `chains` edges are as near to it as each other, `nearest` mm

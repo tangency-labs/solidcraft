@@ -6,8 +6,9 @@ use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{BodyName, ModelBody, PathEntry, Position};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Seg2;
 
-use super::features::{edge_foot, edge_reach};
+use super::features::{curve_foot, edge_foot, edge_reach};
 use crate::params::{bad, str_, vec3};
 use crate::{Result, Session};
 
@@ -41,33 +42,54 @@ fn edge_at(b: &ModelBody, at: Vec3) -> Option<usize> {
     (off <= edge_reach(b.body.size())).then_some(edge)
 }
 
-/// Points along the path, in the world: enough to tell which way it runs.
-fn path_points(st: &solidcraft_doc::ModelState, path_sketch: u64, path: &[PathEntry], body: Option<&BodyName>, edges: &[Position]) -> Vec<Vec3> {
-    if let Some(b) = body.and_then(|name| st.body(name)) {
-        let ends = |at: &Position| {
+/// The place of the path nearest `q` on its exact curves, and the way the path runs there, in the
+/// world.
+fn path_at(st: &solidcraft_doc::ModelState, path: &SweepPath, q: Vec3) -> Option<(Vec3, Vec3)> {
+    let (own_sketch, entries, body, edges) = path;
+    let nearest = |places: &mut dyn Iterator<Item = (Vec3, Vec3)>| places.min_by(|a, b| a.0.dist(q).total_cmp(&b.0.dist(q)));
+    if let Some(b) = body.as_ref().and_then(|name| st.body(name)) {
+        return nearest(&mut edges.iter().filter_map(|at| {
             let curve = b.body.edge_curve(edge_at(b, at.0)?)?;
-            Some(curve.interval().into_iter().filter_map(|t| curve.point(t)).collect::<Vec<_>>())
-        };
-        return edges.iter().filter_map(ends).flatten().collect();
+            let (_, foot, t) = curve_foot(&curve, q)?;
+            Some((foot, curve.tangent(t)?))
+        }));
     }
-    let ends = |sketch: u64, id: &str| {
-        let shown = st.sketch(sketch)?;
-        let (a, b) = shown.sketch.curves.iter().find(|c| c.id == id)?.kind.ends()?;
-        Some([a, b].into_iter().filter_map(|i| shown.sketch.point(i)).map(|q| shown.plane.to_world(q)).collect::<Vec<_>>())
-    };
-    path.iter()
-        .filter_map(|e| match e {
-            PathEntry::OfPathSketch(id) => ends(path_sketch, id),
-            PathEntry::OfSketch { sketch, curve } => ends(sketch.0, curve),
-        })
-        .flatten()
-        .collect()
+    nearest(&mut entries.iter().flat_map(|entry| {
+        let (sketch, id) = match entry {
+            PathEntry::OfPathSketch(id) => (*own_sketch, id),
+            PathEntry::OfSketch { sketch, curve } => (sketch.0, curve),
+        };
+        let Some(shown) = st.sketch(sketch) else { return Vec::new() };
+        let Some(curve) = shown.sketch.curves.iter().position(|c| c.id == *id) else { return Vec::new() };
+        let on_plane = shown.plane.to_local(q);
+        let segs = shown.sketch.segs(curve);
+        let place = |seg: &Seg2| {
+            let t = seg.closest_param(on_plane);
+            (shown.plane.to_world(seg.point_at(t)), shown.plane.dir_to_world(seg.derivative(t)))
+        };
+        segs.iter().map(place).collect()
+    }))
 }
 
-/// How far apart, across `plane`, the points lie: zero when they all lie at one height.
-fn spread(plane: &Plane, points: &[Vec3]) -> f64 {
-    let heights = || points.iter().map(|q| plane.height(*q));
-    (heights().fold(f64::NEG_INFINITY, f64::max) - heights().fold(f64::INFINITY, f64::min)).max(0.0)
+/// The way the path runs where it meets the edge `edge` of `b`, picked at `at`: from the pick, the
+/// nearest place on the path, the nearest on the edge to that, and again until they stay.
+fn way_at_edge(st: &solidcraft_doc::ModelState, path: &SweepPath, b: &ModelBody, edge: usize, at: Vec3) -> Option<Vec3> {
+    let (mut on_edge, mut way) = (at, None);
+    for _ in 0..8 {
+        let (place, runs) = path_at(st, path, on_edge)?;
+        way = Some(runs);
+        let (_, foot) = edge_foot(&b.body, edge, place)?;
+        if foot.dist(on_edge) < 1e-9 {
+            break;
+        }
+        on_edge = foot;
+    }
+    way
+}
+
+/// How squarely a path that runs `way` leaves `plane`: 1 along its normal, 0 along the plane.
+fn squareness(plane: &Plane, way: Option<Vec3>) -> f64 {
+    way.and_then(|way| solidcraft_kernel::direction_cosine(plane.normal().into(), way.into())).map_or(0.0, f64::abs)
 }
 
 /// The path a sweep follows, as `features::sweep_path` reads it.
@@ -93,16 +115,22 @@ pub(super) fn sketch_of_edges(s: &mut Session, edges: &[Vec3], body: Option<&str
     }
     // The faces every picked edge bounds, among the flat ones.
     let mut common: Option<Vec<usize>> = None;
+    // Each edge once, by its first pick: two picks on one would link it into the sketch twice.
+    let mut picked: Vec<(usize, Vec3)> = Vec::with_capacity(edges.len());
     for at in edges {
         let edge = edge_at(on, *at).ok_or_else(|| bad(cmd, format!("no edge of `{body}` at [{}, {}, {}]", at.x, at.y, at.z)))?;
+        if picked.iter().any(|(have, _)| *have == edge) {
+            continue;
+        }
+        picked.push((edge, *at));
         let beside = on.body.topology().edge_faces(edge);
         common = Some(match common {
             None => beside,
             Some(faces) => faces.into_iter().filter(|f| beside.contains(f)).collect(),
         });
     }
-    let along = path_points(&shown, path.0, &path.1, path.2.as_ref(), &path.3);
-    let flat = common.unwrap_or_default().into_iter().filter_map(|f| on.body.planar_face(f).map(|plane| (f, spread(&plane, &along))));
+    let way = picked.first().and_then(|(edge, at)| way_at_edge(&shown, path, on, *edge, *at));
+    let flat = common.unwrap_or_default().into_iter().filter_map(|f| on.body.planar_face(f).map(|plane| (f, squareness(&plane, way))));
     // The first of equals: the order is the body's own.
     let (face, _) = flat.reduce(|best, next| if next.1 > best.1 { next } else { best }).ok_or_else(|| {
         bad(
@@ -116,10 +144,10 @@ pub(super) fn sketch_of_edges(s: &mut Session, edges: &[Vec3], body: Option<&str
     let made = (create.run)(s, &json!({"plane": {"face": [inside.x, inside.y, inside.z], "body": body, "index": face}, "project_edges": false}))?;
     let sketch = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the edges' face"))?;
     s.refresh();
-    let mut curves: Vec<String> = Vec::with_capacity(edges.len());
-    for at in edges {
-        let picked = json!({"sketch": sketch, "edge": {"edge": [at.x, at.y, at.z], "body": body}});
-        let linked = super::sketch_project::project_operands(s, &picked, cmd, &["edge"])?;
+    let mut curves: Vec<String> = Vec::with_capacity(picked.len());
+    for (_, at) in picked {
+        let link = json!({"sketch": sketch, "edge": {"edge": [at.x, at.y, at.z], "body": body}});
+        let linked = super::sketch_project::project_operands(s, &link, cmd, &["edge"])?;
         let curve = linked.get("edge").and_then(Value::as_str).ok_or_else(|| bad(cmd, "an edge could not be projected"))?;
         if !curves.iter().any(|c| c == curve) {
             curves.push(curve.to_string());

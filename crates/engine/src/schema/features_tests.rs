@@ -756,6 +756,14 @@ fn sweep_path_on_a_body_is_accepted_and_unknown_keys_are_not() {
         assert_eq!(issues[0].path, "path_boddy", "{typo}");
         assert_eq!(issues[0].message, "unknown key `path_boddy`; did you mean `path_body`?", "{typo}");
     }
+    // The profile's edges and their body are refused by their own names.
+    for (p, key, says) in [
+        (json!({"profile_edges": [[0, 0, 0]], "profile_body": 5}), "profile_body", "`profile_body` must be a body name"),
+        (json!({"profile_edges": 5}), "profile_edges", "`profile_edges` must list 1 to 1000 points [x, y, z] on a body's edges"),
+    ] {
+        let issues = crate::schema::Contract::check(&surface, &p);
+        assert!(issues.len() == 1 && issues[0].path == key && issues[0].message == says, "{p}: {issues:?}");
+    }
     // `path_body` is a body name, or `null` (which the handler reads as absent).
     for p in [json!({"path_body": null}), json!({"path_body": "Body1", "path_edges": [[0, 0, 0]]})] {
         assert!(crate::schema::Contract::check(&solid, &p).is_empty(), "{p}");
