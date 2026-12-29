@@ -8,6 +8,7 @@ use crate::lineage::{Lineage, Operand};
 use crate::sheet;
 use cad_geom::det::DetMath;
 use cad_geom::extrude::WallSection;
+use cad_geom::panel_drill;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_geom::profile::Region2Geom;
 use cad_values::{Loop2, Seg2};
@@ -59,7 +60,14 @@ fn profiles_named(ss: &SolvedSketch, drawn: &[Region2], placed: &[Region2], off:
     if more > 0 { format!("{said} and {more} more") } else { said }
 }
 
-pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+pub(super) fn eval(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    history: &ReplayHistory<'_>,
+) -> Result<()> {
     match &f.kind {
         FeatureKind::Emboss { sketch, profiles, depth, deboss, targets, target_features, face, offset_x, offset_y, angle } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
@@ -227,12 +235,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 match cad_geom::plane_geom::face_onto_plane(p.0, n, &tp) {
                     Some(FaceOntoPlane::Offset(d)) => {
                         if d.abs() > 1e-9 {
-                            refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], None)?;
+                            refuse_round_left_on_edge(MovedBy { doc, f, history }, &mb, changed.then_some(&b), &[p.0], None)?;
                             b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
                         }
                     }
                     Some(FaceOntoPlane::Turn { origin, axis, angle, translate }) => {
-                        refuse_round_left_on_edge((doc, f), &mb, changed.then_some(&b), &[p.0], Some((translate, origin, axis, angle)))?;
+                        refuse_round_left_on_edge(
+                            MovedBy { doc, f, history },
+                            &mb,
+                            changed.then_some(&b),
+                            &[p.0],
+                            Some((translate, origin, axis, angle)),
+                        )?;
                         b = Traced::step(kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?, &[&b]);
                     }
                     None => return Err(DocError::Invalid("not supported yet: replacing a face that is not planar".into())),
@@ -2249,13 +2263,14 @@ fn convert_to_sheet(
         };
         let as_ruled =
             |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(j, r)| bend_radius(*j).is_some_and(|b| same(*r, b)));
+        let drawn = conversion.drawn_places.as_deref();
         Ok(match conversion.own_thickness {
             None => (sheet, solid),
-            Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
+            Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body, drawn)?,
             Some(own) => {
                 let mut as_modelled = sheet.as_modelled(own, &conversion.modelled_radii);
                 let built = as_modelled.build()?;
-                let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)?;
+                let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body, drawn)?;
                 let mut sheet = sheet;
                 sheet.recesses = read.recesses;
                 sheet.countersinks = read.countersinks;
@@ -2340,7 +2355,7 @@ fn convert_to_sheet(
                     Some(n) => super::unique_body_name(st, n),
                     None => super::unique_body_name(st, &mb.name),
                 };
-                let mut tool = ModelBody::traced_new(name, super::moved_copy(&mb, mb.body.clone(), 1), f.id);
+                let mut tool = ModelBody::traced_new(name, super::moved_copy(&mb, mb.body.clone(), Some(&crate::IDENTITY), 1), f.id);
                 tool.component = mb.component;
                 tool.transferred = mb.transferred;
                 tool.source_name = mb.source_name.clone();
@@ -2983,32 +2998,155 @@ pub(super) struct FlangeSource {
     edges: Vec<FlangeSourceEdge>,
 }
 
-/// One edge of a [`FlangeSource`]: the point of it picked, and the way it runs.
+/// One edge of a [`FlangeSource`]: the point of it picked, the way it runs, and its start and end.
 struct FlangeSourceEdge {
     pick: Vec3,
     way: Vec3,
+    ends: [FlangeSourceEnd; 2],
+}
+
+/// An end of a [`FlangeSourceEdge`]: where it is, the set-back and the extension the flange has
+/// there, and how far in from it the flange ends (its set-back, past any bend at that end).
+#[derive(Clone, Copy)]
+struct FlangeSourceEnd {
+    at: Vec3,
+    setback: f64,
+    extension: f64,
+    inside: f64,
 }
 
 /// Where edge flange `src` found its edges on `before`, the model as it was before it: on the
 /// sheet's own straight edges, wherever an earlier edit has moved them since they were picked.
-pub(super) fn flange_source(doc: &Document, before: &ModelState, src: &Feature) -> Result<FlangeSource> {
-    let FeatureKind::SheetFlange { edges, .. } = &src.kind else {
+pub(super) fn flange_source(doc: &Document, vals: &BTreeMap<String, Value>, before: &ModelState, src: &Feature) -> Result<FlangeSource> {
+    let FeatureKind::SheetFlange { edges, start_setback, end_setback, start_extension, end_extension, .. } = &src.kind else {
         return Err(DocError::Invalid(format!("{} is not an edge flange", src.name)));
     };
     let sheet = feature_sheet(doc, before, src)?
         .and_then(|i| before.surface_sheets.get(i))
         .ok_or_else(|| DocError::Invalid(format!("{} has no sheet to copy a flange on", src.name)))?;
+    let ends = flange_ends(vals, [start_setback, end_setback], [start_extension, end_extension])?;
+    let picked =
+        edges.iter().enumerate().map(|(k, e)| surface_edge_pick(before, sheet, src.edge_names.get(k), e.point.0)).collect::<Result<Vec<_>>>()?;
     let found = edges
         .iter()
-        .enumerate()
-        .map(|(k, e)| {
-            let edge = surface_edge_pick(before, sheet, src.edge_names.get(k), e.point.0)?;
-            let (pick, way) = sheet.free_edge_run(&edge, e.point.0)?;
-            Ok(FlangeSourceEdge { pick, way })
+        .zip(&picked)
+        .map(|(e, edge)| {
+            let (pick, way) = sheet.free_edge_run(edge, e.point.0)?;
+            let own = ends.at(edge, &picked);
+            let [start, end] = sheet.free_edge_ends(edge)?;
+            let end_of =
+                |(at, bent_back): (Vec3, f64), setback: f64, extension: f64| FlangeSourceEnd { at, setback, extension, inside: setback + bent_back };
+            Ok(FlangeSourceEdge { pick, way, ends: [end_of(start, own.setback.0, own.extension.0), end_of(end, own.setback.1, own.extension.1)] })
         })
         .collect::<Result<_>>()?;
     let component = before.body(&sheet.body).map_or(src.component, |b| doc.model_body_component(b));
     Ok(FlangeSource { body: sheet.body.clone(), component, edges: found })
+}
+
+/// An edge flange's set-backs and extensions, each its start's and its end's.
+fn flange_ends(
+    vals: &BTreeMap<String, Value>,
+    setbacks: [&Option<crate::Expr>; 2],
+    extensions: [&Option<crate::Expr>; 2],
+) -> Result<crate::sheet_surface_features::FlangeEnds> {
+    let length = |e: &Option<crate::Expr>| match e {
+        Some(e) => val(vals, e, Kind::Length),
+        None => Ok(0.0),
+    };
+    let [start, end] = setbacks;
+    let [start_on, end_on] = extensions;
+    Ok(crate::sheet_surface_features::FlangeEnds { setback: (length(start)?, length(end)?), extension: (length(start_on)?, length(end_on)?) })
+}
+
+/// The set-back of a flange that ends square at the very end of its edge: more than none, which
+/// would let its side follow the outline beside the edge.
+const AT_EDGE_END: f64 = f64::MIN_POSITIVE;
+
+/// Two ends of a flange this close, in mm, are one: a copy placed by a turn or a mirror is off by
+/// its rounding.
+const SAME_END: f64 = 1e-7;
+
+/// How the copy of flange `src` that `m` makes ends on `edges`, its edges on the sheet of body
+/// `name`, those that `turned` running the other way than the copied ones: each end where the copy
+/// of the flange has it, however much shorter or longer than the copied edge the edge there is
+/// (#43327). A flange without a set-back runs to the end of its edge. The segments of `edges` are
+/// moved along with their flange. Where the edge doesn't reach a flange's end, the copy stops at
+/// the edge's end; that, and an edge that ends elsewhere than the copied one, is said in `warning`.
+#[allow(clippy::too_many_arguments)]
+fn copied_ends(
+    st: &ModelState,
+    name: &str,
+    src: &Feature,
+    source: &FlangeSource,
+    m: &crate::Mat,
+    turned: &[bool],
+    edges: &mut [crate::FlangeEdge],
+    warning: &mut Option<String>,
+) -> Result<Vec<crate::sheet_surface_features::FlangeEnds>> {
+    use solidcraft_kernel::affine::distance_along;
+    let mut sheet = st.surface_sheets.iter().find(|s| s.body == name).cloned().ok_or_else(|| DocError::reselect(name))?;
+    // The edges are read as the flange itself reads them (see `sheet_eval`).
+    for edge in edges.iter() {
+        sheet.take_cuts_into_panel_at(edge.point.0);
+    }
+    let mut out = Vec::with_capacity(edges.len());
+    for ((edge, from), turned) in edges.iter_mut().zip(&source.edges).zip(turned) {
+        let free = surface_edge_pick(st, &sheet, None, edge.point.0)?;
+        let [(start, start_back), (end, end_back)] = sheet.free_edge_ends(&free)?;
+        let length = start.dist(end);
+        let along = |p: Vec3| distance_along(start.into(), (end - start).into(), apply_point(m, p).into()) / length;
+        let [a, b] = from.ends;
+        let (first, last) = if *turned { (b, a) } else { (a, b) };
+        // How far inside the edge's start and its end the copied edge has its own.
+        let (before, after) = (along(first.at), length - along(last.at));
+        let [(s0, e0), (s1, e1)] = [(first, before, start_back, start), (last, after, end_back, end)].map(|(had, gap, bent_back, at)| {
+            let setback = gap + had.inside - bent_back;
+            let (setback, off) = if had.setback <= 0.0 {
+                // A corner closed against a bend is the bend's, not the edge's end.
+                (0.0, if bent_back > 0.0 || had.inside > 0.0 { 0.0 } else { gap })
+            } else if (setback - had.setback).abs() <= SAME_END {
+                (had.setback, 0.0)
+            } else if setback <= SAME_END {
+                (AT_EDGE_END, setback)
+            } else {
+                (setback, 0.0)
+            };
+            if off.abs() > SAME_END {
+                let beside = if off < 0.0 { "short of" } else { "past" };
+                let at = format!("({:.3}, {:.3}, {:.3}), {:.3} mm {beside}", at.x, at.y, at.z, off.abs());
+                // Without a set-back the flange follows a rounded corner on past the straight edge.
+                let note = if had.setback > 0.0 {
+                    format!("a copy of {} stops at the end of its edge at {at} where the flange it copies ends", src.name)
+                } else {
+                    format!("the edge a copy of {} is on ends at {at} the end of the copied edge", src.name)
+                };
+                append_warning(warning, note);
+            }
+            (setback, had.extension)
+        });
+        out.push(crate::sheet_surface_features::FlangeEnds { setback: (s0, s1), extension: (e0, e1) });
+        let copied = a.at.dist(b.at);
+        if before.abs() <= SAME_END && after.abs() <= SAME_END {
+            continue;
+        }
+        let junctions = edge.segments.len().saturating_sub(1);
+        for (j, segment) in edge.segments.iter_mut().enumerate() {
+            let place = |at: f64| (before + at * copied) / length;
+            if j > 0 {
+                segment.from = place(segment.from);
+            }
+            if j < junctions {
+                segment.to = place(segment.to);
+                if !(segment.to > 0.0 && segment.to < 1.0) {
+                    return Err(DocError::Invalid(format!(
+                        "a segment of {} ends past the end of the edge its copy is on: that edge is too short for the segments",
+                        src.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Where a copy of an edge flange lands: the sheet's body, the component it is in, the motion of
@@ -3032,8 +3170,8 @@ struct CopiedCorner {
 
 /// Build edge flange `src` again on the copy of its edges `transform` (in component `own`'s
 /// coordinates) makes, for the Pattern or Mirror `f` (#31935). The copy keeps the flange's height,
-/// angle, radius, position, reliefs, setbacks and segments; its profile sketch is read where the
-/// copy puts it, and each corner choice goes to the corner the copy makes at the same end.
+/// angle, radius, position and reliefs, and ends where the copy puts it, as its segments do (see
+/// [`copied_ends`]); its profile sketch is read where the copy puts it, and each corner choice goes to the corner the copy makes at the same end.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay_sheet_flange(
     doc: &Document,
@@ -3053,21 +3191,7 @@ pub(super) fn replay_sheet_flange(
     copy.edge_names.clear();
     let to_own = relative_transform(doc, source.component, own).unwrap_or(crate::IDENTITY);
     let moved = crate::mat_mul(transform, &to_own);
-    let FeatureKind::SheetFlange {
-        edges,
-        height,
-        angle,
-        flip,
-        body,
-        profile,
-        corners,
-        start_setback,
-        end_setback,
-        start_extension,
-        end_extension,
-        ..
-    } = &mut copy.kind
-    else {
+    let FeatureKind::SheetFlange { edges, height, angle, flip, body, profile, corners, .. } = &mut copy.kind else {
         return Ok(());
     };
     // The sheet with a free edge at every copied pick, the source's own first; and whether each
@@ -3131,15 +3255,11 @@ pub(super) fn replay_sheet_flange(
             }
         }
     }
-    if turned.iter().any(|t| *t) && (start_setback != end_setback || start_extension != end_extension) {
-        if !turned.iter().all(|t| *t) {
-            return Err(DocError::Invalid(
-                "the copied edges start at different ends: make the flange's start and end setbacks and extensions equal".into(),
-            ));
-        }
-        std::mem::swap(start_setback, end_setback);
-        std::mem::swap(start_extension, end_extension);
-    }
+    // A flange from a profile sketch ends where its profile does.
+    let ends = match profile {
+        Some(_) => None,
+        None => Some(copied_ends(st, &name, src, source, &m, &turned, edges, warning)?),
+    };
     *body = Some(crate::BodyName(name.clone()));
     // The profile sketch as the copy has it, for this build only: the design's stays where it is.
     let sketches = st.sketches.clone();
@@ -3150,7 +3270,7 @@ pub(super) fn replay_sheet_flange(
     }
     copy.component = target;
     let had = st.surface_sheets.iter().find(|s| s.body == name).map_or(0, |s| s.sheet.joints.len());
-    let built = sheet_eval(doc, vals, &copy, st, warning);
+    let built = sheet_eval_ending(doc, vals, &copy, ends.as_deref(), st, warning);
     st.sketches = sketches;
     built?;
     if copied_corners.is_empty() {
@@ -3616,6 +3736,19 @@ pub(super) fn sheet_eval(
     st: &mut ModelState,
     warning: &mut Option<String>,
 ) -> Result<()> {
+    sheet_eval_ending(doc, vals, f, None, st, warning)
+}
+
+/// [`sheet_eval`], an edge flange's ends as `copied` gives them for each of its edges, in place of
+/// its own set-backs and extensions.
+fn sheet_eval_ending(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    copied: Option<&[crate::sheet_surface_features::FlangeEnds]>,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+) -> Result<()> {
     use crate::sheet;
     match &f.kind {
         FeatureKind::SheetBase { sketch, profiles, rule, flip } => {
@@ -3807,16 +3940,7 @@ pub(super) fn sheet_eval(
                 Some(e) => val(vals, e, Kind::Length)?,
                 None => 0.0,
             };
-            let length = |e: &Option<crate::Expr>| -> Result<f64> {
-                match e {
-                    Some(e) => val(vals, e, Kind::Length),
-                    None => Ok(0.0),
-                }
-            };
-            let ends = crate::sheet_surface_features::FlangeEnds {
-                setback: (length(start_setback)?, length(end_setback)?),
-                extension: (length(start_extension)?, length(end_extension)?),
-            };
+            let ends = flange_ends(vals, [start_setback, end_setback], [start_extension, end_extension])?;
             // Each edge's own height and angle, else the feature's, and the stretches it bends in:
             // the whole edge, or each run of its segments (see `segment_runs`). Every segment is
             // checked before any edge is looked for, so a refusal names the segment written.
@@ -3927,24 +4051,11 @@ pub(super) fn sheet_eval(
             // The feature's own values are checked before any end drops them: a value no end uses
             // now stays on the feature, for an edge a later edit frees.
             ends.check()?;
-            // At a corner where its edge meets another edge of the feature, a flange neither stops
-            // short nor runs on: the feature closes that corner as it would without them. The
-            // start of an edge is its `b`, its end its `a` (see `SurfaceSheet::flanges_on`).
-            let meets = |k: usize, p, panel: usize| {
-                picks.iter().enumerate().any(|(j, (o, _))| j != k && o.panel == panel && (o.a.dist(p) <= 1e-9 || o.b.dist(p) <= 1e-9))
+            let picked: Vec<crate::sheet_surface_features::FreeEdge> = picks.iter().map(|(edge, _)| *edge).collect();
+            let own_ends: Vec<crate::sheet_surface_features::FlangeEnds> = match copied {
+                Some(copied) => place.iter().map(|&k| copied.get(k).copied().unwrap_or(ends)).collect(),
+                None => picked.iter().map(|edge| ends.at(edge, &picked)).collect(),
             };
-            let own_ends: Vec<crate::sheet_surface_features::FlangeEnds> = picks
-                .iter()
-                .enumerate()
-                .map(|(k, (e, _))| {
-                    let (start, end) = (!meets(k, e.b, e.panel), !meets(k, e.a, e.panel));
-                    let keep = |on: bool, v: f64| if on { v } else { 0.0 };
-                    crate::sheet_surface_features::FlangeEnds {
-                        setback: (keep(start, ends.setback.0), keep(end, ends.setback.1)),
-                        extension: (keep(start, ends.extension.0), keep(end, ends.extension.1)),
-                    }
-                })
-                .collect();
             // Where two of the edges meet at an inside corner (a hole's, or one the outline turns
             // in at), their flanges laid flat would run into each other: a slit along the corner's
             // bisector parts them first, deeper than any of their bends' tangent lines lie inside
@@ -3992,7 +4103,6 @@ pub(super) fn sheet_eval(
                     })
                 })
                 .fold(0.0, f64::max);
-            let picked: Vec<crate::sheet_surface_features::FreeEdge> = picks.iter().map(|(edge, _)| *edge).collect();
             let slit = sk.slit_inside_corners(&picked, depth, spread)?;
             // A profile's flange: its panel, and where its profile lies in the panel's chart.
             let mut profile_panel = None;
@@ -4121,6 +4231,10 @@ pub(super) fn sheet_eval(
                     corner.apply(sk, |source| sources.bend_joint_for_edge_name(source, &built), |expr| val(vals, expr, Kind::Length))?;
                 }
                 sk.parts = prev;
+            }
+            // Last, on the flanges as they stand: what they reach past the panels beside them.
+            for note in sk.clear_of_walls(&made)? {
+                append_warning(warning, note);
             }
             front.warn_hem_overruns(warning);
             build_picked(front, st, twice, warning)?;
@@ -4924,7 +5038,8 @@ fn stops_inside(sk: &crate::SurfaceSheet, reach: &[Option<Aabb3>], plane: &Plane
 /// What the drills of hole feature `f` take from the sheets made from surfaces they reach, of the
 /// bodies the hole cuts (see [`takes_part`]) (#6748): a drill square across a flat panel, through
 /// its thickness and clear inside its material, is a round hole in its outline; one along a flat
-/// panel, inside its thickness, a bore of it (see [`crate::sheet::SheetBore`]). Each drill must
+/// panel, inside its thickness, a bore of it (see [`crate::sheet::SheetBore`]), which takes of the
+/// panel all that the drill's whole width does, at a slanted rim too (#41520). Each drill must
 /// meet one panel so and nothing else of the sheet. The sheets' bodies drilled; none, and nothing
 /// changed, for any other hole, which the generic path takes.
 pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super::HoleTool]) -> Result<Vec<String>> {
@@ -4936,7 +5051,10 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
         // A drill meets a panel by what the tool holds whole, and reaches all its cylinder may.
         let Some(PrimitivePrism::Cylinder { base, axis, radius, height, reach, part }) = tool.prism else { return Ok(Vec::new()) };
         let role = tool.point_role.as_ref().map(|point| format!("{point}:{part}"));
-        drills.push((base, axis, radius, height, drill_box(base, axis, radius, reach), role));
+        // Where the tool holds its cylinder whole only up to `height`, material having been left out
+        // of it past there.
+        let left_out = reach > height + 1e-7;
+        drills.push((base, axis, radius, height, drill_box(base, axis, radius, reach), role, left_out));
     }
     let mut plans: Vec<(usize, crate::SurfaceSheet)> = Vec::new();
     for (i, sk) in st.surface_sheets.iter().enumerate() {
@@ -4955,7 +5073,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
         let t = sk.thickness;
         let tol = 1e-7;
         let mut out = sk.clone();
-        for &(base, axis, radius, height, reach, ref role) in reaching {
+        for &(base, axis, radius, height, reach, ref role, left_out) in reaching {
             let mut found: Option<(usize, bool, Vec3, Vec3, (f64, f64), (f64, f64))> = None;
             for (p, frame, own) in &panels {
                 let inv = frame.inverse();
@@ -4978,23 +5096,37 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                     }
                     through
                 } else if a.z.abs() <= 1e-9 {
-                    // Along the panel: its line through the panel's material, inside its thickness.
+                    // Along the panel: through the panel's material, inside its thickness.
                     // A drill clear of the panel's slab meets nothing of it: one square across
                     // the base, beside a flange standing on it, runs along the flange's plane.
                     let (b2, a2) = (Vec2::new(b.x, b.y), Vec2::new(a.x, a.y));
                     let clear = b.z - radius > t + tol || b.z + radius < -tol;
                     let material = crate::sheet_surface_convert::extent_across(own, (b2, a2));
-                    let inside = material.map(|(s0, s1)| (s0.max(span.0), s1.min(span.1)));
-                    let through = !clear && inside.is_some_and(|(u0, u1)| u0 < u1);
-                    if let (Some(inside), Some((s0, s1))) = (inside.filter(|_| through), material) {
-                        let hair = t * 1e-2;
-                        past = (if inside.0 <= s0 + tol { hair } else { 0.0 }, if inside.1 >= s1 - tol { hair } else { 0.0 });
-                        span = inside;
-                    }
-                    if through && !(b.z - radius > tol && b.z + radius < t - tol) {
+                    let within = b.z - radius > tol && b.z + radius < t - tol;
+                    // The rims its whole width meets, not only those its axis crosses: at a slanted
+                    // one a side of the drill leaves the material later than its axis (#41520), and a
+                    // drill whose axis runs beside the panel may still cut into it. One that opens
+                    // through a face of the panel goes the general way, as its axis alone tells.
+                    let hair = t * 1e-2;
+                    let band = if within && !clear {
+                        let outline = own.loops().flat_map(|l| &l.segs);
+                        panel_drill::stretches_in_band(outline, b2, a2, radius - panel_drill::SIDE_SLACK, hair * 0.25)
+                    } else {
+                        Vec::new()
+                    };
+                    let bore = if clear { None } else { panel_drill::bore_along(span, material, &band, hair) };
+                    if bore.is_some() && !within {
                         return Ok(Vec::new());
                     }
-                    through
+                    // Past the material left out of the tool, the tool takes what is left of the
+                    // slanted rim it comes out of, which no one cylinder says.
+                    if bore.is_some() && left_out && panel_drill::rim_passes(height, material.map(|(_, s1)| s1), &band) {
+                        return Ok(Vec::new());
+                    }
+                    if let Some(bore) = &bore {
+                        (span, past) = (bore.at, bore.past);
+                    }
+                    bore.is_some()
                 } else {
                     false
                 };
@@ -5074,7 +5206,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                 panel.region.holes.push(circle.outer.ccw().reversed());
                 out.remember_panel_origins(p, origins);
             } else {
-                // Through the panel's material only, a hair past it where it runs out of it.
+                // Through the panel's material only, a hair past it where its whole width is out of it.
                 let source = role.as_ref().map(|role| crate::sheet::BoreSource { feature: f.id, role: role.clone() });
                 out.bores.push(crate::sheet::SheetBore { panel: p, base: b + a * (u0 - p0), axis: a, radius, height: u1 - u0 + p0 + p1, source });
             }
@@ -6127,6 +6259,7 @@ mod tests {
             profiles: Vec::new(),
             profiles_3d: Vec::new(),
             ends: Default::default(),
+            guessed_side_names: false,
         };
         let body = kernel::cylinder(Vec3::new(-2.0, 0.0, -10.0), Vec3::new(1.0, 0.0, 0.0), 5.0, 4.0).unwrap();
         let mut st = ModelState::default();

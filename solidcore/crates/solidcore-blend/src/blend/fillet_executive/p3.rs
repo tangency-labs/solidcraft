@@ -985,6 +985,9 @@ pub struct OpenEnd<O> {
     /// the surface that cuts it off there; without one it never comes to this end. `None` where
     /// that is not known.
     pub comes_to_cut: Option<bool>,
+    /// Not the fork's (tangency-labs/solidcraft#42145): the face that looks back at the end and
+    /// cuts the fillet off in place of `end_face`, where one does.
+    pub ceiling: Option<crate::topology::FaceId>,
 }
 
 /// Error-only corner metadata, requested only after a corner operation fails.
