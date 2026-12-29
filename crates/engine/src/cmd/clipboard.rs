@@ -196,6 +196,18 @@ fn names_on_copied_bodies(s: &Session, copied: &[solidcraft_doc::Feature]) -> BT
     copied.iter().filter(|f| !names(f).is_empty()).map(|f| (f.id, on_copies(f))).collect()
 }
 
+/// Whether the face names of the features `copies` maps to their copies sort as those of the copies do.
+/// Names are compared as text, where `F10:` comes before `F8:`: an order by the least face name
+/// (`Feature::least_face_piece_order`) is the original's only then.
+fn sort_alike(copies: &BTreeMap<u64, u64>) -> bool {
+    // An id ends a name's part with either.
+    [':', '.'].iter().all(|end| {
+        let mut pairs: Vec<(String, String)> = copies.iter().map(|(from, to)| (format!("F{from}{end}"), format!("F{to}{end}"))).collect();
+        pairs.sort();
+        pairs.is_sorted_by(|a, b| a.1 < b.1)
+    })
+}
+
 /// What [`Session::clipboard_ups`] keeps of `f`, a Surface Chamfer, in `s`, where what it is made on
 /// is built.
 fn up_frame(s: &Session, f: &solidcraft_doc::Feature) -> Option<MadeIn> {
@@ -899,7 +911,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // counted them, and the copy's features name them by those numbers.
             nf.kernel_piece_order = f.kernel_piece_order;
             nf.shell_piece_order = f.shell_piece_order && !anew;
-            nf.least_face_piece_order = f.least_face_piece_order && !anew;
+            nf.least_face_piece_order = f.least_face_piece_order && !anew && sort_alike(&sketches);
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -2218,6 +2230,43 @@ mod tests {
                     let got = bodies_past(&mut s, from);
                     assert!(alike(&got, &want), "{name} by shell {by_shell}, from {from}: {got:?}, not {want:?}");
                 }
+            }
+        }
+    }
+
+    /// The same bar with six features in front of it is `F8` and its cut `F10`, which sorts first as
+    /// text, where on the copy (`F13`, `F15`) the bar does. By the least face name the copy would then
+    /// order the pieces another way than the original: it orders them as in a design made now, which
+    /// here is the original's order.
+    #[test]
+    fn a_copy_whose_numbers_sort_another_way_keeps_the_pieces_of_the_original() {
+        let mut bar = Session::default();
+        for i in 0..6 {
+            run(&mut bar, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [300 + 10 * i, 0, 0], "body_name": format!("Peg{i}")}));
+        }
+        run(&mut bar, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+        run(&mut bar, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 10]}));
+        run(&mut bar, "sketch.finish", json!({}));
+        run(&mut bar, "solid.extrude", json!({"sketch": "Section", "profiles": "all", "distance": 10, "body_name": "Bar", "name": "Long"}));
+        run(&mut bar, "sketch.create", json!({"plane": "XY", "name": "Slots"}));
+        for [from, to] in [[20, 25], [60, 70]] {
+            run(&mut bar, "sketch.rectangle.two_point", json!({"p0": [from, -5], "p1": [to, 15]}));
+        }
+        run(&mut bar, "sketch.finish", json!({}));
+        run(&mut bar, "solid.extrude", json!({"sketch": "Slots", "profiles": "all", "distance": 10, "operation": "cut", "name": "Cut"}));
+        assert_eq!(["Long", "Cut"].map(|n| bar.doc.find_feature(n).unwrap().id), [8, 10]);
+        for name in ["Bar", "Bar (1)", "Bar (2)"] {
+            let mut s = as_older(&bar, false);
+            let middle = measures(&mut s, name)["center_of_mass"][0].as_f64().unwrap_or(f64::NAN);
+            run(&mut s, "solid.move", json!({"bodies": [name], "translate": [0, 0, 50], "name": "Up"}));
+            run(&mut s, "timeline.copy", json!({"features": ["Section", "Long", "Slots", "Cut", "Up"]}));
+            let r = run(&mut s, "timeline.paste", json!({"translate": [0, 200, 0]}));
+            assert_eq!(r["errors"], json!([]), "{r}");
+            let up = |x: f64| if (x - middle).abs() < 1.0 { 55.0 } else { 5.0 };
+            let want = [[2000.0, 10.0, 5.0, up(10.0)], [3000.0, 85.0, 5.0, up(85.0)], [3500.0, 42.5, 5.0, up(42.5)]];
+            for from in [0.0, 200.0] {
+                let got: Vec<_> = bodies_past(&mut s, from).into_iter().filter(|b| b[1] < 200.0).collect();
+                assert!(alike(&got, &want), "{name}, from {from}: {got:?}, not {want:?}");
             }
         }
     }
