@@ -122,7 +122,7 @@ impl LoopGaps {
         [own, raised]: [f64; 2],
     ) -> bool {
         let covered = |tol, vertex_tolerance| self.covered(to_vertex, tol, vertex_tolerance);
-        gap > before && (gap <= after || (!covered(before, own) && covered(after, raised)))
+        gap > before && !covered(before, own) && (gap <= after || covered(after, raised))
     }
 }
 
@@ -6905,6 +6905,11 @@ mod tests {
         assert!(!hidden(past, 2.04e-4, [0.0, 2.04e-4], 1e-5), "bridged");
         assert!(!hidden(past, 2.04e-4, [1.02e-4; 2], 2e-4), "covered before");
         assert!(!hidden(past, 4.1e-4, [2.05e-4; 2], 1e-5), "past the vertex");
+        // (a gap within the raised tolerance that the vertex covered before was not seen before either,
+        // #35649 review)
+        let ten = LoopGaps::PastTenTolerances;
+        assert!(!hidden(ten, 2e-4, [1e-4; 2], 2e-4), "covered before");
+        assert!(hidden(ten, 2e-4, [1e-4; 2], 1e-5), "seen before");
         let bridged = LoopGaps::BridgedPastTenTolerances;
         assert!(!hidden(bridged, 2.04e-4, [1.02e-4; 2], 1e-5));
     }

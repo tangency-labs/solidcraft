@@ -6580,8 +6580,9 @@ fn shell_trying_splits(
 ///
 /// # Errors
 ///
-/// `retry` itself where it is no answer about the body: a cancellation, or a call that is not
-/// ported or asks its caller to prepare geometry ([`SolidError::is_port_failure`]).
+/// The answer of the shell, which no later try may hide (#35649 review): `retry` itself where it is
+/// a cancellation, or a call that is not ported or asks its caller to prepare geometry
+/// ([`SolidError::is_port_failure`]); the refusal with the fault where it is a defect.
 fn refused_beside_retry(refused: SolidError, retry: SolidError) -> Result<SolidError> {
     // (a fault that the tries with the seams turned clear met stands beside the retry's own refusal,
     // where no class of that one tells it: #39522 review)
@@ -6596,7 +6597,7 @@ fn refused_beside_retry(refused: SolidError, retry: SolidError) -> Result<SolidE
     if !retry.is_defect() {
         return Ok(refused);
     }
-    Ok(match refused {
+    Err(match refused {
         SolidError::Failed(_) => refused.with_retry("with its closing strips split", retry),
         _ => retry,
     })
@@ -11841,8 +11842,11 @@ mod tests {
             refusal: crate::surface::extend::ExtendRefusal::PastApex,
             distance: None,
         };
-        assert_eq!(refused_beside_retry(bare, fault.clone()), Ok(fault.clone()));
-        let left = refused_beside_retry(refused(), fault).unwrap();
+        assert_eq!(
+            refused_beside_retry(bare, fault.clone()),
+            Err(fault.clone())
+        );
+        let left = refused_beside_retry(refused(), fault).unwrap_err();
         let (left, first) = (left.to_string(), refused().to_string());
         assert!(left.starts_with(&first) && left.contains(why), "{left}");
         let retry = failure(OffsetFailure::ShellTangentCurveUncertified);
@@ -11870,16 +11874,15 @@ mod tests {
             assert_eq!(last_refusal(met, later()), Some(fault.clone()));
             let beside = later().with_retry("with the seams turned clear", fault.clone());
             assert!(!is_fault(&beside), "the refusal's own class hides it");
-            match refused_beside_retry(refused(), beside) {
-                Err(e) => assert_eq!((e, &fault), (unported.clone(), &unported)),
-                Ok(left) => {
-                    assert_eq!(fault, defect);
-                    let left = left.to_string();
-                    assert!(
-                        left.starts_with(&refused().to_string()) && left.contains(why),
-                        "{left}"
-                    );
-                }
+            let left = refused_beside_retry(refused(), beside).unwrap_err();
+            if fault == unported {
+                assert_eq!(left, unported);
+            } else {
+                let left = left.to_string();
+                assert!(
+                    left.starts_with(&refused().to_string()) && left.contains(why),
+                    "{left}"
+                );
             }
         }
     }
