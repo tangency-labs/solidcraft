@@ -1318,8 +1318,8 @@ fn a_shell_grown_outward_keeps_the_wall_across_a_gap() {
 ///
 /// By hand, in the plan, with the wall `o` outside the surface: the hollow's straight sides run on to
 /// the outer arc of radius `r + o`, so the opening takes the half disc of that radius within `|y| < r`,
-/// less the hollow's own half disc. To both sides the hollow is smaller than the rounded end, so a wall
-/// would close it: refused, with the reason, and the design stays as it was.
+/// less the hollow's own half disc. To both sides the hollow is `i` smaller than the part, `|y| < r - i`,
+/// and the pick lies beside its rounded end: it opens there all the same (#42154).
 #[test]
 fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
     use std::f64::consts::PI;
@@ -1338,13 +1338,6 @@ fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
                     faces.push(json!([l / 2.0, 0, h]));
                 }
                 let shell = json!({"faces": faces, "thickness": t, "direction": direction});
-                if i > 0.0 {
-                    let before = s.doc.to_json();
-                    let error = s.execute("solid.shell", &shell).unwrap_err().to_string();
-                    assert!(error.contains("a wall would close the opening"), "{size} mm {direction}: {error}");
-                    assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
-                    continue;
-                }
                 run(&mut s, "solid.shell", shell);
                 sound(&s);
                 // the plan of the body with its walls `d` outside it (inside where negative)
