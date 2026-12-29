@@ -215,7 +215,7 @@ fn refusal(e: StripError) -> KernelError {
                     "ruled surface: the strip would run into itself at ({:.3}, {:.3}, {:.3}): use a shorter distance or another direction",
                     p.x, p.y, p.z
                 ),
-                crate::FailureLocation { point: Some(p), ..Default::default() },
+                crate::failure::location::Site::point(p),
             );
             KernelError::Invalid(words).at(site)
         }
