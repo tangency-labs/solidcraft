@@ -7328,7 +7328,7 @@ fn free_offset_arc_end_meets_a_circle() {
 #[test]
 fn an_offset_end_level_with_its_wall_goes_where_it_is_dragged() {
     // The wall leans 100 degrees from the floor and is 60 mm long.
-    let (sin, cos) = 100f64.to_radians().sin_cos();
+    let (sin, cos) = 100f64.to_radians().det_sin_cos();
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[50, 0], [0, 0], [60.0 * cos, 60.0 * sin]]}));
     run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": 10, "side": [30, 30]}));
@@ -7364,7 +7364,7 @@ fn an_offset_end_level_with_its_wall_goes_where_it_is_dragged() {
 #[test]
 fn a_wall_put_on_the_level_line_of_its_offsets_end_moves_with_it() {
     for degrees in [70f64, 110.0] {
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
         let mut s = new_sketch();
         run(&mut s, "sketch.line", json!({"points": [[50, 0], [0, 0], [50.0 * cos, 50.0 * sin]]}));
         run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": 6, "side": [30, 20]}));
