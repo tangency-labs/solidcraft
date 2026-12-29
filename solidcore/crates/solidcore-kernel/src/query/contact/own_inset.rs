@@ -294,7 +294,9 @@ pub(super) fn keeps_off(
     let mut work = vec![Rc::clone(all)];
     while let Some(part) = work.pop() {
         k.check_cancelled(super::clearance::OP)?;
-        if !meets(part.uv, rect) {
+        // (by the parameters its points stand for: a cut lies beside the middle its rectangle ends at,
+        // and a rectangle that starts there has points of both halves, #35649 review)
+        if !meets(part.around(), rect) {
             continue;
         }
         let along_u = if let [leaf] = part.leaves.as_slice() {
@@ -465,7 +467,7 @@ pub(super) fn apart_at_most(
         let mut work = vec![Rc::clone(all)];
         while let Some(part) = work.pop() {
             k.check_cancelled("query::contact::apart_at_most")?;
-            if !meets(part.uv, leaf.piece.uv) {
+            if !meets(part.around(), leaf.piece.around()) {
                 continue;
             }
             if let [other] = part.leaves.as_slice() {

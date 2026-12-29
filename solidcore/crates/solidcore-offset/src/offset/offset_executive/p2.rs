@@ -6535,8 +6535,8 @@ fn shell_trying_splits(
             Err(e) if !e.is_cancelled() => e,
             r => return r,
         };
-    // a fault of the kernel is the answer, also one that stands beside the refusal: no shell made
-    // another way may hide it (#35649, #39522 review)
+    // (a defect that one try met leaves the others to build the shell; it is the answer where none
+    // does, [`ends_the_tries`])
     if options.offset.distance >= 0.0 || ends_the_tries(&refused) {
         return Err(refused);
     }
@@ -6581,9 +6581,8 @@ fn shell_trying_splits(
 ///
 /// # Errors
 ///
-/// The answer of the shell, which no later try may hide (#35649 review): `retry` itself where it is
-/// a cancellation, or a call that is not ported or asks its caller to prepare geometry
-/// ([`SolidError::is_port_failure`]); the refusal with the fault where it is a defect.
+/// `retry` itself where it ends the tries ([`ends_the_tries`]): a cancellation, or a call that is not
+/// ported or asks its caller to prepare geometry.
 fn refused_beside_retry(refused: SolidError, retry: SolidError) -> Result<SolidError> {
     // (a fault that the tries with the seams turned clear met stands beside the retry's own refusal,
     // where no class of that one tells it: #39522 review)
@@ -6592,13 +6591,13 @@ fn refused_beside_retry(refused: SolidError, retry: SolidError) -> Result<SolidE
         Some((_, fault)) if !is_fault(&retry) && is_fault(fault) => fault.clone(),
         _ => retry,
     };
-    if retry.is_cancelled() || retry.is_port_failure() {
+    if ends_the_tries(&retry) {
         return Err(retry);
     }
     if !retry.is_defect() {
         return Ok(refused);
     }
-    Err(match refused {
+    Ok(match refused {
         SolidError::Failed(_) => refused.with_retry("with its closing strips split", retry),
         _ => retry,
     })
@@ -6689,37 +6688,40 @@ fn shell_trying_clearances(
 /// Whether `e` says something of the kernel and not of the body: a defect, or a call that is not
 /// ported or asks its caller to prepare geometry.
 fn is_fault(e: &SolidError) -> bool {
-    e.is_defect() || e.is_port_failure()
+    e.is_defect() || is_unported(e)
 }
 
-/// Whether the shell that failed with `e` is not tried again another way: it was stopped, or the
-/// kernel is at fault in it, itself or in a step it has not got (#39522 review), also in a retry whose failure only stands beside the refusal. A later way
-/// that builds would hide that fault (#35649 review). Pinned by
-/// `a_fault_among_the_tries_with_seams_turned_is_kept`.
+/// Whether `e` comes of a call that is not ported or asks its caller to prepare geometry. A face of
+/// the shell in work that had no trims to be read against is none, also as the cause of the refusal
+/// told for it: another way of making that shell may give it some (#24729, #39522 review).
+fn is_unported(e: &SolidError) -> bool {
+    e.is_port_failure() && !matches!(e.root_cause(), SolidError::FaceTrimsUnavailable { .. })
+}
+
+/// Whether the shell that failed with `e` is not tried again another way: it was stopped, or a call
+/// it needs is not ported, also where that only stands beside the refusal. A defect that one way met
+/// ends nothing: another way may build the shell, as it does for a capsule cut beside its axis, whose
+/// retry with the seams turned fails in the Boolean. It is kept, and is the answer where no way builds
+/// ([`fault_ends`], [`last_refusal`]). Pinned by `a_fault_among_the_tries_with_seams_turned_is_kept`
+/// and `a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged` (`solidcore-ops`).
 fn ends_the_tries(e: &SolidError) -> bool {
     let beside = e.failure().and_then(|f| f.retry.as_ref());
-    e.is_cancelled() || is_fault(e) || beside.is_some_and(|(_, fault)| is_fault(fault))
+    e.is_cancelled() || is_unported(e) || beside.is_some_and(|(_, fault)| is_unported(fault))
 }
 
 /// `refusal`, the last of the tries with the seams turned clear, after another one failed with `e`: a
 /// fault of the kernel stays, whatever is refused after it (#39522 review). Pinned by
 /// `a_fault_among_the_tries_with_seams_turned_is_kept`.
 fn last_refusal(refusal: Option<SolidError>, e: SolidError) -> Option<SolidError> {
-    refusal
-        .filter(|kept| is_fault(kept) && !trims_missing(kept))
-        .or(Some(e))
+    refusal.filter(is_fault).or(Some(e))
 }
 
-/// Whether `e` says that a face of the shell in work had no trims to be read against: another way of
-/// making that shell may give it some (#24729), so it ends no search and hides no later fault.
-fn trims_missing(e: &SolidError) -> bool {
-    matches!(e, SolidError::FaceTrimsUnavailable { .. })
-}
-
-/// Whether the failure `e` of a later try goes out in place of the first refusal
-/// ([`ends_the_tries`], #39522 review). Pinned by `a_fault_of_a_second_try_goes_out`.
+/// Whether the failure `e` of a later try goes out in place of the first refusal: it ends the tries
+/// ([`ends_the_tries`]), or it is a defect, itself or beside its refusal (#39522 review). Pinned by
+/// `a_fault_of_a_second_try_goes_out`.
 fn fault_ends(e: &SolidError) -> bool {
-    ends_the_tries(e) && !trims_missing(e)
+    let beside = e.failure().and_then(|f| f.retry.as_ref());
+    ends_the_tries(e) || is_fault(e) || beside.is_some_and(|(_, fault)| is_fault(fault))
 }
 
 /// Whether the full check finds faults in the shell `made` that `original` does not have. A check
@@ -6820,8 +6822,7 @@ fn shell_with_rim_clearance(
             Ok(made) => return Ok(Ok(made)),
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = last_refusal(refusal, e),
-            // (nor may a later clearance that builds hide a defect, #35649 review)
-            Err(e) if e.is_unported_or_cancelled() || is_fault(&e) => {
+            Err(e) if ends_the_tries(&e) => {
                 refusal = faulted(refusal, e);
                 break;
             }
@@ -7163,7 +7164,7 @@ fn run_shell_offset(
         let what = crate::error::offset::Unsoundness::NotManifoldSolid;
         return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
     }
-    let refused = match run(kernel, original, LoopGaps::default(), &mut grown) {
+    let mut refused = match run(kernel, original, LoopGaps::default(), &mut grown) {
         Err(e)
             if sharp_inward
                 && matches!(
@@ -7187,6 +7188,10 @@ fn run_shell_offset(
         ) {
             Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
             Err(e) if ends_the_tries(&e) => return Err(e),
+            // (a defect is told where no way builds: beside the refusal)
+            Err(e) if fault_ends(&e) => {
+                refused = refused.with_retry("with its loop gaps bridged", e);
+            }
             _ => {}
         }
     }
@@ -7196,7 +7201,7 @@ fn run_shell_offset(
     }
     match run(kernel, original, LoopGaps::PastTolerance, &mut false) {
         Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
-        Err(e) if ends_the_tries(&e) => return Err(e),
+        Err(e) if fault_ends(&e) => return Err(e),
         _ => {}
     }
     Err(refused)
@@ -11838,9 +11843,9 @@ mod tests {
     }
 
     /// (#34749 review) What a shell's try with its closing strips split leaves of the first
-    /// refusal: a cancellation and an unported call come back themselves, a fault of the kernel is
-    /// said beside the refusal, and a refusal of the try changes nothing. Before, all but the
-    /// cancellation were dropped without a word.
+    /// refusal: a cancellation and an unported call come back themselves and end the tries, a defect
+    /// of the kernel is said beside the refusal and leaves the other tries to build the shell, and a
+    /// refusal of the try changes nothing. Before, all but the cancellation were dropped without a word.
     #[test]
     fn a_fault_in_the_try_with_strips_split_is_not_lost() {
         let failure = |cause: OffsetFailure| Failure::new(OP_SHELL, cause).into_error();
@@ -11861,11 +11866,9 @@ mod tests {
             refusal: crate::surface::extend::ExtendRefusal::PastApex,
             distance: None,
         };
-        assert_eq!(
-            refused_beside_retry(bare, fault.clone()),
-            Err(fault.clone())
-        );
-        let left = refused_beside_retry(refused(), fault).unwrap_err();
+        assert_eq!(refused_beside_retry(bare, fault.clone()), Ok(fault.clone()));
+        let left = refused_beside_retry(refused(), fault).unwrap();
+        assert!(!ends_the_tries(&left) && fault_ends(&left));
         let (left, first) = (left.to_string(), refused().to_string());
         assert!(left.starts_with(&first) && left.contains(why), "{left}");
         let retry = failure(OffsetFailure::ShellTangentCurveUncertified);
@@ -11913,8 +11916,21 @@ mod tests {
             assert_eq!(left(fault.clone()), fault);
         }
         assert_eq!(left(later()), refused());
-        assert_eq!(left(trims.clone()), refused());
-        assert_eq!(faulted(Some(trims), defect.clone()), Some(defect));
+        // (as the kernel gives them, and as the cause of the refusal that is told for them)
+        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+        let told = Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
+            .caused_by(trims.clone())
+            .into_error();
+        assert!(told.is_port_failure(), "by its cause");
+        for trims in [trims, told] {
+            assert!(!ends_the_tries(&trims), "{trims}");
+            assert_eq!(left(trims.clone()), refused());
+            assert_eq!(
+                refused_beside_retry(refused(), trims.clone()),
+                Ok(refused())
+            );
+            assert_eq!(faulted(Some(trims), defect.clone()), Some(defect.clone()));
+        }
     }
 
     /// (#39522 review) A fault of the kernel met by one of the tries with the seams turned clear is kept
@@ -11944,15 +11960,19 @@ mod tests {
             assert_eq!(last_refusal(met, later()), Some(fault.clone()));
             let beside = later().with_retry("with the seams turned clear", fault.clone());
             assert!(!is_fault(&beside), "the refusal's own class hides it");
-            assert!(ends_the_tries(&beside) && ends_the_tries(&fault));
+            assert!(fault_ends(&beside) && fault_ends(&fault));
+            // (only a call that is not ported stops the tries: past a defect another may build)
+            let stops = fault == unported;
+            assert_eq!(ends_the_tries(&beside), stops);
+            assert_eq!(ends_the_tries(&fault), stops);
             // a way of its own that meets it does not decline
             let met = super::super::past_opening::declined(Err(fault.clone()));
             assert_eq!(met.unwrap_err(), fault);
-            let left = refused_beside_retry(refused(), beside).unwrap_err();
+            let left = refused_beside_retry(refused(), beside);
             if fault == unported {
-                assert_eq!(left, unported);
+                assert_eq!(left, Err(unported.clone()));
             } else {
-                let left = left.to_string();
+                let left = left.unwrap().to_string();
                 assert!(
                     left.starts_with(&refused().to_string()) && left.contains(why),
                     "{left}"

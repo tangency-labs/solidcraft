@@ -2409,8 +2409,10 @@ impl SurfaceIntersector<'_> {
             let placed = self.compute_point_values(k, uvs, &mut on_line, Some(&start), None);
             if ignored(placed)?.is_some() && on_line.point_type == IntersectionPointType::Crossing {
                 // the gap is the one at the place the start is put, not where it was found
-                // (#40645 review); one that cannot be measured leaves it there
-                let Some(gap) = ignored(self.gap_at(k, surfaces, uvs))? else {
+                // (#40645 review), read at the parameters it keeps, which may have been solved again
+                // (#39522 review); one that cannot be measured leaves it there
+                let kept = surfaces.map(|s| on_line.uv_pos(s));
+                let Some(gap) = ignored(self.gap_at(k, surfaces, kept))? else {
                     continue;
                 };
                 on_line.deviation = on_line.deviation.max(gap);

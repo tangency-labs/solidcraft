@@ -12334,6 +12334,13 @@ fn a_defect_met_in_a_retry_is_told_as_a_defect() {
     let words = told.to_string();
     assert!(words.contains(why), "{words}");
     assert!(words.contains(&refused().to_string()), "{words}");
+    // (and noted as that defect: the call's failure code is the defect's, #40645 review)
+    let call = || -> crate::Result<()> {
+        run("shell", |_| Ok(Err(super::status(met.clone(), &|_| None))))?
+    };
+    assert!(call().unwrap_err().is_own_defect());
+    let code = session::take_failure_code().unwrap();
+    assert_eq!(code.kind, fault.kind().code(), "{code:?}");
     let other = Failure::new("shell", O::InvalidValue("another refusal")).into_error();
     let beside = refused().with_retry("with its closing strips split", other);
     assert_eq!(super::refusal(&beside), super::refusal(&refused()));

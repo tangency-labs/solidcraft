@@ -101,7 +101,8 @@ fn ring_failed(e: Error) -> Option<Error> {
 /// for the call's failure detail ([`crate::session::keep_words`]) where that is a bare status.
 fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
     match typed(&e, index) {
-        Some(r) => crate::session::noted(&e, r),
+        // (a refusal told as the defect its retry met is noted as that defect, #40645 review)
+        Some(r) => crate::session::noted(defect_of_its_retry(&e).unwrap_or(&e), r),
         None => match e {
             SolidError::ExtendRefused {
                 refusal, distance, ..
@@ -300,6 +301,12 @@ pub fn diagnostic(e: &SolidError) -> Diagnostic {
     Diagnostic { refusal, detail }
 }
 
+/// The defect of the kernel that a retry beside the refusal `e` met, `None` where there is none.
+fn defect_of_its_retry(e: &SolidError) -> Option<&SolidError> {
+    let (_, fault) = e.failure()?.retry.as_ref()?;
+    fault.is_defect().then_some(fault)
+}
+
 /// The offset refusal a kernel error is, the one routing [`status`] and [`refusal`] share: a
 /// refusal the kernel gives a reason for by that reason ([`offset_refused`]), its entity through
 /// `index`; one without by its kind ([`by_kind`]); `None` for any other error. A refusal whose retry
@@ -307,8 +314,7 @@ pub fn diagnostic(e: &SolidError) -> Diagnostic {
 /// caller went on to look for a thinner wall that builds (#39522 review). Pinned by
 /// `a_defect_met_in_a_retry_is_told_as_a_defect`.
 fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Option<Error> {
-    let retry = e.failure().and_then(|f| f.retry.as_ref());
-    if let Some((_, fault)) = retry.filter(|(_, fault)| fault.is_defect()) {
+    if let Some(fault) = defect_of_its_retry(e) {
         return Some(Error::OffsetRefused {
             face: None,
             why: OffsetRefusal::Phrase {

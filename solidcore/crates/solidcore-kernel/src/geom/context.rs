@@ -1576,6 +1576,7 @@ impl Context {
         let mut before: Vec<CallbackEvent> = Vec::new();
         let ours = self.pending_edit.as_ref();
         let ours = ours.map(|at| HeldEdit::waits(&at.edits));
+        let mut oldest: Option<u64> = None;
         for mut held in std::mem::take(&mut self.late_notifications) {
             match HeldEdit::standing(&held.edits) {
                 Standing::Refused => {}
@@ -1587,6 +1588,7 @@ impl Context {
                         // (into the oldest one's own buffer: an edit with many small ones inside gets
                         // its calls back at each, and moving them all each time grew as the square of
                         // their number, #39522 review)
+                        oldest = Some(oldest.map_or(held.since, |since| since.min(held.since)));
                         if before.is_empty() {
                             before = core::mem::take(&mut held.events);
                         } else {
@@ -1608,6 +1610,12 @@ impl Context {
         if !before.is_empty() {
             before.extend(self.pending_notifications.take().into_iter().flatten());
             self.pending_notifications = Some(before);
+            // (as old as the oldest of them: set aside again as the queue that began last, they were
+            // told after calls made between, #39522 review). Pinned by
+            // `calls_given_back_to_an_edit_keep_their_place_before_newer_ones`
+            if let (Some(at), Some(oldest)) = (self.pending_edit.as_mut(), oldest) {
+                at.since = at.since.min(oldest);
+            }
         }
         // held calls keep a weak hold on their observers
         self.replaced_observers
@@ -3568,6 +3576,33 @@ mod tests {
         assert_eq!(kept, [true, false], "the older first");
         let after = kept_calls(&mut held, HeldEdit::standing);
         assert_eq!(after, [true, true]);
+    }
+
+    /// (solidcraft#39522 review) An edit gets back the calls it held first, while later ones wait for
+    /// another edit beside it. Once both are kept the observer is told the first ones first: they count
+    /// from when they were made, not from when the edit got them back.
+    #[test]
+    fn calls_given_back_to_an_edit_keep_their_place_before_newer_ones() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut context = Context::default();
+        context.set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+        let ours = Arc::downgrade(&context.identities.observers);
+        let [edit, beside] = [(); 2].map(|()| Arc::new(HeldEdit::default()));
+        context.hold_for(vec![Arc::clone(&edit)]);
+        relay_event(&mut context, 1);
+        context.put_aside(ours.clone());
+        context.hold_for(vec![Arc::clone(&edit), Arc::clone(&beside)]);
+        relay_event(&mut context, 2);
+        context.put_aside(ours.clone());
+        context.hold_for(vec![Arc::clone(&edit)]);
+        context.settle_late();
+        assert_eq!(context.late_notifications.len(), 1, "the first came back");
+        for kept in [&edit, &beside] {
+            kept.kept.set(true).unwrap();
+        }
+        context.put_aside(ours);
+        context.settle_late();
+        assert_eq!(*log.lock().unwrap(), [ObjectKey(1), ObjectKey(2)]);
     }
 
     /// (solidcraft#39522 review) A stand-in without an edit of its own gets the lease of an open trial,

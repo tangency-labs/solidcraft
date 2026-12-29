@@ -582,13 +582,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
     // certified run too.
     //
-    // What a try after the first refusal leaves: a wall that builds; a stop or an internal failure
-    // of its own, which is the answer (#34749 review); else the first refusal, with its words, its
+    // What a try after the first refusal leaves: a wall that builds; a stop, an internal failure or a
+    // defect of its own, which is the answer where no later try builds (#34749, #39522 review); else
+    // the first refusal, with its words, its
     // SMLib error and its failure code as they were.
     let retried = |first: Box<(KernelError, Option<SmError>)>, again: &dyn Fn() -> std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
         let code = crate::failure::code_for(&first.0);
         match again() {
-            Err(refusal) if !ends_the_search(&refusal.0) => {
+            Err(refusal) if !is_the_answer(&refusal.0) => {
                 let (error, failure) = *first;
                 Err(Box::new((crate::failure::remember(error, code), failure)))
             }
@@ -687,8 +688,8 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     };
     let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,
-        // a stopped or internally failed run tries no thinner wall: that is the answer
-        Err(refusal) if ends_the_search(&refusal.0) => return Err(refusal.0),
+        // a run that was stopped or met a fault of the kernel tries no thinner wall: that is the answer
+        Err(refusal) if is_the_answer(&refusal.0) => return Err(refusal.0),
         Err(refusal) => {
             let (first, failure) = *refusal;
             let code = crate::failure::code_for(&first);
@@ -797,15 +798,17 @@ pub(crate) fn answers(refusal: Option<&KernelError>, redrawn: bool) -> bool {
     refusal.is_none_or(|e| crate::smlib_boolean::stopped(e) || (redrawn && ends_the_search(e)))
 }
 
-/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside, by a panic or by a
-/// statement of its own that the kernel broke. No other wall is tried after it, and it is the answer.
-/// Pinned by `a_kernel_s_own_defect_ends_the_search`.
+/// Whether nothing is tried after `e`: the run was stopped, or failed inside by a panic.
 pub(crate) fn ends_the_search(e: &KernelError) -> bool {
-    match e {
-        KernelError::Stopped(_) | KernelError::Internal(_) => true,
-        KernelError::Wrapper { error, .. } => error.offset == Some(solidcraft_kernel_api::OffsetCause::Defect),
-        _ => false,
-    }
+    matches!(e, KernelError::Stopped(_) | KernelError::Internal(_))
+}
+
+/// Whether `e` is no refusal of the wall: the run ended ([`ends_the_search`]), or a statement of its
+/// own that the kernel broke failed it. Such a defect leaves the other ways of making the same wall to
+/// be tried, as one of them may build it, and is the answer where none does: no thinner wall is looked
+/// for behind it. Pinned by `a_kernel_s_own_defect_is_the_answer_where_no_way_builds`.
+pub(crate) fn is_the_answer(e: &KernelError) -> bool {
+    ends_the_search(e) || matches!(e, KernelError::Wrapper { error, .. } if error.offset == Some(solidcraft_kernel_api::OffsetCause::Defect))
 }
 
 /// The first of `walls` that `builds`, each a whole shell, tried beside each other
