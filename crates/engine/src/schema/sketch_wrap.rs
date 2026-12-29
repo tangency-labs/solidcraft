@@ -5,16 +5,58 @@
 //! Whether the sketch, its curves and the face exist, whether the face is round, and whether the
 //! curves stay clear of a cone's tip are the handler's (and the design's) to check.
 
-use schemars::{JsonSchema, Schema};
+use std::borrow::Cow;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use super::check::whole;
 use super::motion::require;
 use super::sketch_project::LinkMade;
 use super::types::{Point2, Point3, SketchRef};
+use crate::cmd::{RefForm, ref_form};
 
 fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+
+/// The handler's message for `anchor`.
+pub(crate) const ANCHOR_MESSAGE: &str = "`anchor` must be {vertex: [x,y,z]}, {edge: [x,y,z]}, {sketch, point} or a point [x,y,z] on one of these";
+
+/// `sketch.wrap_to_face`'s `anchor`: a corner, an edge or a sketch point, or a point on one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrapAnchor(pub Value);
+
+impl<'de> Deserialize<'de> for WrapAnchor {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let point = crate::params::vec3(&v).is_some();
+        match ref_form(&v) {
+            _ if point => Ok(WrapAnchor(v)),
+            Ok(RefForm::Vertex { .. } | RefForm::Edge { .. } | RefForm::Sketch { point: Some(_), .. }) => Ok(WrapAnchor(v)),
+            _ => Err(D::Error::custom(whole(ANCHOR_MESSAGE))),
+        }
+    }
+}
+
+impl JsonSchema for WrapAnchor {
+    fn schema_name() -> Cow<'static, str> {
+        "WrapAnchor".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        json_schema!({
+            "description": "Where the sketch lies: {vertex: [x, y, z], body?} (at that corner), {edge: [x, y, z], body?} (an edge that runs round the face gives how far along it, one that runs along the face how far round; the sketch's own position gives the rest), {sketch: id or name, point: id} (at a point of another sketch, earlier in the timeline than the active one), or a bare point [x, y, z] in mm on one of these: a corner is taken first, then a sketch point, then an edge. A point that meets none of them, such as a spot on a face, is refused.",
+            "anyOf": [
+                {"type": "object", "properties": {"vertex": point, "body": {"type": "string", "description": "The body the corner belongs to. Default: the face's body where it has one there, else the nearest."}}, "required": ["vertex"]},
+                {"type": "object", "properties": {"edge": point, "body": {"type": "string", "description": "The body the edge belongs to. Default: the face's body where it has one there, else the nearest."}}, "required": ["edge"]},
+                {"type": "object", "properties": {"sketch": {"type": ["string", "integer"]}, "point": {"type": "string"}}, "required": ["sketch", "point"]},
+                point
+            ]
+        })
+    }
 }
 
 /// Wrap the flat curves of a sketch round a cylindrical or conical face at their true size, as if
@@ -32,16 +74,16 @@ pub struct WrapParams {
     #[serde(default)]
     pub curves: Option<Vec<String>>,
     /// A point [x, y, z] in mm on the face: it picks the face (the body's face nearest it), which
-    /// must be a cylinder or a cone.
+    /// must be a cylinder or a cone. The wrap keeps the face by name, not by this point.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     pub face: Option<Point3>,
     /// The face's body, by name. Default: the body nearest the `face` point.
     #[serde(default)]
     pub body: Option<String>,
-    /// The point [x, y, z] in mm of the face that the sketch's `from` point lies at. Default: the
-    /// `face` point.
+    /// What places the sketch's `from` point on the face, kept by name so it follows the model.
+    /// Default: the sketch lies on the side it faces, level with its origin.
     #[serde(default)]
-    pub anchor: Option<Point3>,
+    pub anchor: Option<WrapAnchor>,
     /// The point [x, y] in mm of the wrapped sketch that lies at the anchor. Default: its origin.
     #[serde(default)]
     pub from: Option<Point2>,

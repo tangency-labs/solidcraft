@@ -184,6 +184,9 @@ impl DependencyGraph {
                         if let Some(edge) = &link.edge_name {
                             prereqs.extend(edge_creators(edge));
                         }
+                        if let Some(vertex) = &link.vertex_name {
+                            prereqs.extend(edge_creators(vertex));
+                        }
                         collect_link_source_prereqs(&link.source, &mut prereqs, &name_to_id, &body_producers);
                     }
                 }
@@ -773,10 +776,13 @@ fn collect_link_source_prereqs(
         LinkSource::ConstructionPlane { feature } => {
             prereqs.insert(*feature);
         }
-        LinkSource::WrappedOnFace { sketch, body, .. } => {
+        LinkSource::WrappedOnFace { sketch, body, place, .. } => {
             prereqs.insert(*sketch);
             if let Some(&id) = body_producers.get(body.as_str()) {
                 prereqs.insert(id);
+            }
+            if let Some(anchor) = &place.anchor {
+                collect_link_source_prereqs(anchor, prereqs, name_to_id, body_producers);
             }
         }
         LinkSource::Edge { body, .. }

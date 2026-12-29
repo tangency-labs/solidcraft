@@ -596,11 +596,20 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
                 *sketch = *new;
             }
         }
-        LinkSource::OnSurface { sketch, body, .. } | LinkSource::WrappedOnFace { sketch, body, .. } => {
+        LinkSource::OnSurface { sketch, body, .. } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
             mapped_name(body, bodies);
+        }
+        LinkSource::WrappedOnFace { sketch, body, place, .. } => {
+            if let Some(new) = ids.get(sketch) {
+                *sketch = *new;
+            }
+            mapped_name(body, bodies);
+            if let Some(anchor) = &mut place.anchor {
+                remap_link(anchor, ids, bodies, depth + 1);
+            }
         }
         LinkSource::Intersection { a, b } => {
             remap_link(a, ids, bodies, depth + 1);
@@ -1227,6 +1236,9 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
             checked_link(b, depth + 1)?;
         }
         solidcraft_sketch::LinkSource::FaceOffset { from, .. } => checked_link(from, depth + 1)?,
+        solidcraft_sketch::LinkSource::WrappedOnFace { place, .. } => {
+            place.anchor.iter().try_for_each(|anchor| checked_link(anchor, depth + 1))?;
+        }
         _ => {}
     }
     Ok(())

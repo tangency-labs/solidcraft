@@ -360,6 +360,7 @@ fn a_lost_projection_is_labelled_by_its_kind_and_its_curves_or_points() {
         points: points.iter().map(|p| p.to_string()).collect(),
         name: "shared:top".into(),
         from: Vec::new(),
+        asks: None,
     };
     assert_eq!(lost(&["l1", "l2", "l3", "l4", "a1", "a2"], &["p1"]).label(), "projected face of Source (curves l1, l2, l3, l4, …)");
     assert_eq!(lost(&["l1", "l2", "l3", "l4"], &[]).label(), "projected face of Source (curves l1, l2, l3, l4)");
@@ -402,6 +403,7 @@ fn a_lost_projection_names_the_features_that_made_it() {
         points: points.iter().map(|p| p.to_string()).collect(),
         name: String::new(),
         from: from.iter().map(|f| f.to_string()).collect(),
+        asks: None,
     };
     let made = ["Extrude5", "Mirror2", "Revolve2"];
     assert_eq!(lost(&[], &["p1"], &made).label(), "projected vertex of Body1 (point p1; made by Extrude5, Mirror2, Revolve2)");

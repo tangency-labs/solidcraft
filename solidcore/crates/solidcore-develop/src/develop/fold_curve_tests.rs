@@ -34,11 +34,13 @@ fn cone(radius_at_origin: f64, half_angle: f64) -> Surface {
     }
 }
 
+const UP: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
 /// The flat's origin on the wall at the angle `u`, height 0, read from outside.
 fn outside(surface: &Surface, radius: f64, u: f64) -> FlatAnchor {
     let out = Vec3::new(det::cos(u), det::sin(u), 0.0);
     let at = out * radius;
-    FlatAnchor::new(surface, at, (at, out), Vec2::ZERO, 0.0, false).unwrap()
+    FlatAnchor::new(surface, at, (at, out), UP, Vec2::ZERO, 0.0, false).unwrap()
 }
 
 fn on_cylinder() -> FlatAnchor {
@@ -441,7 +443,7 @@ fn it_reads_right_from_the_faces_side() {
     let place = |surface: &Surface, normal: f64, angle: f64, flip: bool, p: [f64; 2]| {
         let normal = Vec3::new(normal, 0.0, 0.0);
         let anchor =
-            FlatAnchor::new(surface, near, (near, normal), Vec2::ZERO, angle, flip).unwrap();
+            FlatAnchor::new(surface, near, (near, normal), UP, Vec2::ZERO, angle, flip).unwrap();
         close(anchor.at(), [20.0, 0.0, 0.0], 1e-12);
         let made = folded(&anchor, &line([0.0, 0.0], p), [0.0, 1.0], TARGET).unwrap();
         ends(&made)[1]
@@ -481,6 +483,35 @@ fn it_reads_right_from_the_faces_side() {
     }
 }
 
+/// The way up only chooses the axis' sense: any lean will do, the other one turns the flat half round, and
+/// square to the axis there is none.
+#[test]
+fn up_chooses_the_sense_of_the_axis() {
+    let near = Vec3::new(20.0, 0.0, 0.0);
+    let anchor = |up: Vec3| {
+        FlatAnchor::new(
+            &cylinder(20.0),
+            near,
+            (near, near),
+            up,
+            Vec2::ZERO,
+            0.0,
+            false,
+        )
+    };
+    for (up, way) in [([9.0, 0.0, 0.01], 1.0), ([0.0, 3.0, -0.2], -1.0)] {
+        let anchor = anchor(Vec3::from_array(up)).unwrap();
+        let made = folded(&anchor, &line([0.0, 0.0], [5.0, 3.0]), [0.0, 1.0], TARGET).unwrap();
+        let (s, c) = det::sin_cos(way * 0.25);
+        close(ends(&made)[1], [20.0 * c, 20.0 * s, way * 3.0], 1e-9);
+    }
+    let square = anchor(Vec3::new(1.0, 0.0, 0.0)).unwrap_err();
+    assert_eq!(
+        square.develop_failure(),
+        Some(&DevelopFailure::NoUnitDirection)
+    );
+}
+
 /// The face's side is read at any of its points: here across the axis from the anchor.
 #[test]
 fn the_side_is_read_where_it_is_given() {
@@ -489,7 +520,7 @@ fn the_side_is_read_where_it_is_given() {
     let across = Vec3::new(-20.0, 0.0, 9.0);
     for (normal, way) in [(-1.0, 1.0), (1.0, -1.0)] {
         let outward = (across, Vec3::new(normal, 0.0, 0.0));
-        let anchor = FlatAnchor::new(&surface, near, outward, Vec2::ZERO, 0.0, false).unwrap();
+        let anchor = FlatAnchor::new(&surface, near, outward, UP, Vec2::ZERO, 0.0, false).unwrap();
         let made = folded(&anchor, &line([0.0, 0.0], [5.0, 3.0]), [0.0, 1.0], TARGET).unwrap();
         let (s, c) = det::sin_cos(way * 0.25);
         close(ends(&made)[1], [20.0 * c, 20.0 * s, 3.0], 1e-9);
@@ -506,6 +537,7 @@ fn the_flats_point_lies_on_the_anchor() {
             &surface,
             near,
             (near, out),
+            UP,
             Vec2::new(100.0, -7.0),
             0.7,
             false,
@@ -608,6 +640,7 @@ fn behind_the_tip_is_refused() {
         &surface,
         out * 20.0,
         (out * 20.0, out),
+        UP,
         Vec2::ZERO,
         PI,
         false,
@@ -737,6 +770,7 @@ fn far_from_the_origin() {
         &surface,
         far + out * 20.0,
         (far + out * 20.0, out),
+        UP,
         Vec2::ZERO,
         0.0,
         false,
@@ -791,8 +825,16 @@ fn bad_input_is_refused() {
     }
     let out = Vec3::new(1.0, 0.0, 0.0);
     let new = |surface: &Surface, near: Vec3, normal: Vec3| {
-        let e = FlatAnchor::new(surface, near, (out * 20.0, normal), Vec2::ZERO, 0.0, false)
-            .unwrap_err();
+        let e = FlatAnchor::new(
+            surface,
+            near,
+            (out * 20.0, normal),
+            UP,
+            Vec2::ZERO,
+            0.0,
+            false,
+        )
+        .unwrap_err();
         *e.develop_failure().unwrap()
     };
     let plane = Surface::Plane {

@@ -8596,6 +8596,11 @@ impl PlacementReads {
                     self.sketch(doc, *sketch);
                 }
                 self.body(doc, st, body);
+                if let L::WrappedOnFace { place, .. } = source
+                    && let Some(anchor) = &place.anchor
+                {
+                    self.link_with_pins(doc, st, anchor, pinned_sketches);
+                }
             }
             L::Intersection { a, b } => {
                 self.link_with_pins(doc, st, a, pinned_sketches);
@@ -9193,10 +9198,13 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
             read.sketches.push(*sketch);
             Some(())
         }
-        L::OnSurface { sketch, body: b, .. } | L::WrappedOnFace { sketch, body: b, .. } => {
+        L::OnSurface { sketch, body: b, .. } => {
             read.sketches.push(*sketch);
             body(b, read)
         }
+        // Its face and what it is placed by are looked for by name on the other bodies too, once
+        // theirs has them no more: key on the whole model.
+        L::WrappedOnFace { .. } => None,
         L::Intersection { a, b } => {
             link_reads(st, a, read)?;
             link_reads(st, b, read)

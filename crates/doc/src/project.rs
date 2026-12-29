@@ -41,7 +41,7 @@ mod pierce;
 
 #[path = "project_wrap.rs"]
 mod wrap;
-pub use wrap::{FaceWrap, wrap_on_face};
+pub use wrap::{FaceWrap, WrapNames, WrapShown, pick_wrap, resolve_wrap, same_spot, wrap_anchor_at, wrap_on_face, wrap_shown};
 
 #[path = "project_sampled.rs"]
 mod sampled;
@@ -71,11 +71,12 @@ pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet
             return Err(DocError::Invalid("too many nested sketch projection references".into()));
         }
         match source {
-            LinkSource::SketchCurve { sketch, .. }
-            | LinkSource::SketchPoint { sketch, .. }
-            | LinkSource::OnSurface { sketch, .. }
-            | LinkSource::WrappedOnFace { sketch, .. } => {
+            LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } | LinkSource::OnSurface { sketch, .. } => {
                 sketches.insert(*sketch);
+            }
+            LinkSource::WrappedOnFace { sketch, place, .. } => {
+                sketches.insert(*sketch);
+                pending.extend(place.anchor.as_deref().map(|anchor| (anchor, depth + 1)));
             }
             LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
             LinkSource::FaceOffset { from, .. } => pending.push((from.as_ref(), depth + 1)),
@@ -285,6 +286,9 @@ pub struct Resolved {
     /// What a rebuild says of the geometry (a wrapped outline that lies on itself). Computed
     /// metadata only.
     pub notes: Vec<String>,
+    /// For a wrapped sketch, the names its picks were found to have, which the link keeps. Computed
+    /// metadata only.
+    pub wrap_names: Option<WrapNames>,
 }
 
 impl Default for Resolved {
@@ -304,6 +308,7 @@ impl Default for Resolved {
             closed_control_spline: false,
             cut_at_edge: false,
             notes: Vec::new(),
+            wrap_names: None,
         }
     }
 }
@@ -1108,7 +1113,6 @@ fn resolve_uncached(
     let mut vertex_index = None;
     let mut edge_names = Vec::new();
     let mut cut_at_edge = false;
-    let mut notes = Vec::new();
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
@@ -1415,8 +1419,9 @@ fn resolve_uncached(
             Vec::new()
         }
         LinkSource::WrappedOnFace { .. } => {
-            let wrap = wrap_on_face(st, src)?;
-            (source, wires, exact, notes) = (wrap.source, wrap.wires, wrap.exact, wrap.notes);
+            // A new link: from here on it is found by the names (`wrap::wrap_by_name`).
+            let (picked, names) = pick_wrap(st, src, None)?;
+            return resolve_wrap(st, &picked, names);
             Vec::new()
         }
         LinkSource::FaceOffset { .. } => {
@@ -1517,7 +1522,8 @@ fn resolve_uncached(
         scan_fit: used_scan_fit,
         closed_control_spline: used_closed_control_spline,
         cut_at_edge,
-        notes,
+        notes: Vec::new(),
+        wrap_names: None,
     })
 }
 
@@ -4501,6 +4507,15 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                     found => found,
                 })
+        } else if matches!(source, LinkSource::WrappedOnFace { .. }) {
+            match wrap::resolved(st, &source, WrapNames::of(l)) {
+                Ok(found) => Ok(found),
+                Err(wrap::WrapFailed::Refused(e)) => Err(e),
+                Err(asks) => {
+                    lost_by_name.push(lose_wrap(doc, sk, l, &asks, lost_names, &mut warn));
+                    continue;
+                }
+            }
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip, in_space, l.scan_fit)
         } else if let Some(edge) = recovered_edge {
@@ -4768,12 +4783,41 @@ fn lose_named(doc: &Document, sk: &mut Sketch, l: &Link, name: &str, lost_names:
         points: sk.link_points(&l.id).into_iter().filter_map(|i| sk.points.get(i)).map(|p| p.id.clone()).collect(),
         name: name.to_string(),
         from: features_named_in(doc, name),
+        asks: None,
     };
+    mark_lost(sk, l, &lost, lost_names, warn);
+    lost
+}
+
+/// A wrapped sketch one of whose picks finds nothing, as [`lose_named`]; it says which.
+fn lose_wrap(
+    doc: &Document,
+    sk: &mut Sketch,
+    l: &Link,
+    why: &wrap::WrapFailed,
+    lost_names: LostNames,
+    warn: &mut Vec<String>,
+) -> crate::LostProjection {
+    let name = if let wrap::WrapFailed::Asks { name, .. } = why { name.clone() } else { String::new() };
+    let from = features_named_in(doc, &name);
+    let lost = crate::LostProjection {
+        link: l.id.clone(),
+        what: l.source.describe_with(&|id| doc.feature_label(id)),
+        curves: sk.link_wires(&l.id).into_iter().filter_map(|i| sk.wires.get(i)).map(|w| w.id.clone()).collect(),
+        points: Vec::new(),
+        asks: Some(why.sentence(&from)),
+        name,
+        from,
+    };
+    mark_lost(sk, l, &lost, lost_names, warn);
+    lost
+}
+
+fn mark_lost(sk: &mut Sketch, l: &Link, lost: &crate::LostProjection, lost_names: LostNames, warn: &mut Vec<String>) {
     if lost_names == LostNames::Mark {
         sk.set_link_lost(&l.id, true);
         warn.push(lost.warning());
     }
-    lost
 }
 
 /// The names of the design's features that a face, edge or vertex name `name` refers to, each

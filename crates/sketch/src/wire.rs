@@ -512,37 +512,36 @@ impl Sketch {
     /// come: in order, or for a wrapped sketch by the sketch curves each wire comes from, so an
     /// outline taken away leaves the others their ids. An outline drawn since then is named after the
     /// curve it starts from, so it is the same wire whatever is drawn after it, until the sketch
-    /// is stored with its new ids; deleting that first curve before then renames it. Where no curve at
-    /// all is the same (a text whose words changed), or another sketch is wrapped (its ids name other
-    /// curves), the wires keep their ids in order. None: a new wire.
+    /// is stored with its new ids; deleting that first curve before then renames it. Where another
+    /// sketch is wrapped its curves are other curves, whatever their ids, and every wire is new. None:
+    /// a new wire.
     pub fn kept_wire_ids(&self, id: &str, now: &LinkSource, count: usize) -> Vec<Option<String>> {
         let mut old: Vec<Option<String>> = self.link_wires(id).iter().map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
-        if let (Some(LinkSource::WrappedOnFace { sketch: then, made: was, .. }), LinkSource::WrappedOnFace { sketch, made, .. }) =
+        let (Some(LinkSource::WrappedOnFace { sketch: then, made: was, .. }), LinkSource::WrappedOnFace { sketch, made, .. }) =
             (self.link(id).map(|l| &l.source), now)
-            && then == sketch
-            && was.len() == old.len()
-            && made.len() == count
-            && made.iter().flatten().any(|c| was.iter().flatten().any(|then| then == c))
-        {
-            let mut kept = vec![None; count];
-            // The wires with the same curves first, then those that share some.
-            for whole in [true, false] {
-                for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
-                    let same = |then: &Vec<String>| if whole { then == curves } else { then.iter().any(|c| curves.contains(c)) };
-                    if let Some((_, taken)) = was.iter().zip(&mut old).find(|(then, id)| id.is_some() && same(then)) {
-                        *slot = taken.take();
-                    }
-                }
-            }
-            for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
-                // One too long for a wire is left out: it gets the next free id.
-                let named = curves.first().map(|first| format!("{id}_{first}"));
-                *slot = named.filter(|name| name.len() <= MAX_WIRE_ID_BYTES && !self.id_taken(name));
-            }
+        else {
+            old.resize(count, None);
+            return old;
+        };
+        let mut kept = vec![None; count];
+        if then != sketch {
             return kept;
         }
-        old.resize(count, None);
-        old
+        // The wires with the same curves first, then those that share some.
+        for whole in [true, false] {
+            for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
+                let same = |then: &Vec<String>| if whole { then == curves } else { then.iter().any(|c| curves.contains(c)) };
+                if let Some((_, taken)) = was.iter().zip(&mut old).find(|(then, id)| id.is_some() && same(then)) {
+                    *slot = taken.take();
+                }
+            }
+        }
+        for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
+            // One too long for a wire is left out: it gets the next free id.
+            let named = curves.first().map(|first| format!("{id}_{first}"));
+            *slot = named.filter(|name| name.len() <= MAX_WIRE_ID_BYTES && !self.id_taken(name));
+        }
+        kept
     }
 
     /// Replace a link's wires (ids are kept in order; extra wires get new ids).
@@ -1154,7 +1153,13 @@ mod tests {
             curves: Vec::new(),
             body: "Bar".into(),
             at: Vec3::ZERO,
-            place: Box::new(crate::WrapPlace { anchor: Vec3::ZERO, from: Vec2::ZERO, angle: 0.0, flip: false }),
+            place: Box::new(crate::WrapPlace {
+                anchor: None,
+                from: Vec2::ZERO,
+                angle: 0.0,
+                flip: false,
+                sense: crate::WrapSense { up: Vec3::Z, side: crate::WrapSide::Front },
+            }),
             made: made.iter().map(|c| vec![(*c).to_string()]).collect(),
         };
         let pts = [vec![Vec3::ZERO, Vec3::X], vec![Vec3::ZERO, Vec3::Y]];
@@ -1164,8 +1169,12 @@ mod tests {
         // The same sketch: `c2` keeps its wire, and `c3` is named after itself.
         let kept = sk.kept_wire_ids(&id, &wrap(1, &["c2", "c3"]), 2);
         assert_eq!(kept, [was[1].clone(), Some(format!("{id}_c3"))]);
-        // Another sketch, whose `c2` is another curve: in order.
-        assert_eq!(sk.kept_wire_ids(&id, &wrap(2, &["c2", "c3"]), 2), was);
+        // Another sketch, whose `c2` is another curve: all new.
+        assert_eq!(sk.kept_wire_ids(&id, &wrap(2, &["c2", "c3"]), 2), [None, None]);
+        // Every curve drawn anew: none takes an old wire's id.
+        let kept = sk.kept_wire_ids(&id, &wrap(1, &["c8", "c9"]), 2);
+        assert_eq!(kept, [Some(format!("{id}_c8")), Some(format!("{id}_c9"))]);
+        assert!(kept.iter().all(|now| !was.contains(now)));
         // A curve whose own id is as long as a wire's may be.
         let kept = sk.kept_wire_ids(&id, &wrap(1, &["c2", &long]), 2);
         assert_eq!(kept, [was[1].clone(), None]);

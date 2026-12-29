@@ -645,6 +645,9 @@ pub struct LostProjection {
     /// The names of the features in the design that made the lost face, edge or vertex, as
     /// `name` gives them, each once: where to look for the edit that lost it (#5048).
     pub from: Vec<String>,
+    /// For a wrapped sketch, which of its picks is gone and what to do, the whole sentence: it has
+    /// several, and isn't mended by projecting again. None: a projection, in its usual words.
+    pub asks: Option<String>,
 }
 
 impl LostProjection {
@@ -669,7 +672,7 @@ impl LostProjection {
 
     /// `projected face of Tray (curve l1) is lost; delete the projection or project it again`.
     pub fn warning(&self) -> String {
-        format!("{}{LOST_ONE}", self.label())
+        self.asks.clone().unwrap_or_else(|| format!("{}{LOST_ONE}", self.label()))
     }
 }
 
@@ -768,6 +771,13 @@ fn lost_projections_message(feature: &str, links: &[LostProjection]) -> String {
     let feature = if feature.is_empty() { "this sketch" } else { feature };
     match links {
         [one] => format!("{feature}: {}", one.warning()),
+        // A wrapped sketch says which pick to make again, so each says its own; a projection's words end
+        // the message, by which it is read back.
+        _ if links.iter().any(|link| link.asks.is_some()) => {
+            let (asks, plain): (Vec<_>, Vec<_>) = links.iter().partition(|link| link.asks.is_some());
+            let said: Vec<_> = asks.into_iter().chain(plain).map(LostProjection::warning).collect();
+            format!("{feature}: {}", said.join("; "))
+        }
         _ => {
             let listed = links.iter().take(LOST_LISTED).map(LostProjection::label).collect::<Vec<_>>().join(", ");
             let more = match links.len().saturating_sub(LOST_LISTED) {

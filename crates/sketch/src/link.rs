@@ -72,10 +72,15 @@ pub struct PickedSide {
 /// Where a [`LinkSource::WrappedOnFace`] lays its flat sketch on the face. Only the command that
 /// makes or edits the link writes it: a rebuild reads it, so the sketch does not wander as the face
 /// changes and changes back.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WrapPlace {
-    /// The point `from` lies at: the point of the face's cylinder or cone nearest this one.
-    pub anchor: Vec3,
+    /// What the place on the face follows, a `Vertex`, an `Edge` or a `SketchPoint`. An edge that
+    /// runs round the face gives how far along the face, one that runs along it how far round. What it
+    /// does not give, and with none everything, comes from where the wrapped sketch stands: level
+    /// with its origin, on the side `side` says. A vertex or an edge is found by the link's
+    /// `vertex_name` or `edge_name`, never by the point in it, which is only where it was picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Box<LinkSource>>,
     /// The point of the flat sketch that lies there.
     pub from: Vec2,
     /// The turn of the sketch's x axis from the way round the face, in degrees, counter-clockwise as
@@ -85,6 +90,28 @@ pub struct WrapPlace {
     /// Read from the face's other side: a mirror image from this one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flip: bool,
+    /// What was chosen of the way it is laid when the wrap was made.
+    pub sense: WrapSense,
+}
+
+/// The choices a wrap makes when its picks are made, and keeps: worked out again on a rebuild, each
+/// would jump to its other answer as the model turns past a limit (#43476).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WrapSense {
+    /// The way up along the face: the sense of the face's axis that agrees with this.
+    pub up: Vec3,
+    /// What says which side of the face the sketch is on, where its place on the face does not.
+    pub side: WrapSide,
+}
+
+/// Which of a wrapped sketch's directions says the side of the face it is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapSide {
+    /// The way it faces: the side where the face looks that way too.
+    Front,
+    /// Its x axis: the side where that runs to the right as the face is read.
+    Right,
 }
 
 /// What a [`LinkSource::Helix`] is given besides where it starts and ends.
@@ -235,11 +262,13 @@ pub enum LinkSource {
     /// A helix wound on the cylinder or cone face through `at`, about its axis: where it starts
     /// and ends, its turns or pitch and which way it winds are `helix`'s. A 3D curve.
     Helix { body: String, at: Vec3, helix: Box<HelixSpec> },
-    /// The flat curves of a sketch wrapped round the cylinder or cone face through `at` at their
-    /// true size, as `place` lays them: 3D curves, one for each chain of curves that meet end to
-    /// end. `curves` lists them; none listed: every curve that is not construction, those drawn
-    /// later too. `made` is the sketch curves each 3D curve came from when it was last made, by which
-    /// it keeps its id.
+    /// The flat curves of a sketch wrapped round a cylinder or cone face at their true size, as
+    /// `place` lays them: 3D curves, one for each chain of curves that meet end to end. `curves`
+    /// lists them; none listed: every curve that is not construction, those drawn later too. The
+    /// face is the one the link's `face_name` names; `at` is where it was picked, and finds
+    /// nothing. `made` is the sketch curves each 3D curve came from when it was last made, by which
+    /// it keeps its id; a text's outline is named by the text and its place in it (`k3_2`: new
+    /// words are drawn with new curves).
     WrappedOnFace {
         sketch: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -398,7 +427,6 @@ impl LinkSource {
             | LinkSource::OnSurface { body, .. }
             | LinkSource::Iso { body, .. }
             | LinkSource::Helix { body, .. }
-            | LinkSource::WrappedOnFace { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],
             LinkSource::Intersection { a, b } => {
@@ -409,6 +437,11 @@ impl LinkSource {
             LinkSource::FaceOffset { body, from, .. } => {
                 let mut bodies = vec![body.as_str()];
                 bodies.extend(from.bodies().into_iter().filter(|b| *b != body.as_str()));
+                bodies
+            }
+            LinkSource::WrappedOnFace { body, place, .. } => {
+                let mut bodies = vec![body.as_str()];
+                bodies.extend(place.anchor.iter().flat_map(|anchor| anchor.bodies()).filter(|b| *b != body.as_str()));
                 bodies
             }
             LinkSource::SketchCurve { .. }

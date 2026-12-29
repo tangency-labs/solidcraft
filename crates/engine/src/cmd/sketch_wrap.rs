@@ -5,15 +5,18 @@
 //! kernel's.
 //!
 //! Where the sketch lies on the face is what the command was given (`anchor`, `from`, `angle`,
-//! `flip`), saved with the link and written here alone.
+//! `flip`), saved with the link and written here alone. A point given finds a face, a corner, an edge or
+//! a sketch point now, while the command runs; the link keeps its name, never the point's nearest
+//! thing (`solidcraft_doc::project::pick_wrap`).
 
 use serde_json::Value;
-use solidcraft_sketch::{LinkKind, LinkSource, WrapPlace};
+use solidcraft_doc::project::{WrapNames, WrapShown, pick_wrap, same_spot, wrap_anchor_at, wrap_on_face, wrap_shown};
+use solidcraft_sketch::{LinkKind, LinkSource, WrapPlace, WrapSense, WrapSide};
 
-use super::sketch_project::{one_link, relink};
+use super::sketch_project::{one_link, relink, source};
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, str_, vec2, vec3};
-use crate::schema::sketch_wrap::{WrapParams, WrapResult};
+use crate::schema::sketch_wrap::{ANCHOR_MESSAGE, WrapParams, WrapResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -27,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] =
         .contract(&WRAP_CONTRACT)
         .output(output_schema_for::<WrapResult>)
         .params(concat!(
-            "source: an earlier flat sketch, by id or name, curves?: [ids] (default: all but construction, also those drawn later), face: [x,y,z] (a point on a cylindrical or conical face), body? (default: the body nearest the point), anchor?: [x,y,z] (where on the face the sketch's `from` point lies; default the face point), from?: [x,y] (default the sketch's origin), angle?: degrees from the way round the face to the sketch's X (default 0: its Y runs along the face, up where it can), flip?: bool (read from behind the face), link?: id (a wrapped sketch's link in the active sketch: change it to these values, keeping its ids). The curves keep their drawn lengths and angles along the face and follow the sketch and the face. Needs an active sketch: one linked 3D curve for each chain; the reply gives how many turns round they reach, how close they are, whether they run past the face's edges and what was left out",
+            "source: an earlier flat sketch, by id or name, curves?: [ids] (default: all but construction, also those drawn later), face: [x,y,z] (a point on a cylindrical or conical face, to find it by now; it is kept by name), body? (default: the body nearest the point), anchor?: {vertex: [x,y,z], body?} | {edge: [x,y,z], body?} | {sketch, point} | [x,y,z] (a point on one of these: a corner first, then a sketch point, then an edge; a bare spot on a face is refused) (where the sketch's `from` point lies: at the corner or sketch point; an edge running round the face gives how far along it, one running along the face how far round; what the anchor doesn't give, and without one everything, is taken from the sketch: level with its origin, on the side it faces), from?: [x,y] (default the sketch's origin), angle?: degrees from the way round the face to the sketch's X (default 0: its Y runs along the face, up where it can), flip?: bool (read from behind the face), link?: id (a wrapped sketch's link in the active sketch: change it to these values, keeping its ids). The curves keep their drawn lengths and angles along the face and follow the sketch and the face. Needs an active sketch: one linked 3D curve for each chain; the reply gives how many turns round they reach, how close they are, whether they run past the face's edges and what was left out",
             created_doc!()
         ))];
 
@@ -50,10 +53,6 @@ fn wrap_to_face(s: &mut Session, p: &Value) -> Result<Value> {
             ids.flatten().filter(|ids| !ids.is_empty()).ok_or_else(|| bad(cmd, "`curves` must list the ids of curves of the sketch"))?
         }
     };
-    let anchor = match p.get("anchor") {
-        None | Some(Value::Null) => at,
-        Some(v) => vec3(v).ok_or_else(|| bad(cmd, "`anchor` must be a point [x,y,z] on the face"))?,
-    };
     let from = match p.get("from") {
         None | Some(Value::Null) => cad_values::Vec2::ZERO,
         Some(v) => vec2(v).ok_or_else(|| bad(cmd, "`from` must be a point [x,y] of the wrapped sketch"))?,
@@ -73,9 +72,23 @@ fn wrap_to_face(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let body = str_(p, "body").unwrap_or("").to_string();
-    let src = LinkSource::WrappedOnFace { sketch, curves, body, at, place: Box::new(WrapPlace { anchor, from, angle, flip }), made: Vec::new() };
-    let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| -> std::result::Result<_, solidcraft_doc::DocError> {
-        let wrap = solidcraft_doc::project::wrap_on_face(st, src)?;
+    let anchor = match p.get("anchor") {
+        None | Some(Value::Null) => None,
+        Some(v) => match vec3(v) {
+            Some(at) => Some(anchor_at(s, cmd, active, &before, &body, at, link.as_deref())?),
+            None if v.is_array() => return Err(bad(cmd, ANCHOR_MESSAGE)),
+            None => match source(s, v, cmd)? {
+                x @ (LinkSource::Vertex { .. } | LinkSource::Edge { .. } | LinkSource::SketchPoint { .. }) => Some(x),
+                _ => return Err(bad(cmd, ANCHOR_MESSAGE)),
+            },
+        },
+    };
+    // Chosen as the picks are found, below.
+    let sense = WrapSense { up: cad_values::Vec3::Z, side: WrapSide::Front };
+    let place = Box::new(WrapPlace { anchor: anchor.map(Box::new), from, angle, flip, sense });
+    let src = LinkSource::WrappedOnFace { sketch, curves, body, at, place, made: Vec::new() };
+    let report = |st: &solidcraft_doc::ModelState, src: &LinkSource, names: &WrapNames| -> std::result::Result<_, solidcraft_doc::DocError> {
+        let wrap = wrap_on_face(st, src, names)?;
         let past_face = wrap.past_face(st);
         Ok((wrap, past_face))
     };
@@ -86,12 +99,23 @@ fn wrap_to_face(s: &mut Session, p: &Value) -> Result<Value> {
             let doc = super::sketch_project::placed_candidate(s, &s.doc);
             let named: Vec<&str> = src.bodies().into_iter().filter(|b| !b.is_empty()).collect();
             let st = super::sketch_project::state_for_sketch(s, &doc, active, &before, &named).map_err(|e| bad(cmd, e.to_string()))?;
-            let r = report(&st, &src).map_err(|e| bad(cmd, e.to_string()))?;
+            let r = pick_wrap(&st, &src, None).and_then(|(src, names)| report(&st, &src, &names)).map_err(|e| bad(cmd, e.to_string()))?;
             drop(st);
             drop(doc);
             (one_link(s, cmd, LinkKind::Include, src)?, r)
         }
-        Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::WrappedOnFace { .. }), |st, _, src| report(st, src))?,
+        Some(link) => relink(
+            s,
+            cmd,
+            &link,
+            src,
+            |old| matches!(old, LinkSource::WrappedOnFace { .. }),
+            |st, old, src| {
+                let (picked, names) = pick_wrap(st, src, Some(old))?;
+                *src = picked;
+                Ok((report(st, src, &names)?, Some(names)))
+            },
+        )?,
     };
     serde_json::to_value(WrapResult {
         made,
@@ -104,4 +128,43 @@ fn wrap_to_face(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     })
     .map_err(|e| bad(cmd, e.to_string()))
+}
+
+impl Session {
+    /// Where the picks of the wrapped sketch `link` of the sketch being edited are now, in that
+    /// sketch's frame; `None` when it is no wrap.
+    pub fn wrap_shown(&self, link: &str) -> Option<WrapShown> {
+        let active = super::sketch_store::active(self)?;
+        let link = self.doc.sketch(active).ok()?.link(link)?;
+        let before = self.model.state_before(active);
+        let doc = super::sketch_project::placed_candidate(self, &self.doc);
+        let named: Vec<&str> = link.source.bodies().into_iter().filter(|b| !b.is_empty()).collect();
+        let st = super::sketch_project::state_for_sketch(self, &doc, active, &before, &named).ok()?;
+        wrap_shown(&st, link)
+    }
+}
+
+/// What a wrap in sketch `active`, round `body`, is placed by at the bare point `at`: what the link
+/// `link` that is changed already has picked there, else what is there in the model the sketch reads.
+fn anchor_at(
+    s: &Session,
+    cmd: &str,
+    active: u64,
+    before: &solidcraft_doc::ModelState,
+    body: &str,
+    at: cad_values::Vec3,
+    link: Option<&str>,
+) -> Result<LinkSource> {
+    let old = link.and_then(|link| s.doc.sketch(active).ok()?.link(link));
+    if let Some(LinkSource::WrappedOnFace { place, .. }) = old.map(|link| &link.source)
+        && let Some(anchor @ (LinkSource::Vertex { at: was, .. } | LinkSource::Edge { at: was, .. })) = place.anchor.as_deref()
+        && same_spot(*was, at)
+    {
+        return Ok(anchor.clone());
+    }
+    let doc = super::sketch_project::placed_candidate(s, &s.doc);
+    let named: Vec<&str> = Some(body).into_iter().filter(|b| !b.is_empty()).collect();
+    let st = super::sketch_project::state_for_sketch(s, &doc, active, before, &named).map_err(|e| bad(cmd, e.to_string()))?;
+    let sketches: Vec<u64> = st.sketches.iter().map(|sketch| sketch.feature).filter(|id| *id != active).collect();
+    wrap_anchor_at(&st, body, at, &sketches).map_err(|e| bad(cmd, e.to_string()))
 }
