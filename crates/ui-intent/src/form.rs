@@ -1,6 +1,7 @@
 //! Semantic tool forms. Hosts read stable field identities and edit only their bound draft
 //! values. A button records an intent. The tool controller handles that intent after rendering.
 //! Sections contain ordinary fields, including when a host elects to collapse the section.
+pub mod registration;
 pub mod weld;
 
 use std::ops::RangeInclusive;
@@ -386,12 +387,16 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// How many rows show before the list scrolls; None: ten.
+    pub rows: Option<u8>,
 }
 #[derive(Default)]
 pub struct PickOutcome {
     /// The host presented the pick (a collapsed group presents none of its fields).
     pub shown: bool,
     pub activate: bool,
+    /// `activate` or `clear` came from the keyboard, which stays on the pick field.
+    pub by_keyboard: bool,
     pub chip_hovered: bool,
     pub clear: bool,
     pub toggle: bool,
@@ -401,6 +406,15 @@ pub struct PickOutcome {
     /// A row's own turn set, in degrees.
     pub turned: Option<(usize, f64)>,
 }
+/// Which typeface-preview set a searchable font dropdown renders for its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontPreview {
+    /// Sketch text and plugin font fields (`Liberation Sans` built-in + installed families).
+    Sketch,
+    /// Weld symbol look (`Default`, `Proportional`, `Monospace` + installed families).
+    Weld,
+}
+
 pub enum Accessory<'a> {
     TextAction {
         label: &'a str,
@@ -431,6 +445,7 @@ pub enum Accessory<'a> {
         placeholder: &'a str,
         options: Vec<(&'a str, &'a str)>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
     },
     Scroll {
         visible_rows: usize,
@@ -450,6 +465,9 @@ pub enum Accessory<'a> {
     Readouts {
         namespace: &'a str,
         secondary_label: Option<&'a str>,
+        /// Rows stacked one under another, each wrapping to the width, instead of a table: for
+        /// names too long to cut short (a refusal's faces).
+        wrapped: bool,
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
@@ -546,6 +564,13 @@ pub enum Accessory<'a> {
     ColorWheel {
         label: &'a str,
         rgb: &'a mut [u8; 3],
+        activated: &'a mut bool,
+    },
+    ColorWheelToggle {
+        label: &'a str,
+        caption: &'a str,
+        rgb: &'a mut [u8; 3],
+        automatic: &'a mut bool,
         activated: &'a mut bool,
     },
     Paint {
@@ -679,6 +704,9 @@ pub struct Readout {
     pub copy_text: String,
     pub selected: Option<bool>,
     pub copy: bool,
+    /// Drawn in the error colour: a row standing for something refused (a face the view rings
+    /// in that colour while the row is under the pointer).
+    pub flagged: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.
@@ -820,14 +848,14 @@ pub enum Control<'a> {
         options: Vec<(&'a str, &'a str, Option<&'a str>)>,
         custom: Option<&'a str>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
         chosen: &'a mut Option<String>,
     },
     Emphasis {
         label: &'a str,
         bold: &'a mut bool,
         italic: &'a mut bool,
-        bold_enabled: bool,
-        names: [&'a str; 3],
+        names: [&'a str; 2],
     },
     TextAlignment {
         label: &'a str,
@@ -878,6 +906,13 @@ pub enum Control<'a> {
     Toggles {
         label: &'a str,
         items: Vec<(&'a str, &'a str, &'a mut bool)>,
+    },
+    /// Unlabelled segmented selector that spans the full form width (opt-in so existing
+    /// labelled/unlabelled `Field::segments` rows keep their standard control-column layout).
+    FullWidthSegments {
+        selected: &'a mut usize,
+        options: &'a [&'a str],
+        targets: &'a [&'a str],
     },
 }
 
@@ -954,6 +989,10 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
                 }
                 Element::Control(Control::MixedIcons { options, states, .. }) => same_length(field.id, options.len(), states.len(), "states")?,
                 Element::Control(Control::Actions { buttons }) => unique(buttons.iter().map(|button| button.0), field.id)?,
+                Element::Control(Control::FullWidthSegments { options, targets, .. }) if !targets.is_empty() => {
+                    same_length(field.id, options.len(), targets.len(), "targets")?;
+                    unique(targets.iter().copied(), field.id)?;
+                }
                 _ => {}
             }
             if !field.children().is_empty() {

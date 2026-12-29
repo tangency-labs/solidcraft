@@ -81,7 +81,7 @@ fn a_round_edge_shows_its_diameter_radius_and_circumference() {
     };
     h.app.session.selection = vec![edge(&h, on_rim)];
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert_eq!(rows.get(1), Some(&row("R", crate::prefs::show_mm(&h.app, 5.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
 }
@@ -178,6 +178,16 @@ fn several_edges_show_their_count_and_total_length() {
     assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
 }
 
+/// Edges that close a flat loop show the area inside as well, in any order (#37717).
+#[test]
+fn edges_of_a_closed_loop_show_the_area_inside() {
+    let mut h = block();
+    let top = [[5.0, 0.0, 30.0], [5.0, 20.0, 30.0], [0.0, 10.0, 30.0], [10.0, 10.0, 30.0]];
+    h.app.session.selection = top.map(|[x, y, z]| edge(&h, Vec3::new(x, y, z))).to_vec();
+    let area = row(solidcraft_ui_text::tr_by_id("measure.enclosed_area"), crate::prefs::show_mm(&h.app, 200.0, 2));
+    assert_eq!(readout(&mut h), vec![row("4 edges", crate::prefs::show_mm(&h.app, 60.0, 1)), area]);
+}
+
 /// Two edges show their total length as several do, with their distance and angle (#6560).
 #[test]
 fn two_edges_show_their_total_length_with_their_distance() {
@@ -214,7 +224,7 @@ fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
     };
     h.app.session.selection = rim.clone();
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
     assert!(!rows.iter().any(|(l, _)| l.contains("edges")), "one edge, not a total: {rows:?}");
     // With the bottom circle as well: two edges, each circumference once.
@@ -225,7 +235,41 @@ fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
     assert_eq!(readout(&mut h), vec![row("2 edges", crate::prefs::show_mm(&h.app, total, 1))]);
 }
 
-/// Off by default: nothing shows until Preferences › Interface turns it on.
+#[test]
+fn quick_measurement_controls_share_one_saved_setting() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let design = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.frames(3);
+    h.step(&json!({"start":"inspect.measure"})).unwrap();
+    h.step(&json!({"click":{"handle":"measure:quick_measure"}})).unwrap();
+    assert!(h.app.preferences.quick_measure);
+    assert!(h.app.dialog.is_some());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0))];
+    assert_eq!(readout(&mut h), vec![row("Length", crate::prefs::show_mm(&h.app, 10.0, 1))]);
+    let mut restored = crate::SolveApp::new(Default::default(), Default::default());
+    restored.load_prefs(&h.app.prefs());
+    assert!(restored.preferences.quick_measure);
+
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+    h.step(&json!({"click":{"handle":"view:quick_measure"}})).unwrap();
+    assert!(!h.app.preferences.quick_measure);
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("measure:quick").is_none());
+    h.call("ui.palette", json!({"text":"quickmeasure"}));
+    h.frames(2);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.preferences.quick_measure);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), design);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// The readout stays hidden until the user enables Quick measurement.
 #[test]
 fn quick_measurement_is_off_until_turned_on() {
     assert!(!crate::prefs::Prefs::default().quick_measure);
@@ -324,6 +368,40 @@ fn a_click_on_a_distance_opens_its_x_y_and_z_distances() {
     h.frames(2);
     click(&mut h);
     assert_eq!(h.app.quick_measure.lines(&h.app), one);
+}
+
+/// #42541: a round sketch ellipse is as far from a circle about its centre all the way round, so
+/// the measurement can't prove its closest distance. Quick measurement marks the distance and the
+/// Measure panel says that it is approximate, with the reason. An exact distance has neither.
+#[test]
+fn an_approximate_closest_distance_says_so() {
+    let mut h = harness();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let curve = |r: serde_json::Value| r["curves"][0].as_str().unwrap().to_string();
+    let ellipse = curve(h.app.run("sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 10})).unwrap());
+    let circle = curve(h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 20})).unwrap());
+    let other = curve(h.app.run("sketch.circle.center", json!({"center": [50, 0], "radius": 5})).unwrap());
+    h.frames(2);
+    let distance = |h: &Harness, d: f64, about: &str| row("Distance", format!("{about}{}", crate::prefs::show_mm(&h.app, d, 1)));
+    for (with, d, exact) in [(&ellipse, 10.0, false), (&other, 25.0, true)] {
+        h.app.session.selection = [with, &circle].map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).to_vec();
+        let rows = readout(&mut h);
+        assert!(rows.contains(&distance(&h, d, if exact { "" } else { "≈ " })), "{rows:?}");
+        let r = h.app.session.measure_items(&h.app.session.selection);
+        let note = crate::quick_measure::approximate_note(&r);
+        if exact {
+            assert_eq!(note, None, "{r}");
+        } else {
+            let note = note.unwrap();
+            assert!(note.starts_with("The closest distance is approximate: the search") && note.contains("mm less"), "{note}");
+        }
+        h.app.start("inspect.measure");
+        h.frames(4);
+        assert!(crate::scenario::rect_of("dialog:report:distance").is_some() || crate::scenario::rect_of("dialog:list:distance_mm").is_some());
+        assert_eq!(crate::scenario::rect_of("measure:closest_approximate").is_some(), !exact, "the panel's note, exact: {exact}");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(h.app.dialog.is_none());
+    }
 }
 
 /// The measurement is computed off the window thread and lands a frame or so after the selection

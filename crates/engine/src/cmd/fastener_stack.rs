@@ -167,7 +167,7 @@ impl Scene {
         for (i, b) in st.bodies.iter().enumerate() {
             if !s.doc.parts.contains_key(&s.doc.model_body_component(b)) {
                 solids.push(i);
-                bodies.push(&b.body);
+                bodies.push(b);
             }
         }
         let o = solidcraft_feature_holes::hole_stacks_data::Options {
@@ -176,7 +176,7 @@ impl Scene {
             slots: true,
             diameters: Vec::new(),
         };
-        let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&bodies, &o).map_err(|e| bad(cmd, e.to_string()))?;
+        let out = crate::cmd::holes::stacks_of(&s.doc, &st, &bodies, &o).map_err(|e| bad(cmd, e.to_string()))?;
         let mut runs = Vec::new();
         for stack in &out.stacks {
             let mut layers: Vec<Layer> =
@@ -455,7 +455,7 @@ pub(super) fn resolve(s: &Session, o: &Opts, family: &str, size: &str, sh: &Shap
         // The head sits at the end of the wall the pick is nearest, the shank runs to the other.
         let (near, far) = if along(e0, axis, wall.at).abs() <= along(e1, axis, wall.at).abs() { (e0, e1) } else { (e1, e0) };
         let shank = if along(near, axis, far) >= 0.0 { axis } else { axis * -1.0 };
-        let Some(fit) = scene.fit(near, shank, d, WASHER_SLACK) else {
+        let Some(fit) = scene.fit(wall.flat_support.unwrap_or(near), shank, d, WASHER_SLACK) else {
             warnings.push(format!("auto_length: no hole stack found at pick {n}"));
             continue;
         };

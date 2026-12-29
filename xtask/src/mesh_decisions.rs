@@ -82,8 +82,7 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/eval.rs:MeshDigest::matches", "mesh-body imports: compares retained source-array identities"),
     ("crates/doc/src/eval.rs:ModelBody::display_plan", "the display plan"),
     ("crates/doc/src/eval.rs:ModelBody::gpu_plan_at", "the display plan in the form the GPU evaluates"),
-    ("crates/doc/src/eval.rs:ModelBody::mesh", "the display mesh"),
-    ("crates/doc/src/eval.rs:ModelBody::mesh_in_place", "the display mesh where the body stands"),
+    ("crates/doc/src/eval.rs:ModelBody::read_mesh_in_place", "the display mesh where the body stands"),
     ("crates/doc/src/eval.rs:ModelBody::plan_mesh", "the display plan's mesh"),
     ("crates/doc/src/eval.rs:ModelBody::plan_mesh_at", "the display plan's mesh"),
     ("crates/doc/src/eval.rs:ModelBody::plan_mesh_in_place_at", "the display plan's mesh where the body stands"),
@@ -102,7 +101,12 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/forms/profile/partition.rs:display_mesh", "the Surface display's skin triangles and logical guide drawing"),
     ("crates/doc/src/name_lookup.rs:mesh_body_edges", "mesh bodies: an imported mesh body's edges, which are its mesh's, for finding one by name"),
     ("crates/doc/src/placement_reuse.rs:same_feature", "mesh bodies: compares imported mesh source-array identities"),
-    ("crates/doc/src/project.rs:section_segments", "mesh bodies only: B-rep sections use the exact trimmed-face query"),
+    (
+        "crates/doc/src/project.rs:section_segments",
+        "mesh bodies, and the sections of links made up to 0.68.0 (project_sampled.rs): every other B-rep section uses the exact trimmed-face query",
+    ),
+    ("crates/doc/src/project_sampled.rs:body_section", "a link made up to 0.68.0 keeps the curves it was made with, which later features name"),
+    ("crates/doc/src/project_sampled.rs:face_section", "a link made up to 0.68.0 keeps the curves it was made with, which later features name"),
     ("crates/doc/src/project3d.rs:flat_outline", "mesh bodies: the flat patch of an imported mesh's triangles that a face pick on it means"),
     ("crates/doc/src/project3d.rs:iso_curve", "mesh bodies only: B-rep iso curves use exact surface parameters and trims"),
     ("crates/engine/src/cmd/file.rs:mesh_data", "mesh bodies: copies a linked mesh body's data"),
@@ -117,6 +121,10 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "crates/engine/src/cmd/sketch_inspect.rs:mesh_body_minimum_radii",
         "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
     ),
+    (
+        "crates/engine/src/version_compare.rs:display_triangles",
+        "the triangles a version compare colours; whether each piece changed is measured on the other version's exact faces",
+    ),
     ("crates/kernel-solidcore/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
     ("crates/kernel-solidcore/src/body.rs:Body::display_plan", "the display plan the viewport draws, the router's or the held kernel's"),
     ("crates/kernel-solidcore/src/body.rs:Body::mesh_with_plan", "the display mesh of a display plan made already"),
@@ -127,7 +135,7 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
 
 /// What a function does with a mesh, the patterns the check matches:
 /// - `.mesh(t)` (one argument): `kernel::Body::mesh`, a body's tessellation;
-/// - `.mesh()` (none), in [`MODEL_BODY_CRATES`]: `ModelBody::mesh`, its display mesh;
+/// - `.mesh()` or `.try_mesh()` (none), in [`MODEL_BODY_CRATES`]: a model body's display mesh;
 /// - `.mesh_plan(t)`, `.mesh_of(plan)`: the tessellation plan and the mesh it evaluates to;
 /// - `.plan_mesh()`, `.plan_mesh_at(q)`, `.display_plan()`, `.display_plan_at(q)`: the display
 ///   plan and its mesh;
@@ -138,6 +146,7 @@ fn site_uses(call: &Call, model_body: bool) -> Option<&'static str> {
     match (call, call.name()) {
         (Call::Method { args: 1, .. }, "mesh") => Some(".mesh(t)"),
         (Call::Method { args: 0, .. }, "mesh") if model_body => Some(".mesh()"),
+        (Call::Method { args: 0, .. }, "try_mesh") if model_body => Some(".try_mesh()"),
         (Call::Method { .. }, "mesh_plan") => Some(".mesh_plan()"),
         (Call::Method { .. }, "mesh_of") => Some(".mesh_of()"),
         (Call::Method { .. }, "plan_mesh" | "plan_mesh_at") => Some(".plan_mesh()"),
@@ -283,14 +292,20 @@ pub(crate) fn module_files(file: &Path, owns_dir: bool, out: &mut Vec<PathBuf>) 
     let source = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let ast = syn::parse_file(&source).map_err(|e| format!("{}: cannot parse Rust source: {e}", file.display()))?;
     out.push(file.to_path_buf());
+    for (child, owns) in modules_of(&ast, file, owns_dir) {
+        module_files(&child, owns, out)?;
+    }
+    Ok(())
+}
+
+/// The files of the out-of-line modules that `file`, parsed as `ast`, declares, each with whether it
+/// owns its directory.
+pub(crate) fn modules_of(ast: &syn::File, file: &Path, owns_dir: bool) -> Vec<(PathBuf, bool)> {
     let here = file.parent().unwrap_or(Path::new("."));
     let dir = if owns_dir { here.to_path_buf() } else { here.join(file.file_stem().unwrap_or_default()) };
     let mut children = Vec::new();
     declared_modules(&ast.items, here, &dir, &mut children);
-    for (child, owns) in children {
-        module_files(&child, owns, out)?;
-    }
-    Ok(())
+    children
 }
 
 /// The files of the out-of-line modules `items` declare, each with whether it owns its directory.
@@ -558,6 +573,7 @@ mod tests {
         let keys: Vec<&str> = s.keys().map(String::as_str).collect();
         assert_eq!(keys, ["Sheet::near", "decides", "display_mesh", "in_macro", "inner::nearest"]);
         assert_eq!(s["display_mesh"], [".triangles", ".mesh()"]);
+        assert_eq!(found("fn checked(mb: &ModelBody) -> bool { mb.try_mesh().is_ok() }")["checked"], [".try_mesh()"]);
         assert_eq!(s["Sheet::near"], ["mesh_box()", "body_box()"]);
         // In the kernel the argument-less `mesh()` is a T-spline's control net.
         assert!(sites("fn regular(ts: &TSpline) -> bool { ts.mesh().is_regular() }", false).unwrap().is_empty());
