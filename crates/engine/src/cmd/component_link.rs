@@ -47,8 +47,8 @@ mod link_reads_cache;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;
-pub(super) use extract::same_shape;
 pub(crate) use extract::unlinked;
+pub(super) use extract::{Likeness, moved_likeness};
 #[path = "component_link_tree.rs"]
 mod tree;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};

@@ -90,7 +90,7 @@ impl Shape {
 
 /// What a comparison of two solids found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Likeness {
+pub(in crate::cmd) enum Likeness {
     Same,
     Different,
     /// They measure the same, and the comparison of their faces could not decide.
@@ -154,7 +154,12 @@ fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool
 }
 
 /// Whether two bodies are the same solid, each moved by its offset.
-fn moved_likeness(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<Likeness> {
+pub(in crate::cmd) fn moved_likeness(
+    a: &ModelBody,
+    a_offset: &solidcraft_doc::Mat,
+    b: &ModelBody,
+    b_offset: &solidcraft_doc::Mat,
+) -> Result<Likeness> {
     if a_offset == b_offset && (a.body.same(&b.body) || same_record(&a.body, &b.body)) {
         return Ok(Likeness::Same);
     }
