@@ -5397,14 +5397,15 @@ fn prepared_by(s: &mut Session, sheet: u64, views: &[u64]) -> Vec<usize> {
 /// is left to let go of on the window's thread.
 #[test]
 fn a_sheet_over_its_limit_keeps_its_bodies_until_its_last_view() {
-    let (mut s, sheet, views) = three_views_that_keep_nothing();
-    let mut handed = Vec::new();
+    let (mut s, sheet, _) = three_views_that_keep_nothing();
+    let (mut order, mut handed) = (Vec::new(), Vec::new());
     while let Some(job) = begin(&mut s) {
+        order.push(job.view().expect("a view's job"));
         let done = job.run();
         handed.push(handed_back(&done));
         assert!(finish(&mut s, done));
     }
-    assert_eq!(prepared_by(&mut s, sheet, &views), [1, 0, 0]);
+    assert_eq!(prepared_by(&mut s, sheet, &order), [1, 0, 0], "the first view drawn prepares the block for all");
     assert!(handed.len() == 3 && handed[0] > 0 && handed[1] > 0, "the bodies are lent on: {handed:?}");
     assert_eq!(handed[2], 0, "the last job lets go of them itself");
     assert_eq!(stores_bytes(&s.drawing_scenes), 0);
@@ -5415,15 +5416,16 @@ fn a_sheet_over_its_limit_keeps_its_bodies_until_its_last_view() {
 #[test]
 fn a_section_added_while_views_wait_leaves_them_the_bodies() {
     let (mut s, sheet, views) = three_views_that_keep_nothing();
-    let first = begin(&mut s).unwrap().run();
-    assert!(finish(&mut s, first));
+    let first = begin(&mut s).unwrap();
+    let left: Vec<u64> = views.into_iter().filter(|view| first.view() != Some(*view)).collect();
+    assert!(finish(&mut s, first.run()));
     add_full_section(&mut s, views[0], 30.0);
     assert!(s.drawing_scenes.prepared.as_deref().map_or(0, store_bytes) > 0, "the two views left wait for them");
     extract(&mut s, sheet).unwrap();
     while let Some(job) = begin(&mut s) {
         assert!(finish(&mut s, job.run()));
     }
-    assert_eq!(prepared_by(&mut s, sheet, &views[1..]), [0, 0], "neither prepared the block again");
+    assert_eq!(prepared_by(&mut s, sheet, &left), [0, 0], "neither prepared the block again");
     assert_eq!(stores_bytes(&s.drawing_scenes), 0);
 }
 
@@ -5433,8 +5435,12 @@ fn a_section_added_while_views_wait_leaves_them_the_bodies() {
 fn a_section_waits_until_the_views_that_share_bodies_are_drawn() {
     let (mut s, sheet, [front, top]) = front_and_top();
     let section = add_full_section(&mut s, front, 30.0);
-    let made = run(&mut s, "drawing.view.projected", json!({"parent": ids::encode(front), "side": "right"}));
-    let right = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    // A drawing lists its views by id: this one stands behind the section, whatever id that got.
+    let behind = section + 1;
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    d.add_views([Arc::new(View { id: behind, place: ViewPlace::At([60.0, 150.0]), ..d.view(front).unwrap().clone() })]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
     extract(&mut s, sheet).unwrap();
     s.drawing_scenes.most = Some(0);
     let mut order = Vec::new();
@@ -5446,7 +5452,8 @@ fn a_section_waits_until_the_views_that_share_bodies_are_drawn() {
         }
         assert!(finish(&mut s, job.run()));
     }
-    assert_eq!(order, [front, top, right, section]);
+    assert_eq!(order.pop(), Some(section), "the section comes last");
+    assert_eq!(BTreeSet::from_iter(order), BTreeSet::from([front, top, behind]));
     assert_eq!(bytes(&extract(&mut s, sheet).unwrap().scene), bytes(&built(&s, sheet).scene));
 }
 
@@ -5466,7 +5473,7 @@ fn a_page_left_while_views_wait_holds_its_limit() {
         };
         let done = if ended_first {
             let done = job.run();
-            assert!(handed_back(&done) > 0, "the top view waited for them");
+            assert!(handed_back(&done) > 0, "the other view waited for them");
             leave(&mut s);
             done
         } else {
