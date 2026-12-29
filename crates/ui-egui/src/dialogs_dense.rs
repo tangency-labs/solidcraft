@@ -928,12 +928,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 Kind::Text(_) => "sketch_panel.text_hint",
                 Kind::TextMove(_) => "sketch_panel.move_hint",
                 Kind::EditParam { .. } => "sketch_panel.dimension_hint",
+                Kind::SketchModify(_) if d.line_corner.is_some() => "sketch_panel.dimension_hint",
                 _ => "dialog.selection_guidance",
             };
             tr(key).to_owned()
         };
         render(host, [Field::hint("tool", &prompt).with_help(&prompt)]);
-        if matches!(&d.kind, Kind::SketchModify(k) if k.previews()) {
+        if !d.inputs.is_empty() && matches!(&d.kind, Kind::SketchModify(k) if k.previews()) {
             let label = d.active_input().map(|input| tr(input.label)).unwrap_or_else(|| tr("Objects"));
             let step = tr!("dialog.selection_step", step = &(d.active + 1).to_string(), total = &d.inputs.len().to_string(), input = label);
             render(host, [Field::hint("step", &step).with_help(tr!("dialog.selection_guidance"))]);

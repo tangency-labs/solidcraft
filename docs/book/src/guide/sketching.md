@@ -184,6 +184,11 @@ pointer says Tangent Arc, and the next click ends an arc tangent to the last seg
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
 
+To round a corner you have already drawn, choose **Round last corner** in Line's **Feature Options**
+after drawing two straight segments of a profile. Enter the radius in **Fillet**. The preview marks the part of
+each line to trim. Choose **OK** to round the corner and keep drawing from the same endpoint.
+**Esc** leaves the corner sharp. **Undo** restores the sharp corner in one step.
+
 To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
 Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
 a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
