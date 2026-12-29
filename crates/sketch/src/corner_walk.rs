@@ -14,7 +14,10 @@ use std::collections::BTreeMap;
 
 use cad_values::{Vec2, Vec3};
 
-use super::{Analysis, Budget, DrivingValues, Hold, SolveReport, Turned, Walked, flips, solve_from, solved_for, steppable, value_at, walked};
+use super::{
+    Analysis, Budget, DrivingValues, Hold, SmoothJoint, SolveReport, Turned, Walked, doubled_joints, flips, solve_from, solved_for, steppable,
+    value_at, walked,
+};
 use crate::model::{ConstraintKind, CurveKind, Sketch};
 use crate::union_find::{find, union};
 
@@ -88,8 +91,16 @@ pub fn turns_a_corner(solved: &Sketch, before: &[Vec2]) -> bool {
 /// `sk` is `start` (the stored sketch, solved for the values `old`, with its new values) solved in
 /// one jump. When that turned a corner, solve the edit again on the way there (see the module) and
 /// put that in `sk`. `None`, and `sk` as it was, when no corner turned or the walk doesn't arrive
-/// with every corner and side as it was.
-pub(super) fn keep_corners(sk: &mut Sketch, start: &Sketch, old: &DrivingValues, analysis: Analysis, budget: &mut Budget) -> Option<SolveReport> {
+/// with every corner and side as it was, and none of `joints` (the smooth joints of `start`) doubled
+/// back.
+pub(super) fn keep_corners(
+    sk: &mut Sketch,
+    start: &Sketch,
+    old: &DrivingValues,
+    joints: &[SmoothJoint],
+    analysis: Analysis,
+    budget: &mut Budget,
+) -> Option<SolveReport> {
     let changed: Vec<(usize, f64, f64)> = start
         .constraints
         .iter()
@@ -141,7 +152,10 @@ pub(super) fn keep_corners(sk: &mut Sketch, start: &Sketch, old: &DrivingValues,
         // An edit, not a drag to where `last` is: what nothing ties down may move as a whole.
         let report = solve_from(&mut step, &Hold::default(), Some(&last.0), step_analysis, Some(&[]), &mut own);
         budget.charge_numeric(left.saturating_sub(own.numeric_left().unwrap_or(0)));
-        let kept = report.ok() && !any_turned(&corners, &walked(&step).0, &before.0) && flips(&step, &stored, Turned::Both, 0.0).is_empty();
+        let kept = report.ok()
+            && !any_turned(&corners, &walked(&step).0, &before.0)
+            && flips(&step, &stored, Turned::Both, 0.0).is_empty()
+            && doubled_joints(&step, joints).is_empty();
         kept.then_some((step, report))
     };
     let (first, _) = solve(FIRST_STEP, &before, &before, Analysis::StatusOnly)?;
