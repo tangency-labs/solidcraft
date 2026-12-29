@@ -1587,6 +1587,14 @@ impl Body {
         refused("edges on shared edges")
     }
 
+    /// Every two open edges that lie on each other.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn open_edges_on_each_other(&self, _tol: f64) -> Result<Vec<[usize; 2]>> {
+        refused("open edges on each other")
+    }
+
     /// Whether the body reads back in the kernel's own form.
     ///
     /// # Errors

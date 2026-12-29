@@ -6484,30 +6484,25 @@ fn joined_first(pieces: Vec<Piece>, outlines: &[(usize, Vec<[f64; 3]>, bool)], r
 /// its sheet: where slots or openings lie on both sides of a wall, its sheet can be joined to the
 /// sheets on the one side of it only ([`stitch_two_sided`]). Said once of two sheets, on the one that
 /// stands on the other. `tol` is the distance the edges were sewn at.
-fn left_open(sewn: &Piece, sheets: &[Sheet], tol: f64) -> Vec<(usize, String)> {
+fn left_open(sewn: &Piece, sheets: &[Sheet], tol: f64) -> Result<Vec<(usize, String)>> {
     let q = Query::of(&sewn.body);
-    // Each open edge: its face's sheet, its ends and its middle.
-    let mut open: Vec<(usize, [Vec3; 3])> = Vec::new();
-    for e in 0..sewn.body.edge_count() {
-        let (&[f], Some([t0, t1])) = (q.edge_faces(e).as_slice(), q.edge_interval(e)) else { continue };
-        let at = |t: f64| q.edge_at(e, t).map(|(p, _)| p);
-        if let (Some(a), Some(m), Some(b)) = (at(t0), at(0.5 * (t0 + t1)), at(t1)) {
-            open.push((sewn.of.get(f).copied().unwrap_or(usize::MAX), [a, m, b]));
-        }
-    }
-    let same = |[a, m, b]: [Vec3; 3], [c, n, d]: [Vec3; 3]| m.dist(n) <= tol && (a.dist(c).max(b.dist(d)) <= tol || a.dist(d).max(b.dist(c)) <= tol);
-    // In the order of their middles along x, only the few beside each are held against it.
-    open.sort_by(|(_, [_, m, _]), (_, [_, n, _])| m.x.total_cmp(&n.x));
+    let on_each_other = sewn.body.open_edges_on_each_other(tol);
+    let on_each_other =
+        on_each_other.map_err(|e| stop_or(e, |e| DocError::Invalid(format!("midsurface: reading the sewn sheets' open edges: {e}"))))?;
+    let sheet_of = |e: usize| q.edge_faces(e).first().and_then(|f| sewn.of.get(*f)).copied().unwrap_or(usize::MAX);
     let stood = |k: usize| sheets.get(k).is_some_and(|s| s.stood);
     let mut pairs: Vec<[usize; 2]> = Vec::new();
-    for (i, (k, mine)) in open.iter().enumerate() {
-        for (l, theirs) in open.iter().skip(i + 1).take_while(|(_, [_, n, _])| n.x - mine[1].x <= tol) {
-            if same(*mine, *theirs) {
-                let pair = if stood(*l) && !stood(*k) { [*l, *k] } else { [*k, *l] };
-                if !pairs.contains(&pair) {
-                    pairs.push(pair);
-                }
-            }
+    for [e, o] in on_each_other {
+        let (k, l) = (sheet_of(e), sheet_of(o));
+        let pair = if stood(k) == stood(l) {
+            [k.min(l), k.max(l)]
+        } else if stood(l) {
+            [l, k]
+        } else {
+            [k, l]
+        };
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
         }
     }
     pairs.sort_unstable();
@@ -6517,7 +6512,7 @@ fn left_open(sewn: &Piece, sheets: &[Sheet], tol: f64) -> Vec<(usize, String)> {
         // (a sewing that kept no history of its faces)
         _ => (first, format!("a joint of two sheets {MADE_IN_PART}")),
     };
-    pairs.into_iter().map(note).collect()
+    Ok(pairs.into_iter().map(note).collect())
 }
 
 /// What [`left_open`] says of a joint.
@@ -6589,7 +6584,7 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<(Vec<Body>, Vec<(us
             let stood = outlines.iter().any(|(_, _, stood)| *stood);
             let sewn = sewn_into_one(&refs, places.is_some(), sew, stood).map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?;
             let distance = stitch_distance(&refs.iter().map(|p| &p.body).collect::<Vec<_>>(), 0.0);
-            let open = if stood { left_open(&sewn, sheets, distance) } else { Vec::new() };
+            let open = if stood { left_open(&sewn, sheets, distance)? } else { Vec::new() };
             Ok((vec![sewn.body], open))
         }
     }

@@ -81,6 +81,22 @@ impl Body {
         Ok(self.shared_edges_lain_on(tol)?.into_iter().map(|on| on.edge).collect())
     }
 
+    /// Every two open edges of the body, as [`stitch_two_sided`] made it at `tol`, that lie on each
+    /// other from end to end: where two faces meet and are not sewn
+    /// ([`solidcore_ops::stitch::open_edges_on_each_other`], measured as the stitch pairs edges, to `tol`, taken as
+    /// [`Body::edges_on_shared_edges`] takes it). Record edge indices, the lower first in each pair,
+    /// the pairs in order.
+    ///
+    /// # Errors
+    /// Those of [`Body::edges_on_shared_edges`].
+    pub fn open_edges_on_each_other(&self, tol: f64) -> Result<Vec<[usize; 2]>> {
+        const WHAT: &str = "open edges on each other";
+        let form = self.ops_body_result(WHAT, || failed(format!("{WHAT}: a mesh body has none")))?;
+        let (body, order) = &*form;
+        crate::watch::under_stop(|| solidcore_ops::stitch::open_edges_on_each_other(body, order, pairing_distance(self.size(), tol)))
+            .map_err(|e| crate::body::ops_failure(WHAT, e))
+    }
+
     /// [`Body::edges_on_shared_edges`], each with the shared edge it lies along.
     fn shared_edges_lain_on(&self, tol: f64) -> Result<Vec<solidcore_ops::stitch::EdgeOnShared>> {
         const WHAT: &str = "edges on shared edges";

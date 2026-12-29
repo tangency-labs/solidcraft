@@ -3,7 +3,8 @@
 
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_sheets, stitch_two_sided,
+    edges_on_shared_edges, gather, open_edges, open_edges_on_each_other, sew, stitch,
+    stitch_sheets, stitch_two_sided,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -137,6 +138,72 @@ fn an_edge_along_a_shared_one_is_listed_once() {
             let refused = edges_on_shared_edges(&sewn, &order, reach).unwrap_err();
             assert_eq!(refused, Error::Argument, "{reach}");
         }
+    }
+}
+
+/// Sheets gathered, not sewn, by the open edges that lie on each other. Three unit squares on the
+/// z axis have an edge each there: three pairs, whichever comes first; two of them, one. A square
+/// half a side up the axis shares only part of the line, and one a millimetre off it only at a reach
+/// past that. Two faces with one chord, one straight there and one arched, have both ends in common
+/// and nothing between. Sewn, the two squares have no open edge left there.
+#[test]
+fn open_edges_on_each_other_are_those_from_end_to_end() {
+    all_fixes();
+    let out = |x: f64, y: f64, x0: f64, up: f64| {
+        let (a, b) = ([x0, 0.0, up], [x0, 0.0, up + 1.0]);
+        sheet(&[a, [x0 + x, y, up], [x0 + x, y, up + 1.0], b])
+    };
+    let on_axis = [out(1.0, 0.0, 0.0, 0.0), out(0.0, 1.0, 0.0, 0.0)];
+    let [first, second] = &on_axis;
+    let third = out(-1.0, 0.0, 0.0, 0.0);
+    let (up, off) = (out(-1.0, 0.0, 0.0, 0.5), out(-1.0, 0.0, -1e-3, 0.0));
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let arch = planar_faces(&[
+        Curve::Arc {
+            center: [0.0, 0.0, 0.5],
+            axis: [0.0, 1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: 0.5,
+            start: 0.0,
+            end: std::f64::consts::PI,
+        },
+        line([0.0, 0.0, 1.0], [-2.0, 0.0, 3.0]),
+        line([-2.0, 0.0, 3.0], [-2.0, 0.0, -2.0]),
+        line([-2.0, 0.0, -2.0], [0.0; 3]),
+    ])
+    .unwrap();
+    let count = |sheets: &[&Body], reach: f64| {
+        let body = gather(sheets).unwrap();
+        let (record, order) = body.to_record().unwrap();
+        let pairs = open_edges_on_each_other(&body, &order, reach).unwrap();
+        for [e, o] in &pairs {
+            assert!(e < o);
+            for v in [e, o].map(|e| record.edges[*e].vertices).concat() {
+                let [x, y, _] = record.vertices[v as usize].point;
+                assert!(x.abs().max(y.abs()) <= reach, "({x}, {y})");
+            }
+        }
+        pairs.len()
+    };
+    for (what, sheets, reach, want) in [
+        ("two", vec![first, second], 1e-6, 1),
+        ("three", vec![first, second, &third], 1e-6, 3),
+        ("half a side up", vec![first, &up], 1e-6, 0),
+        ("beside, in reach", vec![first, &off], 1e-2, 1),
+        ("beside, past it", vec![first, &off], 1e-4, 0),
+        ("arched", vec![first, &arch], 1e-6, 0),
+    ] {
+        let turned: Vec<&Body> = sheets.iter().rev().copied().collect();
+        assert_eq!(count(&sheets, reach), want, "{what}");
+        assert_eq!(count(&turned, reach), want, "{what}, the other way round");
+    }
+    let sewn = sew(&[first, second], 1e-6).unwrap().body;
+    let (_, order) = sewn.to_record().unwrap();
+    let on = open_edges_on_each_other(&sewn, &order, 1e-6).unwrap();
+    assert!(on.is_empty(), "{on:?}");
+    for reach in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = open_edges_on_each_other(&sewn, &order, reach).unwrap_err();
+        assert_eq!(refused, Error::Argument, "{reach}");
     }
 }
 
@@ -779,22 +846,29 @@ fn sheets_kept_two_sided_leave_the_joint_that_would_turn_them_over_open() {
             let sheets = [&halves, &wall];
             let (b, _) =
                 stitch_two_sided(gather(&order.map(|i| sheets[i])).unwrap(), 1e-6, false).unwrap();
-            let (record, _) = b.to_record().unwrap();
+            let (record, order_of) = b.to_record().unwrap();
             let ends = |e: usize| {
                 record.edges[e]
                     .vertices
                     .map(|v| record.vertices[v as usize].point)
             };
             let mut found: Vec<f64> = Vec::new();
+            let mut pairs: Vec<[usize; 2]> = Vec::new();
             let edges = open_edges(&b).unwrap();
             for (i, &e) in edges.iter().enumerate() {
                 for &o in &edges[i + 1..] {
                     let ([a, z], [c, d]) = (ends(e), ends(o));
                     if (a, z) == (c, d) || (a, z) == (d, c) {
                         found.push((a[0] - z[0]).abs());
+                        pairs.push([e, o]);
                     }
                 }
             }
+            assert_eq!(
+                open_edges_on_each_other(&b, &order_of, 1e-6).unwrap(),
+                pairs,
+                "{near:?} {far:?} {order:?}"
+            );
             assert_eq!(found.len(), 1, "{near:?} {far:?} {order:?}: {found:?}");
             assert!(
                 (found[0] - open).abs() < 1e-9,

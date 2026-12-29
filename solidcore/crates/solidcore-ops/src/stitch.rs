@@ -868,6 +868,24 @@ pub fn edges_on_shared_edges(body: &Body, order: &Order, reach: f64) -> Result<V
     })?
 }
 
+/// Every two open edges of `body` (`order` its record's) that lie on each other from end to end: where
+/// two faces meet and are not sewn, as [`stitch_two_sided`] leaves a joint that would turn the sheets
+/// over. In record edge indices, the lower first in each pair, the pairs in order; the body is only
+/// read. The kernel says which, by the measure its sewing pairs edges by
+/// ([`solidcore::heal::stitch::parted::open_edges_on_each_other`]), `reach` being the distance the
+/// stitch was made at.
+///
+/// # Errors
+/// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
+pub fn open_edges_on_each_other(body: &Body, order: &Order, reach: f64) -> Result<Vec<[usize; 2]>> {
+    if !(reach.is_finite() && reach >= 0.0) {
+        return Err(Error::Argument);
+    }
+    read_body("stitch::open_edges_on_each_other", body, |k, b| {
+        solidcore::heal::stitch::parted::open_edges_on_each_other(k, b, &order.edges, reach).map(Ok)
+    })?
+}
+
 /// A body with no lamina edge that is a manifold solid but has no material region (a closed
 /// shell that came in already glued, such as a union of sheets) gets its void flags set by
 /// nesting from the infinite region, as a stitch that closes the shell itself would: the space

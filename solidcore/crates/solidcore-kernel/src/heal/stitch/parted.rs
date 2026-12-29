@@ -15,6 +15,7 @@
 //! | [`joined_smoothly`] | (none) |
 //! | [`shared_edges`], [`SharedEdge`] | (none) |
 //! | [`Hanging`] | (none) |
+//! | [`open_edges_on_each_other`] | (none) |
 //!
 //! Everything here reads: each function that measures works on a copy, as measuring gives edge
 //! uses trims they lack, which can widen an edge. What to do with a parted seam is the caller's:
@@ -281,6 +282,92 @@ fn lone_pairs(k: &mut Kernel, b: &Brep, tolerance: f64) -> Result<Vec<(EdgeId, E
             }
         }
     }
+    Ok(pairs)
+}
+
+/// An open edge with the points [`open_edges_on_each_other`] asks about.
+struct OpenEdge {
+    /// Its place in the list.
+    index: usize,
+    id: EdgeId,
+    ends: [Point3; 2],
+    middle: Point3,
+}
+
+impl OpenEdge {
+    /// The least x of its ends.
+    fn from(&self) -> f64 {
+        self.ends[0].x.min(self.ends[1].x)
+    }
+
+    /// Whether the two edges have the same ends, to `tolerance`, whichever way each runs.
+    fn same_ends(&self, other: &Self, tolerance: f64) -> bool {
+        let ([a, b], [c, d]) = (self.ends, other.ends);
+        let near = |p: Point3, q: Point3| p.distance(q) <= tolerance;
+        (near(a, c) && near(b, d)) || (near(a, d) && near(b, c))
+    }
+}
+
+/// Every two of `edges` that bound one face each and lie on each other: where two faces of `b` meet
+/// and are not sewn. In each pair the one earlier in the list comes first; the pairs are in order.
+///
+/// It is the measure the sewing itself pairs edges by where it keeps sheets two-sided: the same ends, and
+/// the middle of each on the other, to `tolerance`. Unlike there the ends need not be shared vertices,
+/// and every pair is listed where more than two edges lie on each other. An edge without a curve, or
+/// whose curve has no point at its ends or middle, is in no pair.
+///
+/// # Errors
+/// A dangling id, a cancellation, or a curve the kernel can't drop a point on yet.
+pub fn open_edges_on_each_other(
+    k: &mut Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    tolerance: f64,
+) -> Result<Vec<[usize; 2]>> {
+    let mut open = Vec::new();
+    for (index, &id) in edges.iter().enumerate() {
+        if !edge::is_lamina(b, id)? {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, id)? else {
+            continue;
+        };
+        let interval = edge::interval(b, id)?;
+        let at = |t: f64| match curve.evaluate_point(k, t) {
+            Ok(p) => Ok(Some(p)),
+            Err(err) if err.is_cancelled() => Err(err),
+            Err(_) => Ok(None),
+        };
+        let points = (
+            at(interval.min())?,
+            at(interval.mid())?,
+            at(interval.max())?,
+        );
+        if let (Some(start), Some(middle), Some(end)) = points {
+            open.push(OpenEdge {
+                index,
+                id,
+                ends: [start, end],
+                middle,
+            });
+        }
+    }
+    // Swept along x, so that only edges that start beside each other there are compared.
+    open.sort_by(|e, o| e.from().total_cmp(&o.from()));
+    let mut pairs = Vec::new();
+    for (i, e) in open.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        let beside = open.iter().skip(i + 1);
+        for o in beside.take_while(|o| o.from() - e.from() <= tolerance) {
+            if e.same_ends(o, tolerance)
+                && parameter_at(k, b, o.id, e.middle, tolerance)?.is_some()
+                && parameter_at(k, b, e.id, o.middle, tolerance)?.is_some()
+            {
+                pairs.push([e.index.min(o.index), e.index.max(o.index)]);
+            }
+        }
+    }
+    pairs.sort_unstable();
     Ok(pairs)
 }
 
