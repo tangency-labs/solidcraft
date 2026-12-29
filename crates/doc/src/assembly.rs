@@ -1899,13 +1899,7 @@ impl Document {
     /// [`MAX_PLACEMENTS`], and a branch past [`MAX_PLACEMENT_DEPTH`] levels, so a placement it
     /// holds may have occurrences it never walked; the walk is whole when none does.
     pub fn placements_complete(&self) -> bool {
-        let mut children = std::collections::HashMap::<u64, usize>::new();
-        for o in self.active_occurrences() {
-            *children.entry(o.parent).or_default() += 1;
-        }
-        let walk = self.placements();
-        let reached = walk.iter().fold(0usize, |n, (c, _, _)| n.saturating_add(children.get(c).copied().unwrap_or(0)));
-        walk.len() == reached.saturating_add(1)
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_complete()
     }
 
     /// The placement `path` of `component` at `world`, and every placement below it: (component,
