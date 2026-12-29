@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.hole_cb_angle": "Wall angle",
+    "ui.hole_cb_angle_tip": "How far the counterbore's wall leans out from the hole's axis. The counterbore's ⌀ is then the one at its flat floor, and its mouth is wider. Empty for a straight wall.",
+    "ui.hole_cb_mouth": "⌀ at the face",
+    "ui.hole_far_cb_angle": "Far wall angle",
+    "ui.hole_far_cb_mouth": "Far ⌀ at the face"
+  },
+  "ar": {
+    "ui.hole_cb_angle": "زاوية الجدار",
+    "ui.hole_cb_angle_tip": "مقدار ميل جدار التوسيع الأسطواني إلى الخارج عن محور الثقب. يكون عندئذ قطر التوسيع ⌀ هو القطر عند قاعه المستوي، وتكون فتحته أوسع. اتركه فارغًا لجدار مستقيم.",
+    "ui.hole_cb_mouth": "القطر ⌀ عند الوجه",
+    "ui.hole_far_cb_angle": "زاوية الجدار في الجانب البعيد",
+    "ui.hole_far_cb_mouth": "القطر ⌀ عند الوجه في الجانب البعيد"
+  },
+  "de": {
+    "ui.hole_cb_angle": "Wandwinkel",
+    "ui.hole_cb_angle_tip": "Neigung der Senkungswand nach außen, gemessen von der Bohrungsachse. Der ⌀ der Senkung gilt dann am ebenen Boden, die Öffnung ist weiter. Leer für eine gerade Wand.",
+    "ui.hole_cb_mouth": "⌀ an der Fläche",
+    "ui.hole_far_cb_angle": "Wandwinkel, Austrittsseite",
+    "ui.hole_far_cb_mouth": "⌀ an der Fläche, Austrittsseite"
+  },
+  "he": {
+    "ui.hole_cb_angle": "זווית הדופן",
+    "ui.hole_cb_angle_tip": "כמה דופן השקע הגלילי נוטה החוצה מציר הקדח. ה‑⌀ של השקע הוא אז זה שבתחתיתו השטוחה, והפתח רחב יותר. ריק לדופן ישרה.",
+    "ui.hole_cb_mouth": "⌀ בפאה",
+    "ui.hole_far_cb_angle": "זווית הדופן בצד הרחוק",
+    "ui.hole_far_cb_mouth": "⌀ בפאה בצד הרחוק"
+  },
+  "ja": {
+    "ui.hole_cb_angle": "壁の角度",
+    "ui.hole_cb_angle_tip": "座ぐりの壁が穴の軸から外側へ傾く角度です。座ぐり ⌀ は平らな底での径になり、開口はそれより広くなります。空欄ではまっすぐな壁になります。",
+    "ui.hole_cb_mouth": "面での ⌀",
+    "ui.hole_far_cb_angle": "裏側の壁の角度",
+    "ui.hole_far_cb_mouth": "裏側の面での ⌀"
+  },
+  "ko": {
+    "ui.hole_cb_angle": "벽 각도",
+    "ui.hole_cb_angle_tip": "카운터보어 벽이 구멍 축에서 바깥쪽으로 기우는 각도입니다. 이때 카운터보어 ⌀는 평평한 바닥에서의 지름이며 입구는 더 넓습니다. 비워 두면 곧은 벽입니다.",
+    "ui.hole_cb_mouth": "면에서의 ⌀",
+    "ui.hole_far_cb_angle": "반대쪽 벽 각도",
+    "ui.hole_far_cb_mouth": "반대쪽 면에서의 ⌀"
+  },
+  "vi": {
+    "ui.hole_cb_angle": "Góc thành",
+    "ui.hole_cb_angle_tip": "Độ nghiêng ra ngoài của thành lỗ khoét bậc so với trục lỗ. Khi đó ⌀ lỗ khoét bậc là đường kính tại đáy phẳng, còn miệng lỗ rộng hơn. Để trống nếu thành thẳng.",
+    "ui.hole_cb_mouth": "⌀ tại mặt",
+    "ui.hole_far_cb_angle": "Góc thành phía xa",
+    "ui.hole_far_cb_mouth": "⌀ tại mặt phía xa"
+  },
+  "zh": {
+    "ui.hole_cb_angle": "壁角度",
+    "ui.hole_cb_angle_tip": "柱形沉孔的孔壁相对孔轴线向外倾斜的角度。此时沉孔 ⌀ 为平底处的直径，开口更大。留空为直壁。",
+    "ui.hole_cb_mouth": "面上的 ⌀",
+    "ui.hole_far_cb_angle": "远端壁角度",
+    "ui.hole_far_cb_mouth": "远端面上的 ⌀"
+  }
+}

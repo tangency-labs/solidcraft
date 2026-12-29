@@ -802,6 +802,75 @@ fn a_counterbore_and_a_countersink_are_reported_with_their_dimensions() {
     assert!(sunk.get("counterbore").is_none(), "{sunk}");
 }
 
+/// #37694: a counterbore whose wall leans out is reported with its seat's diameter, its depth and
+/// its angle, and with what it opens to: 9 + 2 · 4 · tan 2° = 9.279366 mm. The hole's entry and
+/// depth are those of its mouth, and one with another angle is another row of the table. The same
+/// shape made with a cylinder cut and a Draft on its wall, as the issue makes it, reads alike.
+#[test]
+fn a_counterbore_whose_wall_leans_out_is_reported_with_its_seat_and_its_mouth() {
+    let mut s = crate::session();
+    plate(&mut s);
+    let hole = |x: f64, y: f64, angle: &str, name: &str| json!({"position": [x, y, 10], "diameter": 5, "depth": 8, "type": "counterbore", "cb_diameter": 9, "cb_depth": 4, "cb_angle": angle, "name": name});
+    run(&mut s, "solid.hole", hole(15.0, 10.0, "2 deg", "Two"));
+    run(&mut s, "solid.hole", hole(15.0, 30.0, "2 deg", "Same"));
+    run(&mut s, "solid.hole", hole(45.0, 10.0, "5 deg", "Five"));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 3, "{r}");
+    let two = at(&r, 15.0, 10.0);
+    assert!(close(&two["diameter"], 5.0) && close(&two["depth"], 8.0) && two["through"] == false, "{two}");
+    assert!(close(&two["center"][2], 10.0), "the entry is at the mouth: {two}");
+    let cb = &two["counterbore"];
+    assert!(close(&cb["diameter"], 9.0) && close(&cb["depth"], 4.0) && close(&cb["angle_deg"], 2.0), "{two}");
+    assert!(close(&cb["mouth_diameter"], 9.279_366), "{two}");
+    assert!(two.get("countersink").is_none() && two.get("stages").is_none(), "{two}");
+    assert!(two["normal_deviation_deg"].as_f64().is_some_and(|d| d < 1e-3), "{two}");
+    // 9 + 2 · 4 · tan 5° = 9.699909.
+    assert!(close(&at(&r, 45.0, 10.0)["counterbore"]["mouth_diameter"], 9.699_909), "{r}");
+    let quantities: Vec<_> = r["groups"].as_array().unwrap().iter().map(|g| g["quantity"].as_u64().unwrap()).collect();
+    assert_eq!(quantities.iter().sum::<u64>(), 3, "{r}");
+    assert_eq!(quantities.len(), 2, "2° twice and 5° once: {r}");
+
+    // The issue's own way: a straight counterbore, and a Draft of its wall about the shoulder.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [0, 0, 0], "body_name": "Block"}));
+    let straight = json!({"position": [10, 10, 12], "diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 4});
+    run(&mut s, "solid.hole", straight);
+    let draft = json!({"faces": [[14, 10, 10]], "neutral": {"origin": [0, 0, 8], "normal": [0, 0, 1]}, "angle": "2 deg"});
+    run(&mut s, "solid.draft", draft);
+    let drafted = at(&run(&mut s, "inspect.holes", json!({})), 10.0, 10.0);
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [0, 0, 0], "body_name": "Block"}));
+    let leaning = json!({"position": [10, 10, 12], "diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 4, "cb_angle": "2 deg"});
+    run(&mut s, "solid.hole", leaning);
+    let own = at(&run(&mut s, "inspect.holes", json!({})), 10.0, 10.0);
+    assert!(own["through"] == true && close(&own["depth"], 12.0) && close(&own["counterbore"]["mouth_diameter"], 8.279_366), "{own}");
+    for key in ["diameter", "depth", "through", "counterbore", "center"] {
+        assert_eq!(drafted[key], own[key], "{key}: {drafted} and {own}");
+    }
+}
+
+/// #37694: seen from its far side, or with a seat at both ends, a leaning counterbore keeps the
+/// hole through and as long as the part, and a pattern's and a mirror's copies are one group.
+#[test]
+fn leaning_counterbores_at_both_ends_and_their_copies_are_one_group() {
+    let mut s = crate::session();
+    plate(&mut s);
+    let p = json!({"position": [10, 20, 10], "diameter": 4, "type": "counterbore", "cb_diameter": 7, "cb_depth": 3, "cb_angle": "3 deg", "far": "same", "name": "Both"});
+    run(&mut s, "solid.hole", p);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Both"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 3, "{r}");
+    for h in holes(&r) {
+        assert!(h["through"] == true && close(&h["depth"], 10.0) && close(&h["diameter"], 4.0), "{h}");
+        assert!(close(&h["counterbore"]["diameter"], 7.0) && close(&h["counterbore"]["depth"], 3.0), "{h}");
+        // Its second seat is no part of diameter, depth and counterbore: the whole profile says it.
+        let stages = h["stages"].as_array().unwrap_or_else(|| panic!("{h}"));
+        assert_eq!(stages.iter().filter(|s| s["kind"] == "cone").count(), 2, "{h}");
+    }
+    assert_eq!(r["groups"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["groups"][0]["quantity"], 3, "{r}");
+}
+
 /// A countersink with head clearance: the pocket over it reads as a counterbore as wide as the
 /// countersink's rim, and the countersink is found at the pocket's floor, not lost.
 #[test]

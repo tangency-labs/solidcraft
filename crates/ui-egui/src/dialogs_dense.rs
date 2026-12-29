@@ -1782,6 +1782,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            enter |= crate::dialogs_hole::wall_rows(app, host, &mut d.kind, to_object);
             // A print allowance on the diameter, whatever sizes it, and on a recess the screw's
             // head sizes (#36051); empty for none. A modelled thread sets its own wall: none there.
             // Below the section, which keeps its place.

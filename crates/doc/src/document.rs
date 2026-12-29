@@ -6410,6 +6410,11 @@ pub enum HoleKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Bridge layer")]
         bridge: Option<Expr>,
+        /// How far the wall leans out from the hole's axis (#37694): `cb_diameter` is then the
+        /// seat's, at the floor, and the mouth is wider. Absent (or 0): a straight wall.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Counterbore wall angle")]
+        cb_angle: Option<Expr>,
     },
     Countersink {
         #[walk(length = "Countersink diameter")]
@@ -6439,6 +6444,10 @@ pub enum HoleSeat {
         /// From the face the hole comes out of, back into the material.
         #[walk(length = "Far counterbore depth")]
         cb_depth: Expr,
+        /// How far its wall leans out from the hole's axis, as a near counterbore's (#37694).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Far counterbore wall angle")]
+        cb_angle: Option<Expr>,
     },
     Countersink {
         #[walk(length = "Far countersink diameter")]

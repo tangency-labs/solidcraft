@@ -1651,3 +1651,221 @@ fn countersink_head_clearance_geometry_validation_edit_undo_and_roundtrip() {
     run(&mut ep, "edit.redo", json!({})).unwrap();
     assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(2.5), v0), "redo restores timeline.edit");
 }
+
+/// The part of a cone between radius `a` and radius `b`, `h` apart.
+fn frustum(a: f64, b: f64, h: f64) -> f64 {
+    PI * h / 3.0 * (a * a + a * b + b * b)
+}
+
+/// How many flat, round and conical faces the only body has, and its cones' half angles in degrees.
+fn face_kinds(s: &Session) -> (usize, usize, Vec<f64>) {
+    let (mut flat, mut round, mut cones) = (0, 0, Vec::new());
+    let body = &s.model.state().bodies[0].body;
+    for i in 0..body.face_count() {
+        match solidcraft_kernel::face_surface(body, i) {
+            Some(solidcraft_kernel::FaceSurface::Plane { .. }) => flat += 1,
+            Some(solidcraft_kernel::FaceSurface::Cylinder { .. }) => round += 1,
+            Some(solidcraft_kernel::FaceSurface::Cone { half_angle, .. }) => cones.push(half_angle.abs().to_degrees()),
+            other => panic!("face {i} is {other:?}"),
+        }
+    }
+    (flat, round, cones)
+}
+
+/// #37694's block, 20 x 20 x 12 from the origin, with `hole` drilled down its middle.
+fn seat_block(hole: Value) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let mut p = json!({"position": [10, 10, 12], "direction": [0, 0, -1], "diameter": 4, "name": "H"});
+    if let (Some(p), Some(more)) = (p.as_object_mut(), hole.as_object()) {
+        p.extend(more.clone());
+    }
+    run(&mut s, "solid.hole", p).unwrap();
+    s
+}
+
+fn seat(angle: Value) -> Value {
+    json!({"type": "counterbore", "cb_diameter": 8, "cb_depth": 4, "cb_angle": angle})
+}
+
+/// #37694: a ⌀8 seat 4 deep whose wall leans out 2° opens to 8 + 2 · 4 · tan 2° = 8.279366 mm
+/// (tan 2° = 0.0349207695), over a ⌀4 bore that stays a cylinder. Left of the 4800 mm³ block are
+/// 4800 − π·2²·8 − π·4/3 · (4² + 4·4.139683 + 4.139683²) = 4491.30 mm³, and its faces are the
+/// block's six and the shoulder, all flat, the bore's cylinder and one cone of 2°.
+#[test]
+fn a_counterbores_wall_leans_out_from_its_flat_seat() {
+    let t = 0.034_920_769_491_747_73;
+    let mouth = 4.0 + 4.0 * t;
+    let left = 4800.0 - cyl(2.0, 8.0) - frustum(4.0, mouth, 4.0);
+    assert!((2.0 * mouth - 8.279_366).abs() < 1e-6 && (left - 4491.304).abs() < 1e-3, "{mouth} {left}");
+    let mut s = seat_block(seat(json!("2 deg")));
+    let (v, _) = measure(&mut s).unwrap();
+    assert!((v - left).abs() < 1e-6 * left, "{v} mm³ left, want {left}");
+    let (flat, round, cones) = face_kinds(&s);
+    assert_eq!((flat, round, cones.len()), (7, 1, 1), "{cones:?}");
+    assert!((cones[0] - 2.0).abs() < 1e-9, "{cones:?}");
+    // The seat is 8 across at its floor, 4 below the face, and the rim 8.279 at the face.
+    for (x, z, solid) in [
+        (3.99, 8.001, false),
+        (4.01, 8.001, true),
+        (3.0, 7.999, true),
+        (1.99, 7.999, false),
+        (2.01, 4.0, true),
+        (4.13, 11.99, false),
+        (4.15, 11.99, true),
+    ] {
+        assert_eq!(solid_at(&s, Vec3::new(10.0 + x, 10.0, z)), solid, "{x} off the axis at z = {z}");
+    }
+    // Saved with the angle, and the same part when opened again.
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"cb_angle\""), "the design saves the angle");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert_eq!(measure(&mut reopened).unwrap(), measure(&mut s).unwrap());
+    // The angle is the hole's own: an edit clears it and undo brings it back, and its faces keep
+    // the names a straight counterbore's have.
+    let names = |s: &mut Session| {
+        let faces = run(s, "model.faces", json!({"body": "Block"})).unwrap();
+        faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>()
+    };
+    let leaning = names(&mut s);
+    assert!(["bore:side:0", "cbore:side:0", "cbore:base"].iter().all(|part| leaning.iter().any(|name| name.contains(part))), "{leaning:?}");
+    let (id, set) = edit(json!({"hole": {"type": "counterbore", "cb_diameter": "8", "cb_depth": "4", "cb_angle": null}}));
+    run(&mut s, id, set).unwrap();
+    let straight = 4800.0 - cyl(2.0, 8.0) - cyl(4.0, 4.0);
+    let (v, _) = measure(&mut s).unwrap();
+    assert!((v - straight).abs() < 1e-6 * straight, "{v} mm³ left, want {straight}");
+    assert_eq!(names(&mut s), leaning);
+    run(&mut s, "edit.undo", json!({})).unwrap();
+    assert!((measure(&mut s).unwrap().0 - left).abs() < 1e-6 * left);
+}
+
+/// #37694: without an angle, with `null` and at 0° a counterbore is the one it always was, face for
+/// face and in the same volume to the last bit. Only a design that has an angle saves the key.
+#[test]
+fn a_counterbore_at_0_degrees_is_the_straight_one() {
+    let mut plain = seat_block(json!({"type": "counterbore", "cb_diameter": 8, "cb_depth": 4}));
+    let want = measure(&mut plain).unwrap();
+    assert_eq!(face_kinds(&plain), (7, 2, vec![]));
+    assert!(!plain.doc.to_json().contains("\"cb_angle\""));
+    for angle in [Value::Null, json!(0), json!("0 deg")] {
+        let mut s = seat_block(seat(angle.clone()));
+        assert_eq!(measure(&mut s).unwrap(), want, "{angle}");
+        assert_eq!(face_kinds(&s), (7, 2, vec![]), "{angle}");
+    }
+    let mut null = seat_block(seat(Value::Null));
+    assert!(!null.doc.to_json().contains("\"cb_angle\""), "null leaves it out");
+    // A design saved before the angle has no key: opened, it is the same part.
+    let mut old = crate::session_new(solidcraft_doc::Document::from_json(&plain.doc.to_json()).unwrap());
+    assert_eq!(measure(&mut old).unwrap(), want);
+    assert_eq!(measure(&mut null).unwrap(), want);
+}
+
+/// #37694: a wall that leans in, one with no mouth, and an angle on a hole without a counterbore
+/// are refused with the reason, at the entry and at the far side alike, and drill nothing. A
+/// parameter that turns the angle out of range later fails the feature with the same reason.
+#[test]
+fn a_counterbores_wall_angle_out_of_range_is_refused_with_the_reason() {
+    let refused = |hole: Value| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [0, 0, 0]})).unwrap();
+        let mut p = json!({"position": [10, 10, 12], "diameter": 4});
+        p.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+        let e = s.execute("solid.hole", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} was accepted"));
+        assert_eq!(measure(&mut s).unwrap().0, 4800.0, "{p} changed the part");
+        e
+    };
+    for (angle, shown) in [(json!("-1 deg"), "not -1°"), (json!(90), "not 90°"), (json!("89.5 deg"), "not 89.5°"), (json!("120 deg"), "not 120°")]
+    {
+        for hole in [seat(angle.clone()), json!({"far": {"type": "counterbore", "cb_diameter": 8, "cb_depth": 4, "cb_angle": angle}})] {
+            let e = refused(hole.clone());
+            assert!(e.contains("cb_angle") && e.contains("from 0° to 89° from the hole's axis") && e.contains(shown), "{hole}: {e}");
+        }
+    }
+    assert!(refused(seat(json!("3 mm"))).contains("cb_angle"));
+    assert!(refused(seat(json!(true))).contains("cb_angle"));
+    for ty in ["simple", "drilled", "countersink"] {
+        let e = refused(json!({"type": ty, "cs_diameter": 8, "cb_angle": "2 deg"}));
+        assert!(e.contains("`cb_angle` needs `type: counterbore`"), "{ty}: {e}");
+    }
+    // The widest that is taken: 8 + 2 · 0.05 · tan 89° = 13.729 mm across at the face.
+    let mut wide = seat_block(json!({"type": "counterbore", "cb_diameter": 8, "cb_depth": 0.05, "cb_angle": "89 deg"}));
+    let left = 4800.0 - cyl(2.0, 11.95) - frustum(4.0, 4.0 + 0.05 * 57.289_961_630_759_42, 0.05);
+    assert!((measure(&mut wide).unwrap().0 - left).abs() < 1e-6 * left);
+
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [0, 0, 0]})).unwrap();
+    run(&mut s, "parameters.add", json!({"name": "draft", "expression": "2 deg"})).unwrap();
+    let mut p = seat(json!("draft"));
+    p.as_object_mut().unwrap().extend(json!({"position": [10, 10, 12], "diameter": 4, "name": "H"}).as_object().unwrap().clone());
+    run(&mut s, "solid.hole", p).unwrap();
+    let t5 = 0.087_488_663_525_924;
+    run(&mut s, "parameters.change", json!({"name": "draft", "expression": "5 deg"})).unwrap();
+    let left = 4800.0 - cyl(2.0, 8.0) - frustum(4.0, 4.0 + 4.0 * t5, 4.0);
+    assert!((measure(&mut s).unwrap().0 - left).abs() < 1e-6 * left, "the wall follows its parameter");
+    let _ = s.execute("parameters.change", &json!({"name": "draft", "expression": "90 deg"}));
+    let hole = s.doc.find_feature("H").unwrap().id;
+    let error = s.model.result(hole).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("from 0° to 89°") && error.contains("not 90°"), "{error}");
+}
+
+/// #37694 with what else a counterbored hole takes: a blind depth, a bridge under the seat, a depth
+/// counted from a position above the face, a seat deeper than the part, one at the far side (`same`
+/// copies the angle) and a pattern's copies.
+#[test]
+fn a_leaning_counterbore_goes_with_the_holes_other_options() {
+    let t = 0.176_326_980_708_464_98; // tan 10°
+    let taken = |hole: Value| 4800.0 - measure(&mut seat_block(hole)).unwrap().0;
+    let same = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6 * 4800.0, "{what}: {got} mm³ taken, want {want}");
+    let mut p = seat(json!("10 deg"));
+    let recess = frustum(4.0, 4.0 + 4.0 * t, 4.0);
+    // Blind, 9 deep: 5 of bore under the seat.
+    p["depth"] = json!(9);
+    same(taken(p.clone()), recess + cyl(2.0, 5.0), "blind");
+    // Two bridge layers of 0.2 under the seat, cut as a straight counterbore's: out to the seat's
+    // own ⌀8, not to the mouth's.
+    p["bridge"] = json!("0.2 mm");
+    same(taken(p.clone()), recess + cyl(2.0, 5.0) + bridges(4.0, 2.0), "bridged");
+    p.as_object_mut().unwrap().remove("bridge");
+    // Measured from 1 above the face, both depths reach 1 less into the part. The seat keeps its
+    // ⌀8 where it ends, so the rim on the face is 8 + 2 · 3 · tan 10° across.
+    p["position"] = json!([10, 10, 13]);
+    p["measure_from"] = json!("position");
+    same(taken(p.clone()), frustum(4.0, 4.0 + 3.0 * t, 3.0) + cyl(2.0, 5.0), "measured from the position");
+    // A seat 14 deep in the 12 mm part, through all, comes out of it: 8 + 2 · 2 · tan 10° across at
+    // the bottom face, 8 + 2 · 14 · tan 10° at the top.
+    let deep = json!({"type": "counterbore", "cb_diameter": 8, "cb_depth": 14, "cb_angle": "10 deg"});
+    same(taken(deep), frustum(4.0 + 2.0 * t, 4.0 + 14.0 * t, 12.0), "past the exit");
+    // At both ends, the angle copied.
+    let mut both = seat(json!("10 deg"));
+    both["far"] = json!("same");
+    same(taken(both.clone()), 2.0 * recess + cyl(2.0, 4.0), "both ends");
+    let mut s = seat_block(both);
+    assert!(!solid_at(&s, Vec3::new(14.6, 10.0, 0.1)) && solid_at(&s, Vec3::new(14.1, 10.0, 3.9)), "the far seat opens downwards");
+    assert!(
+        matches!(&s.doc.find_feature("H").unwrap().kind, solidcraft_doc::FeatureKind::Hole { far: Some(solidcraft_doc::HoleSeat::Counterbore { cb_angle: Some(a), .. }), .. } if a.as_str().contains("10"))
+    );
+    // Only at the far side, under a plain hole.
+    let far = json!({"far": {"type": "counterbore", "cb_diameter": 8, "cb_depth": 4, "cb_angle": "10 deg"}});
+    same(taken(far), recess + cyl(2.0, 8.0), "the far side alone");
+    // A pattern's copy in a second block, beside the first and joined to it.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [20, 0, 0], "operation": "join", "name": "More"})).unwrap();
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "Row"})).unwrap();
+    let (v, _) = measure(&mut s).unwrap();
+    same(9600.0 - v, 2.0 * (2.0 * recess + cyl(2.0, 4.0)), "a pattern of two");
+}
+
+/// #37694: the wide mouth is cut into the hole's own face only. What stands beside the rim on
+/// another level keeps its material, as beside a countersink (#5041).
+#[test]
+fn a_leaning_counterbore_beside_a_wall_leaves_the_wall_whole() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 12, "corner": [0, 0, 0], "name": "Block"})).unwrap();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 20, "height": 20, "corner": [16, 0, 12], "operation": "join", "name": "Wall"})).unwrap();
+    let (before, _) = measure(&mut s).unwrap();
+    // The mouth is 8 + 2 · 4 · tan 45° = 16 across: from x = 2 to 18, under the wall from 16 on.
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "direction": [0, 0, -1], "diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 4, "cb_angle": "45 deg"})).unwrap();
+    let (after, _) = measure(&mut s).unwrap();
+    let want = frustum(4.0, 8.0, 4.0) + cyl(2.0, 8.0);
+    assert!((before - after - want).abs() < 1e-6 * before, "{} mm³ taken, want {want}", before - after);
+    assert!(solid_at(&s, Vec3::new(16.5, 10.0, 12.5)), "the wall over the rim");
+}

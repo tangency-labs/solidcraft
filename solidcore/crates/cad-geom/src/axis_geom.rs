@@ -1,7 +1,7 @@
 //! An axis (a line through a point along a direction) and what is seen about it: whether a
 //! direction is square to it, the way it runs in a plane, how far a run of points turns round it
-//! and reaches along it, whether a direction at a point points to it, and how wide a cone about
-//! it is within a box.
+//! and reaches along it, whether a direction at a point points to it, how wide a cone about it is
+//! within a box, and the section of a round pocket whose wall leans out from it.
 //!
 //! Each function writes its formula out operation for operation, so a caller that had the same
 //! formula inline gets the same bits.
@@ -121,6 +121,52 @@ pub fn cone_radius_within(
     };
     let [_, far] = span_along(min, max, apex, way);
     far.max(0.0) * half_angle.det_tan()
+}
+
+/// The radius, `height` further along its axis, of a round wall that leans out from the axis by
+/// `angle` (radians) and is `radius` where the height is counted from.
+#[must_use]
+pub fn leaning_wall_radius(radius: f64, height: f64, angle: f64) -> f64 {
+    radius + height * angle.det_tan()
+}
+
+/// Half the section, as points (distance from the axis, height), of a tool that cuts a round
+/// pocket with a flat floor and a wall that leans out from the axis by `angle` (radians). The
+/// pocket is `depth` deep, its mouth at height 0, and `seat` in radius at its floor. The tool goes
+/// down to `floor` (at least `depth`, its wall carried on as it is, but never nearer the axis than
+/// half of `seat`) and up to `top` at the mouth's radius.
+///
+/// The sides, in order: the wall, the floor, the axis, the top and, where `top` is above 0, the
+/// cylinder over the mouth. `None` for a pocket that is none: a `seat` or `depth` that is not
+/// above 0, an `angle` outside 0 to a quarter turn, or a size that is not finite.
+#[must_use]
+pub fn leaning_pocket_section(
+    seat: f64,
+    depth: f64,
+    angle: f64,
+    floor: f64,
+    top: f64,
+) -> Option<Vec<Vec2>> {
+    if !(seat > 0.0 && depth > 0.0 && (0.0..std::f64::consts::FRAC_PI_2).contains(&angle)) {
+        return None;
+    }
+    let mouth = leaning_wall_radius(seat, depth, angle);
+    let past = (floor.max(depth) - depth).min(0.5 * seat / angle.det_tan().max(f64::MIN_POSITIVE));
+    let (floor, end) = (depth + past, leaning_wall_radius(seat, -past, angle));
+    let top = top.max(0.0);
+    if ![mouth, floor, end, top].iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let mut section = vec![
+        Vec2::new(mouth, 0.0),
+        Vec2::new(end, -floor),
+        Vec2::new(0.0, -floor),
+        Vec2::new(0.0, top),
+    ];
+    if top > 0.0 {
+        section.push(Vec2::new(mouth, top));
+    }
+    Some(section)
 }
 
 #[cfg(test)]
@@ -303,5 +349,41 @@ mod tests {
             Some((Vec3::new(5.0, 5.0, -7.0), Vec3::new(5.0, 5.0, 13.0)))
         );
         assert_eq!(segment_past_box(on_axis, Vec3::ZERO, Vec3::ZERO, max), None);
+    }
+
+    /// A pocket 4 deep and 4 in radius at its floor whose wall leans out 45° is 8 at its mouth.
+    /// Cut 1 past its floor, the wall is carried on to 3; at 60° it would meet the axis 4/tan 60°
+    /// = 2.309 past the floor, so a tool sent 10 past it stops halfway, at half the seat's radius.
+    #[test]
+    fn a_leaning_pocket_keeps_its_seat_and_opens_to_its_mouth() {
+        let near = |a: Vec2, x: f64, y: f64| (a.x - x).abs() < 1e-12 && (a.y - y).abs() < 1e-12;
+        let quarter = PI / 4.0;
+        let s = leaning_pocket_section(4.0, 4.0, quarter, 4.0, 0.5).unwrap();
+        assert_eq!(s.len(), 5);
+        assert!(near(s[0], 8.0, 0.0) && near(s[1], 4.0, -4.0) && near(s[2], 0.0, -4.0));
+        assert!(near(s[3], 0.0, 0.5) && near(s[4], 8.0, 0.5));
+        let past = leaning_pocket_section(4.0, 4.0, quarter, 5.0, 0.0).unwrap();
+        assert_eq!(past.len(), 4);
+        assert!(near(past[1], 3.0, -5.0));
+        let steep = PI / 3.0;
+        let clipped = leaning_pocket_section(4.0, 4.0, steep, 14.0, 0.0).unwrap();
+        assert!(
+            near(clipped[1], 2.0, -(4.0 + 2.0 / 3f64.sqrt())),
+            "{clipped:?}"
+        );
+        // Straight: the mouth is the seat, however far past its floor it goes.
+        let straight = leaning_pocket_section(4.0, 4.0, 0.0, 9.0, 0.0).unwrap();
+        assert!(near(straight[0], 4.0, 0.0) && near(straight[1], 4.0, -9.0));
+        for (seat, depth, angle) in [
+            (0.0, 4.0, 0.1),
+            (4.0, 0.0, 0.1),
+            (4.0, 4.0, -0.1),
+            (4.0, 4.0, PI / 2.0),
+            (f64::NAN, 4.0, 0.1),
+            (4.0, 4.0, f64::NAN),
+            (f64::INFINITY, 4.0, 0.1),
+        ] {
+            assert_eq!(leaning_pocket_section(seat, depth, angle, 4.0, 1.0), None);
+        }
     }
 }

@@ -137,10 +137,16 @@ pub enum FormResult {
     },
     /// A counterbore at the top.
     Counterbore {
-        /// The counterbore's diameter.
+        /// The counterbore's diameter, at its floor.
         diameter: f64,
         /// Its depth from the face the hole starts on.
         depth: f64,
+        /// How far its wall leans out from the hole's axis. Absent for a straight wall.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        angle: Option<f64>,
+        /// The diameter a wall that leans out opens to at the face. Absent for a straight wall.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mouth_diameter: Option<f64>,
     },
     /// A countersink at the top.
     Countersink {
@@ -257,7 +263,10 @@ impl From<&doc::HoleCallout> for CalloutValues {
             form: match *form {
                 doc::Form::Simple => FormResult::Simple,
                 doc::Form::Drilled { tip_angle } => FormResult::Drilled { tip_angle },
-                doc::Form::Counterbore { diameter, depth } => FormResult::Counterbore { diameter, depth },
+                doc::Form::Counterbore { diameter, depth, angle } => {
+                    let leans = angle > 0.0;
+                    FormResult::Counterbore { diameter, depth, angle: leans.then_some(angle), mouth_diameter: form.mouth().filter(|_| leans) }
+                }
                 doc::Form::Countersink { diameter, angle } => FormResult::Countersink { diameter, angle },
             },
             start: *start,

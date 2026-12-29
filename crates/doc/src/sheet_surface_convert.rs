@@ -6549,29 +6549,15 @@ impl SurfaceSheet {
             // inner rim into air so the cone crosses the bore or exits the sheet cleanly rather
             // than ending on an existing edge. Stop at `depth` when a flat floor sits there.
             let end_depth = hc + depth;
-            let on_floor = !full
-                && self.recesses.iter().any(|r| {
-                    r.panel == cs.panel
-                        && r.far == cs.far
-                        && (r.depth - end_depth).abs() <= 1e-4
-                        && crate::sheet_surface_cuts::region_holds(&r.region, cs.center)
-                });
+            // A floor under the cone, which a bore through it leaves a ring round the middle (#37694).
+            let under = |r: &&crate::Recess| r.panel == cs.panel && r.far == cs.far && crate::sheet_surface_cuts::holds(&r.region.outer, cs.center);
+            let on_floor = !full && self.recesses.iter().filter(under).any(|r| (r.depth - end_depth).abs() <= 1e-4);
             let extra = if full {
                 if r_in > 1e-6 { margin.min(0.5 * r_in / tan_h) } else { 0.0 }
             } else if on_floor {
                 0.0
             } else {
-                let next_floor = self
-                    .recesses
-                    .iter()
-                    .filter(|r| {
-                        r.panel == cs.panel
-                            && r.far == cs.far
-                            && r.depth > end_depth + 1e-4
-                            && crate::sheet_surface_cuts::region_holds(&r.region, cs.center)
-                    })
-                    .map(|r| r.depth)
-                    .fold(t, f64::min);
+                let next_floor = self.recesses.iter().filter(under).map(|r| r.depth).filter(|d| *d > end_depth + 1e-4).fold(t, f64::min);
                 let max_past = (next_floor - end_depth) * 0.5;
                 if r_in > 1e-6 && max_past > 0.0 { ((r_in * 0.1) / tan_h).min(max_past) } else { 0.0 }
             };

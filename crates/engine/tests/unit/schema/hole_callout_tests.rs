@@ -38,7 +38,14 @@ fn replies_match_the_output_schema() {
         json!({"position": [30, 15, 10], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4}),
     )["feature"]
         .clone();
+    let leaning = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [20, 15, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": 4, "cb_angle": "2 deg"}),
+    )["feature"]
+        .clone();
     let replies = [
+        run(&mut s, "drawing.hole_callout", json!({"feature": leaning})),
         run(&mut s, "drawing.hole_callout", json!({"feature": blind})),
         run(&mut s, "drawing.hole_callout", json!({"feature": through, "units": "in", "decimals": 3, "language": "de"})),
         run(&mut s, "drawing.hole_callout", json!({"feature": through, "point": null, "units": null, "decimals": null, "language": null})),
