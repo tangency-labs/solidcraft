@@ -64,10 +64,14 @@ pub(crate) fn right_at_every_point(a: &Body, b: &Body, op: BooleanOp, result: Op
     call::ops_on("classify_points", &operands(&[a, b]), || ops::right_at_every_point(a, b, operation(op), result, points))
 }
 
-/// The union of `a` and `b` after [`ops::boolean`] refused it with `refused`: after a leak only the
-/// other way round, as the first way was just tried (#41550), else [`ops::union_copies`].
+/// The union of `a` and `b` after [`ops::boolean`] refused it with `refused`: after a leak
+/// [`ops::union_after_leak`], which repeats the union just tried only where it placed a face by its
+/// own rule (#41550, #42255), else [`ops::union_copies`].
 fn union_again(a: &Body, b: &Body, refused: &Error) -> solidcore_ops::Result<Option<Body>> {
-    if refused.is_solid_leak() { ops::union_after_leak(a, b) } else { ops::union_copies(a, b) }
+    match refused {
+        Error::SolidLeaks { by_rule, .. } => ops::union_after_leak(a, b, *by_rule),
+        _ => ops::union_copies(a, b),
+    }
 }
 
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged

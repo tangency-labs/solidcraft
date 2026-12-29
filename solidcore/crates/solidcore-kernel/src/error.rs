@@ -2585,7 +2585,10 @@ mod tests {
             (
                 Failure::new(
                     "boolean::merge::p4::manifold_boolean",
-                    BooleanFailure::SolidLeaks { face },
+                    BooleanFailure::SolidLeaks {
+                        face,
+                        by_rule: false,
+                    },
                 )
                 .into_error(),
                 "boolean::merge::p4::manifold_boolean: the union deleted face 7 and the solid \
@@ -2647,7 +2650,14 @@ mod tests {
             }
             assert!(!error.is_port_failure());
         }
-        let leak = Failure::new("op", BooleanFailure::SolidLeaks { face }).into_error();
+        let leak = Failure::new(
+            "op",
+            BooleanFailure::SolidLeaks {
+                face,
+                by_rule: true,
+            },
+        )
+        .into_error();
         assert_eq!(leak.entity(), Some(EntityRef::Face(face)));
     }
 

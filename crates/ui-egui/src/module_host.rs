@@ -314,7 +314,13 @@ impl SolveApp {
         // Keep the command catalog ahead of menu placements of the same commands in the agent response.
         other.modules.sort_by_key(|m| m.role == Role::AppMenu);
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
-        let modules = visible.chain(search).chain(visible_filter).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, shown(&m.module))));
+        let tools = crate::tool_form::adapter::descriptions(ctx, |instance| tool_panel_open(self.dialog.as_ref(), &self.plugin_menu, instance));
+        let modules = visible
+            .chain(search)
+            .chain(visible_filter)
+            .chain(tools.iter().filter(|m| window_visible && !self.home.open && selected(&m.module)))
+            .map(|m| (m, true))
+            .chain(other.modules.iter().map(|m| (m, shown(&m.module))));
         agent::AgentView::describe(state.frame, modules)
     }
 
@@ -349,7 +355,9 @@ impl SolveApp {
     }
 
     pub(crate) fn post_module_intents(&mut self, ctx: &egui::Context, p: &Value, reply: Sender<Value>) -> Result<(), String> {
-        self.module_presentation.agent.enqueue(p, &self.ui_runtime.post(), reply)?;
+        let dialog = self.dialog.as_ref();
+        let plugins = &self.plugin_menu;
+        self.module_presentation.agent.enqueue(ctx, p, &self.ui_runtime.post(), reply, |instance| tool_panel_open(dialog, plugins, instance))?;
         self.module_presentation.waiting.get_or_insert_with(|| (ctx.clone(), false));
         ctx.request_repaint();
         Ok(())
@@ -410,6 +418,12 @@ impl SolveApp {
                 }
                 Value::Array(a) => pending.extend(a),
                 _ => {}
+            }
+        }
+        // An action without parameters is started, and New Design started so opens a tab of its own.
+        for step in &mut found {
+            if step["command"] == "file.new" && step["params"].is_null() {
+                step["params"] = serde_json::json!({"new_tab": true});
             }
         }
         found
@@ -490,4 +504,14 @@ fn command_ids(rows: &mut [crate::ui_kit::Item]) {
         }
         command_ids(&mut row.children);
     }
+}
+
+fn tool_panel_open(dialog: Option<&crate::dialogs::Dialog>, plugins: &crate::plugin_menu::State, instance: &crate::ui_intent::InstanceEpoch) -> bool {
+    if instance.module == "tool" {
+        return dialog.is_some_and(|d| d.opened == instance.instance);
+    }
+    if instance.module.starts_with("tool:plugin:") {
+        return plugins.has_dialog(instance.instance);
+    }
+    true
 }

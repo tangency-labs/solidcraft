@@ -155,6 +155,7 @@ pub mod fonts;
 pub mod forms_prototype;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
+pub mod frame_section_picker;
 pub mod gizmo;
 pub mod gpu;
 pub mod help;
@@ -1483,6 +1484,8 @@ pub struct SolveApp {
     synthetic_clock: Option<(f64, f64)>,
     /// Whether this frame's control-channel input began a primary gesture.
     synthetic_primary_press: bool,
+    /// Whether this frame's input came from [`SolveApp::synthetic`], in whole or in part.
+    pub(crate) scripted_input: bool,
     /// The modifiers of the synthetic press in progress (a Ctrl-drag keeps Ctrl while it moves).
     pub synthetic_mods: egui::Modifiers,
     /// A click that came in the same frame as typing before it, held for the next frame.
@@ -1933,6 +1936,7 @@ impl SolveApp {
             synthetic: Vec::new(),
             synthetic_clock: None,
             synthetic_primary_press: false,
+            scripted_input: false,
             synthetic_mods: egui::Modifiers::default(),
             held_click: Vec::new(),
             control_click: control_click::ControlClick::default(),
@@ -2831,6 +2835,7 @@ impl SolveApp {
                 }
                 r
             }
+            Some("sketch.line.segment_kind") => r.map(|v| sketch_line_arc::command_ran(self, v)),
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
             Some("view.set_compass") => r.and_then(|v| documents::set_compass(self, v)),
             Some(view) if view.starts_with("tab.view.") => r.and_then(|v| documents::view_command(self, view, v)),
@@ -2895,6 +2900,7 @@ impl SolveApp {
                     | "form.surface"
                     | "form.pipe"
                     | "form.extrude"
+                    | "form.revolve"
                     | "form.blend.import"
                     | "form.edit_face"
             ) {
@@ -3431,6 +3437,15 @@ impl SolveApp {
                     self.set_status(tr!(language, "sketch.delete_pattern_released"), false);
                     self.status_undo = true;
                 }
+                if matches!(id, "sketch.trim" | "sketch.trim.path" | "sketch.break")
+                    && v.get("dry_run").and_then(Value::as_bool) != Some(true)
+                    && v.get("released_patterns").and_then(Value::as_array).is_some_and(|patterns| !patterns.is_empty())
+                {
+                    // Cutting one curve of a sketch pattern leaves all its copies loose too.
+                    self.set_status(tr!(language, "sketch.pattern_released"), false);
+                    // A script can cut a model sketch beside an open drawing, where Undo is the drawing's.
+                    self.status_undo = self.session.history_part().is_none() || self.session.sheet_sketching();
+                }
                 if matches!(id, "parameters.change" | "sketch.pattern.rectangular" | "sketch.pattern.circular")
                     && let Some(lost) = v.get("lost_with_copies").and_then(Value::as_array).filter(|lost| !lost.is_empty())
                 {
@@ -3785,6 +3800,12 @@ impl SolveApp {
             }
             return;
         }
+        // From the command search, as the File menu and its key do: a design of its own, beside the
+        // one shown. Run as a command it takes that one's place, unsaved work and all.
+        if id == "file.new" {
+            documents::new_design(self);
+            return;
+        }
         // Before the folder pick is cleared: a clicked Browser folder is what Show/Hide acts on.
         // With a menu open, this runs that menu's Show/Hide on what the menu is for.
         // Show/Hide (`browser.visibility`) started with nothing to act on, from a 3D mouse button,
@@ -4110,6 +4131,7 @@ impl SolveApp {
                 | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
+                | "sketch.line.segment_kind"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
                 | "tab.view.open"
@@ -4488,8 +4510,8 @@ impl SolveApp {
             self.cancel_sketch();
             return;
         }
-        // Press Pull: edges get a fillet, a fillet's round face or a chamfer's flat one reopens
-        // its feature (its size changes, as `solid.press_pull` does: #1932, #4986), other curved
+        // Press Pull: edges get a fillet, a fillet's round faces or a chamfer's flat ones alone reopen
+        // their feature (its size changes, as `solid.press_pull` does: #1932, #4986), other curved
         // faces an offset, flat faces an offset or an extrude (#20226), profiles an extrude.
         if id == "solid.press_pull" {
             if let Some(pending) = &mut self.pending_feature_edit {
@@ -4500,12 +4522,15 @@ impl SolveApp {
                 return self.start("solid.fillet");
             }
             let sel = &self.session.selection;
-            let blend = sel.iter().find_map(|s| match s {
-                solidcraft_engine::Sel::Face { body, index, point } => dialogs::blend_feature(&self.session, body, *index).map(|id| (id, *point)),
+            let mut blends = sel.iter().filter_map(|s| match s {
+                solidcraft_engine::Sel::Face { body, index, point } => Some((dialogs::blend_feature(&self.session, body, *index), *point)),
                 _ => None,
             });
-            // Its arrow sits on the edge of the face clicked.
-            if let Some((blend, point)) = blend {
+            // Its arrow sits on the edge of the face clicked. Beside other faces a round is one of
+            // the walls to move: a groove cut by a rounded part has that part's rounds in it.
+            if let Some((Some(blend), point)) = blends.next()
+                && blends.all(|(other, _)| other == Some(blend))
+            {
                 return self.edit_feature_at(blend, Some(point));
             }
             let curved = sel.iter().any(
@@ -4606,7 +4631,7 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
-        if matches!(id, "form.pipe" | "form.extrude" | "form.surface") {
+        if matches!(id, "form.pipe" | "form.extrude" | "form.revolve" | "form.surface") {
             forms_prototype::start_source(self, id);
             return;
         }
@@ -4862,7 +4887,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface")
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }
@@ -5495,6 +5520,7 @@ impl SolveApp {
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
+        v.extend(sketch_tools::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
         // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).
         v.extend(sketch_attachment_ui::highlighted(self));
@@ -6846,6 +6872,9 @@ impl SolveApp {
             self.drop_paths(&dropped);
         }
         let watch = self.design_watch;
+        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            tool_form::adapter::expire_pending(ctx);
+        }
         control::publish_design(self, watch);
         // The end of the logic (requests followed, updates, the design published) is a step of
         // its own: a pass of logic alone ends here, and a frame held there is placed.
@@ -7058,6 +7087,9 @@ impl SolveApp {
     /// Inject synthetic events (one pointer event per frame).
     fn synthetic_input(&mut self, raw: &mut egui::RawInput) {
         self.synthetic_primary_press = false;
+        // Input a frame holds back is still scripted in the frame that gets it.
+        let held = !self.held_click.is_empty() || self.issue_report.holds_input();
+        self.scripted_input = !self.synthetic.is_empty() || (self.scripted_input && held);
         if self.synthetic.is_empty() {
             self.synthetic_clock = None;
             return;
@@ -7254,6 +7286,7 @@ impl SolveApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         let watch = self.design_watch;
+        tool_form::adapter::finish_paint(ui.ctx());
         control::publish_design(self, watch);
         // Last, over everything drawn: a plugin's tint over the panels, then its pass for the frame.
         #[cfg(not(target_arch = "wasm32"))]
