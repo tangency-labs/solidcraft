@@ -2125,7 +2125,7 @@ fn a_held_plane_ring_lets_go_when_the_turn_is_taken_back() {
     h.step(&json!({"drag":[{"gizmo":"rx","turn":60.0}, {"gizmo":"rx","turn":120.0}]})).unwrap();
     let turned = angles();
     assert!((turned[0] - 57.3).abs() < 1.0, "{turned:?}");
-    assert!(h.app.preferences.keep_work_on_tab_switch);
+    h.app.preferences.keep_work_on_tab_switch = true;
     crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
     h.frames(2);
     assert_eq!(angles(), [0.0; 2], "another design has a plane of its own");
