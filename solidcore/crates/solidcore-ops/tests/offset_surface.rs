@@ -3072,3 +3072,51 @@ fn issue_42739_a_face_clear_of_the_stretch_past_the_axis_is_offset() {
     solidcore_ops::offset::shell(&b, &o, &[], -0.1).unwrap();
     assert_built("spindle shelled", &b, 1.244188270, 1e-5);
 }
+
+/// Two hourglass walls stacked ([`hourglass_wall`], the second moved up by 4), with necks of
+/// `necks[0]` below and `necks[1]` above, revolved about +z into a solid closed by planes at
+/// z = 0 and z = 8: two revolved faces, meeting at z = 4.
+fn two_necks(necks: [f64; 2]) -> Body {
+    use solidcore_ops::sweep::Curve as Path;
+    let wall = |r: f64, z0: f64| {
+        let c = (r - 0.25) / 0.75;
+        let points = [1.0, c, c, 1.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| [x, 0.0, z0 + 4.0 * i as f64 / 3.0, 1.0])
+            .collect();
+        Path::Nurbs {
+            degree: 3,
+            points,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        }
+    };
+    let line = |start: [f64; 3], end: [f64; 3]| Path::Line { start, end };
+    let profile = [
+        wall(necks[0], 0.0),
+        wall(necks[1], 4.0),
+        line([1.0, 0.0, 8.0], [0.0, 0.0, 8.0]),
+        line([0.0, 0.0, 8.0], [0.0, 0.0, 0.0]),
+        line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    solidcore_ops::sweep::revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+}
+
+/// solidcraft#42739: two revolved faces whose offsets by 0.1 towards the axis pass through it
+/// ([`two_necks`], necks of 0.0035 below and 0.001 above, the lower face first in the body): the
+/// shell names the least wall over both, 0.001, not the first face's 0.0035. A wall of 0.0009
+/// shells: the body less the cavity of the walls' offsets 0.0009 towards the axis (the lesser
+/// radius where both span a height) between the planes moved in, by quadrature (the midpoint rule
+/// on 400 000 steps of z).
+#[test]
+fn issue_42739_the_least_wall_over_the_revolved_faces_is_named() {
+    all_fixes();
+    let b = two_necks([0.0035, 0.001]);
+    let (_, o) = b.to_record().unwrap();
+    let shell = solidcore_ops::offset::shell(&b, &o, &[], -0.1);
+    assert_wall_folds("shell", &shell, 0.001);
+    let b = two_necks([0.0035, 0.001]);
+    let (_, o) = b.to_record().unwrap();
+    solidcore_ops::offset::shell(&b, &o, &[], -0.0009).unwrap();
+    assert_built("shelled by 0.0009", &b, 0.024673029, 1e-4);
+}

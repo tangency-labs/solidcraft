@@ -904,6 +904,7 @@ pub(crate) fn inset_face_folds(
 /// displaced side over the face's own box
 /// ([`crate::offset::construction::sheets::least_wall_at`], sampled) as the largest wall that
 /// works; [`OffsetFailure::NotCertified`] where that search names none under the distance.
+/// The test is [`offset_past_axis_fold`]'s.
 ///
 /// [`SurfOfRevolution::offset_past_axis`]: crate::surface::surf_of_revolution::SurfOfRevolution::offset_past_axis
 ///
@@ -919,13 +920,48 @@ pub(crate) fn refuse_offset_past_axis(
     approx_tol_3d: f64,
     operation: &'static str,
 ) -> Result<()> {
+    let Some((signed, fold)) =
+        offset_past_axis_fold(kernel, original, face, faceuse, distance, approx_tol_3d)?
+    else {
+        return Ok(());
+    };
+    let reason = match fold {
+        Some((largest, at)) => OffsetFailure::Folds {
+            face,
+            distance: signed,
+            largest,
+            at,
+        },
+        None => OffsetFailure::NotCertified {
+            face,
+            distance: signed,
+        },
+    };
+    Err(Failure::new(operation, reason).into_error())
+}
+
+/// Not upstream (#42739): what [`refuse_offset_past_axis`] finds of `face`: `None` where it is
+/// not refused; else the signed distance and the fold it is refused for, the largest wall that
+/// works and the point where it folds, or `None` for a wall the search does not name.
+///
+/// # Errors
+///
+/// Those of the offset generator, the face's trims and the parameter conversion.
+pub(crate) fn offset_past_axis_fold(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    faceuse: FaceuseId,
+    distance: f64,
+    approx_tol_3d: f64,
+) -> Result<Option<(f64, FaceFold)>> {
     use crate::offset::construction::sheets::least_wall_at;
     use crate::surface::surface::SurfaceKind;
     let Some(surface) = original.face(face)?.surface.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     let SurfaceKind::SurfOfRevolution(rev) = surface.kind() else {
-        return Ok(());
+        return Ok(None);
     };
     let sense = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
         -1.0
@@ -935,7 +971,7 @@ pub(crate) fn refuse_offset_past_axis(
     let signed = sense * distance;
     let past = rev.offset_past_axis(kernel, signed, approx_tol_3d)?;
     if past.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let domain = crate::topology::face::p2::uv_domain(original, face)?;
     let whole = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
@@ -985,7 +1021,7 @@ pub(crate) fn refuse_offset_past_axis(
         hi = hi.max(step.y);
     }
     if !past.iter().any(|p| p.min().max(lo) < p.max().min(hi)) {
-        return Ok(());
+        return Ok(None);
     }
     let clamped = [
         own[0].clamp(whole[0], whole[1]),
@@ -1000,25 +1036,16 @@ pub(crate) fn refuse_offset_past_axis(
         },
         None => None,
     };
-    let reason = match least.filter(|l| l.radius.is_finite() && l.radius < distance) {
-        Some(l) => {
+    let fold = least
+        .filter(|l| l.radius.is_finite() && l.radius < distance)
+        .map(|l| {
             let at = surface
                 .evaluate_point(kernel, crate::math::Point2::new(l.at[0], l.at[1]))
                 .ok()
                 .map(|p| [p.x, p.y, p.z]);
-            OffsetFailure::Folds {
-                face,
-                distance: signed,
-                largest: l.radius,
-                at,
-            }
-        }
-        None => OffsetFailure::NotCertified {
-            face,
-            distance: signed,
-        },
-    };
-    Err(Failure::new(operation, reason).into_error())
+            (l.radius, at)
+        });
+    Ok(Some((signed, fold)))
 }
 
 /// A face's fold ([`face_fold`]): the largest wall that works on it and the point where it folds.
@@ -4822,7 +4849,9 @@ impl OffsetExecutive {
     /// radius of 0.6747 mm, another at 0.6686 mm). The least is taken in face order, the first of
     /// equals kept, as when they are tested one after another. Any other refusal is returned as
     /// it is; a face whose offset cannot be built or tested here is passed over (it would be
-    /// refused for its own reason).
+    /// refused for its own reason). (#42739) A revolved face refused for an offset through the
+    /// axis ([`refuse_offset_past_axis`], tested before the fold) is a fold refusal too: each face
+    /// after `id` is tested for both, and its least wall is the lesser of the two.
     fn least_fold_of_faces(
         &self,
         kernel: &Kernel,
@@ -4844,6 +4873,8 @@ impl OffsetExecutive {
             self.approximation_tol_3d(),
         );
         let inset = self.inset();
+        let (offset_distance, axis_tol) =
+            (self.offset_distance(), self.approximation_tol_3d() / 10.0);
         let unmoved = self.shell_faces();
         let faces = bp1::faces(original, None)?;
         let after = faces.iter().position(|&f| f == id).map_or(0, |i| i + 1);
@@ -4866,16 +4897,29 @@ impl OffsetExecutive {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Err(_) => return Ok(None),
             };
-            let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
-                surface.as_ref().map(crate::surface::surface::Surface::kind)
-            else {
+            let Some(surface) = surface else {
                 return Ok(None);
             };
-            match face_fold(k, original, f, offset) {
-                Ok(found) => Ok(found),
-                Err(e) if e.is_unported_or_cancelled() => Err(e),
-                Err(_) => Ok(None),
-            }
+            let past_axis =
+                match offset_past_axis_fold(k, original, f, faceuse, offset_distance, axis_tol) {
+                    Ok(found) => found.and_then(|(_, fold)| fold),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => None,
+                };
+            let own = match surface.kind() {
+                crate::surface::surface::SurfaceKind::OffsetSurface(offset) => {
+                    match face_fold(k, original, f, offset) {
+                        Ok(found) => found,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            Ok(match (past_axis, own) {
+                (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+                (a, b) => a.or(b),
+            })
         };
         let beside = if solidcore_kernel::works_alone(kernel) {
             None
@@ -5018,8 +5062,9 @@ impl OffsetExecutive {
         }
         // Not upstream (#42739): a revolved face whose offset keeps a stretch past the axis
         // inside the face's own stretch is refused, never built through the axis
+        // naming the least wall over the faces ([`Self::least_fold_of_faces`])
         if self.local_faces.is_empty() && surface.is_some() {
-            refuse_offset_past_axis(
+            if let Err(e) = refuse_offset_past_axis(
                 kernel,
                 original,
                 id,
@@ -5027,7 +5072,9 @@ impl OffsetExecutive {
                 self.offset_distance(),
                 self.approximation_tol_3d() / 10.0,
                 operation,
-            )?;
+            ) {
+                return Err(self.least_fold_of_faces(kernel, original, id, extended, e)?);
+            }
         }
         // Not upstream (#2350): a face whose offset provably collapses (a round offset by
         // its radius) is refused, never built into an unsound body; one whose offset folds

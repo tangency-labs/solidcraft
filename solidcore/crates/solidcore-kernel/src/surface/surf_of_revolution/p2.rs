@@ -236,12 +236,13 @@ fn stretch_bounds<O>(
     Ok(Some(bounds))
 }
 
-/// Not upstream (#42739): the parameter of `curve`'s point nearest `point`, and its distance:
-/// the nearest of [`NEAREST_SAMPLES`] points spread evenly over its natural interval, then a
-/// golden-section search of the distance over the samples' interval on either side of it, to a
-/// millionth of the interval. Its use, a point at the offset distance from the curve (an offset
-/// generator's end of a stretch), has one nearest point, near which the distance has its one
-/// minimum; the caller checks the distance found is the offset distance.
+/// Not upstream (#42739): the parameter of `curve`'s point nearest `point` (its natural, NURBS
+/// parameter, the one [`Curve::evaluate_point`] takes), and its distance: the nearest of
+/// [`NEAREST_SAMPLES`] points spread evenly over its natural interval, then
+/// [`NARROWING_STEPS`] steps of a golden-section search of the distance over the samples'
+/// interval on either side of it. Its use, a point at the offset distance from the curve (an
+/// offset generator's end of a stretch), has one nearest point, near which the distance has its
+/// one minimum; the caller checks the distance found is the offset distance.
 ///
 /// # Errors
 ///
@@ -267,7 +268,7 @@ fn nearest_parameter(k: &Kernel, curve: &Curve, point: Point3) -> Result<(f64, f
     let mut d = a + ratio * (b - a);
     let mut fc = curve.evaluate_point(k, c)?.distance(point);
     let mut fd = curve.evaluate_point(k, d)?.distance(point);
-    while b - a > 1e-6 * span {
+    for _ in 0..NARROWING_STEPS {
         if fc < fd {
             b = d;
             d = c;
@@ -282,8 +283,7 @@ fn nearest_parameter(k: &Kernel, curve: &Curve, point: Point3) -> Result<(f64, f
             fd = curve.evaluate_point(k, d)?.distance(point);
         }
     }
-    let t = 0.5 * (a + b);
-    Ok((t, curve.evaluate_point(k, t)?.distance(point)))
+    Ok(if fc < fd { (c, fc) } else { (d, fd) })
 }
 
 /// Not upstream (#42739): the stretch of the generator between the parameters of `ends` (each
@@ -307,6 +307,14 @@ fn stretch_on_generator(
 
 /// The samples [`nearest_parameter`] starts from.
 const NEAREST_SAMPLES: usize = 64;
+
+/// The golden-section steps of [`nearest_parameter`]: each shortens the bracket to 0.618 of its
+/// length, so 40 take the two sample intervals it starts from (1/32 of the curve's interval) to
+/// 4e-9 of them, and a distance at its least changes with the square of a step off it. A fixed
+/// count ends however large the parameters are, where rounding can keep the bracket from
+/// shrinking below a set fraction of the interval (as cad-geom's rolling circle narrows its
+/// bracket).
+const NARROWING_STEPS: usize = 40;
 
 /// Not upstream (#42739): the stretches between the crossings of the offset generator `curve`
 /// over `domain` (as [`stretch_bounds`] cuts it) that lie on the far side of the axis from the
@@ -1081,9 +1089,11 @@ impl SurfOfRevolution {
     /// one surface of revolution cannot hold two stretches apart. A face of this surface whose
     /// own stretch of the generator reaches one of these has an offset that passes through
     /// the axis, which the caller refuses. Each stretch's ends are the generator's points
-    /// nearest the offset's ends of it ([`nearest_parameter`]); where either nearest point is
-    /// not at the offset distance (within a thousandth of it and ten times `approx_tol_3d`), the
-    /// stretch is the generator's whole interval.
+    /// nearest the offset's ends of it ([`nearest_parameter`], in its natural parameters),
+    /// converted to its STEP parameters ([`Curve::convert_t_from_nurbs_to_step`]: an ellipse's
+    /// angle, a line's mapped domain); where either nearest point is not at the offset distance
+    /// (within a thousandth of it and ten times `approx_tol_3d`), the stretch is the generator's
+    /// whole STEP interval.
     ///
     /// # Errors
     ///
@@ -1097,14 +1107,22 @@ impl SurfOfRevolution {
     ) -> Result<Vec<Extent1d>> {
         let (off_curve, past) = self.offset_generator(k, signed_offset_distance, approx_tol_3d)?;
         let gen = self.gen()?;
-        let whole = gen.natural_interval();
+        let whole = gen_step_interval(gen)?;
         let distance = signed_offset_distance.abs();
         let slack = 1e-3 * distance + 10.0 * approx_tol_3d;
+        // the generator's point nearest an end of the offset's stretch, in STEP parameters
+        let end = |t: f64| -> Result<(f64, f64)> {
+            let (at, off) = nearest_parameter(k, gen, off_curve.evaluate_point(k, t)?)?;
+            Ok((gen.convert_t_from_nurbs_to_step(k, at)?, off))
+        };
         let mut stretches = Vec::with_capacity(past.len());
         for (lo, hi) in past {
-            let a = nearest_parameter(k, gen, off_curve.evaluate_point(k, lo)?)?;
-            let b = nearest_parameter(k, gen, off_curve.evaluate_point(k, hi)?)?;
-            stretches.push(stretch_on_generator(whole, [a, b], distance, slack));
+            stretches.push(stretch_on_generator(
+                whole,
+                [end(lo)?, end(hi)?],
+                distance,
+                slack,
+            ));
         }
         Ok(stretches)
     }
@@ -1937,6 +1955,117 @@ mod tests {
         for d in [0.05, 0.2] {
             let kept = stretch_on_generator(whole, ends(d), 0.1, 1e-4);
             assert_eq!([kept.min(), kept.max()], [0.0, 1.0], "{d}");
+        }
+    }
+
+    /// The hourglass of [`issue_42739_offset_past_axis_between_two_crossings`], its generator's
+    /// knots moved to `[t0, t0 + span]`.
+    fn hourglass(k: &Kernel, t0: f64, span: f64) -> SurfOfRevolution {
+        let c = (0.0035 - 0.25) / 0.75;
+        let gen = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(1.0, 0.0, 0.0, NOW),
+                    CPoint::new(c, 0.0, 4.0 / 3.0, NOW),
+                    CPoint::new(c, 0.0, 8.0 / 3.0, NOW),
+                    CPoint::new(1.0, 0.0, 4.0, NOW),
+                ],
+                3,
+                [[t0; 4], [t0 + span; 4]].concat(),
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let mut surface = SurfOfRevolution::new(
+            k,
+            gen,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, t0, 360.0, t0 + span),
+            false,
+        )
+        .unwrap();
+        surface.make_nurb(k).unwrap();
+        surface
+    }
+
+    /// solidcraft#42739: the stretch past the axis is given in the generator's STEP parameters,
+    /// the parameters a face's stretch of it is read in, also for a generator that is not a
+    /// B-spline. An hourglass whose wall is the half ellipse (1.0035 - cos a, 0, 2 + 2 sin a), a
+    /// in [-90, 90] degrees (the ellipse's STEP parameter), about +z: its neck at a = 0 is 0.0035
+    /// from the axis. Offset by 0.1 towards the axis it crosses the axis twice, and the stretch
+    /// between lies past it, at the angles where 1.0035 - cos a - 0.2 cos a / sqrt(4 cos^2 a +
+    /// sin^2 a) = 0 (the offset's radius), found by bisection: [-a0, a0] degrees. Offset away from
+    /// the axis it never reaches it.
+    #[test]
+    fn issue_42739_offset_past_axis_of_an_ellipse_in_its_step_parameters() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        let k = Kernel::default();
+        let gen = Curve::from(
+            Ellipse::new(
+                &k,
+                Point3::new(1.0035, 0.0, 2.0),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Extent1d::from_min_max(-90.0, 90.0),
+                1.0,
+                2.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let mut surface = SurfOfRevolution::new(
+            &k,
+            gen,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+            false,
+        )
+        .unwrap();
+        surface.make_nurb(&k).unwrap();
+        let radius = |a: f64| {
+            let (s, c) = crate::math::det::sin_cos(a.to_radians());
+            1.0035 - c - 0.2 * c / (4.0 * c * c + s * s).sqrt()
+        };
+        let (mut past_it, mut out) = (0.0_f64, 90.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (past_it + out);
+            if radius(mid) < 0.0 {
+                past_it = mid;
+            } else {
+                out = mid;
+            }
+        }
+        let a0 = 0.5 * (past_it + out);
+        assert!(radius(0.0) < 0.0 && a0 > 10.0 && a0 < 30.0, "{a0}");
+        assert!(surface.offset_past_axis(&k, 0.1, 1e-6).unwrap().is_empty());
+        let past = surface.offset_past_axis(&k, -0.1, 1e-6).unwrap();
+        assert_eq!(past.len(), 1, "{past:?}");
+        let got = [past[0].min(), past[0].max()];
+        for (g, w) in got.into_iter().zip([-a0, a0]) {
+            assert!((g - w).abs() <= 1e-3, "{got:?} against [{}, {a0}]", -a0);
+        }
+    }
+
+    /// solidcraft#42739: the generator's points nearest the offset's ends are found with large
+    /// parameters: the hourglass with its generator's knots at [1e9, 1e9 + 1], where a step of
+    /// the parameter is 1.2e-7 of the interval. The stretch past the axis is the same fraction of
+    /// the interval as at [0, 1]: [0.34791, 0.65209] within 1e-5.
+    #[test]
+    fn issue_42739_offset_past_axis_with_large_parameters() {
+        let k = Kernel::default();
+        let (t0, span) = (1e9, 1.0);
+        let past = hourglass(&k, t0, span)
+            .offset_past_axis(&k, -0.1, 1e-6)
+            .unwrap();
+        assert_eq!(past.len(), 1, "{past:?}");
+        let got = [(past[0].min() - t0) / span, (past[0].max() - t0) / span];
+        for (g, w) in got.into_iter().zip([0.347_911_15, 0.652_088_85]) {
+            assert!((g - w).abs() <= 1e-5, "{got:?}");
         }
     }
 
