@@ -1240,10 +1240,15 @@ fn call_with_copy(
                 Value::Null => false,
                 given => given.as_bool().ok_or_else(|| bad("imported"))?,
             };
+            // whether the tolerance was asked for, and so a hard limit; the two that share ends say so
+            let requested = match &p["requested"] {
+                Value::Null => true,
+                given => given.as_bool().ok_or_else(|| bad("requested"))?,
+            };
             let sewn = if op == "stitch_sharing_ends" {
-                stitch_sharing_ends(body, t)
+                stitch_sharing_ends(body, t, requested)
             } else if op == "stitch_sheets_sharing_ends" {
-                stitch_sheets_sharing_ends(body, t)
+                stitch_sheets_sharing_ends(body, t, requested)
             } else if imported {
                 stitch_imported(body, t)
             } else {
