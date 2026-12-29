@@ -346,8 +346,8 @@ impl TraceEnds {
 /// Where an offset's edges and corners come from (not upstream, tangency-labs/solidcraft#34749):
 /// whether a start point on a boundary is taken by the boundary's own parameter, whether a piece the
 /// intersection returns twice is taken once, whether of two curves beside an edge the one nearer to
-/// the edge's two offset copies is its offset, and whether a corner is grown over a short gap in
-/// place of a bridge; and whether any of it gave another edge or corner than without. Close to
+/// the edge's two offset copies is its offset, and whether a corner is grown over a short gap, or an
+/// edge trimmed along its line to a corner close beside it, in place of a bridge; and whether any of it gave another edge or corner than without. Close to
 /// what a corner may leave open, a wall may build with
 /// them and not without, or the other way round, so an operation that is refused with them, and got
 /// something else by them, is done again without. A clone notes into the same record.

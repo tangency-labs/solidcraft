@@ -952,7 +952,9 @@ struct ReturnedLease<'a> {
 }
 impl Drop for ReturnedLease<'_> {
     fn drop(&mut self) {
-        let lease = self.kernel.context.take_lease();
+        // (with the calls held here for observers replaced here, so that the order of all held calls
+        // stays one, #35649 review)
+        let lease = self.kernel.context.take_everything();
         self.kernel.context.identities.lent = true;
         self.lent.install_lease(lease);
     }
@@ -3580,7 +3582,16 @@ mod tests {
                 }
             }
         }
-        for of_user in [true, false] {
+        let edit = |context: &mut Context, of_user, new| {
+            let trial = context.open_candidate();
+            relay_event(context, 1);
+            relay_event(context, 2);
+            let _replaces = Replaces(context, Some(trial), of_user, new);
+            panic!("an edit panics");
+        };
+        // in the stand-in itself, and in the kernel's context while the stand-in's callbacks are given
+        // back to it for a nested edit (#35649 review)
+        for (of_user, nested) in [(true, false), (false, false), (true, true), (false, true)] {
             let log = Arc::new(Mutex::new(Vec::new()));
             let told = |name| -> BoxedCallback { Some(Box::new(Told(name, log.clone()))) };
             let mut k = Kernel::default();
@@ -3588,12 +3599,14 @@ mod tests {
             k.context.set_sys_notify_callback(told("system"));
             let new = told("new");
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Context::with_notification_context(&mut k, |_, stand_in| {
-                    let trial = stand_in.open_candidate();
-                    relay_event(stand_in, 1);
-                    relay_event(stand_in, 2);
-                    let _replaces = Replaces(stand_in, Some(trial), of_user, new);
-                    panic!("an edit panics");
+                Context::with_notification_context(&mut k, |k, stand_in| {
+                    if nested {
+                        Context::with_lease_returned(k, Some(stand_in), |k| {
+                            edit(&mut k.context, of_user, new);
+                        });
+                    } else {
+                        edit(stand_in, of_user, new);
+                    }
                 })
             }));
             assert!(run.is_err());
