@@ -1371,6 +1371,32 @@ fn rect(h: &mut crate::scenario::Harness, count: &str, spacing: &str, count2: &s
     }
 }
 
+/// The Offset window's Ends choice closes the offset, and starts open each time (#14925).
+#[test]
+fn offset_ends_choice_closes_the_offset() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let params = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    for (pick, shape) in [(1, "line"), (2, "arc")] {
+        h.app.run("sketch.line", json!({"points": [[0, 20 * pick], [20, 20 * pick]], "ids": [shape]})).unwrap();
+        h.step(&json!({"start": "sketch.offset"})).unwrap();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id: shape.into(), sketch: None }];
+        h.settle();
+        assert!(params(&h).get("ends").is_none());
+        let Kind::SketchModify(Mod::Offset { ends, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Offset window") };
+        *ends = pick;
+        h.settle();
+        assert_eq!(params(&h)["ends"], shape);
+        let before = h.app.session.model.state().sketch(sid).unwrap().sketch.curves.len();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        let after = h.app.session.model.state().sketch(sid).unwrap().sketch.curves.len();
+        assert_eq!(after, before + 3, "the copy and its two ends");
+    }
+}
+
 #[test]
 fn offset_free_ends_is_opt_in_for_each_use() {
     let mut h = Harness::new();

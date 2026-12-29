@@ -523,6 +523,11 @@ open chain, get a sharp corner too where the offset uses up a fillet. There the 
 out for good: the corner follows a new distance, but a distance that would leave the arc
 room again is refused, and the offset has to be deleted and made again.
 
+**Ends** closes an offset of an open chain, with straight lines (**Line**) or half circles
+(**Arc**) at both ends. A one-sided offset is joined to the curves you picked, a symmetric or
+two-sided one to its other side. The new curves are ordinary sketch geometry and follow the
+distance. **Open** leaves the ends as they are.
+
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
 distance for the whole offset, and other constraints set that distance: a dimension to

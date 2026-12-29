@@ -761,6 +761,11 @@ pub struct OffsetParams {
     /// without changing its distance. Default: false.
     #[serde(default)]
     pub free_ends: Option<bool>,
+    /// What closes the two ends of each open chain: `open` (the default) leaves them, `line`
+    /// joins them with straight lines and `arc` with half circles. One side is joined to the
+    /// curves picked, two sides to each other; with `instances`, the outermost offset is joined.
+    #[serde(default)]
+    pub ends: Option<OffsetEnds>,
     /// Reverse the primary side. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
@@ -800,6 +805,35 @@ pub struct OffsetParams {
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
+}
+
+/// What closes the ends of an open offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetEnds {
+    /// Nothing: the offset stays open.
+    #[default]
+    Open,
+    /// A straight line at each end.
+    Line,
+    /// A half circle at each end, tangent to the offset and outside the chain.
+    Arc,
+}
+
+impl OffsetEnds {
+    /// `ends` of the command's parameters; left out and `null` are open.
+    pub(crate) fn read(p: &Value) -> Read<Option<Self>> {
+        match p.get("ends") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => match s.as_str() {
+                "open" => Ok(Some(Self::Open)),
+                "line" => Ok(Some(Self::Line)),
+                "arc" => Ok(Some(Self::Arc)),
+                other => Err(format!("unknown `ends` `{other}` (open, line, arc)")),
+            },
+            Some(_) => Err("`ends` must be open, line or arc".to_string()),
+        }
+    }
 }
 
 fn direction_schema(_: &mut SchemaGenerator) -> Schema {
@@ -853,6 +887,7 @@ impl OffsetParams {
         let side = p.get("side").and_then(params::vec2).map(Point2);
         let chain = flag(p, "chain")?;
         let free_ends = flag(p, "free_ends")?;
+        let ends = OffsetEnds::read(p)?;
         let direction = p.get("direction").filter(|v| !v.is_null()).cloned();
         let symmetric = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
             None | Some("positive") | Some("one_side") => flag(p, "symmetric")?,
@@ -874,6 +909,7 @@ impl OffsetParams {
             side,
             chain,
             free_ends,
+            ends,
             flip,
             direction,
             symmetric,
@@ -1865,8 +1901,12 @@ pub struct OffsetSide {
 /// What `sketch.offset` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OffsetResult {
-    /// Every curve the offset made, side by side and instance by instance.
+    /// Every curve the offset made, side by side and instance by instance, then the ones that
+    /// close its ends.
     pub curves: Vec<String>,
+    /// The curves that close its ends (`ends`), when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ends: Vec<String>,
     /// Every constraint it added.
     pub constraints: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.

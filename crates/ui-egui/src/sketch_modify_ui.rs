@@ -86,6 +86,10 @@ const MAX_OFFSET_INSTANCES: i64 = 100;
 /// other way. Symmetric applies the one distance each way.
 pub(crate) const OFFSET_MODES: [&str; 3] = ["One Side", "Two Sides", "Symmetric"];
 const OFFSET_MODE_ICONS: [&str; 3] = ["offset_one_side", "offset_two_sides", "offset_symmetric"];
+/// What closes the ends of an open offset (#14925), in the order of [`OFFSET_END_SHAPES`].
+const OFFSET_ENDS: [&str; 3] = ["Open", "Line", "Arc"];
+/// `sketch.offset`'s `ends` for each of [`OFFSET_ENDS`]; open is what it does when left out.
+const OFFSET_END_SHAPES: [Option<&str>; 3] = [None, Some("line"), Some("arc")];
 /// Index of Two Sides in [`OFFSET_MODES`] (the mode with a second distance).
 const TWO_SIDES: usize = 1;
 /// Index of Symmetric in [`OFFSET_MODES`].
@@ -114,7 +118,7 @@ pub enum Mod {
     /// `distance2` is the other side's distance that Two Sides asks for. `instances` is how many
     /// offsets stand one behind the other, each the same distance again from the one before it:
     /// one, the offset by itself, by default.
-    Offset { distance: String, distance2: String, instances: String, mode: usize, chain: bool, flip: bool, free_ends: bool },
+    Offset { distance: String, distance2: String, instances: String, mode: usize, chain: bool, flip: bool, free_ends: bool, ends: usize },
     /// `sketch.mirror`: the entities and the line they reflect in. The command has no number of
     /// its own, so the window's whole job is to show what is picked and let a pick be changed
     /// before anything is committed.
@@ -340,6 +344,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             chain: true,
             flip: false,
             free_ends: false,
+            ends: 0,
         },
         "sketch.mirror" => Mod::Mirror,
         "sketch.transform" => Mod::Transform {
@@ -979,7 +984,7 @@ pub fn rows(
     let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
         Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
-        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends } => {
+        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends, ends } => {
             let two_sides = *mode == TWO_SIDES;
             let mut options = Vec::new();
             if *mode != SYMMETRIC {
@@ -998,6 +1003,7 @@ pub fn rows(
                 fields.push(Field::expr("distance_2", "Distance 2", distance2, ""));
             }
             fields.push(quantity("instances", "Instances", instances, 1, MAX_OFFSET_INSTANCES, &evaluate));
+            fields.push(Field::choice("ends", "ui.offset_ends", ends, &OFFSET_ENDS).with_help(tr!("ui.offset_ends_tip")));
             fields.push(Field::section("offset_options", "Options", true, options));
             render(host, fields)
         }
@@ -1857,7 +1863,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             let center = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)).map_or_else(|| json!(middle), |id| json!(id));
             ("sketch.transform", json!({"entities": entities, "factor": f, "angle": turn, "center": center, "translate": [dx, dy]}))
         }
-        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends } => {
+        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends, ends } => {
             let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the curves to offset first".into());
@@ -1872,6 +1878,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if let Value::Object(m) = &mut params {
                 if *free_ends {
                     m.insert("free_ends".into(), json!(true));
+                }
+                if let Some(shape) = OFFSET_END_SHAPES.get(*ends).copied().flatten() {
+                    m.insert("ends".into(), json!(shape));
                 }
                 if *mode == SYMMETRIC {
                     m.insert("symmetric".into(), json!(true));
