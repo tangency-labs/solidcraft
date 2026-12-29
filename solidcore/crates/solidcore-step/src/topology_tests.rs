@@ -2534,6 +2534,81 @@ fn a_vertex_a_hair_off_its_spheres_pole_classifies_on_its_face() {
     }
 }
 
+/// Build the reported ball, cut and affine scale, and check both sides of its STEP round trip.
+fn scaled_cut_ball_round_trip(case: &str, radius: f64, corner: V, size: V, map: [[f64; 4]; 4], fraction: f64) {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::{Body, make_box, make_sphere};
+
+    let sphere = make_sphere([0.0; 3], radius).unwrap_or_else(|e| panic!("{case}: sphere: {e:?}"));
+    let cutter = make_box(corner, size).unwrap_or_else(|e| panic!("{case}: cutter: {e:?}"));
+    let cut =
+        boolean(sphere, cutter, BooleanOp::Subtract).unwrap_or_else(|e| panic!("{case}: cut: {e:?}")).unwrap_or_else(|| panic!("{case}: empty cut"));
+    cut.transform(&map).unwrap_or_else(|e| panic!("{case}: scale: {e:?}"));
+    let expected = fraction * (4.0 / 3.0) * PI * radius * radius * radius * 1.05;
+    let mass = cut.mass_properties(1e-9).unwrap_or_else(|e| panic!("{case}: source mass: {e:?}"));
+    assert!((mass.volume - expected).abs() < 1e-7 * expected, "{case}: source {mass:?}; expected {expected}");
+    let (record, _) = cut.to_record().unwrap_or_else(|e| panic!("{case}: record: {e:?}"));
+    let export = crate::write::product::ExportBody {
+        name: case.into(),
+        record: &record,
+        color: None,
+        faces: Vec::new(),
+        layer: String::new(),
+        material: None,
+    };
+    let text =
+        crate::write::product::bodies(vec![export], &crate::write::product::Header::default()).unwrap_or_else(|e| panic!("{case}: export: {e:?}"));
+    let exchange = p21::parse(&text).unwrap_or_else(|e| panic!("{case}: parse: {e:?}"));
+    let read = read_solids_with(&exchange, &KernelTrims);
+    assert!(read.failures.is_empty(), "{case}: {:?}", read.failures);
+    assert_eq!(read.solids.len(), 1, "{case}");
+    let solid = &read.solids[0];
+    assert!(!solid.sheet, "{case}: {:?}", solid.notes);
+    let (body, _) = Body::from_record(&solid.brep, true).unwrap_or_else(|e| panic!("{case}: imported body: {e:?}"));
+    assert!(body.is_manifold_solid().unwrap_or_else(|e| panic!("{case}: manifold: {e:?}")), "{case}: {:?}", solid.notes);
+    let mass = body.mass_properties(1e-9).unwrap_or_else(|e| panic!("{case}: imported mass: {e:?}"));
+    assert!((mass.volume - expected).abs() < 1e-7 * expected, "{case}: imported {mass:?}; expected {expected}; {:?}", solid.notes);
+    let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap_or_else(|e| panic!("{case}: check: {e:?}"));
+    assert!(check.is_valid(), "{case}: {check:?}; {:?}", solid.notes);
+}
+
+/// #42952: the box [-2R,0]^3 removes exactly one octant. Scaling Y by 1.05 leaves
+/// (7/8)(4πR³/3)(1.05) = 28,042.5687 mm³ at R = 19.387. Reflection and a quarter turn
+/// preserve that volume. R = 10 and R = 20 are the report's working neighbours.
+#[test]
+fn scaled_balls_with_an_octant_removed_keep_their_step_volume() {
+    for radius in [19.387, 10.0, 20.0] {
+        for (orientation, map) in [
+            ("original", [[1.0, 0.0, 0.0, 0.0], [0.0, 1.05, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+            ("mirror", [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.05, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+            ("turned", [[0.0, 0.0, -1.0, 0.0], [0.0, 1.05, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+        ] {
+            let case = format!("octant R={radius} {orientation}");
+            scaled_cut_ball_round_trip(&case, radius, [-2.0 * radius; 3], [2.0 * radius; 3], map, 7.0 / 8.0);
+        }
+    }
+}
+
+/// The report gives no dimensions for its non-polar wide slices. This chosen analogue cuts
+/// x<0,z<0 for every y, retaining 3/4 of the ball, or πR³(1.05) = 24,036.4874 mm³.
+/// Its cut passes through the Y diameter, across the spline's Z pole rather than both poles.
+/// The neighbouring half ball has volume (2/3)πR³(1.05) and must keep reading as before.
+#[test]
+fn scaled_wide_ball_slices_across_the_surface_pole_keep_their_step_volume() {
+    let radius = 19.387;
+    for (name, size, fraction) in [
+        ("wide", [2.0 * radius, 4.0 * radius, 2.0 * radius], 0.75),
+        ("half", [2.0 * radius, 4.0 * radius, 4.0 * radius], 0.5),
+        ("polar", [2.0 * radius, 2.0 * radius, 4.0 * radius], 0.75),
+    ] {
+        for sign in [1.0, -1.0] {
+            let map = [[sign, 0.0, 0.0, 0.0], [0.0, 1.05, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let case = format!("slice {name} X={sign}");
+            scaled_cut_ball_round_trip(&case, radius, [-2.0 * radius; 3], size, map, fraction);
+        }
+    }
+}
+
 /// A rod along x capped at its far end by a half sphere whose sphere has another axis (#19570).
 /// With the sphere's axis z and its reference direction x, the cap is centred on the sphere's
 /// seam and its rim runs through both poles. The cap must read with the file's sense, so the
