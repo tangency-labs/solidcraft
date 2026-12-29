@@ -6042,8 +6042,7 @@ fn apply_evaluated_link(
     }
     // The same bodies, their faces named for the first time (a link made before names were
     // kept): nothing a reference finds changes. Names the design gave other faces since do.
-    let renamed_faces = kept.is_some_and(|k| !k.is_empty());
-    let changed = !same || renamed_faces || took || images_changed;
+    let changed = !same || kept.is_some_and(|k| !k.is_empty()) || took || images_changed;
     // The design's occurrences, read once for the three lookups below: nothing changes them
     // between the first and the last.
     let occurrences = (!same && !old_link_reads()).then(|| OccurrenceComponents::of(&ctx.s.doc));
@@ -6165,9 +6164,7 @@ fn apply_evaluated_link(
         kept.source_names = new_source_names;
     }
     *ctx.needs_first_refresh = true;
-    // Also when only the names changed (a feature made again as it was): what is on a face finds
-    // it where it was, under its new name.
-    if !same || renamed_faces {
+    if !same {
         ctx.rebind_queue.push((slot, link.feature, before));
     }
     if keep.structure() {
@@ -11054,53 +11051,6 @@ mod tests {
         let joint = raised["joints"].as_array().unwrap().iter().find(|j| j["name"] == "OnNearHalf").unwrap();
         let z = joint["frame_a"]["origin"][2].as_f64().unwrap();
         assert!((z - 10.0).abs() < 1e-6, "OnNearHalf left its piece's plane: {joint}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A feature of a linked part deleted and made again as it was gives the same bodies with other
-    /// face names: after Update Links the joints on its faces are on the same faces, as they are
-    /// when something else in the part changed too (#40904).
-    #[test]
-    fn joints_stay_on_a_linked_feature_made_again_as_it_was() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-link-remade-joint-face-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("base.sc");
-        let boss = |s: &mut Session| {
-            run(s, "solid.cylinder", json!({"radius": 8, "height": 20, "base": [30, 20, 10], "operation": "join", "name": "Boss"}));
-        };
-        let mut part = Session::default();
-        run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
-        boss(&mut part);
-        run(&mut part, "file.save", json!({"path": path}));
-
-        let mut s = Session::default();
-        run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}));
-        for (name, kind, face, x) in [("OnWall", "cylindrical", [38, 20, 20], 200), ("OnTop", "rigid", [30, 20, 30], 300)] {
-            run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
-            run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 30, "base": [x, 0, 0], "operation": "new", "body_name": name}));
-            let on = if kind == "rigid" { json!([x, 0, 0]) } else { json!([x + 8, 0, 15]) };
-            let sides = json!({"type": kind, "name": name, "a": {"occurrence": "Base:1", "face": face}, "b": {"occurrence": format!("{name}:1"), "face": on}});
-            run(&mut s, "joint.create", sides);
-        }
-        let frames = |list: &Value| -> Vec<Value> { list["joints"].as_array().unwrap().iter().map(|j| j["frame_a"].clone()).collect() };
-        let faces = |s: &Session| -> Vec<String> {
-            s.doc.assembly.joints.iter().flat_map(|j| j.a.snap.face_names().into_iter().cloned().collect::<Vec<_>>()).collect()
-        };
-        let before = run(&mut s, "joint.list", json!({}));
-        assert_eq!(before["errors"], json!([]), "before: {before}");
-        let named = faces(&s);
-
-        run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
-        boss(&mut part);
-        run(&mut part, "file.save", json!({}));
-        let update = run(&mut s, "component.update_links", json!({}));
-        assert_eq!(update["updated"], json!(["Base"]), "{update}");
-        assert_eq!(update["warnings"], json!([]), "{update}");
-        assert_ne!(faces(&s), named, "the boss made again has the old face names: this tests nothing");
-        let after = run(&mut s, "joint.list", json!({}));
-        assert_eq!(after["errors"], json!([]), "after: {after}");
-        assert_eq!(frames(&after), frames(&before), "a joint moved: {after}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
