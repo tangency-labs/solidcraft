@@ -1737,14 +1737,15 @@ fn the_remaining_schemas_take_what_the_handlers_read() {
             (json!({"a": "Cam", "profile": {"sketch": "S"}}), false),
         ],
     );
-    // A roller needs its radius, a screw its joint or its two, a reach its axis's z, a joint
-    // origin one of its forms: said in the schema (`conforms` doesn't read these).
+    // A roller needs its radius, a screw its joint or its two, a reach its axis's z and the direction
+    // its eye looks in, a joint origin one of its forms: said in the schema (`conforms` doesn't read
+    // these).
     let cam = input_schema_for::<CamParams>();
     assert_eq!(cam.as_value()["if"], json!({"properties": {"follower": {"const": "roller"}}, "required": ["follower"]}));
     assert_eq!(cam.as_value()["then"], json!({"required": ["radius"]}));
     let screw = input_schema_for::<ScrewParams>();
     assert_eq!(screw.as_value()["anyOf"], json!([{"required": ["joint"]}, {"required": ["a", "b"]}]));
-    assert_eq!(input_schema_for::<ReachParams>().as_value()["dependentRequired"], json!({"axis": ["z"]}));
+    assert_eq!(input_schema_for::<ReachParams>().as_value()["dependentRequired"], json!({"axis": ["z"], "eye_distance": ["along"]}));
     // The eight existing origin forms and the new pair of distinct parallel faces.
     assert_eq!(
         input_schema_for::<MakeJointOriginParams>().as_value()["anyOf"],
