@@ -63,7 +63,6 @@ use solidcraft_feature_sheet_metal::{
     Surface, Tail, ZoneEnds, anchor_past_outer_sharp, curve_through, develop, fold, tear_slit,
 };
 use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
-use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::record::brep::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
@@ -2101,16 +2100,16 @@ fn read_surfaces(
     // and what they open onto, for a shell's or a plate's faces. Its outer loop is the panel's
     // outline: the faces round it are the sheet's rims or its other panels.
     let loops_of = |f: usize| -> Vec<(Vec<usize>, Opening)> {
-        let (Some(face), Some(Some((region, uses)))) = (q.record().faces.get(f), charts.get(f)) else { return Vec::new() };
+        let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { return Vec::new() };
         let outer = |edges: &[usize]| {
             let first = edges.first().and_then(|e| uses.iter().find(|u| u.edge == *e)).and_then(|u| u.chart.first().copied());
             first.is_some_and(|c| region.outer.segs.iter().any(|s| s.point_at(s.closest_param(c).clamp(0.0, 1.0)).dist(c) <= tol * 100.0))
         };
-        face.loops
-            .iter()
+        loops
+            .into_iter()
             .filter_map(|l| match l {
-                Bounds::Edges { edges } => Some(edges.iter().map(|oe| oe.edge as usize).collect::<Vec<usize>>()),
-                Bounds::Vertex { .. } => None,
+                TopoLoop::Edges(edges) => Some(edges.into_iter().map(|(e, _)| e as usize).collect::<Vec<usize>>()),
+                TopoLoop::Vertex(_) => None,
             })
             .filter(|edges| !outer(edges))
             .map(|edges| {
@@ -2551,11 +2550,11 @@ fn read_surfaces(
     let mut engravings: BTreeMap<usize, Vec<Engraving>> = BTreeMap::new();
     let mut reached: BTreeSet<usize> = BTreeSet::new();
     for (&f, sf) in shaped.iter().filter(|_| !engraved.is_empty()) {
-        let (Some(face), Some(Some((region, uses)))) = (q.record().faces.get(f), charts.get(f)) else { continue };
+        let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { continue };
         let point = at(face_point(&q, f).unwrap_or_default());
-        for l in &face.loops {
-            let Bounds::Edges { edges } = l else { continue };
-            let edges: Vec<usize> = edges.iter().map(|oe| oe.edge as usize).collect();
+        for l in loops {
+            let TopoLoop::Edges(edges) = l else { continue };
+            let edges: Vec<usize> = edges.into_iter().map(|(e, _)| e as usize).collect();
             let beside: Vec<usize> = edges.iter().filter_map(|e| pair(*e)).flat_map(|(x, y)| [x, y]).filter(|g| *g != f).collect();
             if !beside.iter().any(|g| engraved.contains(g)) {
                 continue;
