@@ -1350,43 +1350,71 @@ fn a_stepped_walls_midsurface_thickens_in_every_order_it_was_joined_in() {
     }
 }
 
-/// #43010: two floors 50 x 60 x 4, the right one turned down by a few thousandths of a degree, and
-/// a wall 3 thick and 22 high on the edge between them, joined in all six orders. The floors run
-/// straightest on, so they are one sheet. Half a millimetre to each side of it and the wall is
-/// 2·50·60 + 60·(22 - 0.5) = 7290 mm³. All to one side it is 7260, the wall's foot in the floor,
-/// or 7320, the wall standing on it; the turn adds or takes less than 0.03.
+/// Every order three parts can be joined in.
+const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+
+/// Two floors 50 x 60 x 4, the right one turned down by `angle` degrees, and a wall 3 thick and 22
+/// high on the edge between them, joined in `order`, with their Midsurface `Mid`.
+fn nearly_flat_floors(angle: f64, order: [usize; 3]) -> Session {
+    let names = ["Left", "Right", "Wall"];
+    let boxes = [([-50.0, 0.0, -2.0], [50.0, 60.0, 4.0]), ([0.0, 0.0, -2.0], [50.0, 60.0, 4.0]), ([-1.5, 0.0, 0.0], [3.0, 60.0, 22.0])];
+    let mut commands = Vec::new();
+    for part in order {
+        let (corner, [length, width, height]) = boxes[part];
+        commands.push(("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": names[part]})));
+        if part == 1 {
+            commands.push(("solid.move", json!({"bodies": ["Right"], "axis": [0, 1, 0], "angle": format!("{angle} deg")})));
+        }
+    }
+    let [first, second, third] = order.map(|part| names[part]);
+    commands.push(("solid.combine", json!({"operation": "join", "target": first, "tools": [second, third]})));
+    commands.push(("surface.midsurface", json!({"body": first, "body_name": "Mid", "max_thickness": 6})));
+    design(&commands)
+}
+
+/// #43010: two floors that turn by a few thousandths of a degree at the wall between them, joined in
+/// all six orders. The floors run straightest on, so they are one sheet. Half a millimetre to each
+/// side of it and the wall is 2·50·60 + 60·(22 - 0.5) = 7290 mm³. All to one side it is 7260, the
+/// wall's foot in the floor, or 7320, the wall standing on it; the turn adds or takes less than 0.03.
 #[test]
 fn nearly_flat_floors_beside_a_wall_thicken_in_every_order_they_were_joined_in() {
-    let slab = |angle: f64, order: [usize; 3]| {
-        let names = ["Left", "Right", "Wall"];
-        let boxes = [([-50.0, 0.0, -2.0], [50.0, 60.0, 4.0]), ([0.0, 0.0, -2.0], [50.0, 60.0, 4.0]), ([-1.5, 0.0, 0.0], [3.0, 60.0, 22.0])];
-        let mut commands = Vec::new();
-        for part in order {
-            let (corner, [length, width, height]) = boxes[part];
-            commands.push(("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": names[part]})));
-            if part == 1 {
-                commands.push(("solid.move", json!({"bodies": ["Right"], "axis": [0, 1, 0], "angle": format!("{angle} deg")})));
-            }
-        }
-        let [first, second, third] = order.map(|part| names[part]);
-        commands.push(("solid.combine", json!({"operation": "join", "target": first, "tools": [second, third]})));
-        commands.push(("surface.midsurface", json!({"body": first, "body_name": "Mid", "max_thickness": 6})));
-        let mut s = design(&commands);
-        [true, false].map(|symmetric| {
-            let what = format!("{angle} degrees, {first} {second} {third}, symmetric {symmetric}");
-            let p = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": symmetric, "body_name": "Slab"});
-            s.execute("surface.thicken", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let body = s.model.state().body("Slab").unwrap_or_else(|| panic!("{what}: no slab")).body.clone();
-            assert_eq!(solidcraft_kernel::failing_check(&body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
-            s.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{what}: {e}"));
-            solidcraft_kernel::measure(&body).unwrap_or_else(|e| panic!("{e}")).volume
-        })
-    };
     for angle in [0.001, 0.005, 0.01, 0.02] {
-        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
-            let [centred, one_sided] = slab(angle, order);
+        for order in ORDERS {
+            let mut s = nearly_flat_floors(angle, order);
+            let [centred, one_sided] = [true, false].map(|symmetric| {
+                let what = format!("{angle} degrees, {order:?}, symmetric {symmetric}");
+                let p = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": symmetric, "body_name": "Slab"});
+                s.execute("surface.thicken", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let body = s.model.state().body("Slab").unwrap_or_else(|| panic!("{what}: no slab")).body.clone();
+                assert_eq!(solidcraft_kernel::failing_check(&body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
+                s.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{what}: {e}"));
+                solidcraft_kernel::measure(&body).unwrap_or_else(|e| panic!("{e}")).volume
+            });
             assert!((centred - 7_290.0 - 7.5 * angle.to_radians()).abs() < 1e-5, "{angle} {order:?}: {centred}");
             assert!([7_260.0, 7_320.0].iter().any(|v| (one_sided - v).abs() < 0.03), "{angle} {order:?}: {one_sided}");
+        }
+    }
+}
+
+/// #43010: the slab above, its floors turned by 0.01 to 0.45 degrees, with the 100 mm edge along the
+/// front of its underside rounded by 0.2, over the edge the two floors share: (1 - π/4)·0.2²·100 mm³
+/// less, and the mitre in the middle adds or takes less than 1e-4. The Fillet was refused wherever
+/// that shared edge lay beside the line the two lower faces meet in, which went by the order.
+#[test]
+fn a_fillet_runs_over_nearly_flat_floors_in_every_order_they_were_joined_in() {
+    let round = (1.0 - std::f64::consts::FRAC_PI_4) * 0.04 * 100.0;
+    for angle in [0.01, 0.03, 0.05, 0.1, 0.3, 0.45] {
+        for order in ORDERS {
+            let mut s = nearly_flat_floors(angle, order);
+            let what = format!("{angle} degrees, {order:?}");
+            let slab = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": true, "body_name": "Slab"});
+            s.execute("surface.thicken", &slab).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let fillet = json!({"body": "Slab", "edges": [[-5, 0, -0.5]], "radius": 0.2});
+            s.execute("solid.fillet", &fillet).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let body = s.model.state().body("Slab").unwrap_or_else(|| panic!("{what}: no slab")).body.clone();
+            assert_eq!(solidcraft_kernel::failing_check(&body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
+            let volume = solidcraft_kernel::measure(&body).unwrap_or_else(|e| panic!("{e}")).volume;
+            assert!((volume - 7_290.0 - 7.5 * angle.to_radians() + round).abs() < 1e-4, "{what}: {volume}");
         }
     }
 }

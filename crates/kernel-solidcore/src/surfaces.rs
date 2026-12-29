@@ -2814,11 +2814,12 @@ fn mitred_walls(body: &Body, thickness: f64, walls: &Body, every_wall: bool) -> 
 /// thicken each sheet on its own and unite the walls where they overlap. `every_wall` as
 /// [`thicken_walls`] has it.
 ///
-/// Where the walls don't unite, or into a body its check refuses, the sheets with a crease SMLib
-/// takes for smooth are thickened as [`flat_walls`] does it, and the walls united again (#43010):
-/// SMLib leaves the faces' offsets apart at such a crease and widens the edge to cover the gap,
-/// and the union with the wall that stands on it can fail on that. What unites as it is stays as
-/// it is, in the certified run that follows a fast one's refusal too: these attempts are the last.
+/// A sheet with a crease SMLib takes for smooth is thickened as [`flat_walls`] does it, which puts
+/// the walls' crease where their two faces meet (#43010). SMLib leaves the faces' offsets apart
+/// there and widens the edge to cover the gap: the union with the wall that stands on it can fail
+/// on that, and where it doesn't, the crease can be left at the end of one of the offsets, beside
+/// both faces, and a fillet over it is refused. Where the walls don't unite so, or into a body
+/// their check refuses, SMLib's are united.
 fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
     let r = body.record();
     let mut groups = vec![Vec::new(); sheets.count];
@@ -2832,36 +2833,37 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
         wall.with_checked_history(history, &record::counts(&[body]))
     };
     let parts = groups.iter().map(|picked| taken(body, r, picked)).collect::<Result<Vec<_>>>()?;
+    let by_smlib = |part: &Body| Ok::<_, KernelError>(over_body(thicken_walls(part, thickness, symmetric, every_wall)?, part));
+    let mut shallow = false;
     let mut walls = Vec::with_capacity(parts.len());
     for part in &parts {
-        walls.push(over_body(thicken_walls(part, thickness, symmetric, every_wall)?, part));
+        let mut flat = None;
+        if turns_too_little(part, thickness, symmetric) {
+            shallow = true;
+            flat = match flat_walls(part, thickness, symmetric).map(|flat| with_every_face(part, &|_| thickness, symmetric, flat)) {
+                Some(Err(stopped @ KernelError::Stopped(_))) => return Err(stopped),
+                Some(Ok(flat)) => Some(over_body(flat, part)),
+                Some(Err(_)) | None => None,
+            };
+        }
+        let mitred = flat.is_some();
+        walls.push((flat.map_or_else(|| by_smlib(part), Ok)?, mitred));
     }
-    let shallow: Vec<bool> = parts.iter().map(|part| turns_too_little(part, thickness, symmetric)).collect();
-    let checked = shallow.contains(&true) && !crate::validation::skipped();
+    let checked = shallow && !crate::validation::skipped();
     let last = !crate::rigor::certified_retry_follows();
-    let made = walls_united(body, &walls, last, checked);
+    let mut made = walls_united(body, &walls, last, checked);
+    if !matches!(made, Ok((_, true)) | Err(KernelError::Stopped(_))) && walls.iter().any(|(_, mitred)| *mitred) {
+        for (part, (wall, _)) in parts.iter().zip(&mut walls).filter(|(_, (_, mitred))| *mitred) {
+            *wall = by_smlib(part)?;
+        }
+        made = walls_united(body, &walls, last, checked);
+    }
     if matches!(made, Ok((_, true)) | Err(KernelError::Stopped(_))) {
         return made.map(|(made, _)| made);
     }
     if !last {
         crate::rigor::worded_by_rigor();
         return Err(made.err().unwrap_or_else(|| failed("thicken: the check refuses the union of the sheets' walls")));
-    }
-    let mut mitred = false;
-    for ((part, wall), _) in parts.iter().zip(&mut walls).zip(shallow).filter(|(_, shallow)| *shallow) {
-        let Some(flat) = flat_walls(part, thickness, symmetric) else { continue };
-        match with_every_face(part, &|_| thickness, symmetric, flat) {
-            Ok(flat) => (*wall, mitred) = (over_body(flat, part), true),
-            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
-            Err(_) => {}
-        }
-    }
-    if mitred {
-        match walls_united(body, &walls, true, checked) {
-            Ok((whole, true)) => return Ok(whole),
-            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
-            Ok(_) | Err(_) => {}
-        }
     }
     // (work cancelled in one of these attempts is no refusal of the walls)
     if crate::blend::cancelled() {
@@ -2871,15 +2873,15 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
     made.map(|(made, _)| made)
 }
 
-/// The `walls` thickened from the sheets of `body`, united one after the other, and whether the
-/// result passes the check it is kept on, asked only where `checked` (else it is taken to pass).
-/// Which of two comes first can decide whether they unite, where one stands on the other within
-/// the tolerance (#43010): where `either_way`, two that don't are tried the other way round
-/// before the refusal stands.
-fn walls_united(body: &Body, walls: &[Body], either_way: bool, checked: bool) -> Result<(Body, bool)> {
-    let Some((first, rest)) = walls.split_first() else { return Err(invalid("thicken: no faces")) };
+/// The `walls` thickened from the sheets of `body`, each with whether [`flat_walls`] made it, united
+/// one after the other, and whether the result passes the check it is kept on, asked only where
+/// `checked` (else it is taken to pass). Which of two comes first can decide whether they unite,
+/// where one stands on the other within the tolerance (#43010): where `either_way`, two that don't
+/// are tried the other way round before the refusal stands.
+fn walls_united(body: &Body, walls: &[(Body, bool)], either_way: bool, checked: bool) -> Result<(Body, bool)> {
+    let Some(((first, _), rest)) = walls.split_first() else { return Err(invalid("thicken: no faces")) };
     let mut made = (first.clone(), true);
-    for (i, wall) in rest.iter().enumerate() {
+    for (i, (wall, _)) in rest.iter().enumerate() {
         let (so_far, _) = made;
         let unite = |one: &Body, other: &Body| -> Result<(Body, bool)> {
             let joined = united(body, one, other)?;
@@ -9049,6 +9051,44 @@ mod tests {
                     assert!(made.validity().is_empty() && !made.is_surface(), "{case}");
                     assert_eq!((made.face_count(), made.edge_count()), (11, 27), "{case}");
                 }
+            }
+        }
+    }
+
+    /// The two floors above and the wall on their edge, sewn in all six orders and thickened by 1 mm,
+    /// half each way: the lower faces' planes z = -h and x·sin a + z·cos a = -h (h = 0.5) meet at
+    /// x = -h·tan(a/2), and that is where the one edge between them lies. SMLib left it anywhere from
+    /// there to three times as far, by the order (#43010).
+    #[test]
+    fn nearly_flat_floors_under_a_wall_share_the_edge_their_lower_faces_meet_in() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let upright = face([[0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [0.0, 60.0, 22.0], [0.0, 0.0, 22.0]]);
+        let left = face([[-50.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [-50.0, 60.0, 0.0]]);
+        for degrees in [0.01_f64, 0.03, 0.05, 0.1, 0.3, 0.45] {
+            let (sin, cos) = cad_geom::det::sin_cos(-degrees.to_radians());
+            let right = face([[0.0, 0.0, 0.0], [50.0 * cos, 0.0, 50.0 * sin], [50.0 * cos, 60.0, 50.0 * sin], [0.0, 60.0, 0.0]]);
+            let want = -0.5 * cad_geom::det::tan(0.5 * degrees.to_radians());
+            let (l, r, w) = (&left, &right, &upright);
+            for (order, sheets) in [[l, r, w], [l, w, r], [r, l, w], [r, w, l], [w, l, r], [w, r, l]].iter().enumerate() {
+                let made = thicken(&stitch_sheets_straight_on(sheets, 0.0).unwrap(), 1.0, true).unwrap();
+                let record = made.kernel_record();
+                let at: Vec<f64> = record
+                    .edges
+                    .iter()
+                    .filter_map(|e| {
+                        let [a, b] = e.vertices.map(|v| record.vertices.get(v as usize).map(|v| v.point));
+                        a.zip(b)
+                    })
+                    .filter(|(a, b)| (a[1] - b[1]).abs() > 59.0 && [a, b].iter().all(|p| p[0].abs() < 0.1 && (p[2] + 0.5).abs() < 0.1))
+                    .flat_map(|(a, b)| [a[0], b[0]])
+                    .collect();
+                assert!(at.len() == 2 && at.iter().all(|x| (x - want).abs() < 1e-7), "{degrees} degrees, order {order}: {at:?}, not {want}");
             }
         }
     }
