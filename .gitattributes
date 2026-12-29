@@ -25,6 +25,12 @@ solidcore/crates/solidcore-kernel/src/kernel/fixes/*.md text eol=lf
 /crates/engine/tests/integration.rs text eol=lf
 /crates/ui-egui/tests/integration.rs text eol=lf
 /apps/solidcraft-cli/tests/integration.rs text eol=lf
+# An MCP test runs this guide's TypeScript examples, which it finds by their fence lines written as
+# Rust strings (always LF), so a CRLF checkout must not change it (#25939).
+/skills/solidcraft-modeling/code-mode.md text eol=lf
+# The drawing corpus checks each of these files against the SHA-256 in its manifest, taken from the
+# LF text, so a CRLF checkout must not change them (#25939).
+/tests/synthetic-step/step/*.step text eol=lf
 # SolidCraft designs (.sc): a JSON document or a ZIP container, never Scala source, so they
 # stay out of GitHub's language statistics. Git's own text/binary detection handles both kinds.
 *.sc -linguist-detectable
