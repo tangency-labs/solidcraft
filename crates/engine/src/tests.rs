@@ -3407,6 +3407,7 @@ mod drafted_off_xy_saved;
 mod drafted_round_shell_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
+mod end_in_beside_flush_notch;
 mod ended_short;
 mod extend_beside;
 mod extend_up_to_longer_saved;
