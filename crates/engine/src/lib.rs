@@ -8563,13 +8563,15 @@ impl Session {
             && self.active_component == source.active_component
             && self.active_occurrence_path == source.active_occurrence_path
             && self.pending_moves == source.pending_moves
-            && self.same_form_draft(source)
+            && self.same_form_draft(source.forms_prototype.as_deref())
             && self.pending_move_records == source.pending_move_records
             && self.pending_joint_bases == source.pending_joint_bases
     }
 
-    fn same_form_draft(&self, source: &Session) -> bool {
-        match (&self.forms_prototype, &source.forms_prototype) {
+    /// Whether `self` carries the same active Form draft as `source` (ignoring view-only
+    /// isolation).
+    pub fn same_form_draft(&self, source: Option<&forms_prototype::Form>) -> bool {
+        match (&self.forms_prototype, source) {
             (None, None) => true,
             (Some(a), Some(b)) => a.same_authoring_source(b),
             _ => false,
@@ -8594,7 +8596,7 @@ impl Session {
             && self.pending_moves == source.pending_moves
             && self.pending_move_records == source.pending_move_records
             && self.pending_joint_bases == source.pending_joint_bases
-            && self.same_form_draft(source)
+            && self.same_form_draft(source.forms_prototype.as_deref())
             && self
                 .revision
                 .checked_sub(source.revision)

@@ -704,23 +704,31 @@ pub(crate) fn design_replaced(label: &str) -> Value {
     })
 }
 
-/// Why the result of `label`, computed for `doc` with the positions `uncaptured`, can't be taken by
-/// `session`: it would put back what changed meanwhile. A move not captured yet leaves the document
-/// as it was. `None` when nothing it would put back changed (only the view, say).
+/// Why the result of `label`, computed for `doc` with the positions `uncaptured` and Form draft
+/// `form_draft`, can't be taken by `session`: it would put back what changed meanwhile. A move not
+/// captured yet or a Form draft edit leaves the document as it was. `None` when nothing it would
+/// put back changed (only the view, say).
 #[cfg(not(target_arch = "wasm32"))]
 fn changed_meanwhile(
     session: &solidcraft_engine::Session,
     doc: &Arc<solidcraft_engine::doc::Document>,
     uncaptured: &solidcraft_engine::Uncaptured,
+    form_draft: Option<&solidcraft_engine::forms_prototype::Form>,
     label: &str,
 ) -> Option<String> {
     if !Arc::ptr_eq(&session.doc, doc) {
         return Some(format!("the design changed while `{label}` computed; nothing was applied"));
     }
-    (session.uncaptured() != *uncaptured).then(|| {
-        format!(
+    if session.uncaptured() != *uncaptured {
+        return Some(format!(
             "positions not captured yet changed while `{label}` computed; nothing was applied, so the moves are kept: \
              run it again, or capture them first (component.capture_position)"
+        ));
+    }
+    (!session.same_form_draft(form_draft)).then(|| {
+        format!(
+            "the Form changed while `{label}` computed; nothing was applied, so the Form edits are kept: \
+             run it again, or finish or cancel the Form first"
         )
     })
 }
@@ -778,6 +786,8 @@ enum Work {
         revision: u64,
         /// The positions not captured yet it started with ([`changed_meanwhile`]).
         uncaptured: Box<solidcraft_engine::Uncaptured>,
+        /// The active Form draft it started with ([`changed_meanwhile`]).
+        form_draft: Option<Box<solidcraft_engine::forms_prototype::Form>>,
         tries: u8,
         level: Option<solidcraft_engine::schema::ParamCheck>,
         param_warnings: Vec<String>,
@@ -2770,32 +2780,35 @@ impl SolveApp {
             let _ = job.req.reply.send(stopped_reply(&job.label, false));
             return;
         }
-        let Work::UpdateLinks { prepared, params, doc, revision, uncaptured, tries, level, param_warnings, .. } = job.work else {
+        let Work::UpdateLinks { prepared, params, doc, revision, uncaptured, form_draft, tries, level, param_warnings, .. } = job.work else {
             return;
         };
         if !shows_design(&self.session, &doc) {
             let _ = job.req.reply.send(design_replaced(&job.label));
             return;
         }
+        let design_before = self.session.design_revision();
         if self.session.provisional {
             let _ = job.req.reply.send(update_links_reply(
                 Err("the design is still rebuilding; try again once it finishes".into()),
                 level,
                 param_warnings,
+                Some((design_before, self.session.design_revision())),
             ));
             return;
         }
         let scope = match crate::control::request_scope_for_control(&self.session, &job.req) {
             Ok(scope) => scope,
             Err(error) => {
-                let _ = job.req.reply.send(update_links_reply(Err(error), level, param_warnings));
+                let _ =
+                    job.req.reply.send(update_links_reply(Err(error), level, param_warnings, Some((design_before, self.session.design_revision()))));
                 return;
             }
         };
-        let changed = changed_meanwhile(&self.session, &doc, &uncaptured, &job.label);
+        let changed = changed_meanwhile(&self.session, &doc, &uncaptured, form_draft.as_deref(), &job.label);
         if (changed.is_some() || self.session.revision != revision) && tries < MAX_TRIES {
             if let Some(next) = spawn_update_links_worker(
-                &self.session,
+                &mut self.session,
                 &self.preferences,
                 job.req,
                 params,
@@ -2814,7 +2827,7 @@ impl SolveApp {
             return;
         }
         if let Some(why) = changed {
-            let _ = job.req.reply.send(update_links_reply(Err(why), level, param_warnings));
+            let _ = job.req.reply.send(update_links_reply(Err(why), level, param_warnings, Some((design_before, self.session.design_revision()))));
             return;
         }
         let result: Result<Value, String> = match prepared.try_recv() {
@@ -2848,7 +2861,7 @@ impl SolveApp {
             let (name, why) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
             self.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(why)), true);
         }
-        let _ = job.req.reply.send(update_links_reply(result, level, param_warnings));
+        let _ = job.req.reply.send(update_links_reply(result, level, param_warnings, Some((design_before, self.session.design_revision()))));
     }
 
     /// Each frame: exports that are done reply; a design change whose evaluation is in runs.
@@ -4086,7 +4099,12 @@ fn finish_background_break_link_job(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn update_links_reply(result: Result<Value, String>, level: Option<solidcraft_engine::schema::ParamCheck>, param_warnings: Vec<String>) -> Value {
+fn update_links_reply(
+    result: Result<Value, String>,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+    param_warnings: Vec<String>,
+    revisions: Option<(u64, u64)>,
+) -> Value {
     let mut reply = match result {
         Ok(value) => json!({"ok": true, "result": value}),
         Err(error) => json!({"ok": false, "error": error}),
@@ -4095,13 +4113,16 @@ fn update_links_reply(result: Result<Value, String>, level: Option<solidcraft_en
     if let Some(level) = level {
         reply["param_check"] = json!(level.name());
     }
+    if let Some((before, after)) = revisions {
+        crate::control::say_revisions(&mut reply, before, after);
+    }
     reply
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 fn spawn_update_links_worker(
-    session: &solidcraft_engine::Session,
+    session: &mut solidcraft_engine::Session,
     preferences: &crate::prefs::Prefs,
     req: ControlRequest,
     params: Value,
@@ -4165,7 +4186,8 @@ fn spawn_update_links_worker(
         let _ = tx.send(result);
         None
     }) else {
-        let _ = req.reply.send(update_links_reply(Err("could not start file operation".into()), level, param_warnings));
+        let rev = session.design_revision();
+        let _ = req.reply.send(update_links_reply(Err("could not start file operation".into()), level, param_warnings, Some((rev, rev))));
         return None;
     };
     req.ticket.computing(false);
@@ -4178,6 +4200,7 @@ fn spawn_update_links_worker(
             doc: session.doc.clone(),
             revision: session.revision,
             uncaptured: Box::new(session.uncaptured()),
+            form_draft: session.forms_prototype.clone(),
             tries,
             level,
             param_warnings,
@@ -4202,14 +4225,20 @@ fn start_update_links_worker(
         slot.jobs.chat_jobs.held.push_back(req);
         return None;
     }
+    let design_before = slot.session.design_revision();
     if slot.session.provisional {
-        let _ = req.reply.send(json!({"ok": false, "error": "the design is still rebuilding; try again once it finishes"}));
+        let _ = req.reply.send(update_links_reply(
+            Err("the design is still rebuilding; try again once it finishes".into()),
+            None,
+            Vec::new(),
+            Some((design_before, design_before)),
+        ));
         return None;
     }
     let q = match crate::control_params::parse::<crate::control_params::Execute>(&req.params) {
         Ok(q) => q,
         Err(e) => {
-            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            let _ = req.reply.send(update_links_reply(Err(e), None, Vec::new(), Some((design_before, design_before))));
             return None;
         }
     };
@@ -4217,26 +4246,29 @@ fn start_update_links_worker(
     let level = match crate::control::request_param_check(&req.method, &req.params) {
         Ok(level) => level,
         Err(e) => {
-            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            let _ = req.reply.send(update_links_reply(Err(e), None, Vec::new(), Some((design_before, design_before))));
             return None;
         }
     };
     let param_warnings = match level.map(|level| crate::control::contract_check_before_run("component.update_links", &params, level)).transpose() {
         Ok(warnings) => warnings.unwrap_or_default(),
         Err(e) => {
-            let _ = req.reply.send(json!({"ok": false, "error": e, "param_check": level.map(|l| l.name())}));
+            let _ = req.reply.send(update_links_reply(Err(e), level, Vec::new(), Some((design_before, design_before))));
             return None;
         }
     };
     let scope = match crate::control::request_scope_for_control(&slot.session, &req) {
         Ok(scope) => scope,
         Err(e) => {
-            let _ = req.reply.send(json!({"ok": false, "error": e}));
+            let _ = req.reply.send(update_links_reply(Err(e), level, param_warnings, Some((design_before, design_before))));
             return None;
         }
     };
+    if let Err(e) = crate::joint_drag::land_behind(slot) {
+        log::warn!("a dragged part went back: {e}");
+    }
     slot.jobs.chat_jobs.job = spawn_update_links_worker(
-        &slot.session,
+        &mut slot.session,
         bg.preferences,
         req,
         params,
@@ -4265,7 +4297,7 @@ fn finish_background_update_links(
         let _ = job.req.reply.send(stopped_reply(&job.label, false));
         return false;
     }
-    let Work::UpdateLinks { prepared, params, doc, revision, uncaptured, tries, level, param_warnings, .. } = job.work else {
+    let Work::UpdateLinks { prepared, params, doc, revision, uncaptured, form_draft, tries, level, param_warnings, .. } = job.work else {
         return false;
     };
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, jobs, link_stamps, .. } = slot;
@@ -4273,19 +4305,24 @@ fn finish_background_update_links(
         let _ = job.req.reply.send(design_replaced(&job.label));
         return false;
     }
+    let design_before = session.design_revision();
     if session.provisional {
-        let _ =
-            job.req.reply.send(update_links_reply(Err("the design is still rebuilding; try again once it finishes".into()), level, param_warnings));
+        let _ = job.req.reply.send(update_links_reply(
+            Err("the design is still rebuilding; try again once it finishes".into()),
+            level,
+            param_warnings,
+            Some((design_before, session.design_revision())),
+        ));
         return false;
     }
     let scope = match crate::control::request_scope_for_control(session, &job.req) {
         Ok(scope) => scope,
         Err(error) => {
-            let _ = job.req.reply.send(update_links_reply(Err(error), level, param_warnings));
+            let _ = job.req.reply.send(update_links_reply(Err(error), level, param_warnings, Some((design_before, session.design_revision()))));
             return false;
         }
     };
-    let changed = changed_meanwhile(session, &doc, &uncaptured, &job.label);
+    let changed = changed_meanwhile(session, &doc, &uncaptured, form_draft.as_deref(), &job.label);
     if (changed.is_some() || session.revision != revision) && tries < MAX_TRIES {
         if let Some(next) = spawn_update_links_worker(
             session,
@@ -4305,7 +4342,7 @@ fn finish_background_update_links(
         return false;
     }
     if let Some(why) = changed {
-        let _ = job.req.reply.send(update_links_reply(Err(why), level, param_warnings));
+        let _ = job.req.reply.send(update_links_reply(Err(why), level, param_warnings, Some((design_before, session.design_revision()))));
         return false;
     }
     let locale = solidcraft_ui_text::Locale::for_language(&preferences.language);
@@ -4350,7 +4387,7 @@ fn finish_background_update_links(
         Ok(_) => session.echo(tr!(locale, "ui.command_done", command = label.as_str())),
         Err(error) => session.echo(crate::friendly_error("component.update_links", error)),
     }
-    let _ = job.req.reply.send(update_links_reply(result, level, param_warnings));
+    let _ = job.req.reply.send(update_links_reply(result, level, param_warnings, Some((design_before, session.design_revision()))));
     false
 }
 
@@ -6400,6 +6437,7 @@ mod tests {
         assert!((diag_before - 300.0_f64.sqrt()).abs() < 1e-2, "{diag_before}");
 
         save_box_sc(&part, 20.0, 15.0, 12.0);
+        let rev_before = h.app.docs.slot_mut(0).unwrap().session.design_revision();
         let bg_before = h.app.docs.slot(0).unwrap().session.doc.clone();
         let bg_undo_before = h.app.docs.slot(0).unwrap().session.undo.len();
         let active_before = h.app.session.doc.clone();
@@ -6418,7 +6456,11 @@ mod tests {
         assert!(Arc::ptr_eq(&active_before, &h.app.session.doc), "active tab design must stay untouched");
         assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 0);
 
-        let slot = h.app.docs.slot(0).unwrap();
+        let slot = h.app.docs.slot_mut(0).unwrap();
+        let rev_after = slot.session.design_revision();
+        assert_ne!(rev_after, rev_before, "updating a linked body must advance design_revision");
+        assert_eq!(got["revisions"]["before"], json!(rev_before), "{got}");
+        assert_eq!(got["revisions"]["after"], json!(rev_after), "{got}");
         let diag_after = first_body_diagonal(&slot.session);
         assert!((diag_after - diag_expected).abs() < 1e-2, "expected {diag_expected}, got {diag_after}");
         assert_eq!(slot.session.undo.len(), bg_undo_before + 1, "update_links must preserve undo step");
@@ -6567,6 +6609,52 @@ mod tests {
             save_box_sc(&part, 20.0, 15.0, 12.0);
             let occurrence = h.app.docs.slot(0).unwrap().session.doc.occurrences[0].id;
             moved_during_every_computation(&mut h, &tx, (&bg_doc, "component.update_links", json!({})), occurrence, shown);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_tab_update_links_keeps_a_form_edited_during_its_last_computation() {
+        for shown in [false, true] {
+            let (mut h, tx, bg_doc, part, _component_id) = bg_tab_with_linked_part(None);
+            h.app.docs.slot_mut(0).unwrap().session.execute("form.prototype.create", &json!({"primitive": "box", "segments": [2, 2, 2]})).unwrap();
+            save_box_sc(&part, 20.0, 15.0, 12.0);
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+            let before = h.app.docs.slot(0).unwrap().session.doc.clone();
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"document": bg_doc, "command": "component.update_links", "params": {}}));
+            tx.send(req).unwrap();
+            h.app.drain_control(&h.ctx);
+            let mut last_form = None;
+            for computation in 0..=MAX_TRIES {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                loop {
+                    let running = h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.as_ref().map(|job| &job.work);
+                    if matches!(running, Some(Work::UpdateLinks { tries, .. }) if *tries == computation) {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "computation {computation} never started: {:?}", reply.try_recv());
+                    h.frames(1);
+                    std::thread::yield_now();
+                }
+                let session = &mut h.app.docs.slot_mut(0).unwrap().session;
+                let pos = [-25.0 - f64::from(computation + 1), -25.0, 25.0];
+                session.execute("form.prototype.set_vertices", &json!({"vertices": [0], "positions": [pos]})).unwrap();
+                assert!(Arc::ptr_eq(&before, &session.doc), "the Form edit is not in the document");
+                last_form.clone_from(&session.forms_prototype);
+                if shown && computation == MAX_TRIES {
+                    crate::documents::switch(&mut h.app, 0);
+                }
+                gate_tx.send(()).unwrap();
+            }
+            let got = frames_until(&mut h, &reply);
+            assert_eq!(got["ok"], false, "shown {shown}: {got}");
+            assert!(got["revisions"]["before"].is_u64() && got["revisions"]["before"] == got["revisions"]["after"], "shown {shown}: {got}");
+            let error = got["error"].as_str().unwrap_or_default();
+            assert!(error.contains("nothing was applied") && error.contains("Form"), "shown {shown}: {got}");
+            let session = if shown { &h.app.session } else { &h.app.docs.slot(0).unwrap().session };
+            assert!(session.same_form_draft(last_form.as_deref()), "shown {shown}: Form edit made during the last computation must stay");
+            assert!(*session.doc == *before, "shown {shown}: nothing else applied");
         }
     }
 }
