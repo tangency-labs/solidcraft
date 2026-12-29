@@ -1,0 +1,47 @@
+{
+  "en": {
+    "cmd.env.layers": "Customization Layers",
+    "prefs.plugin_layer_read_only": "From customization layer {layer} (read-only)",
+    "prefs.plugin_remove_read_only": "Provided by the read-only customization layer {layer}"
+  },
+  "en-GB": {
+    "cmd.env.layers": "Customisation Layers",
+    "prefs.plugin_layer_read_only": "From customisation layer {layer} (read-only)",
+    "prefs.plugin_remove_read_only": "Provided by the read-only customisation layer {layer}"
+  },
+  "ar": {
+    "cmd.env.layers": "طبقات التخصيص",
+    "prefs.plugin_layer_read_only": "من طبقة التخصيص {layer} (للقراءة فقط)",
+    "prefs.plugin_remove_read_only": "مُقدَّم من طبقة التخصيص {layer} (للقراءة فقط)"
+  },
+  "de": {
+    "cmd.env.layers": "Anpassungsebenen",
+    "prefs.plugin_layer_read_only": "Aus Anpassungsebene {layer} (schreibgeschützt)",
+    "prefs.plugin_remove_read_only": "Wird von der schreibgeschützten Anpassungsebene {layer} bereitgestellt"
+  },
+  "he": {
+    "cmd.env.layers": "שכבות התאמה אישית",
+    "prefs.plugin_layer_read_only": "משכבת ההתאמה האישית {layer} (לקריאה בלבד)",
+    "prefs.plugin_remove_read_only": "מסופק על ידי שכבת ההתאמה האישית {layer} (לקריאה בלבד)"
+  },
+  "ja": {
+    "cmd.env.layers": "カスタマイズ レイヤー",
+    "prefs.plugin_layer_read_only": "カスタマイズ レイヤー「{layer}」から読み込み（読み取り専用）",
+    "prefs.plugin_remove_read_only": "読み取り専用のカスタマイズ レイヤー「{layer}」により提供されています"
+  },
+  "ko": {
+    "cmd.env.layers": "사용자 지정 레이어",
+    "prefs.plugin_layer_read_only": "사용자 지정 레이어 {layer}에서 제공됨(읽기 전용)",
+    "prefs.plugin_remove_read_only": "읽기 전용 사용자 지정 레이어 {layer}에서 제공됩니다"
+  },
+  "vi": {
+    "cmd.env.layers": "Các lớp tùy chỉnh",
+    "prefs.plugin_layer_read_only": "Từ lớp tùy chỉnh {layer} (chỉ đọc)",
+    "prefs.plugin_remove_read_only": "Được cung cấp bởi lớp tùy chỉnh chỉ đọc {layer}"
+  },
+  "zh": {
+    "cmd.env.layers": "自定义层",
+    "prefs.plugin_layer_read_only": "来自自定义层 {layer}（只读）",
+    "prefs.plugin_remove_read_only": "由只读自定义层 {layer} 提供"
+  }
+}

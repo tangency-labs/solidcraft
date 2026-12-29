@@ -1263,10 +1263,24 @@ pub(crate) fn missing_groups(app: &SolveApp, plugin: &Listed) -> Vec<String> {
     plugin.groups.iter().filter(|g| granted.is_none_or(|grants| !grants.command_groups.contains(*g))).cloned().collect()
 }
 
-/// The plugins installed in `dir` and those inspected this session, by name. Reading a package
-/// runs none of its code.
+/// The plugins installed in `dir` (and any active customization layers) plus those inspected this
+/// session, by name. Reading a package runs none of its code.
 pub(crate) fn list(app: &SolveApp, dir: Option<&Path>) -> Vec<Listed> {
-    let (mut listed, _) = crate::plugins::inventory(dir, app.session.plugin_state.packages.values());
+    let mut roots: Vec<_> = app.session.plugin_state.plugin_roots().into_iter().filter(|(origin, _)| !origin.writable).collect();
+    if let Some(dir) = dir {
+        let user_root = dir.parent().unwrap_or(dir).to_string_lossy().into_owned();
+        roots.push((
+            solidcraft_engine::io::custom_dirs::LayerOrigin {
+                name: "User".to_string(),
+                scope: solidcraft_engine::io::custom_dirs::LayerScope::User,
+                source: solidcraft_engine::io::custom_dirs::LayerSource::User,
+                writable: true,
+                root: user_root,
+            },
+            dir.to_path_buf(),
+        ));
+    }
+    let (mut listed, _) = crate::plugins::inventory_layers(&roots, app.session.plugin_state.packages.values());
     for plugin in &mut listed {
         plugin.disabled = !crate::plugins::enabled(app, &plugin.id);
     }

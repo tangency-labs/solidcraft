@@ -119,7 +119,18 @@ pub fn remove(s: &mut Session, id: &str, remove_user_data: bool) -> Result<Remov
     let path = root(s)?.join(id);
     check(&path)?;
     let meta = std::fs::symlink_metadata(&path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => HostError::InvalidInput { field: "id".into(), reason: format!("no plugin `{id}` is installed") }.into(),
+        std::io::ErrorKind::NotFound => {
+            if let Some((origin, _)) = s.plugin_state.find_plugin_folder(id)
+                && !origin.writable
+            {
+                HostError::PermissionDenied {
+                    permission: format!("plugin `{id}` is provided by read-only customization layer `{}` and cannot be removed", origin.name),
+                }
+                .into()
+            } else {
+                HostError::InvalidInput { field: "id".into(), reason: format!("no plugin `{id}` is installed") }.into()
+            }
+        }
         _ => io(e),
     })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {

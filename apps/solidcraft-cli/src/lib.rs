@@ -473,6 +473,10 @@ pub fn run() -> ExitCode {
         solidcraft_engine::note!("error: {e}");
         return ExitCode::FAILURE;
     }
+    if let Err(e) = custom_dirs(&mut args) {
+        solidcraft_engine::note!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     // Compiled plugins are kept in the per-user cache folder, as the desktop app keeps them.
     solidcraft_engine::plugin::configure_compile_cache();
     // The command, wrapped in solidcore-ops' per-call kernel profiler when a kernel profile
@@ -715,6 +719,54 @@ fn plugins_dir(args: &mut Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     solidcraft_engine::plugin::configure_process_plugins(dir, keep).map_err(|e| e.to_string())
+}
+
+/// `--custom-dirs PATH_LIST` and `--custom-dirs-file FILE` (both repeatable): ordered customization
+/// directories layered ahead of `SOLIDCRAFT_CUSTOM_DIRS` / `SOLIDCRAFT_CUSTOM_DIRS_FILE` and the
+/// per-user data folder (#42504).
+fn custom_dirs(args: &mut Vec<String>) -> Result<(), String> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if arg == "--custom-dirs" {
+            let value = args.get(i + 1).filter(|v| !v.starts_with("--")).cloned().ok_or("--custom-dirs needs a directory list")?;
+            args.drain(i..i + 2);
+            dirs.extend(std::env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()));
+        } else if let Some(value) = arg.strip_prefix("--custom-dirs=") {
+            let value = value.to_string();
+            args.remove(i);
+            dirs.extend(std::env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()));
+        } else if arg == "--custom-dirs-file" {
+            let value = args.get(i + 1).filter(|v| !v.starts_with("--")).cloned().ok_or("--custom-dirs-file needs a file path")?;
+            args.drain(i..i + 2);
+            if !value.is_empty() {
+                files.push(std::path::PathBuf::from(value));
+            }
+        } else if let Some(value) = arg.strip_prefix("--custom-dirs-file=") {
+            let value = value.to_string();
+            args.remove(i);
+            if !value.is_empty() {
+                files.push(std::path::PathBuf::from(value));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if (!dirs.is_empty() || !files.is_empty())
+        && (args.iter().any(|v| v == "--connect" || v.starts_with("--connect="))
+            || (args.first().map(String::as_str) == Some("mcp") && !args.iter().any(|v| v == "--headless")))
+    {
+        return Err(
+            "--custom-dirs and --custom-dirs-file control local sessions; use mcp --headless, or the connected desktop's own customization layers"
+                .into(),
+        );
+    }
+    let stack = solidcraft_engine::custom_dirs::resolve_default(files, dirs);
+    for diag in &stack.diagnostics {
+        log::warn!("custom_dirs: {}", diag.message);
+    }
+    solidcraft_engine::custom_dirs::configure_process_custom_dirs(stack).map_err(|e| e.to_string())
 }
 
 fn pretty(v: &Value) -> String {

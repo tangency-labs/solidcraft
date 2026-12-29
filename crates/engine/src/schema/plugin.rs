@@ -163,6 +163,9 @@ pub struct ListedPlugin {
     pub manifest: crate::plugin::Manifest,
     pub commands: Vec<String>,
     pub disabled: bool,
+    /// Customization layer that provides this package, when discovered from a layer stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::schema::env::LayerOriginInfo>,
 }
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ListResult {

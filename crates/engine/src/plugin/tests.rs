@@ -9835,3 +9835,64 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn layered_plugin_discovery_prefers_higher_layer_reports_origin_and_protects_read_only() {
+    use solidcraft_io::custom_dirs::{LAYER_META_FILE, ResolveInput, resolve};
+
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-custom-dirs-plugins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let site = root.join("site");
+    let user = root.join("user");
+    std::fs::create_dir_all(site.join("plugins/shared-tool")).unwrap();
+    std::fs::create_dir_all(user.join("plugins/shared-tool")).unwrap();
+    std::fs::create_dir_all(user.join("plugins/user-only")).unwrap();
+    std::fs::write(site.join(LAYER_META_FILE), r#"{"schema_version":1,"name":"Corporate","scope":"site"}"#).unwrap();
+
+    let write_pkg = |dir: &std::path::Path, id: &str, name: &str, version: &str| {
+        let mut m = panel_manifest();
+        m["id"] = json!(id);
+        m["name"] = json!(name);
+        m["version"] = json!(version);
+        std::fs::write(dir.join("plugin.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
+    };
+    write_pkg(&site.join("plugins/shared-tool"), "shared-tool", "Corporate Shared", "2.0.0");
+    write_pkg(&user.join("plugins/shared-tool"), "shared-tool", "User Shadow", "1.0.0");
+    write_pkg(&user.join("plugins/user-only"), "user-only", "User Only", "0.1.0");
+
+    let stack = resolve(&ResolveInput { cli_dirs: vec![site.clone()], user_data_dir: Some(user.clone()), ..Default::default() }, &|_| None);
+    let mut s = Session::default();
+    s.plugin_state.plugins_dir = Some(user.join("plugins"));
+    s.plugin_state.custom_dirs = Some(stack);
+
+    // env.layers reports both layers and both plugin roots in precedence order.
+    let env = s.execute("env.layers", &json!({})).unwrap();
+    let layers = env["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0]["name"], json!("Corporate"));
+    assert_eq!(layers[0]["writable"], json!(false));
+    assert_eq!(layers[1]["name"], json!("User"));
+    assert_eq!(layers[1]["writable"], json!(true));
+    assert_eq!(env["plugin_roots"].as_array().unwrap().len(), 2);
+
+    // plugin.list discovers both plugins; Corporate wins on `shared-tool`.
+    let listed = s.execute("plugin.list", &json!({})).unwrap();
+    let plugins = listed["plugins"].as_array().unwrap();
+    assert_eq!(plugins.len(), 2);
+    let shared = plugins.iter().find(|p| p["manifest"]["id"] == "shared-tool").unwrap();
+    assert_eq!(shared["manifest"]["version"], json!("2.0.0"));
+    assert_eq!(shared["origin"]["name"], json!("Corporate"));
+    assert_eq!(shared["origin"]["writable"], json!(false));
+    let personal = plugins.iter().find(|p| p["manifest"]["id"] == "user-only").unwrap();
+    assert_eq!(personal["origin"]["name"], json!("User"));
+    assert_eq!(personal["origin"]["writable"], json!(true));
+
+    // Removing a read-only layer-only plugin is refused cleanly.
+    std::fs::remove_dir_all(user.join("plugins/shared-tool")).unwrap();
+    let err = s.execute("plugin.remove", &json!({"id": "shared-tool"})).unwrap_err().to_string();
+    assert!(err.contains("Corporate") && err.contains("read-only"), "unexpected error: {err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

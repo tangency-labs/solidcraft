@@ -32,7 +32,8 @@ pub(crate) fn sync(app: &mut SolveApp) {
     }
     app.plugin_themes.signature =
         Some(Signature { dir: dir.clone(), disabled: app.preferences.disabled_plugins.clone(), packages: app.session.plugin_state.packages.clone() });
-    let (plugins, _) = crate::plugins::inventory(dir.as_deref(), app.session.plugin_state.packages.values());
+    let roots = if cfg!(target_arch = "wasm32") { Vec::new() } else { app.session.plugin_state.plugin_roots() };
+    let (plugins, _) = crate::plugins::inventory_layers(&roots, app.session.plugin_state.packages.values());
     let mut offers = Vec::new();
     let mut failure = None;
     for plugin in plugins.iter().filter(|plugin| crate::plugins::enabled(app, &plugin.id)) {
