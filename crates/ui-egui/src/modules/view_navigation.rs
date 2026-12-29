@@ -120,7 +120,7 @@ pub(crate) fn slot_icon(app: &SolveApp, slot: &Slot) -> &'static str {
     } else if slot.id == LINE_WIDTH {
         if drawing_sheet_page::line_width_is_ideal(app) { "line_width_ideal" } else { "line_width_paper" }
     } else {
-        slot.current_icon(crate::navigation_slots::value(&app.ui, slot))
+        slot.current_icon(crate::navigation_slots::value(app, slot))
     }
 }
 

@@ -3158,7 +3158,7 @@ impl SolveApp {
                 crate::drag_scope::COMMAND => crate::drag_scope::applied(self, v),
                 "view.visual_style" => {
                     if let Some(index) = v.get("index").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()) {
-                        self.ui.set_visual_style(index);
+                        viewport::style_chosen(self, index);
                     }
                 }
                 "view.wireframe" => {

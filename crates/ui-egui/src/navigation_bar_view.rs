@@ -340,7 +340,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, module: &Described, action:
 }
 
 pub(crate) fn current_style(app: &SolveApp) -> &str {
-    app.tr_by_id(match app.ui.visual_style {
+    app.tr_by_id(match crate::viewport::drawn_style(app) {
         1 => "navbar.style.shaded",
         2 => "navbar.style.wireframe",
         3 => "navbar.style.shaded_with_hidden_edges",

@@ -88,6 +88,9 @@ pub struct Colors {
     /// behind it stays in sight to align with. A part a joint poses is drawn in the style
     /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
     pub style: u8,
+    /// Whether a feature's preview also draws its edges behind the model, in `hidden_edge`:
+    /// Fillet and Chamfer with their Hidden edges option on.
+    pub hidden_edges: bool,
     /// A posed part's edges in wireframe, and its edges behind the model in shaded with hidden
     /// edges: the colours the view draws bodies' edges in for those styles
     /// (`viewport::body_scene`). Read from the theme here, on the window's thread: the preview is
@@ -120,6 +123,7 @@ impl Colors {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
+            hidden_edges: false,
             // The view's side, not `t`'s window text (#34528).
             wire_edge: c(crate::viewport::wire_ink()),
             hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
@@ -1287,6 +1291,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
     colors.style = app.ui.visual_style;
+    colors.hidden_edges = crate::viewport::blend_hidden_edges(app);
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -2616,7 +2621,7 @@ impl PosedStyle {
     /// In wireframe a mesh with no edge to draw (a sphere) keeps its faces, so it never vanishes.
     fn of(motion: bool, c: Colors, mesh: &Mesh) -> PosedStyle {
         if !motion {
-            return PosedStyle { faces: true, edges: true, hidden_edges: false };
+            return PosedStyle { faces: true, edges: true, hidden_edges: c.hidden_edges };
         }
         match c.style {
             1 => PosedStyle { faces: true, edges: false, hidden_edges: false },
@@ -2803,9 +2808,15 @@ fn build_scene(
             }
             for w in e.windows(2) {
                 sc.line(w[0].to_f32(), w[1].to_f32(), line, 1.3, false);
-                if style.hidden_edges {
-                    sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
-                }
+            }
+        }
+        // While Fillet or Chamfer is open the edges behind the model are there to be picked, and a
+        // pick takes an edge of the body as it was: that body's edges are shown, not the
+        // result's, whose new edges beside a chamfer nothing would pick.
+        let behind = old.as_ref().filter(|_| !motion).unwrap_or(&am);
+        for (_, e) in behind.edges.iter().enumerate().filter(|(ei, _)| style.hidden_edges && behind.shaded_edge_visible(*ei)) {
+            for w in e.windows(2) {
+                sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
             }
         }
         if old.is_some() {
@@ -3468,6 +3479,7 @@ mod tests {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
+            hidden_edges: false,
             wire_edge: [8, 8, 8, 255],
             hidden_edge: [9, 9, 9, 255],
         }
@@ -4917,6 +4929,26 @@ mod tests {
         for style in 0..4 {
             assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
         }
+        // Fillet and Chamfer with Hidden edges on keep them in sight on the body they preview (#2511).
+        assert_eq!(drawn(&build(&before, &after, Colors { hidden_edges: true, ..c })), (true, true, false, true));
+    }
+
+    /// The edges Fillet and Chamfer show behind the model are the ones a pick takes: those of the
+    /// body before the chamfer (a box has 12), not the chamfered one's (15) (#2511).
+    #[test]
+    fn hidden_edges_beside_a_chamfer_are_the_edges_that_can_be_picked() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let before = s.model.state();
+        s.execute("solid.chamfer", &json!({"body": "Body1", "edges": [[5, 0, 10]], "distance": 2})).unwrap();
+        let after = s.model.state();
+        let c = Colors { hidden_edges: true, ..colors() };
+        let built = build(&before, &after, c);
+        let (edges, behind) = (c.edge, c.hidden_edge);
+        let hidden = count(&built.scene, &built.scene.hidden, crate::gpu::LINE_SIZE, behind);
+        let shown = count(&built.scene, &built.scene.lines, crate::gpu::LINE_SIZE, edges);
+        // Straight edges are one line each, so the two counts are as 12 to 15.
+        assert!(hidden > 0 && hidden * 15 == shown * 12, "{hidden} behind, {shown} in front");
     }
 
     fn plate() -> Session {

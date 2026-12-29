@@ -1,0 +1,38 @@
+{
+  "ar": {
+    "ui.fillet_hidden_edges": "الحواف المخفية",
+    "ui.fillet_hidden_edges_tip": "أظهر الحواف الواقعة خلف النموذج بخط باهت واسمح بتحديدها أثناء فتح هذه النافذة. يُحفظ الخيار للتدوير أو الشطف التالي."
+  },
+  "de": {
+    "ui.fillet_hidden_edges": "Verdeckte Kanten",
+    "ui.fillet_hidden_edges_tip": "Kanten hinter dem Modell blass anzeigen und auswählbar machen, solange dieses Fenster offen ist. Bleibt für die nächste Verrundung oder Fase gespeichert."
+  },
+  "en": {
+    "ui.fillet_hidden_edges": "Hidden edges",
+    "ui.fillet_hidden_edges_tip": "Show the edges behind the model faintly and let them be picked while this window is open. Remembered for the next Fillet or Chamfer."
+  },
+  "fr": {
+    "ui.fillet_hidden_edges": "Arêtes cachées",
+    "ui.fillet_hidden_edges_tip": "Afficher en pâle les arêtes situées derrière le modèle et permettre de les sélectionner tant que cette fenêtre est ouverte. Conservé pour le prochain congé ou chanfrein."
+  },
+  "he": {
+    "ui.fillet_hidden_edges": "קצוות נסתרים",
+    "ui.fillet_hidden_edges_tip": "הצגת הקצוות שמאחורי המודל בקו חיוור ואפשרות לבחור בהם כל עוד החלון הזה פתוח. נשמר לעיגול או לקיטום הבא."
+  },
+  "ja": {
+    "ui.fillet_hidden_edges": "隠れたエッジ",
+    "ui.fillet_hidden_edges_tip": "このウィンドウを開いている間、モデルの裏側にあるエッジを薄く表示し、選択できるようにします。次のフィレットや面取りにも引き継がれます。"
+  },
+  "ko": {
+    "ui.fillet_hidden_edges": "숨은 모서리",
+    "ui.fillet_hidden_edges_tip": "이 창이 열려 있는 동안 모델 뒤쪽의 모서리를 흐리게 표시하고 선택할 수 있게 합니다. 다음 필렛이나 모따기에도 유지됩니다."
+  },
+  "vi": {
+    "ui.fillet_hidden_edges": "Cạnh khuất",
+    "ui.fillet_hidden_edges_tip": "Hiện mờ các cạnh phía sau mô hình và cho phép chọn chúng khi cửa sổ này đang mở. Được ghi nhớ cho lần bo góc hoặc vát cạnh tiếp theo."
+  },
+  "zh": {
+    "ui.fillet_hidden_edges": "隐藏边",
+    "ui.fillet_hidden_edges_tip": "此窗口打开时，以淡色显示模型背后的边，并允许选取它们。下次圆角或倒角时会记住此设置。"
+  }
+}

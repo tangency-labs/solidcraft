@@ -58,12 +58,13 @@ pub(crate) fn selection_mode_icons() -> impl Iterator<Item = (PickMode, &'static
     PickMode::ALL.into_iter().zip(SELECTION_MODE_ICONS)
 }
 
-/// The value a menu slot shows its icon by ([`Slot::current_icon`]): the visual style, the
+/// The value a menu slot shows its icon by ([`Slot::current_icon`]): the visual style drawn, the
 /// selection mode's place in [`PickMode::ALL`], or the drag scope's in [`DragScope::ALL`]; 0 for a
 /// slot that holds no value.
-pub(crate) fn value(ui: &crate::UiState, slot: &Slot) -> u8 {
+pub(crate) fn value(app: &crate::SolveApp, slot: &Slot) -> u8 {
+    let ui = &app.ui;
     match slot.id {
-        "visual_style" => ui.visual_style,
+        "visual_style" => crate::viewport::drawn_style(app),
         "selection_mode" => PickMode::ALL.iter().position(|mode| *mode == ui.pick_mode).and_then(|i| u8::try_from(i).ok()).unwrap_or(0),
         DRAG_SCOPE => DragScope::ALL.iter().position(|scope| *scope == ui.drag_scope).and_then(|i| u8::try_from(i).ok()).unwrap_or(0),
         _ => 0,
