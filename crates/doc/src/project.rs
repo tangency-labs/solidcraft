@@ -33,6 +33,9 @@ const AXIS_HALF: f64 = 100.0;
 const MAX_CHAIN: usize = 4000;
 pub(crate) const MAX_SKETCH_PLACEMENTS: usize = 1_000;
 
+#[path = "project_merged_face.rs"]
+mod merged_face;
+
 #[path = "project_order.rs"]
 mod order;
 // Pierce constraints read their curve again with the links.
@@ -4506,6 +4509,19 @@ pub(crate) fn refresh_sketch_links_with(
         };
         match resolved {
             Ok(mut r) => {
+                // A face of the old kernel that is part of a wider one now is read as that part.
+                if l.auto_face
+                    && let Some(anchor) = anchor
+                {
+                    match merged_face::sketched_part(doc, st, plane, l.kind, anchor, &r) {
+                        merged_face::Part::Whole => {}
+                        merged_face::Part::Own(geom, edge_names) => (r.geom, r.edge_names) = (geom, edge_names),
+                        merged_face::Part::Unknown => warn.push(format!(
+                            "the face this sketch was made on, `{}`, is one face with its neighbour now and the sketch takes all of it; check what is built from it",
+                            anchor.target.name
+                        )),
+                    }
+                }
                 // A section link made before sections were exact keeps its curves (#40999).
                 let (reading, section) = sampled::read(doc, sketch_id, st, plane, sk, l, &r, by_name);
                 if let Some(section) = section {
