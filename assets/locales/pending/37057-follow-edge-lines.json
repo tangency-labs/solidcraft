@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.drawing_panel.follow_edge_lines": "Follow Hide Edge Lines",
+    "ui.drawing_panel.follow_edge_lines_tip": "Leaves out the lines of the bodies you set to Hide Edge Lines in the design. They still hide what is behind them."
+  },
+  "ar": {
+    "ui.drawing_panel.follow_edge_lines": "اتباع إخفاء خطوط الحواف",
+    "ui.drawing_panel.follow_edge_lines_tip": "يستبعد خطوط الأجسام التي ضبطتها على إخفاء خطوط الحواف في التصميم. وتظل تحجب ما خلفها."
+  },
+  "de": {
+    "ui.drawing_panel.follow_edge_lines": "„Kantenlinien ausblenden“ übernehmen",
+    "ui.drawing_panel.follow_edge_lines_tip": "Lässt die Linien der Körper weg, deren Kantenlinien in der Konstruktion ausgeblendet sind. Sie verdecken weiterhin, was hinter ihnen liegt."
+  },
+  "fr": {
+    "ui.drawing_panel.follow_edge_lines": "Suivre « Masquer les lignes d’arêtes »",
+    "ui.drawing_panel.follow_edge_lines_tip": "Omet les lignes des corps dont les lignes d’arêtes sont masquées dans la conception. Ils cachent toujours ce qui se trouve derrière eux."
+  },
+  "he": {
+    "ui.drawing_panel.follow_edge_lines": "לפי הסתרת קווי קצה",
+    "ui.drawing_panel.follow_edge_lines_tip": "משמיט את הקווים של הגופים שקווי הקצה שלהם מוסתרים בתכנון. הם עדיין מסתירים את מה שמאחוריהם."
+  },
+  "ja": {
+    "ui.drawing_panel.follow_edge_lines": "「エッジ線を非表示」に従う",
+    "ui.drawing_panel.follow_edge_lines_tip": "設計でエッジ線を非表示にしたボディの線を省きます。ボディの後ろにあるものは引き続き隠れます。"
+  },
+  "ko": {
+    "ui.drawing_panel.follow_edge_lines": "모서리 선 숨기기 따르기",
+    "ui.drawing_panel.follow_edge_lines_tip": "디자인에서 모서리 선을 숨긴 바디의 선을 그리지 않습니다. 바디 뒤에 있는 것은 계속 가려집니다."
+  },
+  "vi": {
+    "ui.drawing_panel.follow_edge_lines": "Theo Ẩn đường cạnh",
+    "ui.drawing_panel.follow_edge_lines_tip": "Bỏ các đường của những thân đã đặt Ẩn đường cạnh trong thiết kế. Chúng vẫn che những gì ở phía sau."
+  },
+  "zh": {
+    "ui.drawing_panel.follow_edge_lines": "遵循“隐藏边线”",
+    "ui.drawing_panel.follow_edge_lines_tip": "不绘制在设计中设为隐藏边线的实体的线条。它们仍会遮挡其后的内容。"
+  }
+}

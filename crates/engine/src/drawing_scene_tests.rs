@@ -1260,7 +1260,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
     let stroke = |seg| Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None };
     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
-    let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
+    let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false, edgeless: false };
     let owners = Owners {
         picks: Default::default(),
         bodies: vec![shown],

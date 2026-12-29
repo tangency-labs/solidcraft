@@ -481,6 +481,7 @@ pub(super) fn lines(
      -> std::result::Result<Exact, DrawError> {
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
         let reference: Vec<bool> = (0..placed.len()).map(|i| shown.bodies.get(i).is_some_and(|b| b.reference)).collect();
+        let edgeless: Vec<bool> = (0..placed.len()).map(|i| shown.bodies.get(i).is_some_and(|b| b.edgeless)).collect();
         let mut drawn: Vec<std::result::Result<Vec<ViewLine>, Fallback>> = placed
             .iter()
             .map(|item| groups.get(item.group).ok_or(Fallback::Unread).and_then(|g| g.as_ref().map(|_| Vec::new()).map_err(|f| *f)))
@@ -530,6 +531,7 @@ pub(super) fn lines(
             firsts: &firsts,
             found,
             reference: &reference,
+            edgeless: &edgeless,
             frame,
             request,
             opts,
@@ -612,6 +614,8 @@ struct Calls<'a> {
     found: &'a mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
     /// Per shown body, whether it is a reference part.
     reference: &'a [bool],
+    /// Per shown body, whether the view leaves its lines out ([`super::Shown::edgeless`]).
+    edgeless: &'a [bool],
     frame: &'a ViewFrame,
     request: &'a LineRequest,
     opts: &'a hlr::Options,
@@ -641,8 +645,11 @@ impl Calls<'_> {
         cancel: &(dyn Fn() -> bool + Sync),
         exact: &mut Exact,
     ) -> std::result::Result<(), DrawError> {
-        let keep: Vec<bool> =
-            (0..self.placed.len()).map(|i| self.reference.get(i) == Some(&of_reference) && exact.drawn.get(i).is_some_and(Result::is_ok)).collect();
+        let keep: Vec<bool> = (0..self.placed.len())
+            .map(|i| {
+                self.reference.get(i) == Some(&of_reference) && self.edgeless.get(i) == Some(&false) && exact.drawn.get(i).is_some_and(Result::is_ok)
+            })
+            .collect();
         let shown_at: Vec<usize> = members.iter().copied().filter(|&i| self.group(i).is_some()).collect();
         if !shown_at.iter().any(|i| keep.get(*i) == Some(&true)) {
             return Ok(());
@@ -659,7 +666,12 @@ impl Calls<'_> {
             return Ok(());
         };
         // Only the lines kept are drawn: the other bodies are in the scene to hide what is behind them.
-        let lines_of: Vec<bool> = shown_at.iter().map(|i| keep.get(*i) == Some(&true)).collect();
+        // The lines a body leaves out come too, for the kept ones they lie on ([`laid_bare`]).
+        let left_out = |i: usize| {
+            self.edgeless.get(i) == Some(&true) && self.reference.get(i) == Some(&of_reference) && exact.drawn.get(i).is_some_and(Result::is_ok)
+        };
+        let out: Vec<bool> = shown_at.iter().map(|i| left_out(*i)).collect();
+        let lines_of: Vec<bool> = shown_at.iter().zip(&out).map(|(i, out)| *out || keep.get(*i) == Some(&true)).collect();
         let of = FoundOf {
             bodies,
             lines_of: lines_of.clone(),
@@ -715,7 +727,8 @@ impl Calls<'_> {
         }
         let hidden = if of_reference { self.request.reference_hidden } else { self.request.hidden };
         let clip = self.clip.filter(|_| of_reference);
-        for line in &found.lines {
+        let bare = if out.contains(&true) { laid_bare(&found.lines, &out, self.model_chord) } else { BTreeMap::new() };
+        for (at, line) in found.lines.iter().enumerate() {
             let Some(&i) = shown_at.get(line.placement).filter(|i| keep.get(**i) == Some(&true)) else { continue };
             let Some(g) = self.group(i) else { continue };
             let source = match line.source {
@@ -725,8 +738,9 @@ impl Calls<'_> {
             };
             let Some(Ok(lines)) = exact.drawn.get_mut(i) else { continue };
             let mut pieces = Vec::with_capacity(line.pieces.len());
-            for piece in &line.pieces {
-                let Some(visibility) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
+            for (n, piece) in line.pieces.iter().enumerate() {
+                let (seen, covered) = bare.get(&(at, n)).map_or((piece.visibility, piece.covered), |seen| (*seen, false));
+                let Some(visibility) = shown_as(seen, covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
                     // HLR drops coincident strokes. Keep their model references separate from
                     // the painted paths, bounded per view. Never pick an end-on edge or a chord.
                     const MAX_COVERED_EDGES: usize = 8192;
@@ -766,6 +780,44 @@ impl Calls<'_> {
         }
         Ok(())
     }
+}
+
+/// The pieces of `lines` that only a line left out covers, each by its line and its place in it, with
+/// how it is seen without that one: visible where the line left out is, so what they outline together
+/// keeps its outline. `out` says per placement whether its lines are left out; pieces within `near` mm
+/// of each other lie on one another, as `hlr` pairs them.
+fn laid_bare(lines: &[hlr::Line], out: &[bool], near: f64) -> BTreeMap<(usize, usize), Visibility> {
+    let left_out = |line: &hlr::Line| out.get(line.placement) == Some(&true);
+    let seen = |piece: &hlr::Piece| piece.visibility != Visibility::Hidden;
+    // The uncovered pieces by whether they are left out and seen, with their boxes.
+    let of = |leaves: bool, visible: bool| -> Vec<(Aabb2, &Seg2)> {
+        let pieces = lines.iter().filter(|line| left_out(line) == leaves).flat_map(|line| &line.pieces);
+        pieces.filter(|p| !p.covered && seen(p) == visible).flat_map(|p| &p.geometry).map(|seg| (seg.bounds(), seg)).collect()
+    };
+    let (out_seen, out_hidden, kept_seen, kept_hidden) = (of(true, true), of(true, false), of(false, true), of(false, false));
+    let on = |among: &[(Aabb2, &Seg2)], p: Vec2| {
+        among.iter().any(|(b, seg)| {
+            p.x >= b.min.x - near && p.x <= b.max.x + near && p.y >= b.min.y - near && p.y <= b.max.y + near && seg.distance_to(p) <= near
+        })
+    };
+    let mut bare: BTreeMap<(usize, usize), Visibility> = BTreeMap::new();
+    // Of several pieces laid bare on one stretch the first is drawn.
+    let mut drawn: Vec<(Aabb2, &Seg2)> = Vec::new();
+    for (at, line) in lines.iter().enumerate().filter(|(_, line)| !left_out(line)) {
+        for (n, piece) in line.pieces.iter().enumerate().filter(|(_, piece)| piece.covered) {
+            // An edge seen end on has no length: the lines that meet there draw it.
+            let Some(middle) = piece.geometry.get(piece.geometry.len() / 2).filter(|seg| seg.length() > EPS).map(|seg| seg.mid()) else { continue };
+            let visible = on(&out_seen, middle);
+            let stays =
+                !(visible || on(&out_hidden, middle)) || on(&kept_seen, middle) || (!visible && on(&kept_hidden, middle)) || on(&drawn, middle);
+            if stays {
+                continue;
+            }
+            bare.insert((at, n), if visible { Visibility::Visible } else { piece.visibility });
+            drawn.extend(piece.geometry.iter().map(|seg| (seg.bounds(), seg)));
+        }
+    }
+    bare
 }
 
 /// HLR can split one circular edge into several rational quadratics. Keep each

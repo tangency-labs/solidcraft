@@ -674,6 +674,8 @@ pub struct ResolvedView {
     pub hide_bodies: Setting<Option<HiddenBodies>>,
     /// Which bodies it draws: every one, or only those the design shows (#22107).
     pub shows: Setting<Shows>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides (#37057).
+    pub follow_edge_lines: Setting<bool>,
     /// The line group its lines are drawn in: the chain's, else its sheet's, else the drawing's.
     pub line_group: Setting<LineGroup>,
     pub reference_shown_percent: f64,
@@ -1364,6 +1366,7 @@ impl Drawing {
             hide: or_default(&chain, |s| s.hide.clone().map(Some), None),
             hide_bodies: or_default(&chain, |s| s.hide_bodies.clone().map(Some), None),
             shows: or_default(&chain, |s| s.shows, Shows::All),
+            follow_edge_lines: or_default(&chain, |s| s.follow_edge_lines, false),
             line_group,
             reference_shown_percent: chain.first().map_or(0.0, |view| view.reference_shown_percent),
             exploded: or_default(&chain, |s| s.exploded, Exploded::Assembled),

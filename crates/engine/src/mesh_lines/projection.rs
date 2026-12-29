@@ -245,8 +245,10 @@ pub(super) fn key(p: Vec3, eps: f64) -> [i64; 3] {
 /// a rear edge underneath only part of a visible edge, and rejoins subdivided silhouettes. With
 /// owners, a stretch belongs to its nearest visible owner, else its nearest hidden one (owners level
 /// within `eps` go in [`Owner`] order), and ends where that changes; the others there are counted
-/// as covered (`covered` on the drawn line).
-pub(super) fn merge_lines(lines: impl IntoIterator<Item = Line>, eps: f64) -> Vec<Line> {
+/// as covered (`covered` on the drawn line). The lines of the owners `left_out` picks are drawn
+/// nowhere. Where one of those is visible over a hidden line of another, that line is drawn visible in
+/// its place: what the two outline together keeps its outline.
+pub(super) fn merge_lines(lines: impl IntoIterator<Item = Line>, eps: f64, left_out: impl Fn(Option<Owner>) -> bool) -> Vec<Line> {
     type Events = (Vec2, Vec2, Vec<(f64, Option<Owner>, i32, i32, f64)>);
     let mut groups: BTreeMap<[i64; 3], Events> = BTreeMap::new();
     for line in lines {
@@ -275,18 +277,20 @@ pub(super) fn merge_lines(lines: impl IntoIterator<Item = Line>, eps: f64) -> Ve
             if at - last > eps {
                 // The nearest owner with a stretch of this visibility here; a later one only when
                 // it is nearer by more than eps.
-                let nearest = |hidden: bool| {
-                    let here = active.iter().filter(|(_, (v, h, _))| if hidden { *h > 0 } else { *v > 0 });
+                let nearest = |hidden: bool, out: bool| {
+                    let here = active.iter().filter(|(o, (v, h, _))| left_out(**o) == out && if hidden { *h > 0 } else { *v > 0 });
                     here.fold(None, |best: Option<(Option<Owner>, f64)>, (o, (_, _, d))| match best {
                         Some((_, near)) if *d <= near + eps => best,
                         _ => Some((*o, *d)),
                     })
                 };
-                let drawn = nearest(false).map(|(o, d)| (o, false, d)).or_else(|| nearest(true).map(|(o, d)| (o, true, d)));
+                let drawn = nearest(false, false)
+                    .map(|(o, d)| (o, false, d))
+                    .or_else(|| nearest(true, false).map(|(o, d)| (o, nearest(false, true).is_none(), d)));
                 if let Some((owner, is_hidden, depth)) = drawn {
                     let a = origin + dir * last;
                     let b = origin + dir * at;
-                    let covered = active.len() > 1;
+                    let covered = active.keys().filter(|o| !left_out(**o)).nth(1).is_some();
                     if let Some(p) = path.as_mut().filter(|p| p.hidden == is_hidden && p.owner == owner && p.b.dist(a) <= eps) {
                         p.b = b;
                         p.covered |= covered;
@@ -423,7 +427,7 @@ pub(super) fn reference_drawing(meshes: &[Mesh], cam: &Camera) -> Result<Vec<Lin
             return Err("view too complex to export; hide some bodies");
         }
     }
-    Ok(merge_lines(result, eps))
+    Ok(merge_lines(result, eps, |_| false))
 }
 
 #[cfg(test)]
@@ -432,7 +436,7 @@ mod tests {
     #[test]
     fn a_visible_edge_overrides_only_the_overlapping_part_of_a_hidden_edge() {
         let line = |a: f64, b: f64, hidden| Line { a: Vec2::new(a, 0.), b: Vec2::new(b, 0.), hidden, owner: None, covered: false, depth: 0. };
-        let merged = merge_lines(vec![line(0., 10., true), line(3., 7., false)], 1e-8);
+        let merged = merge_lines(vec![line(0., 10., true), line(3., 7., false)], 1e-8, |_| false);
         assert_eq!(merged.len(), 3);
         let length = |hidden| merged.iter().filter(|l| l.hidden == hidden).map(|l| l.a.dist(l.b)).sum::<f64>();
         assert!((length(false) - 4.).abs() < 1e-8 && (length(true) - 6.).abs() < 1e-8);
@@ -452,7 +456,8 @@ mod tests {
             covered: false,
             depth: 0.,
         };
-        let merged = merge_lines(vec![line(0., 10., true, 0), line(2., 6., false, 1), line(4., 8., false, 2), line(5., 9., true, 3)], 1e-8);
+        let merged =
+            merge_lines(vec![line(0., 10., true, 0), line(2., 6., false, 1), line(4., 8., false, 2), line(5., 9., true, 3)], 1e-8, |_| false);
         let mut got: Vec<(i64, i64, bool, u32, bool)> = merged
             .iter()
             .map(|l| ((l.a.x * 1e6).round() as i64, (l.b.x * 1e6).round() as i64, l.hidden, l.owner.map_or(9, |o| o.placement), l.covered))
@@ -477,12 +482,31 @@ mod tests {
             depth,
         };
         for (near, far) in [(0, 1), (1, 0)] {
-            let merged = merge_lines(vec![line(far, 0.), line(near, 5.)], 1e-8);
+            let merged = merge_lines(vec![line(far, 0.), line(near, 5.)], 1e-8, |_| false);
             let got: Vec<(Option<u32>, bool, f64)> = merged.iter().map(|l| (l.owner.map(|o| o.placement), l.covered, l.depth)).collect();
             assert_eq!(got, [(Some(near), true, 5.)]);
         }
-        let merged = merge_lines(vec![line(1, 5.), line(0, 5. + 1e-9)], 1e-8);
+        let merged = merge_lines(vec![line(1, 5.), line(0, 5. + 1e-9)], 1e-8, |_| false);
         assert_eq!(merged.iter().map(|l| l.owner.map(|o| o.placement)).collect::<Vec<_>>(), [Some(0)]);
+    }
+
+    /// Source 9 is left out. Over 0 to 10 hidden and 12 to 20 visible of source 0 it is visible from
+    /// 4 to 16: 4 to 10 is drawn visible in its place, 0 to 4 stays hidden, 10 to 12 stays empty.
+    #[test]
+    fn a_line_left_out_gives_its_place_to_the_one_under_it() {
+        let line = |a: f64, b: f64, hidden, placement, depth| Line {
+            a: Vec2::new(a, 0.),
+            b: Vec2::new(b, 0.),
+            hidden,
+            owner: Some(Owner { placement, origin: Origin::Edge(0) }),
+            covered: false,
+            depth,
+        };
+        let lines = vec![line(0., 10., true, 0, 0.), line(12., 20., false, 0, 0.), line(4., 16., false, 9, 5.)];
+        let merged = merge_lines(lines, 1e-8, |o| o.is_some_and(|o| o.placement == 9));
+        let got: Vec<(f64, f64, bool, bool)> = merged.iter().map(|l| (l.a.x, l.b.x, l.hidden, l.covered)).collect();
+        assert_eq!(got, [(0., 4., true, false), (4., 10., false, false), (12., 20., false, false)]);
+        assert!(merged.iter().all(|l| l.owner.is_some_and(|o| o.placement == 0)));
     }
     #[test]
     fn a_line_is_split_at_triangle_boundaries_and_depth_crossings() {

@@ -91,6 +91,9 @@ pub(crate) struct Placement {
     pub joins: Vec<[u32; 2]>,
     /// A reference part: its lines merge apart from the model's, as both are drawn.
     pub reference: bool,
+    /// Its own lines are left out: it hides what is behind it, and a line under one of its own is
+    /// drawn in that one's place.
+    pub edgeless: bool,
 }
 #[derive(Clone)]
 pub(crate) struct Scene {
@@ -555,6 +558,7 @@ fn prepare_limited(
             tangent: p.tangent,
             joins: p.joins,
             reference: false,
+            edgeless: false,
         });
     }
     let bytes = budget.map_or_else(|| bytes.load(Ordering::Relaxed), |b| b.geometry);

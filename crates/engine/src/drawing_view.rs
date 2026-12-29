@@ -179,6 +179,9 @@ pub struct Shown {
     pub body: String,
     /// It is placed through a reference occurrence ([`solidcraft_doc::Document::reference_occurrences`]).
     pub reference: bool,
+    /// The view leaves its lines out, as the design hides its edge lines ([`DrawnView::edgeless`]):
+    /// it still hides what is behind it.
+    pub edgeless: bool,
 }
 
 /// How a view draws its two kinds of part.
@@ -280,9 +283,15 @@ impl ShownSet {
     /// What saved view `view` shows of the set: [`ShownSet::keep`] by its [`Filter`], which a view
     /// that leaves nothing out skips. Paths no occurrence makes any more, and bodies no part has any
     /// more, match no body. A view that shows only what the design shows leaves out what the
-    /// browser hides too ([`DrawnView`]).
+    /// browser hides too ([`DrawnView`]), and one that follows the design's edge lines marks the
+    /// bodies it draws none of ([`Shown::edgeless`]).
     pub fn of_view(&self, view: &DrawnView) -> Cow<'_, ShownSet> {
-        self.kept_by(&Filter::of_view(view))
+        let mut set = self.kept_by(&Filter::of_view(view));
+        let edgeless = |shown: &Shown| view.edgeless.contains(&shown.body);
+        if !view.edgeless.is_empty() && set.bodies.iter().any(edgeless) {
+            set.to_mut().bodies.iter_mut().for_each(|shown| shown.edgeless = edgeless(shown));
+        }
+        set
     }
 
     /// What saved view `view`'s own choices keep of the set (its source, hide and hide_bodies),
@@ -401,6 +410,9 @@ enum Why<'p> {
 pub struct DrawnView {
     pub view: ResolvedView,
     pub design: Option<Arc<DesignHidden>>,
+    /// The bodies whose edge lines the design hides, by their definitions' names, for a view that
+    /// follows them (#37057); none for any other view, so a change to them draws only those that do.
+    pub edgeless: BTreeSet<String>,
     /// A flat pattern view's bend notes, with the drawing's lettering ([`FlatNotes`]); none for any
     /// other view, or a flat whose bends have no notes.
     pub bend_notes: Option<Arc<FlatNotes>>,
@@ -432,7 +444,8 @@ impl DrawnView {
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
         let design = (view.shows.value == Shows::Design).then(|| s.design_hidden());
-        DrawnView { view, design, bend_notes: None, perforations: Vec::new() }
+        let edgeless = if view.follow_edge_lines.value { s.doc.edgeless_bodies.clone() } else { BTreeSet::new() };
+        DrawnView { view, design, edgeless, bend_notes: None, perforations: Vec::new() }
     }
 
     /// [`DrawnView::new`] for a view of `d`: a flat pattern view takes the bend notes its body has in
@@ -450,7 +463,7 @@ impl DrawnView {
     /// `view` with its own choices alone, whatever the design hides: what a view is refused for
     /// leaving nothing to draw by (hiding everything in the browser gives its placeholder instead).
     pub fn own(view: ResolvedView) -> DrawnView {
-        DrawnView { view, design: None, bend_notes: None, perforations: Vec::new() }
+        DrawnView { view, design: None, edgeless: BTreeSet::new(), bend_notes: None, perforations: Vec::new() }
     }
 }
 
@@ -879,7 +892,7 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
         .map(|(index, b)| {
             let (path, body) = placed.remove(&b.name).unwrap_or_else(|| (Vec::new(), b.definition_name().to_string()));
             let reference = path.iter().any(|occurrence| references.contains(occurrence));
-            Shown { index, path, body, reference }
+            Shown { index, path, body, reference, edgeless: false }
         })
         .collect();
     if bodies.is_empty() {
@@ -1038,6 +1051,8 @@ pub fn not_drawable_flat(view: &ResolvedView) -> Option<&'static str> {
         Some("not supported yet: a flat pattern view of a configuration of its own")
     } else if view.shows.value == Shows::Design {
         Some("a flat pattern view draws its body's flat whatever the browser shows: it can't show only what the design shows")
+    } else if view.follow_edge_lines.value {
+        Some("a flat pattern view draws its body's flat whatever the design hides: it can't follow its hidden edge lines")
     } else {
         None
     }

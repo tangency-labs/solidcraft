@@ -660,7 +660,7 @@ impl Intervals {
         let start = Instant::now();
         let progress = Stage::new("dxf_occlusion", self.segments);
         progress.check()?;
-        let lines = merge_lines(self.lines.iter().filter(|line| hidden || !line.hidden).cloned(), self.eps);
+        let lines = merge_lines(self.lines.iter().filter(|line| hidden || !line.hidden).cloned(), self.eps, |_| false);
         progress.advance(self.segments)?;
         Ok(Drawing {
             lines,
@@ -720,6 +720,9 @@ pub(crate) fn drawing_from(
     let global = AtomicUsize::new(WORK.max(segment_count.saturating_mul(WORK_PER_SEGMENT)));
     let output = AtomicUsize::new(0);
     let hidden_pieces = AtomicUsize::new(0);
+    // A line left out can lie on a hidden one, which is then drawn in its place.
+    let left_out = |owner: Option<Owner>| owner.and_then(|o| scene.placements.get(o.placement as usize)).is_some_and(|p| p.edgeless);
+    let any_left_out = scene.placements.iter().any(|p| p.edgeless);
     let too_many = || Refused::Pieces { most: MAX_LINES, hidden: hidden_pieces.load(Ordering::Relaxed) };
     let chunks = projected.iter().flat_map(|p| p.segments.chunks(128)).collect::<Vec<_>>();
     let progress = Stage::new("dxf_occlusion", segment_count);
@@ -747,7 +750,7 @@ pub(crate) fn drawing_from(
             let mut cursor = 0.;
             let mut emit = |lo: f64, hi: f64, is_hidden: bool| -> Result<(), Refused> {
                 let (p, q) = (xy(a + (b - a) * lo), xy(a + (b - a) * hi));
-                if p.dist(q) > eps && (hidden || !is_hidden) {
+                if p.dist(q) > eps && (hidden || any_left_out || !is_hidden) {
                     if !claim(&output, 1, MAX_LINES) {
                         return Err(too_many());
                     }
@@ -774,12 +777,15 @@ pub(crate) fn drawing_from(
     let (reference, model): (Vec<Line>, Vec<Line>) =
         results.into_iter().flat_map(|(lines, _)| lines).partition(|line| line.owner.is_some_and(|o| is_reference(scene, o)));
     let (mut lines, intervals) = if retain && hidden && sketch.is_empty() && !scene.placements.iter().any(|p| p.reference) {
-        let lines = merge_lines(model.iter().cloned(), eps);
+        let lines = merge_lines(model.iter().cloned(), eps, |_| false);
         (lines, Some(Intervals { lines: model, segments: segment_count, eps }))
     } else {
-        (merge_lines(model, eps), None)
+        (merge_lines(model, eps, left_out), None)
     };
-    lines.extend(merge_lines(reference, eps));
+    lines.extend(merge_lines(reference, eps, left_out));
+    if any_left_out && !hidden {
+        lines.retain(|line| !line.hidden);
+    }
     progress.check()?;
     // Shown sketch curves: finished sketches are split where bodies cover them, like body
     // edges; the active sketch is drawn on top, as in the viewport. Each curve run stays one
@@ -966,6 +972,7 @@ mod tests {
             tangent: Vec::new(),
             joins: Vec::new(),
             reference: false,
+            edgeless: false,
         });
         let parts = [Part { points, closed: true, on_top: false }];
         let paths = drawing(&scene, &parts, &view).unwrap().sketch;
@@ -1025,6 +1032,7 @@ mod tests {
                 tangent: Vec::new(),
                 joins: Vec::new(),
                 reference: false,
+                edgeless: false,
             });
             let mut placed = mesh.clone();
             placed.positions = placed.positions.iter().map(|p| apply_point(&transform, *p)).collect();
@@ -1064,6 +1072,7 @@ mod tests {
             tangent: Vec::new(),
             joins: Vec::new(),
             reference: false,
+            edgeless: false,
         };
         let scene = |mesh: Mesh, far: f64| Scene {
             meshes: vec![Arc::new(mesh)],
@@ -1138,6 +1147,7 @@ mod tests {
                 tangent: Vec::new(),
                 joins: Vec::new(),
                 reference: false,
+                edgeless: false,
             }],
             triangles: 0,
             bytes: 0,
@@ -1185,6 +1195,7 @@ mod tests {
                 tangent: Vec::new(),
                 joins: Vec::new(),
                 reference: false,
+                edgeless: false,
             })
             .collect();
         let scene = Scene { meshes: vec![Arc::new(mesh)], placements, triangles: 1_200_000, bytes: 0, sources: false, reference_hides_model: true };

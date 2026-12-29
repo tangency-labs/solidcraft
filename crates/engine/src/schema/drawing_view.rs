@@ -654,6 +654,10 @@ pub struct ViewSet {
     /// Which bodies it draws: every one, or only those the design shows.
     #[serde(deserialize_with = "super::present")]
     pub shows: Option<Option<ShowsParam>>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides
+    /// (`body.edge_lines`).
+    #[serde(deserialize_with = "super::present")]
+    pub follow_edge_lines: Option<Option<bool>>,
     /// The state of the assembly it draws.
     #[serde(deserialize_with = "super::present")]
     pub exploded: Option<Option<ExplodedParam>>,
@@ -833,6 +837,8 @@ pub struct SettingsResult {
     pub hide_bodies: SettingResult<Option<Vec<HiddenBodyParam>>>,
     /// Which bodies it draws: `all`, or `design` for only those the design shows.
     pub shows: SettingResult<String>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides.
+    pub follow_edge_lines: SettingResult<bool>,
     /// The state of the assembly it draws: `"assembled"`, or `{"view": id}` for an exploded view.
     pub exploded: SettingResult<Value>,
     /// The position of its assembly it draws: `"designed"`, `{"joints": [...]}` as saved (radians
@@ -1218,6 +1224,11 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShowsParam")]
     pub shows: Option<ShowsParam>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides, as
+    /// `body.edge_lines` does (false when not given): they still hide what is behind them.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub follow_edge_lines: Option<bool>,
     /// The state of the assembly it draws (assembled when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ExplodedParam")]

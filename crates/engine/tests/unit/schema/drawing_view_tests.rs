@@ -36,6 +36,7 @@ fn schemas_and_the_key_check_agree() {
     let base = [
         "configuration",
         "exploded",
+        "follow_edge_lines",
         "hide",
         "hide_bodies",
         "overlays",
@@ -115,6 +116,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
         hide: Some(Vec::new().into()),
         hide_bodies: Some(Vec::new().into()),
         shows: Some(Default::default()),
+        follow_edge_lines: Some(true),
         line_group: Some(Default::default()),
         exploded: Some(Default::default()),
         pose: Some(Default::default()),
