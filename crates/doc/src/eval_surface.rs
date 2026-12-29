@@ -999,7 +999,7 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
@@ -1009,25 +1009,40 @@ pub(super) fn eval(
             // Picked by a point on the face; without picks, the body's first face.
             let picked: Vec<cad_values::Vec3> = if faces.is_empty() {
                 let faces = mb.body.faces(mb.body.size() * 1e-2)?;
-                vec![faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid]
+                let first = faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid;
+                // Among several faces a point inside the first: its centroid may lie in a hole
+                // that another face fills. A match saved before goes by the centroid, as it did.
+                let inside = if *keep_other_faces && faces.len() > 1 { mb.body.point_inside_face(0) } else { Ok(first) };
+                vec![match inside {
+                    Ok(p) => p,
+                    Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                    Err(_) => first,
+                }]
             } else {
                 crate::plain(faces)
             };
             // A trim at the kept side the match could not keep is named in the warning: the face
-            // is rebuilt without it, as before such trims were carried (#34302).
-            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side)?;
-            if let Some(trims) = trims {
-                append_warning(warning, trims);
+            // is rebuilt without it, as before such trims were carried (#34302). So is a face of
+            // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side, *keep_other_faces)?;
+            if let Some(lost) = lost {
+                append_warning(warning, lost);
             }
-            // The result is the rebuilt face alone: a body of several faces loses the others.
-            let lost = mb.body.face_count().saturating_sub(made.face_count());
-            if lost > 0 {
-                append_warning(warning, format!("Match keeps only the face it rebuilds: `{body}` loses its other faces ({lost})."));
+            // A match saved before the other faces were kept still gives the rebuilt face alone.
+            let gone = mb.body.face_count().saturating_sub(made.face_count());
+            if !*keep_other_faces && gone > 0 {
+                append_warning(
+                    warning,
+                    format!(
+                        "Match keeps only the face it rebuilds, as matches saved by earlier versions do: `{body}` loses its other faces ({gone}). To keep them, make the match again, or edit it with `keep_other_faces: true` in a script. An Edit Face made on the rebuilt face may then have to be made again."
+                    ),
+                );
             }
             // A match rebuilds the face in place: the body keeps its name, and whatever meets it
-            // downstream still finds it.
+            // downstream still finds it. Sewn to the sheet's other faces it may close them (matched
+            // onto the sheet's own rim): still a surface body, no solid until Stitch makes it one.
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = ModelBody { sheet: mb.sheet, ..ModelBody::new(mb.name, made, mb.feature) };
+                *slot = ModelBody { sheet: mb.sheet || !made.is_surface(), ..ModelBody::new(mb.name, made, mb.feature) };
             }
             Ok(())
         }

@@ -485,6 +485,16 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
     })
 }
 
+/// [`extrude_to_next`] for the tool of a cut ([`solidcore_ops::stop::cut_to_next`]): of a
+/// profile partly inside `bodies` and partly outside, the part inside is kept.
+pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    let _span = solidcraft_profile::span("kernel", "extrude_to_next");
+    prism.require_brep("extrude To Next")?;
+    to_next("the extrude To Next", prism, bodies, |(prism, order), bodies| {
+        solidcore_ops::stop::cut_to_next(prism, order, bodies, [along.x, along.y, along.z])
+    })
+}
+
 /// A straight wall run To Next: the solid between the planes of `wall`, cut where each part of it
 /// first meets the material of `bodies` ([`extrude_to_next`]). With `draft`, a neutral plane, a pull
 /// and an angle, its two long sides lean first, as [`crate::draft_faces`] leans them; sides that meet

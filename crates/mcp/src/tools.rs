@@ -853,9 +853,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Reset an Assistant conversation",
             "Reset the built-in Assistant of a design tab to a fresh zero-context conversation: stops any running turn, declines pending \
              approvals and clears the conversation history, evicted cursor and queued prompts, while leaving the person's unsent composer \
-             draft and the design's geometry and undo history untouched. When `agent` is given (an agent id or display name from the \
-             configured agents), switches that tab's selected agent profile to it (refusing unknown names with the available list). \
-             Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
+             draft and the design's geometry and undo history untouched, except that a script or batch it stops halfway is undone, or \
+             keeps its steps when the design was changed in the meantime; the new conversation says which. When `agent` is given (an \
+             agent id or display name from the configured agents), switches that tab's selected agent profile to it (refusing unknown \
+             names with the available list). Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
              not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
             object(
                 json!({
@@ -3587,10 +3588,14 @@ impl Undo {
         }
     }
 
-    /// The batch went through: forget the checkpoint.
-    pub(crate) fn finish(self, b: &mut dyn Backend) {
-        if let Undo::Checkpoint(id) = self {
-            let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+    /// The batch went through: forget the checkpoint. `reply` names the recovery copies its steps
+    /// discarded that are still there.
+    pub(crate) fn finish(self, b: &mut dyn Backend, reply: &mut Value) {
+        if let Undo::Checkpoint(id) = self
+            && let Ok(forgotten) = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}))
+            && let Some(kept) = forgotten.get("recovery_kept")
+        {
+            reply["recovery_kept"] = kept.clone();
         }
     }
 }
@@ -4465,7 +4470,7 @@ fn batch_run(
         note_failing(b, failures, &mut reply);
     }
     crate::batch_report::attach(b, before.as_ref(), &mut reply);
-    start.finish(b);
+    start.finish(b, &mut reply);
     BatchOutcome::ok(reply)
 }
 
