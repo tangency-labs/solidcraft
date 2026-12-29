@@ -6,8 +6,9 @@
 //! that opens, and say so in the status line and the session log. Without zenity nothing opens
 //! at all, which is said as an error (#34098).
 //!
-//! The session bus is asked once, on a thread of its own: a bus that answers late must not
-//! hold the window. What it answered is kept, and read when a file is opened.
+//! The session bus is asked at the start, on a thread of its own: a bus that answers late must not
+//! hold the window. What it answered is read when a file is opened. Only that the portal is there is
+//! kept: without it the bus is asked again each time, as `rfd` does, for a portal installed since.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -34,6 +35,11 @@ static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
 /// Ask the session bus, on a thread of its own, whether the portal is there.
 pub fn start(ctx: &egui::Context) {
     let _ = CONTEXT.set(ctx.clone());
+    ask(ctx);
+}
+
+/// [`BUS`] gets the bus's answer, and the window a frame to read it in.
+fn ask(ctx: &egui::Context) {
     let thread_ctx = ctx.clone();
     let probe = move || {
         let answer = match session_bus() {
@@ -74,11 +80,23 @@ fn portal_on(connection: &zbus::blocking::Connection) -> bool {
     }
 }
 
+/// Whether the bus is asked again after `answer`: only when the portal was missing. One that is
+/// there costs nothing more, and an answer still to come is waited for.
+fn asks_again(answer: u8) -> bool {
+    matches!(answer, NO_SESSION_BUS | NO_PORTAL_SERVICE)
+}
+
 /// A file chooser is opening: ask for a frame, so that the reason it is not the desktop's own
 /// is said (#10159).
 pub fn note_opening() {
     OPENING.store(true, Ordering::Relaxed);
     if let Some(ctx) = CONTEXT.get() {
+        // The portal may have been installed since the last answer. Until the new one is in,
+        // nothing is said.
+        if asks_again(BUS.load(Ordering::Relaxed)) {
+            BUS.store(UNKNOWN, Ordering::Relaxed);
+            ask(ctx);
+        }
         ctx.request_repaint();
     }
 }
@@ -111,4 +129,15 @@ pub fn take_reason() -> Option<(&'static str, bool)> {
     let x11_display = super::window_system_now() == Some("x11");
     let reason = super::desktop_chooser_fallback(dbus_session, portal_service, wayland_display, x11_display)?;
     Some(super::chooser_message(reason, zenity_there()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NO_PORTAL_SERVICE, NO_SESSION_BUS, PORTAL_THERE, UNKNOWN, asks_again};
+
+    /// The portal may be installed or started while the app runs (#34098).
+    #[test]
+    fn the_bus_is_asked_again_only_after_a_miss() {
+        assert_eq!([NO_SESSION_BUS, NO_PORTAL_SERVICE, PORTAL_THERE, UNKNOWN].map(asks_again), [true, true, false, false]);
+    }
 }
