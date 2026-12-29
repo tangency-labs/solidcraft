@@ -186,9 +186,10 @@ worked out once, when the move is made.
 
 Paste New copies nested component definitions, sketches, feature histories and generated
 dimension parameters. Repeated child instances remain shared within the new copy. Materials,
-appearances and wholly internal joints/motion records receive copied references. Design-wide
-user parameters remain shared; retained external links and omitted cross-boundary motion
-records are reported. Unsupported destructive links refuse the entire copy. See
+appearances and wholly internal joints/motion records receive copied references. The copy has its
+own annotation planes, datums, tolerance frames and notes. Dimensions on an annotation plane stay
+with the original. Design-wide user parameters remain shared; retained external links, omitted
+cross-boundary motion records and annotations that stay are reported. Unsupported destructive links refuse the entire copy. See
 [individual-instance and copy details](https://github.com/tangency-labs/solidcraft/blob/main/docs/occurrence-workflows.md).
 
 **Extract to File** (`component.extract`, under **Component** in a component's right-click menu) moves a component
@@ -1109,7 +1110,10 @@ each whole copy of its bodies, in every view: a bolt placed once and patterned a
 counts 4, and its row weighs one bolt. A mirror image counts only when the part is its own mirror
 image (symmetric about one of the mid-planes of its frame, as a bolt or a plain L bracket is): the
 image of a handed part (a left bracket, a handed clip) is the other hand, another part, so it doesn't
-count, and then none of that part's copies count. Copies of some of its bodies only (one more often than another), copies given their own
+count, and then none of that part's copies count. A copy that was changed afterwards counts as long as
+it has the shape of the first body: the same hole drilled in every copy leaves them one part, and a
+hole in one copy only, or in another place, makes it another part. Then none of that part's copies
+count. Copies of some of its bodies only (one more often than another), copies given their own
 material or appearance, copies that join another component (the part or what holds it is placed
 more than once) and copies the part's own features make (a part of several bodies) don't count.
 Copies that don't count stay bodies of the part, weighed as they are.
