@@ -4,6 +4,8 @@
 
 use core::f64::consts::{FRAC_PI_2, TAU};
 
+use scx_num::vector3d::Vec3;
+
 use super::{Brep, Curve, MAX_DEPTH, MAX_SPLINE_CONTROLS, MAX_SPLINE_DEGREE, Site, StructureCause as C, StructureError, Surface, SweepWhy, blend};
 use crate::record::sweep::{MAX_HALF_ANGLE, MAX_LAW, MAX_STATIONS, SweepDefinition, SweepMap, SweepMotion};
 use crate::record::{Curve2, Frame, Loop};
@@ -295,7 +297,7 @@ fn unit(v: [f64; 3]) -> bool {
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a.iter().zip(&b).map(|(x, y)| x * y).sum()
+    Vec3::new(a[0], a[1], a[2]).dot(Vec3::new(b[0], b[1], b[2]))
 }
 
 const fn sweep_refused(why: SweepWhy) -> C {
