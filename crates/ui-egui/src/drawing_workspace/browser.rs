@@ -212,11 +212,13 @@ fn opened_id() -> Id {
 }
 
 /// Whether this frame's click is the second of a double-click whose first opened a drawing. The
-/// rows moved in between, so it falls on a row nobody aimed at.
+/// rows moved in between, so it falls on a row nobody aimed at. It counts as the third when
+/// another click came just before the two.
 fn after_opening(ui: &egui::Ui) -> bool {
     let Some(opened) = ui.data(|data| data.get_temp::<f64>(opened_id())) else { return false };
     let delay = ui.ctx().options(|options| options.input_options.max_double_click_delay);
-    ui.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary) && input.time - opened <= delay)
+    let primary = egui::PointerButton::Primary;
+    ui.input(|input| (input.pointer.button_double_clicked(primary) || input.pointer.button_triple_clicked(primary)) && input.time - opened <= delay)
 }
 
 /// Draw `node`, its id made from its key.

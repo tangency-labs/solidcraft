@@ -2480,15 +2480,21 @@ mod tests {
         }
         let ids: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
         // The design keeps its drawings by name, so the open one is the first by its place in the list.
-        for id in [ids[1], ids[2]] {
+        for (id, clicks) in [(ids[1], 2), (ids[2], 2), (ids[1], 3), (ids[2], 3)] {
             open_drawing(&mut h.app, ids[0]);
-            h.frames(4);
-            let row = format!("drawing:browser:{}", solidcraft_engine::doc::ids::encode(id));
-            let (_, at) = crate::scenario::handles(&row).into_iter().find(|(name, _)| *name == row).unwrap();
+            // Long enough that no click before counts with these.
+            h.frames(30);
+            let at = |id: u64| {
+                let row = format!("drawing:browser:{}", solidcraft_engine::doc::ids::encode(id));
+                crate::scenario::handles(&row).into_iter().find(|(name, _)| *name == row).unwrap().1
+            };
+            let (open, at) = (at(ids[0]), at(id));
             // Two clicks at one place, a few frames apart as a hand's are, so that the second meets
             // the rows of the drawing the first one opened.
             let (pos, button, modifiers) = (egui::pos2(at.x, at.y), egui::PointerButton::Primary, egui::Modifiers::NONE);
-            for _ in 0..2 {
+            // With a click on the open drawing's row just before them, the second counts as a third.
+            for click in (0..clicks).rev() {
+                let pos = if click == 2 { egui::pos2(open.x, open.y) } else { pos };
                 h.app.synthetic.extend((0..4).map(|_| egui::Event::PointerMoved(pos)));
                 h.app.synthetic.extend([true, false].map(|pressed| egui::Event::PointerButton { pos, button, pressed, modifiers }));
             }
