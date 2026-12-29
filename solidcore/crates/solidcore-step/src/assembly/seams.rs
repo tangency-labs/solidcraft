@@ -50,7 +50,7 @@ use crate::kernel::{CurveEval, Starts, SurfaceEval};
 use crate::topology::swept::spline_circle;
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::nurbs::math::gamma;
-use solidcore_ops::pcurve;
+use solidcore_ops::pcurve::{self, LoopArea};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
@@ -2632,7 +2632,7 @@ impl Assembly<'_> {
     }
 
     /// Face `gi`, on `plane` ([`flat`]), has its loops the right way round: the loop that certainly encloses
-    /// the most, by the areas integrated along the pcurves ([`Self::plane_areas`], the measure and
+    /// the most, by the areas proved of the pcurves ([`Self::plane_areas`], the measure and
     /// the choice the reader makes of every face's outer loop, [`super::largest_loop`]), runs
     /// counter-clockwise about the plane's natural normal. The answer only decides whether a face
     /// is completed, so where the loops can't be measured (an error of the pcurve maker, such as a
@@ -2649,7 +2649,7 @@ impl Assembly<'_> {
             })
             .collect();
         let Some(sizes) = self.plane_areas(plane, &edge_loops) else { return false };
-        super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|(area, _)| area > 0.0)
+        super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|a| a.clockwise() == Some(false))
     }
 
     /// Whether the loops of face `gi` with an edge in `rim` run the right way round, the face on a
@@ -2676,8 +2676,7 @@ impl Assembly<'_> {
         let outer = super::largest_loop(&areas.iter().map(|(_, size)| *size).collect::<Vec<_>>())?;
         for (i, (together, size)) in areas.iter().enumerate() {
             if together.iter().filter_map(|li| loops.get(*li)).flatten().any(|(e, _)| rim.contains(e)) {
-                let (area, error) = (*size)?;
-                if !(if i == outer { area > error } else { area < -error }) {
+                if (*size)?.clockwise() != Some(i != outer) {
                     return Some(false);
                 }
             }
@@ -2686,21 +2685,22 @@ impl Assembly<'_> {
     }
 
     /// The areas the loops of a face on a cylinder or cone enclose in its angle and height
-    /// ([`Self::sweep`]), each with the most it can be off by and the loops it is of. Loops that
+    /// ([`Self::sweep`]), each within the most it can be off by, and the loops it is of. Loops that
     /// go round the axis enclose nothing on their own: the two rims of a band do together (a wall
     /// written with no seam line), and one rim with the cone's tip, which heights are taken from.
     /// `None` where a loop can't be followed, or the loops round the axis bound no such face.
-    fn wall_areas(&self, surface: &BSurface, loops: &[Vec<(u32, bool)>]) -> Option<Vec<(Vec<usize>, Option<(f64, f64)>)>> {
+    fn wall_areas(&self, surface: &BSurface, loops: &[Vec<(u32, bool)>]) -> Option<Vec<(Vec<usize>, Option<LoopArea>)>> {
         let ax = axis(surface)?;
         let tip = ax.poles.iter().flatten().next().copied();
         let about = Perpendicular::about(tip.unwrap_or(ax.origin), ax.z);
         let mut areas = Vec::new();
+        let within = |area: f64, error: f64| Some(LoopArea { lo: area - error, hi: area + error, cells: 0 });
         let (mut round, mut turns, mut area, mut error) = (Vec::new(), 0, 0.0, 0.0);
         // A slit encloses nothing: the wall's seam, written as a bound of its own.
         for (li, l) in loops.iter().enumerate().filter(|(_, l)| !super::seam_only(l)) {
             let s = self.sweep(l, &about)?;
             if s.turns == 0 {
-                areas.push((vec![li], Some((s.area, s.error))));
+                areas.push((vec![li], within(s.area, s.error)));
             } else {
                 round.push(li);
                 (turns, area, error) = (turns + s.turns, area + s.area, error + s.error);
@@ -2708,8 +2708,8 @@ impl Assembly<'_> {
         }
         match (round.len(), turns) {
             (0, _) => {}
-            (2, 0) => areas.push((round, Some((area, error)))),
-            (1, 1 | -1) if tip.is_some() => areas.push((round, Some((area, error)))),
+            (2, 0) => areas.push((round, within(area, error))),
+            (1, 1 | -1) if tip.is_some() => areas.push((round, within(area, error))),
             _ => return None,
         }
         Some(areas)
@@ -2782,7 +2782,7 @@ impl Assembly<'_> {
         (turned.is_finite() && area.is_finite() && error.is_finite()).then_some(Sweep { turns: (turned / TAU).round() as i64, area, error })
     }
 
-    /// The areas the loops of a face on a plane enclose, with their errors, integrated along the
+    /// The areas the loops of a face on a plane enclose, within the bounds proved of their
     /// pcurves (the measure the reader takes of every face's loops). The pcurves are those of the
     /// edges' NURBS forms ([`nurbs_form`]), whose control points the plane's affine parameters map
     /// exactly (a circle on a plane has no closed form of its own); a use with none settles nothing.
@@ -2790,7 +2790,7 @@ impl Assembly<'_> {
     /// where they fall square on it ([`on_plane`]). Which way round a loop runs doesn't change by
     /// that, and the reader keeps such a face, its gap taken as the edges' tolerance: a ring whose
     /// flat was written 1e-5 mm off its edge came in as the piece ground off it (#39138).
-    fn plane_areas(&self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>]) -> Option<Vec<Option<(f64, f64)>>> {
+    fn plane_areas(&self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>]) -> Option<Vec<Option<LoopArea>>> {
         let mut forms: Vec<Vec<(BCurve, [f64; 2], u32, bool, f64)>> = Vec::new();
         for l in edge_loops {
             let mut loop_forms = Vec::new();
@@ -2801,7 +2801,7 @@ impl Assembly<'_> {
             }
             forms.push(loop_forms);
         }
-        if let Some(areas) = self.areas_on(surface, edge_loops, &forms) {
+        if let Some(areas) = self.areas_on(surface, edge_loops, &forms, &[]) {
             return Some(areas);
         }
         let (origin, normal) = super::plane_frame(surface)?;
@@ -2818,24 +2818,20 @@ impl Assembly<'_> {
             }
             strips.push(gap * length * scale);
         }
-        let mut areas = self.areas_on(surface, edge_loops, &forms)?;
         // The loop could lie anywhere within its gap: a strip that wide along it is not known.
-        for (area, strip) in areas.iter_mut().zip(strips) {
-            if let Some((_, error)) = area {
-                *error += strip;
-            }
-        }
-        Some(areas)
+        self.areas_on(surface, edge_loops, &forms, &strips)
     }
 
     /// [`Self::plane_areas`] of loops whose edges' NURBS forms are `forms` (the curve, its
-    /// interval, the edge, the way the loop runs it, and its pcurve's tolerance).
+    /// interval, the edge, the way the loop runs it, and its pcurve's tolerance), each loop's area
+    /// known to within its `strips` of its pcurves'.
     fn areas_on(
         &self,
         surface: &BSurface,
         edge_loops: &[Vec<(u32, bool)>],
         forms: &[Vec<(BCurve, [f64; 2], u32, bool, f64)>],
-    ) -> Option<Vec<Option<(f64, f64)>>> {
+        strips: &[f64],
+    ) -> Option<Vec<Option<LoopArea>>> {
         let uses: Vec<Vec<pcurve::EdgeUse<'_>>> = forms
             .iter()
             .map(|l| {
@@ -2853,10 +2849,7 @@ impl Assembly<'_> {
             .collect();
         let exact = pcurve::exact_pcurves(surface, &uses, self.pcurve_tolerance(), None).ok()?;
         let pcs = exact.into_iter().map(|l| l.into_iter().collect::<Option<Vec<Curve2>>>()).collect::<Option<Vec<_>>>()?;
-        let size = |(l, pc): (&Vec<(u32, bool)>, &Vec<Curve2>)| {
-            super::loop_area(l, pc, [false, false]).and_then(|scale| super::loop_area_integrated(l, pc, scale.abs()))
-        };
-        Some(edge_loops.iter().zip(&pcs).map(size).collect())
+        super::loop_areas(edge_loops, &pcs, [false, false], strips).ok()
     }
 
     /// Complete face `fi`, on the sphere about `frame` of `radius`, when it is the outside of its

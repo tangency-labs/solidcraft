@@ -70,7 +70,6 @@ crates/solidcore-step/src/assembly.rs	Assembly::trim_face	with_capacity	1	proven
 crates/solidcore-step/src/assembly.rs	Assembly::trim_face	with_capacity	2	proven	Vec::with_capacity(l.len())	the length of a collection already in memory
 crates/solidcore-step/src/assembly.rs	face_domain	f64::clamp	1	proven	clamp(*n0, last)	n0 <= last is checked just above (crossed or NaN bounds are refused with an Err)
 crates/solidcore-step/src/topology.rs	full_knots	with_capacity	1	proven	Vec::with_capacity(total)	total == count + degree + 1 with count <= MAX_SPLINE_POINTS and degree <= MAX_SPLINE_DEGREE, all checked just above
-crates/solidcore-step/src/assembly.rs	loop_area	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-step/src/topology.rs	map_edge	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-step/src/topology.rs	project	Ord::clamp	1	proven	clamp(1, 8)	constant bounds, min <= max
 crates/solidcore-step/src/topology.rs	project	f64::clamp	1	proven	clamp(a, b)	a < b: the only caller, open_or_closed, refuses !(a < b) (which a NaN fails too)

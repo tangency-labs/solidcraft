@@ -1753,45 +1753,44 @@ fn dense_cubic_loop(n: usize, centre: [f64; 2], r: f64) -> (Vec<f64>, Vec<[f64; 
 }
 
 /// A loop of a dense polynomial pcurve far from the parameter origin (a trim of a modelled thread
-/// on a periodic face: 256 cubic spans of a circle of radius 0.01 at (1000, 1000)). The
-/// eight-point rule is exact on each span (the Green integrand has degree 5), so the loop takes
-/// one piece per span and one halving: three pieces each. Its evaluations round at 1e-13 of 1000,
-/// a millionth of the loop's own size, so halves that differ by rounding alone must not be
-/// halved again. The same curve with unit weights (a rational spline) is refined adaptively and
-/// encloses the same area.
+/// on a periodic face: 256 cubic spans of a circle of radius 0.01 at (1000, 1000)). Each span's
+/// part of the area is exact up to rounding, so the loop is settled by one cell per span: none is
+/// halved for the rounding, 1e-13 of 1000, a millionth of the loop's own size. The same curve with
+/// unit weights (a rational spline) is the same loop, and its area the same.
 #[test]
-fn a_dense_polynomial_loop_takes_three_pieces_per_span() {
+fn a_dense_polynomial_loop_takes_one_cell_per_span() {
     let (knots, points) = dense_cubic_loop(258, [1000.0, 1000.0], 0.01);
     let spans = points.len() - 3;
-    let scale = std::f64::consts::PI * 1e-4;
-    let uses = [(0_u32, true)];
-    let polynomial = [Curve2::Spline { knots: knots.clone(), points: points.clone() }];
-    let rational = [Curve2::RationalSpline { knots, homogeneous: points.iter().map(|&[x, y]| [x, y, 1.0]).collect() }];
-    let ((area, error), pieces) = loop_area_pieces(&uses, &polynomial, scale).unwrap();
-    let ((area_r, error_r), pieces_r) = loop_area_pieces(&uses, &rational, scale).unwrap();
-    assert!(area > 0.99 * scale && area < scale, "area {area}");
-    assert!((area - area_r).abs() <= error + error_r + 1e-9 * scale, "{area} against {area_r}");
-    assert_eq!(pieces, 3 * spans, "pieces of the polynomial loop (the rational one took {pieces_r})");
+    let circle = std::f64::consts::PI * 1e-4;
+    let uses = [vec![(0_u32, true)]];
+    let polynomial = [vec![Curve2::Spline { knots: knots.clone(), points: points.clone() }]];
+    let rational = [vec![Curve2::RationalSpline { knots, homogeneous: points.iter().map(|&[x, y]| [x, y, 1.0]).collect() }]];
+    let area = |pcs: &[Vec<Curve2>]| loop_areas(&uses, pcs, [false; 2], &[]).unwrap()[0].unwrap();
+    let (p, r) = (area(&polynomial), area(&rational));
+    assert!(p.lo > 0.99 * circle && p.hi < circle, "area {p:?} against the circle's {circle}");
+    assert!(p.lo <= r.hi && r.lo <= p.hi, "{p:?} against {r:?}");
+    assert_eq!((p.cells, r.cells), (spans, spans), "cells of the polynomial and the rational loop");
 }
 
 /// #20514: of two nested loops of nearly one size, the larger is told whatever the loops'
 /// parameterisation: a ring 3.1 m across and 0.05 mm wide, its inner circle's arcs parameterised
-/// fifty times more unevenly than its outer circle's. Each area is the circle's to well within the
-/// ring's own area, with an error bound to match, so the outer loop is certainly the largest.
+/// fifty times more unevenly than its outer circle's. Each enclosure holds its circle's area (the
+/// arcs' control points are the circle's to rounding), and the outer loop is certainly the largest.
 #[test]
 fn nested_loops_of_nearly_one_size_are_told_apart_whatever_their_parameterisation() {
     let (ro, ri) = (1550.0_f64, 1549.95_f64);
     let uses: Vec<(u32, bool)> = (0..4).map(|e| (e, true)).collect();
-    let pi = std::f64::consts::PI;
-    let outer = loop_area_integrated(&uses, &rational_circle(ro, 1.0), pi * ro * ro).unwrap();
-    let inner = loop_area_integrated(&uses, &rational_circle(ri, 50.0), pi * ri * ri).unwrap();
-    let ring = pi * (ro * ro - ri * ri);
-    for ((area, error), r) in [(outer, ro), (inner, ri)] {
-        assert!((area - pi * r * r).abs() < 1e-3 * ring && error < 1e-3 * ring, "r {r}: area {area}, error {error}");
+    let areas = |a: Vec<Curve2>, b: Vec<Curve2>| loop_areas(&[uses.clone(), uses.clone()], &[a, b], [false; 2], &[]).unwrap();
+    let found = areas(rational_circle(ri, 50.0), rational_circle(ro, 1.0));
+    for (area, r) in found.iter().zip([ri, ro]) {
+        let (area, circle) = (area.unwrap(), std::f64::consts::PI * r * r);
+        let rounding = 1e-12 * circle;
+        assert!(area.lo <= circle + rounding && circle - rounding <= area.hi, "r {r}: {area:?} against {circle}");
+        assert_eq!(area.clockwise(), Some(false), "r {r}: {area:?}");
     }
-    assert_eq!(largest_loop(&[Some(inner), Some(outer)]), Some(1));
-    // Two loops the bounds can't tell apart leave the choice to the file.
-    assert_eq!(largest_loop(&[Some((100.0, 1.0)), Some((100.5, 1.0))]), None);
+    assert_eq!(largest_loop(&found), Some(1));
+    // Two loops of one size can't be told apart, which leaves the choice to the file.
+    assert_eq!(largest_loop(&areas(rational_circle(ri, 50.0), rational_circle(ri, 1.0))), None);
 }
 
 /// A flat C-shaped ring thinner than the sag of the chords that sample its long outer arc: arcs
