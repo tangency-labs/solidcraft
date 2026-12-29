@@ -537,10 +537,11 @@ pub(crate) fn close(app: &mut SolveApp) {
 pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     if !app.home.open
         && let Some(d) = app.params.as_mut()
-        && (d.group_name.is_some() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
+        && (d.group_name.is_some() || d.redesign.scale.is_some() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         d.group_name = None;
+        d.redesign.scale = None;
         d.redesign.naming = None;
         d.redesign.demote = None;
         d.renaming = None;
@@ -589,7 +590,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // The shortcut handler defers Escape to the top modal when viewport
     // status is enabled. Give the prompt the same cancellation path here.
-    if app.params.as_ref().is_some_and(|d| d.group_name.is_some()) {
+    if app.params.as_ref().is_some_and(|d| d.group_name.is_some() || d.redesign.scale.is_some()) {
         cancel_on_escape(app, ctx);
     }
     let Some(mut d) = app.params.take() else { return };
@@ -598,6 +599,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let sort = d.sort;
     // The modal owns Enter before the underlying parameter table consumes it.
     redesign::edit_group_name(ctx, &mut d);
+    redesign::edit_scale(ctx, &mut d);
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let viewport = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     if !viewport.is_finite() || !viewport.is_positive() {
@@ -2525,6 +2527,55 @@ mod tests {
         assert!(h.app.params.as_ref().unwrap().redesign.ranges);
     }
 
+    /// #12028: Scale Parameters from the menu takes every length, from the selection the rows
+    /// picked; a factor that is no number is refused in its prompt, and Escape closes only that.
+    #[test]
+    fn scale_parameters_multiplies_the_lengths_or_the_selected_rows() {
+        let mut h = redesign_model();
+        for (name, e, unit) in [("width", "20 mm", "mm"), ("half", "width / 2", "mm"), ("teeth", "12", ""), ("wall", "1.5 mm", "mm")] {
+            h.app.run("parameters.add", json!({"name":name,"expression":e,"unit":unit})).unwrap();
+        }
+        h.frames(4);
+        let expressions = |h: &crate::scenario::Harness| {
+            ["width", "half", "teeth", "wall"].map(|n| h.app.session.doc.param(n).map(|p| p.expr.clone()).unwrap_or_default())
+        };
+        let open = |h: &mut crate::scenario::Harness| {
+            h.step(&json!({"click":{"handle":"params:header:actions"}})).unwrap();
+            h.step(&json!({"click":{"handle":"params:scale"}})).unwrap();
+            h.frames(4);
+            assert!(h.app.params.as_ref().unwrap().redesign.scale.is_some());
+        };
+        open(&mut h);
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        h.frames(4);
+        assert!(h.app.params.as_ref().expect("only the prompt closes").redesign.scale.is_none());
+        open(&mut h);
+        h.step(&json!({"text":"wide"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        assert!(d.redesign.scale.is_some() && d.error.is_some(), "an unknown name keeps the prompt open with why");
+        assert_eq!(expressions(&h), ["20 mm", "width / 2", "12", "1.5 mm"]);
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"2"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(4);
+        assert!(h.app.params.as_ref().unwrap().redesign.scale.is_none(), "{:?}", h.app.params.as_ref().unwrap().error);
+        assert_eq!(expressions(&h), ["40 mm", "width / 2", "12", "3 mm"]);
+        // Two rows selected: those two only, from the bar over the table.
+        for name in ["teeth", "wall"] {
+            h.app.params.as_mut().unwrap().redesign.selected.insert(name.to_owned());
+        }
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:bulk:action:3"}})).unwrap();
+        h.frames(4);
+        h.step(&json!({"text":"0.5"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(4);
+        assert_eq!(expressions(&h), ["40 mm", "width / 2", "6", "1.5 mm"]);
+    }
+
     #[test]
     fn params_redesign_bulk_actions_are_inside_the_table_and_clear_selection() {
         let mut h = redesign_model();
@@ -2536,7 +2587,7 @@ mod tests {
         let bar = crate::scenario::rect_of("params:bulk").unwrap();
         let table = crate::scenario::rect_of("dialog:table:parameters:viewport").unwrap();
         assert!(table.contains_rect(bar), "{table:?} should contain {bar:?}");
-        for index in 0..4 {
+        for index in 0..5 {
             let action = crate::scenario::rect_of(&format!("params:bulk:action:{index}")).unwrap();
             assert!((action.height() - 24.0).abs() < 0.1);
             assert!(bar.contains_rect(action));

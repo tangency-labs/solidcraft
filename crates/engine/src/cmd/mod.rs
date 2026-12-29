@@ -419,6 +419,7 @@ mod point_cloud_deviation;
 mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
+mod scale_parameters;
 pub(crate) mod scan_align;
 mod script;
 mod section;

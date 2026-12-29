@@ -1095,6 +1095,62 @@ pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn 
     DESIGN_UNIT_SCALES.iter().all(|len| read(&out, *len).is_some_and(same)).then_some(out)
 }
 
+/// What [`scaled`] multiplies by.
+pub struct Factor<'a> {
+    pub value: f64,
+    /// Written as this instead of its value: a factor that reads a parameter goes on following it.
+    pub formula: Option<&'a str>,
+}
+
+impl Factor<'_> {
+    /// The factor as one operand: its number, a lone name, or its formula in brackets.
+    pub fn operand(&self) -> String {
+        match self.formula.map(str::trim) {
+            None => format!("{}", self.value),
+            Some(name) if parameter_path(name) => name.to_string(),
+            Some(formula) => format!("({formula})"),
+        }
+    }
+}
+
+/// `s` with its sizes multiplied by `factor`: a literal (`20`, `-1.5 in`) as a whole, else each
+/// number that has a length unit of its own (`w + 5 mm` × 2 is `w + 10 mm`). `None` when it holds
+/// no such number. Whether that scales the result as a whole is for the caller to work out: it
+/// does for a sum or a `max` of lengths, not for `n * 1 mm / w`.
+pub fn scaled(s: &str, factor: &Factor<'_>) -> Option<String> {
+    let whole = is_literal(s);
+    let spans = lex_spans(s).ok()?;
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    for (i, (t, start, end)) in spans.iter().enumerate() {
+        let Tok::Num(n) = t else { continue };
+        let unit_end = match spans.get(i + 1) {
+            Some((Tok::Id(id), _, unit_end)) if unit_info(id).is_some_and(|(kind, _)| whole || kind == Kind::Length) => Some(*unit_end),
+            _ => None,
+        };
+        if !whole && unit_end.is_none() {
+            continue;
+        }
+        out.push_str(s.get(last..*start)?);
+        if factor.formula.is_some() {
+            let size = s.get(*start..unit_end.unwrap_or(*end))?;
+            let by = factor.operand();
+            out.push_str(&if whole { format!("{size} * {by}") } else { format!("({size} * {by})") });
+            last = unit_end.unwrap_or(*end);
+        } else {
+            // Twelve digits: 0.1 × 3 is written 0.3, not 0.30000000000000004.
+            let product: f64 = format!("{:.11e}", n * factor.value).parse().ok().filter(|v: &f64| v.is_finite())?;
+            out.push_str(&format!("{product}"));
+            last = *end;
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(s.get(last..)?);
+    Some(out)
+}
+
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
 /// only; whether the name is free or reserved is `Document::param_name_problem`'s business.
 pub(crate) fn is_name_shaped(s: &str) -> bool {
@@ -2102,6 +2158,30 @@ pub fn param_edges(params: &[ParamDef]) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn sizes_in_an_expression_are_scaled() {
+        let by = |s: &str, value: f64| scaled(s, &Factor { value, formula: None });
+        for (from, factor, to) in [
+            ("20", 2.0, "40"),
+            ("20 mm", 1.5, "30 mm"),
+            ("-1.5 in", 2.0, "-3 in"),
+            ("0.1 mm", 3.0, "0.3 mm"),
+            ("1 1/2 in", 2.0, "3 in"),
+            ("30 deg", 0.5, "15 deg"),
+            ("w + 5 mm", 2.0, "w + 10 mm"),
+            ("2 * w - 0.5 in", 2.0, "2 * w - 1 in"),
+            ("max(w, 3 mm) / 2", 10.0, "max(w, 30 mm) / 2"),
+        ] {
+            assert_eq!(by(from, factor).as_deref(), Some(to), "{from} × {factor}");
+        }
+        for nothing in ["w * 2", "w", "sin(30 deg) * w", "n + 1", ""] {
+            assert_eq!(by(nothing, 2.0), None, "{nothing}");
+        }
+        let linked = |s: &str, f: &str| scaled(s, &Factor { value: 2.0, formula: Some(f) });
+        assert_eq!(linked("20 mm", "size").as_deref(), Some("20 mm * size"));
+        assert_eq!(linked("w / 5 mm", "size + 1").as_deref(), Some("w / (5 mm * (size + 1))"));
+    }
 
     fn ev(s: &str, k: Kind) -> Result<f64, DocError> {
         let look = |n: &str| match n {

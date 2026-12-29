@@ -4291,3 +4291,115 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
         }
     }
 }
+
+/// A design with these user parameters, each (name, expression, unit).
+fn with_parameters(list: &[(&str, &str, &str)]) -> Session {
+    let mut s = Session::default();
+    for (name, expression, unit) in list {
+        run(&mut s, "parameters.add", json!({"name": *name, "expression": *expression, "unit": *unit}));
+    }
+    s
+}
+
+fn value_of(s: &mut Session, name: &str) -> f64 {
+    let l = run(s, "parameters.list", json!({}));
+    row(&l, name)["value"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// #12028: one factor for every length: 60 x 30 x 10 becomes 120 x 60 x 20, so eight times the
+/// volume, in one undo step; counts and angles stay.
+#[test]
+fn every_length_parameter_is_scaled_at_once() {
+    let mut s =
+        with_parameters(&[("len", "60 mm", "mm"), ("wide", "len / 2", "mm"), ("high", "10 mm", "mm"), ("n", "4", ""), ("a", "30 deg", "deg")]);
+    run(&mut s, "solid.box", json!({"length": "len", "width": "wide", "height": "high"}));
+    assert!(rel(volume(&mut s), 18_000.0) < 1e-9);
+    let r = run(&mut s, "parameters.scale", json!({"factor": 2}));
+    assert_eq!(r["expressions"], json!({"len": "120 mm", "high": "20 mm"}), "{r}");
+    assert_eq!(r["following"], json!(["wide"]), "{r}");
+    assert_eq!(r["changed"], json!({"len": 120.0, "high": 20.0}), "{r}");
+    assert!(rel(volume(&mut s), 144_000.0) < 1e-9);
+    assert_eq!((expr_of(&mut s, "wide"), expr_of(&mut s, "n"), expr_of(&mut s, "a")), ("len / 2".into(), "4".into(), "30 deg".into()));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), 18_000.0) < 1e-9);
+    assert_eq!(expr_of(&mut s, "len"), "60 mm");
+}
+
+/// Each expression ends at its value times the factor, written as simply as it can be, and goes on
+/// following what it reads.
+#[test]
+fn scaled_expressions_keep_the_way_they_are_written() {
+    let list = [
+        ("w", "20 mm", "mm"),
+        ("n", "3", ""),
+        // 25 → 50: its own size is scaled.
+        ("edge", "w + 5 mm", "mm"),
+        // 26 → 52: 3 is a count, so the whole is scaled and `w` taken as it was.
+        ("rows", "w + n * 2", "mm"),
+        // Only what isn't scaled is read: 6 → 12.
+        ("pitch", "n * 2", "mm"),
+    ];
+    let mut s = with_parameters(&list);
+    let was = list.map(|(name, ..)| value_of(&mut s, name));
+    assert_eq!(was, [20.0, 3.0, 25.0, 26.0, 6.0]);
+    let r = run(&mut s, "parameters.scale", json!({"factor": 2}));
+    assert_eq!(r["expressions"], json!({"w": "40 mm", "edge": "w + 10 mm", "rows": "((w / 2) + n * 2) * 2", "pitch": "(n * 2) * 2"}), "{r}");
+    assert_eq!(list.map(|(name, ..)| value_of(&mut s, name)), [40.0, 3.0, 50.0, 52.0, 12.0]);
+    // w = 60: 60 + 10, (30 + 6) × 2.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
+    assert_eq!((value_of(&mut s, "edge"), value_of(&mut s, "rows")), (70.0, 72.0));
+}
+
+/// Only the named ones: one that is read by another alone scales that one too, one that reads
+/// another alone is multiplied itself. In inches a bare number is in inches.
+#[test]
+fn named_parameters_are_scaled_alone() {
+    let mut s = with_parameters(&[("w", "20 mm", "mm"), ("half", "w / 2", "mm"), ("n", "4", ""), ("a", "30 deg", "deg")]);
+    run(&mut s, "parameters.scale", json!({"factor": "3/2", "names": ["half", "n", "a"]}));
+    assert_eq!((expr_of(&mut s, "w"), expr_of(&mut s, "half")), ("20 mm".into(), "(w / 2) * 1.5".into()));
+    assert_eq!((expr_of(&mut s, "n"), expr_of(&mut s, "a")), ("6".into(), "45 deg".into()));
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "1 1/2"}));
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "w + 1"}));
+    // 1.5 in and 2.5 in, doubled: 3 in and 5 in.
+    run(&mut s, "parameters.scale", json!({"factor": 2}));
+    assert!((value_of(&mut s, "w") - 76.2).abs() < 1e-9 && (value_of(&mut s, "h") - 127.0).abs() < 1e-9, "{}", expr_of(&mut s, "h"));
+}
+
+/// A factor that reads a parameter stays in the expressions: changing it scales the design again.
+#[test]
+fn a_factor_that_reads_a_parameter_stays_linked() {
+    let mut s = with_parameters(&[("size", "2", ""), ("w", "20 mm", "mm"), ("edge", "w + 5 mm", "mm")]);
+    let r = run(&mut s, "parameters.scale", json!({"factor": "size"}));
+    assert_eq!(r["expressions"], json!({"w": "20 mm * size", "edge": "w + (5 mm * size)"}), "{r}");
+    run(&mut s, "parameters.change", json!({"name": "size", "expression": "3"}));
+    assert_eq!((value_of(&mut s, "w"), value_of(&mut s, "edge")), (60.0, 75.0));
+    let why = err(&mut s, "parameters.scale", json!({"factor": "size", "names": ["size"]}));
+    assert!(why.contains("the factor reads `size`"), "{why}");
+}
+
+#[test]
+fn a_bad_scale_changes_nothing() {
+    let mut s = with_parameters(&[("w", "20 mm", "mm"), ("n", "3", "")]);
+    run(&mut s, "parameters.add", json!({"name": "tag", "expression": "Rev A", "unit": "text"}));
+    let before = s.doc.to_json();
+    for (p, why) in [
+        (json!({}), "factor"),
+        (json!({"factor": 0}), "more than 0"),
+        (json!({"factor": -2}), "more than 0"),
+        (json!({"factor": "2 mm"}), "factor"),
+        (json!({"factor": "nope"}), "nope"),
+        (json!({"factor": true}), "factor"),
+        (json!({"factor": 1}), "nothing to scale"),
+        (json!({"factor": 2, "names": []}), "empty"),
+        (json!({"factor": 2, "names": ["nope"]}), "`nope` is not a user parameter"),
+        (json!({"factor": 2, "names": ["tag"]}), "`tag` is a text"),
+        (json!({"factor": 1e308, "names": ["n", "w"]}), ""),
+    ] {
+        let e = err(&mut s, "parameters.scale", p.clone());
+        assert!(e.contains(why), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p} changes nothing");
+    }
+    assert!(err(&mut Session::default(), "parameters.scale", json!({"factor": 2})).contains("no user parameter that is a length"));
+}

@@ -1102,6 +1102,65 @@ fn import_forms(schema: &mut Schema) {
     );
 }
 
+/// Multiply user parameters by one factor, all in one undo step. One whose expression follows the
+/// others already (`width / 2`) is left as it is written; in any other expression the sizes are
+/// multiplied (`width + 5 mm` becomes `width + 10 mm`), or the whole of it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamScaleParams {
+    /// What to multiply by, more than 0: a number, or an expression without a unit. One that reads
+    /// a parameter (`scale`) is written into each expression, so that they go on following it.
+    #[serde(deserialize_with = "scale_factor")]
+    #[schemars(schema_with = "scale_factor_schema")]
+    pub factor: String,
+    /// The user parameters to scale; left out: every one that is a length.
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+}
+
+fn scale_factor<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(text) => Ok(text),
+        Value::Number(n) => Ok(n.to_string()),
+        _ => Err(D::Error::custom(whole("`factor` must be a number or text"))),
+    }
+}
+
+fn scale_factor_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "string"]})
+}
+
+/// What `parameters.scale` returns, beside what `parameters.change` returns for several.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamsScaled {
+    /// Each changed parameter's new expression.
+    pub expressions: BTreeMap<String, String>,
+    /// The parameters that scale without a change to them, because what they read does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub following: Vec<String>,
+    /// The parameters that could not be scaled and keep their expression.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<ParamLeftAlone>,
+}
+
+/// The whole reply of `parameters.scale`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamScaleReply {
+    #[serde(flatten)]
+    pub scaled: ParamsScaled,
+    #[serde(flatten)]
+    pub change: ParamChanged,
+}
+
+/// A parameter `parameters.scale` left as it is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamLeftAlone {
+    /// Its name.
+    pub name: String,
+    /// Why.
+    pub why: String,
+}
+
 /// Add the parameters in a CSV or JSON table, all or nothing. A name that exists is refused.
 /// One undo step.
 ///

@@ -5,7 +5,7 @@ use super::{
     ExprCompleteParams, ExprCompletions, ExprEvaluateParams, ExprEvaluated, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged,
     ParamChangedBody, ParamCommentParams, ParamCommented, ParamDeleted, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
     ParamGraphParams, ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamNameParams, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, SwitchedFeature,
+    ParamNameParams, ParamRenameParams, ParamRenamed, ParamScaleParams, ParamScaleReply, ParamUsersParams, ParamUsersResult, SwitchedFeature,
 };
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -18,6 +18,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ParamCommentParams>(), &["comment", "name"]);
     assert_keys(input_schema_for::<ParamFavoriteParams>(), &["favorite", "name"]);
     assert_keys(input_schema_for::<ParamMoveParams>(), &["after", "before", "name"]);
+    assert_keys(input_schema_for::<ParamScaleParams>(), &["factor", "names"]);
     assert_keys(
         input_schema_for::<ParamChangeParams>(),
         &["changes", "comment", "delete", "expression", "favorite", "name", "new_name", "unit", "value"],
@@ -62,6 +63,10 @@ fn strict_keeps_todays_errors() {
         ("parameters.move", json!({"name": "W", "before": "A", "after": "B"})),
         ("parameters.move", json!({"name": "W", "before": 5})),
         ("parameters.move", json!({"name": "Nope", "before": "A"})),
+        ("parameters.scale", json!({})),
+        ("parameters.scale", json!({"factor": true})),
+        ("parameters.scale", json!({"factor": 2, "names": 5})),
+        ("parameters.scale", json!({"factor": 2, "names": ["Nope"]})),
         ("parameters.change", json!({})),
         ("parameters.change", json!({"name": "W"})),
         ("parameters.change", json!({"name": " ", "expression": 1})),
@@ -178,6 +183,8 @@ fn parameter_edits_reply_with_their_schemas() {
     let r = run("parameters.move", json!({"name": "H", "before": "W"}), output_schema_for::<ParamMoved>());
     let at = |name: &str| r["order"].as_array().and_then(|order| order.iter().position(|n| n == name));
     assert!(at("H").is_some() && at("H") < at("W"), "{r}");
+    let r = run("parameters.scale", json!({"factor": 1.5}), output_schema_for::<ParamScaleReply>());
+    assert_eq!(r["changed"], json!({"W": 15.0, "H": 7.5}), "{r}");
     let r = run("parameters.rename", json!({"name": "W", "new_name": " Width "}), output_schema_for::<ParamRenamed>());
     assert_eq!((r["from"].as_str(), r["to"].as_str()), (Some("W"), Some("Width")), "{r}");
     run("parameters.delete", json!({"name": "Label"}), output_schema_for::<ParamDeleted>());

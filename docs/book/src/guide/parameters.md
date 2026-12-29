@@ -71,6 +71,23 @@ Save the design to keep the hierarchy. Parameter CSV and JSON carry the full
 names. Create the corresponding namespaces before importing into another
 design. Older versions cannot evaluate these names.
 
+## Scale parameters together
+
+To make a design larger or smaller as a whole, open **…** in the Parameters window and choose
+**Scale Parameters…** (`parameters.scale`). Type a factor: every user parameter that is a length is
+multiplied by it, in one undo step. To scale only some, or a count or an angle, select their rows
+first (Ctrl or ⌘ click).
+
+- A plain size is multiplied: `20 mm` × 2 is `40 mm`.
+- A formula that follows the others already, such as `width / 2`, stays as it is.
+- In any other formula its own sizes are multiplied (`width + 5 mm` becomes `width + 10 mm`), or the
+  whole formula when that isn't enough.
+- A factor that uses a parameter stays linked: with the factor `size`, `20 mm` becomes
+  `20 mm * size`, and changing `size` later scales the design again.
+
+Dimensions typed as plain numbers in sketches and features are not user parameters and keep their
+size. To scale the finished bodies instead, use Scale.
+
 ## Naming a value as you type it
 
 Any value input can name its value: type `width = 40` (or `#width = 40`) for a dimension, a
