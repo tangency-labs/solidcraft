@@ -145,7 +145,7 @@ fn clicks_on_parts(s: &Session, p: &Value, world: &solidcraft_doc::ModelState) -
         raw.remove("replace");
         raw.remove("fuse");
     }
-    let Ok((mut settings, _)) = settings_from(s, "weld.create", &p) else { return Ok(()) };
+    let Ok((mut settings, _)) = settings_from(s, "weld.create", &p, None) else { return Ok(()) };
     solidcraft_doc::weld_follow::snap_picks(&mut settings, world);
     for (group, picks) in &settings.picks {
         // (a pick with no point is an edge or a face by the group it ends up in)
@@ -396,7 +396,7 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     if let (Some(_), Some(raw)) = (&unknown, p.as_object_mut()) {
         raw.remove("symbol_standard");
     }
-    let (mut settings, mut symbol) = settings_from(s, CMD, &p)?;
+    let (mut settings, mut symbol) = settings_from(s, CMD, &p, edited)?;
     if replace.is_none() && fillet_at_sheet(s, &p, &mut settings) && p.get("symbol").is_none_or(Value::is_null) {
         symbol = settings.symbol().ok();
     }
@@ -1276,7 +1276,7 @@ fn size_up_to(s: &mut Session, p: &Value) -> Result<Value> {
     // (the other side's own weld's alike, W477)
     let other_depth = weld.get_mut("other_side").and_then(Value::as_object_mut).and_then(|other| other.remove("size")).and_then(dip);
     weld.remove("symbol");
-    let (mut settings, _) = settings_from(s, CMD, &Value::Object(weld))?;
+    let (mut settings, _) = settings_from(s, CMD, &Value::Object(weld), None)?;
     settings.size.extend(depth.map(|h| ("h".to_owned(), h)));
     if let Some(other) = settings.other_side.as_mut() {
         other.size.extend(other_depth.map(|h| ("h".to_owned(), h)));
@@ -1604,21 +1604,23 @@ fn clicks_on_the_line(settings: &mut WeldSettings) {
 /// `expr` as a length in millimetres, every bare number in it in the design's unit (an inch
 /// design's in inches: `1/16`, `leg + 0.05`), as a feature reads its own (item 18, ruling of 18 Dec).
 pub(super) fn length(s: &Session, cmd: &str, expr: &str) -> Result<f64> {
-    length_in(&s.doc, expr).map_err(|e| bad(cmd, e.to_string()))
-}
-
-/// [`length`] in the design `doc`, as a weld that follows its parameters reads it again.
-fn length_in(doc: &solidcraft_doc::Document, expr: &str) -> solidcraft_doc::Result<f64> {
-    super::features::typed(expr)?;
-    let expr = doc.with_design_unit(expr, Kind::Length);
-    if solidcraft_doc::expr::is_literal(&expr) {
-        doc.eval(&expr, Kind::Length)
+    super::features::typed(expr).map_err(|e| bad(cmd, e.to_string()))?;
+    let expr = s.doc.with_design_unit(expr, Kind::Length);
+    let value = if solidcraft_doc::expr::is_literal(&expr) {
+        s.doc.eval(&expr, Kind::Length)
     } else {
-        solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), &expr, Kind::Length)
-    }
+        solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &expr, Kind::Length)
+    };
+    value.map_err(|e| bad(cmd, e.to_string()))
 }
 
-fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
+/// `saved`: the settings of the weld an edit replaces, whose expressions sent back unchanged keep the unit they are read in.
+fn settings_from(
+    s: &Session,
+    cmd: &str,
+    p: &Value,
+    saved: Option<&WeldSettings>,
+) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
     let mut raw = p.as_object().cloned().ok_or_else(|| bad(cmd, "parameters must be an object"))?;
     // (the settings' own name for it, taken here for nothing: it was dropped without a word)
     if raw.remove("symbol_by_hand").is_some_and(|v| !v.is_null()) {
@@ -1656,6 +1658,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     // An expression that names a parameter is kept with the weld, which follows it (#24180 W35);
     // what the caller sends as `expressions` is not read.
     raw.remove("expressions");
+    raw.remove("expression_units");
     let mut expressions = serde_json::Map::new();
     // A weld that names no standard takes the design's; one that names another is refused: a
     // design has one weld standard and every weld follows it (W42, AlexanderMech's review).
@@ -1753,6 +1756,11 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     let angle_from = raw.remove("angle_from");
     let limits = super::weld_limits::read(s, cmd, &mut raw)?;
     let mut settings: WeldSettings = serde_json::from_value(Value::Object(raw)).map_err(|e| bad(cmd, e.to_string()))?;
+    if settings.read_expressions_in(&s.doc.rule_units(), saved)
+        && let Some(as_saved) = settings.followed(|text, kind, unit| expressed(&s.doc, text, kind, unit)).map_err(|e| bad(cmd, e))?
+    {
+        settings = as_saved;
+    }
     settings.validate().map_err(|e| bad(cmd, e))?;
     clicks_on_the_line(&mut settings);
     // (checked and named on the model by `parse`)
@@ -2443,18 +2451,18 @@ fn by_leg(s: &Session, settings: &mut WeldSettings) -> std::result::Result<(), S
     let throat = settings.size.get("a").copied();
     let other_throat = settings.other_side.as_ref().and_then(|o| o.size.get("a").copied());
     solidcraft_doc::weld_build::size_by_leg(settings, &parts).map_err(|why| s.weld_text(&why))?;
-    leg_expression(&mut settings.expressions, &settings.size, "", throat);
+    leg_expression([&mut settings.expressions, &mut settings.expression_units], &settings.size, "", throat);
     if let Some(other) = &settings.other_side {
-        leg_expression(&mut settings.expressions, &other.size, "other_side.", other_throat);
+        leg_expression([&mut settings.expressions, &mut settings.expression_units], &other.size, "other_side.", other_throat);
     }
     Ok(())
 }
 /// The expression of a throat that became a leg is the leg's now (#24180 W35 and W42): the throat's
 /// times what the leg is to it, so the weld goes on following its parameters. (Only a concave face
 /// of a set depth changes that ratio with the size.) One too long to keep is left out: the weld then
-/// stays at its leg. `size` and `prefix` are the side's.
+/// stays at its leg. `size` and `prefix` are the side's; the unit the throat's is read in goes along.
 fn leg_expression(
-    expressions: &mut std::collections::BTreeMap<String, String>,
+    [expressions, units]: [&mut std::collections::BTreeMap<String, String>; 2],
     size: &std::collections::BTreeMap<String, f64>,
     prefix: &str,
     throat: Option<f64>,
@@ -2462,11 +2470,13 @@ fn leg_expression(
     if size.contains_key("a") {
         return;
     }
+    let unit = units.remove(&format!("{prefix}size.a"));
     let Some(text) = expressions.remove(&format!("{prefix}size.a")) else { return };
     let (Some(leg), Some(throat)) = (size.get("z"), throat) else { return };
     let text = format!("({text}) * {}", leg / throat);
     if throat > 0.0 && text.len() <= solidcraft_doc::weld::MAX_EXPRESSION_LEN {
         expressions.insert(format!("{prefix}size.z"), text);
+        units.extend(unit.map(|unit| (format!("{prefix}size.z"), unit)));
     }
 }
 /// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
@@ -2630,19 +2640,21 @@ impl Session {
         }
     }
 }
+/// What the expression `text` of a weld comes to in `doc` now, its bare numbers in `unit` (mm where empty).
+fn expressed(doc: &solidcraft_doc::Document, text: &str, kind: solidcraft_doc::weld::ExpressedKind, unit: &str) -> std::result::Result<f64, String> {
+    let value = match kind {
+        solidcraft_doc::weld::ExpressedKind::Length => doc.eval_typed_in(unit, text, Kind::Length),
+        solidcraft_doc::weld::ExpressedKind::Number => doc.eval(text, Kind::Unitless),
+    };
+    value.map_err(|e| e.to_string())
+}
 /// The settings of the weld `record` with its parameters' values in `doc` now, and its symbol with
 /// them; none where they change nothing. Why the weld cannot take them otherwise.
 fn followed_weld(
     doc: &solidcraft_doc::Document,
     record: &solidcraft_doc::weld::WeldRecord,
 ) -> std::result::Result<Option<(WeldSettings, Option<Symbol>)>, String> {
-    let settings = record.settings.followed(|text, kind| {
-        let value = match kind {
-            solidcraft_doc::weld::ExpressedKind::Length => length_in(doc, text),
-            solidcraft_doc::weld::ExpressedKind::Number => doc.eval(text, Kind::Unitless),
-        };
-        value.map_err(|e| e.to_string())
-    })?;
+    let settings = record.settings.followed(|text, kind, unit| expressed(doc, text, kind, unit))?;
     let Some(settings) = settings else { return Ok(None) };
     let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
     let symbol = match settings.symbol() {
@@ -2709,7 +2721,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let name = record.name();
-        let settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        let mut settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        settings.drop_expressions_changed_since(&record.settings);
         settings.as_known().validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         let symbol = symbol_after(record, &settings);
         edited.push((index, settings, symbol));

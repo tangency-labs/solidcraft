@@ -666,6 +666,10 @@ pub struct WeldSettings {
     /// ([`WeldSettings::followed`]). Left out of the file when empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub expressions: BTreeMap<String, String>,
+    /// The length unit the bare numbers of an expression are in, by the same field: the design's when it was typed. One
+    /// without is read in mm, as every one saved up to 0.77.0 was. Left out of the file when empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub expression_units: BTreeMap<String, String>,
     /// ISO 6947 position, one of [`POSITIONS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
@@ -829,6 +833,8 @@ pub const EXPRESSED: [&str; 10] = [
 ];
 /// The longest expression a weld keeps, in bytes.
 pub const MAX_EXPRESSION_LEN: usize = 1000;
+/// The longest name of a unit one is read in, in bytes.
+const MAX_UNIT_LEN: usize = 16;
 
 /// What an expressed field's expression must evaluate to (#24180 W35); the design's expression
 /// evaluator maps it onto its own kinds.
@@ -915,6 +921,7 @@ impl Default for WeldSettings {
             smooth_edges: None,
             tolerances: BTreeMap::new(),
             expressions: BTreeMap::new(),
+            expression_units: BTreeMap::new(),
             position: None,
             quality: None,
             wps: None,
@@ -1874,38 +1881,77 @@ impl WeldSettings {
         if self.expressions.iter().any(|(field, text)| expressed_kind(field).is_none() || text.trim().is_empty() || text.len() > MAX_EXPRESSION_LEN) {
             return Err(format!("expressions need known fields ({}) and text of 1 to {MAX_EXPRESSION_LEN} bytes", EXPRESSED.join(", ")));
         }
+        let length = |field: &String| self.expressions.contains_key(field) && expressed_kind(field) == Some(ExpressedKind::Length);
+        if self.expression_units.iter().any(|(field, unit)| !length(field) || unit.trim().is_empty() || unit.len() > MAX_UNIT_LEN) {
+            return Err("expression_units need fields with a length expression, and a unit for each".into());
+        }
         Ok(())
     }
 
+    /// The number the expression of `field` gives, one of [`EXPRESSED`]; `None` where the weld has none there.
+    fn expressed(&mut self, field: &str) -> Option<&mut f64> {
+        match field.split_once('.') {
+            Some(("size", key)) => self.size.get_mut(key),
+            Some(("other_side", key)) => key.strip_prefix("size.").and_then(|key| self.other_side.as_mut()?.size.get_mut(key)),
+            Some(("spans", "length_mm")) => self.spans.as_mut().map(|s| &mut s.length_mm),
+            Some(("spans", "pitch_mm")) => self.spans.as_mut().map(|s| &mut s.pitch_mm),
+            None if field == "density" => self.density.as_mut(),
+            None if field == "overlap" => self.overlap.as_mut(),
+            None if field == "root_gap" => self.root_gap.as_mut(),
+            None if field == "root_face" => self.root_face.as_mut(),
+            None if field == "root_radius" => self.root_radius.as_mut(),
+            None if field == "pass_height" => self.pass_height.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Reads the bare numbers of its length expressions in `unit` (empty for mm), but those of one that `saved`, the
+    /// settings an edit replaces, has word for word: that one keeps the unit it was saved with. Whether one keeps another
+    /// unit than `unit`, so that its number is to be read again ([`WeldSettings::followed`]).
+    pub fn read_expressions_in(&mut self, unit: &str, saved: Option<&WeldSettings>) -> bool {
+        let mut another = false;
+        for (field, text) in self.expressions.iter().filter(|(field, _)| expressed_kind(field) == Some(ExpressedKind::Length)) {
+            let own = match saved.filter(|saved| saved.expressions.get(field) == Some(text)) {
+                Some(saved) => saved.expression_units.get(field).map(String::as_str),
+                None => Some(unit).filter(|unit| !unit.is_empty()),
+            };
+            another |= own.unwrap_or_default() != unit;
+            match own {
+                Some(unit) => drop(self.expression_units.insert(field.clone(), unit.to_owned())),
+                None => drop(self.expression_units.remove(field)),
+            }
+        }
+        another
+    }
+
+    /// Takes out the expressions of the fields that no longer have the number `before` had there: they were set to a
+    /// number of their own, which following the expression would undo.
+    pub fn drop_expressions_changed_since(&mut self, before: &WeldSettings) {
+        let (mut now, mut before) = (self.clone(), before.clone());
+        self.expressions.retain(|field, _| now.expressed(field).is_some_and(|v| before.expressed(field).is_some_and(|old| v == old)));
+        let kept = &self.expressions;
+        self.expression_units.retain(|field, _| kept.contains_key(field));
+    }
+
     /// These settings with each expressed field ([`WeldSettings::expressions`]) set to what `eval`
-    /// makes of its expression now (#24180 W35); `None` when nothing changes.
+    /// makes of its expression now (#24180 W35), given with the unit its bare numbers are in
+    /// ([`WeldSettings::expression_units`], empty for mm); `None` when nothing changes.
     ///
     /// # Errors
     /// Why the weld cannot take its parameters' values, and so keeps the numbers it has: an
     /// expression that does not evaluate or names a field the weld does not have, or values that
     /// are not valid settings.
-    pub fn followed(&self, eval: impl Fn(&str, ExpressedKind) -> Result<f64, String>) -> Result<Option<WeldSettings>, String> {
+    pub fn followed(&self, eval: impl Fn(&str, ExpressedKind, &str) -> Result<f64, String>) -> Result<Option<WeldSettings>, String> {
         if self.expressions.is_empty() {
             return Ok(None);
         }
         let mut next = self.clone();
         for (field, text) in &self.expressions {
             let missing = || format!("the weld has no {field} for its expression {text}");
-            let value = eval(text, expressed_kind(field).ok_or_else(missing)?).map_err(|why| format!("its {field}, {text}, has no value: {why}"))?;
-            let slot = match field.split_once('.') {
-                Some(("size", key)) => next.size.get_mut(key),
-                Some(("other_side", key)) => key.strip_prefix("size.").and_then(|key| next.other_side.as_mut()?.size.get_mut(key)),
-                Some(("spans", "length_mm")) => next.spans.as_mut().map(|s| &mut s.length_mm),
-                Some(("spans", "pitch_mm")) => next.spans.as_mut().map(|s| &mut s.pitch_mm),
-                None if field == "density" => next.density.as_mut(),
-                None if field == "overlap" => next.overlap.as_mut(),
-                None if field == "root_gap" => next.root_gap.as_mut(),
-                None if field == "root_face" => next.root_face.as_mut(),
-                None if field == "root_radius" => next.root_radius.as_mut(),
-                None if field == "pass_height" => next.pass_height.as_mut(),
-                _ => None,
-            };
-            *slot.ok_or_else(missing)? = value;
+            let unit = self.expression_units.get(field).map_or("", String::as_str);
+            let value =
+                eval(text, expressed_kind(field).ok_or_else(missing)?, unit).map_err(|why| format!("its {field}, {text}, has no value: {why}"))?;
+            *next.expressed(field).ok_or_else(missing)? = value;
         }
         if next == *self {
             return Ok(None);

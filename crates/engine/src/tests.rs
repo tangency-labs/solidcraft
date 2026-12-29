@@ -236,6 +236,70 @@ mod weld_tests {
         s.execute("weld.create", &plain).unwrap();
         assert!(s.doc.welds[2].settings.expressions.is_empty());
     }
+    /// A bare number beside a parameter in an inch design: `leg + 0.05` with a leg of 1/4 in. A weld saved up to 0.77.0 has
+    /// it in mm, 6.35 + 0.05 = 6.4, and keeps that when it opens, follows its parameter and is edited with the size as it
+    /// was; one typed now has it in inches, 0.3 x 25.4 = 7.62, also after the design is turned to mm.
+    #[test]
+    fn a_weld_keeps_the_unit_its_expressions_were_typed_in() {
+        let mut s = Session::default();
+        s.execute("document.units", &json!({"units": "in"})).unwrap();
+        s.execute("parameters.add", &json!({"name": "leg", "expression": "0.25 in"})).unwrap();
+        for at in [0, 1] {
+            let weld = crate::tests::tee_weld(&mut s, at, json!({"size": {"a": "leg + 0.05"}}));
+            s.execute("weld.create", &weld).unwrap();
+        }
+        let size = |s: &Session, n: usize| s.doc.welds[n].settings.size["a"];
+        let near = |got: f64, mm: f64| assert!((got - mm).abs() < 1e-9, "{got}, not {mm}");
+        near(size(&s, 0), 7.62);
+        assert_eq!(s.doc.welds[0].settings.expression_units, [("size.a".to_owned(), "in".to_owned())].into());
+
+        // the first as 0.77.0 saves it, and the file opened again
+        let old = &mut s.doc_mut().welds[0];
+        old.settings.expression_units.clear();
+        old.settings.size.insert("a".into(), 6.4);
+        old.symbol = old.settings.symbol().ok();
+        let text = serde_json::to_string(&s.doc).unwrap();
+        *s.doc_mut() = solidcraft_doc::format::read(&text).unwrap();
+        s.follow_weld_expressions();
+        near(size(&s, 0), 6.4);
+        near(size(&s, 1), 7.62);
+        s.execute("parameters.change", &json!({"name": "leg", "expression": "0.5 in"})).unwrap();
+        near(size(&s, 0), 12.75);
+        near(size(&s, 1), 0.55 * 25.4);
+
+        // edited with its size as it was, then with another
+        let edit = |s: &mut Session, size: &str| {
+            let id = s.doc.welds[0].id;
+            let picks = serde_json::to_value(&s.doc.welds[0].settings.picks).unwrap();
+            s.execute("weld.create", &json!({"weld_type": "fillet", "replace": id, "picks": picks, "size": {"a": size}, "tail_text": "x"})).unwrap();
+        };
+        edit(&mut s, "leg + 0.05");
+        near(size(&s, 0), 12.75);
+        assert!(s.doc.welds[0].settings.expression_units.is_empty());
+        edit(&mut s, "leg + 0.06");
+        near(size(&s, 0), 0.56 * 25.4);
+
+        s.execute("document.units", &json!({"units": "mm"})).unwrap();
+        s.execute("parameters.change", &json!({"name": "leg", "expression": "0.25 in"})).unwrap();
+        near(size(&s, 0), 0.31 * 25.4);
+        near(size(&s, 1), 7.62);
+    }
+    /// A size set by weld.edit is a number of its own: the expression it had is gone, and the parameter does not bring it back.
+    #[test]
+    fn a_size_set_on_a_weld_that_follows_a_parameter_stays() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
+        let extra = json!({"size": {"a": "plate * 0.3"}, "spans": {"count": 3, "length_mm": "plate", "pitch_mm": "plate * 3"}});
+        let weld = crate::tests::tee_weld(&mut s, 0, extra);
+        s.execute("weld.create", &weld).unwrap();
+        let id = s.doc.welds[0].id;
+        s.execute("weld.edit", &json!({"ids": [id], "set": {"size": {"a": 4}}})).unwrap();
+        s.execute("parameters.change", &json!({"name": "plate", "expression": "15 mm"})).unwrap();
+        let now = &s.doc.welds[0].settings;
+        assert_eq!(now.size["a"], 4.0);
+        assert_eq!(now.spans.as_ref().map(|spans| spans.length_mm), Some(15.0), "the others still follow");
+        assert_eq!(s.weld_not_following(id), None);
+    }
     /// #24180 W35: a value no symbol can be made from (a throat over its penetration depth) is not
     /// taken: the weld says so, keeps its symbol, and follows again from a value it can take.
     #[test]
