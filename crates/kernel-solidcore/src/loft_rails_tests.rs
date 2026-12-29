@@ -91,33 +91,127 @@ fn a_guide_at_a_corner_on_an_even_station_still_lofts() {
     assert!((got - 2_116_202.28).abs() < 2_000.0, "{got}");
 }
 
-/// Cyclically turn the axes of the reported part at one tenth size: (x,y,z)->(z,x,y).
-/// Similarity preserves the area ratio 4|r|²/(X²+Y²), and volume scales by 1/1000,
-/// so the scale volume stays below 16,000 mm³. The neighbouring fixed contacts give
+/// How many walls run along each side of a loft's two square `sections`, every wall asked for its
+/// line. A side of the first section runs to the same side of the last, so a wall's name is one side
+/// of each: side `s` and side `s + 4`, the sides being numbered on through both.
+///
+/// The name has to come from how the skin was made. A strip between two contacts reaches neither
+/// section, the sections turn on the way, and at a corner two strips meet, so what lies near a wall
+/// can be another side's. A mirrored part has its sections the other way round, and the same names.
+/// So the names are checked against how the walls join, all the way up:
+/// - an edge on a section (or a sheet's free end) is that side as drawn,
+/// - an edge between two strips of one side has the same name on both,
+/// - any other edge between walls runs up a corner, between neighbouring sides.
+fn walls_of_each_side(b: &crate::Body, sections: &[(Plane, Loop2)]) -> [usize; 4] {
+    use crate::history::FaceOrigin;
+    let sides: Vec<Option<usize>> = b
+        .history()
+        .unwrap()
+        .faces
+        .iter()
+        .map(|f| match f.origins.as_slice() {
+            [FaceOrigin::Cap { .. }] => None,
+            [FaceOrigin::Profile { segment: first }, FaceOrigin::Profile { segment: last }] if *first < 4 && *last == first + 4 => Some(*first),
+            other => panic!("a wall of one side of each section: {other:?}"),
+        })
+        .collect();
+    let of_side = [0, 1, 2, 3].map(|s| sides.iter().filter(|side| **side == Some(s)).count());
+    let record = b.record();
+    let (mut on_sections, mut across, mut up) = (0, 0, 0);
+    for e in &record.edges {
+        let beside: Vec<usize> = e.uses.iter().filter_map(|u| sides[u.face as usize]).collect();
+        match beside.as_slice() {
+            [side] => {
+                let [p, q] = e.vertices.map(|v| crate::body::v3(record.vertices[v as usize].point));
+                let drawn = |(plane, outline): &(Plane, Loop2)| plane.to_world(outline.segs[*side].point_at(0.5));
+                assert!(sections.iter().any(|s| drawn(s).dist((p + q) * 0.5) < 1e-6), "side {side}: {p:?} {q:?}");
+                on_sections += 1;
+            }
+            [one, other] if one == other => across += 1,
+            [one, other] => {
+                assert!((one + 1) % 4 == *other || (other + 1) % 4 == *one, "sides {one} and {other} share an edge");
+                up += 1;
+            }
+            _ => panic!("an edge of no wall: {beside:?}"),
+        }
+    }
+    let walls: usize = of_side.iter().sum();
+    assert_eq!((on_sections, across, up), (8, walls - 4, walls));
+    of_side
+}
+
+/// Cyclically turn the axes of the reported part at one tenth size: (x,y,z)->(z,x,y), as made
+/// and mirrored in x. Similarity preserves the area ratio 4|r|²/(X²+Y²), and volume scales by
+/// 1/1000, so the scale volume stays below 16,000 mm³. The neighbouring fixed contacts give
 /// `40 integral_0^1 4(10-4f)² df` = 31,360/3 mm³ exactly. Two contact events give
 /// three strips per wall (twelve walls, two caps); the old smooth skin had four walls.
 #[test]
 fn a_turned_rail_loft_splits_at_contacts_and_keeps_its_neighbour() {
-    let point = |x: f64, y: f64, z: f64| Vec3::new(z, x, y);
-    let plane = |z: f64| Plane { origin: point(0.0, 0.0, z), x: Vec3::Y, y: Vec3::Z };
-    let outline = |h: f64| Loop2::polygon(&[Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h), Vec2::new(-h, -h)]);
-    let sections = [(plane(0.0), outline(10.0)), (plane(40.0), outline(6.0))];
-    for neighbour in [false, true] {
+    for (mirror, neighbour) in [(1.0, false), (1.0, true), (-1.0, false), (-1.0, true)] {
+        let point = |x: f64, y: f64, z: f64| Vec3::new(z, mirror * x, y);
+        let plane = |z: f64| Plane { origin: point(0.0, 0.0, z), x: Vec3::Y, y: Vec3::Z };
+        let outline =
+            |h: f64| Loop2::polygon(&[Vec2::new(mirror * h, -h), Vec2::new(mirror * h, h), Vec2::new(-mirror * h, h), Vec2::new(-mirror * h, -h)]);
+        let sections = [(plane(0.0), outline(10.0)), (plane(40.0), outline(6.0))];
         let moving_end = if neighbour { point(4.32, 6.0, 40.0) } else { point(-1.44, -6.0, 40.0) };
         let kept_end = if neighbour { point(-6.0, -2.88, 40.0) } else { point(-6.0, -0.6, 40.0) };
         // The rail order is exchanged too: it must not choose different corner events.
         let rails = [vec![point(-10.0, -4.8, 0.0), kept_end], vec![point(7.2, 10.0, 0.0), moving_end]];
         let body = loft_with_rails(&sections, &rails, RailFit::Scale).unwrap();
         assert_eq!(body.face_count(), if neighbour { 6 } else { 14 });
+        // Every strip keeps the name of the side it runs along.
+        let strips = if neighbour { 1 } else { 3 };
+        assert_eq!(walls_of_each_side(&body, &sections), [strips; 4], "mirror {mirror}");
         let got = measure(&body).unwrap().volume;
         if neighbour {
-            assert!(close(got, 31_360.0 / 3.0, 1e-6), "{got}");
+            assert!(close(got, 31_360.0 / 3.0, 1e-6), "mirror {mirror}: {got}");
         } else {
-            assert!(got > 0.0 && got < 16_000.0, "{got}");
+            assert!(got > 0.0 && got < 16_000.0, "mirror {mirror}: {got}");
         }
         let sheet_sections: Vec<_> = sections.iter().map(|(plane, outline)| (*plane, outline.segs.clone())).collect();
         let sheet = loft_sheet_with_rails(&sheet_sections, &rails, RailFit::Scale).unwrap();
         assert_eq!(sheet.face_count(), if neighbour { 4 } else { 12 });
+        assert_eq!(walls_of_each_side(&sheet, &sections), [strips; 4], "mirror {mirror}");
+    }
+}
+
+/// The sheet of the part above leaves each section as its own end piece does, also where a guide
+/// passes a corner just past the section (7/88 of the way up): a skin smooth across the corner
+/// would leave it another way.
+///
+/// In the sections' plane, points as complex numbers, a station is the plain one, its half width
+/// h = 10 - 4f, moved by z -> p + (r/a)(z - c): c and d are the points guided, a = c - d, and p and
+/// q the rails' points, r = p - q. At a section p = c and q = d, so there a side's middle m moves at
+/// p' - c' + (r' - a')/a (m - c) + m', with m' = -4m/h, and up at 40, all per the whole height.
+/// The moving guide is at c = h (0.72 + 3.52f, 1) at the start and h (-0.24 + 3.52(1 - f), -1) at
+/// the end, the kept one at d = h (-1, -0.48 + 0.38f).
+#[test]
+fn a_split_sheet_leaves_its_sections_as_its_end_pieces_do() {
+    let outline = |h: f64| Loop2::polygon(&[Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h), Vec2::new(-h, -h)]).segs;
+    let sections = [(at(0.0), outline(10.0)), (at(40.0), outline(6.0))];
+    let rails = [vec![Vec3::new(7.2, 10.0, 0.0), Vec3::new(-1.44, -6.0, 40.0)], vec![Vec3::new(-10.0, -4.8, 0.0), Vec3::new(-6.0, -0.6, 40.0)]];
+    let frames = crate::loft_sheet_end_frames(&sections, &[], &rails, RailFit::Scale, &crate::LoftShape::default()).unwrap();
+    let times = |a: Vec2, b: Vec2| Vec2::new(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+    let over = |a: Vec2, b: Vec2| times(a, Vec2::new(b.x, -b.y)) * (1.0 / b.dot(b));
+    let (p_, q_) = (Vec2::new(-8.64, -16.0), Vec2::new(4.0, 4.2));
+    // The half width, into the loft (up or down), c, c', d and d'.
+    let ends = [
+        (10.0, 1.0, [Vec2::new(7.2, 10.0), Vec2::new(32.32, -4.0), Vec2::new(-10.0, -4.8), Vec2::new(4.0, 5.72)]),
+        (6.0, -1.0, [Vec2::new(-1.44, -6.0), Vec2::new(-20.16, 4.0), Vec2::new(-6.0, -0.6), Vec2::new(4.0, 2.68)]),
+    ];
+    for (frame, (h, into, [c, c_, d, d_])) in frames.iter().zip(ends) {
+        let m = Vec2::new(frame.foot.x, frame.foot.y);
+        assert!((m.x.abs() + m.y.abs() - h).abs() < 1e-6 && m.x.abs().min(m.y.abs()) < 1e-6, "no side's middle: {m:?}");
+        let turn = over((p_ - q_) - (c_ - d_), c - d);
+        let moves = p_ - c_ + times(turn, m - c) + m * (-4.0 / h);
+        let want = Vec3::new(moves.x, moves.y, 40.0) * into;
+        let off = frame.leaving.dot(want.normalized().unwrap());
+        assert!(off > 5.0_f64.to_radians().det_cos(), "h {h}: leaves along {:?}, {want:?}", frame.leaving);
+        // The first piece is so short that its parameter runs as the height does. The last one's
+        // runs by how far its rows are apart.
+        if h > 6.0 {
+            assert!(close(frame.speed, want.len(), 0.1), "speed {}, {}", frame.speed, want.len());
+        }
     }
 }
 

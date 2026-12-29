@@ -2,6 +2,8 @@
 //! [`solidcore::sweep::loft_rails`] and [`solidcore::sweep::section_blend`] behind ops. Ops
 //! converts and checks shapes and maps the kernel's refusals; it computes no geometry.
 
+use std::collections::BTreeMap;
+
 use solidcore::geom::geom_utility::p2::segment_segment_closest_point;
 use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::surface::surface::Surface;
@@ -17,9 +19,10 @@ use solidcore::sweep::section_blend::{
 };
 use solidcore::sweep::stations::RailFit as KernelRailFit;
 use solidcore::topology::brep::p3::new_brep;
+use solidcore::topology::{Brep, FaceId};
 use solidcore::Vec3;
 
-use super::{making, parse, Curve, LoftEnd};
+use super::{making, parse, Curve, LoftEnd, Out, Traced};
 use crate::body::{finish_closed, Body, Expect};
 use crate::error::status;
 use crate::{Error, Result};
@@ -441,6 +444,11 @@ pub fn stations_with_contacts(even: &[f64], contacts: &[f64]) -> (Vec<f64>, Vec<
 /// `how` supplies the caps, end conditions and spacing, and `leaves` supplies the ordinary
 /// end derivatives where `how.ends` is free. No rail certificate is implied by this skin.
 ///
+/// With the body, which columns of `rows` each of its record faces (in order) runs along: the
+/// places in a row of the curves it was swept from, ascending, none for a cap. It is the
+/// kernel's own account of the skin, so it holds on every piece, also one between two contacts
+/// that reaches neither end. `None` where the kernel has no account.
+///
 /// # Errors
 /// Invalid contact rows or curves, the kernel's skin and stitch errors, or a body that does
 /// not close when capped.
@@ -449,7 +457,7 @@ pub fn skin_rail_stations(
     contacts: &[usize],
     how: &RailLoft,
     leaves: [super::LoftLeave; 2],
-) -> Result<Body> {
+) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     let ends = if how.ends == [LoftEnd::Free; 2] {
         super::leave_ends(leaves)
     } else {
@@ -461,21 +469,38 @@ pub fn skin_rail_stations(
         homogeneous_spacing: how.homogeneous_spacing,
         ..RailLoftOptions::new(1e-4)
     };
-    making(
+    let made = crate::session::run(
         "skin_rail_stations",
-        |k| match solidcore::sweep::loft_rails::skin_rail_stations(k, rows, contacts, &opts) {
-            Ok(skin) => finish_closed(
-                k,
-                skin.brep,
-                if how.cap {
-                    Expect::SOLID
-                } else {
-                    Expect::FACES
-                },
-            ),
-            Err(e) => Ok(Err(refused(e))),
+        |k| -> solidcore::Result<Out<(Brep, Traced)>> {
+            let made = solidcore::sweep::loft_rails::skin_rail_stations(k, rows, contacts, &opts);
+            let made = match made {
+                Ok(made) => made,
+                Err(e) => return Ok(Err(refused(e))),
+            };
+            let skin = made.skin;
+            // a cap runs along no column
+            let caps = skin.start_faces.iter().chain(&skin.end_faces);
+            let columns = made.columns.map(|mut faces| {
+                faces.extend(caps.map(|f| (*f, Vec::new())));
+                faces
+            });
+            let expect = if how.cap {
+                Expect::SOLID
+            } else {
+                Expect::FACES
+            };
+            Ok(finish_closed(k, skin.brep, expect)?.map(|b| (b, columns)))
         },
-    )
+    )?;
+    let (brep, columns) = made?;
+    let body = Body::new(brep);
+    let Some(columns) = columns else {
+        return Ok((body, None));
+    };
+    let (_, order) = body.to_record()?;
+    let mut columns: BTreeMap<FaceId, Vec<usize>> = columns.into_iter().collect();
+    let faces = order.faces.iter().map(|f| columns.remove(f)).collect();
+    Ok((body, faces))
 }
 
 /// A loft station's curves moved so that the points one or two guide rails guide land on them,
@@ -979,7 +1004,7 @@ fn closed_surface(
 
 /// The edges a chain names, by its body's record order or the body's own list.
 fn chain_edges(
-    b: &solidcore::topology::Brep,
+    b: &Brep,
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Vec<solidcore::topology::EdgeId>> {
@@ -1007,7 +1032,7 @@ const fn end_order(c: Continuity) -> EndOrder {
 fn sheet_of(
     k: &mut solidcore::kernel::Kernel,
     surface: &Surface,
-) -> solidcore::Result<Result<solidcore::topology::Brep>> {
+) -> solidcore::Result<Result<Brep>> {
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     if let Err(e) =
         solidcore::blend::fillet_executive::api::create_face_from_surface(k, &mut b, surface)

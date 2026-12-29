@@ -4574,7 +4574,7 @@ pub fn loft_sheet_end_frames(
         return Err(invalid("a surface loft along three or more guide rails has no end frames"));
     }
     let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit, shape.homogeneous_spacing)?;
-    Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted.curves, shape.homogeneous_spacing)?, reversed))
+    Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted, shape.homogeneous_spacing)?, reversed))
 }
 
 fn lofted_sheet(
@@ -7119,16 +7119,25 @@ mod imp {
     /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first
     /// row and arrives at its last, with no end condition (#16528): solidcore's frames
     /// (`solidcore_ops::sweep::loft_sheet_end_frames`) at the middle of each end row's first curve,
-    /// in the order of the rows.
-    pub(super) fn lofted_end_frames(
-        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
-        homogeneous_spacing: bool,
-    ) -> Result<[crate::LoftEndFrame; 2]> {
-        let (curves, degree) = sheet_skin(sections);
-        let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
-        let frames = solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2], homogeneous_spacing)
-            .map_err(|e| failed(format!("surface loft end frames: {e}")))?;
-        Ok(frames.map(loft_shape::end_frame))
+    /// in the order of the rows. A sheet split at contact rows ([`lofted_contacts`]) leaves each
+    /// end as its piece there does; the speed is that piece's, brought from its share of the
+    /// loft's length to the whole.
+    pub(super) fn lofted_end_frames(rows: &crate::loft_rails::RailedRows, homogeneous_spacing: bool) -> Result<[crate::LoftEndFrame; 2]> {
+        let frames = |sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]| -> Result<[crate::LoftEndFrame; 2]> {
+            let (curves, degree) = sheet_skin(sections);
+            let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
+            let frames = solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2], homogeneous_spacing)
+                .map_err(|e| failed(format!("surface loft end frames: {e}")))?;
+            Ok(frames.map(loft_shape::end_frame))
+        };
+        let (Some(&first), Some(&last)) = (rows.contacts.first(), rows.contacts.last()) else { return frames(&rows.curves) };
+        let lost = || failed("surface loft end frames: a contact row");
+        let along = |row: usize| rows.along.get(row).copied().filter(|v| *v > 0.0 && *v < 1.0).ok_or_else(lost);
+        let [mut start, _] = frames(rows.curves.get(..=first).ok_or_else(lost)?)?;
+        let [_, mut end] = frames(rows.curves.get(last..).ok_or_else(lost)?)?;
+        start.speed /= along(first)?;
+        end.speed /= 1.0 - along(last)?;
+        Ok([start, end])
     }
 
     /// A path segment's length (an arc's exactly; a free-form one's by its spans' own lengths).
@@ -7197,11 +7206,7 @@ mod imp {
                 e => failed(format!("surface loft: {e}")),
             })?;
         let (r, _) = body.to_record().map_err(|e| failed(format!("surface loft: {e}")))?;
-        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
-        if !check.is_valid() {
-            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
-        }
-        Ok((r, sources))
+        Ok((sound_sheet(r)?, sources))
     }
 
     pub(super) fn lofted(
@@ -7224,7 +7229,9 @@ mod imp {
         }
     }
 
-    /// The shared contact-piece skin for the whole-height bounded turn.
+    /// The shared contact-piece skin for the whole-height bounded turn, and the curves each of its
+    /// faces is skinned from as [`lofted`] gives them: by their columns, on every piece. SMLib's own
+    /// check accepts it, as [`lofted`]'s sheet.
     pub(super) fn lofted_contacts(
         stations: &crate::loft_rails::RailedRows,
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
@@ -7233,10 +7240,20 @@ mod imp {
         let rows: Vec<Vec<_>> = stations.curves.iter().map(|row| row.iter().map(crate::loft_rails::loft_curve).collect()).collect();
         let how =
             solidcore_ops::sweep::railed::RailLoft { cap: false, homogeneous_spacing, ..solidcore_ops::sweep::railed::RailLoft::relative(1e-4) };
-        let skin = crate::watch::under_stop(|| solidcore_ops::sweep::railed::skin_rail_stations(&rows, &stations.contacts, &how, leaves))
-            .map_err(|e| failed(format!("surface loft: {e}")))?;
-        let (record, _) = skin.to_record().map_err(|e| failed(format!("surface loft: {e}")))?;
-        Ok((record, None))
+        let ops = |e| crate::body::ops_failure("surface loft", e);
+        let (skin, columns) =
+            crate::watch::under_stop(|| solidcore_ops::sweep::railed::skin_rail_stations(&rows, &stations.contacts, &how, leaves)).map_err(ops)?;
+        let (record, _) = skin.to_record().map_err(ops)?;
+        Ok((sound_sheet(record)?, columns))
+    }
+
+    /// The record `r` of a surface loft's sheet, refused where SMLib's own check finds it unsound.
+    fn sound_sheet(r: Brep) -> Result<Brep> {
+        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
+        if !check.is_valid() {
+            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
+        }
+        Ok(r)
     }
 
     /// Whether every strip of the sheet [`lofted`] skins through its rows `sections` has no area
@@ -7263,11 +7280,7 @@ mod imp {
         let (body, sources) = crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves, homogeneous_spacing))
             .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;
         let (r, _) = body.to_record().map_err(ops)?;
-        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
-        if !check.is_valid() {
-            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
-        }
-        Ok((r, sources))
+        Ok((sound_sheet(r)?, sources))
     }
 }
 

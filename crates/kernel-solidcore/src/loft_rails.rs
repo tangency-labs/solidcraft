@@ -273,6 +273,18 @@ pub(crate) fn railed(
 pub(crate) struct RailedRows {
     pub curves: Vec<Vec<CurveN<4>>>,
     pub contacts: Vec<usize>,
+    /// The profile segments each column of the rows comes from, of every section.
+    pub numbers: Vec<Vec<usize>>,
+    /// Where each row lies along the loft (0 to 1); none without rails.
+    pub along: Vec<f64>,
+}
+
+impl RailedRows {
+    fn of(sections: &[Section], curves: Vec<Vec<CurveN<4>>>, contacts: Vec<usize>, along: Vec<f64>) -> Self {
+        let columns = sections.first().map_or(0, |s| s.numbers.len());
+        let numbers = (0..columns).map(|k| sections.iter().filter_map(|s| s.numbers.get(k)).flatten().copied().collect()).collect();
+        Self { curves, contacts, numbers, along }
+    }
 }
 
 /// [`railed`] with the contact rows the skin must split at. The shared kernel computes
@@ -285,7 +297,7 @@ pub(crate) fn railed_with_contacts(
     fit: RailFit,
     homogeneous_spacing: bool,
 ) -> Result<RailedRows> {
-    railed_ending(sections, closed, reversed, rails, fit, false, homogeneous_spacing).map(|(rows, _)| rows)
+    railed_ending(sections, closed, reversed, rails, fit, false, homogeneous_spacing)
 }
 
 /// The rows of a loft to a point following rails ([`railed_to_point`]): the base and the
@@ -327,9 +339,9 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
     let mut all = sections.to_vec();
     all.push(tip);
     // No loft to a point through several sections is older than the spacing its stations take.
-    let (mut rows, along) = railed_ending(&all, true, point_first, rails, fit, true, false)?;
+    let mut rows = railed_ending(&all, true, point_first, rails, fit, true, false)?;
     rows.curves.pop();
-    Ok((rows.curves, along))
+    Ok((rows.curves, rows.along))
 }
 
 /// What a refusal calls the sections of a loft, by their place in loft order (#36713): a section by
@@ -365,7 +377,6 @@ impl Names {
 
 /// [`railed`]; `to_point` says that the last section is a point (every control point the same):
 /// the rails meet there, and the point each guides is the one it guided at the section before.
-/// With the rows, where each lies along the loft (0 to 1); none without rails.
 /// `homogeneous_spacing` as [`railed`] takes it.
 fn railed_ending(
     sections: &[Section],
@@ -375,9 +386,9 @@ fn railed_ending(
     fit: RailFit,
     to_point: bool,
     homogeneous_spacing: bool,
-) -> Result<(RailedRows, Vec<f64>)> {
+) -> Result<RailedRows> {
     if rails.is_empty() {
-        return Ok((RailedRows { curves: sections.iter().map(|s| s.curves.clone()).collect(), contacts: Vec::new() }, Vec::new()));
+        return Ok(RailedRows::of(sections, sections.iter().map(|s| s.curves.clone()).collect(), Vec::new(), Vec::new()));
     }
     // Three or more rails between sections are solidcore's loft (`smlib_sweeps::railed_skin`);
     // to a point they warp the stations made here (#20985).
@@ -672,7 +683,7 @@ fn railed_ending(
     }
     out.push(sections.last().map(|s| s.curves.clone()).ok_or_else(|| fail("sections"))?);
     out_along.push(along.last().copied().ok_or_else(|| fail("sections"))?);
-    Ok((RailedRows { curves: out, contacts: out_contacts }, out_along))
+    Ok(RailedRows::of(sections, out, out_contacts, out_along))
 }
 
 /// The stations of the span between the sections `ends` (their normals `normals`), as `turned`

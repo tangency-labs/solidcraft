@@ -146,12 +146,16 @@ use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::query::distance_bound::BezierPatches;
-use crate::sweep::api_surfaces::{create_skin_primitive_with_ends, SkinPrimitive};
+use crate::sweep::api_surfaces::{
+    create_skin_primitive_with_ends, create_skin_primitive_with_sources_and_ends, SkinPrimitive,
+    SkinSources,
+};
 use crate::sweep::loft_sections::runs::SectionCurve;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::stations::{
     apply, rail_crossing_in, rail_crossings_all, rail_frame, Map, RailFit,
 };
+use crate::topology::FaceId;
 
 const OP: &str = "sweep::loft_rails";
 
@@ -304,6 +308,20 @@ pub struct RailedLoft {
     pub wires: usize,
     /// Per rail, the largest bound proved between it and the skin.
     pub bounds: Vec<f64>,
+}
+
+/// Each side face of a skin with the columns it runs along: the places in a row of the curves it
+/// was swept from, ascending, each once. `None` where the skin does not say
+/// ([`SkinSources::NotTraced`]).
+pub type SideColumns = Option<Vec<(FaceId, Vec<usize>)>>;
+
+/// The skin through placed rail stations ([`skin_rail_stations`]).
+#[derive(Debug)]
+pub struct StationSkin {
+    /// The skin.
+    pub skin: SkinPrimitive,
+    /// The columns of the rows its side faces run along.
+    pub columns: SideColumns,
 }
 
 /// A section curve as plain numbers: degree, full knots, Euclidean control points, weights
@@ -2064,7 +2082,8 @@ fn kept_direction_lost(
         .map_err(|_| invalid("two loft sections sit on top of each other"))?;
     for (&lo, &hi) in cuts.iter().zip(cuts.iter().skip(1)) {
         k.check_cancelled(OP)?;
-        let loci = guides.map(|(start, delta)| polygon_guide(a, b, start, delta, lo, hi));
+        let loci =
+            guides.map(|(start, delta)| polygon_guide(a, b, [start, delta], closed, [lo, hi]));
         let [Some(p), Some(q)] = loci else {
             return Err(invalid("a polygon guide's edge"));
         };
@@ -2123,14 +2142,19 @@ fn homothetic_lines(a: &[(Plain, NurbCurve)], b: &[(Plain, NurbCurve)]) -> bool 
 fn polygon_guide(
     a: &[(Plain, NurbCurve)],
     b: &[(Plain, NurbCurve)],
-    start: f64,
-    delta: f64,
-    lo: f64,
-    hi: f64,
+    [start, delta]: [f64; 2],
+    closed: bool,
+    [lo, hi]: [f64; 2],
 ) -> Option<[[Ivl; 3]; 3]> {
     #[allow(clippy::cast_precision_loss)] // at most MAX_CURVES
     let count = a.len() as f64;
     let lifted = (start + delta * (0.5 * (lo + hi))).floor();
+    // An open wire's last end belongs to its last edge; a closed one goes on at the first.
+    let lifted = if closed {
+        lifted
+    } else {
+        lifted.min(count - 1.0)
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // reduced to one lap
     let edge = lifted.rem_euclid(count) as usize;
     let (p, q) = (
@@ -2852,6 +2876,51 @@ fn skin_through(
     ends: [SkinEnd; 2],
     starts: SkinStarts,
 ) -> Result<SkinPrimitive> {
+    let (counts, curves) = wire_curves(wires)?;
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, ends, starts)
+}
+
+/// [`skin_through`], the same skin bit for bit, and the columns of the wires each of its side
+/// faces runs along, as the skin's construction traces them.
+fn skin_through_traced(
+    k: &mut Kernel,
+    wires: &[&[Plain]],
+    degree: usize,
+    cap: bool,
+    ends: [SkinEnd; 2],
+    starts: SkinStarts,
+) -> Result<(SkinPrimitive, SideColumns)> {
+    let (counts, curves) = wire_curves(wires)?;
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let (skin, sources) =
+        create_skin_primitive_with_sources_and_ends(k, &counts, &refs, degree, cap, ends, starts)?;
+    // The sources number the curves on through all the wires, so with as many in each a curve's
+    // column is what is left of its number after the wires before it.
+    let row = counts
+        .first()
+        .copied()
+        .filter(|n| counts.iter().all(|c| c == n));
+    let (SkinSources::Traced(faces), Some(row)) = (sources, row) else {
+        return Ok((skin, None));
+    };
+    let columns = faces
+        .into_iter()
+        .map(|(face, swept)| {
+            let mut columns: Vec<usize> = swept
+                .into_iter()
+                .filter_map(|curve| curve.checked_rem(row))
+                .collect();
+            columns.sort_unstable();
+            columns.dedup();
+            (face, columns)
+        })
+        .collect();
+    Ok((skin, Some(columns)))
+}
+
+/// How many curves each wire has, and all their curves, wire by wire.
+fn wire_curves(wires: &[&[Plain]]) -> Result<(Vec<usize>, Vec<Curve>)> {
     let mut curves = Vec::new();
     let mut counts = Vec::new();
     for w in wires {
@@ -2860,8 +2929,7 @@ fn skin_through(
             curves.push(c.curve()?);
         }
     }
-    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, ends, starts)
+    Ok((counts, curves))
 }
 
 /// Skin a bounded turn on each smooth contact interval. Refinement stays inside those
@@ -2930,10 +2998,11 @@ fn loft_contact_pieces(k: &mut Kernel, loft: &Loft<'_>) -> Result<RailedLoft> {
         for (bound, here) in bounds.iter_mut().zip(made.bounds) {
             *bound = bound.max(here);
         }
-        skins.push(made.skin);
+        skins.push((made.skin, None));
     }
+    let (skin, _) = join_contact_skins(k, skins)?;
     Ok(RailedLoft {
-        skin: join_contact_skins(k, skins)?,
+        skin,
         wires,
         bounds,
     })
@@ -2943,6 +3012,8 @@ fn loft_contact_pieces(k: &mut Kernel, loft: &Loft<'_>) -> Result<RailedLoft> {
 /// Each piece interpolates the common contact row, with independent one-sided tangents.
 /// Only the first and last pieces retain their caps and end conditions. This is also the
 /// station-building adapter's skin; no rail certificate is implied by this entry point.
+/// With the skin, the columns of `rows` each side face runs along, on every piece: a wall
+/// between two contacts reaches neither end row, so nothing there says what it comes from.
 ///
 /// # Errors
 /// `InvalidInput` for contact indices out of order or outside the interior rows; those of
@@ -2952,7 +3023,7 @@ pub fn skin_rail_stations(
     rows: &[Vec<SectionCurve>],
     contacts: &[usize],
     opts: &RailLoftOptions,
-) -> Result<SkinPrimitive> {
+) -> Result<StationSkin> {
     let plains = rows
         .iter()
         .map(|row| row.iter().map(plain_of).collect::<Result<Vec<_>>>())
@@ -2982,7 +3053,7 @@ pub fn skin_rail_stations(
                 SkinEnd::Free
             },
         ];
-        skins.push(skin_through(
+        skins.push(skin_through_traced(
             k,
             &curves,
             opts.degree,
@@ -2995,51 +3066,64 @@ pub fn skin_rail_stations(
         )?);
         start = end;
     }
-    join_contact_skins(k, skins)
+    let (skin, columns) = join_contact_skins(k, skins)?;
+    Ok(StationSkin { skin, columns })
+}
+
+/// Delete a contact piece's start caps and its end caps, each where asked: another piece goes on
+/// there.
+fn delete_caps(k: &mut Kernel, skin: &mut SkinPrimitive, start: bool, end: bool) -> Result<()> {
+    use crate::topology::brep::p3::{delete_face, edit_brep, DeleteFaceOptions};
+
+    let starts = skin.start_faces.iter().filter(|_| start);
+    let discard: Vec<_> = starts
+        .chain(skin.end_faces.iter().filter(|_| end))
+        .copied()
+        .collect();
+    for face in discard {
+        edit_brep(k, &mut skin.brep, |k, b, scope| {
+            delete_face(
+                k,
+                b,
+                scope.env,
+                &mut scope.marks,
+                face,
+                DeleteFaceOptions::default(),
+            )?;
+            Ok(())
+        })?;
+    }
+    if start {
+        skin.start_faces.clear();
+    }
+    if end {
+        skin.end_faces.clear();
+    }
+    Ok(())
 }
 
 /// Join contact pieces along their identical boundary curves, without interior caps.
-/// Keep the face maps for the rail certificate and the callers' cap naming.
-fn join_contact_skins(k: &mut Kernel, skins: Vec<SkinPrimitive>) -> Result<SkinPrimitive> {
+/// Keep the face maps for the rail certificate and the callers' cap and wall naming: the first
+/// piece's faces stay themselves, and a later piece's are followed to their copies. The stitch
+/// renumbers none (it glues edges and turns faces over in place, and without the removal of
+/// slivers it deletes no face). The columns are known only where every piece's are.
+fn join_contact_skins(
+    k: &mut Kernel,
+    skins: Vec<(SkinPrimitive, SideColumns)>,
+) -> Result<(SkinPrimitive, SideColumns)> {
     use crate::topology::brep::p3::{
-        delete_face, edit_brep, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
-        DeleteFaceOptions,
+        merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
     };
     use crate::topology::brep::p5::stitch_and_orient_exact_sweep_with;
     use crate::topology::proto_topology::p1::CopyBrepMap;
     use solidcore_kernel::EntityRef;
 
     let count = skins.len();
-    let mut joined: Option<SkinPrimitive> = None;
-    for (i, mut skin) in skins.into_iter().enumerate() {
+    let mut joined: Option<(SkinPrimitive, SideColumns)> = None;
+    for (i, (mut skin, columns)) in skins.into_iter().enumerate() {
         k.check_cancelled(OP)?;
-        let discard: Vec<_> = skin
-            .start_faces
-            .iter()
-            .filter(|_| i > 0)
-            .chain(skin.end_faces.iter().filter(|_| i + 1 < count))
-            .copied()
-            .collect();
-        for face in discard {
-            edit_brep(k, &mut skin.brep, |k, b, scope| {
-                delete_face(
-                    k,
-                    b,
-                    scope.env,
-                    &mut scope.marks,
-                    face,
-                    DeleteFaceOptions::default(),
-                )?;
-                Ok(())
-            })?;
-        }
-        if i > 0 {
-            skin.start_faces.clear();
-        }
-        if i + 1 < count {
-            skin.end_faces.clear();
-        }
-        if let Some(all) = &mut joined {
+        delete_caps(k, &mut skin, i > 0, i + 1 < count)?;
+        if let Some((all, along)) = &mut joined {
             let serial = notify_serial(&mut k.context, &mut skin.brep)?;
             let source_key = move |e| topology_ref(serial, e);
             let mut copies = CopyBrepMap::new();
@@ -3071,11 +3155,20 @@ fn join_contact_skins(k: &mut Kernel, skins: Vec<SkinPrimitive>) -> Result<SkinP
                     .map(face_copy)
                     .collect::<Result<Vec<_>>>()?,
             );
+            *along = match (along.take(), columns) {
+                (Some(mut along), Some(columns)) => {
+                    for (f, columns) in columns {
+                        along.push((face_copy(f)?, columns));
+                    }
+                    Some(along)
+                }
+                _ => None,
+            };
         } else {
-            joined = Some(skin);
+            joined = Some((skin, columns));
         }
     }
-    let mut joined = joined.ok_or_else(|| invalid("no contact skin pieces"))?;
+    let (mut joined, columns) = joined.ok_or_else(|| invalid("no contact skin pieces"))?;
     if count > 1 {
         let tolerance = joined.brep.tolerance();
         stitch_and_orient_exact_sweep_with(
@@ -3088,7 +3181,7 @@ fn join_contact_skins(k: &mut Kernel, skins: Vec<SkinPrimitive>) -> Result<SkinP
         )?;
         joined.brep.refresh_cached_topology();
     }
-    Ok(joined)
+    Ok((joined, columns))
 }
 
 /// Per rail the largest bound between it and the skin over all spans between neighbouring
@@ -3204,6 +3297,36 @@ fn certify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wire of the three sides (0,-1) (1,-1) (1,1) (-1,1/2). A guide that stays on its last
+    /// end, wire parameter 3, is at (-1,1/2) where the wire is open. The same parameter of a
+    /// closed wire of three curves is its first point again.
+    #[test]
+    fn a_guide_on_the_last_end_of_an_open_wire_stays_there() {
+        let corners = [[0.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 0.5]];
+        let wire: Vec<_> = corners
+            .iter()
+            .zip(corners.iter().skip(1))
+            .map(|(p, q)| {
+                let points = vec![[p[0], p[1], 0.0, 1.0], [q[0], q[1], 0.0, 1.0]];
+                let plain = plain_of(&SectionCurve {
+                    degree: 1,
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points,
+                })
+                .unwrap();
+                let nurb = plain.nurb().unwrap();
+                (plain, nurb)
+            })
+            .collect();
+        for (closed, [x, y]) in [(false, [-1.0, 0.5]), (true, [0.0, -1.0])] {
+            let net = polygon_guide(&wire, &wire, [3.0, 0.0], closed, [0.0, 1.0]).unwrap();
+            for [gx, gy, _] in net {
+                assert!((gx.mid() - x).abs() < 1e-12, "closed {closed}: {gx:?}");
+                assert!((gy.mid() - y).abs() < 1e-12, "closed {closed}: {gy:?}");
+            }
+        }
+    }
 
     /// The moving contact crosses vertices 1 and 0 on its shorter lift, at 7/88 and
     /// 57/88. Reversing the loft complements the fractions; swapping guides or

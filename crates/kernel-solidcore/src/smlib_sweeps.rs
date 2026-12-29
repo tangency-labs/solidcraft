@@ -374,16 +374,24 @@ mod imp {
     /// checks each step, left with the body for the feature's end when it checks each feature,
     /// and not checked otherwise (`crate::validation`).
     fn body_of(brep: Brep, what: &str) -> Result<Body> {
+        body_of_ordered(brep, what).map(|(body, _)| body)
+    }
+
+    /// [`body_of`], with where each of the SMLib result's faces and edges is in the body's order.
+    fn body_of_ordered(brep: Brep, what: &str) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
         use crate::validation::Step;
         let step = crate::validation::step();
-        let body = crate::native::body_from_smlib(&brep)?;
+        let (body, order) = {
+            let _span = solidcraft_profile::span("kernel", "body_from_smlib");
+            crate::native::body_from_smlib_ordered(&brep)?
+        };
         drop(brep);
         if step == Step::Check
             && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
         {
             return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
         }
-        Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
+        Ok((if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body }, order))
     }
 
     /// [`body_of`] for a result valid by construction (a straight prism over a region proven
@@ -413,6 +421,24 @@ mod imp {
     pub(crate) fn body_from_record(record: &solidcore_record::brep::Brep, what: &str) -> Result<Body> {
         let brep = Brep::from_record(record, true).map_err(|e| failed(what, e))?;
         body_of(brep, what)
+    }
+
+    /// [`body_from_record`], with the record face each face of the body was built from. SMLib's
+    /// face `i` is record face `i`, and the order says where in the body each of its faces is;
+    /// `None` where the import kept another number of faces.
+    fn body_from_record_ordered(record: &solidcore_record::brep::Brep, what: &str) -> Result<(Body, Option<Vec<usize>>)> {
+        let brep = Brep::from_record(record, true).map_err(|e| failed(what, e))?;
+        let [kept, ..] = brep.counts().map_err(|e| failed(what, e))?;
+        let (body, order) = body_of_ordered(brep, what)?;
+        let from = order.filter(|_| kept == record.faces.len()).and_then(|o| {
+            let mut from = vec![None; body.face_count()];
+            for face in 0..kept {
+                let at = if o.faces.is_empty() { face } else { *o.faces.get(face)? };
+                *from.get_mut(at)? = Some(face);
+            }
+            from.into_iter().collect()
+        });
+        Ok((body, from))
     }
 
     /// The sketch segments `segs` on `plane` projected along `direction` onto the face of
@@ -3830,6 +3856,38 @@ mod imp {
         with_history(body, &roles, &columns)
     }
 
+    /// [`loft_roles`] of a loft whose skin says which columns of its rows each face runs along
+    /// (`faces`, in the body's order; none for a cap). A wall comes from its columns' segments in
+    /// every section (`numbers`, by column), also a part of one that reaches no section. The caps
+    /// are told as [`loft_roles`] tells them.
+    fn loft_roles_by_column(
+        body: Body,
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        faces: &[&Vec<usize>],
+        numbers: &[Vec<usize>],
+    ) -> Result<Body> {
+        let (Some((start, lead)), Some(last)) = (sections.get(first), sections.get(if first == 0 { sections.len().saturating_sub(1) } else { 0 }))
+        else {
+            return Err(KernelError::Invalid("loft sections".into()));
+        };
+        let roles = roles(&body, start, Some(&last.0), &seeds(start, lead, |q| q), &[], false)?;
+        if roles.len() != faces.len() {
+            return Err(KernelError::Failed(format!("loft history: {} faces, {} of the skin", roles.len(), faces.len())));
+        }
+        let named = roles
+            .iter()
+            .zip(faces)
+            .map(|(role, columns)| match role {
+                _ if !columns.is_empty() => record::profile(columns.iter().filter_map(|k| numbers.get(*k)).flatten()),
+                Role::Start => record::cap(false),
+                Role::End => record::cap(true),
+                Role::Wall(_) | Role::Unknown => record::generated(Vec::new()),
+            })
+            .collect();
+        Ok(record::attach(body, &[], Some(named), &[]))
+    }
+
     /// The curves of a loft through `sections` (as [`loft`] takes them) guided by one or two
     /// `rails` (polylines from the first section to the last, through every section's curve), each
     /// section's and each station's in loft order, for [`loft_curves`] to skin. Stations follow the
@@ -3874,10 +3932,22 @@ mod imp {
         if !all.contacts.is_empty() {
             let rows: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(crate::loft_rails::loft_curve).collect()).collect();
             let how = RailLoft { cap: true, ends, homogeneous_spacing, ..RailLoft::relative(1e-4) };
-            let skin = crate::watch::under_stop(|| solidcore_ops::sweep::railed::skin_rail_stations(&rows, &all.contacts, &how, PLAIN_ENDS.0))
-                .map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
-            let (record, _) = skin.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
-            return loft_roles(body_from_record(&record, "loft")?, sections, first);
+            let (skin, columns) =
+                crate::watch::under_stop(|| solidcore_ops::sweep::railed::skin_rail_stations(&rows, &all.contacts, &how, PLAIN_ENDS.0))
+                    .map_err(|e| crate::body::ops_failure("loft", e))?;
+            let (record, _) = skin.to_record().map_err(|e| crate::body::ops_failure("loft", e))?;
+            let (body, from) = body_from_record_ordered(&record, "loft")?;
+            // Each face's columns, in the body's order.
+            let faces: Option<Vec<&Vec<usize>>> =
+                columns.as_ref().zip(from).and_then(|(columns, from)| from.into_iter().map(|face| columns.get(face)).collect());
+            return match faces {
+                Some(faces) => loft_roles_by_column(body, sections, first, &faces, &all.numbers),
+                // A skin the kernel did not trace: only the walls on the first section are told.
+                None => {
+                    log::warn!(target: "smlib", "loft history: the skin does not say its walls' columns, so those past a contact have no name");
+                    loft_roles(body, sections, first)
+                }
+            };
         }
         let curves: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
         let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, ..Default::default() };
