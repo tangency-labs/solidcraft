@@ -195,6 +195,13 @@ fn no_attachments(f: &Feature) -> bool {
     no_face_attachments(f) && no_edge_attachments(f)
 }
 
+/// [`no_attachments`] for a Sweep or Pipe along a body's edges: it keeps the name of each edge in
+/// `edge_names` (#35212), looked up on that body alone, which its caller has found in the feature's
+/// own part and so turns with it: the names tie the feature to nothing outside it.
+fn no_attachments_but_path_names(f: &Feature) -> bool {
+    no_face_attachments(f) && f.edge_refs.is_empty()
+}
+
 /// What a feature did to the bodies, by position in the body lists of the state before it and
 /// the state after it: bodies it changed (before, after), removed (before) and created (after).
 #[derive(Debug, Default)]
@@ -507,6 +514,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, 
             follow_frame: _,
             // Bodies: where they sit, which the caller requires to be local. Features: their
             // tools, which `local_replayed_features` requires to be local (#18476).
+            even_spacing: _,
             from_seed: _,
             skip: _,
             skip_members: _,
@@ -717,7 +725,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                         && path.iter().all(|entry| own_sketch(doc, components, entry.split(*path_sketch).0.0, f.component))
                 }
             };
-            no_attachments(f)
+            no_attachments_but_path_names(f)
                 && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
@@ -735,8 +743,10 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            keep_circle_starts: _,
             rails_leaning: _,
             measured_spacing: _,
+            measured_ends: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -779,7 +789,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
-        FeatureKind::PartingDraft { plane, angle: _, method: _, split: _, normal: _, body, exclude: _ } => {
+        FeatureKind::PartingDraft { plane, angle: _, angle2: _, method: _, split: _, normal: _, body, exclude: _ } => {
             no_edge_attachments(f)
                 && local_plane(plane, 0)
                 && face_names_owned_by(doc, components, before, f, f.component)
@@ -788,7 +798,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
-        FeatureKind::Draft { faces: _, angle: _, neutral, pull: _, body } => {
+        FeatureKind::Draft { faces: _, angle: _, neutral, pull: _, tangent: _, body } => {
             no_edge_attachments(f)
                 && local_plane(neutral, 0)
                 && face_names_owned_by(doc, components, before, f, f.component)
@@ -827,6 +837,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            allowance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -927,6 +938,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             copy_frames: _,
             carry,
             leave,
+            // A turn about the bodies' centre is found from their own geometry.
+            follows_bodies: _,
         } => {
             no_attachments(f)
                 && body_features.is_empty()
@@ -936,7 +949,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, body_features, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
+        FeatureKind::Scale { bodies, body_features, origin: _, about, factor: _, factors: _, turn: _, keeps_thread_records: _ } => {
             no_attachments(f)
                 && body_features.is_empty()
                 && matches!(about, None | Some(ScaleAbout::Centre))
@@ -1043,7 +1056,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
-                    None => before.surface_sheets.last().is_some_and(|s| body_owned_by(doc, components, before, &s.body, f.component)),
+                    None => before.surface_sheets.iter().all(|s| body_owned_by(doc, components, before, &s.body, f.component)),
                 }
         }
         FeatureKind::SheetFold {
@@ -1071,7 +1084,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 }
         }
         FeatureKind::SheetPath { edge: _, sketch, curves: _, radius: _, body } | FeatureKind::SheetTab { sketch, profiles: _, body } => {
-            no_attachments(f)
+            no_face_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -1135,7 +1148,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             turns: _,
         } => {
             let profile_ok = match profile {
-                crate::frame::MemberProfile::Library { profile: _ } => true,
+                crate::frame::MemberProfile::Library { profile: _ } | crate::frame::MemberProfile::Custom { .. } => true,
                 crate::frame::MemberProfile::Sketch { sketch, profiles: _ } => own_sketch(doc, components, sketch.0, f.component),
             };
             let fit_ok = !*fit_ends || before.bodies.iter().all(|b| b.frame_member_line.is_none() || owned(doc, components, b, f.component));
@@ -1145,7 +1158,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && profile_ok
                 && fit_ok
         }
-        FeatureKind::FrameMemberTurn { member, angle: _ } => no_attachments(f) && components.get(&member.feature.0) == Some(&f.component),
+        FeatureKind::FrameMemberTurn { member, angle: _, move_across: _, move_up: _ } => no_attachments(f) && components.get(&member.feature.0) == Some(&f.component),
         FeatureKind::FrameTrim { members, to, end: _, gap: _ } => {
             no_attachments(f)
                 && !members.is_empty()
@@ -1183,7 +1196,10 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 Some(body) => body_owned_by(doc, components, before, &body.0, f.component),
                 None => own_sketch(doc, components, path_sketch.0, f.component),
             };
-            no_attachments(f) && target_features.is_empty() && path_ok && boolean_body_targets_local(doc, components, before, f, *operation, targets)
+            no_attachments_but_path_names(f)
+                && target_features.is_empty()
+                && path_ok
+                && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
         // A coil reads its axis, its section's sketch when it has one, and the bodies it cuts or
         // joins. An axis on the coil's sketch (no sketch named) needs that sketch to be its own. A
@@ -1205,6 +1221,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             start_angle: _,
             clockwise: _,
             end_cut: _,
+            sizing: _,
             operation,
             targets,
             target_features,
@@ -1290,9 +1307,11 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceInset { .. }
         | FeatureKind::SurfaceFillet { .. }
         | FeatureKind::SurfaceChamfer { .. }
         | FeatureKind::MeshConvert { .. }
@@ -1307,9 +1326,18 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
         faces_renumbered: _,
+        pieces_named_before: _,
+        rounds_named_before: _,
+        renamed_faces: _,
+        pieces_never_asked: _,
+        tangents_estimated: _,
+        joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        // Read from the evaluation, never an input.
+        copied_bodies: _,
         body_name_log: _,
+        param_name_log: _,
         newer_file: _,
         render,
         format,
@@ -1353,6 +1381,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: which file colour shows over a material's look.
         file_materials: _,
         print_faces,
+        // Read only by Use Rebuilt Body: no feature's geometry depends on it.
+        kept_faces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
@@ -1360,8 +1390,11 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         triangle_edge_bodies: _,
         // Read only where mass is worked out: no feature's geometry depends on it.
         massless_bodies: _,
+        body_masses: _,
         user_materials,
+        material_contacts: _,
         appearances,
+        identification,
         body_components,
         body_offsets,
         browser_groups,
@@ -1373,6 +1406,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         home_view,
         saved_sections,
         visibility,
+        hidden_sketch_copies,
         point_clouds,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
@@ -1400,6 +1434,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_symbol_look: _,
         weld_execution_class: _,
         bend_notes: _,
+        // Design notes record changes; no feature reads them.
+        design_notes: _,
         // The names of deleted features only label error messages.
         deleted_feature_names: _,
     } = a;
@@ -1432,6 +1468,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *print_faces == b.print_faces
         && *user_materials == b.user_materials
         && *appearances == b.appearances
+        && *identification == b.identification
         && *body_components == b.body_components
         && *body_offsets == b.body_offsets
         && *browser_groups == b.browser_groups
@@ -1441,6 +1478,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *visibility == b.visibility
+        && *hidden_sketch_copies == b.hidden_sketch_copies
         && *point_clouds == b.point_clouds
 }
 
@@ -1479,7 +1517,11 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        sheet_by_order,
+        old_cap_names,
+        exact_box_pick,
         participants,
+        participant_features,
         touching,
         keep_removed,
         kept_names,
@@ -1490,14 +1532,20 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         name_kept_by,
         section_face_order,
+        section_whole_sides,
+        continuous_pipe_seat,
         plate_face_history,
+        sheet_walls,
         closed_surface_models,
         pattern_names_in_order,
         pattern_names_by_place,
+        inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
         link_threads,
+        require_sheet_faces,
         profile_frame,
+        added_by_open,
         kind,
     } = a;
     *id == b.id
@@ -1512,24 +1560,33 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *sheet_by_order == b.sheet_by_order
+        && *old_cap_names == b.old_cap_names
+        && *exact_box_pick == b.exact_box_pick
         && *participants == b.participants
+        && *participant_features == b.participant_features
         && *touching == b.touching
         && *keep_removed == b.keep_removed
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *added_by_open == b.added_by_open
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
+        && *section_whole_sides == b.section_whole_sides
+        && *continuous_pipe_seat == b.continuous_pipe_seat
         && *plate_face_history == b.plate_face_history
+        && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
+        && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {
                 a == b

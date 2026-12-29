@@ -487,3 +487,471 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     );
     assert!(coupled.is_ok(), "{coupled:?}");
 }
+
+/// The ledge's concave foot and a convex edge meet at its end. Even when the
+/// blend is refused, separating them would discard their corner construction.
+#[test]
+fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
+    let slab = crate::make_box([0.0, -10.0, -10.0], [10.0, 20.0, 10.0]).unwrap();
+    let riser = crate::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let body = crate::boolean::boolean(slab, riser, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let picks = measure_body("shared_vertex_picks", &body, |k, b| {
+        let edges = b.edge_list().to_vec();
+        for (i, &a) in edges.iter().enumerate() {
+            let ca = is_concave_edge(k, b, a)?;
+            let (a0, a1) = edge::start_end_vertices(b, a)?;
+            for (j, &z) in edges.iter().enumerate().skip(i + 1) {
+                let (z0, z1) = edge::start_end_vertices(b, z)?;
+                if ca != is_concave_edge(k, b, z)?
+                    && [a0, a1]
+                        .iter()
+                        .flatten()
+                        .any(|v| [z0, z1].contains(&Some(*v)))
+                {
+                    return Ok(Ok::<_, Error>(Some([i, j])));
+                }
+            }
+        }
+        Ok(Ok(None))
+    })
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let before = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
+    for edges in [picks, [picks[1], picks[0]]] {
+        let asked = Asked {
+            order: None,
+            edges: &edges,
+            each: &[100.0; 2],
+            edge_turns: &[],
+            split: SplitEnds::No,
+        };
+        for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
+            for alone in [false, true] {
+                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
+                assert!(made.unwrap().is_none());
+            }
+        }
+    }
+    let after = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
+    assert_eq!(before, after);
+}
+
+/// #40031: `sides_in_turns` with `[Side::Concave, Side::Convex]` must refuse whenever the second
+/// (convex) turn rolls onto or touches a non-planar round face made by the first (concave) turn,
+/// preventing a low step from silently shifting outward when convex-first is unavailable. When the
+/// two rounds stay apart on a tall step, both orders succeed with the same volume.
+#[test]
+fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round() {
+    let find_edge = |body: &Body, q: Vec3| -> usize {
+        measure_body("find_step_edge", body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    };
+
+    // Low step (h = 5.402, r = 4.767 -> 2 r > h): concave-first must return None (body untouched),
+    // while convex-first succeeds with the true convex-first S-curve volume.
+    let base = crate::make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+    let step = crate::make_box([0.0, 6.141, 10.0], [30.0, 13.859, 5.402]).unwrap();
+    let low = crate::boolean::boolean(base, step, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let hole = crate::make_cylinder([17.0, 10.59, -20.0], 0.321, 60.0).unwrap();
+    let low = crate::boolean::boolean(low, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let low_picks = [
+        find_edge(&low, Vec3::new(5.0, 6.141, 10.0)),
+        find_edge(&low, Vec3::new(5.0, 6.141, 15.402)),
+    ];
+    let low_asked = Asked {
+        order: None,
+        edges: &low_picks,
+        each: &[4.767; 2],
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let opts = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+
+    let low_cc = low.copy().unwrap();
+    let v_before = low_cc.volume(1e-9).unwrap();
+    assert!(sides_in_turns(
+        &low_cc,
+        low_asked,
+        opts,
+        [Side::Concave, Side::Convex],
+        true
+    )
+    .unwrap()
+    .is_none());
+    assert!((low_cc.volume(1e-9).unwrap() - v_before).abs() < 1e-9);
+
+    let low_cx = low.copy().unwrap();
+    assert!(sides_in_turns(
+        &low_cx,
+        low_asked,
+        opts,
+        [Side::Convex, Side::Concave],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!((low_cx.volume(1e-9).unwrap() - 8164.683751).abs() < 1e-3);
+
+    // Tall step (h = 12.0, r = 3.0 -> 2 r < h): the two rounds do not touch, so both orders build
+    // the exact same volume.
+    let base = crate::make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+    let step = crate::make_box([0.0, 8.0, 10.0], [30.0, 12.0, 12.0]).unwrap();
+    let tall = crate::boolean::boolean(base, step, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let tall_picks = [
+        find_edge(&tall, Vec3::new(5.0, 8.0, 10.0)),
+        find_edge(&tall, Vec3::new(5.0, 8.0, 22.0)),
+    ];
+    let tall_asked = Asked {
+        order: None,
+        edges: &tall_picks,
+        each: &[3.0; 2],
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let tall_cc = tall.copy().unwrap();
+    let tall_cx = tall.copy().unwrap();
+    assert!(sides_in_turns(
+        &tall_cc,
+        tall_asked,
+        opts,
+        [Side::Concave, Side::Convex],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!(sides_in_turns(
+        &tall_cx,
+        tall_asked,
+        opts,
+        [Side::Convex, Side::Concave],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!((tall_cc.volume(1e-9).unwrap() - tall_cx.volume(1e-9).unwrap()).abs() < 1e-6);
+}
+
+/// An elliptic cylinder (10 x 6 x 8) with its top rim chamfered by 2: the chamfer's faces are
+/// proved where they are made, so reading the body's record back proves none of them again. The
+/// record weighs every point 1, and the nets are made without weights
+/// (tangency-labs/solidcraft#36674).
+#[test]
+fn an_elliptic_rims_chamfer_is_read_back_without_a_second_proof() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use solidcore::kernel::{UpstreamFixes, WorkCounters};
+    use solidcore_record::brep::Surface;
+    crate::session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let (a, c, w) = (10.0, 6.0, std::f64::consts::FRAC_1_SQRT_2);
+    let axes = [[a, 0.0], [0.0, c], [-a, 0.0], [0.0, -c]];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (p, q) = (axes[i], axes[(i + 1) % 4]);
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [p[0], p[1], 0.0, 1.0],
+                    [p[0] + q[0], p[1] + q[1], 0.0, w],
+                    [q[0], q[1], 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let body = extrude(&profile, up, 8.0, 0.0, DraftCorner::default(), true).unwrap();
+    let rim = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]].map(|s| {
+        let q = Vec3::new(s[0] * a * w, s[1] * c * w, 8.0);
+        measure_body("rim", &body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    crate::session::certifying(true, || {
+        blend(&body, Blend::Chamfer, &rim, &[2.0], &[], Corners::Filled).unwrap();
+        let (mut record, _) = body.to_record().unwrap();
+        let mut blends = 0;
+        for f in &mut record.faces {
+            if !matches!(f.surface, Surface::Blend { .. }) {
+                continue;
+            }
+            blends += 1;
+            if let Some(Surface::Spline {
+                u_knots,
+                v_knots,
+                points,
+            }) = f.nurbs.as_deref().cloned()
+            {
+                let weigh = |p: &[f64; 3]| [p[0], p[1], p[2], 1.0];
+                f.nurbs = Some(
+                    Surface::RationalSpline {
+                        u_knots,
+                        v_knots,
+                        homogeneous: points
+                            .iter()
+                            .map(|row| row.iter().map(weigh).collect())
+                            .collect(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        assert_eq!(blends, 4, "the chamfer kept its definitions");
+        let (_, proofs) = crate::session::counted(WorkCounters::blends_recertified, || {
+            Body::from_record(&record, true).unwrap()
+        });
+        assert_eq!(proofs, 0);
+    });
+}
+
+/// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
+/// crease, the top edge is gone.
+#[test]
+fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
+    let plate = crate::make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 5.0]).unwrap();
+    let boss = crate::make_cylinder([0.0; 3], 12.0, 6.0).unwrap();
+    let part = crate::boolean::boolean(plate, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let [top, foot] = [6.0, 5.0].map(|z| {
+        measure_body("boss_rim", &part, |k, b| {
+            let q = Vec3::new(0.0, -12.0, z);
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    for r in [0.5, 1.0] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
+        assert!(left_sharp(&part, &[foot], &out).unwrap(), "{r}");
+        assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
+        assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
+    }
+}
+
+/// Another call's edit of the body right after the picks' places were read, before the rims are
+/// rounded on a copy: the places would name edges of the body as it was, so the blend is
+/// refused for it. A bar's top rim and the foot of a post on it that touches that side.
+#[test]
+#[allow(clippy::disallowed_methods)] // finds the picks, not ops geometry
+fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let bar = crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap();
+    let post = crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap();
+    let body = crate::boolean::boolean(bar, post, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the edges at the bar's top on the post's half: the long rim and the post's foot
+    let picks = measure_body("top_edges", &body, |k, b| {
+        let mut picks = Vec::new();
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            let along = edge::interval(b, e)?;
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let mut level = true;
+            for s in [0.25, 0.5, 0.75] {
+                let at = curve.evaluate_point(k, along.evaluate(s))?;
+                level &= (at.z - 10.0).abs() < 1e-6 && at.y > -1e-6;
+            }
+            if level {
+                picks.push(i);
+            }
+        }
+        Ok(picks)
+    })
+    .unwrap();
+    let each = vec![1.0; picks.len()];
+    let asked = Asked {
+        order: None,
+        edges: &picks,
+        each: &each,
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let alone = body.copy().unwrap();
+    assert!(
+        rims_before_feet(&alone, asked, BlendOptions::default())
+            .unwrap()
+            .is_some(),
+        "the rims are rounded first"
+    );
+    AFTER_RIM_PLACES.with(|c| {
+        c.set(Some(|b| {
+            with_body("the other edit", b, |_, _| Ok(())).unwrap();
+        }));
+    });
+    let before = body.edits_now();
+    assert_eq!(
+        rims_before_feet(&body, asked, BlendOptions::default()),
+        Err(Error::ChangedMeanwhile)
+    );
+    assert_eq!(body.edits_now(), before + 1, "only the other edit was kept");
+}
+
+/// If another edit mutates `body` while `crossing_in_turns` is building its turns on a copy,
+/// `crossing_in_turns` must return `Error::ChangedMeanwhile` and keep the concurrent edit
+/// instead of clobbering it with `body.take_from(&out)`.
+#[test]
+fn crossing_in_turns_refuses_to_overwrite_a_concurrent_edit() {
+    let body = crate::make_box([0.0; 3], [10.0; 3]).unwrap();
+    // Pick two disjoint edges of the box so both turns build cleanly.
+    let picks = with_body("pick opposite edges", &body, |_, b| {
+        let edges = b.edge_list().to_vec();
+        let e0 = edges[0];
+        let v0 = edge::vertices(b, e0, None)?;
+        let other = edges
+            .iter()
+            .position(|&e| {
+                let v = edge::vertices(b, e, None).unwrap_or_default();
+                !v.iter().any(|x| v0.contains(x))
+            })
+            .unwrap();
+        Ok(vec![0_usize, other])
+    })
+    .unwrap();
+    let each = [1.0, 1.0];
+    let asked = Asked {
+        order: None,
+        edges: &picks,
+        each: &each,
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let alone = body.copy().unwrap();
+    assert!(
+        crossing_in_turns(
+            &alone,
+            asked,
+            Blend::Chamfer,
+            BlendOptions::default(),
+            &[[0, 1]],
+            None
+        )
+        .unwrap()
+        .is_some(),
+        "crossing_in_turns should build the two disjoint edges"
+    );
+    AFTER_IN_TURNS_COPY.with(|c| {
+        c.set(Some(|b| {
+            with_body("concurrent edit", b, |_, _| Ok(())).unwrap();
+        }));
+    });
+    assert_eq!(
+        crossing_in_turns(
+            &body,
+            asked,
+            Blend::Chamfer,
+            BlendOptions::default(),
+            &[[0, 1]],
+            None
+        ),
+        Err(Error::ChangedMeanwhile)
+    );
+    assert_eq!(
+        body.counts().unwrap(),
+        [6, 12, 8],
+        "the concurrent edit's body was not overwritten"
+    );
+}
+
+/// Going through `blend_with` on two edges whose bands cross past their free ends reaches
+/// `crossing_in_turns` inside `blend_routes`; a concurrent edit must propagate
+/// `Error::ChangedMeanwhile` all the way out of `blend_with` instead of being swallowed.
+#[test]
+fn blend_with_crossing_in_turns_propagates_changed_meanwhile() {
+    let block = crate::make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+    let ball = crate::make_sphere([0.0, 0.0, 12.5], 35.75).unwrap();
+    let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let edge_near = |b: &Body, target: [f64; 3]| -> usize {
+        let q = solidcore::Point3::new(target[0], target[1], target[2]);
+        with_body("edge_near", b, |k, brep| {
+            let mut best = (f64::INFINITY, 0_usize);
+            for (i, &e) in brep.edge_list().iter().enumerate() {
+                if let Ok(c) = solidcore::query::api_queries::edge_closest_point(k, brep, e, q) {
+                    if c.closest.distance < best.0 {
+                        best = (c.closest.distance, i);
+                    }
+                }
+            }
+            Ok(best.1)
+        })
+        .unwrap()
+    };
+    let picks = [
+        edge_near(&body, [30.0, 0.0, 25.0]),
+        edge_near(&body, [0.0, 20.0, 25.0]),
+    ];
+    let counts_before = body.counts().unwrap();
+    // Control: without a concurrent edit, `blend_with` builds via `crossing_in_turns`.
+    let alone = body.copy().unwrap();
+    blend_with(
+        &alone,
+        Blend::Round,
+        &picks,
+        &[2.0],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .expect("crossing rounds should build via crossing_in_turns");
+    AFTER_IN_TURNS_COPY.with(|c| {
+        c.set(Some(|b| {
+            with_body("concurrent edit", b, |_, _| Ok(())).unwrap();
+        }));
+    });
+    assert_eq!(
+        blend_with(
+            &body,
+            Blend::Round,
+            &picks,
+            &[2.0],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        ),
+        Err(Error::ChangedMeanwhile)
+    );
+    assert_eq!(
+        body.counts().unwrap(),
+        counts_before,
+        "concurrent edit body was not overwritten"
+    );
+}

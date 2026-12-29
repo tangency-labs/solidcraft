@@ -493,7 +493,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .cards(width / t.form_card_width)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, true, |ui| {
-            ui_kit::scope_grow(ui, grow, |ui| {
+            ui_kit::scope_grow(ui, grow, t.form_card_width * 1.5 - t.space_24, |ui| {
                 ui_kit::text(ui, &file, ui_kit::Text::Report("file", false));
                 option_rows(ui, &mut ask.values);
             });
@@ -565,7 +565,8 @@ mod tests {
             assert!(v.fields.iter().all(|f| f.param != "split_to_files"), "{path}: split is STEP only");
             assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
-        let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color", "solder_mask"], &none).unwrap();
+        let board =
+            Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "stackup", "holes", "color", "solder_mask"], &none).unwrap();
         assert_eq!(
             board.fields.iter().map(|f| f.param).collect::<Vec<_>>(),
             ["thickness", "component_bodies", "representation"],
@@ -1086,6 +1087,7 @@ mod tests {
                 ("copper", Choice::Choice(1)),
                 ("silkscreen", Choice::Bool(true)),
                 ("holes", Choice::Choice(1)),
+                ("stackup", Choice::Choice(0)),
                 ("color", Choice::Color([13, 84, 46])),
                 ("thickness", Choice::Number(2.2)),
                 ("component_bodies", Choice::Choice(0)),
@@ -1100,15 +1102,17 @@ mod tests {
         assert!(v.params_now(&p, &Map::new()).is_empty(), "untouched, nothing is sent at the answer either");
         // A project file finds its board; a board that cannot be read starts at the table's 1.6 mm.
         let project = Values::for_path(&board.with_extension("kicad_pro").to_string_lossy(), &[], &Map::new()).unwrap();
-        assert_eq!(project.fields[5].initial, Choice::Number(2.2));
+        assert_eq!(project.fields[6].initial, Choice::Number(2.2));
         let missing = Values::for_path("missing.kicad_pcb", &[], &Map::new()).unwrap();
-        assert_eq!(missing.fields[5].initial, Choice::Number(1.6));
+        assert_eq!(missing.fields[6].initial, Choice::Number(1.6));
 
         let changes = [
             Choice::Bool(false),
             Choice::Choice(2),
             Choice::Bool(false),
             Choice::Choice(3),
+            // The stackup stays at its default, so it is not sent.
+            Choice::Choice(0),
             Choice::Color([1, 2, 3]),
             Choice::Number(2.4),
             Choice::Choice(0),
@@ -1207,10 +1211,10 @@ mod tests {
             })
             .expect("the copper row drew its label");
         assert!(drawn.contains("pads)") && !drawn.contains('…'), "the copper label is cut short: {drawn:?}");
-        for handle in ["components", "copper", "silkscreen", "holes", "color", "thickness", "representation", "solder_mask"] {
+        for handle in ["components", "copper", "silkscreen", "holes", "stackup", "color", "thickness", "representation", "solder_mask"] {
             assert!(crate::scenario::handle_at(&format!("import_options:{handle}")).is_some(), "no `{handle}` row");
         }
-        assert_eq!(h.app.import_options.as_ref().unwrap().values.fields[5].value, Choice::Number(2.2), "the board's thickness");
+        assert_eq!(h.app.import_options.as_ref().unwrap().values.fields[6].value, Choice::Number(2.2), "the board's thickness");
         h.step(&json!({"click": {"handle": "import_options:cancel"}})).unwrap();
         h.frames(2);
         assert!(h.app.import_options.is_none() && h.app.file_load.idle() && h.app.session.doc.features.is_empty(), "Cancel read the board");
@@ -1225,8 +1229,8 @@ mod tests {
         h.frames(2);
         // The colour picker and the number field are the kit's, tested there: set their values.
         if let Some(ask) = h.app.import_options.as_mut() {
-            ask.values.fields[4].value = Choice::Color([200, 30, 30]);
-            ask.values.fields[5].value = Choice::Number(1.2);
+            ask.values.fields[5].value = Choice::Color([200, 30, 30]);
+            ask.values.fields[6].value = Choice::Number(1.2);
         }
         h.frames(1);
         let held = h.app.import_options.clone().expect("still open");
