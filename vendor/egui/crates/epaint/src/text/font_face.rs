@@ -666,12 +666,17 @@ impl FontFace {
         let location = axes.location(settings);
         let location_hash = LocationHash::new(&location);
 
+        // SolidCraft: split line_gap equally above and below (CSS half-leading).
+        // Fonts like macOS Hiragino Sans GB / Hiragino Kaku Gothic have a 0.5em line_gap;
+        // placing all of it below the baseline pushes CJK text visibly upward when centred.
+        let half_leading = (0.5 * line_gap).round_ui();
+
         StyledMetrics {
             pixels_per_point,
             px_scale_factor,
             scale,
             y_offset_in_points,
-            ascent,
+            ascent: ascent + half_leading,
             row_height: ascent - descent + line_gap,
             location,
             location_hash,

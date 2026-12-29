@@ -146,6 +146,13 @@ SolidCraft changes to egui and eframe:
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
 
+- `crates/epaint/src/text/font_face.rs` (`FontFace::styled_metrics`): split `line_gap` equally
+  above and below the glyph (`ascent: ascent + (0.5 * line_gap).round_ui()`), keeping
+  `row_height` unchanged (CSS half-leading). Fonts with a large `hhea.lineGap` such as macOS
+  Hiragino Sans GB and Hiragino Kaku Gothic (`ascent = 880`, `descent = -120`, `lineGap = 500`)
+  otherwise leave the entire `0.5em` leading below the baseline, pushing centred single-row CJK
+  text visibly upward (for example on the ribbon tabs). Fonts with `lineGap == 0` are unchanged.
+
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
 motion queued over those frames is joined by the app, in its raw input hook
