@@ -5,7 +5,7 @@
 //! own ones (#36066), kept in the preferences (`own_finishes`) and so the same in every design:
 //! they are added, moved and removed in the list itself.
 
-use crate::ui_kit;
+use crate::ui_kit::{self, BackingTooltipExt as _};
 use solidcraft_engine::paper_words::COMMON_FINISHES;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_text::tr_by_id;
@@ -62,16 +62,7 @@ pub fn editor(
         // A pick closes the list; adding, moving and removing leave it open for the next one.
         let close = egui::PopupCloseBehavior::CloseOnClickOutside;
         ui_kit::compact_dropdown_menu_with_close_behavior(ui, ("sc_finish_common", id), tr!("ui.finish.pick"), close, |ui| {
-            own_rows(ui, value, own);
-            for (i, (finish, stored)) in common().zip(common_values()).enumerate() {
-                let option = ui_kit::list_picker(ui, &format!("finish_common_{i}"), finish, *value == stored);
-                crate::scenario::publish_handle(&format!("dialog:Finish:{finish}"), option.rect.center());
-                if option.clicked() {
-                    *value = stored;
-                    ui.close();
-                }
-            }
-            ui.separator();
+            // First, so a long list never scrolls it out of sight.
             let typed = value.trim();
             let new = own.len() < MAX_OWN && keeps(typed) && !own.iter().any(|f| f == typed) && !common_values().iter().any(|f| f == typed);
             let tip = tr!("ui.finish.own_add_tip");
@@ -82,13 +73,23 @@ pub fn editor(
             if add.clicked() && new {
                 own.push(typed.to_string());
             }
+            own_rows(ui, value, own);
+            ui.separator();
+            for (i, (finish, stored)) in common().zip(common_values()).enumerate() {
+                let option = ui_kit::list_picker(ui, &format!("finish_common_{i}"), finish, *value == stored);
+                crate::scenario::publish_handle(&format!("dialog:Finish:{finish}"), option.rect.center());
+                if option.clicked() {
+                    *value = stored;
+                    ui.close();
+                }
+            }
         });
         text_field(ui, value, "");
     });
     *value != was
 }
 
-/// The user's own finishes at the top of the list, each with the buttons that move and remove it.
+/// The user's own finishes, above the common ones, each with the buttons that move and remove it.
 fn own_rows(ui: &mut egui::Ui, value: &mut String, own: &mut Vec<String>) {
     if own.is_empty() {
         return;
@@ -135,7 +136,6 @@ fn own_rows(ui: &mut egui::Ui, value: &mut String, own: &mut Vec<String>) {
     if let Some(i) = remove.filter(|i| *i < own.len()) {
         own.remove(i);
     }
-    ui.separator();
 }
 
 #[cfg(test)]

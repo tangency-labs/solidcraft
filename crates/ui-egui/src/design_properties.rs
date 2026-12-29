@@ -1653,7 +1653,7 @@ mod tests {
             h.frames(2);
             open_list(&mut h);
             click(&mut h, "finish:own_add");
-            assert!(h.widget("Brushed, #4, grain along length").is_some(), "the list stays open");
+            assert!(h.widget("Powder coat, RAL 9005, matt").is_some(), "the list stays open");
             h.step(&json!({"key": "Escape"})).unwrap();
             h.frames(2);
         }
@@ -1672,7 +1672,7 @@ mod tests {
 
         // A pick fills the field in, and is the design's finish once OK is pressed.
         click(&mut h, "dialog:Finish:ZINGAGE");
-        assert!(h.widget("Brushed, #4, grain along length").is_none(), "a pick closes the list");
+        assert!(h.widget("Powder coat, RAL 9005, matt").is_none(), "a pick closes the list");
         h.step(&json!({"widget": "OK"})).unwrap();
         assert_eq!(h.app.session.doc.metadata.text("finish"), Some("ZINGAGE"));
         assert_eq!(h.app.session.undo.len(), 1, "the list itself is the user's, not the design's");
