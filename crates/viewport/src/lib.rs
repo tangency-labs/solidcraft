@@ -65,6 +65,7 @@ pub use raster::render_transparent;
 pub use raster::section_ray_span;
 pub use raster::shade;
 pub use raster::unblend;
+pub use scene::EdgeSides;
 pub use scene::MAX_SECTION_PLANES;
 pub use scene::MIN_ALPHA;
 pub use scene::Rgb;

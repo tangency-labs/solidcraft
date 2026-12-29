@@ -467,12 +467,13 @@ impl Drop for MemoBypass<'_> {
 }
 
 pub(super) struct Snapshot {
-    section: Vec<solidcraft_engine::SectionPlane>,
     proj: Proj,
     chart: Chart,
     sources: Vec<Source>,
     fit: f64,
     tree: Option<Tree>,
+    /// The section view's planes: what they cut away is not selected (#43453).
+    section: Vec<solidcraft_engine::SectionPlane>,
     own_rays: Mutex<OwnRayMemo>,
     #[cfg(test)]
     memo_bypass: std::sync::atomic::AtomicBool,
@@ -496,11 +497,11 @@ impl Snapshot {
         }
         Ok(Self {
             proj: *proj,
-            section: app.forms_prototype.section.clone(),
             chart,
             sources,
             fit: controls::tolerance(app).unwrap_or(0.01),
             tree: None,
+            section: super::super::surface::section(app).into_owned(),
             own_rays: Default::default(),
             #[cfg(test)]
             memo_bypass: Default::default(),
@@ -690,7 +691,13 @@ impl Snapshot {
         let (origin, direction, depth) = visibility.context_ray();
         for source in self.sources.iter().skip(1) {
             charge(budget, 1)?;
-            if let Some(hit) = source.visible_depth(&self.section, origin, direction, budget)?
+            // Drawn with cut faces, as [`super::super::surface::kept_hit`] reads them.
+            let hit = if self.section.is_empty() {
+                source.index.raycast_bounded(&source.mesh, origin, direction, budget).map_err(str::to_owned)?.map(|(hit, _)| hit)
+            } else {
+                super::super::surface::kept_hit(&self.section, &source.index, &source.mesh, origin, direction).map(|(hit, _)| hit)
+            };
+            if let Some(hit) = hit
                 && solidcraft_kernel::form_maths::occludes(origin, depth, hit)
             {
                 return Ok(false);
@@ -1937,11 +1944,11 @@ mod tests {
             .collect();
         let mut result = Snapshot {
             proj,
-            section: Vec::new(),
             chart: Chart::new(&proj).unwrap(),
             sources,
             fit: 0.01,
             tree: None,
+            section: Vec::new(),
             own_rays: Default::default(),
             memo_bypass: Default::default(),
         };
@@ -2668,11 +2675,11 @@ mod tests {
         assert!(s.visible(Vec3::ZERO, &mut 0).is_err());
         let mut unprepared = Snapshot {
             proj: s.proj,
-            section: Vec::new(),
             chart: Chart::new(&s.proj).unwrap(),
             sources: Vec::new(),
             fit: 0.01,
             tree: None,
+            section: Vec::new(),
             own_rays: Default::default(),
             memo_bypass: Default::default(),
         };
