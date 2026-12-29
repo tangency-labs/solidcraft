@@ -482,12 +482,13 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
 /// in it, its first line at the top and its lines breaking at the box's width. The box's height
 /// is not kept: the text takes the lines it needs. False: the drag has no width, so no box.
 pub(crate) fn place_box(app: &mut SolveApp, a: cad_values::Vec2, b: cad_values::Vec2, height: f64) -> bool {
-    let width = (b.x - a.x).abs();
+    let dragged: solidcraft_engine::geom::Aabb2 = [a, b].into_iter().collect();
+    let width = dragged.size().x;
     // NaN is no box either.
     if width.is_nan() || width <= 1e-6 {
         return false;
     }
-    place_in(app, cad_values::Vec2::new(a.x.min(b.x), a.y.max(b.y)), Some(width), height);
+    place_in(app, cad_values::Vec2::new(dragged.min.x, dragged.max.y), Some(width), height);
     true
 }
 
