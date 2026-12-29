@@ -261,6 +261,16 @@ pub struct PlaneTangentParams {
     /// Not with `reference`.
     #[serde(default)]
     pub point: Option<GeoRefParam>,
+    /// A point the plane passes through, found again whenever the design changes, while it touches
+    /// a cylinder elsewhere: `face` is a cylinder's side or a round hole's wall, and the whole
+    /// cylinder it is part of counts. Two planes do for a point beside the cylinder, one for a
+    /// point on it; a point inside it is refused. Not with `point` or `reference`.
+    #[serde(default)]
+    pub through: Option<GeoRefParam>,
+    /// With `through`, take the other of the two planes: the one that touches clockwise of the
+    /// point about the cylinder's axis, not anticlockwise. Default: false.
+    #[serde(default)]
+    pub other_tangent: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }

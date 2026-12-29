@@ -237,6 +237,14 @@ pub enum PlaneRef {
         angle: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<Box<GeoRef>>,
+        /// The plane passes through `point`, which lies beside the cylinder `face` is part of, and
+        /// touches the cylinder elsewhere (#36621).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        through: bool,
+        /// Of the two planes through `point`, the one that touches clockwise of it about the
+        /// cylinder's axis, not anticlockwise (#36621).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        other_tangent: bool,
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
     /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along

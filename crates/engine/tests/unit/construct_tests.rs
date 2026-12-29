@@ -3704,6 +3704,186 @@ fn a_reversed_axis_turns_planes_at_an_angle_and_circular_patterns_the_other_way(
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// Asserts that `pl` holds `p` and touches the cylinder of radius `r` about the line through `c`
+/// along `z`: it is `r` from the axis all along it, facing away from it. Its origin is on the line
+/// of contact, which is returned as the direction to it from the axis.
+fn touches_through(pl: &Plane, p: Vec3, c: Vec3, z: Vec3, r: f64) -> Vec3 {
+    let n = pl.normal();
+    assert!(n.dot(z).abs() < 1e-9 && ((pl.origin - c).dot(n) - r).abs() < 1e-6, "{pl:?} touches the cylinder");
+    assert!((p - pl.origin).dot(n).abs() < 1e-6, "{pl:?} holds {p:?}");
+    let out = pl.origin - c;
+    let out = out - z * out.dot(z);
+    assert!(out.dist(n * r) < 1e-6, "{pl:?} starts on the line of contact");
+    n
+}
+
+/// #36621, the issue's case: through (25, 0, 5) two planes touch a cylinder of radius 15 about Z,
+/// along the upright lines at x = 15² / 25 = 9, y = ±√(15² - 9²) = ±12. The one on the negative Y
+/// side is kept through a reversed normal, a save and a reopening, and through a point moved onto
+/// the cylinder (one plane) and into it (none), undone again. The choice and the normal are apart.
+#[test]
+fn a_tangent_plane_through_a_point_beside_a_cylinder_keeps_the_side_chosen() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 10}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [25, 0, 5]}, "name": "P"}));
+    let through = json!({"face": {"face": [0, 15, 5]}, "through": {"construct_point": "P"}});
+    let with = |more: Value| {
+        let mut p = through.clone();
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    run(&mut s, "construct.plane.tangent", with(json!({"name": "Left"})));
+    run(&mut s, "construct.plane.tangent", with(json!({"other_tangent": true, "name": "Right"})));
+    let at = |s: &Session, name: &str, touch: [f64; 3], out: f64| {
+        let pl = plane(s, name);
+        let (touch, up) = (Vec3::new(touch[0], touch[1], touch[2]), Vec3::Z);
+        assert!(pl.origin.dist(touch) < 1e-9, "{name} touches at {:?}, not {touch:?}", pl.origin);
+        let n = Vec3::new(touch.x, touch.y, 0.0) * (out / 15.0);
+        assert!(pl.normal().dist(n) < 1e-9 && pl.normal().dot(up).abs() < 1e-12, "{name} faces {:?}, not {n:?}", pl.normal());
+    };
+    at(&s, "Left", [9.0, 12.0, 5.0], 1.0);
+    at(&s, "Right", [9.0, -12.0, 5.0], 1.0);
+    for name in ["Left", "Right"] {
+        assert!(on_plane(&plane(&s, name), Vec3::new(25.0, 0.0, 5.0)), "{name}");
+    }
+
+    let edit = with(json!({"other_tangent": true, "reverse": true}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Right", "command": "construct.plane.tangent", "params": edit}));
+    at(&s, "Right", [9.0, -12.0, 5.0], -1.0);
+    let mut s = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    s.refresh();
+    at(&s, "Right", [9.0, -12.0, 5.0], -1.0);
+    at(&s, "Left", [9.0, 12.0, 5.0], 1.0);
+
+    let error = |s: &Session, name: &str| {
+        let id = s.doc.find_feature(name).unwrap().id;
+        s.model.results.iter().find(|r| r.feature == id).and_then(|r| r.error.clone())
+    };
+    let to = |x: f64| json!({"feature": "P", "set": {"def.point": {"type": "point", "p": [x, 0, 5]}}});
+    run(&mut s, "timeline.edit", to(15.0));
+    at(&s, "Right", [15.0, 0.0, 5.0], -1.0);
+    at(&s, "Left", [15.0, 0.0, 5.0], 1.0);
+    run(&mut s, "timeline.edit", to(14.0));
+    for name in ["Left", "Right"] {
+        let e = error(&s, name).unwrap_or_else(|| panic!("{name}: no plane through a point inside the cylinder touches it"));
+        assert!(e.contains("closer to the cylinder's axis than its surface"), "{name}: {e}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((error(&s, "Left"), error(&s, "Right")), (None, None));
+    at(&s, "Right", [9.0, -12.0, 5.0], -1.0);
+    at(&s, "Left", [9.0, 12.0, 5.0], 1.0);
+    // Turned back, the normal changes and the side does not.
+    let edit = with(json!({"other_tangent": true}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Right", "command": "construct.plane.tangent", "params": edit}));
+    at(&s, "Right", [9.0, -12.0, 5.0], 1.0);
+}
+
+/// The same on a cylinder that leans and lies off the origin, on a round hole's wall from a corner
+/// and from a sketch's point, and on a quarter round, where one of the two lines of contact lies
+/// past the end of the arc: the whole cylinder counts, as with a reference plane. The planes follow
+/// the picked point. Each plane is checked by what makes it one: it holds the point and lies the
+/// radius from the axis; the two are mirror images in the plane of the axis and the point.
+#[test]
+fn a_tangent_plane_through_a_point_takes_any_round_wall_and_follows_the_point() {
+    let mut s = crate::session();
+    let both = |s: &mut Session, name: &str, face: [f64; 3], through: Value| {
+        for (side, other) in [("a", false), ("b", true)] {
+            let p = json!({"face": {"face": face}, "through": through, "other_tangent": other, "name": format!("{name} {side}")});
+            run(s, "construct.plane.tangent", p);
+        }
+    };
+    let check = |s: &Session, name: &str, p: Vec3, c: Vec3, z: Vec3, r: f64| {
+        let [a, b] = ["a", "b"].map(|side| touches_through(&plane(s, &format!("{name} {side}")), p, c, z, r));
+        let out = (p - c) - z * (p - c).dot(z);
+        assert!((a - b).len() > 0.1 && (a - b).dot(out).abs() < 1e-6 && (a - b).dot(z).abs() < 1e-6, "{name}: {a:?} and {b:?}");
+        z.cross(out).dot(a) > 0.0
+    };
+
+    // Leaning by atan(3/4) from Z towards X, off the origin.
+    let z = Vec3::new(0.6, 0.0, 0.8);
+    let c = Vec3::new(100.0, 40.0, -20.0);
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 40, -20]}, "b": {"point": [106, 40, -12]}, "name": "Lean"}));
+    run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "Lean"}, "point": {"point": [100, 40, -20]}, "name": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "Base", "name": "Round"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Round", "distance": 10, "operation": "new", "body_name": "Post", "name": "Up"}));
+    // On the side facing Y, 5 along the axis (either way), from a point 25 out along Y.
+    let up = plane(&s, "Base").normal().dot(z).signum();
+    let mid = c + z * (5.0 * up);
+    let p = mid + Vec3::Y * 25.0;
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [p.x, p.y, p.z]}, "name": "Out"}));
+    both(&mut s, "Post", [mid.x, 55.0, mid.z], json!({"construct_point": "Out"}));
+    let side = check(&s, "Post", p, c, z, 15.0);
+    // Extruded the other way, the planes keep their sides.
+    run(&mut s, "timeline.edit", json!({"feature": "Up", "set": {"distance": "-10"}}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(check(&s, "Post", p, c, z, 15.0), side, "the planes changed sides with the extrude's direction");
+    // The point moved to the other side of the post takes the planes with it.
+    run(&mut s, "timeline.edit", json!({"feature": "Out", "set": {"def.point": {"type": "point", "p": [100, 10, -20]}}}));
+    check(&s, "Post", Vec3::new(100.0, 10.0, -20.0), c, z, 15.0);
+
+    // A hole of radius 14 at (40, 30) in a plate: from its corner (80, 0), 50 from the axis, then
+    // from the corner of the plate made 120 long; and from a sketch's point over it.
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "80", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": "long", "width": 60, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 14, "height": 20, "base": [40, 30, -5], "operation": "cut", "targets": ["Plate"]}));
+    both(&mut s, "Hole", [40.0, 44.0, 5.0], json!({"vertex": [80, 0, 10]}));
+    let c = Vec3::new(40.0, 30.0, 0.0);
+    let side = check(&s, "Hole", Vec3::new(80.0, 0.0, 10.0), c, Vec3::Z, 14.0);
+    // u = (0.8, -0.6), cosine 14/50: the touching points are c + 14 (0.28 u ± 0.96 (0.6, 0.8)).
+    let touch = ["Hole a", "Hole b"].map(|n| plane(&s, n).origin);
+    for want in [Vec3::new(51.2, 38.4, 10.0), Vec3::new(35.072, 16.896, 10.0)] {
+        assert!(touch.iter().any(|t| t.dist(want) < 1e-6), "{touch:?} has no {want:?}");
+    }
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "120"}));
+    assert_eq!(check(&s, "Hole", Vec3::new(120.0, 0.0, 10.0), c, Vec3::Z, 14.0), side);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    run(&mut s, "sketch.point", json!({"point": [40, -20], "id": "mark"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let marks = s.doc.find_feature("Marks").unwrap().id;
+    both(&mut s, "Mark", [40.0, 44.0, 5.0], json!({"sketch": marks, "point": "mark"}));
+    check(&s, "Mark", Vec3::new(40.0, -20.0, 0.0), c, Vec3::Z, 14.0);
+
+    // A quarter round of radius 5 about (35, 5), from x 35 to 40 and y 0 to 5: from (48, 5), 13 out,
+    // the planes touch at (35 + 25/13, 5 ± 60/13), and only the lower of the two is on the arc.
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 100], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 110]], "radius": 5}));
+    let on = 5.0 * 0.5_f64.sqrt();
+    both(&mut s, "Fillet", [35.0 + on, 5.0 - on, 110.0], json!({"point": [48, 5, 104]}));
+    check(&s, "Fillet", Vec3::new(48.0, 5.0, 104.0), Vec3::new(35.0, 5.0, 0.0), Vec3::Z, 5.0);
+    let mut ys = ["Fillet a", "Fillet b"].map(|n| plane(&s, n).origin.y);
+    ys.sort_by(f64::total_cmp);
+    assert!((ys[0] - (5.0 - 60.0 / 13.0)).abs() < 1e-6 && (ys[1] - (5.0 + 60.0 / 13.0)).abs() < 1e-6, "{ys:?}");
+}
+
+/// #36621: a tangent plane through a point is refused with the reason, adding nothing, on a face
+/// that is no cylinder, inside the cylinder, together with another way of placing it, and when the
+/// other plane is asked for without a point.
+#[test]
+fn a_tangent_plane_through_a_point_is_refused_with_the_reason() {
+    let mut s = part();
+    let before = (*s.doc).clone();
+    let (cyl, out) = (json!({"face": [65, 0, 5]}), json!({"point": [75, 0, 5]}));
+    for (p, why) in [
+        (json!({"face": {"face": [40, 15, 10]}, "through": out}), "pick a cylinder's side"),
+        (json!({"face": {"face": [5, 0, 60]}, "through": out}), "pick a cylinder's side"),
+        (json!({"face": {"face": [12, 60, 0]}, "through": out}), "pick a cylinder's side"),
+        (json!({"face": {"plane": "XY"}, "at": [0, 0, 0], "through": out}), "pick a cylinder's side"),
+        (json!({"face": cyl, "through": {"point": [62, 0, 5]}}), "closer to the cylinder's axis than its surface"),
+        (json!({"face": cyl, "through": {"point": [60, 0, 5]}}), "closer to the cylinder's axis than its surface"),
+        (json!({"face": cyl, "through": out, "point": {"point": [65, 0, 5]}}), "give one of them"),
+        (json!({"face": cyl, "through": out, "reference": {"plane": "XZ"}}), "give one of them"),
+        (json!({"face": cyl, "other_tangent": true}), "give `through`"),
+        (json!({"face": cyl, "through": out, "other_tangent": "yes"}), "true or false"),
+    ] {
+        let e = s.execute("construct.plane.tangent", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} should be refused"));
+        assert!(e.contains(why), "{p}: {e}");
+        assert_eq!(*s.doc, before, "{p}");
+    }
+}
+
 /// #30164: `reverse` is true or false; anything else is refused and leaves the design as it was.
 #[test]
 fn reverse_must_be_true_or_false() {

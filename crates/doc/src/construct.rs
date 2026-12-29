@@ -380,6 +380,9 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         }
         (Asked::Tangent, DatumRefusal::NoAxis { .. }) => "a sphere has no axis to turn the plane about: leave the angle out",
         (Asked::Tangent, DatumRefusal::PointOnAxis) => "the point is on the face's axis",
+        (Asked::Tangent, DatumRefusal::InsideCylinder) => {
+            "the point is closer to the cylinder's axis than its surface, so no plane through the point touches it: move the point onto the surface or further out"
+        }
         (Asked::LieAlong, DatumRefusal::NoDirection) => {
             "a straight path spans no plane for the plane to lie in: pick a curved edge or sketch curve, or a chain of edges"
         }
@@ -2283,6 +2286,21 @@ fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plan
     }))
 }
 
+/// The plane through the point `point_ref` that touches the cylinder the picked `face` is part of
+/// (#36621), facing away from its axis. There are two for a point beside the cylinder: the one that
+/// touches anticlockwise of the point about the axis, or with `other` the one clockwise of it. The
+/// whole cylinder counts, as it does for a plane lined up with a reference: a face that is only
+/// part of the way round, or ends before the point's height, still has both.
+fn tangent_through_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef, other: bool) -> Result<Plane> {
+    let Touched::Surface(FaceSurface::Cylinder { origin, axis, radius }) = touched_surface(ctx, face)? else {
+        return Err(bad("a tangent plane through a point touches a cylinder: pick a cylinder's side or a round hole's wall"));
+    };
+    let p = point(ctx, point_ref)?;
+    let [first, second] = kernel::datum::tangents_through_point((origin, axis.into()), radius, p).map_err(|e| worded(Asked::Tangent, e))?;
+    let (on, n) = if other { second } else { first };
+    Plane::from_normal(on, n).ok_or_else(|| bad("the plane has no direction"))
+}
+
 /// The point of face `face` of `b` nearest `at` and the face's unit normal there, both exact:
 /// the kernel's closest point on the face as it is trimmed ([`kernel::point_closest`]) and its
 /// normal at that point ([`kernel::Body::face_normal_at`]), out of the material or, on a
@@ -2548,8 +2566,9 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
         PlaneRef::Tangent { reference: Some(_), point: Some(_), .. } => {
             Err(bad("a point places the plane where it touches, and a reference turns it: give one or the other"))
         }
+        PlaneRef::Tangent { face, point: Some(p), through: true, other_tangent, .. } => tangent_through_point(ctx, face, p, *other_tangent),
         PlaneRef::Tangent { face, point: Some(at), .. } => tangent_at_point(ctx, face, at),
-        PlaneRef::Tangent { face, at, reference, angle, point: None } => {
+        PlaneRef::Tangent { face, at, reference, angle, point: None, .. } => {
             let s = match touched_surface(ctx, face)? {
                 Touched::Surface(s) => s,
                 // Any other curved face: where it is nearest the point, with its normal there.
@@ -2992,6 +3011,7 @@ mod words_tests {
             Some("a sphere has no axis to turn the plane about: leave the angle out")
         );
         assert_eq!(words(Asked::Tangent, &R::PointOnAxis).as_deref(), Some("the point is on the face's axis"));
+        assert!(words(Asked::Tangent, &R::InsideCylinder).is_some_and(|w| w.contains("no plane through the point touches it")));
         assert_eq!(words(Asked::TwoPlanes, &R::BehindApex), None);
     }
 }

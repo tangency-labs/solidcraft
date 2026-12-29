@@ -317,10 +317,12 @@ crate::dialog_descriptor::dialog_descriptors! {
             through_axis: bool = false => *through_axis,
         } => json!({"angle": angle, "direction_only": direction_only});
         // With a reference plane, the plane touches where the face turns towards it (#8822); with
-        // a point, where the point is, following it round a smooth side (#26900).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
-            FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
+        // a point, where the point is, following it round a smooth side (#26900), or through a
+        // point beside a cylinder, touching the cylinder on one side or the other (#36621).
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false), (SelInput::point("Through point"))],
+            FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, other_tangent, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
+            other_tangent: bool = false => *other_tangent,
         } => json!({"angle": angle});
         // Uniform and per-axis scaling keep independent drafts (#10782). The bodies
         // scale about the picked base point (a hole's or shaft's face: its round end's centre), else
@@ -2785,7 +2787,7 @@ impl Dialog {
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
-    /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
+    /// is on moves): it is not visited, nor are a Tangent Plane's At point and Through point. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let count = self.visible_input_count();
@@ -2793,7 +2795,7 @@ impl Dialog {
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
-                || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
+                || (index >= 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
@@ -6496,8 +6498,12 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             _ => None,
         };
     }
-    if matches!(d.kind, Kind::TangentPlane { .. }) && index == 2 {
-        return Some("point");
+    if matches!(d.kind, Kind::TangentPlane { .. }) {
+        return match index {
+            2 => Some("point"),
+            3 => Some("through"),
+            _ => None,
+        };
     }
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
@@ -13327,7 +13333,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("construct.plane.along_path", p)
         }
         Kind::AnglePlane { direction_only, .. } if one_line_angle_plane(s, d) => angle_plane_from_line(app, d, *direction_only)?,
-        Kind::TangentPlane { .. } => {
+        Kind::TangentPlane { other_tangent, .. } => {
             need(0, "a curved face")?;
             let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
             let mut p = match sels(d, 1).first() {
@@ -13336,10 +13342,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => json!({"face": face, "angle": null}),
             };
             // A reopened plane keeps its saved point until another is picked.
-            match (d.extra.get("point"), sels(d, 2).first()) {
-                (Some(saved), _) => p["point"] = saved.clone(),
-                (None, Some(at)) => p["point"] = construct_ref(app, at)?,
-                (None, None) => {}
+            for (key, input) in [("point", 2), ("through", 3)] {
+                match (d.extra.get(key), sels(d, input).first()) {
+                    (Some(saved), _) => p[key] = saved.clone(),
+                    (None, Some(at)) => p[key] = construct_ref(app, at)?,
+                    (None, None) => {}
+                }
+            }
+            if *other_tangent && p.get("through").is_some() {
+                p["other_tangent"] = json!(true);
             }
             ("construct.plane.tangent", p)
         }
@@ -17952,18 +17963,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             // The saved point, placed in the world as the command reads it, is what is sent until
             // another is picked; its pick shows it. What is selected fills none in.
-            if let Some(inp) = d.inputs.get_mut(2) {
+            for inp in d.inputs.iter_mut().skip(2) {
                 inp.items.clear();
             }
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
-            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), through, .. } } = &world
                 && let Ok(saved) = serde_json::to_value(point)
-                && let Some(inp) = d.inputs.get_mut(2)
+                && let (key, input) = if *through { ("through", 3) } else { ("point", 2) }
+                && let Some(inp) = d.inputs.get_mut(input)
             {
                 let _world = WorldRefill::start();
                 inp.items = vec![point_pick(s, point)];
-                d.extra.insert("point".into(), saved);
+                d.extra.insert(key.into(), saved);
             }
             d
         }

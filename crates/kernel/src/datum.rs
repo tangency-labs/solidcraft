@@ -256,6 +256,21 @@ pub fn facing_point(s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Resu
     }
 }
 
+/// Where the two planes through `p` that touch the cylinder of radius `radius` about `axis` touch
+/// it, each with the unit normal there, away from the axis: first the one anticlockwise of `p`
+/// about the axis's direction, then the other. For a point on the cylinder both are the same.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn tangents_through_point(axis: Line, radius: f64, p: Vec3) -> Result<[Line; 2]> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.tangents_through_point(axis, radius, p)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("tangents_through_point")),
+    }
+}
+
 /// The axis of a cylinder, cone or torus.
 ///
 /// # Errors

@@ -148,6 +148,12 @@ impl Datums for Solidcore {
         od::facing_point(&analytic(s), arr(at), arr(towards), angle).map(vec3).map_err(|e| err("facing_point", e))
     }
 
+    fn tangents_through_point(&self, axis: Line, radius: f64, p: Vec3) -> Result<[Line; 2], DatumRefused> {
+        od::tangents_through_point(&line(axis), radius, arr(p))
+            .map(|both| both.map(|(touch, normal)| (vec3(touch), vec3(normal))))
+            .map_err(|e| err("tangents_through_point", e))
+    }
+
     fn surface_axis(&self, s: FaceSurface) -> Result<Line, DatumRefused> {
         od::surface_axis(&analytic(s)).map(line_out).map_err(|e| err("surface_axis", e))
     }

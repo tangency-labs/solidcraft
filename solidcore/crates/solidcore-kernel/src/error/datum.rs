@@ -60,6 +60,9 @@ pub enum DatumFailure {
     /// A point lies behind a cone's apex, on the axis's far side from the cone: the cone has no
     /// surface at its height.
     BehindApex,
+    /// A point lies inside a cylinder, nearer its axis than its radius: no plane through the
+    /// point touches the cylinder.
+    InsideCylinder,
     /// The tolerance asks for a length narrower than the curve's certified length can be: the
     /// brackets of [`crate::curve::curve::Curve::length_bound`] are no narrower than `floor`
     /// (the pieces' rounding, summed, which halving does not narrow), and the point a fraction
@@ -122,6 +125,7 @@ impl DatumFailure {
             | Self::NotCoplanar
             | Self::ReferenceAlongAxis
             | Self::BehindApex
+            | Self::InsideCylinder
             | Self::ArcLengthNotSolved
             | Self::LengthBelowFloor { .. }
             | Self::NoDirection => ErrorKind::Degenerate,
@@ -155,6 +159,7 @@ impl core::fmt::Display for DatumFailure {
                 f.write_str("the reference direction is parallel to the axis")
             }
             Self::BehindApex => f.write_str("the point is behind the cone's apex"),
+            Self::InsideCylinder => f.write_str("the point is inside the cylinder"),
             Self::ArcLengthNotSolved => f.write_str("the arc-length solve did not converge"),
             Self::LengthBelowFloor { asked, floor } => write!(
                 f,
@@ -214,6 +219,7 @@ mod tests {
         for failure in [
             DatumFailure::ReferenceAlongAxis,
             DatumFailure::BehindApex,
+            DatumFailure::InsideCylinder,
             DatumFailure::ArcLengthNotSolved,
         ] {
             let e = SolidError::datum("geom::datum::test", failure);
