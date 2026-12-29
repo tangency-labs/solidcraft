@@ -51499,3 +51499,104 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
         }
     }
 }
+
+/// tangency-labs/solidcraft#43680: both feet of a rib between two slots, rounded one after the other. Rounding
+/// alone made a side edge of the plate's face lean back past the second foot's end once the first round had
+/// cut that face, so the second was refused: half a radius on, past the slot's end, its rail lies on the
+/// plate again. Volumes by hand, as in `a_foot_round_beside_a_slot_ends_on_the_slots_near_side`.
+#[test]
+fn both_feet_beside_slots_are_rounded_one_after_the_other() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let bar = |y: f64, depth: f64, [x0, x1]: [f64; 2], [z0, z1]: [f64; 2]| {
+        let at = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]].map(|[x, z]| [x, y, z]);
+        let profile: Vec<Curve> = at
+            .iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, -1.0, 0.0],
+            depth,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    // each side's wall, slot width and slot end above the rib's top; the rib's width, lower end and
+    // height; the radius; whether the slot on the left is cut first
+    let parts = [
+        (
+            [[2.073, 5.883, 1.0], [1.729, 5.862, 0.5]],
+            [3.302, 2.815, 3.693],
+            3.851,
+            false,
+        ),
+        (
+            [[2.901, 3.875, 1.0], [2.841, 5.082, 0.02]],
+            [2.446, 2.004, 3.103],
+            4.015,
+            true,
+        ),
+        (
+            [[2.823, 1.513, 0.05], [1.333, 1.839, 0.005]],
+            [2.537, 1.804, 4.085],
+            1.892,
+            false,
+        ),
+        (
+            [[2.268, 4.33, 0.5], [2.627, 2.925, 0.05]],
+            [4.948, 1.753, 2.513],
+            3.493,
+            true,
+        ),
+        (
+            [[3.34, 3.316, 0.05], [1.59, 1.964, 0.02]],
+            [3.881, 1.906, 3.092],
+            2.516,
+            false,
+        ),
+    ];
+    for (sides, [wide, low, high], r, left_first) in parts {
+        let mut slots = [(sides[0], true), (sides[1], false)];
+        if left_first {
+            slots.reverse();
+        }
+        let mut body = bar(0.0, 20.0, [-25.0, 25.0], [0.0, low + high + 8.0]);
+        for ([wall, slot, above], right) in slots {
+            let x = if right {
+                [wall, wall + slot]
+            } else {
+                [-wide - wall - slot, -wide - wall]
+            };
+            let cut = bar(3.0, 9.0, x, [-1.0, low + high + above]);
+            body = boolean(body, cut, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let rib = bar(9.0, 9.5, [-wide, 0.0], [low, low + high]);
+        let body = boolean(body, rib, BooleanOp::Union).unwrap().unwrap();
+        let feet = [(0.0, sides[0][0]), (-wide, sides[1][0])];
+        for order in [[0, 1], [1, 0]] {
+            let b = body.copy().unwrap();
+            for foot in order {
+                let (x, wall) = feet[foot];
+                let past = (r - wall).max(0.0);
+                let up = (r * r - past * past).sqrt();
+                let disc = 0.5 * (r * r * (PI / 2.0 - det::asin(past / r)) - past * up);
+                let want = high * (wall.min(r) * up - disc);
+                let case = format!("wall {wall}, radius {r}, foot {x}, order {order:?}");
+                let before = volume(&b);
+                let edge = edge_at(&b, [x, 0.0, low + 0.5 * high]);
+                blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+                let added = volume(&b) - before;
+                assert!(
+                    (added - want).abs() < 1e-6 * want,
+                    "{case}: {added}, want {want}"
+                );
+            }
+        }
+    }
+}
