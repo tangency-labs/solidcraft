@@ -28,6 +28,52 @@ fn second_frame() -> (Session, u64, u64, u64) {
     (s, component, first, second)
 }
 
+/// Parallel to an origin axis runs along it, and Perpendicular to it runs square to it, for the
+/// design's axes also in a component turned by 90°, whichever of the two is picked first (#39709).
+#[test]
+fn a_3d_line_is_parallel_or_square_to_an_origin_axis() {
+    for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+        for axis_first in [false, true] {
+            for cmd in ["sketch.constraint.parallel", "sketch.constraint.perpendicular"] {
+                let (mut s, ..) = second_frame();
+                let sketch = s.active_sketch.unwrap();
+                let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[21,37,52]]}))["curves"][0].as_str().unwrap().to_string();
+                let (a, b) = (json!(line), json!({"axis": axis}));
+                let (a, b) = if axis_first { (b, a) } else { (a, b) };
+                run(&mut s, cmd, json!({"a": a, "b": b}));
+                let world = s.world_state().unwrap();
+                let sk = &world.sketch(sketch).unwrap().sketch;
+                let fit = &sk.wires[sk.wire_index(&line).unwrap()].fit;
+                let d = fit[1] - fit[0];
+                let along = [d.x, d.y, d.z][i].abs() / d.dist(Vec3::ZERO);
+                let expected = if cmd == "sketch.constraint.parallel" { 1.0 } else { 0.0 };
+                assert!((along - expected).abs() < 1e-7, "{cmd} {axis}: {d:?}");
+            }
+        }
+    }
+}
+
+/// In a component turned by 30° about Z, only the Z axis lies along one of the component's own:
+/// X is refused with the reason, and the line stays as it was (#39709).
+#[test]
+fn an_origin_axis_askew_to_the_component_is_refused_with_the_reason() {
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name":"Askew"}));
+    let (component, occurrence) = (c["component"].as_u64().unwrap(), c["occurrence"].as_u64().unwrap());
+    // The first part of a design is grounded when it is made.
+    run(&mut s, "occurrence.ground", json!({"occurrence":occurrence,"grounded":false}));
+    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"axis":[0,0,1],"angle":"30 deg","translate":[5,6,7]}));
+    run(&mut s, "component.activate", json!({"component":component,"occurrence":occurrence,"path":[occurrence]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Askew path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[21,37,52]]}))["curves"][0].as_str().unwrap().to_string();
+    let before = s.doc.to_json();
+    let said = s.execute("sketch.constraint.parallel", &json!({"a": line, "b": {"axis": "X"}})).unwrap_err().to_string();
+    assert!(said.contains("none of its own axes"), "{said}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.constraint.parallel", json!({"a": line, "b": {"axis": "Z"}}));
+}
+
 #[test]
 fn wire_frame_second_occurrence_world_inputs_move_and_reopen() {
     let (mut s, component, first, second) = second_frame();
@@ -822,6 +868,39 @@ fn coincident_3d_joins_points_puts_a_point_on_a_line_and_keeps_planar_geometry_a
     // Unfix releases every point of the line.
     let r = run(&mut s, "sketch.constraint.fix", json!({"entity": a, "fixed": false}));
     assert_eq!(r["result"]["changed"], 2, "{r}");
+}
+
+/// #40956: a drawn 3D curve's point named as the selection names it, `<sketch id>:<curve>:<n>`, is
+/// that point to Coincident, Midpoint, Fix and the dimension; a point of another sketch is not.
+#[test]
+fn constraints_take_a_selected_3d_point_by_the_selections_name() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create3d", json!({}))["sketch"].as_u64().unwrap();
+    let line = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let a = line(&mut s, json!([[0, 0, 0], [20, 0, 10]]));
+    let b = line(&mut s, json!([[40, 10, 5], [60, 20, 0]]));
+    let c = line(&mut s, json!([[0, 50, 5], [10, 60, 0]]));
+    let point = run(&mut s, "sketch.point", json!({"point": [5, 30]}))["point"].as_str().unwrap().to_string();
+    let named = |curve: &str, n: usize| format!("{sketch}:{curve}:{n}");
+
+    s.selection = vec![crate::Sel::SketchPoint { id: named(&a, 0) }, crate::Sel::SketchPoint { id: point.clone() }];
+    let operands = crate::sketch_selection::coincident_operands(&s.selection).unwrap();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": point}));
+    run(&mut s, "sketch.constraint.coincident", operands);
+    near(fit(&s, &a, 0), Vec3::new(5.0, 30.0, 0.0));
+
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [named(&b, 0), named(&b, 1)]}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": named(&a, 1), "b": b}));
+    near(fit(&s, &a, 1), Vec3::new(50.0, 15.0, 2.5));
+
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [named(&c, 0), named(&c, 1)], "value": 30}));
+    assert_eq!(d["type"], "distance", "{d}");
+    assert!((fit(&s, &c, 0).dist(fit(&s, &c, 1)) - 30.0).abs() < 1e-6);
+
+    for id in [format!("{}:{a}:0", sketch + 1), named(&a, 9)] {
+        let refused = s.execute("sketch.constraint.coincident", &json!({"a": id, "b": format!("{c}.start")}));
+        assert!(refused.is_err(), "{id} was taken for a point of this sketch");
+    }
 }
 
 #[test]
