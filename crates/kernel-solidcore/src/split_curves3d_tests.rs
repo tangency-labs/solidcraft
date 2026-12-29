@@ -523,6 +523,22 @@ fn a_cut_swept_through_by_design_does_not_stray() {
     assert_eq!(curves3d_strays(&b, &[face], &tool, &split).unwrap(), []);
 }
 
+/// Stopped work while the bodies are made ready to be looked at is a stop, not "no strays".
+#[test]
+fn a_stop_before_the_look_for_strays_is_passed_on() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 20.0, 60.0).unwrap();
+    let face = b.face_within(Vec3::new(-20.0, 0.0, 5.0), 1e-6).unwrap().unwrap();
+    let tool = curves3d_tool(&b, &[face], vec![ellipse_on_the_back(100f64.to_radians(), 72)], None).unwrap();
+    let split = split_faces(&b, &[face], &tool).unwrap();
+    assert_eq!(curves3d_strays(&b, &[face], &tool, &split).unwrap().len(), 1);
+    b.release_kernel_form();
+    split.release_kernel_form();
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let got = solidcore_ops::cancel::within(&token, || curves3d_strays(&b, &[face], &tool, &split));
+    assert!(matches!(got, Err(KernelError::Stopped(_))), "{got:?}");
+}
+
 /// A 184° flat arc is run on right round the wall and halves it, as a 120° one does: that the wall
 /// turns away at its last 2° changes nothing, so it is not named.
 #[test]

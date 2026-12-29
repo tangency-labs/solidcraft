@@ -3088,6 +3088,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *face_as_drawn = false;
     }
+    // An old split's cut that leaves its curve stays or goes as `timeline.redefine` has it.
+    super::features::keep_cut_off_its_curve(&f.kind, &mut nf.kind);
     // A tapped hole's half-turn flank faces stay through an edit, and so does an older one's drill
     // before its wall is set to the thread's size.
     if let (

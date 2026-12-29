@@ -133,6 +133,10 @@ impl Body {
                 }
             }
         }
+        // The last look runs outside the kernel, which polls the token.
+        if crate::cancel::is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         out.sort_by_key(|s| s.curve);
         Ok(out)
     }

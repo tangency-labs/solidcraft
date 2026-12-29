@@ -294,7 +294,13 @@ fn span_on_faces(body: &Body, faces: &[usize], w: &SweptCurve) -> Result<Option<
 pub fn curves3d_strays(body: &Body, faces: &[usize], tool: &SplitTool, split: &Body) -> Result<Vec<CutStray>> {
     use solidcore_ops::curve_sweep::{Cut, SplitCurve};
     let SplitTool::Curves3d { wires } = tool else { return Ok(Vec::new()) };
-    let (Some(history), Some(before), Some(after)) = (split.history(), body.ops_body(), split.ops_body()) else { return Ok(Vec::new()) };
+    let what = "cut along a 3D curve";
+    // A body solidcore does not take has nothing to look at; stopped work is passed on.
+    let form = |b: &Body| match b.ops_body_result(what, || KernelError::Invalid(format!("{what}: a mesh body has no exact edges"))) {
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        form => Ok(form.ok()),
+    };
+    let (Some(history), Some(before), Some(after)) = (split.history(), form(body)?, form(split)?) else { return Ok(Vec::new()) };
     let curve = |w: &SweptCurve| -> Result<SplitCurve> {
         let segs = path_segs(w)?;
         let length: f64 = segs.iter().filter_map(PathSeg::length).sum();
@@ -314,7 +320,7 @@ pub fn curves3d_strays(body: &Body, faces: &[usize], tool: &SplitTool, split: &B
         })
         .collect();
     let found = before.0.stray_cuts(&before.1, faces, &curves, (&after.0, &after.1), &cuts);
-    let found = found.map_err(|e| crate::body::ops_failure("cut along a 3D curve", e))?;
+    let found = found.map_err(|e| crate::body::ops_failure(what, e))?;
     Ok(found.into_iter().map(|s| CutStray { wire: s.curve, closed: s.closed, turned: s.turned, at: v3(s.at) }).collect())
 }
 

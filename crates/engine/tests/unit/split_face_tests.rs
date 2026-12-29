@@ -1433,6 +1433,17 @@ fn an_old_split_by_planar_curves_does_not_take_a_wide_loop() {
         run(&mut s, "solid.split_face", json!({"faces": [on_wall(180.0)], "body": "B", "sketch": "First"}));
         let mut s = mark(&s);
         assert_eq!(marked(&s), !planar);
+        // Replayed from a script, whose steps are read one by one, it is as it is opened.
+        let mut script = run(&mut s, "timeline.export_script", json!({}))["script"].clone();
+        for step in script["commands"].as_array_mut().unwrap().iter_mut().filter(|step| step["params"]["feature"]["type"] == "split_face") {
+            step["params"]["feature"]["cuts_off_curve"] = Value::Bool(true);
+        }
+        let mut replayed = crate::session();
+        for step in script["commands"].as_array().unwrap() {
+            let params = solidcraft_engine::script_step_params(&script, step).unwrap();
+            run(&mut replayed, step["command"].as_str().unwrap(), params);
+        }
+        assert_eq!(marked(&replayed), !planar);
         let id = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
         let params = json!({"faces": [on_wall(180.0)], "body": "B", "sketch": "Wide"});
         let r = s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.split_face", "params": params}));
@@ -1479,6 +1490,54 @@ fn a_loop_too_far_round_saved_by_a_release_keeps_its_pieces() {
         while !kept(&mut s) && s.execute("edit.undo", &json!({})).is_ok() {}
         assert!(kept(&mut s) && warned(&s), "{version}: undone to the saved split");
     }
+}
+
+/// The saved split changed field by field (`timeline.edit`) goes by the same rule: it keeps its
+/// pieces while it keeps its sketch and has no direction. Another sketch, or a direction given and
+/// taken away again, makes it a new split, which is refused, also when the edit asks for the mark.
+#[test]
+fn a_loop_too_far_round_edited_field_by_field_is_an_old_split_only_by_its_own_sketch() {
+    let split = |s: &Session| s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().clone();
+    let marked = |s: &Session| matches!(split(s).kind, solidcraft_doc::FeatureKind::SplitFace { cuts_off_curve: true, .. });
+    let open = || {
+        let mut s = crate::session();
+        let file = "src/tests/fixtures/split-face-loop-past-a-quarter-turn-0.76.0.sc";
+        run(&mut s, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)}));
+        assert!(marked(&s));
+        s
+    };
+    let edit = |s: &mut Session, set: Value| s.execute("timeline.edit", &json!({"feature": split(s).id, "set": set}));
+    let refused = |s: &Session, r: &solidcraft_engine::Result<Value>| {
+        let said = match r {
+            Err(e) => e.to_string(),
+            Ok(_) => s.model.result(split(s).id).unwrap().error.clone().unwrap_or_default(),
+        };
+        said.contains("too far round the faces")
+    };
+
+    let mut s = open();
+    let saved = wall_pieces(&mut s);
+    edit(&mut s, json!({"faces": [[-20, 0, 29]]})).unwrap();
+    assert!(marked(&s) && wall_pieces(&mut s) == saved, "{:?} {saved:?}", wall_pieces(&mut s));
+    edit(&mut s, json!({"direction": [1, 0, 0]})).unwrap();
+    assert!(!marked(&s));
+    for set in [json!({"direction": null}), json!({"direction": null, "cuts_off_curve": true})] {
+        let r = edit(&mut s, set);
+        assert!(refused(&s, &r) && !marked(&s), "{r:?}");
+    }
+
+    // The same loop in a sketch of its own before the split.
+    let s = open();
+    let first = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().clone();
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut second = serde_json::to_value(&first).unwrap();
+    (second["id"], second["name"]) = (json!(900), json!("W2"));
+    doc["features"].as_array_mut().unwrap().insert(0, second);
+    doc["next_id"] = json!(901);
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert!(marked(&s));
+    let r = edit(&mut s, json!({"sketch": 900}));
+    assert!(refused(&s, &r), "{r:?}");
 }
 
 /// The same saved split, exported as a script and replayed: each step is read as a design with that

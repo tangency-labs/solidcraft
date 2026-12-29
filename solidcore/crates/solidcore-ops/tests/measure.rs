@@ -3403,3 +3403,18 @@ fn farthest_from_point_finds_a_corner_inside_an_edge() {
         ],
     );
 }
+
+/// A cancelled look at a split's cuts is `Cancelled`, also where no kernel call after the cancel
+/// could say so: with no cut and no curve left to read there is none.
+#[test]
+fn stray_cuts_under_a_cancelled_token_are_cancelled() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.own_order();
+    let look = || b.stray_cuts(&order, &[0], &[], (&b, &order), &[]);
+    assert_eq!(look().unwrap(), []);
+    let token = CancelToken::new();
+    token.cancel();
+    let got = cancel::within(&token, look);
+    assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
+}

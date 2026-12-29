@@ -9561,6 +9561,18 @@ impl Default for Document {
     }
 }
 
+/// Whether `f` is a sketch whose planar curves split a face, not its 3D curves.
+fn splits_by_planar_curves(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.splits_with_wires())
+}
+
+/// `cuts_off_curve` off for a split by the planar curves of its sketch, as `planar` tells of an id.
+fn clear_planar_cut_off_curve(kind: &mut FeatureKind, planar: impl Fn(u64) -> bool) {
+    if let FeatureKind::SplitFace { sketch: Some(sketch), wires, cuts_off_curve, .. } = kind {
+        *cuts_off_curve &= !(wires.is_empty() && planar(sketch.0));
+    }
+}
+
 impl Document {
     /// Move the saved view into the session, where the sketch eyes and paths travel together.
     pub fn take_visibility(&mut self) -> Visibility {
@@ -11158,21 +11170,15 @@ impl Document {
         }
         Ok(d)
     }
+
     /// `cuts_off_curve` off for the splits by a sketch's planar curves: the format step sets it by the
     /// split alone, and sees no sketch. Kept, it would let the split take a 3D curve later that a
     /// new split refuses. A split whose sketch isn't here keeps it: a step of an exported script is
-    /// read as a design with that one feature.
+    /// read as a design with that one feature, and [`Document::insert_feature`] looks again.
     fn clear_planar_cuts_off_curve(&mut self) {
-        let planar: std::collections::HashSet<u64> = self
-            .features
-            .iter()
-            .filter(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.splits_with_wires()))
-            .map(|f| f.id)
-            .collect();
+        let planar: std::collections::HashSet<u64> = self.features.iter().filter(|f| splits_by_planar_curves(f)).map(|f| f.id).collect();
         for f in &mut self.features {
-            if let FeatureKind::SplitFace { sketch: Some(sketch), wires, cuts_off_curve, .. } = &mut f.kind {
-                *cuts_off_curve &= !(wires.is_empty() && planar.contains(&sketch.0));
-            }
+            clear_planar_cut_off_curve(&mut f.kind, |sketch| planar.contains(&sketch));
         }
     }
 
@@ -11608,6 +11614,8 @@ impl Document {
                 return Err(DocError::Invalid(format!("parameter `{}`: {why}", p.name)));
             }
         }
+        // A script's step was read without the sketch it names, which this design has.
+        clear_planar_cut_off_curve(&mut f.kind, |sketch| self.feature(sketch).is_some_and(splits_by_planar_curves));
         let id = f.id;
         self.next_id = self.next_id.max(id.saturating_add(1));
         self.params.extend(params.into_iter().map(|p| Param { model: true, ..p }));
