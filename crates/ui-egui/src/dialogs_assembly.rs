@@ -1157,6 +1157,55 @@ pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
 }
 
+/// What [`see_through_first`] found last, for the pick, the design and the evaluated model it was
+/// found for. Both are held, so a later allocation can't reuse their addresses.
+#[derive(Clone)]
+pub(crate) struct SeeThrough {
+    doc: std::sync::Arc<solidcraft_engine::doc::Document>,
+    state: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    pick: Sel,
+    names: std::sync::Arc<[String]>,
+}
+
+pub(crate) type SeeThroughCache = std::sync::Mutex<Option<SeeThrough>>;
+
+/// The bodies of a joint's first part while its second is still to be picked, when the window's
+/// See Through the First Part is on (#5650): the view draws them see-through and clicks pass
+/// through them. `None` otherwise, also once the first side's own row is picked into again.
+pub(crate) fn see_through_first(app: &SolveApp) -> Option<std::sync::Arc<[String]>> {
+    if !app.preferences.joint_see_through_first {
+        return None;
+    }
+    let d = app.dialog.as_ref()?;
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return None };
+    let second = f.side_start(1)..f.alignment_base();
+    if f.as_built || !second.contains(&d.active) || !d.inputs.get(d.active)?.items.is_empty() {
+        return None;
+    }
+    let pick = d.inputs.get(..second.start)?.iter().find_map(|input| input.items.first())?;
+    let s = &app.session;
+    let state = s.model.state();
+    let cache = &app.viewport.joint_see_through;
+    let same = |c: &SeeThrough| std::sync::Arc::ptr_eq(&c.doc, &s.doc) && std::sync::Arc::ptr_eq(&c.state, &state) && c.pick == *pick;
+    if let Some(names) = cache.lock().ok().and_then(|c| c.as_ref().filter(|c| same(c)).map(|c| c.names.clone())) {
+        return Some(names);
+    }
+    let path = match body_of(pick) {
+        Some(body) => placement_of_body(s, body).unwrap_or_default(),
+        None => {
+            let id = side_occurrence(s, pick)?;
+            let parent = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.parent)?;
+            s.doc.first_path(parent).into_iter().chain([id]).collect()
+        }
+    };
+    // A body in no component is a part of its own.
+    let names = if path.is_empty() { [body_of(pick)?.to_string()].into() } else { s.occurrence_bodies_shared(&path, true).ok()? };
+    if let Ok(mut c) = cache.lock() {
+        *c = Some(SeeThrough { doc: s.doc.clone(), state, pick: pick.clone(), names: names.clone() });
+    }
+    Some(names)
+}
+
 /// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
 /// under the pointer, or beside the parts to show everything again (#40808). False when no such
 /// window is open, or when a right-click confirms the dialog's input instead (Preferences).
@@ -2333,6 +2382,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 }
                 options.extend([
                     Field::toggle("hover", "dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
+                    Field::toggle("see_through_first", "joint.see_through_first", &mut app.preferences.joint_see_through_first)
+                        .with_help(tr!("joint.see_through_first_hint")),
                     Field::toggle("between_first", "joint.side_1_between_faces", b0),
                     Field::toggle("between_second", "joint.side_2_between_faces", b1),
                 ]);

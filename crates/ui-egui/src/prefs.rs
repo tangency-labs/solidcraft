@@ -8770,6 +8770,7 @@ mod tests {
             ("placement_handles", json!(true), PAGE_TOOLS),
             ("joint_rotation_coarse", json!(12.0), PAGE_TOOLS),
             ("joint_rotation_fine", json!(0.2), PAGE_TOOLS),
+            ("joint_see_through_first", json!(true), PAGE_TOOLS),
             ("drive_joints_ghost", json!(false), PAGE_TOOLS),
             ("measure_axis_distances", json!(false), PAGE_TOOLS),
             ("network_locations", json!(true), PAGE_GENERAL),

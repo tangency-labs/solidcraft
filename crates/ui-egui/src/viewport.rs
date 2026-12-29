@@ -292,6 +292,8 @@ pub struct ViewportState {
     origin_hidden_evals: std::sync::atomic::AtomicUsize,
     /// Membership of the active assembly placement, shared by model and feedback rendering.
     active_bodies: std::sync::Mutex<Option<ActiveBodies>>,
+    /// The bodies the Joint window shows see-through ([`crate::dialogs_assembly::see_through_first`]).
+    pub(crate) joint_see_through: crate::dialogs_assembly::SeeThroughCache,
     /// World names of bodies a working sketch sits on, so each body asks once per change of the
     /// design or of what is shown ([`work_sketch_host`]).
     sketch_hosts: std::sync::Mutex<Option<SketchHosts>>,
@@ -1621,6 +1623,7 @@ fn view_keys(
     app.preview.rolled_back.hash(&mut h);
     frame_ghosting(app).hash(&mut h);
     crate::occurrence_drag::ghosted(app).hash(&mut h);
+    crate::dialogs_assembly::see_through_first(app).hash(&mut h);
     app.preferences.process_textures.hash(&mut h);
     app.preferences.section_hatch.hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
@@ -2194,6 +2197,13 @@ pub(crate) fn bead_passes_click(app: &SolveApp, body: &solidcraft_engine::doc::M
 /// still picked as before.
 pub(crate) fn assemble_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
     crate::occurrence_drag::ghosted(app).is_some_and(|names| names.binary_search(&body.name).is_ok())
+}
+
+/// A body of a joint's first part while the second is picked, with the Joint window's See Through
+/// the First Part on (#5650): drawn see-through as Ghost Frame Members draws a member, and passed
+/// over by picks, so what is behind it shows and can be clicked.
+pub(crate) fn joint_ghosted(app: &SolveApp, body: &str) -> bool {
+    crate::dialogs_assembly::see_through_first(app).is_some_and(|names| names.iter().any(|name| name == body))
 }
 
 /// How the view can show what an Isolate hid, with each choice's id and label (#8120).
@@ -3215,7 +3225,7 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
     if body_faded(app, b, active_bodies) || app.session.body_disabled(&b.name) {
         return vec![crate::gpu::TriClass::Faded; b.body.face_count()];
     }
-    if frame_ghosted(app, b) || assemble_ghosted(app, b) {
+    if frame_ghosted(app, b) || assemble_ghosted(app, b) || joint_ghosted(app, &b.name) {
         return vec![crate::gpu::TriClass::Glass; b.body.face_count()];
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
@@ -5199,7 +5209,7 @@ fn body_scene(
             }
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
-        let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b));
+        let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b) || joint_ghosted(app, &b.name));
         let base = if ghosted { tk.body } else { resolved.component.or(resolved.body).unwrap_or(tk.body) };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
@@ -8030,7 +8040,7 @@ fn surface_under_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, options: &Pick
     let (mut enabled, mut disabled): (Option<(f64, Vec3)>, Option<(f64, Vec3)>) = (None, None);
     for i in candidates {
         let Some(b) = st.bodies.get(i) else { continue };
-        if !crate::viewport::body_shown(app, &b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
+        if !crate::viewport::body_shown(app, &b.name) || frame_ghosted(app, b) || wire_ghost(app, b) || joint_ghosted(app, &b.name) {
             continue;
         }
         let end_faces = match &ends {
@@ -8379,7 +8389,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let sketches = if through { st.sketches.iter().map(|s| s.feature).collect() } else { visible_sketches(app) };
     // A body no face, edge or vertex of is picked: one not shown, unless the pick sees through,
     // and what the open Weld panel draws that is no part ([`weld_ghost`]), whichever the pick.
-    let passed_over = |name: &str| if through { weld_ghost(app, name) } else { !body_shown(app, name) };
+    // A joint's first part shown see-through is passed over too ([`joint_ghosted`]).
+    let seen_through = crate::dialogs_assembly::see_through_first(app);
+    let passed_over = |name: &str| {
+        seen_through.as_ref().is_some_and(|names| names.iter().any(|n| n == name))
+            || if through { weld_ghost(app, name) } else { !body_shown(app, name) }
+    };
     let mut hits = Vec::new();
     let (o, d) = proj.ray(pos);
     // MID is an idle sketch selection target. Tools and dialogs keep their existing picks.
@@ -9248,6 +9263,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     || s.body_disabled(&b.name)
                     || frame_ghosted(app, b)
                     || wire_ghost(app, b)
+                    || joint_ghosted(app, &b.name)
                     || bead_passes_click(app, b)
                 {
                     continue;
@@ -16910,7 +16926,12 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             let replaced = app.preview.effective_replaced();
             let mut nearest: Option<(f64, f64, Cover)> = None;
             for (i, b) in st.bodies.iter().enumerate() {
-                if !body_shown(app, &b.name) || replaced.contains(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) {
+                if !body_shown(app, &b.name)
+                    || replaced.contains(&b.name)
+                    || frame_ghosted(app, b)
+                    || wire_ghost(app, b)
+                    || joint_ghosted(app, &b.name)
+                {
                     continue;
                 }
                 let bb = bounds.get(i).map(|(_, bb)| *bb);

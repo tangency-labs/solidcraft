@@ -61,6 +61,10 @@ macro_rules! tools_preferences {
             joint_rotation_coarse: f64 = 10.0, PAGE_TOOLS;
             /// Degrees per step after pulling the cursor outside the precision guide.
             joint_rotation_fine: f64 = 0.1, PAGE_TOOLS;
+            /// Joint: once the first part is picked it is drawn see-through, and clicks pass through it,
+            /// until the second is picked (#5650). Off by default: it stays as it is. Switched in the
+            /// window's Options section, never in Preferences; remembered between uses.
+            joint_see_through_first: bool = false, PAGE_TOOLS;
             /// Show world X/Y/Z component dimensions beside the total distance in Measure.
             measure_axis_distances: bool = true, PAGE_TOOLS;
             /// While Move's triad drags a component drawn as a layer of its own, what is under the pointer

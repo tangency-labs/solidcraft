@@ -1357,6 +1357,13 @@ the adjacent rim face), `cylinder` (`name`), `construction` (`feature` id), `ske
 Omit a field to leave that side unchanged; pass `null` to clear it. Supplying `occurrence`
 also checks the exact picked instance of a shared definition.
 
+### Seeing through the first part
+
+A part inside or behind another is hard to pick once the one in front is picked. **Options > See
+through the first part** in the **Joint** panel makes the first part see-through as soon as it is
+picked, and clicks reach what is behind it, until the second is picked. It is off at first, and
+the panel remembers it. Click into the first row to pick on the first part again.
+
 ### Alignment preview in the Joint dialog
 
 In the right-hand **Joint** or **Edit Joint** panel, **Options > Preview alignment on hover**
