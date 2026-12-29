@@ -2204,8 +2204,9 @@ impl<'n> RibbonPanels<'n> {
         let all = if tab == "MODEL" { crate::plugin_menu::ribbon_buttons(app) } else { Vec::new() };
         // Declared plugin group buttons remain as upstream; only individual commands
         // use the personal unpinned list.
-        let buttons: Vec<_> =
-            all.iter().filter(|b| !b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || app.toolbar_custom.plugin_pinned(&b.id)).cloned().collect();
+        let mut buttons = all.clone();
+        app.toolbar_custom.order_plugin_buttons(&mut buttons);
+        buttons.retain(|b| !b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || app.toolbar_custom.plugin_pinned(&b.id));
         let plugins = (!all.is_empty()).then(|| PluginGroup {
             label: tr!(app, "ui.plugins").to_string(),
             tip: format!("{} ({})", tr!(app, "ui.plugins"), all.len()),
@@ -2255,6 +2256,7 @@ impl<'n> RibbonPanels<'n> {
                     open: p.open,
                     running: self.running.as_deref(),
                     more: Vec::new(),
+                    moves: ribbon::Moves::Free,
                 })
                 .chain(self.plugins.iter().map(|g| {
                     let button = |(b, size): (&'a crate::plugin_menu::RibbonButton, &ButtonSize)| ribbon::Button {
@@ -2299,6 +2301,7 @@ impl<'n> RibbonPanels<'n> {
                                 item
                             })
                             .collect(),
+                        moves: ribbon::Moves::Within,
                     }
                 }))
                 .collect(),
@@ -2710,8 +2713,10 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                     });
                 }
                 ribbon::Action::Drop { id, group, before } => {
-                    // Plugin buttons stay in their own group; they are not pinned commands.
-                    if id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || id.starts_with(crate::plugin_menu::RIBBON_GROUP_PREFIX) {
+                    // Plugin buttons only change places in their own group; they are not pinned
+                    // commands.
+                    if Some(group) == plugin_group {
+                        crate::toolbar_custom::reorder_plugin(app, &id, before.as_deref());
                         continue;
                     }
                     if let Some(p) = panels.panel_index(group).and_then(|i| panels.panels.get(i)) {
@@ -2826,7 +2831,12 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
 
         // Dragging a command: its icon follows the pointer; a toolbar button dragged off the
         // toolbar (or into the open drop-down) shows it will be removed.
-        let icon_of = |id: &str| solidcraft_engine::find_command(id).map(|c| c.info(&app.session).icon.to_string());
+        // A plugin's button can't be dragged off, so its icon shows over the toolbar only.
+        let over_ribbon = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| r.contains(p));
+        let icon_of = |id: &str| match panels.plugins.as_ref().and_then(|g| g.buttons.iter().find(|b| b.id == id)) {
+            Some(button) => over_ribbon.then(|| button.icon.clone()),
+            None => solidcraft_engine::find_command(id).map(|c| c.info(&app.session).icon.to_string()),
+        };
         if let Some(id) = ribbon::drag_end(ui, r, popup_rect, drop.is_some(), &icon_of, &RIBBON_HANDLES) {
             crate::toolbar_custom::remove(app, &tab, &id);
         }

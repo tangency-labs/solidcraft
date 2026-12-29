@@ -42,6 +42,9 @@ pub struct ToolbarCustom {
     /// Plugin commands the user removed from the Model ribbon (all start pinned).
     /// Stable plugin/entry IDs survive disabling or updating a plugin.
     pub plugin_unpinned: BTreeSet<String>,
+    /// The Model ribbon's plugin buttons in the order the person dragged them into (only once
+    /// dragged). It keeps the buttons of plugins that are off or gone.
+    pub plugin_order: Vec<String>,
     /// One saved list for every movable application-bar control.
     pub app_bar: ui_kit::app_bar_items::Layout,
     /// Ribbon tab id â†’ the name the person gave the tab, shown in every language instead of its
@@ -113,6 +116,28 @@ fn tab_order(v: &Value) -> Vec<String> {
     order
 }
 
+/// The most plugin buttons the saved order names.
+const MAX_PLUGIN_ORDER: usize = 2000;
+
+/// The person's order of the Model ribbon's plugin buttons, as saved: each button once.
+fn plugin_order(v: &Value) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| plugin_button(id) && seen.insert(*id))
+        .take(MAX_PLUGIN_ORDER)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `id` can name a plugin's button on the Model ribbon: a command's, or a declared
+/// group's.
+fn plugin_button(id: &str) -> bool {
+    (id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || id.starts_with(crate::plugin_menu::RIBBON_GROUP_PREFIX)) && id.len() <= 256
+}
+
 impl ToolbarCustom {
     /// Whether a command's button on a panel is a small gallery cell: the user's choice, or the
     /// default ([`small_by_default`]).
@@ -125,6 +150,9 @@ impl ToolbarCustom {
             json!({"version": 4, "panels": self.panels, "small": self.small, "quick_access": self.quick_access, "app_bar": self.app_bar.to_value()});
         if !self.plugin_unpinned.is_empty() {
             value["plugin_unpinned"] = json!(self.plugin_unpinned);
+        }
+        if !self.plugin_order.is_empty() {
+            value["plugin_order"] = json!(self.plugin_order);
         }
         // Saved only once a menu was reordered, so other settings stay as they were.
         if !self.menus.is_empty() {
@@ -158,6 +186,21 @@ impl ToolbarCustom {
         }
     }
 
+    /// Put the Model ribbon's plugin buttons in the person's order. The ones that order names
+    /// share out the places they hold between them; any other (a command added since) stays.
+    pub(crate) fn order_plugin_buttons(&self, buttons: &mut [crate::plugin_menu::RibbonButton]) {
+        if self.plugin_order.is_empty() {
+            return;
+        }
+        let places: BTreeMap<&str, usize> = self.plugin_order.iter().enumerate().map(|(place, id)| (id.as_str(), place)).collect();
+        let place = |b: &crate::plugin_menu::RibbonButton| places.get(b.id.as_str()).copied();
+        let mut ordered: Vec<_> = buttons.iter().filter_map(|b| Some((place(b)?, b.clone()))).collect();
+        ordered.sort_by_key(|(place, _)| *place);
+        for (slot, (_, button)) in buttons.iter_mut().filter(|b| place(b).is_some()).zip(ordered) {
+            *slot = button;
+        }
+    }
+
     pub fn load(&mut self, v: &Value) {
         let version = v.get("version").and_then(Value::as_u64).unwrap_or(0);
         let current = version >= 2;
@@ -176,6 +219,7 @@ impl ToolbarCustom {
                         | "app_bar"
                         | "menus"
                         | "plugin_unpinned"
+                        | "plugin_order"
                         | "tab_names"
                         | "tab_order"
                 ) && (current || !value.is_array())
@@ -215,6 +259,7 @@ impl ToolbarCustom {
             .filter(|id| id.starts_with(crate::plugin_menu::RIBBON_PREFIX) && id.len() <= 256)
             .map(str::to_string)
             .collect();
+        self.plugin_order = plugin_order(v.get("plugin_order").unwrap_or(&Value::Null));
         self.tab_names = tab_names(v.get("tab_names").unwrap_or(&Value::Null));
         self.tab_order = tab_order(v.get("tab_order").unwrap_or(&Value::Null));
         if !current {
@@ -553,6 +598,34 @@ pub fn reorder(app: &mut SolveApp, tab: &str, id: &str, panel: &str, before: Opt
     }
 }
 
+/// Move a plugin's button on the Model ribbon before another one (`before`: None puts it last).
+pub fn reorder_plugin(app: &mut SolveApp, id: &str, before: Option<&str>) {
+    let mut buttons = crate::plugin_menu::ribbon_buttons(app);
+    app.toolbar_custom.order_plugin_buttons(&mut buttons);
+    let drawn: Vec<String> = buttons.into_iter().map(|b| b.id).filter(|id| plugin_button(id)).collect();
+    let mut order = drawn.clone();
+    order.retain(|x| x != id);
+    if order.len() == drawn.len() {
+        return;
+    }
+    let at = before.and_then(|b| order.iter().position(|x| x == b)).unwrap_or(order.len());
+    order.insert(at, id.to_string());
+    if order == drawn {
+        return;
+    }
+    // A button whose plugin is off or gone keeps its place, after the one it followed.
+    let mut previous: Option<&String> = None;
+    for saved in &app.toolbar_custom.plugin_order {
+        if !order.contains(saved) {
+            let at = previous.and_then(|p| order.iter().position(|x| x == p)).map_or(0, |p| p + 1);
+            order.insert(at, saved.clone());
+        }
+        previous = Some(saved);
+    }
+    order.truncate(MAX_PLUGIN_ORDER);
+    app.toolbar_custom.plugin_order = order;
+}
+
 /// The pin icon of a drop-down row: pin the command, or remove it when it is pinned.
 pub fn toggle(app: &mut SolveApp, tab: &str, id: &str) {
     if pinned_on(app, tab, id).is_some() {
@@ -592,6 +665,7 @@ pub fn reset(app: &mut SolveApp, tab: &str) {
     app.toolbar_custom.menus.retain(|k, _| !k.starts_with(&prefix));
     if tab == "MODEL" {
         app.toolbar_custom.plugin_unpinned.clear();
+        app.toolbar_custom.plugin_order.clear();
     }
 }
 
@@ -680,6 +754,7 @@ pub fn reset_all(app: &mut SolveApp) {
     app.toolbar_custom.small.retain(|k, _| !k.starts_with(&prefix));
     app.toolbar_custom.menus.retain(|k, _| !k.starts_with(&prefix));
     app.toolbar_custom.plugin_unpinned.clear();
+    app.toolbar_custom.plugin_order.clear();
 }
 
 /// The menu of a command (toolbar button, drop-down row, S box row).
@@ -1284,6 +1359,100 @@ mod plugin_pin_tests {
         h.call("ui.click", json!({"x": row.x, "y": row.y}));
         h.frames(2);
         assert!(h.app.toolbar_custom.plugin_pinned(one), "ticking the row puts the button back");
+    }
+
+    /// #37112: a plugin's button dragged to another place in the Plugins group stays there after
+    /// a restart. It can't leave the group, and Reset Toolbar puts every button back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plugin_buttons_are_dragged_into_another_order_that_is_kept() {
+        use crate::scenario::{Harness, handle_at};
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 2400, "height": 1000}));
+        let root = h.dir.join("plugin-button-order");
+        let install = |plugin: &str, entries: &[&str]| {
+            let package = root.join(plugin);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("entry.wasm"), []).unwrap();
+            let entries: Vec<Value> = entries.iter().map(|name| json!({"name": name, "effect": "read"})).collect();
+            let manifest = json!({
+                "id": plugin, "name": plugin, "version": "1.0", "capabilities": ["commands@0.1"],
+                "runtime": {"module": "entry.wasm", "commands": [], "entries": entries}
+            });
+            std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+        };
+        install("gauges", &["one", "two"]);
+        install("toolbox", &["three", "four"]);
+        h.app.session.plugin_state.plugins_dir = Some(root.clone());
+        crate::plugin_menu::refresh(&mut h.app);
+        h.app.home.open = false;
+        h.app.ui.tab = "MODEL".into();
+        h.frames(3);
+        let names = ["gauges:one", "gauges:two", "toolbox:three", "toolbox:four"];
+        // The buttons as they stand on the ribbon, from left to right.
+        let shown = || {
+            let mut at: Vec<(f32, &str)> =
+                names.iter().filter_map(|name| Some((handle_at(&format!("button:plugin_entry:{name}"))?.x, *name))).collect();
+            at.sort_by(|a, b| a.0.total_cmp(&b.0));
+            at.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+        };
+        let drag = |h: &mut Harness, from: &str, to: &str| {
+            let from = handle_at(&format!("button:plugin_entry:{from}")).unwrap();
+            let to = handle_at(to).unwrap();
+            h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]]})).unwrap();
+            h.frames(3);
+        };
+        assert_eq!(shown(), names);
+
+        drag(&mut h, "toolbox:four", "button:plugin_entry:gauges:one");
+        assert_eq!(shown(), ["toolbox:four", "gauges:one", "gauges:two", "toolbox:three"], "dropped before the first button");
+        drag(&mut h, "gauges:one", "ribbon:section:MODEL:PLUGINS");
+        let order = ["toolbox:four", "gauges:two", "toolbox:three", "gauges:one"];
+        assert_eq!(shown(), order, "dropped on the group's label: last");
+
+        let panels = h.app.toolbar_custom.panels.clone();
+        drag(&mut h, "gauges:two", "button:solid.shell");
+        assert_eq!(shown(), order, "a plugin's button stays in its group");
+        assert_eq!(h.app.toolbar_custom.panels, panels);
+
+        // A restart reads the saved settings.
+        let saved = h.app.toolbar_custom.prefs();
+        h.app.toolbar_custom = ToolbarCustom::default();
+        h.frames(2);
+        assert_eq!(shown(), names);
+        h.app.toolbar_custom.load(&saved);
+        h.frames(2);
+        assert_eq!(shown(), order);
+
+        // A plugin that is off for a while keeps its buttons' places, also when others move.
+        std::fs::rename(root.join("toolbox"), h.dir.join("toolbox-away")).unwrap();
+        crate::plugin_menu::refresh(&mut h.app);
+        h.frames(3);
+        assert_eq!(shown(), ["gauges:two", "gauges:one"]);
+        drag(&mut h, "gauges:one", "button:plugin_entry:gauges:two");
+        assert_eq!(shown(), ["gauges:one", "gauges:two"]);
+        std::fs::rename(h.dir.join("toolbox-away"), root.join("toolbox")).unwrap();
+        crate::plugin_menu::refresh(&mut h.app);
+        h.frames(3);
+        assert_eq!(shown(), ["toolbox:four", "gauges:one", "gauges:two", "toolbox:three"]);
+
+        reset(&mut h.app, "MODEL");
+        h.frames(2);
+        assert_eq!(shown(), names);
+        assert!(h.app.toolbar_custom.prefs().get("plugin_order").is_none(), "nothing is saved without an own order");
+    }
+
+    #[test]
+    fn a_saved_plugin_order_keeps_only_plugin_buttons_each_once() {
+        let mut settings = ToolbarCustom::default();
+        settings.load(&json!({"version": 4, "plugin_order": [
+            "plugin_entry:workshop:run", "solid.box", 7, "plugin_group:workshop:0", "plugin_entry:workshop:run",
+            format!("plugin_entry:{}", "x".repeat(300))
+        ]}));
+        assert_eq!(settings.plugin_order, ["plugin_entry:workshop:run", "plugin_group:workshop:0"]);
+        assert!(!settings.extra.contains_key("plugin_order"));
+        settings.load(&json!({"version": 4, "plugin_order": "plugin_entry:workshop:run"}));
+        assert!(settings.plugin_order.is_empty());
     }
 
     #[test]
