@@ -20255,19 +20255,12 @@ fn bodies_touch(a: &Body, b: &Body) -> Result<bool> {
 
 /// Which of `groups` (of positions in `mb`'s material regions) hold material of the body named
 /// as `mb` before the feature: a face of theirs came from one of its faces. `None` where the
-/// body's lineage is not known or its record cannot be read.
+/// body's lineage is not known.
 fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> {
     let from = mb.lineage()?.faces_from_body(&mb.name);
-    let record = mb.body.try_record().ok()?;
-    let regions = record.material_regions();
-    let holds = |k: usize| {
-        let shells = regions.get(k).and_then(|&r| record.regions.get(r)).map(|r| r.shells.as_slice()).unwrap_or_default();
-        shells.iter().any(|&s| match record.shells.get(s as usize) {
-            Some(solidcraft_kernel::api::record::brep::Shell::Faces { faces, .. }) => faces.iter().any(|f| from.get(f.face as usize) == Some(&true)),
-            _ => false,
-        })
-    };
-    Some(groups.iter().map(|g| g.iter().any(|&k| holds(k))).collect())
+    let regions = mb.body.topology().material_region_faces();
+    let holds = |&k: &usize| regions.get(k).is_some_and(|faces| faces.iter().any(|&f| from.get(f as usize) == Some(&true)));
+    Some(groups.iter().map(|g| g.iter().any(holds)).collect())
 }
 
 /// Cuts and shells separate newly disconnected material using the same body policy.
@@ -48887,6 +48880,69 @@ mod body_name_tests {
     /// A 10 mm cube from `x` along x.
     fn cube_at(x: f64) -> Body {
         kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 10.0)).unwrap()
+    }
+
+    #[test]
+    fn a_cavity_wall_keeps_its_material_group_in_the_callers_order() {
+        use crate::lineage::{Lineage, Operand};
+
+        let cavity = kernel::box_solid(Vec3::new(2.0, 2.0, 2.0), Vec3::new(8.0, 8.0, 8.0)).unwrap();
+        let hollow = kernel::boolean(&cube_at(0.0), &cavity, BoolOp::Cut).unwrap().unwrap();
+        let body = kernel::ops::join_pieces(vec![hollow, cube_at(20.0)]).unwrap().unwrap();
+        let mb = ModelBody::new("Base".into(), body, 1);
+        // Only the wall at x = 2 came from Base. The void inside the first piece
+        // doesn't take a position among the material regions.
+        let wall = mb.body.face_within(Vec3::new(2.0, 5.0, 5.0), 1e-6).unwrap().unwrap();
+        let mut lineage = Lineage::of(&mb.body, Operand::Body(mb.name.clone()));
+        for (i, face) in lineage.history.faces.iter_mut().enumerate() {
+            if i != wall {
+                *face = kernel::api::history::generated(Vec::new());
+            }
+        }
+        let groups = [vec![1], vec![0], vec![1, 0], vec![], vec![2]];
+        assert_eq!(groups_from_body(&mb, &groups), None);
+        let mb = mb.with_lineage(Some(lineage));
+        assert_eq!(groups_from_body(&mb, &groups), Some(vec![false, true, true, false, false]));
+    }
+
+    #[test]
+    fn a_held_group_needs_neither_a_record_nor_a_detached_parts_history() {
+        use crate::lineage::{Lineage, Operand};
+        use kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldFace, HeldRegion, HeldShell, HeldTopology};
+
+        #[derive(Debug)]
+        struct Pieces;
+        impl HeldBody for Pieces {
+            fn backend(&self) -> BackendId {
+                BackendId("pieces")
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Err(BackendError::Unsupported("no record".into()))
+            }
+            fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+                let shell = |id| HeldShell::Faces { faces: vec![(id, true)], wires: vec![] };
+                Some(Ok(HeldTopology {
+                    regions: vec![
+                        HeldRegion { shells: vec![shell(70), shell(10)], void: false },
+                        HeldRegion { shells: vec![shell(10)], void: false },
+                        HeldRegion { shells: vec![shell(70)], void: false },
+                    ],
+                    faces: vec![HeldFace { id: 10, loops: vec![] }, HeldFace { id: 70, loops: vec![] }],
+                    edges: vec![],
+                }))
+            }
+        }
+
+        let body = Body::held(Arc::new(Pieces));
+        let mut lineage = Lineage::of(&body, Operand::Body("Base".into()));
+        // The walk meets 70 first. Only that face, in the second material region, is Base's.
+        lineage.history.faces[1] = kernel::api::history::generated(Vec::new());
+        let mb = ModelBody::new("Base".into(), body, 1).with_lineage(Some(lineage));
+        assert_eq!(groups_from_body(&mb, &[vec![0], vec![1]]), Some(vec![false, true]));
+        assert_eq!(mb.body.held_record_reads(), Some((false, 0)));
     }
 
     /// Base, made by feature 3, moved into component 5 by a transfer that turned it, under the
