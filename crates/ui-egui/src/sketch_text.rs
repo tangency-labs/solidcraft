@@ -702,13 +702,6 @@ pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
     true
 }
 
-/// Whether the font (or built-in font when empty) has a bold face.
-fn font_has_bold_face(name: &str) -> bool {
-    let trimmed = name.trim();
-    let font = if trimmed.is_empty() { None } else { Some(trimmed) };
-    solidcraft_engine::sketch::font_data_styled(font, true, false).is_ok()
-}
-
 /// The dialog's rows; true when Enter was pressed in a value field or in the text (Shift+Enter
 /// starts a new line there). `inputs` and `active`: the dialog's Path input.
 pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs: &mut [SelInput], active: &mut usize) -> bool {
@@ -737,11 +730,6 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     let parameter = Document::font_parameter(&k.font);
     let resolved = parameter.and_then(|name| doc.text_font(name, &doc.param_values().0).ok());
     let family = if parameter.is_some() { resolved.as_deref() } else { Some(k.font.trim()) };
-    // If the new family lacks bold, keep the style and let the user clear it after the command's refusal.
-    let bold_enabled = (parameter.is_some() && k.style.bold) || family.is_some_and(font_has_bold_face);
-    if !bold_enabled {
-        k.style.bold = false;
-    }
     let mut automatic = k.color.is_none();
     let mut rgb = k.color.unwrap_or_else(|| {
         let ink = crate::brush_3d::ink_color(None);
@@ -804,8 +792,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
                 label: "Style",
                 bold: &mut k.style.bold,
                 italic: &mut k.style.italic,
-                bold_enabled,
-                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic"), tr!("sketch_text.no_bold")],
+                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic")],
             },
         ),
         Field::control(
@@ -1001,10 +988,9 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         TextVerticalAlign::Middle => "middle",
         TextVerticalAlign::Bottom => "bottom",
     };
-    let bold = k.style.bold && (Document::font_parameter(&k.font).is_some() || font_has_bold_face(&k.font));
     let mut params = json!({
         "link": k.link, "at": [sent_x, sent_y], "height": sent_height,
-        "bold": bold, "italic": k.style.italic, "align": align,
+        "bold": k.style.bold, "italic": k.style.italic, "align": align,
         "vertical_align": vertical_align,
         "letter_spacing": letter_spacing, "line_spacing": line_spacing,
         "path": k.style.path.clone().unwrap_or_default(), "reverse": k.style.reverse,
@@ -2310,21 +2296,18 @@ mod tests {
         assert_eq!(tx(&h.app).values[5], "1.25");
     }
 
-    /// #9940: built-in font has no bold face; Bold toggle is disabled so clicking it
-    /// does not set bold or trigger errors, and alignment and other options succeed.
+    /// #5004: the built-in font has no bold face, and Bold makes its letters heavier.
     #[test]
-    fn bold_in_a_font_without_a_bold_face_is_disabled() {
+    fn bold_in_a_font_without_a_bold_face_is_drawn_heavier() {
         let (mut h, link, _) = setup();
         let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
         h.app.start("sketch.edit_text");
         h.frames(3);
-        assert!(!font_has_bold_face(&tx(&h.app).font));
         assert!(!tx(&h.app).style.bold);
-        // Clicking disabled bold does not toggle it, preview stays clean without errors.
         h.step(&json!({"click":{"handle":"dialog:Bold"}})).unwrap();
         h.frames(2);
-        assert!(!tx(&h.app).style.bold);
-        assert!(!style_of(&h, &link).bold);
+        assert!(tx(&h.app).style.bold);
+        assert!(style_of(&h, &link).bold, "the preview is bold");
         assert!(h.app.dialog.as_ref().unwrap().error.is_none());
         // Changing alignment succeeds without error.
         h.step(&json!({"click":{"handle":"dialog:Align center"}})).unwrap();
@@ -2332,7 +2315,8 @@ mod tests {
         assert_eq!(tx(&h.app).style.align, TextAlign::Center);
         ok(&mut h);
         assert!(!editing(&h.app));
-        assert_eq!(style_of(&h, &link).align, TextAlign::Center);
+        let style = style_of(&h, &link);
+        assert!(style.bold && style.align == TextAlign::Center, "{style:?}");
         assert_eq!(h.app.session.undo.len(), before.1 + 1);
     }
 

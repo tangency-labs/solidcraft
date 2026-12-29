@@ -23,6 +23,7 @@
 use cad_values::{Region2, Vec2};
 use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree, Unmade};
+use solidcraft_doc::display_units::legible_mass;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
 use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, Part, Source, Warning, place_lines, right_to_left};
@@ -324,12 +325,14 @@ fn sheet_body(sheet: &solidcraft_doc::SurfaceSheet) -> SheetBody<'_> {
 /// A mass in grams as a cell shows it in `unit` .
 fn format_mass(grams: f64, unit: MassUnit) -> String {
     let grams = if grams.is_finite() && grams > 0.0 { grams } else { 0.0 };
+    let kg = |decimals: usize| legible_mass(format!("{:.decimals$}", grams / 1000.0), grams, "kg", decimals as u8);
+    let g = || legible_mass(format!("{grams:.1}"), grams, "g", 1);
     match unit {
-        MassUnit::Kg => format!("{:.2} kg", grams / 1000.0),
-        MassUnit::G => format!("{grams:.1} g"),
-        MassUnit::Auto if grams < 999.95 => format!("{grams:.1} g"),
-        MassUnit::Auto => format!("{:.2} kg", grams / 1000.0),
-        MassUnit::Both => format!("{grams:.1} g ({:.4} kg)", grams / 1000.0),
+        MassUnit::Kg => format!("{} kg", kg(2)),
+        MassUnit::G => format!("{} g", g()),
+        MassUnit::Auto if grams < 999.95 => format!("{} g", g()),
+        MassUnit::Auto => format!("{} kg", kg(2)),
+        MassUnit::Both => format!("{} g ({} kg)", g(), kg(4)),
     }
 }
 

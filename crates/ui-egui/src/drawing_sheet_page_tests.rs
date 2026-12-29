@@ -1048,6 +1048,39 @@ fn move_to_sheet_keeps_a_view_off_its_own_sheet_and_moves_a_lined_up_view_apart(
     assert_eq!(status(&h), Some("Moved to Detail."));
 }
 
+/// In German the sheet SolidCraft named reads "Blatt 1": in the Browser, on its sheet card, and in
+/// the lists that name a sheet. A sheet someone named keeps its name, and the saved one is the
+/// same in every language (#28975).
+#[test]
+fn a_default_sheet_name_is_shown_in_the_interface_language_and_saved_as_it_was() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let (mut h, front, pane) = plate_and_detail_sheets();
+    // The app bar names the view, not the sheet: a view's own default name is "Sheet 1" too.
+    assert!(crate::documents::view_rename(&mut h.app, pane, "Plate view"));
+    h.app.ui.show_browser = true;
+    h.app.preferences.language = "de".into();
+    h.app.preferences.drawing_sheets_visibility = "multiple".into();
+    h.frames(8);
+    assert!(crate::drawing_workspace::sheets_visible(&h.app), "the sheet cards are shown");
+    let shown = texts(&h.shapes);
+    let times = |name: &str| shown.iter().filter(|text| *text == name).count();
+    assert_eq!((times("Blatt 1"), times("Sheet 1")), (2, 0), "the Browser row and the sheet card: {shown:?}");
+    assert_eq!(times("Detail"), 2, "a typed name stays: {shown:?}");
+
+    let entries: Vec<String> = crate::sheet_views::menu_entries(&h.app).into_iter().map(|(_, label)| label).collect();
+    assert!(entries[0].ends_with(" · Blatt 1") && entries[1].ends_with(" · Detail"), "{entries:?}");
+
+    select_drawing_objects(&mut h, &[front]);
+    h.app.start("drawing.view.move_to_sheet.planned");
+    h.frames(3);
+    let refused = crate::context_menu::pick(&mut h.app, "Blatt 1").unwrap_err();
+    assert!(refused.contains("disabled"), "the list names the view's own sheet, off: {refused}");
+
+    let saved: Vec<&str> = h.app.session.drawing("drawing.inspect").unwrap().sheets.iter().map(|sheet| sheet.name.as_str()).collect();
+    assert_eq!(saved, ["Sheet 1", "Detail"]);
+}
+
 /// The plate sheet with a revision table whose outline's top left is at (60, 120) mm, and `rows`
 /// revision rows described "First" and "Second": the harness and the table's id.
 fn sheet_with_revision_table(rows: usize) -> (Harness, u64) {
@@ -9468,6 +9501,41 @@ fn textured(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Mesh, Rect)> {
     out
 }
 
+#[test]
+fn a_shaded_view_names_a_missing_part_and_fails_if_it_was_the_only_part() {
+    for mixed in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let params = json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180], "visual_style": "shaded"});
+        let front = h.app.run("drawing.view.base", params).unwrap()["view"].as_str().unwrap().to_owned();
+        let before = h.app.session.model.state();
+        let good = before.bodies[0].clone();
+        let bad = crate::test_support::untessellatable_body("Broken", &good);
+        let bodies = if mixed { vec![bad, good] } else { vec![bad] };
+        h.app.session.model.results.last_mut().unwrap().state = std::sync::Arc::new(before.with_bodies(bodies));
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        settle(&mut h);
+        let page = inspect_now(&h);
+        let state = &page["views"][0];
+        assert_eq!(state["view"], front);
+        assert_eq!(state["status"], if mixed { "drawn" } else { "failed" }, "{state}");
+        let words = state["words"][0].as_str().unwrap();
+        assert!(words.starts_with(if mixed { "Left out" } else { "Can't draw this view" }), "{words}");
+        assert!(words.contains("Broken") && words.contains("missing boss boundary"), "{words}");
+        assert!(crate::scenario::rect_of(&format!("sheet:view:{front}:state")).is_some());
+        let sheet = active_sheet(&h.app).unwrap();
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        if mixed {
+            assert!(view.pictures.iter().any(|p| !p.stale && p.why.is_none() && p.rows.is_some()));
+        } else {
+            assert!(matches!(&view.views[0].status, Status::Failed(why) if why.contains("Tessellation failed")));
+        }
+    }
+}
+
 /// A shaded view's picture is painted on the sheet page, over the picture's place on the sheet, once
 /// it is drawn: not only its dashed frame (#18413).
 #[test]
@@ -9861,11 +9929,24 @@ fn a_views_state_is_in_words() {
 
     // A view with nothing to draw, or one that can't be drawn, says why, out of date or not.
     use solidcraft_engine::drawing_view::Unmeasured;
-    let nothing = words(&Status::Placeholder(Unmeasured::NothingChosen), false);
+    let nothing = words(&Status::Placeholder(Unmeasured::NothingChosen), None, false);
     assert_eq!(nothing, [format!("Nothing to draw: {}", Unmeasured::NothingChosen)]);
-    let failed = words(&Status::Failed("too many lines".into()), true);
+    let failed = words(&Status::Failed("too many lines".into()), None, true);
     assert_eq!(failed, ["Can't draw this view: too many lines", "Needs update"]);
-    assert!(words(&Status::Drawn, false).is_empty());
+    assert!(words(&Status::Drawn, None, false).is_empty());
+}
+
+#[test]
+fn perforation_omissions_are_localised_on_the_sheet() {
+    use drawing_scene::ViewOmission;
+
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let limit = ViewOmission::PerforationLimit(10000);
+    let warning = words(&Status::Drawn, Some(&limit), false);
+    assert!(warning[0].contains("10000") && warning[0].contains("Blatt") && warning[0].contains("DXF"), "{warning:?}");
+    let invalid = ViewOmission::Perforations("its perforation holes are left out: invalid path".into());
+    assert!(words(&Status::Drawn, Some(&invalid), false)[0].contains("ungültig"));
 }
 
 /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's
