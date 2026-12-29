@@ -59,10 +59,11 @@ fn reopens_the_same() {
 /// #17740: `import-face-of-no-area-0.77.0.sc`, saved by the SolidCraft 0.77.0 release CLI, holds
 /// an imported prism over a circular segment (radius 7.3 mm, 1.9 rad, height 10 mm). Its top rim
 /// is one arc on the top and two on the wall, with a face of no area between them. 0.77.0 turned
-/// that face over by the rounding of its area, and this build reads it as the file has it (the
-/// exchange family's pending result version, `exchange-face-of-no-area-kept-as-written.txt`). A
-/// face of no area adds nothing to the part, so the rebuilt body has the saved one's faces, edges,
-/// vertices, area and volume, the volume of the prism, and nothing is said on open.
+/// that face over by the rounding of its area, and warned of it ("1 faces turned over"). This build
+/// reads it as the file has it (the exchange family's pending result version,
+/// `exchange-face-of-no-area-kept-as-written.txt`). A face of no area adds nothing to the part, so
+/// the rebuilt body has the saved one's faces, edges, vertices, area and volume, the volume of the
+/// prism, and nothing is said on open.
 #[test]
 fn an_import_with_a_face_of_no_area_saved_by_0_77_0_reopens_the_same() {
     solidcraft_kernel::rigor::following_designs(|| {
