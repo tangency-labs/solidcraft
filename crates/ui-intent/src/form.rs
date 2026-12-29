@@ -857,8 +857,7 @@ pub enum Control<'a> {
         label: &'a str,
         bold: &'a mut bool,
         italic: &'a mut bool,
-        bold_enabled: bool,
-        names: [&'a str; 3],
+        names: [&'a str; 2],
     },
     TextAlignment {
         label: &'a str,

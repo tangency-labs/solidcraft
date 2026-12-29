@@ -2143,6 +2143,11 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
 /// reversed, so the loop does not close and the face is lost. The pieces are turned to run on,
 /// starting where S(B) starts (the end of the first piece there), so the loop also keeps the
 /// sense the file gives it (outer loop and holes the opposite ways round).
+///
+/// Other exporters list the pieces of both curves from the loop's last to its first, each still
+/// running the way of the loop. Turning them can't mend that: a full circle, whose ends are one
+/// point, shows no side to turn it to. So where the turned pieces don't join and the pieces as
+/// written join when the list is read from its end, the list is read from its end.
 fn cos_curve(t: &mut Tr, seq: i64, xf: &Xf, surface: i64) -> R<Vec<Seg>> {
     let de = t.de(seq)?;
     if de.typ != 142 {
@@ -2156,7 +2161,20 @@ fn cos_curve(t: &mut Tr, seq: i64, xf: &Xf, surface: i64) -> R<Vec<Seg>> {
     let segs = t.curve(c, &x, 0)?;
     let b = t.i(seq, 3).unwrap_or(0);
     let start = if b > 0 { t.param_start(b, 0).and_then(|p| t.surface_point(surface, xf, p[0], p[1])).ok() } else { None };
-    Ok(head_to_tail(segs, start, t.tol))
+    let turned = head_to_tail(segs.clone(), start, t.tol);
+    if !runs_round(&turned, t.tol) {
+        let from_the_end: Vec<Seg> = segs.into_iter().rev().collect();
+        if runs_round(&from_the_end, t.tol) {
+            return Ok(from_the_end);
+        }
+    }
+    Ok(turned)
+}
+
+/// Whether each piece ends where the next one starts, and the last where the first starts,
+/// within `tol`.
+fn runs_round(segs: &[Seg], tol: f64) -> bool {
+    segs.iter().zip(segs.iter().cycle().skip(1)).all(|(s, next)| cad_geom::loop_flatten::within(s.b.into(), next.a.into(), tol))
 }
 
 /// Pieces of a composite curve turned so that each starts where the one before ends, the first
