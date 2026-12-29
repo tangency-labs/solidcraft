@@ -845,6 +845,100 @@ fn post_harness() -> crate::scenario::Harness {
     h
 }
 
+/// Pulls the open dialog's arrow until its value is `mm`, and gives the arrow's start and direction.
+fn pull_arrow_to(h: &mut crate::scenario::Harness, mm: f64) -> (Vec3, Vec3) {
+    h.frames(3);
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let dir = dir.expect("a direction to pull along");
+    let to = at + dir * mm;
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+    (at, dir)
+}
+
+/// The open dialog's Thickness in millimetres.
+fn thickness(h: &mut crate::scenario::Harness) -> f64 {
+    let doc = h.app.session.doc.clone();
+    let (label, kind, text) = h.app.dialog.as_mut().unwrap().primary().expect("a value in the view");
+    assert_eq!(label, "Thickness");
+    crate::length_input::eval(&doc, text, kind).unwrap()
+}
+
+/// The extent of the newest body along z.
+fn newest_z(h: &crate::scenario::Harness) -> (f64, f64) {
+    let b = solidcraft_engine::kernel::measure(&h.app.session.model.state().bodies.last().unwrap().body).unwrap().bbox;
+    (b.min.z, b.max.z)
+}
+
+/// An end cap's Thickness is pulled at an arrow over the middle of the member's end, out of the
+/// member or, for an inward cap, into it (#41266).
+#[test]
+fn an_end_caps_thickness_is_pulled_at_its_arrow() {
+    for inward in [false, true] {
+        let mut h = post_harness();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        let st = h.app.session.model.state();
+        let b = st.body("Post").unwrap();
+        let index = (0..b.body.face_count())
+            .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().z.abs() > 0.999 && (pl.origin.z - 300.0).abs() < 1e-6))
+            .unwrap();
+        // Picked on the tube's wall: the arrow stands over the middle of the opening.
+        h.app.session.selection = vec![Sel::Face { body: "Post".into(), index, point: Vec3::new(18.5, 0.0, 300.0) }];
+        h.app.start("frame.end_cap");
+        let crate::dialogs::Kind::EndCap(c) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the End Cap dialog") };
+        c.direction = usize::from(inward);
+        let (at, dir) = pull_arrow_to(&mut h, 40.0);
+        assert!((at - Vec3::new(0.0, 0.0, 300.0)).len() < 1e-6, "{at:?}");
+        assert!((dir.z - if inward { -1.0 } else { 1.0 }).abs() < 1e-9, "{dir:?}");
+        let pulled = thickness(&mut h);
+        assert!((pulled - 40.0).abs() < 1.0, "inward {inward}: pulled to 40 mm: {pulled}");
+        *h.app.dialog.as_mut().unwrap().primary().unwrap().2 = "40 mm".into();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+        let (lo, hi) = newest_z(&h);
+        let (from, to) = if inward { (260.0, 300.0) } else { (300.0, 340.0) };
+        assert!((lo - from).abs() < 1e-6 && (hi - to).abs() < 1e-6, "inward {inward}: {lo} to {hi}");
+
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        let again = pull_arrow_to(&mut h, 60.0);
+        assert!((again.0 - at).len() < 1e-6 && (again.1 - dir).len() < 1e-9, "Edit Feature: {again:?}");
+        let edited = thickness(&mut h);
+        assert!((edited - 60.0).abs() < 1.0, "inward {inward}: pulled to 60 mm in Edit Feature: {edited}");
+    }
+}
+
+/// A mounting plate's Thickness is pulled at an arrow that starts on the plate's side towards its
+/// support, so also away from the support by the plate's Offset (#41266).
+#[test]
+fn a_mounting_plates_thickness_is_pulled_at_its_arrow() {
+    for offset in [0.0, 25.0] {
+        let mut h = post_harness();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        let (side, _) = post_side(&h.app);
+        h.app.session.selection = vec![side];
+        h.app.start("frame.plate");
+        let crate::dialogs::Kind::FramePlate(p) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Mounting Plate dialog") };
+        p.offset = format!("{offset} mm");
+        let (at, dir) = pull_arrow_to(&mut h, 40.0);
+        assert!((at - Vec3::new(20.0 + offset, 0.0, 150.0)).len() < 1e-6 && (dir.x - 1.0).abs() < 1e-9, "{at:?} {dir:?}");
+        let pulled = thickness(&mut h);
+        assert!((pulled - 40.0).abs() < 1.0, "pulled to 40 mm: {pulled}");
+        *h.app.dialog.as_mut().unwrap().primary().unwrap().2 = "40 mm".into();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+        let plate = solidcraft_engine::kernel::measure(&h.app.session.model.state().bodies.last().unwrap().body).unwrap().bbox;
+        assert!((plate.min.x - at.x).abs() < 1e-6 && (plate.max.x - at.x - 40.0).abs() < 1e-6, "{plate:?}");
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        let again = pull_arrow_to(&mut h, 60.0);
+        assert!((again.0 - at).len() < 1e-6, "Edit Feature: {again:?}");
+        let edited = thickness(&mut h);
+        assert!((edited - 60.0).abs() < 1.0, "pulled to 60 mm in Edit Feature: {edited}");
+    }
+}
+
 /// The post's outer side facing +X, as the view picks it, and as the command takes it.
 fn post_side(app: &SolveApp) -> (Sel, Value) {
     let st = app.session.model.state();

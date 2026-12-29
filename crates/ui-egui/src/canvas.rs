@@ -248,6 +248,23 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         },
         Kind::Sheet(_) => (at, crate::dialogs_sheet::arrow(app, d).or(normal)),
         Kind::Plastic(_) => (at, normal),
+        // An end cap and a mounting plate are centred on the picked face, over the opening of a
+        // hollow member too, and as thick as the arrow is long: a cap out of the member or into
+        // it, a plate out from its Offset (#41266).
+        Kind::EndCap(_) | Kind::FramePlate(_) => {
+            let n = normal?;
+            let middle = match first {
+                Sel::Face { body, index, .. } => face_middle(&st, body, *index).unwrap_or(at),
+                _ => at,
+            };
+            match &d.kind {
+                Kind::EndCap(c) => (middle, Some(if c.direction == 1 { -n } else { n })),
+                Kind::FramePlate(p) => {
+                    (middle + n * crate::length_input::eval(&app.session.doc, &p.offset, ValueKind::Length).unwrap_or(0.0), Some(n))
+                }
+                _ => (middle, Some(n)),
+            }
+        }
         // A surface extrude's profiles stand square to their sketch, as a solid extrude's do.
         Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => (at, normal),
         // The way the first copy goes: Flip turns the arrow round (#8523).

@@ -2939,6 +2939,8 @@ impl Dialog {
             Kind::OffsetPlane { offset } => ("Distance", ValueKind::Length, offset),
             Kind::PathPlane { t, .. } => ("Position (0 to 1)", ValueKind::Unitless, t),
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
+            Kind::EndCap(c) => ("Thickness", ValueKind::Length, &mut c.thickness),
+            Kind::FramePlate(p) => ("Thickness", ValueKind::Length, &mut p.thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
             // An evenly spaced pattern has no step to type: the path gives it.
             Kind::PathPattern { .. } if even_path_spacing(&self.extra) => return None,
