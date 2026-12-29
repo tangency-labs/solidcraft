@@ -131,6 +131,10 @@ The header has two rows:
      design back to just before that step. A click on a feature chip selects the feature and does
      not roll back. In the Assembly & Joints track, a click on a joint step moves the assembly
      marker. It does not roll back the design or change the joints.
+   - With the history rolled back, deleting a feature still builds the later ones once, to tell you
+     which would fail. In a large design that can take minutes. **Check deletes only up to the
+     history marker**, on the **Design** page of the Preferences, skips them: they show any failure
+     when you move the marker on, and the confirmation names them as not checked.
 2. **Group row**:
    - Shows a bracket and a name for each feature group.
    - Shows the **movable corridor** (`[ ... ]`) while a feature is selected: the steps the feature
