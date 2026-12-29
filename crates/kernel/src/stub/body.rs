@@ -718,6 +718,18 @@ impl Body {
         refused(what)
     }
 
+    /// `query`'s answer: a body here is always one another kernel holds, never a mesh body.
+    ///
+    /// # Errors
+    /// In `what`'s words where its kernel gives no topology, which would answer as an empty body
+    /// does; `query`'s own.
+    pub fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.numbered().is_none() {
+            return refused(what);
+        }
+        query()
+    }
+
     /// What is wrong with the body as a solid: counted, and the stub's words, since the stub
     /// checks no body (never empty, so no caller takes the body for a sound one).
     #[must_use]

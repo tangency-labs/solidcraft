@@ -13,7 +13,7 @@ use solidcore::math::det;
 
 mod common;
 
-use common::{all_fixes, built, edge_at};
+use common::{all_fixes, built, edge_at, kernel_copy};
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
@@ -975,6 +975,63 @@ fn two_chamfers_made_after_a_chamfer_at_their_corner_are_the_corner_s_mitre() {
     let want = 24000.0 - 174.0;
     assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
     assert_eq!(b.counts().unwrap()[0], 9);
+}
+
+/// The 40 x 30 x 20 block with its top edges over x = 40 and y = 30 chamfered 0.5 together, then
+/// the first chamfer's upper edge rounded at `r`, alone and with the block's lower edge at
+/// y = 0, far from it. The round's contact lies `L = r tan(pi / 8) + 1/2` in from the wall
+/// x = 40, and above `r = 1.7071` it runs past the chamfer: at 1.75 it meets the wall 0.0001
+/// below the chamfer's lower edge. Where the second chamfer ends the round, that leaves an edge
+/// as short on the wall y = 30, and the round was refused there at some of these sizes and built
+/// at others.
+///
+/// With `J` the integral of `sqrt(r^2 - w^2)` from 0 to `L` and `c = 1/2 - r`, the round takes
+/// the section `r L - J - 1/8` over 30, less where the second chamfer had cut the block: the
+/// integral of the depth above that chamfer's lower edge over the section. The other round takes
+/// `40 r^2 (1 - pi / 4)`. Alone, a round over about 1.723 rolls onto the chamfer's lower edge
+/// instead, another solid, which was never refused; with the other round 1.745 still is.
+#[test]
+fn a_round_a_little_past_a_chamfer_builds_where_another_chamfer_ends_it() {
+    all_fixes();
+    let alone = [1.7, 1.708, 1.715, 1.72].map(|r| (r, 1));
+    let with_the_lower = [1.7, 1.708, 1.72, 1.73, 1.75, 1.755, 1.77, 1.78, 1.85].map(|r| (r, 2));
+    for (r, rounds) in alone.into_iter().chain(with_the_lower) {
+        let b = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+        let tops = [[40.0, 15.0, 20.0], [20.0, 30.0, 20.0]].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &tops, &[0.5; 2], &[], Corners::Filled).unwrap();
+        let before = b.volume(1e-12).unwrap();
+        let picked = [[39.5, 14.75, 20.0], [20.0, 0.0, 0.0]].map(|p| edge_at(&b, p));
+        blend(
+            &b,
+            Blend::Round,
+            &picked[..rounds],
+            &vec![r; rounds],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{r}, {rounds}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{r}, {rounds}"
+        );
+        if r > 1.7071 {
+            let a = r * std::f64::consts::FRAC_PI_8.tan();
+            let (l, c) = (a + 0.5, 0.5 - r);
+            let j = 0.5 * (l * (r * r - l * l).sqrt() + r * r * (l / r).asin());
+            let section = r * l - j - 0.125;
+            let above = a / 8.0 + 1.0 / 48.0
+                - 0.5 * (c * c * l + 2.0 * c * j + r * r * l - l * l * l / 3.0);
+            let other = (rounds - 1) as f64 * 40.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+            let (want, got) = (
+                30.0 * section - above + other,
+                before - b.volume(1e-12).unwrap(),
+            );
+            assert!(
+                (got - want).abs() <= 1e-6 * want,
+                "{r}, {rounds}: {got} vs {want}"
+            );
+        }
+    }
 }
 
 /// The round of radius 2 on the box's edge along x, then the chamfer of distance 2 on the edge
@@ -4294,6 +4351,100 @@ fn chamfers_that_meet_past_narrow_end_faces_leave_the_body_unchanged() {
     let made = blend(&body, Blend::Chamfer, &picked, &[0.6], &[], Corners::Filled);
     assert!(made.is_err(), "{made:?}");
     assert_eq!(body.to_record().unwrap().0, before);
+}
+
+/// SolidCraft #41706's wedge: the block 30 x 10 x 10 less what lies above the plane at 45 degrees
+/// through its top at x = 20, with a
+/// chamfer 0.6 wide along the slope's front edge. The chamfer's flat ends at (20, 0.6, 10) on the
+/// top and at (20 + 0.6 sqrt 2, 0, 10) on the front.
+fn chamfered_wedge() -> Body {
+    let at = [[10.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]];
+    let corner = |i: usize| [at[i % 4][0], 0.0, at[i % 4][1]];
+    let outline: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corner(i),
+            end: corner(i + 1),
+        })
+        .collect();
+    let draft = DraftCorner::default();
+    let b = extrude(&outline, [0.0, 1.0, 0.0], 10.0, 0.0, draft, true).unwrap();
+    let slope = edge_at(&b, [15.0, 0.0, 5.0]);
+    blend(&b, Blend::Chamfer, &[slope], &[0.6], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// What a blend of size `d >= 0.6` along the top's front edge takes off [`chamfered_wedge`], where
+/// it is `h(y)` deep at `y` from the front: `x` runs from the wedge's side at `y` and the depth
+/// `w` below the top to 30. That side is the slope `x = 20 - w`, and in front of y = 0.6 the
+/// chamfer's flat, `sqrt 2 (0.6 - y)` further on. So it takes `10 A + M - sqrt 2 N`, with `A` the
+/// blend's section, `M` the moment of the section about the top, and `N` the integral of
+/// `(0.6 - y) h(y)` from 0 to 0.6.
+fn taken_off_the_wedge(kind: Blend, d: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_4, SQRT_2};
+    // from the section's far end, `u = d - y`, the chamfer's flat ends at `p`
+    let p = d - 0.6;
+    let (section, moment, beside) = if kind == Blend::Chamfer {
+        // h = u
+        let beside = (d * d * d - p * p * p) / 3.0 - p * (d * d - p * p) / 2.0;
+        (d * d / 2.0, d * d * d / 6.0, beside)
+    } else {
+        // h = d - sqrt(d^2 - u^2)
+        let q = det::sqrt(d * d - p * p);
+        let under_arc = (d * d * det::acos(p / d) - p * q) / 2.0;
+        (
+            d * d * (1.0 - FRAC_PI_4),
+            d * d * d * (5.0 / 6.0 - FRAC_PI_4),
+            d * 0.6 * 0.6 / 2.0 - (q * q * q / 3.0 - p * under_arc),
+        )
+    };
+    10.0 * section + moment - SQRT_2 * beside
+}
+
+/// Blends the top's front edge of `b`, [`chamfered_wedge`] or a copy of it, by each of `past` more
+/// than 0.6 and checks what it takes off.
+fn blended_past_the_flat(b: impl Fn() -> Body, kind: Blend, past: &[f64]) {
+    for &past in past {
+        let b = b();
+        let (before, d) = (b.volume(1e-12).unwrap(), 0.6 + past);
+        let edge = edge_at(&b, [25.0, 0.0, 10.0]);
+        blend(&b, kind, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} {past:e} past the flat: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} {past:e}: {report}");
+        let taken = before - b.volume(1e-12).unwrap();
+        let want = taken_off_the_wedge(kind, d);
+        assert!(
+            (taken - want).abs() < 1e-6,
+            "{kind:?} {past:e} past the flat takes {taken}, not {want}"
+        );
+        // the flat's end on the top and the blend's are two vertices, `past` apart
+        assert_eq!(b.counts().unwrap(), [8, 18, 12], "{kind:?} {past:e}");
+    }
+}
+
+/// SolidCraft #41706: a round or chamfer 0.00002 to 0.008 mm wider than the chamfer's flat it runs
+/// past is built as smaller and larger ones are, the piece of the top's outline past the flat's
+/// corner an edge of its own.
+#[test]
+fn a_blend_a_few_micrometres_past_a_chamfer_s_corner_builds() {
+    all_fixes();
+    let past = [2e-5, 3e-5, 4e-5, 5e-5, 6e-5, 7e-5, 1e-4, 3e-4, 8e-3];
+    blended_past_the_flat(chamfered_wedge, Blend::Round, &past);
+    blended_past_the_flat(chamfered_wedge, Blend::Chamfer, &past);
+}
+
+/// The same on a body known to 0.0005 only, as a STEP file can state it: the band of sizes that
+/// was refused is as much wider.
+#[test]
+fn a_blend_a_little_past_a_chamfer_s_corner_builds_on_a_body_known_coarsely() {
+    all_fixes();
+    let coarse = || {
+        let (_, mut b) = kernel_copy(&chamfered_wedge());
+        b.set_tolerance(5e-4);
+        built(|_| Ok(b))
+    };
+    let past = [1e-4, 3e-4, 6e-4, 1e-3, 2e-3, 3e-3, 5e-3, 1e-2];
+    blended_past_the_flat(coarse, Blend::Round, &past);
 }
 
 /// An L-shaped block 21 long: a floor 27 wide in front of a wall 5 thick and 11 high (y), with
