@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 25`: a new note takes `1 << 26` or above.
+/// Changes under way have taken numbers up to `1 << 26`: a new note takes `1 << 27` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -280,13 +280,16 @@ enum Note {
     /// A line of two faces beside an edge both bodies share was kept
     /// ([`ContactReadings::without_lines_beside`]).
     LineBeside = 1 << 24,
+    /// The section of a wall turned off level was taken as the wall's own curve
+    /// ([`ContactReadings::tracing_turned_walls`]).
+    WallsOwnCurve = 1 << 25,
     /// An edge was left whole at a vertex beside its end (#41625).
-    LeftWhole = 1 << 25,
+    LeftWhole = 1 << 26,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -312,6 +315,7 @@ impl Note {
         Self::AlongInPart,
         Self::ThinStrip,
         Self::LineBeside,
+        Self::WallsOwnCurve,
         Self::LeftWhole,
     ];
 }
@@ -469,8 +473,11 @@ pub struct ContactReadings {
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
     grazes: Grazes,
+    meetings: Meetings,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
+    /// ([`Self::tracing_turned_walls`])
+    traces_turned_walls: bool,
     /// Whether an edge is split beside its end ([`Self::splitting_beside_ends`]).
     split_beside_ends: bool,
 }
@@ -522,6 +529,47 @@ impl Grazes {
     #[must_use]
     pub fn kept_apart(&self) -> bool {
         self.kept_apart.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether the march along a crossing curve goes on over a point where another branch of the
+/// crossing meets its own (not upstream, tangency-labs/solidcraft#41868), or takes that point, as it
+/// does by default, for a step onto the branch beside it and comes to it in ever smaller steps
+/// (`TangentTracer::march`). Either can be the way that builds: the many points of the small steps
+/// can bend the curve, and some shells close only with them. So a shell that is refused after some
+/// march turned aside so is made again with the marches going on. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+pub struct Meetings {
+    stepped_over: bool,
+    turned_aside: Arc<AtomicBool>,
+}
+
+impl Meetings {
+    /// The march goes on over such a point.
+    #[must_use]
+    pub fn stepped_over() -> Self {
+        Self {
+            stepped_over: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::stepped_over`].
+    #[must_use]
+    pub const fn are_stepped_over(&self) -> bool {
+        self.stepped_over
+    }
+
+    /// Notes that a march turned aside at such a point.
+    pub fn note_turned_aside(&self) {
+        self.turned_aside.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a march turned aside at such a point.
+    #[must_use]
+    pub fn turned_aside(&self) -> bool {
+        self.turned_aside.load(Ordering::Relaxed)
     }
 }
 
@@ -773,6 +821,19 @@ impl ContactReadings {
     /// How an edge's two crossings of a face it grazes are held.
     pub(crate) const fn grazes(&self) -> &Grazes {
         &self.grazes
+    }
+
+    /// These readings, with the marches over points where two branches meet as `meetings` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_meetings(self, meetings: Meetings) -> Self {
+        Self { meetings, ..self }
+    }
+
+    /// How the marches take points where two branches meet.
+    #[must_use]
+    pub const fn meetings(&self) -> &Meetings {
+        &self.meetings
     }
 
     /// What these do with the crossings a curve's solve left out.
@@ -1184,6 +1245,37 @@ impl ContactReadings {
     #[must_use]
     pub fn had_line_beside(&self) -> bool {
         self.has(Note::LineBeside)
+    }
+}
+
+/// Whether the section of a spline wall turned off level, whose net is one curve and its translates
+/// but for rounding, is traced as any other or taken as the wall's own curve (not upstream,
+/// tangency-labs/solidcraft#41915), and whether one was so taken. Where another face runs along the
+/// wall, which of the two an operation comes out with hangs on the rounding.
+impl ContactReadings {
+    /// These readings with such a section traced. They note into the same record.
+    #[must_use]
+    pub fn tracing_turned_walls(&self) -> Self {
+        Self {
+            traces_turned_walls: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a section is traced ([`Self::tracing_turned_walls`]).
+    pub(crate) const fn traces_turned_walls(&self) -> bool {
+        self.traces_turned_walls
+    }
+
+    /// Notes that such a section was taken as the wall's own curve.
+    pub(crate) fn note_walls_own_curve(&self) {
+        self.keep(Note::WallsOwnCurve);
+    }
+
+    /// Whether one was, so an operation that failed may succeed with it traced.
+    #[must_use]
+    pub fn took_a_walls_own_curve(&self) -> bool {
+        self.has(Note::WallsOwnCurve)
     }
 }
 
@@ -5253,11 +5345,12 @@ mod tests {
                     readings.touched_along_a_strip(),
                     readings.along_in_part(),
                     readings.had_line_beside(),
+                    readings.took_a_walls_own_curve(),
                     readings.left_whole_beside_end(),
                 ],
             )
         };
-        let none = [false; 8];
+        let none = [false; 9];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5269,7 +5362,7 @@ mod tests {
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
-        let taken: [Take; 8] = [
+        let taken: [Take; 9] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5280,6 +5373,7 @@ mod tests {
                 assert!(!r.along_all_over().coincides_in_part());
             },
             ContactReadings::note_line_beside,
+            ContactReadings::note_walls_own_curve,
             |r| assert!(!r.splits_beside_end()),
         ];
         for (at, take) in taken.into_iter().enumerate() {
