@@ -128,12 +128,15 @@ pub fn runs_beside(path: &[PathSpan], rail: &[PathSpan], tol: f64) -> bool {
 
 fn runs_beside_from(path: &[PathSpan], rail: &[PathSpan], tol: f64) -> bool {
     let last = path.len().saturating_sub(1);
+    // The rail's place beside the path where the path starts, carried along it: every end is held to
+    // this one, so what is within `tol` on each of many spans can't add up along them.
+    let mut place: Option<Vec3> = None;
     let joined = |r: &[PathSpan]| match r {
         [one, next] => len3(next.start() - one.end()) <= tol,
         _ => false,
     };
     // (written so that a NaN is no match)
-    let beside = |i: usize, p: &PathSpan, q: &PathSpan| -> Option<bool> {
+    let mut beside = |i: usize, p: &PathSpan, q: &PathSpan| -> Option<bool> {
         let plain = |s: &PathSpan| match *s {
             PathSpan::Curve { plane, seg } => PathSpan::of_sketch(&plane, &seg),
             other => other,
@@ -145,11 +148,21 @@ fn runs_beside_from(path: &[PathSpan], rail: &[PathSpan], tol: f64) -> bool {
             crate::vector::dot(from.into(), t0.into()),
             crate::vector::dot(to.into(), t1.into()),
         );
-        Some(match (p, q) {
+        let (from, to) = (from - t0 * behind, to - t1 * past);
+        let before = *place.get_or_insert(from);
+        let after = match p {
+            PathSpan::Arc { axis, angle, .. } => {
+                rotate_about(before, Vec3::default(), unit3(axis)?, angle)
+            }
+            _ => before,
+        };
+        place = Some(after);
+        let held = len3(from - before) <= tol && len3(to - after) <= tol;
+        let runs = match (p, q) {
             (PathSpan::Line { .. }, PathSpan::Line { .. }) => {
                 let starts = behind.abs() <= tol || (i == 0 && behind < 0.0);
                 let ends = past.abs() <= tol || (i == last && past > 0.0);
-                starts && ends && len3((from - t0 * behind) - (to - t1 * past)) <= tol
+                starts && ends
             }
             (
                 PathSpan::Arc {
@@ -176,7 +189,8 @@ fn runs_beside_from(path: &[PathSpan], rail: &[PathSpan], tol: f64) -> bool {
                     && past.abs() <= tol
             }
             _ => false,
-        })
+        };
+        Some(held && runs)
     };
     !path.is_empty()
         && path.len() == rail.len()
@@ -1476,6 +1490,53 @@ mod tests {
             assert!(!runs_beside(&path, &rail, 1e-6), "{rail:?}");
         }
         assert!(!runs_beside(&[], &[], 1e-6));
+    }
+
+    /// A rail that leaves the path by less than the tolerance on each of 1,000 lines is 0.005 off at
+    /// the end: not beside it. One a constant distance away is, over as many lines.
+    #[test]
+    fn small_drifts_along_a_rail_add_up() {
+        let chain = |away: f64, drift: f64| -> Vec<PathSpan> {
+            let p = |i: u32| Vec3::new(f64::from(i), away + drift * f64::from(i), 0.0);
+            (0..1000)
+                .map(|i| PathSpan::Line {
+                    a: p(i),
+                    b: p(i + 1),
+                })
+                .collect()
+        };
+        let path = chain(0.0, 0.0);
+        assert!(runs_beside(&path, &chain(1.0, 0.0), 1e-5));
+        assert!(!runs_beside(&path, &chain(1.0, 5e-6), 1e-5));
+        assert!(!runs_beside(&path, &chain(1.0, -5e-6), 1e-5));
+    }
+
+    /// The same round twenty quarter turns: a rail whose turns are each 5e-6 wider than the one
+    /// before ends 1e-4 off.
+    #[test]
+    fn small_drifts_along_a_coil_add_up() {
+        let coil = |radius: f64, drift: f64| -> Vec<PathSpan> {
+            let mut at = Vec3::new(radius, 0.0, 0.0);
+            let mut center = Vec3::default();
+            let axis = Vec3::new(0.0, 0.0, 1.0);
+            (0..20)
+                .map(|_| {
+                    let turn = PathSpan::Arc {
+                        a: at,
+                        center,
+                        axis,
+                        angle: std::f64::consts::FRAC_PI_2,
+                    };
+                    at = turn.end();
+                    // the next turn's centre moves back from its start, which makes it wider
+                    center = center + (center - at) * (drift / len3(center - at));
+                    turn
+                })
+                .collect()
+        };
+        let path = coil(20.0, 0.0);
+        assert!(runs_beside(&path, &coil(12.0, 0.0), 1e-5));
+        assert!(!runs_beside(&path, &coil(12.0, 5e-6), 1e-5));
     }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal

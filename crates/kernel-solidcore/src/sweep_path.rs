@@ -350,10 +350,7 @@ fn rail_hits_either_way(rail: &[Vec3], plane: &Plane, pts: &[Vec3], tangents: &[
     }
     let turned: Vec<Vec3> = rail.iter().rev().copied().collect();
     let hits = rail_hits(&turned, plane, pts, tangents, run, tol);
-    let starts_beyond = match (pts.first(), rail.first(), turned.first()) {
-        (Some(start), Some(first), Some(last)) => last.dist(*start) < first.dist(*start),
-        _ => false,
-    };
+    let starts_beyond = pts.first().is_some_and(|&start| cad_geom::polyline::ends_nearer(rail, start));
     if hits.is_ok() || starts_beyond { hits } else { as_given }
 }
 

@@ -125,10 +125,17 @@ pub(super) fn beside_rails(
     refused: DocError,
     combine: impl Fn(&mut ModelState, Vec<Traced>) -> Result<()>,
 ) -> Result<()> {
-    if !matches!(refused, DocError::Kernel(_)) || cut_short(&refused) {
+    let DocError::Kernel(first) = &refused else { return Err(refused) };
+    if cut_short(&refused) {
         return Err(refused);
     }
-    let Ok(Some(plain)) = tools(doc, vals, f, &before, Rails::LeftOut) else { return Err(refused) };
+    // The kernel keeps the code of its last failure only, so the first one's is read before more fail.
+    let code = kernel::failure::code_for(first);
+    let plain = match tools(doc, vals, f, &before, Rails::LeftOut) {
+        Ok(Some(plain)) => plain,
+        Err(e) if cut_short(&e) => return Err(e),
+        Ok(None) | Err(_) => return Err(with_its_code(refused, code)),
+    };
     let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
     let mut again = before;
     match combine(&mut again, plain) {
@@ -140,12 +147,39 @@ pub(super) fn beside_rails(
         Err(e) if cut_short(&e) => Err(e),
         Err(_) => {
             JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
-            Err(refused)
+            Err(with_its_code(refused, code))
         }
+    }
+}
+
+/// `refused` with the `code` of its own failure, whatever failed in the kernel since.
+fn with_its_code(refused: DocError, code: Option<kernel::ErrorCode>) -> DocError {
+    match refused {
+        DocError::Kernel(e) => DocError::Kernel(kernel::failure::with_code(e, code)),
+        e => e,
     }
 }
 
 /// Whether `e` says that the work was stopped, or it was stopped meanwhile.
 fn cut_short(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first refusal keeps its words and its code when the second try fails in another way.
+    #[test]
+    fn the_first_refusal_keeps_its_code_after_another_failure() {
+        let failure = |call: &str| kernel::ErrorCode { call: call.into(), kind: 1, operation: call.into(), class: "refusal".into() };
+        let first = kernel::failure::with_code(kernel::KernelError::Failed("the first".into()), Some(failure("join")));
+        let code = kernel::failure::code_for(&first);
+        assert_eq!(code, Some(failure("join")));
+        let _ = kernel::failure::with_code(kernel::KernelError::Failed("the second".into()), Some(failure("cut")));
+        assert_eq!(kernel::failure::code_for(&first), None);
+        let kept = with_its_code(DocError::Kernel(first.clone()), code);
+        let its_own = |e: &kernel::KernelError| *e == first && kernel::failure::code_for(e) == Some(failure("join"));
+        assert!(matches!(&kept, DocError::Kernel(e) if its_own(e)), "{kept:?}");
+    }
 }
