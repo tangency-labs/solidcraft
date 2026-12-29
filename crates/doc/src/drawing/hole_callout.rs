@@ -442,8 +442,8 @@ fn later_face_copy(doc: &Document, model: &Model, id: u64) -> bool {
     let prefix = format!("F{id}:");
     model.results.iter().skip(from).filter(|r| !r.skipped && r.error.is_none()).any(|r| {
         let Some(g) = doc.feature(r.id).filter(|g| !g.suppressed) else { return false };
-        let FeatureKind::Pattern { faces, faces_body, .. } = &g.kind else { return false };
-        !faces.is_empty() && crate::eval::takes_face_of(&model.state_before(r.id), faces, faces_body, &prefix).unwrap_or(true)
+        matches!(&g.kind, FeatureKind::Pattern { faces, .. } if !faces.is_empty())
+            && crate::eval::takes_face_of(doc, &model.state_before(r.id), &r.state, g, &prefix).unwrap_or(true)
     })
 }
 

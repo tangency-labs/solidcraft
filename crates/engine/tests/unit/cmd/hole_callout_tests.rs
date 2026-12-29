@@ -1034,6 +1034,22 @@ fn a_hole_whose_faces_a_pattern_copies_is_not_supported_yet() {
     assert_eq!(callout(&mut s, "H")["status"], "resolved");
 }
 
+/// A hole moved after the pattern takes its wall away from the saved pick, which then lies
+/// nearer the plate's top: the check asks where the pattern itself put the pick.
+#[test]
+fn a_face_pattern_of_a_moved_hole_still_reads_as_copying_it() {
+    let mut s = crate::session();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 8], "diameter": 4, "name": "Other"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": [[-37, 15, 4]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [-25, 15, 8]}}));
+    assert!(!solid_at(&s, 0.0, 15.0, 4.0) && !solid_at(&s, 25.0, 15.0, 4.0), "the copies move too");
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.contains("picked faces")), "{c}");
+    assert_eq!(lines(&callout(&mut s, "Other")), ["⌀4.00 THRU"]);
+}
+
 #[test]
 fn the_copies_a_pattern_makes_of_a_hole_are_counted() {
     // Holes at x = -40, -20, 0 and 20, all through the plate (which ends at x = 50).

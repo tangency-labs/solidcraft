@@ -3,11 +3,11 @@
 
 use super::{
     Document, Feature, ModelBody, ModelState, Operation, Result, Traced, append_warning, apply_traced, body_at, body_world, count_copy_misses,
-    kernel, moved_in,
+    kernel, merged_pieces_resolved, moved_in,
 };
 use cad_values::Vec3;
 
-use crate::{BodyName, DocError, FacePick, Mat};
+use crate::{BodyName, DocError, FacePick, FeatureKind, Mat};
 
 /// The faces of `mb` picked at `points`, with those on the same surfaces.
 fn picked_faces(mb: &ModelBody, points: &[Vec3]) -> Result<Vec<usize>> {
@@ -26,16 +26,22 @@ fn picked_faces(mb: &ModelBody, points: &[Vec3]) -> Result<Vec<usize>> {
     Ok(kernel::with_same_surface(&mb.body, &picked))
 }
 
-/// Whether what `faces` of `faces_body` close in, in the model `st` the pattern starts from,
-/// takes a face whose name starts with `prefix`: the picked faces, and those added to close them.
-pub(crate) fn takes_face_of(st: &ModelState, faces: &[FacePick], faces_body: &Option<BodyName>, prefix: &str) -> Result<bool> {
-    let points: Vec<Vec3> = crate::plain(faces);
-    let i = body_at(st, faces_body, &points)?;
-    let Some(mb) = st.bodies.get(i).filter(|mb| !mb.body.is_mesh() && !mb.is_surface()) else { return Ok(false) };
-    let mut all = picked_faces(mb, &points)?;
-    all.extend(kernel::face_set_tool(&mb.body, &all).map(|set| set.added).unwrap_or_default());
+/// Whether what the Pattern of picked faces `f` closes in takes a face whose name starts with
+/// `prefix`: the picked faces, and those added to close them. `before` is the model `f` starts
+/// from and `after` the one it made, which keeps the picks where `f` moved them onto their named
+/// faces.
+pub(crate) fn takes_face_of(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, prefix: &str) -> Result<bool> {
+    let merged = merged_pieces_resolved(doc, before, f);
+    let f = merged.as_ref().unwrap_or(f);
+    let FeatureKind::Pattern { faces, faces_body, .. } = &f.kind else { return Ok(false) };
+    let points = after.named_faces.get(&f.id).cloned().unwrap_or_else(|| crate::plain(faces));
+    let i = body_at(before, faces_body, &points)?;
+    let Some(mb) = before.bodies.get(i).filter(|mb| !mb.body.is_mesh() && !mb.is_surface()) else { return Ok(false) };
+    let picked = picked_faces(mb, &points)?;
     let names = crate::naming::face_names(mb);
-    Ok(all.iter().any(|&i| names.get(i).is_some_and(|n| n.starts_with(prefix))))
+    let takes = |faces: &[usize]| faces.iter().any(|&i| names.get(i).is_some_and(|n| n.starts_with(prefix)));
+    // The names settle most cases without asking what else would close the shape.
+    Ok(takes(&picked) || takes(&kernel::face_set_tool(&mb.body, &picked).map(|set| set.added).unwrap_or_default()))
 }
 
 /// Copies what `faces` of `faces_body` close in by `mats`, the copies' transforms in the
