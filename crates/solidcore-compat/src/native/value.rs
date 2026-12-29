@@ -106,10 +106,7 @@ impl Object {
     /// The object of `entries`, or `None` when their keys are not strictly ascending.
     #[must_use]
     pub fn new(entries: Vec<(String, Value)>) -> Option<Self> {
-        entries
-            .windows(2)
-            .all(|w| matches!(w, [a, b] if a.0 < b.0))
-            .then_some(Self(entries))
+        entries.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0)).then_some(Self(entries))
     }
 
     /// Entries already checked to be strictly ascending.
@@ -120,11 +117,7 @@ impl Object {
     /// The value under `key`.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.0
-            .binary_search_by(|(k, _)| k.as_str().cmp(key))
-            .ok()
-            .and_then(|i| self.0.get(i))
-            .map(|(_, v)| v)
+        self.0.binary_search_by(|(k, _)| k.as_str().cmp(key)).ok().and_then(|i| self.0.get(i)).map(|(_, v)| v)
     }
 
     /// The entries, in key order.

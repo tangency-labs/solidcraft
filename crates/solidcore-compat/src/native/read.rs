@@ -14,29 +14,12 @@ const ENTRY_BYTES: usize = 5;
 /// The whole file: size, magic, one value, nothing after it.
 pub(super) fn file(bytes: &[u8], limits: &Limits) -> Result<Value, DecodeError> {
     if bytes.len() > limits.bytes {
-        return Err(DecodeError::new(
-            0,
-            DecodeCause::TooLarge {
-                bytes: bytes.len(),
-                limit: limits.bytes,
-            },
-        ));
+        return Err(DecodeError::new(0, DecodeCause::TooLarge { bytes: bytes.len(), limit: limits.bytes }));
     }
     magic(bytes)?;
-    let mut r = Reader {
-        bytes,
-        pos: MAGIC.len(),
-        limits,
-        values_left: limits.values,
-        owed_bytes: 0,
-        owed_values: 0,
-    };
+    let mut r = Reader { bytes, pos: MAGIC.len(), limits, values_left: limits.values, owed_bytes: 0, owed_values: 0 };
     let value = r.value(0)?;
-    if r.pos == bytes.len() {
-        Ok(value)
-    } else {
-        Err(DecodeError::new(r.pos, DecodeCause::Trailing))
-    }
+    if r.pos == bytes.len() { Ok(value) } else { Err(DecodeError::new(r.pos, DecodeCause::Trailing)) }
 }
 
 /// `SCBREP05`, or the cause: not a body file, another version, or too short to say.
@@ -73,19 +56,14 @@ impl<'a> Reader<'a> {
     /// The next `n` bytes, or [`DecodeCause::Truncated`] at their start.
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let end = self.pos.checked_add(n);
-        let chunk = end
-            .and_then(|end| self.bytes.get(self.pos..end))
-            .ok_or_else(|| DecodeError::new(self.pos, DecodeCause::Truncated))?;
+        let chunk = end.and_then(|end| self.bytes.get(self.pos..end)).ok_or_else(|| DecodeError::new(self.pos, DecodeCause::Truncated))?;
         self.pos += n;
         Ok(chunk)
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let chunk = self
-            .bytes
-            .get(self.pos..)
-            .and_then(<[u8]>::first_chunk::<N>)
-            .ok_or_else(|| DecodeError::new(self.pos, DecodeCause::Truncated))?;
+        let chunk =
+            self.bytes.get(self.pos..).and_then(<[u8]>::first_chunk::<N>).ok_or_else(|| DecodeError::new(self.pos, DecodeCause::Truncated))?;
         self.pos += N;
         Ok(*chunk)
     }
@@ -97,21 +75,10 @@ impl<'a> Reader<'a> {
     fn value(&mut self, depth: usize) -> Result<Value, DecodeError> {
         let at = self.pos;
         if depth > self.limits.depth {
-            return Err(DecodeError::new(
-                at,
-                DecodeCause::TooDeep {
-                    limit: self.limits.depth,
-                },
-            ));
+            return Err(DecodeError::new(at, DecodeCause::TooDeep { limit: self.limits.depth }));
         }
-        self.values_left = self.values_left.checked_sub(1).ok_or_else(|| {
-            DecodeError::new(
-                at,
-                DecodeCause::TooManyValues {
-                    limit: self.limits.values,
-                },
-            )
-        })?;
+        self.values_left =
+            self.values_left.checked_sub(1).ok_or_else(|| DecodeError::new(at, DecodeCause::TooManyValues { limit: self.limits.values }))?;
         let [tag] = self.fixed()?;
         Ok(match tag {
             0 => Value::Null,
@@ -147,13 +114,7 @@ impl<'a> Reader<'a> {
         let at = self.pos;
         let len = self.u32()?;
         if len as usize > self.limits.text_bytes {
-            return Err(DecodeError::new(
-                at,
-                DecodeCause::TextTooLong {
-                    len,
-                    limit: self.limits.text_bytes,
-                },
-            ));
+            return Err(DecodeError::new(at, DecodeCause::TextTooLong { len, limit: self.limits.text_bytes }));
         }
         let raw = self.take(len as usize)?;
         match core::str::from_utf8(raw) {
@@ -170,21 +131,10 @@ impl<'a> Reader<'a> {
         let count = self.u32()?;
         let n = count as usize;
         if n > self.limits.items {
-            return Err(DecodeError::new(
-                at,
-                DecodeCause::TooManyItems {
-                    count,
-                    limit: self.limits.items,
-                },
-            ));
+            return Err(DecodeError::new(at, DecodeCause::TooManyItems { count, limit: self.limits.items }));
         }
         if n > self.values_left.saturating_sub(self.owed_values) {
-            return Err(DecodeError::new(
-                at,
-                DecodeCause::TooManyValues {
-                    limit: self.limits.values,
-                },
-            ));
+            return Err(DecodeError::new(at, DecodeCause::TooManyValues { limit: self.limits.values }));
         }
         let need = n.saturating_mul(least);
         if need > self.remaining().saturating_sub(self.owed_bytes) {

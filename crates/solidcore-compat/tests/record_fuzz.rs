@@ -60,10 +60,7 @@ fn leaf() -> impl Strategy<Value = Value> {
         (i64::MIN..0).prop_map(Value::Negative),
         any::<u64>().prop_map(Value::Unsigned),
         (0u64..8).prop_map(Value::Unsigned),
-        any::<u64>()
-            .prop_map(f64::from_bits)
-            .prop_filter("finite", |x| x.is_finite() && x.abs() <= 1e12)
-            .prop_map(Value::Float),
+        any::<u64>().prop_map(f64::from_bits).prop_filter("finite", |x| x.is_finite() && x.abs() <= 1e12).prop_map(Value::Float),
         Just(Value::Float(0.5)),
         "[a-z_]{0,8}".prop_map(Value::Text),
         Just(Value::Array(vec![])),
@@ -72,13 +69,7 @@ fn leaf() -> impl Strategy<Value = Value> {
 }
 
 fn op() -> impl Strategy<Value = Op> {
-    prop_oneof![
-        Just(Op::Remove),
-        leaf().prop_map(Op::Replace),
-        Just(Op::Unknown),
-        (0usize..4).prop_map(Op::Truncate),
-        Just(Op::Duplicate),
-    ]
+    prop_oneof![Just(Op::Remove), leaf().prop_map(Op::Replace), Just(Op::Unknown), (0usize..4).prop_map(Op::Truncate), Just(Op::Duplicate),]
 }
 
 fn object_of(mut entries: Vec<(String, Value)>) -> Value {
@@ -133,11 +124,7 @@ fn apply(v: &Value, path: &[Seg], op: &Op) -> Option<Value> {
 }
 
 fn trees() -> Vec<Value> {
-    vec![
-        w::saved(&point()),
-        w::saved(&saved()),
-        decode_value(ISSUE_17016, &Limits::FORMAT).unwrap(),
-    ]
+    vec![w::saved(&point()), w::saved(&saved()), decode_value(ISSUE_17016, &Limits::FORMAT).unwrap()]
 }
 
 /// Whether every step of `path` exists in `v`.
@@ -160,11 +147,7 @@ fn check(tree: &Value) {
             assert!(r.check().is_ok());
         }
         Err(e) => {
-            assert!(
-                resolves(tree, &e.path),
-                "{} does not lead anywhere",
-                e.path_text()
-            );
+            assert!(resolves(tree, &e.path), "{} does not lead anywhere", e.path_text());
             assert!(!e.name().is_empty());
             assert!(!e.to_string().is_empty());
         }
@@ -174,11 +157,7 @@ fn check(tree: &Value) {
     match (read(&file(tree), &Limits::FORMAT), Saved::from_value(tree)) {
         (Ok(a), Ok(b)) => assert_eq!(a, b),
         (Err(ReadError::Record(a)), Err(b)) => assert_eq!(a, b),
-        (a, b) => panic!(
-            "the bytes and the tree disagree: {:?} / {:?}",
-            a.err(),
-            b.err()
-        ),
+        (a, b) => panic!("the bytes and the tree disagree: {:?} / {:?}", a.err(), b.err()),
     }
 }
 
@@ -259,8 +238,7 @@ fn arb_value() -> impl Strategy<Value = Value> {
     leaf().prop_recursive(5, 80, 6, move |inner| {
         prop_oneof![
             prop::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
-            prop::collection::vec((key.clone().prop_map(str::to_owned), inner), 0..6)
-                .prop_map(object_of),
+            prop::collection::vec((key.clone().prop_map(str::to_owned), inner), 0..6).prop_map(object_of),
         ]
     })
 }
@@ -360,18 +338,13 @@ fn every_field_removed_is_refused_unless_the_schema_marks_it_optional() {
                 continue;
             };
             // A chamfer's own `kind` is optional (offsets); a face's, curve's... `kind` tag is not.
-            let chamfer_kind = k == "kind"
-                && path.len() >= 2
-                && matches!(&path[path.len() - 2], Seg::Key(p) if p == "chamfer");
+            let chamfer_kind = k == "kind" && path.len() >= 2 && matches!(&path[path.len() - 2], Seg::Key(p) if p == "chamfer");
             let Some(tree) = apply(&base, path, &Op::Remove) else {
                 continue;
             };
             removed += 1;
             match Saved::from_value(&tree) {
-                Ok(_) => assert!(
-                    OPTIONAL.contains(&k.as_str()) || chamfer_kind,
-                    "removing {k} was accepted"
-                ),
+                Ok(_) => assert!(OPTIONAL.contains(&k.as_str()) || chamfer_kind, "removing {k} was accepted"),
                 Err(e) => {
                     refused += 1;
                     assert!(resolves(&tree, &e.path));
@@ -379,8 +352,5 @@ fn every_field_removed_is_refused_unless_the_schema_marks_it_optional() {
             }
         }
     }
-    assert!(
-        removed > 1000 && refused > removed / 2,
-        "{removed} removed, {refused} refused"
-    );
+    assert!(removed > 1000 && refused > removed / 2, "{removed} removed, {refused} refused");
 }

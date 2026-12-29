@@ -8,8 +8,8 @@
 mod common;
 
 use common::{float_offsets, object, same};
-use solidcraft_solidcore_compat::{DecodeCause, Limits, MAGIC, Value, decode_value};
 use scx_num::error::ErrorKind;
+use solidcraft_solidcore_compat::{DecodeCause, Limits, MAGIC, Value, decode_value};
 
 fn decode(bytes: &[u8]) -> Result<Value, solidcraft_solidcore_compat::DecodeError> {
     decode_value(bytes, &Limits::FORMAT)
@@ -40,41 +40,17 @@ fn point() -> Value {
                 ("version", Value::Unsigned(3)),
             ]),
         ),
-        (
-            "runtime",
-            object(vec![
-                ("coarse_missing", Value::Null),
-                ("size", Value::Float(2.5)),
-            ]),
-        ),
+        ("runtime", object(vec![("coarse_missing", Value::Null), ("size", Value::Float(2.5))])),
         (
             "solid",
             object(vec![
                 ("edges", Value::Array(vec![])),
                 ("faces", Value::Array(vec![])),
-                (
-                    "regions",
-                    Value::Array(vec![object(vec![
-                        ("shells", Value::Array(vec![Value::Unsigned(0)])),
-                        ("void", Value::Bool(true)),
-                    ])]),
-                ),
-                (
-                    "shells",
-                    Value::Array(vec![object(vec![(
-                        "Vertex",
-                        object(vec![("vertex", Value::Unsigned(0))]),
-                    )])]),
-                ),
+                ("regions", Value::Array(vec![object(vec![("shells", Value::Array(vec![Value::Unsigned(0)])), ("void", Value::Bool(true))])])),
+                ("shells", Value::Array(vec![object(vec![("Vertex", object(vec![("vertex", Value::Unsigned(0))]))])])),
                 ("tolerance", Value::Float(1e-7)),
                 ("version", Value::Unsigned(4)),
-                (
-                    "vertices",
-                    Value::Array(vec![object(vec![
-                        ("point", floats(&[1., -2.5, 3e5])),
-                        ("tolerance", Value::Float(1e-7)),
-                    ])]),
-                ),
+                ("vertices", Value::Array(vec![object(vec![("point", floats(&[1., -2.5, 3e5])), ("tolerance", Value::Float(1e-7))])])),
             ]),
         ),
     ])
@@ -108,10 +84,7 @@ fn a_file_is_its_tree_number_for_number() {
 #[test]
 fn the_first_fault_in_byte_order_is_reported() {
     let mut bytes = common::file(&Value::Array(vec![Value::Float(1.0), Value::Float(2.0)]));
-    let [a, b] = float_offsets(&Value::Array(vec![Value::Float(1.0), Value::Float(2.0)]))[..]
-    else {
-        panic!()
-    };
+    let [a, b] = float_offsets(&Value::Array(vec![Value::Float(1.0), Value::Float(2.0)]))[..] else { panic!() };
     bytes[b + 1..b + 9].copy_from_slice(&f64::NAN.to_le_bytes());
     bytes[a] = 9;
     assert_eq!(cause(&bytes), (a, DecodeCause::UnknownTag { found: 9 }));
@@ -120,13 +93,7 @@ fn the_first_fault_in_byte_order_is_reported() {
     let mut small = Limits::FORMAT;
     small.bytes = 8;
     let e = decode_value(b"NOTABODYFILE", &small).unwrap_err();
-    assert!(matches!(
-        e.cause,
-        DecodeCause::TooLarge {
-            bytes: 12,
-            limit: 8
-        }
-    ));
+    assert!(matches!(e.cause, DecodeCause::TooLarge { bytes: 12, limit: 8 }));
     assert_eq!(cause(b"NOTABODYFILE"), (0, DecodeCause::NotNative));
 }
 
@@ -135,29 +102,16 @@ fn the_first_fault_in_byte_order_is_reported() {
 /// depth 40 reads and to 60 is refused (the cap is 48).
 #[test]
 fn writer_limits_and_empty_collections() {
-    for empty in [
-        Value::Array(vec![]),
-        object(vec![]),
-        object(vec![("", Value::Array(vec![]))]),
-    ] {
+    for empty in [Value::Array(vec![]), object(vec![]), object(vec![("", Value::Array(vec![]))])] {
         let bytes = common::file(&empty);
         assert!(same(&decode(&bytes).unwrap(), &empty));
     }
     for x in [1e12, -1e12] {
-        assert!(same(
-            &decode(&common::file(&Value::Float(x))).unwrap(),
-            &Value::Float(x)
-        ));
+        assert!(same(&decode(&common::file(&Value::Float(x))).unwrap(), &Value::Float(x)));
         let past = f64::from_bits(x.to_bits() + 1);
-        assert_eq!(
-            cause(&common::file(&Value::Float(past))),
-            (8, DecodeCause::FloatTooLarge)
-        );
+        assert_eq!(cause(&common::file(&Value::Float(past))), (8, DecodeCause::FloatTooLarge));
     }
-    assert_eq!(
-        cause(&common::file(&Value::Float(1e13))).1,
-        DecodeCause::FloatTooLarge
-    );
+    assert_eq!(cause(&common::file(&Value::Float(1e13))).1, DecodeCause::FloatTooLarge);
     assert!(decode(&common::file(&nested(40, Value::Null))).is_ok());
     assert!(decode(&common::file(&nested(48, Value::Null))).is_ok());
     for depth in [49, 60] {
@@ -180,11 +134,7 @@ fn malformed_files_are_refused_and_never_panic() {
         let mut bad = bytes.clone();
         bad[i] ^= 0xff;
         if let Ok(v) = decode(&bad) {
-            assert_eq!(
-                common::file(&v),
-                bad,
-                "a file that reads is the tree's one spelling"
-            );
+            assert_eq!(common::file(&v), bad, "a file that reads is the tree's one spelling");
         }
     }
     for i in (0..ISSUE_17016.len()).step_by(211) {
@@ -197,16 +147,7 @@ fn malformed_files_are_refused_and_never_panic() {
     let mut huge = MAGIC.to_vec();
     huge.push(7);
     huge.extend(u32::MAX.to_le_bytes());
-    assert_eq!(
-        cause(&huge),
-        (
-            9,
-            DecodeCause::TooManyItems {
-                count: u32::MAX,
-                limit: 1_000_000
-            }
-        )
-    );
+    assert_eq!(cause(&huge), (9, DecodeCause::TooManyItems { count: u32::MAX, limit: 1_000_000 }));
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert_eq!(cause(&trailing), (bytes.len(), DecodeCause::Trailing));
@@ -219,19 +160,13 @@ fn malformed_files_are_refused_and_never_panic() {
 fn a_float_past_the_cap_is_refused_anywhere() {
     let tree = object(vec![("x", Value::Float(1e13))]);
     let at = float_offsets(&tree)[0];
-    assert_eq!(
-        cause(&common::file(&tree)),
-        (at, DecodeCause::FloatTooLarge)
-    );
+    assert_eq!(cause(&common::file(&tree)), (at, DecodeCause::FloatTooLarge));
 }
 
 /// `nonfinite_boundary_is_refused`: a NaN deep in the metadata is refused where it stands.
 #[test]
 fn nonfinite_boundary_is_refused() {
-    let tree = object(vec![(
-        "boundaries",
-        Value::Array(vec![Value::Array(vec![floats(&[0.0, 0.0, 0.0])])]),
-    )]);
+    let tree = object(vec![("boundaries", Value::Array(vec![Value::Array(vec![floats(&[0.0, 0.0, 0.0])])]))]);
     let mut bytes = common::file(&tree);
     let at = float_offsets(&tree)[0];
     bytes[at + 1..at + 9].copy_from_slice(&f64::NAN.to_le_bytes());
@@ -278,24 +213,14 @@ fn float_bits_round_trip() {
 /// source variants are `IS1b`'s.
 #[test]
 fn tiny_floats_keep_their_bits_nested() {
-    let tree = object(vec![(
-        "boundaries",
-        Value::Array(vec![Value::Array(vec![floats(&[
-            -0.,
-            1e-300,
-            f64::from_bits(1),
-        ])])]),
-    )]);
+    let tree = object(vec![("boundaries", Value::Array(vec![Value::Array(vec![floats(&[-0., 1e-300, f64::from_bits(1)])])]))]);
     let bytes = common::file(&tree);
     let back = decode(&bytes).unwrap();
     assert!(same(&back, &tree));
     assert_eq!(common::file(&back), bytes);
     let chain = |depth| (0..depth).fold(Value::Null, |v, _| object(vec![("source", v)]));
     assert!(decode(&common::file(&chain(40))).is_ok());
-    assert_eq!(
-        cause(&common::file(&chain(60))).1,
-        DecodeCause::TooDeep { limit: 48 }
-    );
+    assert_eq!(cause(&common::file(&chain(60))).1, DecodeCause::TooDeep { limit: 48 });
 }
 
 // ---- every cause --------------------------------------------------------------------------
@@ -311,23 +236,14 @@ fn the_magic_and_the_version() {
     let e = decode(b"SCBREP04\0").unwrap_err();
     assert_eq!((e.at, e.cause), (6, DecodeCause::Version { found: *b"04" }));
     assert_eq!(e.kind(), ErrorKind::Unsupported);
-    assert_eq!(
-        cause(b"SCBREP06\0").1,
-        DecodeCause::Version { found: *b"06" }
-    );
+    assert_eq!(cause(b"SCBREP06\0").1, DecodeCause::Version { found: *b"06" });
 }
 
 #[test]
 fn every_refusal_at_its_offset() {
     let file = |body: &[u8]| [&MAGIC[..], body].concat();
-    assert_eq!(
-        cause(&file(&[9])),
-        (8, DecodeCause::UnknownTag { found: 9 })
-    );
-    assert_eq!(
-        cause(&file(&[255])),
-        (8, DecodeCause::UnknownTag { found: 255 })
-    );
+    assert_eq!(cause(&file(&[9])), (8, DecodeCause::UnknownTag { found: 9 }));
+    assert_eq!(cause(&file(&[255])), (8, DecodeCause::UnknownTag { found: 255 }));
     assert_eq!(cause(&file(&[5, 0, 0])), (9, DecodeCause::Truncated));
     let mut signed = vec![3];
     signed.extend(0_i64.to_le_bytes());
@@ -341,11 +257,7 @@ fn every_refusal_at_its_offset() {
     text[n - 1] = 0xff;
     assert_eq!(cause(&file(&text)), (15, DecodeCause::NotUtf8));
     // An object's keys: ascending, unique.
-    for (keys, want) in [
-        (["a", "a"], DecodeCause::DuplicateKey),
-        (["b", "a"], DecodeCause::KeyOrder),
-        (["ab", "a"], DecodeCause::KeyOrder),
-    ] {
+    for (keys, want) in [(["a", "a"], DecodeCause::DuplicateKey), (["b", "a"], DecodeCause::KeyOrder), (["ab", "a"], DecodeCause::KeyOrder)] {
         let mut o = vec![8];
         common::count(2, &mut o);
         common::text(keys[0], &mut o);
@@ -362,10 +274,7 @@ fn every_refusal_at_its_offset() {
         o.push(0);
     }
     let back = decode(&file(&o)).unwrap();
-    assert_eq!(
-        back.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["a", "ab"]
-    );
+    assert_eq!(back.as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "ab"]);
     assert_eq!(back.as_object().unwrap().get("ab"), Some(&Value::Null));
     assert_eq!(back.as_object().unwrap().get("b"), None);
 }
@@ -380,35 +289,17 @@ fn the_caps_each_refuse_at_their_field() {
     let at = |v: &Value| decode_value(&common::file(v), &tight).map_err(|e| (e.at, e.cause));
     let three = Value::Array(vec![Value::Null; 3]);
     assert!(at(&three).is_ok());
-    assert_eq!(
-        at(&Value::Array(vec![Value::Null; 4])),
-        Err((9, DecodeCause::TooManyItems { count: 4, limit: 3 }))
-    );
+    assert_eq!(at(&Value::Array(vec![Value::Null; 4])), Err((9, DecodeCause::TooManyItems { count: 4, limit: 3 })));
     // Four values in all: the inner array's two items would make five, refused at its count.
     assert_eq!(
-        at(&Value::Array(vec![
-            Value::Null,
-            Value::Array(vec![Value::Null, Value::Null])
-        ])),
+        at(&Value::Array(vec![Value::Null, Value::Array(vec![Value::Null, Value::Null])])),
         Err((15, DecodeCause::TooManyValues { limit: 4 }))
     );
     assert_eq!(at(&nested(2, Value::Null)), Ok(nested(2, Value::Null)));
-    assert_eq!(
-        at(&nested(3, Value::Null)),
-        Err((8 + 3 * 5, DecodeCause::TooDeep { limit: 2 }))
-    );
-    assert_eq!(
-        at(&Value::Text("abc".into())),
-        Ok(Value::Text("abc".into()))
-    );
-    assert_eq!(
-        at(&Value::Text("abcd".into())),
-        Err((9, DecodeCause::TextTooLong { len: 4, limit: 3 }))
-    );
-    assert_eq!(
-        at(&object(vec![("abcd", Value::Null)])),
-        Err((13, DecodeCause::TextTooLong { len: 4, limit: 3 }))
-    );
+    assert_eq!(at(&nested(3, Value::Null)), Err((8 + 3 * 5, DecodeCause::TooDeep { limit: 2 })));
+    assert_eq!(at(&Value::Text("abc".into())), Ok(Value::Text("abc".into())));
+    assert_eq!(at(&Value::Text("abcd".into())), Err((9, DecodeCause::TextTooLong { len: 4, limit: 3 })));
+    assert_eq!(at(&object(vec![("abcd", Value::Null)])), Err((13, DecodeCause::TextTooLong { len: 4, limit: 3 })));
 }
 
 /// A count is checked against the bytes left after those owed to the collections already
@@ -434,16 +325,9 @@ fn nested_claims_cannot_share_the_bytes_left() {
     // of 5 values, is refused at the inner count (1 + 3 + 2 > 5).
     let mut tight = Limits::FORMAT;
     tight.values = 5;
-    let v = Value::Array(vec![
-        Value::Array(vec![Value::Null; 2]),
-        Value::Null,
-        Value::Null,
-    ]);
+    let v = Value::Array(vec![Value::Array(vec![Value::Null; 2]), Value::Null, Value::Null]);
     let e = decode_value(&common::file(&v), &tight).unwrap_err();
-    assert_eq!(
-        (e.at, e.cause),
-        (14, DecodeCause::TooManyValues { limit: 5 })
-    );
+    assert_eq!((e.at, e.cause), (14, DecodeCause::TooManyValues { limit: 5 }));
 }
 
 #[test]
@@ -454,13 +338,7 @@ fn the_size_cap_is_checked_first() {
     let e = decode_value(&common::file(&Value::Bool(true))[..], &small);
     assert!(e.is_ok());
     let e = decode_value(&common::file(&Value::Array(vec![])), &small).unwrap_err();
-    assert_eq!(
-        e.cause,
-        DecodeCause::TooLarge {
-            bytes: 13,
-            limit: 9
-        }
-    );
+    assert_eq!(e.cause, DecodeCause::TooLarge { bytes: 13, limit: 9 });
     assert_eq!(e.kind(), ErrorKind::Exhausted);
 }
 
@@ -482,18 +360,12 @@ fn causes_have_names_kinds_and_messages() {
 fn the_pins_saved_body_reads_and_writes_back_byte_for_byte() {
     let tree = decode(ISSUE_17016).unwrap();
     let top = tree.as_object().unwrap();
-    assert_eq!(
-        top.keys().collect::<Vec<_>>(),
-        ["metadata", "runtime", "solid"]
-    );
+    assert_eq!(top.keys().collect::<Vec<_>>(), ["metadata", "runtime", "solid"]);
     let solid = top.get("solid").unwrap().as_object().unwrap();
     assert_eq!(solid.get("version").unwrap().as_u64(), Some(4));
     assert_eq!(solid.get("faces").unwrap().as_array().unwrap().len(), 16);
     assert_eq!(common::file(&tree), ISSUE_17016);
     for n in (0..ISSUE_17016.len()).step_by(97) {
-        assert_eq!(
-            decode(&ISSUE_17016[..n]).unwrap_err().kind(),
-            ErrorKind::Refused
-        );
+        assert_eq!(decode(&ISSUE_17016[..n]).unwrap_err().kind(), ErrorKind::Refused);
     }
 }

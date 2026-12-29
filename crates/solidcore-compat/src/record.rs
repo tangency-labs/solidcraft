@@ -33,16 +33,14 @@ mod validate;
 pub use error::{ReadError, RecordCause, RecordError, Shape, Step, Want};
 pub use geom::{Curve, Curve2, Frame, Surface};
 pub use meta::{
-    Change, EdgeHistory, EdgeOrigin, FaceHistory, FaceOrigin, FacePaint, FaceSource, History,
-    METADATA_VERSION, Metadata, Paint, Runtime, Segment, SketchRegion,
+    Change, EdgeHistory, EdgeOrigin, FaceHistory, FaceOrigin, FacePaint, FaceSource, History, METADATA_VERSION, Metadata, Paint, Runtime, Segment,
+    SketchRegion,
 };
 pub use part::{Contact, Part, RegionContact};
-pub use topology::{
-    Brep, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, VERSION, Vertex,
-};
+pub use topology::{Brep, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, VERSION, Vertex};
 pub use validate::{
-    BlendWhy, MAX_BLEND_DEPTH, MAX_DEPTH, MAX_ITEMS, MAX_SHELLS, MAX_SPLINE_CONTROLS,
-    MAX_SPLINE_DEGREE, Site, StructureCause, StructureError, SweepWhy, Table,
+    BlendWhy, MAX_BLEND_DEPTH, MAX_DEPTH, MAX_ITEMS, MAX_SHELLS, MAX_SPLINE_CONTROLS, MAX_SPLINE_DEGREE, Site, StructureCause, StructureError,
+    SweepWhy, Table,
 };
 
 use crate::{Limits, Value, decode_value};
@@ -110,50 +108,28 @@ impl Saved {
         if let Some(c) = &m.color
             && !unit(c)
         {
-            return bad(
-                &[meta, Step::Field("color")],
-                "a colour channel is in 0 to 1",
-            );
+            return bad(&[meta, Step::Field("color")], "a colour channel is in 0 to 1");
         }
         if let Some(s) = &m.face_sources
             && s.len() != faces
         {
-            return bad(
-                &[meta, Step::Field("face_sources")],
-                "there is one face source per face",
-            );
+            return bad(&[meta, Step::Field("face_sources")], "there is one face source per face");
         }
         if let Some(h) = &m.history {
             let at = [meta, Step::Field("history")];
             if h.faces.len() != faces {
-                return bad(
-                    &[at[0], at[1], Step::Field("faces")],
-                    "there is one history entry per face",
-                );
+                return bad(&[at[0], at[1], Step::Field("faces")], "there is one history entry per face");
             }
             if h.edges.len() != edges {
-                return bad(
-                    &[at[0], at[1], Step::Field("edges")],
-                    "there is one history entry per edge",
-                );
+                return bad(&[at[0], at[1], Step::Field("edges")], "there is one history entry per edge");
             }
             if h.operands as usize > MAX_OPERANDS {
-                return bad(
-                    &[at[0], at[1], Step::Field("operands")],
-                    "the operand count is within the item cap",
-                );
+                return bad(&[at[0], at[1], Step::Field("operands")], "the operand count is within the item cap");
             }
             for (i, e) in h.edges.iter().enumerate() {
                 if let Some(j) = e.faces.iter().position(|&f| f as usize >= faces) {
                     return bad(
-                        &[
-                            at[0],
-                            at[1],
-                            Step::Field("edges"),
-                            Step::Item(i),
-                            Step::Field("faces"),
-                            Step::Item(j),
-                        ],
+                        &[at[0], at[1], Step::Field("edges"), Step::Item(i), Step::Field("faces"), Step::Item(j)],
                         "a history edge's face is a face of the body",
                     );
                 }
@@ -162,19 +138,13 @@ impl Saved {
         if let Some(p) = &m.paint {
             let at = [meta, Step::Field("paint")];
             if !unit(&[p.opacity]) {
-                return bad(
-                    &[at[0], at[1], Step::Field("opacity")],
-                    "an opacity is in 0 to 1",
-                );
+                return bad(&[at[0], at[1], Step::Field("opacity")], "an opacity is in 0 to 1");
             }
             for (i, x) in p.faces.iter().enumerate() {
                 let face = [at[0], at[1], Step::Field("faces"), Step::Item(i)];
                 let with = |s| [face[0], face[1], face[2], face[3], s];
                 if x.face as usize >= faces {
-                    return bad(
-                        &with(Step::Field("face")),
-                        "a painted face is a face of the body",
-                    );
+                    return bad(&with(Step::Field("face")), "a painted face is a face of the body");
                 }
                 if !unit(&x.color) {
                     return bad(&with(Step::Field("color")), "a colour channel is in 0 to 1");
@@ -185,10 +155,7 @@ impl Saved {
             }
         }
         if self.runtime.size < 0.0 {
-            return bad(
-                &[Step::Field("runtime"), Step::Field("size")],
-                "the size is not negative",
-            );
+            return bad(&[Step::Field("runtime"), Step::Field("size")], "the size is not negative");
         }
         Ok(())
     }

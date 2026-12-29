@@ -67,13 +67,7 @@ pub struct Limits {
 impl Limits {
     /// solidcore's caps for one body file: 256 MiB, 20,000,000 values, 1,000,000 items in a
     /// collection, nesting to depth 48, texts of 1 MiB.
-    pub const FORMAT: Self = Self {
-        bytes: 256 << 20,
-        values: 20_000_000,
-        items: 1_000_000,
-        depth: 48,
-        text_bytes: 1 << 20,
-    };
+    pub const FORMAT: Self = Self { bytes: 256 << 20, values: 20_000_000, items: 1_000_000, depth: 48, text_bytes: 1 << 20 };
 }
 
 impl Default for Limits {

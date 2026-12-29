@@ -27,11 +27,7 @@ impl Frame {
     /// [`RecordError`](super::RecordError) with the path of the field that failed.
     pub fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["origin", "x_axis", "y_axis"])?;
-        Ok(Self {
-            origin: f.req("origin", floats)?,
-            x_axis: f.req("x_axis", floats)?,
-            y_axis: f.req("y_axis", floats)?,
-        })
+        Ok(Self { origin: f.req("origin", floats)?, x_axis: f.req("x_axis", floats)?, y_axis: f.req("y_axis", floats)? })
     }
 }
 
@@ -105,51 +101,32 @@ impl Curve {
         match kind {
             "line" => {
                 let f = Fields::of(obj, &["end", "kind", "start"])?;
-                Ok(Self::Line {
-                    start: f.req("start", floats)?,
-                    end: f.req("end", floats)?,
-                })
+                Ok(Self::Line { start: f.req("start", floats)?, end: f.req("end", floats)? })
             }
             "circle" => {
                 let f = Fields::of(obj, &["frame", "kind", "radius"])?;
-                Ok(Self::Circle {
-                    frame: f.req("frame", Frame::from_value)?,
-                    radius: f.req("radius", float)?,
-                })
+                Ok(Self::Circle { frame: f.req("frame", Frame::from_value)?, radius: f.req("radius", float)? })
             }
             "ellipse" => {
                 let f = Fields::of(obj, &["frame", "kind", "radii"])?;
-                Ok(Self::Ellipse {
-                    frame: f.req("frame", Frame::from_value)?,
-                    radii: f.req("radii", floats)?,
-                })
+                Ok(Self::Ellipse { frame: f.req("frame", Frame::from_value)?, radii: f.req("radii", floats)? })
             }
             "polyline" => {
                 let f = Fields::of(obj, &["kind", "points"])?;
-                Ok(Self::Polyline {
-                    points: f.req("points", |v| list(v, floats))?,
-                })
+                Ok(Self::Polyline { points: f.req("points", |v| list(v, floats))? })
             }
             "spline" => {
                 let f = Fields::of(obj, &["kind", "knots", "points"])?;
-                Ok(Self::Spline {
-                    knots: f.req("knots", |v| list(v, float))?,
-                    points: f.req("points", |v| list(v, floats))?,
-                })
+                Ok(Self::Spline { knots: f.req("knots", |v| list(v, float))?, points: f.req("points", |v| list(v, floats))? })
             }
             "rational_spline" => {
                 let f = Fields::of(obj, &["homogeneous", "kind", "knots"])?;
-                Ok(Self::RationalSpline {
-                    knots: f.req("knots", |v| list(v, float))?,
-                    homogeneous: f.req("homogeneous", |v| list(v, floats))?,
-                })
+                Ok(Self::RationalSpline { knots: f.req("knots", |v| list(v, float))?, homogeneous: f.req("homogeneous", |v| list(v, floats))? })
             }
             "surface_intersection" => {
                 let f = Fields::of(obj, &["kind", "leader", "surfaces", "tolerance"])?;
                 Ok(Self::SurfaceIntersection {
-                    surfaces: Box::new(
-                        f.req("surfaces", |v| fixed(v, |s| Surface::read(s, depth + 1)))?,
-                    ),
+                    surfaces: Box::new(f.req("surfaces", |v| fixed(v, |s| Surface::read(s, depth + 1)))?),
                     leader: Box::new(f.req("leader", |v| Self::read(v, depth + 1))?),
                     tolerance: f.req("tolerance", float)?,
                 })
@@ -282,26 +259,15 @@ impl Surface {
         match kind {
             "plane" => {
                 let f = Fields::of(obj, &["kind", "origin", "u_axis", "v_axis"])?;
-                Ok(Self::Plane {
-                    origin: f.req("origin", floats)?,
-                    u_axis: f.req("u_axis", floats)?,
-                    v_axis: f.req("v_axis", floats)?,
-                })
+                Ok(Self::Plane { origin: f.req("origin", floats)?, u_axis: f.req("u_axis", floats)?, v_axis: f.req("v_axis", floats)? })
             }
             "plane_through" => {
                 let f = Fields::of(obj, &["kind", "origin", "u_point", "v_point"])?;
-                Ok(Self::PlaneThrough {
-                    origin: f.req("origin", floats)?,
-                    u_point: f.req("u_point", floats)?,
-                    v_point: f.req("v_point", floats)?,
-                })
+                Ok(Self::PlaneThrough { origin: f.req("origin", floats)?, u_point: f.req("u_point", floats)?, v_point: f.req("v_point", floats)? })
             }
             "cylinder" => {
                 let f = Fields::of(obj, &["frame", "kind", "radius"])?;
-                Ok(Self::Cylinder {
-                    frame: f.req("frame", Frame::from_value)?,
-                    radius: f.req("radius", float)?,
-                })
+                Ok(Self::Cylinder { frame: f.req("frame", Frame::from_value)?, radius: f.req("radius", float)? })
             }
             "cone" => {
                 let f = Fields::of(obj, &["frame", "half_angle", "kind", "radius_at_origin"])?;
@@ -313,22 +279,10 @@ impl Surface {
             }
             "sphere" => {
                 let f = Fields::of(obj, &["frame", "kind", "radius"])?;
-                Ok(Self::Sphere {
-                    frame: f.req("frame", Frame::from_value)?,
-                    radius: f.req("radius", float)?,
-                })
+                Ok(Self::Sphere { frame: f.req("frame", Frame::from_value)?, radius: f.req("radius", float)? })
             }
             "torus" => {
-                let f = Fields::of(
-                    obj,
-                    &[
-                        "frame",
-                        "kind",
-                        "major_radius",
-                        "minor_radius",
-                        "tube_start",
-                    ],
-                )?;
+                let f = Fields::of(obj, &["frame", "kind", "major_radius", "minor_radius", "tube_start"])?;
                 Ok(Self::Torus {
                     frame: f.req("frame", Frame::from_value)?,
                     major_radius: f.req("major_radius", float)?,
@@ -339,10 +293,7 @@ impl Surface {
             }
             "ball_patch" => {
                 let f = Fields::of(obj, &["center", "kind", "radius"])?;
-                Ok(Self::BallPatch {
-                    center: f.req("center", floats)?,
-                    radius: f.req("radius", float)?,
-                })
+                Ok(Self::BallPatch { center: f.req("center", floats)?, radius: f.req("radius", float)? })
             }
             "spline" => {
                 let f = Fields::of(obj, &["kind", "points", "u_knots", "v_knots"])?;
@@ -361,10 +312,7 @@ impl Surface {
                 })
             }
             "placed_revolution" => {
-                let f = Fields::of(
-                    obj,
-                    &["axis", "forward", "kind", "matrix", "origin", "profile"],
-                )?;
+                let f = Fields::of(obj, &["axis", "forward", "kind", "matrix", "origin", "profile"])?;
                 Ok(Self::PlacedRevolution {
                     profile: Box::new(f.req("profile", |v| Curve::read(v, depth + 1))?),
                     origin: f.req("origin", floats)?,
@@ -375,19 +323,11 @@ impl Surface {
             }
             "blend" => {
                 let f = Fields::of(obj, &["definition", "kind"])?;
-                Ok(Self::Blend {
-                    definition: Box::new(
-                        f.req("definition", |v| BlendDefinition::read(v, depth + 1))?,
-                    ),
-                })
+                Ok(Self::Blend { definition: Box::new(f.req("definition", |v| BlendDefinition::read(v, depth + 1))?) })
             }
             "sweep" => {
                 let f = Fields::of(obj, &["definition", "kind"])?;
-                Ok(Self::Sweep {
-                    definition: Box::new(
-                        f.req("definition", |v| SweepDefinition::read(v, depth + 1))?,
-                    ),
-                })
+                Ok(Self::Sweep { definition: Box::new(f.req("definition", |v| SweepDefinition::read(v, depth + 1))?) })
             }
             other => unknown_kind(other),
         }
@@ -424,17 +364,11 @@ impl Curve2 {
         match kind {
             "spline" => {
                 let f = Fields::of(obj, &["kind", "knots", "points"])?;
-                Ok(Self::Spline {
-                    knots: f.req("knots", |v| list(v, float))?,
-                    points: f.req("points", |v| list(v, floats))?,
-                })
+                Ok(Self::Spline { knots: f.req("knots", |v| list(v, float))?, points: f.req("points", |v| list(v, floats))? })
             }
             "rational_spline" => {
                 let f = Fields::of(obj, &["homogeneous", "kind", "knots"])?;
-                Ok(Self::RationalSpline {
-                    knots: f.req("knots", |v| list(v, float))?,
-                    homogeneous: f.req("homogeneous", |v| list(v, floats))?,
-                })
+                Ok(Self::RationalSpline { knots: f.req("knots", |v| list(v, float))?, homogeneous: f.req("homogeneous", |v| list(v, floats))? })
             }
             other => unknown_kind(other),
         }

@@ -11,13 +11,12 @@ mod common;
 use common::record_samples::*;
 use common::record_writer as w;
 use common::{file, same};
+use scx_num::error::ErrorKind;
 use solidcraft_solidcore_compat::record::blend::*;
 use solidcraft_solidcore_compat::record::{
-    Contact, Curve, Curve2, FaceSource, History, MAX_NEST, Metadata, Paint, RegionContact, Saved,
-    Segment, Step, Surface,
+    Contact, Curve, Curve2, FaceSource, History, MAX_NEST, Metadata, Paint, RegionContact, Saved, Segment, Step, Surface,
 };
 use solidcraft_solidcore_compat::{Limits, ReadError, RecordCause, RecordError, Value, decode_value, read};
-use scx_num::error::ErrorKind;
 
 const ISSUE_17016: &[u8] = include_bytes!("data/issue_17016_six_section_loft_boss.brep");
 
@@ -54,18 +53,10 @@ fn the_real_body_maps_and_writes_back_to_its_tree() {
     assert_eq!(h.edges.len(), saved.solid.edges.len());
     // Its face sources are one entry per face, null where there is none.
     let sources = saved.metadata.face_sources.as_ref().unwrap();
-    let in_tree = get(&tree, &["metadata", "face_sources"])
-        .as_array()
-        .unwrap();
+    let in_tree = get(&tree, &["metadata", "face_sources"]).as_array().unwrap();
     assert_eq!(sources.len(), 16);
-    assert_eq!(
-        sources.iter().filter(|s| s.is_some()).count(),
-        in_tree.iter().filter(|v| !v.is_null()).count()
-    );
-    assert_eq!(
-        saved.runtime.size,
-        get(&tree, &["runtime", "size"]).as_f64().unwrap()
-    );
+    assert_eq!(sources.iter().filter(|s| s.is_some()).count(), in_tree.iter().filter(|v| !v.is_null()).count());
+    assert_eq!(saved.runtime.size, get(&tree, &["runtime", "size"]).as_f64().unwrap());
 }
 
 /// `a_file_is_its_record_number_for_number`: a record written and read back is itself, on the
@@ -100,14 +91,8 @@ fn each_part_maps_on_its_own() {
     for s in segments() {
         assert_eq!(Segment::from_value(&w::segment(&s)).unwrap(), s);
     }
-    let rc = RegionContact {
-        regions: [1, 4],
-        contact: Contact::Edge,
-    };
-    assert_eq!(
-        RegionContact::from_value(&w::region_contact(&rc)).unwrap(),
-        rc
-    );
+    let rc = RegionContact { regions: [1, 4], contact: Contact::Edge };
+    assert_eq!(RegionContact::from_value(&w::region_contact(&rc)).unwrap(), rc);
     for c in [Contact::Vertex, Contact::Edge, Contact::Face] {
         let v = Value::Text(format!("{c:?}").to_lowercase());
         assert_eq!(Contact::from_value(&v).unwrap(), c);
@@ -115,10 +100,7 @@ fn each_part_maps_on_its_own() {
     let h = metadata(3, 2).history.unwrap();
     assert_eq!(History::from_value(&w::history(&h)).unwrap(), h);
     let m = metadata(3, 2);
-    assert_eq!(
-        Metadata::from_value(&w::metadata(&m)).unwrap().color,
-        m.color
-    );
+    assert_eq!(Metadata::from_value(&w::metadata(&m)).unwrap().color, m.color);
 }
 
 // ---- documented optional fields -----------------------------------------------------------
@@ -130,29 +112,18 @@ fn optional_fields_are_absent_or_null_and_two_default_by_name() {
     let tree = w::saved(&saved());
     // A face's `nurbs` missing or null: absent either way.
     let faces = ["solid", "faces", "1"];
-    let a = map(&set(
-        &tree,
-        &[faces[0], faces[1], faces[2], "nurbs"],
-        Value::Null,
-    ))
-    .unwrap();
+    let a = map(&set(&tree, &[faces[0], faces[1], faces[2], "nurbs"], Value::Null)).unwrap();
     assert!(a.solid.faces[1].nurbs.is_none());
     // Face 6 is the torus written with tube_start 0.5; absent it reads 0.0.
     let no_start = remove(&tree, &["solid", "faces", "6", "surface", "tube_start"]);
-    let Surface::Torus { tube_start, .. } = map(&no_start).unwrap().solid.faces[6].surface else {
-        panic!()
-    };
+    let Surface::Torus { tube_start, .. } = map(&no_start).unwrap().solid.faces[6].surface else { panic!() };
     assert_eq!(tube_start, 0.0);
     // The chamfer kind: absent is offsets, present reads as written.
     let surf = w::surface(&surfaces()[11]);
     let blend = |v: &Value| Surface::from_value(v).unwrap();
     let path = ["definition", "procedural", "chamfer", "kind"];
-    let Surface::Blend { definition } = blend(&remove(&surf, &path)) else {
-        panic!()
-    };
-    let BlendDefinition::Procedural(d) = *definition else {
-        panic!()
-    };
+    let Surface::Blend { definition } = blend(&remove(&surf, &path)) else { panic!() };
+    let BlendDefinition::Procedural(d) = *definition else { panic!() };
     assert_eq!(d.chamfer.unwrap().kind, ChamferKindRecord::Offsets);
 }
 
@@ -162,26 +133,11 @@ fn optional_fields_are_absent_or_null_and_two_default_by_name() {
 fn a_missing_field_is_refused_at_its_object() {
     let tree = w::saved(&saved());
     let t = remove(&tree, &["solid", "faces", "3", "domain"]);
-    assert_eq!(
-        refused(&t),
-        (
-            "solid.faces[3]".to_owned(),
-            RecordCause::Missing { field: "domain" }
-        )
-    );
+    assert_eq!(refused(&t), ("solid.faces[3]".to_owned(), RecordCause::Missing { field: "domain" }));
     let t = remove(&tree, &["runtime", "size"]);
-    assert_eq!(
-        refused(&t),
-        ("runtime".to_owned(), RecordCause::Missing { field: "size" })
-    );
+    assert_eq!(refused(&t), ("runtime".to_owned(), RecordCause::Missing { field: "size" }));
     let t = remove(&tree, &["solid", "faces", "3", "loops", "0", "kind"]);
-    assert_eq!(
-        refused(&t),
-        (
-            "solid.faces[3].loops[0]".to_owned(),
-            RecordCause::Missing { field: "kind" }
-        )
-    );
+    assert_eq!(refused(&t), ("solid.faces[3].loops[0]".to_owned(), RecordCause::Missing { field: "kind" }));
     // A required field the pin writes as null is still required: `preserve_boundaries`.
     let t = remove(&tree, &["metadata", "preserve_boundaries"]);
     assert!(matches!(refused(&t).1, RecordCause::Missing { .. }));
@@ -194,44 +150,15 @@ fn an_unknown_field_is_refused_at_its_object() {
         (vec!["zzz"], "<root>"),
         (vec!["solid", "zzz"], "solid"),
         (vec!["solid", "vertices", "1", "zzz"], "solid.vertices[1]"),
+        (vec!["solid", "faces", "11", "surface", "definition", "procedural", "zzz"], "solid.faces[11].surface.definition.procedural"),
         (
-            vec![
-                "solid",
-                "faces",
-                "11",
-                "surface",
-                "definition",
-                "procedural",
-                "zzz",
-            ],
-            "solid.faces[11].surface.definition.procedural",
-        ),
-        (
-            vec![
-                "solid",
-                "faces",
-                "12",
-                "surface",
-                "definition",
-                "exact_round",
-                "inputs",
-                "zzz",
-            ],
+            vec!["solid", "faces", "12", "surface", "definition", "exact_round", "inputs", "zzz"],
             "solid.faces[12].surface.definition.exact_round.inputs",
         ),
         (vec!["metadata", "history", "zzz"], "metadata.history"),
     ] {
         let t = set(&tree, &path, Value::Null);
-        assert_eq!(
-            refused(&t),
-            (
-                at.to_owned(),
-                RecordCause::Unknown {
-                    field: "zzz".to_owned()
-                }
-            ),
-            "{path:?}"
-        );
+        assert_eq!(refused(&t), (at.to_owned(), RecordCause::Unknown { field: "zzz".to_owned() }), "{path:?}");
     }
 }
 
@@ -240,54 +167,14 @@ fn a_wrong_kind_of_value_is_refused_at_its_field() {
     use solidcraft_solidcore_compat::record::{Shape, Want};
     let tree = w::saved(&saved());
     let wrong = |p: &[&str], v: Value, want: Want, found: Shape, at: &str| {
-        assert_eq!(
-            refused(&set(&tree, p, v)),
-            (
-                at.to_owned(),
-                RecordCause::WrongType {
-                    expected: want,
-                    found
-                }
-            ),
-            "{p:?}"
-        );
+        assert_eq!(refused(&set(&tree, p, v)), (at.to_owned(), RecordCause::WrongType { expected: want, found }), "{p:?}");
     };
     // An integer is not a float: solidcore writes every float field as a float.
-    wrong(
-        &["solid", "tolerance"],
-        Value::Unsigned(1),
-        Want::Float,
-        Shape::Unsigned,
-        "solid.tolerance",
-    );
-    wrong(
-        &["solid", "vertices", "0", "point", "2"],
-        Value::Negative(-1),
-        Want::Float,
-        Shape::Negative,
-        "solid.vertices[0].point[2]",
-    );
-    wrong(
-        &["solid", "regions", "1", "void"],
-        Value::Null,
-        Want::Bool,
-        Shape::Null,
-        "solid.regions[1].void",
-    );
-    wrong(
-        &["solid", "edges", "2", "uses"],
-        Value::Text("x".into()),
-        Want::Array,
-        Shape::Text,
-        "solid.edges[2].uses",
-    );
-    wrong(
-        &["solid", "shells", "0", "faces", "0", "face"],
-        Value::Float(1.0),
-        Want::Unsigned,
-        Shape::Float,
-        "solid.shells[0].faces[0].face",
-    );
+    wrong(&["solid", "tolerance"], Value::Unsigned(1), Want::Float, Shape::Unsigned, "solid.tolerance");
+    wrong(&["solid", "vertices", "0", "point", "2"], Value::Negative(-1), Want::Float, Shape::Negative, "solid.vertices[0].point[2]");
+    wrong(&["solid", "regions", "1", "void"], Value::Null, Want::Bool, Shape::Null, "solid.regions[1].void");
+    wrong(&["solid", "edges", "2", "uses"], Value::Text("x".into()), Want::Array, Shape::Text, "solid.edges[2].uses");
+    wrong(&["solid", "shells", "0", "faces", "0", "face"], Value::Float(1.0), Want::Unsigned, Shape::Float, "solid.shells[0].faces[0].face");
     wrong(
         &["solid", "faces", "2", "loops", "0", "edges", "0", "pcurve"],
         Value::Array(vec![]),
@@ -295,51 +182,19 @@ fn a_wrong_kind_of_value_is_refused_at_its_field() {
         Shape::Array,
         "solid.faces[2].loops[0].edges[0].pcurve",
     );
-    wrong(
-        &["metadata", "color"],
-        Value::Text("red".into()),
-        Want::Array,
-        Shape::Text,
-        "metadata.color",
-    );
-    wrong(
-        &["solid", "faces", "3", "loops", "0", "kind"],
-        Value::Unsigned(0),
-        Want::Text,
-        Shape::Unsigned,
-        "solid.faces[3].loops[0].kind",
-    );
+    wrong(&["metadata", "color"], Value::Text("red".into()), Want::Array, Shape::Text, "metadata.color");
+    wrong(&["solid", "faces", "3", "loops", "0", "kind"], Value::Unsigned(0), Want::Text, Shape::Unsigned, "solid.faces[3].loops[0].kind");
 }
 
 #[test]
 fn a_fixed_array_of_the_wrong_length_is_refused() {
     let tree = w::saved(&saved());
     for (p, at, found) in [
-        (
-            &["solid", "vertices", "0", "point"][..],
-            "solid.vertices[0].point",
-            2,
-        ),
-        (
-            &["solid", "faces", "0", "domain"],
-            "solid.faces[0].domain",
-            1,
-        ),
-        (
-            &["solid", "edges", "0", "vertices"],
-            "solid.edges[0].vertices",
-            3,
-        ),
-        (
-            &["solid", "edges", "6", "curve", "surfaces"],
-            "solid.edges[6].curve.surfaces",
-            1,
-        ),
-        (
-            &["solid", "faces", "10", "surface", "matrix", "3"],
-            "solid.faces[10].surface.matrix[3]",
-            3,
-        ),
+        (&["solid", "vertices", "0", "point"][..], "solid.vertices[0].point", 2),
+        (&["solid", "faces", "0", "domain"], "solid.faces[0].domain", 1),
+        (&["solid", "edges", "0", "vertices"], "solid.edges[0].vertices", 3),
+        (&["solid", "edges", "6", "curve", "surfaces"], "solid.edges[6].curve.surfaces", 1),
+        (&["solid", "faces", "10", "surface", "matrix", "3"], "solid.faces[10].surface.matrix[3]", 3),
         (&["metadata", "color"], "metadata.color", 4),
         (&["runtime", "coarse_missing"], "runtime.coarse_missing", 3),
     ] {
@@ -351,52 +206,27 @@ fn a_fixed_array_of_the_wrong_length_is_refused() {
         }
         let (path, cause) = refused(&set(&tree, p, Value::Array(new)));
         assert_eq!(path, at);
-        assert!(
-            matches!(cause, RecordCause::Length { found: n, .. } if n == found),
-            "{p:?}: {cause:?}"
-        );
+        assert!(matches!(cause, RecordCause::Length { found: n, .. } if n == found), "{p:?}: {cause:?}");
     }
 }
 
 #[test]
 fn integers_and_f32s_that_do_not_fit_are_refused() {
     let tree = w::saved(&saved());
-    let (path, cause) = refused(&set(
-        &tree,
-        &["solid", "edges", "0", "vertices", "1"],
-        Value::Unsigned(1 << 32),
-    ));
+    let (path, cause) = refused(&set(&tree, &["solid", "edges", "0", "vertices", "1"], Value::Unsigned(1 << 32)));
     assert_eq!(path, "solid.edges[0].vertices[1]");
     assert_eq!(cause, RecordCause::OutOfRange { what: "u32" });
     // u32::MAX fits.
-    assert!(
-        map(&set(
-            &tree,
-            &["solid", "regions", "1", "shells", "0"],
-            Value::Unsigned(u64::from(u32::MAX))
-        ))
-        .is_ok()
-    );
-    let boxes = sources()
-        .iter()
-        .position(|s| matches!(s, FaceSource::BoxFace { .. }))
-        .unwrap();
-    let (path, cause) = refused(&set(
-        &tree,
-        &["metadata", "face_sources", &boxes.to_string(), "axis"],
-        Value::Unsigned(256),
-    ));
+    assert!(map(&set(&tree, &["solid", "regions", "1", "shells", "0"], Value::Unsigned(u64::from(u32::MAX)))).is_ok());
+    let boxes = sources().iter().position(|s| matches!(s, FaceSource::BoxFace { .. })).unwrap();
+    let (path, cause) = refused(&set(&tree, &["metadata", "face_sources", &boxes.to_string(), "axis"], Value::Unsigned(256)));
     assert_eq!(path, format!("metadata.face_sources[{boxes}].axis"));
     assert_eq!(cause, RecordCause::OutOfRange { what: "u8" });
     // 0.1 is not an f32; the f32 nearest it, widened, is.
     let (path, cause) = refused(&set(&tree, &["metadata", "color", "1"], Value::Float(0.1)));
     assert_eq!(path, "metadata.color[1]");
     assert_eq!(cause, RecordCause::OutOfRange { what: "f32" });
-    let ok = set(
-        &tree,
-        &["metadata", "color", "1"],
-        Value::Float(f64::from(0.1f32)),
-    );
+    let ok = set(&tree, &["metadata", "color", "1"], Value::Float(f64::from(0.1f32)));
     assert_eq!(map(&ok).unwrap().metadata.color.unwrap()[1], 0.1f32);
 }
 
@@ -406,71 +236,27 @@ fn an_unknown_variant_is_refused_at_its_name() {
     let kind = |p: &[&str], name: &str, at: &str| {
         assert_eq!(
             refused(&set(&tree, p, Value::Text(name.into()))),
-            (
-                at.to_owned(),
-                RecordCause::UnknownVariant {
-                    found: name.to_owned()
-                }
-            ),
+            (at.to_owned(), RecordCause::UnknownVariant { found: name.to_owned() }),
             "{p:?}"
         );
     };
-    kind(
-        &["solid", "faces", "0", "surface", "kind"],
-        "wedge",
-        "solid.faces[0].surface.kind",
-    );
-    kind(
-        &["solid", "edges", "0", "curve", "kind"],
-        "Line",
-        "solid.edges[0].curve.kind",
-    );
-    kind(
-        &["solid", "shells", "1", "kind"],
-        "vertex2",
-        "solid.shells[1].kind",
-    );
-    kind(
-        &["metadata", "face_sources", "0", "kind"],
-        "box",
-        "metadata.face_sources[0].kind",
-    );
-    kind(
-        &["metadata", "history", "faces", "0", "change"],
-        "Kept",
-        "metadata.history.faces[0].change",
-    );
+    kind(&["solid", "faces", "0", "surface", "kind"], "wedge", "solid.faces[0].surface.kind");
+    kind(&["solid", "edges", "0", "curve", "kind"], "Line", "solid.edges[0].curve.kind");
+    kind(&["solid", "shells", "1", "kind"], "vertex2", "solid.shells[1].kind");
+    kind(&["metadata", "face_sources", "0", "kind"], "box", "metadata.face_sources[0].kind");
+    kind(&["metadata", "history", "faces", "0", "change"], "Kept", "metadata.history.faces[0].change");
     // The enums of a blend are spelled as serde spells them, so `procedural` and `Nurbs` differ
     // in case; a variant in the other's case is refused.
     kind(
-        &[
-            "solid",
-            "faces",
-            "11",
-            "surface",
-            "definition",
-            "procedural",
-            "supports",
-            "0",
-            "Nurbs",
-            "kind",
-        ],
+        &["solid", "faces", "11", "surface", "definition", "procedural", "supports", "0", "Nurbs", "kind"],
         "free",
         "solid.faces[11].surface.definition.procedural.supports[0].Nurbs.kind",
     );
     // An externally tagged variant of two entries, or none, is not a variant.
     let two = Value::Object(
-        solidcraft_solidcore_compat::Object::new(vec![
-            ("exact_round".to_owned(), Value::Null),
-            ("procedural".to_owned(), Value::Null),
-        ])
-        .unwrap(),
+        solidcraft_solidcore_compat::Object::new(vec![("exact_round".to_owned(), Value::Null), ("procedural".to_owned(), Value::Null)]).unwrap(),
     );
-    let (path, cause) = refused(&set(
-        &tree,
-        &["solid", "faces", "11", "surface", "definition"],
-        two,
-    ));
+    let (path, cause) = refused(&set(&tree, &["solid", "faces", "11", "surface", "definition"], two));
     assert_eq!(path, "solid.faces[11].surface.definition");
     assert_eq!(cause, RecordCause::VariantShape { entries: 2 });
 }
@@ -481,15 +267,7 @@ fn versions_other_than_those_read_are_unsupported() {
     for found in [3, 6] {
         let e = map(&set(&tree, &["solid", "version"], Value::Unsigned(found))).unwrap_err();
         assert_eq!(e.path_text(), "solid.version");
-        assert_eq!(
-            e.cause,
-            RecordCause::Version {
-                what: "solid",
-                found,
-                oldest: 4,
-                newest: 5
-            }
-        );
+        assert_eq!(e.cause, RecordCause::Version { what: "solid", found, oldest: 4, newest: 5 });
         assert_eq!(e.kind(), ErrorKind::Unsupported);
     }
     let e = map(&set(&tree, &["metadata", "version"], Value::Unsigned(2))).unwrap_err();
@@ -501,12 +279,7 @@ fn versions_other_than_those_read_are_unsupported() {
 fn geometry_nested_past_the_cap_is_refused_not_followed() {
     // A planar shell's source chain, `MAX_NEST + 5` deep.
     let seg = w::segment(&segments().remove(0));
-    let leaf = w::obj(vec![
-        ("kind", w::t("extrusion_side")),
-        ("segment", seg),
-        ("plane", Value::Null),
-        ("coalesced", w::b(false)),
-    ]);
+    let leaf = w::obj(vec![("kind", w::t("extrusion_side")), ("segment", seg), ("plane", Value::Null), ("coalesced", w::b(false))]);
     let chain = |n: usize| {
         (0..n).fold(leaf.clone(), |inner, _| {
             w::obj(vec![
@@ -544,27 +317,14 @@ fn a_float_built_past_the_value_reader_is_still_refused() {
 fn the_body_is_refused_before_the_metadata() {
     let tree = w::saved(&saved());
     let both = set(
-        &set(
-            &tree,
-            &["metadata", "boundaries"],
-            Value::Array(vec![Value::Array(vec![Value::Array(vec![
-                Value::Float(
-                    f64::NAN
-                );
-                3
-            ])])]),
-        ),
+        &set(&tree, &["metadata", "boundaries"], Value::Array(vec![Value::Array(vec![Value::Array(vec![Value::Float(f64::NAN); 3])])])),
         &["solid", "tolerance"],
         Value::Null,
     );
     assert_eq!(refused(&both).0, "solid.tolerance");
     // Fields are read first, in schema order; the rules that tie the metadata to the body run
     // after, so a field that does not read is reported before a rule that is broken.
-    let read_then_rule = set(
-        &set(&tree, &["metadata", "color"], w::fs(&[2.0, 0.0, 0.0])),
-        &["runtime", "size"],
-        Value::Null,
-    );
+    let read_then_rule = set(&set(&tree, &["metadata", "color"], w::fs(&[2.0, 0.0, 0.0])), &["runtime", "size"], Value::Null);
     assert_eq!(refused(&read_then_rule).0, "runtime.size");
 }
 
@@ -579,15 +339,8 @@ fn empty_metadata_and_empty_lists_map() {
     v.solid.faces = vec![];
     v.metadata.boundaries = Some(vec![]);
     v.metadata.face_sources = Some(vec![]);
-    v.metadata.history = Some(History {
-        operands: 0,
-        faces: vec![],
-        edges: vec![],
-    });
-    v.metadata.paint = Some(Paint {
-        opacity: 1.0,
-        faces: vec![],
-    });
+    v.metadata.history = Some(History { operands: 0, faces: vec![], edges: vec![] });
+    v.metadata.paint = Some(Paint { opacity: 1.0, faces: vec![] });
     assert_eq!(map(&w::saved(&v)).unwrap(), v);
 }
 
@@ -650,44 +403,14 @@ fn metadata_that_disagrees_with_its_body_is_refused() {
 fn nonfinite_metadata_is_refused_at_its_field() {
     let tree = w::saved(&saved());
     let nan = || Value::Float(f64::NAN);
-    let seg = sources()
-        .iter()
-        .position(|s| matches!(s, FaceSource::ExtrusionCap { .. }))
-        .unwrap()
-        .to_string();
+    let seg = sources().iter().position(|s| matches!(s, FaceSource::ExtrusionCap { .. })).unwrap().to_string();
     for (p, at) in [
-        (
-            vec!["metadata", "boundaries", "0", "1", "2"],
-            "metadata.boundaries[0][1][2]",
-        ),
-        (
-            vec!["metadata", "paint", "opacity"],
-            "metadata.paint.opacity",
-        ),
-        (
-            vec!["metadata", "paint", "faces", "0", "color", "0"],
-            "metadata.paint.faces[0].color[0]",
-        ),
-        (
-            vec![
-                "metadata",
-                "face_sources",
-                &seg,
-                "region",
-                "outer",
-                "1",
-                "radius",
-            ],
-            &format!("metadata.face_sources[{seg}].region.outer[1].radius"),
-        ),
-        (
-            vec!["metadata", "face_sources", &seg, "plane", "origin", "0"],
-            &format!("metadata.face_sources[{seg}].plane.origin[0]"),
-        ),
-        (
-            vec!["runtime", "coarse_missing", "0"],
-            "runtime.coarse_missing[0]",
-        ),
+        (vec!["metadata", "boundaries", "0", "1", "2"], "metadata.boundaries[0][1][2]"),
+        (vec!["metadata", "paint", "opacity"], "metadata.paint.opacity"),
+        (vec!["metadata", "paint", "faces", "0", "color", "0"], "metadata.paint.faces[0].color[0]"),
+        (vec!["metadata", "face_sources", &seg, "region", "outer", "1", "radius"], &format!("metadata.face_sources[{seg}].region.outer[1].radius")),
+        (vec!["metadata", "face_sources", &seg, "plane", "origin", "0"], &format!("metadata.face_sources[{seg}].plane.origin[0]")),
+        (vec!["runtime", "coarse_missing", "0"], "runtime.coarse_missing[0]"),
         (vec!["runtime", "size"], "runtime.size"),
     ] {
         let (path, cause) = refused(&set(&tree, &p, nan()));
@@ -728,23 +451,12 @@ fn a_size_keeps_its_bits_through_a_file() {
 fn every_face_source_round_trips_and_refuses_a_nan() {
     let all = sources();
     let mut s = saved();
-    s.metadata.face_sources = Some(
-        all.iter()
-            .cloned()
-            .map(Some)
-            .chain(std::iter::repeat(None))
-            .take(s.solid.faces.len())
-            .collect(),
-    );
+    s.metadata.face_sources = Some(all.iter().cloned().map(Some).chain(std::iter::repeat(None)).take(s.solid.faces.len()).collect());
     let tree = w::saved(&s);
     assert_eq!(read(&file(&tree), &Limits::FORMAT).unwrap(), s);
     for (i, src) in all.iter().enumerate() {
         let leaf = |p: &[&str]| {
-            let mut path = vec![
-                "metadata".to_owned(),
-                "face_sources".to_owned(),
-                i.to_string(),
-            ];
+            let mut path = vec!["metadata".to_owned(), "face_sources".to_owned(), i.to_string()];
             path.extend(p.iter().map(|x| (*x).to_owned()));
             path
         };
@@ -760,14 +472,7 @@ fn every_face_source_round_trips_and_refuses_a_nan() {
         let full = leaf(&nan_path);
         let full: Vec<&str> = full.iter().map(String::as_str).collect();
         let (path, cause) = refused(&set(&tree, &full, Value::Float(f64::INFINITY)));
-        assert_eq!(
-            path,
-            full.join(".")
-                .replace(".0", "[0]")
-                .replace(".1", "[1]")
-                .replace(".2", "[2]")
-                .replace(&format!(".{i}"), &format!("[{i}]"))
-        );
+        assert_eq!(path, full.join(".").replace(".0", "[0]").replace(".1", "[1]").replace(".2", "[2]").replace(&format!(".{i}"), &format!("[{i}]")));
         assert_eq!(cause, RecordCause::NonFinite);
     }
 }
@@ -800,11 +505,7 @@ fn schema_5_reads_as_4_and_names_its_offset_definitions() {
         if matches!(&f.surface, Surface::Blend { definition }
             if matches!(definition.as_ref(), BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_)))
         {
-            f.surface = Surface::Plane {
-                origin: [0.0; 3],
-                u_axis: [1.0, 0.0, 0.0],
-                v_axis: [0.0, 1.0, 0.0],
-            };
+            f.surface = Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
         }
     }
     assert!(!w::has_offset(&plain.solid));
@@ -814,12 +515,7 @@ fn schema_5_reads_as_4_and_names_its_offset_definitions() {
     assert_eq!(four, five);
     // With them, schema 4 is refused by name at the first offset's face (the pin's gate).
     let first = |offset: fn(&BlendDefinition) -> bool| {
-        saved()
-            .solid
-            .faces
-            .iter()
-            .position(|f| matches!(&f.surface, Surface::Blend { definition } if offset(definition)))
-            .unwrap()
+        saved().solid.faces.iter().position(|f| matches!(&f.surface, Surface::Blend { definition } if offset(definition))).unwrap()
     };
     let offset = first(|d| matches!(d, BlendDefinition::Offset(_)));
     let blend_offset = first(|d| matches!(d, BlendDefinition::BlendOffset(_)));
@@ -829,41 +525,18 @@ fn schema_5_reads_as_4_and_names_its_offset_definitions() {
     assert_eq!(e.cause.to_string(), "an offset needs record version 5");
     assert_eq!(e.kind(), ErrorKind::Refused);
     let mut only_blend = saved();
-    only_blend.solid.faces[offset].surface = Surface::Plane {
-        origin: [0.0; 3],
-        u_axis: [1.0, 0.0, 0.0],
-        v_axis: [0.0, 1.0, 0.0],
-    };
-    let e = map(&set(
-        &w::saved(&only_blend),
-        &["solid", "version"],
-        Value::Unsigned(4),
-    ))
-    .unwrap_err();
-    assert_eq!(
-        e.path_text(),
-        format!("solid.faces[{blend_offset}].surface")
-    );
-    assert_eq!(
-        e.cause.to_string(),
-        "an offset of a blend by its definition needs record version 5"
-    );
+    only_blend.solid.faces[offset].surface = Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let e = map(&set(&w::saved(&only_blend), &["solid", "version"], Value::Unsigned(4))).unwrap_err();
+    assert_eq!(e.path_text(), format!("solid.faces[{blend_offset}].surface"));
+    assert_eq!(e.cause.to_string(), "an offset of a blend by its definition needs record version 5");
     map(&tree).unwrap();
     let five = set(&tree, &["solid", "version"], Value::Unsigned(5));
     let refused = |what: &str, v: Value| {
         let def = Value::Object(solidcraft_solidcore_compat::Object::new(vec![(what.to_owned(), v)]).unwrap());
-        map(&set(
-            &five,
-            &["solid", "faces", "11", "surface", "definition"],
-            def,
-        ))
-        .unwrap_err()
+        map(&set(&five, &["solid", "faces", "11", "surface", "definition"], def)).unwrap_err()
     };
     let e = refused("blend_offset", Value::Null);
-    assert_eq!(
-        e.path_text(),
-        "solid.faces[11].surface.definition.blend_offset"
-    );
+    assert_eq!(e.path_text(), "solid.faces[11].surface.definition.blend_offset");
     assert_eq!(e.kind(), ErrorKind::Refused);
 
     let e = refused("offset", Value::Null);

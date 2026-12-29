@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 
 use common::same;
 use proptest::prelude::*;
+use scx_num::error::ErrorKind;
 use solidcraft_solidcore_compat::native::MAX_FLOAT;
 use solidcraft_solidcore_compat::{Limits, MAGIC, Object, Value, decode_value};
-use scx_num::error::ErrorKind;
 
 fn text(most: usize) -> impl Strategy<Value = String> {
     prop::collection::vec(any::<char>(), 0..=most).prop_map(String::from_iter)
@@ -25,19 +25,8 @@ fn leaf() -> impl Strategy<Value = Value> {
         any::<bool>().prop_map(Value::Bool),
         (i64::MIN..0).prop_map(Value::Negative),
         any::<u64>().prop_map(Value::Unsigned),
-        any::<u64>()
-            .prop_map(f64::from_bits)
-            .prop_filter("finite, within the cap", |x| x.is_finite()
-                && x.abs() <= MAX_FLOAT)
-            .prop_map(Value::Float),
-        prop_oneof![
-            Just(0.0),
-            Just(-0.0),
-            Just(1e12),
-            Just(-1e12),
-            Just(f64::from_bits(1))
-        ]
-        .prop_map(Value::Float),
+        any::<u64>().prop_map(f64::from_bits).prop_filter("finite, within the cap", |x| x.is_finite() && x.abs() <= MAX_FLOAT).prop_map(Value::Float),
+        prop_oneof![Just(0.0), Just(-0.0), Just(1e12), Just(-1e12), Just(f64::from_bits(1))].prop_map(Value::Float),
         text(6).prop_map(Value::Text),
     ]
 }
@@ -46,9 +35,8 @@ fn tree() -> impl Strategy<Value = Value> {
     leaf().prop_recursive(6, 64, 6, |inner| {
         prop_oneof![
             prop::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
-            prop::collection::btree_map(text(4), inner, 0..6).prop_map(|m: BTreeMap<_, _>| {
-                Value::Object(Object::new(m.into_iter().collect()).unwrap())
-            }),
+            prop::collection::btree_map(text(4), inner, 0..6)
+                .prop_map(|m: BTreeMap<_, _>| { Value::Object(Object::new(m.into_iter().collect()).unwrap()) }),
         ]
     })
 }

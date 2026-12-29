@@ -106,10 +106,7 @@ impl RecordError {
     /// The error `cause` at the root; callers add steps with [`RecordError::within`].
     #[must_use]
     pub const fn new(cause: RecordCause) -> Self {
-        Self {
-            path: Vec::new(),
-            cause,
-        }
+        Self { path: Vec::new(), cause }
     }
 
     /// This error seen from one level up: `step` goes first in the path.
@@ -295,23 +292,10 @@ impl fmt::Display for RecordCause {
             }
             Self::OutOfRange { what } => write!(f, "the number does not fit {what}"),
             Self::NonFinite => f.write_str("a float is a NaN, an infinity or past 1e12 in size"),
-            Self::Version {
-                what,
-                found,
-                oldest,
-                newest,
-            } if oldest == newest => {
+            Self::Version { what, found, oldest, newest } if oldest == newest => {
                 write!(f, "{what} version {found}, this reader reads {newest}")
             }
-            Self::Version {
-                what,
-                found,
-                oldest,
-                newest,
-            } => write!(
-                f,
-                "{what} version {found}, this reader reads {oldest} to {newest}"
-            ),
+            Self::Version { what, found, oldest, newest } => write!(f, "{what} version {found}, this reader reads {oldest} to {newest}"),
             Self::Inconsistent { what } => f.write_str(what),
             Self::TooDeep { limit } => write!(f, "geometry nests past {limit} levels"),
         }

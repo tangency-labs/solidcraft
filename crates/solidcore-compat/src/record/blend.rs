@@ -8,10 +8,7 @@
 //! one refuses it, as it does everywhere (research 86, `IS1b` as built).
 
 use super::error::Step;
-use super::read::{
-    External, Fields, R, boolean, external, fixed, float, floats, list, nest, text, u32_of,
-    unknown_variant, within,
-};
+use super::read::{External, Fields, R, boolean, external, fixed, float, floats, list, nest, text, u32_of, unknown_variant, within};
 use crate::Value;
 
 /// A face's blend definition.
@@ -353,10 +350,7 @@ pub struct ExactRoundDefinition {
 /// A unit enum spelled as bare text: `names` pairs each spelling with its variant.
 fn unit<T: Copy>(v: &Value, names: &[(&str, T)]) -> R<T> {
     let s = text(v)?;
-    names
-        .iter()
-        .find(|(n, _)| *n == s)
-        .map_or_else(|| unknown_variant(s), |(_, t)| Ok(*t))
+    names.iter().find(|(n, _)| *n == s).map_or_else(|| unknown_variant(s), |(_, t)| Ok(*t))
 }
 
 impl BlendDefinition {
@@ -372,22 +366,18 @@ impl BlendDefinition {
     pub(super) fn read(v: &Value, depth: usize) -> R<Self> {
         nest(depth)?;
         match external(v)? {
-            External::Entry("procedural", x) => super::read::at(
-                Step::Field("procedural"),
-                BlendDefinitionRecord::read(x, depth + 1).map(|d| Self::Procedural(Box::new(d))),
-            ),
-            External::Entry("exact_round", x) => super::read::at(
-                Step::Field("exact_round"),
-                ExactRoundDefinition::read(x, depth + 1).map(|d| Self::ExactRound(Box::new(d))),
-            ),
-            External::Entry("offset", x) => super::read::at(
-                Step::Field("offset"),
-                OffsetDefinitionRecord::read(x).map(|d| Self::Offset(Box::new(d))),
-            ),
-            External::Entry("blend_offset", x) => super::read::at(
-                Step::Field("blend_offset"),
-                BlendOffsetRecord::read(x, depth + 1).map(|d| Self::BlendOffset(Box::new(d))),
-            ),
+            External::Entry("procedural", x) => {
+                super::read::at(Step::Field("procedural"), BlendDefinitionRecord::read(x, depth + 1).map(|d| Self::Procedural(Box::new(d))))
+            }
+            External::Entry("exact_round", x) => {
+                super::read::at(Step::Field("exact_round"), ExactRoundDefinition::read(x, depth + 1).map(|d| Self::ExactRound(Box::new(d))))
+            }
+            External::Entry("offset", x) => {
+                super::read::at(Step::Field("offset"), OffsetDefinitionRecord::read(x).map(|d| Self::Offset(Box::new(d))))
+            }
+            External::Entry("blend_offset", x) => {
+                super::read::at(Step::Field("blend_offset"), BlendOffsetRecord::read(x, depth + 1).map(|d| Self::BlendOffset(Box::new(d))))
+            }
             External::Entry(other, _) | External::Unit(other) => unknown_variant(other),
         }
     }
@@ -395,10 +385,7 @@ impl BlendDefinition {
 
 impl NurbsCurveRecord {
     fn read(v: &Value) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &["degree", "dim", "knots", "points", "points_3d", "weights"],
-        )?;
+        let f = Fields::new(v, &["degree", "dim", "knots", "points", "points_3d", "weights"])?;
         Ok(Self {
             dim: f.req("dim", u32_of)?,
             points_3d: f.req("points_3d", boolean)?,
@@ -412,13 +399,7 @@ impl NurbsCurveRecord {
 
 impl NurbsSurfaceRecord {
     fn read(v: &Value) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &[
-                "points", "u_count", "u_degree", "u_knots", "v_count", "v_degree", "v_knots",
-                "weights",
-            ],
-        )?;
+        let f = Fields::new(v, &["points", "u_count", "u_degree", "u_knots", "v_count", "v_degree", "v_knots", "weights"])?;
         Ok(Self {
             u_degree: f.req("u_degree", u32_of)?,
             v_degree: f.req("v_degree", u32_of)?,
@@ -434,10 +415,7 @@ impl NurbsSurfaceRecord {
 
 impl RevolutionRecord {
     fn read(v: &Value) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &["origin", "radius", "semi_angle_deg", "x_axis", "y_axis"],
-        )?;
+        let f = Fields::new(v, &["origin", "radius", "semi_angle_deg", "x_axis", "y_axis"])?;
         Ok(Self {
             origin: f.req("origin", floats)?,
             x_axis: f.req("x_axis", floats)?,
@@ -477,10 +455,9 @@ impl SupportRecord {
                     plane: f.opt("plane", PlaneSupportRecord::read)?,
                 })
             }),
-            External::Entry("Blend", x) => super::read::at(
-                Step::Field("Blend"),
-                ProceduralBlendRecord::read(x, depth + 1).map(|b| Self::Blend(Box::new(b))),
-            ),
+            External::Entry("Blend", x) => {
+                super::read::at(Step::Field("Blend"), ProceduralBlendRecord::read(x, depth + 1).map(|b| Self::Blend(Box::new(b))))
+            }
             External::Entry(other, _) | External::Unit(other) => unknown_variant(other),
         }
     }
@@ -493,13 +470,9 @@ impl RadiusRecord {
             External::Unit("EqualSetback") => Ok(Self::EqualSetback),
             External::Entry("Constant", x) => within(Step::Field("Constant"), || {
                 let f = Fields::new(x, &["offsets"])?;
-                Ok(Self::Constant {
-                    offsets: f.req("offsets", floats)?,
-                })
+                Ok(Self::Constant { offsets: f.req("offsets", floats)? })
             }),
-            External::Entry("Law", x) => {
-                super::read::at(Step::Field("Law"), NurbsCurveRecord::read(x).map(Self::Law))
-            }
+            External::Entry("Law", x) => super::read::at(Step::Field("Law"), NurbsCurveRecord::read(x).map(Self::Law)),
             External::Entry(other, _) | External::Unit(other) => unknown_variant(other),
         }
     }
@@ -508,19 +481,12 @@ impl RadiusRecord {
 impl ChamferSizeRecord {
     fn read(v: &Value) -> R<Self> {
         match external(v)? {
-            External::Entry("Distances", x) => {
-                super::read::at(Step::Field("Distances"), floats(x).map(Self::Distances))
-            }
+            External::Entry("Distances", x) => super::read::at(Step::Field("Distances"), floats(x).map(Self::Distances)),
             External::Entry("DistanceAngle", x) => within(Step::Field("DistanceAngle"), || {
                 let f = Fields::new(x, &["angle", "distance"])?;
-                Ok(Self::DistanceAngle {
-                    distance: f.req("distance", float)?,
-                    angle: f.req("angle", float)?,
-                })
+                Ok(Self::DistanceAngle { distance: f.req("distance", float)?, angle: f.req("angle", float)? })
             }),
-            External::Entry("Chord", x) => {
-                super::read::at(Step::Field("Chord"), float(x).map(Self::Chord))
-            }
+            External::Entry("Chord", x) => super::read::at(Step::Field("Chord"), float(x).map(Self::Chord)),
             External::Entry(other, _) | External::Unit(other) => unknown_variant(other),
         }
     }
@@ -533,15 +499,7 @@ impl ChamferRecord {
             size: f.req("size", ChamferSizeRecord::read)?,
             wedge: f.req("wedge", float)?,
             kind: f
-                .opt("kind", |v| {
-                    unit(
-                        v,
-                        &[
-                            ("Offsets", ChamferKindRecord::Offsets),
-                            ("Setbacks", ChamferKindRecord::Setbacks),
-                        ],
-                    )
-                })?
+                .opt("kind", |v| unit(v, &[("Offsets", ChamferKindRecord::Offsets), ("Setbacks", ChamferKindRecord::Setbacks)]))?
                 .unwrap_or_default(),
         })
     }
@@ -550,11 +508,7 @@ impl ChamferRecord {
 impl ParameterMapRecord {
     fn read(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["a", "b", "swapped"])?;
-        Ok(Self {
-            a: f.req("a", floats)?,
-            b: f.req("b", floats)?,
-            swapped: f.req("swapped", boolean)?,
-        })
+        Ok(Self { a: f.req("a", floats)?, b: f.req("b", floats)?, swapped: f.req("swapped", boolean)? })
     }
 }
 
@@ -564,21 +518,7 @@ fn supports(v: &Value, depth: usize) -> R<[SupportRecord; 2]> {
 
 impl BlendDefinitionRecord {
     fn read(v: &Value, depth: usize) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &[
-                "bound",
-                "chamfer",
-                "leader",
-                "map",
-                "order",
-                "radius",
-                "seeds",
-                "sides",
-                "supports",
-                "thumbweight",
-            ],
-        )?;
+        let f = Fields::new(v, &["bound", "chamfer", "leader", "map", "order", "radius", "seeds", "sides", "supports", "thumbweight"])?;
         Ok(Self {
             supports: f.req("supports", |v| supports(v, depth))?,
             sides: f.req("sides", floats)?,
@@ -632,10 +572,7 @@ impl PlaneSupportRecord {
 impl ProceduralBlendRecord {
     fn read(v: &Value, depth: usize) -> R<Self> {
         let f = Fields::new(v, &["definition", "net"])?;
-        Ok(Self {
-            definition: f.req("definition", |v| BlendDefinitionRecord::read(v, depth))?,
-            net: f.req("net", NurbsSurfaceRecord::read)?,
-        })
+        Ok(Self { definition: f.req("definition", |v| BlendDefinitionRecord::read(v, depth))?, net: f.req("net", NurbsSurfaceRecord::read)? })
     }
 }
 
@@ -676,17 +613,7 @@ impl ExactNetKindRecord {
 
 impl ClassInputsRecord {
     fn read(v: &Value) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &[
-                "ball_on_collapsed",
-                "centre",
-                "offsets",
-                "radii_can_change",
-                "tol",
-                "uv",
-            ],
-        )?;
+        let f = Fields::new(v, &["ball_on_collapsed", "centre", "offsets", "radii_can_change", "tol", "uv"])?;
         Ok(Self {
             uv: f.req("uv", |v| fixed(v, floats))?,
             offsets: f.req("offsets", floats)?,
@@ -701,30 +628,13 @@ impl ClassInputsRecord {
 impl LeaderMapRecord {
     fn read(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["a", "along_v", "b"])?;
-        Ok(Self {
-            a: f.req("a", float)?,
-            b: f.req("b", float)?,
-            along_v: f.req("along_v", boolean)?,
-        })
+        Ok(Self { a: f.req("a", float)?, b: f.req("b", float)?, along_v: f.req("along_v", boolean)? })
     }
 }
 
 impl ExactRoundDefinition {
     fn read(v: &Value, depth: usize) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &[
-                "chamfer",
-                "class",
-                "inputs",
-                "leader",
-                "leader_map",
-                "net_kind",
-                "order",
-                "radius",
-                "supports",
-            ],
-        )?;
+        let f = Fields::new(v, &["chamfer", "class", "inputs", "leader", "leader_map", "net_kind", "order", "radius", "supports"])?;
         Ok(Self {
             class: f.req("class", ExactClassRecord::read)?,
             supports: f.req("supports", |v| supports(v, depth))?,

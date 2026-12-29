@@ -7,18 +7,14 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::indexing_slicing)]
 
 use solidcraft_solidcore_compat::record::{
-    Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Region,
-    Shell, Surface, Vertex,
+    Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface, Vertex,
 };
 
 pub const TOL: f64 = 1e-7;
 
 /// A degree-1 pcurve from `a` to `b` over `[t0, t1]`.
 pub fn segment2(a: [f64; 2], b: [f64; 2], t0: f64, t1: f64) -> Curve2 {
-    Curve2::Spline {
-        knots: vec![t0, t0, t1, t1],
-        points: vec![a, b],
-    }
+    Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![a, b] }
 }
 
 /// Every edge's use list as the canonical walk meets it (faces all forward).
@@ -30,12 +26,7 @@ pub fn list_uses(b: &mut Brep) {
         for (li, l) in f.loops.iter().enumerate() {
             if let Loop::Edges { edges } = l {
                 for (p, u) in edges.iter().enumerate() {
-                    let at = EdgeUseRef {
-                        face: fi as u32,
-                        r#loop: li as u32,
-                        position: p as u32,
-                        upper: !u.forward,
-                    };
+                    let at = EdgeUseRef { face: fi as u32, r#loop: li as u32, position: p as u32, upper: !u.forward };
                     b.edges[u.edge as usize].uses.push(at);
                 }
             }
@@ -58,21 +49,11 @@ fn plane_uv(p: [f64; 3], o: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 2] {
 /// canonical order as the cycles first meet them. Each face is the plane through its cycle's
 /// first three points (its natural normal is the cycle's), with true pcurves.
 pub fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>) -> Brep {
-    let mut b = Brep {
-        tolerance: TOL,
-        regions,
-        shells: Vec::new(),
-        faces: Vec::new(),
-        edges: Vec::new(),
-        vertices: Vec::new(),
-    };
+    let mut b = Brep { tolerance: TOL, regions, shells: Vec::new(), faces: Vec::new(), edges: Vec::new(), vertices: Vec::new() };
     let mut vertex_of = vec![None; points.len()];
     let mut vertex = |b: &mut Brep, p: usize| -> u32 {
         *vertex_of[p].get_or_insert_with(|| {
-            b.vertices.push(Vertex {
-                point: points[p],
-                tolerance: TOL,
-            });
+            b.vertices.push(Vertex { point: points[p], tolerance: TOL });
             b.vertices.len() as u32 - 1
         })
     };
@@ -91,10 +72,7 @@ pub fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>
                     let vs = [vertex(&mut b, a), vertex(&mut b, z)];
                     b.edges.push(Edge {
                         nurbs: None,
-                        curve: Curve::Line {
-                            start: points[a],
-                            end: points[z],
-                        },
+                        curve: Curve::Line { start: points[a], end: points[z] },
                         interval: [0.0, 1.0],
                         vertices: vs,
                         tolerance: TOL,
@@ -104,10 +82,7 @@ pub fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>
                     by_pair.insert((a, z), e);
                     (e, true)
                 };
-                let (pa, pz) = (
-                    plane_uv(points[a], o, ua, va),
-                    plane_uv(points[z], o, ua, va),
-                );
+                let (pa, pz) = (plane_uv(points[a], o, ua, va), plane_uv(points[z], o, ua, va));
                 loop_.push(OrientedEdge {
                     edge,
                     forward,
@@ -119,35 +94,22 @@ pub fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>
                     },
                 });
             }
-            uses.push(OrientedFace {
-                face: b.faces.len() as u32,
-                forward: true,
-            });
+            uses.push(OrientedFace { face: b.faces.len() as u32, forward: true });
             b.faces.push(Face {
                 nurbs: None,
-                surface: Surface::Plane {
-                    origin: o,
-                    u_axis: ua,
-                    v_axis: va,
-                },
+                surface: Surface::Plane { origin: o, u_axis: ua, v_axis: va },
                 domain: [[-10.0, 10.0], [-10.0, 10.0]],
                 loops: vec![Loop::Edges { edges: loop_ }],
             });
         }
-        b.shells.push(Shell::Faces {
-            faces: uses,
-            wires: vec![],
-        });
+        b.shells.push(Shell::Faces { faces: uses, wires: vec![] });
     }
     list_uses(&mut b);
     b
 }
 
 pub fn infinite(shells: Vec<u32>) -> Region {
-    Region {
-        shells,
-        void: false,
-    }
+    Region { shells, void: false }
 }
 
 pub const SQUARE: [[f64; 3]; 4] = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
@@ -161,42 +123,19 @@ pub const TETRA_FACES: [&[usize]; 4] = [&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[0,
 
 /// A tetrahedron: normals out of the material.
 pub fn tetra() -> Brep {
-    faceted(
-        &TETRA,
-        &[&TETRA_FACES],
-        vec![
-            infinite(vec![0]),
-            Region {
-                shells: vec![0],
-                void: false,
-            },
-        ],
-    )
+    faceted(&TETRA, &[&TETRA_FACES], vec![infinite(vec![0]), Region { shells: vec![0], void: false }])
 }
 
 /// A tetrahedron with a tetrahedral void inside it (the void's faces wound the other way).
 pub fn hollow() -> Brep {
     let mut points = TETRA.to_vec();
     points.extend(TETRA.map(|p| p.map(|x| 0.2 + 0.1 * x)));
-    let inner: Vec<Vec<usize>> = TETRA_FACES
-        .iter()
-        .map(|c| c.iter().rev().map(|i| i + 4).collect())
-        .collect();
+    let inner: Vec<Vec<usize>> = TETRA_FACES.iter().map(|c| c.iter().rev().map(|i| i + 4).collect()).collect();
     let inner: Vec<&[usize]> = inner.iter().map(Vec::as_slice).collect();
     faceted(
         &points,
         &[&TETRA_FACES, &inner],
-        vec![
-            infinite(vec![0]),
-            Region {
-                shells: vec![0, 1],
-                void: false,
-            },
-            Region {
-                shells: vec![1],
-                void: true,
-            },
-        ],
+        vec![infinite(vec![0]), Region { shells: vec![0, 1], void: false }, Region { shells: vec![1], void: true }],
     )
 }
 
@@ -204,18 +143,10 @@ pub fn hollow() -> Brep {
 pub fn sheet_with_lower_forms() -> Brep {
     let mut b = sheet();
     let n = b.vertices.len() as u32;
-    b.vertices.extend(
-        [[2., 0., 0.], [3., 0., 0.], [0.5, 0.5, 0.], [5., 5., 5.]].map(|point| Vertex {
-            point,
-            tolerance: TOL,
-        }),
-    );
+    b.vertices.extend([[2., 0., 0.], [3., 0., 0.], [0.5, 0.5, 0.], [5., 5., 5.]].map(|point| Vertex { point, tolerance: TOL }));
     b.edges.push(Edge {
         nurbs: None,
-        curve: Curve::Line {
-            start: [2., 0., 0.],
-            end: [3., 0., 0.],
-        },
+        curve: Curve::Line { start: [2., 0., 0.], end: [3., 0., 0.] },
         interval: [0.0, 1.0],
         vertices: [n, n + 1],
         tolerance: TOL,
@@ -229,11 +160,7 @@ pub fn sheet_with_lower_forms() -> Brep {
 }
 
 pub fn frame(origin: [f64; 3]) -> Frame {
-    Frame {
-        origin,
-        x_axis: [1., 0., 0.],
-        y_axis: [0., 1., 0.],
-    }
+    Frame { origin, x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }
 }
 
 /// The whole circle of `radius` about the z axis at height `z` as one rational form of four
@@ -242,17 +169,7 @@ pub fn circle_form(radius: f64, z: f64) -> Curve {
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let r = radius;
     // Nine homogeneous points of the standard four-arc circle, starting at angle 0.
-    let pts = [
-        [r, 0.0, 1.0],
-        [r, r, w],
-        [0.0, r, 1.0],
-        [-r, r, w],
-        [-r, 0.0, 1.0],
-        [-r, -r, w],
-        [0.0, -r, 1.0],
-        [r, -r, w],
-        [r, 0.0, 1.0],
-    ];
+    let pts = [[r, 0.0, 1.0], [r, r, w], [0.0, r, 1.0], [-r, r, w], [-r, 0.0, 1.0], [-r, -r, w], [0.0, -r, 1.0], [r, -r, w], [r, 0.0, 1.0]];
     Curve::RationalSpline {
         knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
         homogeneous: pts
@@ -277,20 +194,10 @@ pub fn cylinder(radius: f64, height: f64) -> Brep {
     let wall_form = {
         let w = std::f64::consts::FRAC_1_SQRT_2;
         let ring = |z: f64| -> Vec<[f64; 4]> {
-            [
-                [r, 0.0, 1.0],
-                [r, r, w],
-                [0.0, r, 1.0],
-                [-r, r, w],
-                [-r, 0.0, 1.0],
-                [-r, -r, w],
-                [0.0, -r, 1.0],
-                [r, -r, w],
-                [r, 0.0, 1.0],
-            ]
-            .iter()
-            .map(|p| [p[0] * p[2], p[1] * p[2], z * p[2], p[2]])
-            .collect()
+            [[r, 0.0, 1.0], [r, r, w], [0.0, r, 1.0], [-r, r, w], [-r, 0.0, 1.0], [-r, -r, w], [0.0, -r, 1.0], [r, -r, w], [r, 0.0, 1.0]]
+                .iter()
+                .map(|p| [p[0] * p[2], p[1] * p[2], z * p[2], p[2]])
+                .collect()
         };
         // u runs round (nine points), v along the axis (two rows): rows are indexed along u.
         let bottom = ring(0.0);
@@ -298,40 +205,17 @@ pub fn cylinder(radius: f64, height: f64) -> Brep {
         Surface::RationalSpline {
             u_knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
             v_knots: vec![0., 0., h, h],
-            homogeneous: bottom
-                .into_iter()
-                .zip(top)
-                .map(|(a, b)| vec![a, b])
-                .collect(),
+            homogeneous: bottom.into_iter().zip(top).map(|(a, b)| vec![a, b]).collect(),
         }
     };
     // Vertices: 0 at (r, 0, 0), 1 at (r, 0, h). Edges: 0 the seam (a line), 1 the bottom circle,
     // 2 the top circle.
-    let vertices = vec![
-        Vertex {
-            point: [r, 0., 0.],
-            tolerance: TOL,
-        },
-        Vertex {
-            point: [r, 0., h],
-            tolerance: TOL,
-        },
-    ];
+    let vertices = vec![Vertex { point: [r, 0., 0.], tolerance: TOL }, Vertex { point: [r, 0., h], tolerance: TOL }];
     let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
     let edges = vec![
+        Edge { curve: line([r, 0., 0.], [r, 0., h]), nurbs: None, interval: [0., 1.], vertices: [0, 1], tolerance: TOL, uses: vec![] },
         Edge {
-            curve: line([r, 0., 0.], [r, 0., h]),
-            nurbs: None,
-            interval: [0., 1.],
-            vertices: [0, 1],
-            tolerance: TOL,
-            uses: vec![],
-        },
-        Edge {
-            curve: Curve::Circle {
-                frame: frame([0., 0., 0.]),
-                radius: r,
-            },
+            curve: Curve::Circle { frame: frame([0., 0., 0.]), radius: r },
             nurbs: Some(circle_form(r, 0.0)),
             interval: [0., 4.],
             vertices: [0, 0],
@@ -339,10 +223,7 @@ pub fn cylinder(radius: f64, height: f64) -> Brep {
             uses: vec![],
         },
         Edge {
-            curve: Curve::Circle {
-                frame: frame([0., 0., h]),
-                radius: r,
-            },
+            curve: Curve::Circle { frame: frame([0., 0., h]), radius: r },
             nurbs: Some(circle_form(r, h)),
             interval: [0., 4.],
             vertices: [1, 1],
@@ -354,57 +235,22 @@ pub fn cylinder(radius: f64, height: f64) -> Brep {
     // bottom circle forward (u 0..4 at v 0), seam up (v 0..h at u 4), top circle backward (u 4..0
     // at v h), seam down (v h..0 at u 0).
     let wall = Face {
-        surface: Surface::Cylinder {
-            frame: frame([0., 0., 0.]),
-            radius: r,
-        },
+        surface: Surface::Cylinder { frame: frame([0., 0., 0.]), radius: r },
         nurbs: Some(wall_form),
         domain: [[0., 4.], [0., h]],
         loops: vec![Loop::Edges {
             edges: vec![
-                OrientedEdge {
-                    edge: 1,
-                    forward: true,
-                    pcurve: C2::Spline {
-                        knots: vec![0., 0., 4., 4.],
-                        points: vec![[0., 0.], [4., 0.]],
-                    },
-                },
-                OrientedEdge {
-                    edge: 0,
-                    forward: true,
-                    pcurve: C2::Spline {
-                        knots: vec![0., 0., 1., 1.],
-                        points: vec![[4., 0.], [4., h]],
-                    },
-                },
-                OrientedEdge {
-                    edge: 2,
-                    forward: false,
-                    pcurve: C2::Spline {
-                        knots: vec![0., 0., 4., 4.],
-                        points: vec![[0., h], [4., h]],
-                    },
-                },
-                OrientedEdge {
-                    edge: 0,
-                    forward: false,
-                    pcurve: C2::Spline {
-                        knots: vec![0., 0., 1., 1.],
-                        points: vec![[0., 0.], [0., h]],
-                    },
-                },
+                OrientedEdge { edge: 1, forward: true, pcurve: C2::Spline { knots: vec![0., 0., 4., 4.], points: vec![[0., 0.], [4., 0.]] } },
+                OrientedEdge { edge: 0, forward: true, pcurve: C2::Spline { knots: vec![0., 0., 1., 1.], points: vec![[4., 0.], [4., h]] } },
+                OrientedEdge { edge: 2, forward: false, pcurve: C2::Spline { knots: vec![0., 0., 4., 4.], points: vec![[0., h], [4., h]] } },
+                OrientedEdge { edge: 0, forward: false, pcurve: C2::Spline { knots: vec![0., 0., 1., 1.], points: vec![[0., 0.], [0., h]] } },
             ],
         }],
     };
     // The caps: planes with u, v the world x, y. The top's normal is +z (out), the bottom's must
     // be -z, so its frame is turned: u_axis = +x, v_axis = -y gives u x v = -z.
     let disc = |z: f64, v_axis: [f64; 3], edge: u32, forward: bool, vy: f64| Face {
-        surface: Surface::Plane {
-            origin: [0., 0., z],
-            u_axis: [1., 0., 0.],
-            v_axis,
-        },
+        surface: Surface::Plane { origin: [0., 0., z], u_axis: [1., 0., 0.], v_axis },
         nurbs: None,
         domain: [[-r - 1., r + 1.], [-r - 1., r + 1.]],
         loops: vec![Loop::Edges {
@@ -442,28 +288,9 @@ pub fn cylinder(radius: f64, height: f64) -> Brep {
     let top = disc(h, [0., 1., 0.], 2, true, 1.0);
     let mut b = Brep {
         tolerance: TOL,
-        regions: vec![
-            infinite(vec![0]),
-            Region {
-                shells: vec![0],
-                void: false,
-            },
-        ],
+        regions: vec![infinite(vec![0]), Region { shells: vec![0], void: false }],
         shells: vec![Shell::Faces {
-            faces: vec![
-                OrientedFace {
-                    face: 0,
-                    forward: true,
-                },
-                OrientedFace {
-                    face: 1,
-                    forward: true,
-                },
-                OrientedFace {
-                    face: 2,
-                    forward: true,
-                },
-            ],
+            faces: vec![OrientedFace { face: 0, forward: true }, OrientedFace { face: 1, forward: true }, OrientedFace { face: 2, forward: true }],
             wires: vec![],
         }],
         faces: vec![wall, bottom, top],

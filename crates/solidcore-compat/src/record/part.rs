@@ -65,9 +65,6 @@ impl RegionContact {
     /// [`RecordError`] with the path of the field that failed.
     pub fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["contact", "regions"])?;
-        Ok(Self {
-            regions: f.req("regions", |v| fixed(v, usize_of))?,
-            contact: f.req("contact", Contact::from_value)?,
-        })
+        Ok(Self { regions: f.req("regions", |v| fixed(v, usize_of))?, contact: f.req("contact", Contact::from_value)? })
     }
 }

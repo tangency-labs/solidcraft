@@ -19,9 +19,7 @@ fn fail<T>(site: Site, cause: C) -> R<T> {
 }
 
 fn get<T>(items: &[T], i: u32, site: Site) -> R<&T> {
-    items
-        .get(i as usize)
-        .ok_or_else(|| StructureError::at(site, C::Reference))
+    items.get(i as usize).ok_or_else(|| StructureError::at(site, C::Reference))
 }
 
 /// A table's first-appearance order: `visit` takes the indices as they turn up, and the first
@@ -34,19 +32,12 @@ struct Order {
 
 impl Order {
     fn new(n: usize, table: Table) -> Self {
-        Self {
-            seen: vec![false; n],
-            next: 0,
-            table,
-        }
+        Self { seen: vec![false; n], next: 0, table }
     }
 
     fn visit(&mut self, i: u32, site: Site) -> R<bool> {
         let table = self.table;
-        let slot = self
-            .seen
-            .get_mut(i as usize)
-            .ok_or_else(|| StructureError::at(site, C::Reference))?;
+        let slot = self.seen.get_mut(i as usize).ok_or_else(|| StructureError::at(site, C::Reference))?;
         if *slot {
             return Ok(false);
         }
@@ -59,11 +50,7 @@ impl Order {
     }
 
     fn complete(&self) -> R {
-        if self.next == self.seen.len() {
-            Ok(())
-        } else {
-            fail(Site::Body, C::Order(self.table))
-        }
+        if self.next == self.seen.len() { Ok(()) } else { fail(Site::Body, C::Order(self.table)) }
     }
 }
 
@@ -92,10 +79,7 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
     // Regions and shells: which regions list each shell, and as whose outer shell.
     let mut listed = vec![0u32; b.shells.len()];
     let mut outer_of = vec![0u32; b.shells.len()];
-    let infinite = b
-        .regions
-        .first()
-        .ok_or_else(|| StructureError::at(Site::Body, C::RegionCount))?;
+    let infinite = b.regions.first().ok_or_else(|| StructureError::at(Site::Body, C::RegionCount))?;
     if infinite.void {
         return fail(Site::Region(0), C::InfiniteVoid);
     }
@@ -108,9 +92,7 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
             return fail(site, C::Reference);
         }
         for (k, &s) in region.shells.iter().enumerate() {
-            let last = last_region
-                .get_mut(s as usize)
-                .ok_or_else(|| StructureError::at(site, C::Reference))?;
+            let last = last_region.get_mut(s as usize).ok_or_else(|| StructureError::at(site, C::Reference))?;
             if *last == r + 1 {
                 return fail(site, C::ShellListedTwice);
             }
@@ -142,10 +124,7 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
                     return fail(site, C::EmptyShell);
                 }
                 for f in faces {
-                    face_uses
-                        .get_mut(f.face as usize)
-                        .ok_or_else(|| StructureError::at(site, C::Reference))?
-                        .push((s, f.forward));
+                    face_uses.get_mut(f.face as usize).ok_or_else(|| StructureError::at(site, C::Reference))?.push((s, f.forward));
                 }
                 for &e in wires {
                     if !get(&b.edges, e, site)?.uses.is_empty() {
@@ -186,10 +165,7 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
             return fail(Site::Face(face), C::OuterLoopNotEdges);
         }
         for (li, l) in f.loops.iter().enumerate() {
-            let lsite = Site::Loop {
-                face,
-                r#loop: index(li)?,
-            };
+            let lsite = Site::Loop { face, r#loop: index(li)? };
             match l {
                 Loop::Vertex { vertex } => {
                     get(&b.vertices, *vertex, lsite)?;
@@ -200,11 +176,7 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
                     }
                     let (mut first, mut last) = (None, None);
                     for (pi, u) in edges.iter().enumerate() {
-                        let usite = Site::Use {
-                            face,
-                            r#loop: index(li)?,
-                            position: index(pi)?,
-                        };
+                        let usite = Site::Use { face, r#loop: index(li)?, position: index(pi)? };
                         let edge = get(&b.edges, u.edge, usite)?;
                         let [a, z] = edge.vertices;
                         let (start, end) = if u.forward { (a, z) } else { (z, a) };
@@ -229,21 +201,14 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
     // separates two regions and encloses one; any other shell lies in one region.
     let mut count = vec![0u32; b.edges.len()];
     for (s, shell) in b.shells.iter().enumerate() {
-        let (listed, outer) = (
-            listed.get(s).copied().unwrap_or(0),
-            outer_of.get(s).copied().unwrap_or(0),
-        );
+        let (listed, outer) = (listed.get(s).copied().unwrap_or(0), outer_of.get(s).copied().unwrap_or(0));
         let closed = match shell {
             Shell::Faces { faces, .. } => {
                 let edges = || {
-                    faces
-                        .iter()
-                        .filter_map(|f| b.faces.get(f.face as usize))
-                        .flat_map(|f| &f.loops)
-                        .flat_map(|l| match l {
-                            Loop::Edges { edges } => edges.as_slice(),
-                            Loop::Vertex { .. } => &[],
-                        })
+                    faces.iter().filter_map(|f| b.faces.get(f.face as usize)).flat_map(|f| &f.loops).flat_map(|l| match l {
+                        Loop::Edges { edges } => edges.as_slice(),
+                        Loop::Vertex { .. } => &[],
+                    })
                 };
                 for u in edges() {
                     if let Some(n) = count.get_mut(u.edge as usize) {
@@ -260,11 +225,7 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
             }
             Shell::Wire { .. } | Shell::Vertex { .. } => false,
         };
-        let ok = if closed {
-            listed == 2 && outer == 1
-        } else {
-            listed == 1 && outer == 0
-        };
+        let ok = if closed { listed == 2 && outer == 1 } else { listed == 1 && outer == 0 };
         if regions && !ok {
             return fail(Site::Shell(index(s)?), C::ShellRegions { closed });
         }
@@ -308,25 +269,11 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
             let n = uses.len();
             for k in 0..n {
                 let p = if forward { k } else { n - 1 - k };
-                let site = Site::Use {
-                    face: index(fi)?,
-                    r#loop: index(li)?,
-                    position: index(p)?,
-                };
-                let u = uses
-                    .get(p)
-                    .ok_or_else(|| StructureError::at(site, C::Reference))?;
+                let site = Site::Use { face: index(fi)?, r#loop: index(li)?, position: index(p)? };
+                let u = uses.get(p).ok_or_else(|| StructureError::at(site, C::Reference))?;
                 edges.visit(u.edge, site)?;
-                let at = EdgeUseRef {
-                    face: index(fi)?,
-                    r#loop: index(li)?,
-                    position: index(p)?,
-                    upper: !u.forward,
-                };
-                walked
-                    .get_mut(u.edge as usize)
-                    .ok_or_else(|| StructureError::at(site, C::Reference))?
-                    .push(at);
+                let at = EdgeUseRef { face: index(fi)?, r#loop: index(li)?, position: index(p)?, upper: !u.forward };
+                walked.get_mut(u.edge as usize).ok_or_else(|| StructureError::at(site, C::Reference))?.push(at);
             }
         }
     }
@@ -369,13 +316,7 @@ pub(super) fn check(b: &Brep, regions: bool) -> R {
     for (fi, f) in b.faces.iter().enumerate() {
         for (li, l) in f.loops.iter().enumerate() {
             if let Loop::Vertex { vertex } = l {
-                vertices.visit(
-                    *vertex,
-                    Site::Loop {
-                        face: index(fi)?,
-                        r#loop: index(li)?,
-                    },
-                )?;
+                vertices.visit(*vertex, Site::Loop { face: index(fi)?, r#loop: index(li)? })?;
             }
         }
     }

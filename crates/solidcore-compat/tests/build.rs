@@ -4,12 +4,7 @@
 //! each record surface's normal against the record's own `dS/du x dS/dv`; each conic form's
 //! interval against the angle; and the typed refusals.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::expect_used
-)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic, clippy::expect_used)]
 
 mod common;
 
@@ -19,15 +14,6 @@ use common::fixtures::*;
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeShape, UseGeom};
 use scx_curve::Curve;
-use solidcraft_solidcore_compat::build::{
-    BuildCause, BuildError, Built, Kept, Why, build, curve, offset_bound, surface,
-};
-use solidcraft_solidcore_compat::record::blend::{
-    BlendDefinition, NurbsSurfaceRecord, OffsetDefinitionRecord, ParameterMapRecord,
-};
-use solidcraft_solidcore_compat::record::{
-    self, Face, Frame, Loop, OrientedFace, Shell, Site, StructureCause, Surface,
-};
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Owed;
@@ -40,6 +26,9 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, KnotVector};
 use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis};
 use scx_surface::{Offset, ProceduralError};
+use solidcraft_solidcore_compat::build::{BuildCause, BuildError, Built, Kept, Why, build, curve, offset_bound, surface};
+use solidcraft_solidcore_compat::record::blend::{BlendDefinition, NurbsSurfaceRecord, OffsetDefinitionRecord, ParameterMapRecord};
+use solidcraft_solidcore_compat::record::{self, Face, Frame, Loop, OrientedFace, Shell, Site, StructureCause, Surface};
 
 fn run<R>(f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
     let (doc, settings, stop) = (Document::default(), Settings::new(), Stop::new());
@@ -49,21 +38,12 @@ fn run<R>(f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
 }
 
 fn build_it(b: &record::Brep) -> Result<Built, BuildError> {
-    build(
-        b,
-        &Document::default(),
-        &mut Budget::unlimited(),
-        &Stop::new(),
-    )
+    build(b, &Document::default(), &mut Budget::unlimited(), &Stop::new())
 }
 
 fn finished(b: &record::Brep) -> Brep {
     let built = build_it(b).unwrap_or_else(|e| panic!("{e:?}"));
-    built
-        .draft
-        .finish(&Document::default())
-        .unwrap_or_else(|u| panic!("{u:?}"))
-        .0
+    built.draft.finish(&Document::default()).unwrap_or_else(|u| panic!("{u:?}")).0
 }
 
 /// (volume, area) of `b`.
@@ -97,11 +77,7 @@ fn a_tetrahedron_has_its_closed_form_volume_and_area() {
 #[test]
 fn a_stored_body_with_a_tolerance_past_a_millimetre_opens_and_measures() {
     let small = tetra();
-    let mut b = faceted(
-        &TETRA.map(|p| p.map(|x| 10.0 * x)),
-        &[&TETRA_FACES],
-        small.regions,
-    );
+    let mut b = faceted(&TETRA.map(|p| p.map(|x| 10.0 * x)), &[&TETRA_FACES], small.regions);
     b.edges[0].tolerance = 1.04;
     for v in b.edges[0].vertices {
         b.vertices[v as usize].tolerance = 1.04;
@@ -110,10 +86,7 @@ fn a_stored_body_with_a_tolerance_past_a_millimetre_opens_and_measures() {
     let (v, a) = measures(&body);
     near(v, 1000.0 / 6.0, 1e-9, "volume");
     near(a, 100.0 * (1.5 + 3f64.sqrt() / 2.0), 1e-9, "area");
-    let stating: Vec<f64> = body
-        .edges()
-        .filter_map(|e| e.accuracy().map(|r| r.acc.length().mm()))
-        .collect();
+    let stating: Vec<f64> = body.edges().filter_map(|e| e.accuracy().map(|r| r.acc.length().mm())).collect();
     assert_eq!(stating, [0.52]);
 }
 
@@ -184,9 +157,7 @@ fn a_conic_edge_is_its_label_over_the_angles_its_form_turns() {
     near(c.interval.min(), FRAC_PI_2, 1e-9, "start");
     near(c.interval.length(), PI, 1e-9, "turn");
     // And the ends are where the form is.
-    let record::Curve::RationalSpline { .. } = part.nurbs.as_ref().unwrap() else {
-        panic!("a rational form")
-    };
+    let record::Curve::RationalSpline { .. } = part.nurbs.as_ref().unwrap() else { panic!("a rational form") };
     let p0 = c.curve.point(c.interval.min());
     near(p0.x, 0.0, 1e-9, "x");
     near(p0.y, r, 1e-9, "y");
@@ -204,24 +175,9 @@ fn an_ellipse_form_turns_in_its_own_angle() {
     let (a, b) = (3.0, 1.5);
     let mut e = cylinder(1.0, 1.0).edges[0].clone();
     // The unit circle's form squeezed to the ellipse of semi-axes a and b about the z axis.
-    let record::Curve::RationalSpline { knots, homogeneous } = e.nurbs.clone().unwrap() else {
-        panic!()
-    };
-    e.nurbs = Some(record::Curve::RationalSpline {
-        knots,
-        homogeneous: homogeneous
-            .iter()
-            .map(|h| [h[0] * a, h[1] * b, h[2], h[3]])
-            .collect(),
-    });
-    e.curve = record::Curve::Ellipse {
-        frame: Frame {
-            origin: [0.0; 3],
-            x_axis: [1., 0., 0.],
-            y_axis: [0., 1., 0.],
-        },
-        radii: [a, b],
-    };
+    let record::Curve::RationalSpline { knots, homogeneous } = e.nurbs.clone().unwrap() else { panic!() };
+    e.nurbs = Some(record::Curve::RationalSpline { knots, homogeneous: homogeneous.iter().map(|h| [h[0] * a, h[1] * b, h[2], h[3]]).collect() });
+    e.curve = record::Curve::Ellipse { frame: Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radii: [a, b] };
     e.interval = [0.0, 1.0];
     let c = curve(&e, 1e-9).unwrap();
     near(c.interval.min(), 0.0, 1e-12, "start");
@@ -241,10 +197,7 @@ fn a_form_off_its_label_or_turning_the_wrong_way_is_refused() {
         *radius = 2.001;
     }
     match curve(&e, 1e-6).unwrap_err().cause {
-        BuildCause::FormOffLabel {
-            distance,
-            allowance,
-        } => {
+        BuildCause::FormOffLabel { distance, allowance } => {
             near(distance, 1e-3, 1e-6, "distance");
             assert_eq!(allowance, 1e-6);
         }
@@ -261,10 +214,7 @@ fn a_form_off_its_label_or_turning_the_wrong_way_is_refused() {
         *knots = knots.iter().rev().map(|k| top - k).collect();
     }
     let err = curve(&e, 1e-9).unwrap_err();
-    assert_eq!(
-        (err.cause, err.kind()),
-        (BuildCause::FormDirection, ErrorKind::Refused)
-    );
+    assert_eq!((err.cause, err.kind()), (BuildCause::FormDirection, ErrorKind::Refused));
 
     // A line whose form runs the other way.
     let mut l = tetra().edges[0].clone();
@@ -281,68 +231,40 @@ fn a_form_off_its_label_or_turning_the_wrong_way_is_refused() {
     let mut x = tetra().edges[0].clone();
     x.curve = record::Curve::SurfaceIntersection {
         surfaces: Box::new([
-            Surface::Plane {
-                origin: [0.; 3],
-                u_axis: [1., 0., 0.],
-                v_axis: [0., 1., 0.],
-            },
-            Surface::Plane {
-                origin: [0.; 3],
-                u_axis: [0., 1., 0.],
-                v_axis: [0., 0., 1.],
-            },
+            Surface::Plane { origin: [0.; 3], u_axis: [1., 0., 0.], v_axis: [0., 1., 0.] },
+            Surface::Plane { origin: [0.; 3], u_axis: [0., 1., 0.], v_axis: [0., 0., 1.] },
         ]),
-        leader: Box::new(record::Curve::Polyline {
-            points: vec![[0.0; 3], [1., 0., 0.]],
-        }),
+        leader: Box::new(record::Curve::Polyline { points: vec![[0.0; 3], [1., 0., 0.]] }),
         tolerance: 1e-6,
     };
     let err = curve(&x, 1e-9).unwrap_err();
-    assert_eq!(
-        (err.cause, err.kind()),
-        (BuildCause::IntersectionCurve, ErrorKind::Unsupported)
-    );
+    assert_eq!((err.cause, err.kind()), (BuildCause::IntersectionCurve, ErrorKind::Unsupported));
 }
 
 /// `P(u, v)` of a record surface as its documentation gives it, and its natural normal by
 /// central differences.
 fn natural_normal(p: &dyn Fn(f64, f64) -> [f64; 3], u: f64, v: f64) -> ([f64; 3], Vec3) {
     let h = 1e-6;
-    let d = |a: [f64; 3], b: [f64; 3]| {
-        Vec3::new(a[0] - b[0], a[1] - b[1], a[2] - b[2]) * (1.0 / (2.0 * h))
-    };
+    let d = |a: [f64; 3], b: [f64; 3]| Vec3::new(a[0] - b[0], a[1] - b[1], a[2] - b[2]) * (1.0 / (2.0 * h));
     let pu = d(p(u + h, v), p(u - h, v));
     let pv = d(p(u, v + h), p(u, v - h));
     (p(u, v), pu.cross(pv).normalized().unwrap().as_vec())
 }
 
 fn face_of(surface: Surface) -> Face {
-    Face {
-        surface,
-        nurbs: None,
-        domain: [[0.0, 1.0], [0.0, 1.0]],
-        loops: vec![],
-    }
+    Face { surface, nurbs: None, domain: [[0.0, 1.0], [0.0, 1.0]], loops: vec![] }
 }
 
 /// A frame turned: x along +y, y along +z (so z along +x), about `origin`.
 fn turned(origin: [f64; 3]) -> Frame {
-    Frame {
-        origin,
-        x_axis: [0., 1., 0.],
-        y_axis: [0., 0., 1.],
-    }
+    Frame { origin, x_axis: [0., 1., 0.], y_axis: [0., 0., 1.] }
 }
 
 /// The frame's rows: world coordinates of `a x + b y + c z`.
 fn world(f: &Frame, a: f64, b: f64, c: f64) -> [f64; 3] {
     let x = f.x_axis;
     let y = f.y_axis;
-    let z = [
-        x[1] * y[2] - x[2] * y[1],
-        x[2] * y[0] - x[0] * y[2],
-        x[0] * y[1] - x[1] * y[0],
-    ];
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
     [0, 1, 2].map(|k| f.origin[k] + a * x[k] + b * y[k] + c * z[k])
 }
 
@@ -354,40 +276,24 @@ fn agrees(s: Surface, p: &dyn Fn(f64, f64) -> [f64; 3], samples: &[(f64, f64)], 
     for &(u, v) in samples {
         let (point, n) = natural_normal(p, u, v);
         let at = Point3::new(point[0], point[1], point[2]);
-        let foot = surf
-            .invert(at, None, None, &mut Budget::unlimited(), &Stop::new())
-            .unwrap();
+        let foot = surf.invert(at, None, None, &mut Budget::unlimited(), &Stop::new()).unwrap();
         let foot = foot.foot();
-        assert!(
-            foot.distance < 1e-9,
-            "{what} ({u}, {v}): off by {}",
-            foot.distance
-        );
+        assert!(foot.distance < 1e-9, "{what} ({u}, {v}): off by {}", foot.distance);
         let got = surf.normal(foot.at, [Approach::Above; 2]).unwrap().as_vec();
-        assert!(
-            got.dot(n) > 1.0 - 1e-6,
-            "{what} ({u}, {v}): normals {got:?} and {n:?}"
-        );
+        assert!(got.dot(n) > 1.0 - 1e-6, "{what} ({u}, {v}): normals {got:?} and {n:?}");
     }
 }
 
 #[test]
 fn each_surface_has_the_normal_the_record_says() {
     let fr = turned([1.0, -2.0, 0.5]);
-    let id = Frame {
-        origin: [0.0; 3],
-        x_axis: [1., 0., 0.],
-        y_axis: [0., 1., 0.],
-    };
+    let id = Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] };
     for frame in [id.clone(), fr] {
         let f = frame.clone();
         // A cylinder: origin + v z + r (cos u x + sin u y).
         let r = 1.5;
         agrees(
-            Surface::Cylinder {
-                frame: frame.clone(),
-                radius: r,
-            },
+            Surface::Cylinder { frame: frame.clone(), radius: r },
             &|u, v| world(&f, r * cos(u), r * sin(u), v),
             &[(0.3, 0.2), (2.0, -1.0), (4.5, 3.0)],
             "cylinder",
@@ -396,11 +302,7 @@ fn each_surface_has_the_normal_the_record_says() {
         for half in [-0.3, 0.4] {
             let (r0, f) = (2.0, frame.clone());
             agrees(
-                Surface::Cone {
-                    frame: frame.clone(),
-                    radius_at_origin: r0,
-                    half_angle: half,
-                },
+                Surface::Cone { frame: frame.clone(), radius_at_origin: r0, half_angle: half },
                 &|u, v| {
                     let rr = r0 + v * tan(half);
                     world(&f, rr * cos(u), rr * sin(u), v)
@@ -413,10 +315,7 @@ fn each_surface_has_the_normal_the_record_says() {
         let f = frame.clone();
         let r = 2.5;
         agrees(
-            Surface::Sphere {
-                frame: frame.clone(),
-                radius: r,
-            },
+            Surface::Sphere { frame: frame.clone(), radius: r },
             &|u, v| world(&f, r * cos(v) * cos(u), r * cos(v) * sin(u), r * sin(v)),
             &[(0.3, 0.2), (2.0, -0.9), (5.0, 1.2)],
             "sphere",
@@ -425,20 +324,10 @@ fn each_surface_has_the_normal_the_record_says() {
         let f = frame.clone();
         let (big, small, start) = (4.0, 1.0, 0.7);
         agrees(
-            Surface::Torus {
-                frame: frame.clone(),
-                major_radius: big,
-                minor_radius: small,
-                tube_start: start,
-            },
+            Surface::Torus { frame: frame.clone(), major_radius: big, minor_radius: small, tube_start: start },
             &|u, v| {
                 let w = v + start;
-                world(
-                    &f,
-                    (big + small * cos(w)) * cos(u),
-                    (big + small * cos(w)) * sin(u),
-                    small * sin(w),
-                )
+                world(&f, (big + small * cos(w)) * cos(u), (big + small * cos(w)) * sin(u), small * sin(w))
             },
             &[(0.3, 0.2), (2.0, 3.0), (5.0, 5.5)],
             "torus",
@@ -447,66 +336,26 @@ fn each_surface_has_the_normal_the_record_says() {
     // Planes: u x v is the normal, however long and skew the axes.
     let (o, a, b) = ([1.0, 2.0, 3.0], [2.0, 0.0, 0.0], [1.0, 3.0, 0.0]);
     let at = move |u: f64, v: f64| [0, 1, 2].map(|k| o[k] + u * a[k] + v * b[k]);
-    agrees(
-        Surface::Plane {
-            origin: o,
-            u_axis: a,
-            v_axis: b,
-        },
-        &at,
-        &[(0.0, 0.0), (1.0, 2.0), (-1.0, 0.5)],
-        "plane",
-    );
-    let through = Surface::PlaneThrough {
-        origin: o,
-        u_point: [o[0] + a[0], o[1] + a[1], o[2] + a[2]],
-        v_point: [o[0] + b[0], o[1] + b[1], o[2] + b[2]],
-    };
-    agrees(
-        through,
-        &at,
-        &[(0.0, 0.0), (1.0, 2.0)],
-        "plane through three points",
-    );
+    agrees(Surface::Plane { origin: o, u_axis: a, v_axis: b }, &at, &[(0.0, 0.0), (1.0, 2.0), (-1.0, 0.5)], "plane");
+    let through =
+        Surface::PlaneThrough { origin: o, u_point: [o[0] + a[0], o[1] + a[1], o[2] + a[2]], v_point: [o[0] + b[0], o[1] + b[1], o[2] + b[2]] };
+    agrees(through, &at, &[(0.0, 0.0), (1.0, 2.0)], "plane through three points");
 }
 
 #[test]
 fn a_frame_that_is_not_right_handed_or_not_square_is_refused() {
     let bad = |x: [f64; 3], y: [f64; 3]| {
-        let s = Surface::Cylinder {
-            frame: Frame {
-                origin: [0.0; 3],
-                x_axis: x,
-                y_axis: y,
-            },
-            radius: 1.0,
-        };
+        let s = Surface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: y }, radius: 1.0 };
         surface(&face_of(s), 1e-9).unwrap_err().cause
     };
-    assert!(
-        matches!(bad([1., 0., 0.], [1., 0., 0.]), BuildCause::Frame(_)),
-        "parallel"
-    );
-    assert!(
-        matches!(bad([2., 0., 0.], [0., 1., 0.]), BuildCause::Frame(_)),
-        "not unit"
-    );
+    assert!(matches!(bad([1., 0., 0.], [1., 0., 0.]), BuildCause::Frame(_)), "parallel");
+    assert!(matches!(bad([2., 0., 0.], [0., 1., 0.]), BuildCause::Frame(_)), "not unit");
     // Axes square and unit, but y is not the one the cross of x and y gives: y is its own
     // cross product's witness, so a left-handed pair cannot arise from two unit square axes.
     // What can arise is a y that is not square to x within the kernel's tolerance.
-    assert!(matches!(
-        bad([1., 0., 0.], [0.0, 0.6, 0.8 + 1e-9]),
-        BuildCause::Frame(_)
-    ));
-    let flat = Surface::Plane {
-        origin: [0.0; 3],
-        u_axis: [1., 0., 0.],
-        v_axis: [2., 0., 0.],
-    };
-    assert_eq!(
-        surface(&face_of(flat), 1e-9).unwrap_err().cause,
-        BuildCause::DegeneratePlane
-    );
+    assert!(matches!(bad([1., 0., 0.], [0.0, 0.6, 0.8 + 1e-9]), BuildCause::Frame(_)));
+    let flat = Surface::Plane { origin: [0.0; 3], u_axis: [1., 0., 0.], v_axis: [2., 0., 0.] };
+    assert_eq!(surface(&face_of(flat), 1e-9).unwrap_err().cause, BuildCause::DegeneratePlane);
 }
 
 #[test]
@@ -515,28 +364,15 @@ fn a_label_the_kernel_refuses_is_a_name_for_its_form() {
     // cylinder exactly (PF1247).
     let rec = cylinder(2.0, 3.0);
     let mut face = rec.faces[0].clone();
-    face.surface = Surface::Cone {
-        frame: Frame {
-            origin: [0.0; 3],
-            x_axis: [1., 0., 0.],
-            y_axis: [0., 1., 0.],
-        },
-        radius_at_origin: 2.0,
-        half_angle: 0.0,
-    };
+    face.surface =
+        Surface::Cone { frame: Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius_at_origin: 2.0, half_angle: 0.0 };
     let (s, kept) = surface(&face, 1e-9).unwrap();
-    let scx_surface::Surface::Cylinder(c) = &s else {
-        panic!("{s:?}")
-    };
+    let scx_surface::Surface::Cylinder(c) = &s else { panic!("{s:?}") };
     assert_eq!(c.radius().mm(), 2.0);
     assert_eq!(kept, Kept::Exact { owed: vec![] });
     // A torus whose tube reaches the axis keeps its form.
     face.surface = Surface::Torus {
-        frame: Frame {
-            origin: [0.0; 3],
-            x_axis: [1., 0., 0.],
-            y_axis: [0., 1., 0.],
-        },
+        frame: Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] },
         major_radius: 1.0,
         minor_radius: 2.0,
         tube_start: 0.0,
@@ -568,28 +404,13 @@ fn a_wall_whose_form_is_off_its_cylinder_is_refused() {
 fn a_wall_whose_form_runs_the_other_way_is_its_cylinder_reversed() {
     let rec = cylinder(2.0, 3.0);
     let mut face = rec.faces[0].clone();
-    let Some(Surface::RationalSpline {
-        u_knots,
-        v_knots,
-        homogeneous,
-    }) = face.nurbs.clone()
-    else {
-        panic!()
-    };
-    let swapped: Vec<Vec<[f64; 4]>> = (0..homogeneous[0].len())
-        .map(|j| homogeneous.iter().map(|row| row[j]).collect())
-        .collect();
-    face.nurbs = Some(Surface::RationalSpline {
-        u_knots: v_knots,
-        v_knots: u_knots,
-        homogeneous: swapped,
-    });
+    let Some(Surface::RationalSpline { u_knots, v_knots, homogeneous }) = face.nurbs.clone() else { panic!() };
+    let swapped: Vec<Vec<[f64; 4]>> = (0..homogeneous[0].len()).map(|j| homogeneous.iter().map(|row| row[j]).collect()).collect();
+    face.nurbs = Some(Surface::RationalSpline { u_knots: v_knots, v_knots: u_knots, homogeneous: swapped });
     face.domain = [[0.0, 3.0], [0.0, 4.0]];
     let (s, kept) = surface(&face, 1e-9).unwrap();
     assert_eq!(kept, Kept::Exact { owed: vec![] });
-    let scx_surface::Surface::Cylinder(c) = &s else {
-        panic!("{s:?}")
-    };
+    let scx_surface::Surface::Cylinder(c) = &s else { panic!("{s:?}") };
     assert_eq!(c.sense(), scx_num::frame::Sense::Reversed);
 }
 
@@ -603,40 +424,20 @@ fn a_wall_whose_form_folds_back_over_its_cylinder_is_refused() {
     let mut face = rec.faces[0].clone();
     let (r, w) = (2.0, std::f64::consts::FRAC_1_SQRT_2);
     let ring = |z: f64| -> Vec<[f64; 4]> {
-        [
-            [r, 0.0, 1.0],
-            [r, r, w],
-            [0.0, r, 1.0],
-            [-r, r, w],
-            [-r, 0.0, 1.0],
-            [-r, -r, w],
-            [0.0, -r, 1.0],
-            [-r, -r, w],
-            [-r, 0.0, 1.0],
-        ]
-        .iter()
-        .map(|p| [p[0] * p[2], p[1] * p[2], z * p[2], p[2]])
-        .collect()
+        [[r, 0.0, 1.0], [r, r, w], [0.0, r, 1.0], [-r, r, w], [-r, 0.0, 1.0], [-r, -r, w], [0.0, -r, 1.0], [-r, -r, w], [-r, 0.0, 1.0]]
+            .iter()
+            .map(|p| [p[0] * p[2], p[1] * p[2], z * p[2], p[2]])
+            .collect()
     };
     face.nurbs = Some(Surface::RationalSpline {
         u_knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
         v_knots: vec![0., 0., 3., 3.],
-        homogeneous: ring(0.0)
-            .into_iter()
-            .zip(ring(3.0))
-            .map(|(a, b)| vec![a, b])
-            .collect(),
+        homogeneous: ring(0.0).into_iter().zip(ring(3.0)).map(|(a, b)| vec![a, b]).collect(),
     });
-    assert_eq!(
-        surface(&face, 1e-9).unwrap_err().cause,
-        BuildCause::FormSide
-    );
+    assert_eq!(surface(&face, 1e-9).unwrap_err().cause, BuildCause::FormSide);
     // The first three quarters alone take one side.
     face.domain = [[0., 3.], [0., 3.]];
-    assert_eq!(
-        surface(&face, 1e-9).unwrap().1,
-        Kept::Exact { owed: vec![] }
-    );
+    assert_eq!(surface(&face, 1e-9).unwrap().1, Kept::Exact { owed: vec![] });
 }
 
 /// Row `PF2537`: a form within the allowance of its cylinder but square to it (a strip
@@ -649,16 +450,10 @@ fn a_form_square_to_its_cylinder_within_the_allowance_is_refused() {
     face.nurbs = Some(Surface::Spline {
         u_knots: vec![0., 0., 1., 1.],
         v_knots: vec![0., 0., 1., 1.],
-        points: vec![
-            vec![[2.0 - d, 0.0, 0.0], [2.0 - d, 0.0, 3.0]],
-            vec![[2.0 + d, 0.0, 0.0], [2.0 + d, 0.0, 3.0]],
-        ],
+        points: vec![vec![[2.0 - d, 0.0, 0.0], [2.0 - d, 0.0, 3.0]], vec![[2.0 + d, 0.0, 0.0], [2.0 + d, 0.0, 3.0]]],
     });
     face.domain = [[0., 1.], [0., 1.]];
-    assert_eq!(
-        surface(&face, 1e-6).unwrap_err().cause,
-        BuildCause::FormSide
-    );
+    assert_eq!(surface(&face, 1e-6).unwrap_err().cause, BuildCause::FormSide);
 }
 
 /// Row `PF2537`: a sphere's face trimmed a hair (`6e-8`, `1.1e-5`) off its form's poles, as
@@ -668,45 +463,16 @@ fn a_form_square_to_its_cylinder_within_the_allowance_is_refused() {
 /// side is proved there. The sphere is built as is.
 #[test]
 fn a_sphere_face_a_hair_off_its_forms_pole_takes_its_side() {
-    let fr =
-        scx_num::frame::Frame::new(Point3::ORIGIN, Vec3::new(0., 0., 1.), Vec3::new(1., 0., 0.))
-            .unwrap();
-    let k = scx_surface::Surface::Sphere(
-        scx_surface::Sphere::new(fr, Length::from_mm(0.975), scx_num::frame::Sense::Forward)
-            .unwrap(),
-    );
-    let n = k
-        .to_nurbs(&Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap())
-        .unwrap();
+    let fr = scx_num::frame::Frame::new(Point3::ORIGIN, Vec3::new(0., 0., 1.), Vec3::new(1., 0., 0.)).unwrap();
+    let k = scx_surface::Surface::Sphere(scx_surface::Sphere::new(fr, Length::from_mm(0.975), scx_num::frame::Sense::Forward).unwrap());
+    let n = k.to_nurbs(&Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap()).unwrap();
     let (w, p) = (n.weights().unwrap(), n.weighted_points().unwrap());
-    let homogeneous: Vec<Vec<[f64; 4]>> = p
-        .rows()
-        .zip(w.rows())
-        .map(|(ps, ws)| {
-            ps.iter()
-                .zip(ws)
-                .map(|(q, &w)| [q[0], q[1], q[2], w])
-                .collect()
-        })
-        .collect();
+    let homogeneous: Vec<Vec<[f64; 4]>> =
+        p.rows().zip(w.rows()).map(|(ps, ws)| ps.iter().zip(ws).map(|(q, &w)| [q[0], q[1], q[2], w]).collect()).collect();
     let d = n.domain();
-    let mut face = face_of(Surface::Sphere {
-        frame: Frame {
-            origin: [0.0; 3],
-            x_axis: [1., 0., 0.],
-            y_axis: [0., 1., 0.],
-        },
-        radius: 0.975,
-    });
-    face.nurbs = Some(Surface::RationalSpline {
-        u_knots: n.knots(ParamAxis::U).to_vec(),
-        v_knots: n.knots(ParamAxis::V).to_vec(),
-        homogeneous,
-    });
-    face.domain = [
-        [d.x_min(), d.x_max()],
-        [d.y_min() + 6e-8, d.y_max() - 1.1e-5],
-    ];
+    let mut face = face_of(Surface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: 0.975 });
+    face.nurbs = Some(Surface::RationalSpline { u_knots: n.knots(ParamAxis::U).to_vec(), v_knots: n.knots(ParamAxis::V).to_vec(), homogeneous });
+    face.domain = [[d.x_min(), d.x_max()], [d.y_min() + 6e-8, d.y_max() - 1.1e-5]];
     let (s, kept) = surface(&face, 1e-6).unwrap();
     assert!(matches!(kept, Kept::Exact { .. }), "{kept:?}");
     assert!(matches!(s, scx_surface::Surface::Sphere(_)), "{s:?}");
@@ -724,14 +490,7 @@ fn a_form_turned_over_at_a_light_line_owes_its_side_there() {
     let forms = [(light, first(30)), (1.0, first(52))];
     let ways = forms.iter().flat_map(|&f| [(f, false), (f, true)]);
     for ((light, first), backwards) in ways {
-        let mut face = face_of(Surface::Cylinder {
-            frame: Frame {
-                origin: [0.0; 3],
-                x_axis: [1., 0., 0.],
-                y_axis: [0., 1., 0.],
-            },
-            radius: 100.0,
-        });
+        let mut face = face_of(Surface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: 100.0 });
         let row = |end: f64| -> Vec<[f64; 4]> {
             (0..7)
                 .map(|j| {
@@ -750,9 +509,7 @@ fn a_form_turned_over_at_a_light_line_owes_its_side_there() {
         for (from, owes) in [(0.0, vec![Owed::RoundedPole]), (0.5, vec![])] {
             face.domain = [[0., 1.], [from, 2.]];
             let (s, kept) = surface(&face, 1e-5).unwrap();
-            let scx_surface::Surface::Cylinder(c) = &s else {
-                panic!("{s:?}")
-            };
+            let scx_surface::Surface::Cylinder(c) = &s else { panic!("{s:?}") };
             let reversed = c.sense() == scx_num::frame::Sense::Reversed;
             assert_eq!(reversed, backwards, "{first} from {from}");
             assert_eq!(kept, Kept::Exact { owed: owes }, "{first} from {from}");
@@ -790,29 +547,14 @@ fn a_ball_whose_poles_were_rounded_owes_its_side_there() {
                 ps.iter().zip(ws).map(h).collect()
             })
             .collect();
-        let mut face = face_of(Surface::Sphere {
-            frame: Frame {
-                origin,
-                x_axis: x,
-                y_axis: y,
-            },
-            radius: r,
-        });
-        face.nurbs = Some(Surface::RationalSpline {
-            u_knots: n.knots(ParamAxis::U).to_vec(),
-            v_knots: n.knots(ParamAxis::V).to_vec(),
-            homogeneous,
-        });
+        let mut face = face_of(Surface::Sphere { frame: Frame { origin, x_axis: x, y_axis: y }, radius: r });
+        face.nurbs = Some(Surface::RationalSpline { u_knots: n.knots(ParamAxis::U).to_vec(), v_knots: n.knots(ParamAxis::V).to_vec(), homogeneous });
         let clear = 0.01 * d.y_length();
         for (off, owes) in [(0.0, by_rounding), (clear, false)] {
             face.domain = [[d.x_min(), d.x_max()], [d.y_min() + off, d.y_max() - off]];
             let (s, kept) = surface(&face, 1e-5).unwrap();
             assert!(matches!(s, scx_surface::Surface::Sphere(_)), "{s:?}");
-            let owed = if owes {
-                vec![Owed::RoundedPole]
-            } else {
-                vec![]
-            };
+            let owed = if owes { vec![Owed::RoundedPole] } else { vec![] };
             assert_eq!(kept, Kept::Exact { owed }, "radius {r}, {off} off");
         }
     }
@@ -828,13 +570,7 @@ fn a_ball_whose_poles_were_rounded_owes_its_side_there() {
 fn a_ball_saved_as_its_net_is_offset_at_its_poles() {
     let (x, y) = (Vec3::new(0.6, 0.0, -0.8), Vec3::new(0.48, 0.8, 0.36));
     let mut apart = 0;
-    for (r, x0) in [
-        (0.7, 20.0),
-        (4.1, 2.3),
-        (33.3, 7.1),
-        (5.3, 0.0),
-        (9.7, 11.9),
-    ] {
+    for (r, x0) in [(0.7, 20.0), (4.1, 2.3), (33.3, 7.1), (5.3, 0.0), (9.7, 11.9)] {
         let at = Point3::new(x0, 0.3, -1.7);
         let fr = scx_num::frame::Frame::new(at, x.cross(y), x).unwrap();
         let sense = scx_num::frame::Sense::Forward;
@@ -850,24 +586,12 @@ fn a_ball_saved_as_its_net_is_offset_at_its_poles() {
                 ps.iter().zip(ws).map(h).collect()
             })
             .collect();
-        let spline = Surface::RationalSpline {
-            u_knots: n.knots(ParamAxis::U).to_vec(),
-            v_knots: n.knots(ParamAxis::V).to_vec(),
-            homogeneous,
-        };
+        let spline = Surface::RationalSpline { u_knots: n.knots(ParamAxis::U).to_vec(), v_knots: n.knots(ParamAxis::V).to_vec(), homogeneous };
         let (s, _) = surface(&face_of(spline), 1e-5).unwrap();
-        let scx_surface::Surface::Nurbs(built) = &s else {
-            panic!("{s:?}")
-        };
-        assert_eq!(
-            built.weighted_points(),
-            Some(p),
-            "radius {r}: no number moves"
-        );
+        let scx_surface::Surface::Nurbs(built) = &s else { panic!("{s:?}") };
+        assert_eq!(built.weighted_points(), Some(p), "radius {r}: no number moves");
         assert_eq!(built.weights(), Some(w), "radius {r}");
-        let older = (built.side_origins().iter())
-            .filter(|s| **s == scx_nurbs_surface::SideOrigin::Older)
-            .count();
+        let older = (built.side_origins().iter()).filter(|s| **s == scx_nurbs_surface::SideOrigin::Older).count();
         apart += older;
         // a pole known for certain is one the numbers show
         assert_eq!(built.pole_factors().len(), 2 - older, "radius {r}");
@@ -875,27 +599,15 @@ fn a_ball_saved_as_its_net_is_offset_at_its_poles() {
         let d = built.domain();
         let grid = |i: u32, d: (f64, f64)| d.0 + (d.1 - d.0) * f64::from(i) / 8.0;
         for by in [0.25, -0.25] {
-            let moved = Offset::implicit(s.clone(), Length::from_mm(by), d)
-                .and_then(scx_surface::Procedural::new)
-                .unwrap();
+            let moved = Offset::implicit(s.clone(), Length::from_mm(by), d).and_then(scx_surface::Procedural::new).unwrap();
             let moved = scx_surface::Surface::Procedural(std::sync::Arc::new(moved));
             let owes = (older > 0).then_some(Owed::LegacyPole);
             assert_eq!(moved.rests_on(), owes, "{r} by {by}");
             let far = |s: &scx_surface::Surface, uv| s.point(uv).distance(at);
-            let mid = Point2::new(
-                grid(3, (d.x_min(), d.x_max())),
-                grid(4, (d.y_min(), d.y_max())),
-            );
-            let want = if far(&moved, mid) > r {
-                r + 0.25
-            } else {
-                r - 0.25
-            };
+            let mid = Point2::new(grid(3, (d.x_min(), d.x_max())), grid(4, (d.y_min(), d.y_max())));
+            let want = if far(&moved, mid) > r { r + 0.25 } else { r - 0.25 };
             for (i, j) in (0..=8).flat_map(|i| (0..=8).map(move |j| (i, j))) {
-                let uv = Point2::new(
-                    grid(i, (d.x_min(), d.x_max())),
-                    grid(j, (d.y_min(), d.y_max())),
-                );
+                let uv = Point2::new(grid(i, (d.x_min(), d.x_max())), grid(j, (d.y_min(), d.y_max())));
                 assert!((far(&s, uv) - r).abs() < 1e-12, "{r}: {uv:?}");
                 let got = far(&moved, uv);
                 assert!((got - want).abs() < 1e-9, "{r} by {by}: {uv:?} at {got}");
@@ -913,14 +625,8 @@ fn a_ball_saved_as_its_net_is_offset_at_its_poles() {
 fn a_form_crossing_over_itself_at_a_light_line_is_refused() {
     let light = 1.0 / (1_u64 << 28) as f64;
     for x0 in [0.0, 2000.0] {
-        let mut face = face_of(Surface::Cylinder {
-            frame: Frame {
-                origin: [x0, 0.0, 0.0],
-                x_axis: [1., 0., 0.],
-                y_axis: [0., 1., 0.],
-            },
-            radius: 100.0,
-        });
+        let mut face =
+            face_of(Surface::Cylinder { frame: Frame { origin: [x0, 0.0, 0.0], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: 100.0 });
         let row = |end: f64| -> Vec<[f64; 4]> {
             (0..7)
                 .map(|j| {
@@ -936,11 +642,7 @@ fn a_form_crossing_over_itself_at_a_light_line_is_refused() {
             homogeneous: vec![row(0.0), row(1.0)],
         });
         face.domain = [[0., 1.], [0., 2.]];
-        assert_eq!(
-            surface(&face, 1e-5).unwrap_err().cause,
-            BuildCause::FormSide,
-            "x {x0}"
-        );
+        assert_eq!(surface(&face, 1e-5).unwrap_err().cause, BuildCause::FormSide, "x {x0}");
     }
 }
 
@@ -949,17 +651,10 @@ fn definitions_a_face_keeps_are_returned_as_data() {
     // The cylinder's wall as a ball patch, a placed revolution and a blend, each with the
     // wall's form: the form is the geometry and the record's surface is kept.
     let mut rec = cylinder(2.0, 3.0);
-    let identity = [
-        [1., 0., 0., 0.],
-        [0., 1., 0., 0.],
-        [0., 0., 1., 0.],
-        [0., 0., 0., 1.],
-    ];
+    let identity = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
     // (A polyline profile: no line, circle or spline, so no quadric is read from it.)
     let revolution = Surface::PlacedRevolution {
-        profile: Box::new(record::Curve::Polyline {
-            points: vec![[2., 0., 0.], [2., 0., 3.]],
-        }),
+        profile: Box::new(record::Curve::Polyline { points: vec![[2., 0., 0.], [2., 0., 3.]] }),
         origin: [0.0; 3],
         axis: [0., 0., 1.],
         matrix: identity,
@@ -968,23 +663,15 @@ fn definitions_a_face_keeps_are_returned_as_data() {
     rec.faces[0].surface = revolution.clone();
     let built = build_it(&rec).unwrap();
     assert_eq!(built.stored.len(), 1);
-    assert_eq!(
-        (built.stored[0].face, &built.stored[0].surface),
-        (0, &revolution)
-    );
+    assert_eq!((built.stored[0].face, &built.stored[0].surface), (0, &revolution));
     assert_eq!(built.forms.len(), 1);
     assert_eq!(built.forms[0].why, Why::PlacedRevolution);
     // A screw sweep likewise (the pin builds it on its net and keeps the definition as a label
     // no evaluation reads).
-    let sweep = Surface::Sweep {
-        definition: Box::new(common::record_samples::sweep()),
-    };
+    let sweep = Surface::Sweep { definition: Box::new(common::record_samples::sweep()) };
     rec.faces[0].surface = sweep.clone();
     let built = build_it(&rec).unwrap();
-    assert_eq!(
-        (built.stored[0].face, &built.stored[0].surface),
-        (0, &sweep)
-    );
+    assert_eq!((built.stored[0].face, &built.stored[0].surface), (0, &sweep));
     assert_eq!(built.forms[0].why, Why::Sweep);
 }
 
@@ -1031,12 +718,7 @@ fn in_walk_order(b: &mut record::Brep) {
             }
             for p in at {
                 let u = &edges[p];
-                let r = record::EdgeUseRef {
-                    face: fi as u32,
-                    r#loop: li as u32,
-                    position: p as u32,
-                    upper: !u.forward,
-                };
+                let r = record::EdgeUseRef { face: fi as u32, r#loop: li as u32, position: p as u32, upper: !u.forward };
                 walked.push((u.edge, r));
             }
         }
@@ -1049,10 +731,7 @@ fn in_walk_order(b: &mut record::Brep) {
     }
     let new_of = |e: u32| order.iter().position(|&o| o == e).unwrap() as u32;
     let old_edges = b.edges.clone();
-    b.edges = order
-        .iter()
-        .map(|&e| old_edges[e as usize].clone())
-        .collect();
+    b.edges = order.iter().map(|&e| old_edges[e as usize].clone()).collect();
     for f in &mut b.faces {
         for l in &mut f.loops {
             if let Loop::Edges { edges } = l {
@@ -1070,14 +749,9 @@ fn in_walk_order(b: &mut record::Brep) {
             }
         }
     }
-    b.vertices = seen
-        .iter()
-        .map(|&v| b.vertices[v as usize].clone())
-        .collect();
+    b.vertices = seen.iter().map(|&v| b.vertices[v as usize].clone()).collect();
     for e in &mut b.edges {
-        e.vertices = e
-            .vertices
-            .map(|v| seen.iter().position(|&s| s == v).unwrap() as u32);
+        e.vertices = e.vertices.map(|v| seen.iter().position(|&s| s == v).unwrap() as u32);
         e.uses.clear();
     }
     for (e, r) in walked {
@@ -1088,10 +762,7 @@ fn in_walk_order(b: &mut record::Brep) {
 /// The normal of `b`'s face `f` (a plane's) on its front.
 fn front(b: &Brep, f: usize) -> Vec3 {
     let face = b.faces().nth(f).unwrap();
-    face.surface()
-        .normal(Point2::ORIGIN, [Approach::Above; 2])
-        .unwrap()
-        .as_vec()
+    face.surface().normal(Point2::ORIGIN, [Approach::Above; 2]).unwrap().as_vec()
 }
 
 /// The pin's reader turns a face its sheet's shell uses backward over (#21074:
@@ -1118,22 +789,9 @@ fn a_sheets_face_used_backward_is_turned_over_to_the_record_side() {
 fn a_sheet_with_one_face_used_backward_is_one_side_throughout() {
     // Face 1 is wound 1 -> 2 -> 5 -> 4, so faceted gives it its own edge 1 -> 2 (edge 4); it is
     // made to use face 0's edge 1, forward, as the record's walk of a face facing down has it.
-    let points = [
-        SQUARE[0],
-        SQUARE[1],
-        SQUARE[2],
-        SQUARE[3],
-        [2.0, 0.0, 0.0],
-        [2.0, 1.0, 0.0],
-    ];
-    let mut b = faceted(
-        &points,
-        &[&[&[0, 1, 2, 3], &[1, 2, 5, 4]]],
-        vec![infinite(vec![0])],
-    );
-    let Loop::Edges { edges } = &mut b.faces[1].loops[0] else {
-        panic!("an edge loop")
-    };
+    let points = [SQUARE[0], SQUARE[1], SQUARE[2], SQUARE[3], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0]];
+    let mut b = faceted(&points, &[&[&[0, 1, 2, 3], &[1, 2, 5, 4]]], vec![infinite(vec![0])]);
+    let Loop::Edges { edges } = &mut b.faces[1].loops[0] else { panic!("an edge loop") };
     assert_eq!(edges[0].edge, 4);
     edges[0].edge = 1;
     for u in edges.iter_mut().skip(1) {
@@ -1149,10 +807,7 @@ fn a_sheet_with_one_face_used_backward_is_one_side_throughout() {
     assert_eq!(built.turned, vec![1]);
     let body = built.draft.finish(&Document::default()).unwrap().0;
     for f in 0..2 {
-        assert!(
-            front(&body, f).dot(Vec3::new(0.0, 0.0, 1.0)) > 1.0 - 1e-12,
-            "face {f}"
-        );
+        assert!(front(&body, f).dot(Vec3::new(0.0, 0.0, 1.0)) > 1.0 - 1e-12, "face {f}");
     }
     near(measures(&body).1, 2.0, 1e-12, "area");
 }
@@ -1160,13 +815,7 @@ fn a_sheet_with_one_face_used_backward_is_one_side_throughout() {
 #[test]
 fn a_face_two_shells_use_is_refused() {
     let mut two = sheet();
-    two.shells.push(Shell::Faces {
-        faces: vec![OrientedFace {
-            face: 0,
-            forward: false,
-        }],
-        wires: vec![],
-    });
+    two.shells.push(Shell::Faces { faces: vec![OrientedFace { face: 0, forward: false }], wires: vec![] });
     two.regions[0].shells.push(1);
     two.validate().unwrap();
     let e = build_it(&two).unwrap_err();
@@ -1243,10 +892,7 @@ fn a_flat_arc_about_a_far_centre_is_on_its_circle_and_no_further() {
     if let record::Curve::Circle { radius, .. } = &mut e.curve {
         *radius -= 1e-6;
     }
-    assert!(matches!(
-        curve(&e, 1e-8).unwrap_err().cause,
-        BuildCause::FormOffLabel { .. }
-    ));
+    assert!(matches!(curve(&e, 1e-8).unwrap_err().cause, BuildCause::FormOffLabel { .. }));
 }
 
 #[test]
@@ -1271,16 +917,10 @@ fn a_form_past_a_whole_turn_or_turning_back_is_refused() {
     ];
     e.nurbs = Some(record::Curve::RationalSpline {
         knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 5., 5., 5.],
-        homogeneous: ring
-            .iter()
-            .map(|p| [p[0] * p[2], p[1] * p[2], 0.0, p[2]])
-            .collect(),
+        homogeneous: ring.iter().map(|p| [p[0] * p[2], p[1] * p[2], 0.0, p[2]]).collect(),
     });
     e.interval = [0.0, 5.0];
-    assert_eq!(
-        curve(&e, 1e-9).unwrap_err().cause,
-        BuildCause::FormDirection
-    );
+    assert_eq!(curve(&e, 1e-9).unwrap_err().cause, BuildCause::FormDirection);
 
     // A form that goes forward and then back: its samples step backward. A polyline through
     // points on the circle, the chords allowed (a wide allowance), so only the direction is
@@ -1290,10 +930,7 @@ fn a_form_past_a_whole_turn_or_turning_back_is_refused() {
         [r * cos(a), r * sin(a), 0.0]
     };
     let mut e = base;
-    e.nurbs = Some(record::Curve::Spline {
-        knots: vec![0., 0., 1., 2., 3., 3.],
-        points: vec![on(0.0), on(40.0), on(80.0), on(40.0)],
-    });
+    e.nurbs = Some(record::Curve::Spline { knots: vec![0., 0., 1., 2., 3., 3.], points: vec![on(0.0), on(40.0), on(80.0), on(40.0)] });
     e.interval = [0.0, 3.0];
     assert_eq!(curve(&e, 1.0).unwrap_err().cause, BuildCause::FormDirection);
 }
@@ -1321,52 +958,28 @@ fn an_arc_of_three_hundred_and_fifteen_degrees_and_an_uneven_whole_turn() {
 
 #[test]
 fn polylines_and_splines_are_their_numbers_as_written() {
-    let pts = vec![
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [1.0, 2.0, 0.0],
-        [1.0, 2.0, 3.0],
-    ];
+    let pts = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 2.0, 0.0], [1.0, 2.0, 3.0]];
     let mut e = tetra().edges[0].clone();
-    e.curve = record::Curve::Polyline {
-        points: pts.clone(),
-    };
+    e.curve = record::Curve::Polyline { points: pts.clone() };
     e.interval = [0.0, 3.0];
     let c = curve(&e, 1e-9).unwrap();
-    let Curve::Nurbs(n) = &c.curve else {
-        panic!("a spline")
-    };
+    let Curve::Nurbs(n) = &c.curve else { panic!("a spline") };
     // A segment per unit: segment i is on [i, i + 1].
     assert!(n.weights().is_none());
     for (i, w) in pts.windows(2).enumerate() {
         let mid = c.curve.point(i as f64 + 0.5);
         for k in 0..3 {
-            near(
-                [mid.x, mid.y, mid.z][k],
-                (w[0][k] + w[1][k]) / 2.0,
-                1e-15,
-                "midpoint",
-            );
+            near([mid.x, mid.y, mid.z][k], (w[0][k] + w[1][k]) / 2.0, 1e-15, "midpoint");
         }
     }
     // A polynomial spline is not rational; a rational one keeps its homogeneous points to the bit.
-    e.curve = record::Curve::Spline {
-        knots: vec![0., 0., 1., 1.],
-        points: vec![[0.0; 3], [1., 2., 3.]],
-    };
+    e.curve = record::Curve::Spline { knots: vec![0., 0., 1., 1.], points: vec![[0.0; 3], [1., 2., 3.]] };
     e.interval = [0.0, 1.0];
-    let Curve::Nurbs(n) = curve(&e, 1e-9).unwrap().curve else {
-        panic!("a spline")
-    };
+    let Curve::Nurbs(n) = curve(&e, 1e-9).unwrap().curve else { panic!("a spline") };
     assert!(n.weights().is_none());
     let hom = vec![[0.0, 0.0, 0.0, 1.0], [2.0 * 0.3, 4.0 * 0.3, 6.0 * 0.3, 0.3]];
-    e.curve = record::Curve::RationalSpline {
-        knots: vec![0., 0., 1., 1.],
-        homogeneous: hom.clone(),
-    };
-    let Curve::Nurbs(n) = curve(&e, 1e-9).unwrap().curve else {
-        panic!("a spline")
-    };
+    e.curve = record::Curve::RationalSpline { knots: vec![0., 0., 1., 1.], homogeneous: hom.clone() };
+    let Curve::Nurbs(n) = curve(&e, 1e-9).unwrap().curve else { panic!("a spline") };
     assert_eq!(n.weights().unwrap(), &[1.0, 0.3]);
     let kept: Vec<[f64; 3]> = hom.iter().map(|h| [h[0], h[1], h[2]]).collect();
     assert_eq!(n.weighted_points().unwrap(), &kept[..]);
@@ -1385,21 +998,12 @@ fn triangle_patch_tetra(collapsed: bool) -> record::Brep {
     let a = [0.0, 0.0, 0.0];
     let (b, c) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
     let d = if collapsed { c } else { [1.0, 1.0, 0.0] };
-    rec.faces[0].surface = Surface::Spline {
-        u_knots: vec![0.0, 0.0, 1.0, 1.0],
-        v_knots: vec![0.0, 0.0, 1.0, 1.0],
-        points: vec![vec![a, c], vec![b, d]],
-    };
+    rec.faces[0].surface =
+        Surface::Spline { u_knots: vec![0.0, 0.0, 1.0, 1.0], v_knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![vec![a, c], vec![b, d]] };
     rec.faces[0].domain = [[0.0, 1.0], [0.0, 1.0]];
     // Uses walk A -> B, B -> C, C -> A.
-    let walk = [
-        ([0.0, 0.0], [1.0, 0.0]),
-        ([1.0, 0.0], [1.0, 1.0]),
-        ([0.0, 1.0], [0.0, 0.0]),
-    ];
-    let Loop::Edges { edges } = &mut rec.faces[0].loops[0] else {
-        panic!("edges")
-    };
+    let walk = [([0.0, 0.0], [1.0, 0.0]), ([1.0, 0.0], [1.0, 1.0]), ([0.0, 1.0], [0.0, 0.0])];
+    let Loop::Edges { edges } = &mut rec.faces[0].loops[0] else { panic!("edges") };
     for (u, (from, to)) in edges.iter_mut().zip(walk) {
         let (p, q) = if u.forward { (from, to) } else { (to, from) };
         u.pcurve = segment2(p, q, 0.0, 1.0);
@@ -1410,11 +1014,7 @@ fn triangle_patch_tetra(collapsed: bool) -> record::Brep {
 #[test]
 fn a_loop_across_a_collapsed_side_of_a_spline_patch_gets_a_collapsed_edge() {
     let built = build_it(&triangle_patch_tetra(true)).unwrap_or_else(|e| panic!("{e:?}"));
-    let b = built
-        .draft
-        .finish(&Document::default())
-        .unwrap_or_else(|u| panic!("{u:?}"))
-        .0;
+    let b = built.draft.finish(&Document::default()).unwrap_or_else(|u| panic!("{u:?}")).0;
     let (v, a) = measures(&b);
     near(v, 1.0 / 6.0, 1e-9, "volume");
     near(a, 1.5 + 3f64.sqrt() / 2.0, 1e-9, "area");
@@ -1432,98 +1032,33 @@ fn pyramid_past_a_near_pole(top: f64, pole_tolerance: f64) -> record::Brep {
         let [x, y] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]][u % 4];
         [r * x, r * y, z]
     };
-    let points = (0..5)
-        .map(|u| vec![corner(u, 1.0, 0.0), corner(u, top, 1.0)])
-        .collect();
-    let edge = |curve: C, interval: [f64; 2], vertices: [u32; 2]| Edge {
-        nurbs: None,
-        curve,
-        interval,
-        vertices,
-        tolerance: 1e-6,
-        uses: Vec::new(),
-    };
+    let points = (0..5).map(|u| vec![corner(u, 1.0, 0.0), corner(u, top, 1.0)]).collect();
+    let edge = |curve: C, interval: [f64; 2], vertices: [u32; 2]| Edge { nurbs: None, curve, interval, vertices, tolerance: 1e-6, uses: Vec::new() };
     let edges = vec![
-        edge(
-            C::Line {
-                start: corner(0, 1.0, 0.0),
-                end: corner(0, top, 1.0),
-            },
-            [0.0, 1.0],
-            [1, 0],
-        ),
-        edge(
-            C::Polyline {
-                points: vec![
-                    corner(0, 1.0, 0.0),
-                    corner(1, 1.0, 0.0),
-                    corner(2, 1.0, 0.0),
-                ],
-            },
-            [0.0, 2.0],
-            [1, 2],
-        ),
-        edge(
-            C::Line {
-                start: corner(2, 1.0, 0.0),
-                end: corner(2, top, 1.0),
-            },
-            [0.0, 1.0],
-            [2, 0],
-        ),
+        edge(C::Line { start: corner(0, 1.0, 0.0), end: corner(0, top, 1.0) }, [0.0, 1.0], [1, 0]),
+        edge(C::Polyline { points: vec![corner(0, 1.0, 0.0), corner(1, 1.0, 0.0), corner(2, 1.0, 0.0)] }, [0.0, 2.0], [1, 2]),
+        edge(C::Line { start: corner(2, 1.0, 0.0), end: corner(2, top, 1.0) }, [0.0, 1.0], [2, 0]),
     ];
-    let line = |t: [f64; 2], a: [f64; 2], z: [f64; 2]| Curve2::Spline {
-        knots: vec![t[0], t[0], t[1], t[1]],
-        points: vec![a, z],
-    };
+    let line = |t: [f64; 2], a: [f64; 2], z: [f64; 2]| Curve2::Spline { knots: vec![t[0], t[0], t[1], t[1]], points: vec![a, z] };
     let uses = vec![
-        OrientedEdge {
-            edge: 0,
-            forward: false,
-            pcurve: line([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]),
-        },
-        OrientedEdge {
-            edge: 1,
-            forward: true,
-            pcurve: line([0.0, 2.0], [0.0, 0.0], [2.0, 0.0]),
-        },
-        OrientedEdge {
-            edge: 2,
-            forward: true,
-            pcurve: line([0.0, 1.0], [2.0, 0.0], [2.0, 1.0]),
-        },
+        OrientedEdge { edge: 0, forward: false, pcurve: line([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+        OrientedEdge { edge: 1, forward: true, pcurve: line([0.0, 2.0], [0.0, 0.0], [2.0, 0.0]) },
+        OrientedEdge { edge: 2, forward: true, pcurve: line([0.0, 1.0], [2.0, 0.0], [2.0, 1.0]) },
     ];
     let face = Face {
         nurbs: None,
-        surface: Surface::Spline {
-            u_knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
-            v_knots: vec![0.0, 0.0, 1.0, 1.0],
-            points,
-        },
+        surface: Surface::Spline { u_knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0], v_knots: vec![0.0, 0.0, 1.0, 1.0], points },
         domain: [[0.0, 2.0], [0.0, 1.0]],
         loops: vec![Loop::Edges { edges: uses }],
     };
     let vertex = |point: [f64; 3], tolerance: f64| Vertex { point, tolerance };
     let mut b = record::Brep {
         tolerance: 1e-7,
-        regions: vec![Region {
-            shells: vec![0],
-            void: false,
-        }],
-        shells: vec![Shell::Faces {
-            faces: vec![OrientedFace {
-                face: 0,
-                forward: true,
-            }],
-            wires: Vec::new(),
-        }],
+        regions: vec![Region { shells: vec![0], void: false }],
+        shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
         faces: vec![face],
         edges,
-        vertices: vec![
-            vertex([0.0, 0.0, 1.0], pole_tolerance),
-            vertex(corner(0, 1.0, 0.0), 1e-7),
-            vertex(corner(2, 1.0, 0.0), 1e-7),
-        ],
+        vertices: vec![vertex([0.0, 0.0, 1.0], pole_tolerance), vertex(corner(0, 1.0, 0.0), 1e-7), vertex(corner(2, 1.0, 0.0), 1e-7)],
     };
     in_walk_order(&mut b);
     b
@@ -1571,14 +1106,7 @@ fn parabola_offset_within(bound: f64) -> (OffsetDefinitionRecord, NurbsSurface<3
         v_count: 2,
         u_knots: vec![0., 0., 0., 1., 1., 1.],
         v_knots: vec![0., 0., 1., 1.],
-        points: vec![
-            [0., 0., 0.],
-            [0., 0., 1.],
-            [0.5, 0., 0.],
-            [0.5, 0., 1.],
-            [1., 0.5, 0.],
-            [1., 0.5, 1.],
-        ],
+        points: vec![[0., 0., 0.], [0., 0., 1.], [0.5, 0., 0.], [0.5, 0., 1.], [1., 0.5, 0.], [1., 0.5, 1.]],
         weights: None,
     };
     let kernel = NurbsSurface::new(
@@ -1597,16 +1125,7 @@ fn parabola_offset_within(bound: f64) -> (OffsetDefinitionRecord, NurbsSurface<3
         &Stop::new(),
     )
     .unwrap();
-    let record = OffsetDefinitionRecord {
-        base,
-        distance: 0.25,
-        bound,
-        map: ParameterMapRecord {
-            a: [0.0; 2],
-            b: [1.0; 2],
-            swapped: false,
-        },
-    };
+    let record = OffsetDefinitionRecord { base, distance: 0.25, bound, map: ParameterMapRecord { a: [0.0; 2], b: [1.0; 2], swapped: false } };
     (record, o.net().clone())
 }
 
@@ -1615,17 +1134,9 @@ fn offset_face(o: &OffsetDefinitionRecord, net: &NurbsSurface<3>) -> Face {
     let rows = net.points().nrows();
     let cols = net.points().ncols();
     let all = net.points().points();
-    let points = (0..rows)
-        .map(|i| all[i * cols..(i + 1) * cols].to_vec())
-        .collect();
-    let mut f = face_of(Surface::Blend {
-        definition: Box::new(BlendDefinition::Offset(Box::new(o.clone()))),
-    });
-    f.nurbs = Some(Surface::Spline {
-        u_knots: net.knots(ParamAxis::U).to_vec(),
-        v_knots: net.knots(ParamAxis::V).to_vec(),
-        points,
-    });
+    let points = (0..rows).map(|i| all[i * cols..(i + 1) * cols].to_vec()).collect();
+    let mut f = face_of(Surface::Blend { definition: Box::new(BlendDefinition::Offset(Box::new(o.clone()))) });
+    f.nurbs = Some(Surface::Spline { u_knots: net.knots(ParamAxis::U).to_vec(), v_knots: net.knots(ParamAxis::V).to_vec(), points });
     f
 }
 
@@ -1634,11 +1145,7 @@ fn offset_face(o: &OffsetDefinitionRecord, net: &NurbsSurface<3>) -> Face {
 /// it stays on the surface and leaves its own pcurve.
 fn parabola_offset_sheet(off: f64) -> record::Brep {
     let (o, net) = parabola_offset_within(9e-6);
-    let (n, m, points) = (
-        net.points().nrows(),
-        net.points().ncols(),
-        net.points().points(),
-    );
+    let (n, m, points) = (net.points().nrows(), net.points().ncols(), net.points().points());
     let side = |j: usize| -> Vec<[f64; 3]> { (0..n).map(|i| points[m * i + j]).collect() };
     let mut r = sheet();
     let on_offset = offset_face(&o, &net);
@@ -1657,20 +1164,11 @@ fn parabola_offset_sheet(off: f64) -> record::Brep {
     // Every edge runs with the surface's parameter, as the saved designs' do: the loop takes the
     // last two backward.
     let knots = net.knots(ParamAxis::U).to_vec();
-    let straight = |start, end| record::Curve::Spline {
-        knots: vec![0.0, 0.0, 1.0, 1.0],
-        points: vec![start, end],
-    };
+    let straight = |start, end| record::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![start, end] };
     let curves = [
-        record::Curve::Spline {
-            knots: knots.clone(),
-            points: low,
-        },
+        record::Curve::Spline { knots: knots.clone(), points: low },
         straight(corners[1], corners[2]),
-        record::Curve::Spline {
-            knots,
-            points: high,
-        },
+        record::Curve::Spline { knots, points: high },
         straight(corners[0], corners[3]),
     ];
     for (e, curve) in curves.into_iter().enumerate() {
@@ -1679,15 +1177,9 @@ fn parabola_offset_sheet(off: f64) -> record::Brep {
     }
     r.edges[2].vertices.reverse();
     r.edges[3].vertices.reverse();
-    let Loop::Edges { edges } = &mut r.faces[0].loops[0] else {
-        panic!("the square's loop is a chain")
-    };
+    let Loop::Edges { edges } = &mut r.faces[0].loops[0] else { panic!("the square's loop is a chain") };
     let flat = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-    for (u, (from, to, forward)) in
-        edges
-            .iter_mut()
-            .zip([(0, 1, true), (1, 2, true), (3, 2, false), (0, 3, false)])
-    {
+    for (u, (from, to, forward)) in edges.iter_mut().zip([(0, 1, true), (1, 2, true), (3, 2, false), (0, 3, false)]) {
         u.pcurve = segment2(flat[from], flat[to], 0.0, 1.0);
         u.forward = forward;
     }
@@ -1703,15 +1195,11 @@ fn swapped(mut r: record::Brep) -> record::Brep {
     let f = offset_face(&o, &net.swapped());
     r.faces[0].surface = f.surface;
     r.faces[0].nurbs = f.nurbs;
-    let Loop::Edges { edges } = &mut r.faces[0].loops[0] else {
-        panic!("the square's loop is a chain")
-    };
+    let Loop::Edges { edges } = &mut r.faces[0].loops[0] else { panic!("the square's loop is a chain") };
     edges.reverse();
     for u in edges {
         u.forward = !u.forward;
-        let record::Curve2::Spline { points, .. } = &mut u.pcurve else {
-            panic!("a side is straight in uv")
-        };
+        let record::Curve2::Spline { points, .. } = &mut u.pcurve else { panic!("a side is straight in uv") };
         for p in points {
             p.reverse();
         }
@@ -1731,8 +1219,7 @@ fn swapped(mut r: record::Brep) -> record::Brep {
 fn a_trim_along_an_offset_faces_side_opens_with_the_gap_proved() {
     let sheet = parabola_offset_sheet(5e-6);
     for r in [sheet.clone(), swapped(sheet)] {
-        let refused =
-            run(|cx| solidcraft_solidcore_compat::open(&r, solidcraft_solidcore_compat::Trust::Exact, cx)).unwrap_err();
+        let refused = run(|cx| solidcraft_solidcore_compat::open(&r, solidcraft_solidcore_compat::Trust::Exact, cx)).unwrap_err();
         assert!(format!("{refused:?}").contains("PastReach"), "{refused:?}");
 
         let o = run(|cx| solidcraft_solidcore_compat::open(&r, solidcraft_solidcore_compat::Trust::Heal, cx)).unwrap();
@@ -1753,28 +1240,19 @@ fn a_trim_along_an_offset_faces_side_opens_with_the_gap_proved() {
 /// `w = sqrt(1 + u^2)` and `d = 0.25`.
 #[test]
 fn a_healed_trim_never_states_less_than_its_gap() {
-    for slide in [
-        0.0, 2e-6, 5e-6, 8e-6, 9.2e-6, 1e-5, 1.1e-5, 1.2e-5, 1.3e-5, 2e-5,
-    ] {
+    for slide in [0.0, 2e-6, 5e-6, 8e-6, 9.2e-6, 1e-5, 1.1e-5, 1.2e-5, 1.3e-5, 2e-5] {
         let r = parabola_offset_sheet(slide);
         let o = run(|cx| solidcraft_solidcore_compat::open(&r, solidcraft_solidcore_compat::Trust::Heal, cx)).unwrap();
         let face = o.body.faces().next().unwrap();
         for u in face.loops().flat_map(scx_brep::Loop::uses) {
             let edge = u.edge();
-            let EdgeShape::Curve { curve, interval } = &edge.geometry().shape else {
-                panic!("a side is a curve")
-            };
-            let UseGeom::Pcurve { curve: pc, .. } = u.geom() else {
-                panic!("a side has a pcurve")
-            };
-            let reach = edge
-                .accuracy()
-                .map_or(1e-5, |r| r.acc.length().mm().max(1e-5));
+            let EdgeShape::Curve { curve, interval } = &edge.geometry().shape else { panic!("a side is a curve") };
+            let UseGeom::Pcurve { curve: pc, .. } = u.geom() else { panic!("a side has a pcurve") };
+            let reach = edge.accuracy().map_or(1e-5, |r| r.acc.length().mm().max(1e-5));
             let stated = u.bound().map_or(reach, |b| b.acc.length().mm());
             let gap = (0..=64)
                 .map(|k| {
-                    let t =
-                        interval.min() + (interval.max() - interval.min()) * f64::from(k) / 64.0;
+                    let t = interval.min() + (interval.max() - interval.min()) * f64::from(k) / 64.0;
                     let uv = pc.point(t);
                     let w = (1.0 + uv.x * uv.x).sqrt();
                     let on = [uv.x + 0.25 * uv.x / w, uv.x * uv.x / 2.0 - 0.25 / w, uv.y];
@@ -1793,11 +1271,7 @@ fn a_healed_trim_never_states_less_than_its_gap() {
 fn an_open_shell_in_pieces_opens_as_a_shell_a_piece() {
     let mut points = SQUARE.to_vec();
     points.extend(SQUARE.map(|p| [p[0], p[1], 2.0]));
-    let r = faceted(
-        &points,
-        &[&[&[0, 1, 2, 3], &[4, 5, 6, 7]]],
-        vec![infinite(vec![0])],
-    );
+    let r = faceted(&points, &[&[&[0, 1, 2, 3], &[4, 5, 6, 7]]], vec![infinite(vec![0])]);
     for trust in [solidcraft_solidcore_compat::Trust::Exact, solidcraft_solidcore_compat::Trust::Heal] {
         let o = run(|cx| solidcraft_solidcore_compat::open(&r, trust, cx)).unwrap();
         assert!(o.report.raised.is_empty() && o.stitched.is_none());
@@ -1830,35 +1304,11 @@ fn an_offset_is_built_by_its_definition() {
     let cases = [
         (net.clone(), [0.0, 0.0], [1.0, 1.0], false, true),
         (net.reversed(u), [0.0, 0.0], [-1.0, 1.0], false, true),
-        (
-            net.reversed(u).reversed(v),
-            [0.0, 0.0],
-            [-1.0, -1.0],
-            false,
-            true,
-        ),
+        (net.reversed(u).reversed(v), [0.0, 0.0], [-1.0, -1.0], false, true),
         (net.swapped(), [0.0, 0.0], [1.0, 1.0], true, false),
-        (
-            net.reversed(v).swapped(),
-            [0.0, 0.0],
-            [1.0, -1.0],
-            true,
-            false,
-        ),
-        (
-            remapped(&net, u, 0.5, 0.25),
-            [0.5, 0.0],
-            [0.25, 1.0],
-            false,
-            false,
-        ),
-        (
-            remapped(&net, v, -1.0, 4.0).reversed(v),
-            [0.0, -1.0],
-            [1.0, -4.0],
-            false,
-            false,
-        ),
+        (net.reversed(v).swapped(), [0.0, 0.0], [1.0, -1.0], true, false),
+        (remapped(&net, u, 0.5, 0.25), [0.5, 0.0], [0.25, 1.0], false, false),
+        (remapped(&net, v, -1.0, 4.0).reversed(v), [0.0, -1.0], [1.0, -4.0], false, false),
     ];
     for (form, a, b, swapped, same_uv) in cases {
         let what = format!("{a:?} {b:?} {swapped}");
@@ -1866,21 +1316,14 @@ fn an_offset_is_built_by_its_definition() {
         o.map = ParameterMapRecord { a, b, swapped };
         let (surf, kept) = surface(&offset_face(&o, &form), 1e-9).unwrap();
         assert_eq!(kept, Kept::Defined { same_uv }, "{what}");
-        let scx_surface::Surface::Procedural(p) = &surf else {
-            panic!("{what}: not by its definition")
-        };
+        let scx_surface::Surface::Procedural(p) = &surf else { panic!("{what}: not by its definition") };
         assert_eq!(p.bound(), 1e-5, "{what}");
         let d = form.domain();
         for (s, t) in [(0.1, 0.3), (0.5, 0.5), (0.8, 0.9)] {
-            let uv = [
-                d.x_min() + s * (d.x_max() - d.x_min()),
-                d.y_min() + t * (d.y_max() - d.y_min()),
-            ];
+            let uv = [d.x_min() + s * (d.x_max() - d.x_min()), d.y_min() + t * (d.y_max() - d.y_min())];
             let at = form.point(uv, [Approach::Above; 2]).unwrap();
             let at = Point3::new(at[0], at[1], at[2]);
-            let foot = surf
-                .invert(at, None, None, &mut Budget::unlimited(), &Stop::new())
-                .unwrap();
+            let foot = surf.invert(at, None, None, &mut Budget::unlimited(), &Stop::new()).unwrap();
             let foot = foot.foot();
             assert!(foot.distance <= 1e-5, "{what}: {}", foot.distance);
             if same_uv {
@@ -1914,25 +1357,15 @@ fn an_offset_is_built_by_its_definition() {
 #[test]
 fn a_moved_offset_stores_its_readers_proof_of_the_moved_numbers() {
     let (o, net) = parabola_offset();
-    let numbers = |o: &OffsetDefinitionRecord, net: &NurbsSurface<3>| {
-        offset_face(o, net).nurbs.expect("a net")
-    };
-    assert_eq!(
-        offset_bound(&o, &numbers(&o, &net)).unwrap().to_bits(),
-        o.bound.to_bits()
-    );
+    let numbers = |o: &OffsetDefinitionRecord, net: &NurbsSurface<3>| offset_face(o, net).nurbs.expect("a net");
+    assert_eq!(offset_bound(&o, &numbers(&o, &net)).unwrap().to_bits(), o.bound.to_bits());
     let shift = |p: [f64; 3]| [p[0] + 10_000.0, p[1], p[2]];
     let mut moved = o.clone();
     moved.base.points = o.base.points.iter().map(|&p| shift(p)).collect();
     let moved_net = NurbsSurface::new(
         net.knot_vector(ParamAxis::U).clone(),
         net.knot_vector(ParamAxis::V).clone(),
-        Net::new(
-            net.points().nrows(),
-            net.points().ncols(),
-            net.points().points().iter().map(|&p| shift(p)).collect(),
-        )
-        .unwrap(),
+        Net::new(net.points().nrows(), net.points().ncols(), net.points().points().iter().map(|&p| shift(p)).collect()).unwrap(),
         None,
     )
     .unwrap();
@@ -1941,23 +1374,10 @@ fn a_moved_offset_stores_its_readers_proof_of_the_moved_numbers() {
     moved.bound = bound;
     let (surf, kept) = surface(&offset_face(&moved, &moved_net), 1e-9).unwrap();
     assert_eq!(kept, Kept::Defined { same_uv: true });
-    let scx_surface::Surface::Procedural(p) = &surf else {
-        panic!("not by its definition")
-    };
+    let scx_surface::Surface::Procedural(p) = &surf else { panic!("not by its definition") };
     assert_eq!(p.bound().to_bits(), bound.to_bits());
-    let e = offset_bound(
-        &o,
-        &Surface::Plane {
-            origin: [0.0; 3],
-            u_axis: [1.0, 0.0, 0.0],
-            v_axis: [0.0, 1.0, 0.0],
-        },
-    )
-    .unwrap_err();
-    assert_eq!(
-        e.cause,
-        BuildCause::Structure(StructureCause::FormOnWrongKind)
-    );
+    let e = offset_bound(&o, &Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] }).unwrap_err();
+    assert_eq!(e.cause, BuildCause::Structure(StructureCause::FormOnWrongKind));
 }
 
 /// The pin's `solidcore_convert::blend::net` refuses a net whose rows differ in length. One
@@ -1992,14 +1412,8 @@ fn an_offset_bound_on_a_ragged_net_is_refused() {
 #[test]
 fn an_offset_whose_net_is_not_it_is_refused() {
     let (o, net) = parabola_offset();
-    let cause = |o: &OffsetDefinitionRecord, net: &NurbsSurface<3>| match surface(
-        &offset_face(o, net),
-        1e-9,
-    ) {
-        Err(BuildError {
-            cause: cause @ BuildCause::Offset(e),
-            ..
-        }) => {
+    let cause = |o: &OffsetDefinitionRecord, net: &NurbsSurface<3>| match surface(&offset_face(o, net), 1e-9) {
+        Err(BuildError { cause: cause @ BuildCause::Offset(e), .. }) => {
             assert_eq!(cause.kind(), ErrorKind::Refused);
             e
         }
@@ -2013,26 +1427,15 @@ fn an_offset_whose_net_is_not_it_is_refused() {
     ));
     let mut past = o.clone();
     past.map.a[0] = 0.5;
-    assert_eq!(
-        cause(&past, &net),
-        ProceduralError::PastBase { axis: ParamAxis::U }
-    );
+    assert_eq!(cause(&past, &net), ProceduralError::PastBase { axis: ParamAxis::U });
     let mut folded = o.clone();
     folded.distance = -1.5;
-    assert!(matches!(
-        cause(&folded, &net),
-        ProceduralError::SelfIntersecting { .. }
-    ));
+    assert!(matches!(cause(&folded, &net), ProceduralError::SelfIntersecting { .. }));
 }
 
 /// A rigid placement: columns `c0, c1, c2` turned and `t` moved, column-major.
 fn placing(c: [[f64; 3]; 3], t: [f64; 3]) -> [[f64; 4]; 4] {
-    [
-        [c[0][0], c[0][1], c[0][2], 0.0],
-        [c[1][0], c[1][1], c[1][2], 0.0],
-        [c[2][0], c[2][1], c[2][2], 0.0],
-        [t[0], t[1], t[2], 1.0],
-    ]
+    [[c[0][0], c[0][1], c[0][2], 0.0], [c[1][0], c[1][1], c[1][2], 0.0], [c[2][0], c[2][1], c[2][2], 0.0], [t[0], t[1], t[2], 1.0]]
 }
 
 /// The record's placed revolution at `(u, v)`: the profile's point at its parameter turned by
@@ -2048,10 +1451,7 @@ fn placed_point(
     move |u, v| {
         let (t, a) = if forward { (u, v) } else { (v, u) };
         let q = profile(t);
-        let k = Vec3::new(axis[0], axis[1], axis[2])
-            .normalized()
-            .unwrap()
-            .as_vec();
+        let k = Vec3::new(axis[0], axis[1], axis[2]).normalized().unwrap().as_vec();
         let w = Vec3::new(q[0] - origin[0], q[1] - origin[1], q[2] - origin[2]);
         let r = w * cos(a) + k.cross(w) * sin(a) + k * (k.dot(w) * (1.0 - cos(a)));
         let l = [origin[0] + r.x, origin[1] + r.y, origin[2] + r.z];
@@ -2067,32 +1467,20 @@ fn placed_point(
 #[test]
 fn placed_revolutions_are_the_quadrics_they_sweep() {
     let identity = placing([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [0.0; 3]);
-    let turned = placing(
-        [[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]],
-        [1.0, -2.0, 0.5],
-    );
+    let turned = placing([[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]], [1.0, -2.0, 0.5]);
     let tipped = placing([[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]], [0.0, 3.0, 0.0]);
     let mirror = placing([[-1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [0.0; 3]);
     let line = |a: [f64; 3], b: [f64; 3]| {
         (
             record::Curve::Line { start: a, end: b },
-            Box::new(move |t: f64| [0, 1, 2].map(|i| a[i] + t * (b[i] - a[i])))
-                as Box<dyn Fn(f64) -> [f64; 3]>,
+            Box::new(move |t: f64| [0, 1, 2].map(|i| a[i] + t * (b[i] - a[i]))) as Box<dyn Fn(f64) -> [f64; 3]>,
         )
     };
     let circle = |c: [f64; 3], r: f64| {
         // In the plane x z: x along +x, y along +z.
         (
-            record::Curve::Circle {
-                frame: Frame {
-                    origin: c,
-                    x_axis: [1., 0., 0.],
-                    y_axis: [0., 0., 1.],
-                },
-                radius: r,
-            },
-            Box::new(move |t: f64| [c[0] + r * cos(t), c[1], c[2] + r * sin(t)])
-                as Box<dyn Fn(f64) -> [f64; 3]>,
+            record::Curve::Circle { frame: Frame { origin: c, x_axis: [1., 0., 0.], y_axis: [0., 0., 1.] }, radius: r },
+            Box::new(move |t: f64| [c[0] + r * cos(t), c[1], c[2] + r * sin(t)]) as Box<dyn Fn(f64) -> [f64; 3]>,
         )
     };
     let cases = [
@@ -2104,25 +1492,11 @@ fn placed_revolutions_are_the_quadrics_they_sweep() {
     ];
     let samples = [(0.3, 0.4), (0.6, 2.0), (0.9, 5.0)];
     for (what, (profile, at)) in &cases {
-        for (m, placed) in [
-            (identity, "identity"),
-            (turned, "turned"),
-            (tipped, "tipped"),
-            (mirror, "mirror"),
-        ] {
+        for (m, placed) in [(identity, "identity"), (turned, "turned"), (tipped, "tipped"), (mirror, "mirror")] {
             for forward in [true, false] {
-                let s = Surface::PlacedRevolution {
-                    profile: Box::new(profile.clone()),
-                    origin: [0.0; 3],
-                    axis: [0., 0., 1.],
-                    matrix: m,
-                    forward,
-                };
+                let s = Surface::PlacedRevolution { profile: Box::new(profile.clone()), origin: [0.0; 3], axis: [0., 0., 1.], matrix: m, forward };
                 let p = placed_point(at, [0.0; 3], [0., 0., 1.], m, forward);
-                let uv: Vec<(f64, f64)> = samples
-                    .iter()
-                    .map(|&(t, a)| if forward { (t, a) } else { (a, t) })
-                    .collect();
+                let uv: Vec<(f64, f64)> = samples.iter().map(|&(t, a)| if forward { (t, a) } else { (a, t) }).collect();
                 let how = format!("{what} {placed} forward {forward}");
                 agrees(s.clone(), &p, &uv, &how);
                 let (got, _) = surface(&face_of(s), 1e-9).unwrap();

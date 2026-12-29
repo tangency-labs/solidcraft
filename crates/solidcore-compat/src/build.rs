@@ -60,9 +60,8 @@ use std::sync::Arc;
 
 use scx_brep::op::{Proofs, Raise};
 use scx_brep::{
-    Document, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, Entity, FaceId, FaceRecord, FittedUse,
-    Given, LoopRecord, PcurveWriteError, RegionId, ReverseError, ShellId, ShellRecord,
-    TransformError, UseGeom, VertexId, VertexRecord,
+    Document, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, Entity, FaceId, FaceRecord, FittedUse, Given, LoopRecord, PcurveWriteError, RegionId,
+    ReverseError, ShellId, ShellRecord, TransformError, UseGeom, VertexId, VertexRecord,
 };
 use scx_curve::{Curve, Curve2};
 use scx_num::budget::{Budget, Stop};
@@ -73,10 +72,7 @@ use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
 use scx_nurbs::{Approach, KnotVector, NurbsCurve};
-use scx_surface::{
-    Aim, Bracket, GapError, Short, Surface, SurfaceError, TOL_GAP_GAIN, curve_surface_gap_then,
-    pcurve_edge_gap, pcurve_of,
-};
+use scx_surface::{Aim, Bracket, GapError, Short, Surface, SurfaceError, TOL_GAP_GAIN, curve_surface_gap_then, pcurve_edge_gap, pcurve_of};
 
 use crate::open::Trust;
 use crate::record::{self, Brep, Loop, Shell, Site, StructureCause};
@@ -100,8 +96,7 @@ pub fn curve(edge: &record::Edge, allowance_mm: f64) -> Result<EdgeCurve, BuildE
 ///
 /// As [`curve`], for a face.
 pub fn surface(face: &record::Face, allowance_mm: f64) -> Result<(Surface, Kept), BuildError> {
-    geom::surface(face, allowance_mm, &mut Budget::unlimited(), &Stop::new())
-        .map_err(|c| BuildError::at(Site::Body, c))
+    geom::surface(face, allowance_mm, &mut Budget::unlimited(), &Stop::new()).map_err(|c| BuildError::at(Site::Body, c))
 }
 
 /// The bound a record stores for an offset face whose definition is `definition` and whose net
@@ -119,12 +114,8 @@ pub fn surface(face: &record::Face, allowance_mm: f64) -> Result<(Surface, Kept)
 /// [`BuildCause::Offset`] for a definition its net is surely not within (the stated bound
 /// broken by a point surely past it), a net past the base's domain, or a fold; and the
 /// causes of making the base and the net from their numbers.
-pub fn offset_bound(
-    definition: &record::blend::OffsetDefinitionRecord,
-    net: &record::Surface,
-) -> Result<f64, BuildError> {
-    geom::offset_bound(definition, net, &mut Budget::unlimited(), &Stop::new())
-        .map_err(|c| BuildError::at(Site::Body, c))
+pub fn offset_bound(definition: &record::blend::OffsetDefinitionRecord, net: &record::Surface) -> Result<f64, BuildError> {
+    geom::offset_bound(definition, net, &mut Budget::unlimited(), &Stop::new()).map_err(|c| BuildError::at(Site::Body, c))
 }
 
 /// Where each record entity went: the id of the entity at each record position.
@@ -215,12 +206,7 @@ pub fn stated(tolerance: f64, zone: f64) -> Option<Arc<Recorded>> {
     if half.is_nan() || half <= zone * (1.0 + ROUNDING) {
         return None;
     }
-    Accuracy::new(Length::from_mm(half)).map(|acc| {
-        Arc::new(Recorded {
-            acc,
-            basis: Basis::Stated,
-        })
-    })
+    Accuracy::new(Length::from_mm(half)).map(|acc| Arc::new(Recorded { acc, basis: Basis::Stated }))
 }
 
 /// The error for a position the record's tables do not hold: the structure check has seen that
@@ -273,21 +259,8 @@ pub enum Layout {
 /// # Errors
 ///
 /// As [`build_as`].
-pub fn build(
-    body: &Brep,
-    doc: &Document,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Result<Built, BuildError> {
-    build_as(
-        body,
-        Layout::Record,
-        Trust::Exact,
-        Proofs::Prove,
-        doc,
-        budget,
-        stop,
-    )
+pub fn build(body: &Brep, doc: &Document, budget: &mut Budget, stop: &Stop) -> Result<Built, BuildError> {
+    build_as(body, Layout::Record, Trust::Exact, Proofs::Prove, doc, budget, stop)
 }
 
 /// The body as a draft, its regions and shells laid out as `layout` says.
@@ -341,9 +314,7 @@ pub fn build_as(
     for (i, v) in body.vertices.iter().enumerate() {
         let mut rec = VertexRecord::new(p3(v.point));
         rec.accuracy = stated(v.tolerance, zone);
-        let id = draft
-            .add_vertex(rec)
-            .map_err(full(Site::Vertex(i as u32)))?;
+        let id = draft.add_vertex(rec).map_err(full(Site::Vertex(i as u32)))?;
         index.vertices.push(id);
     }
     let mut ends: BTreeMap<EdgeId, [VertexId; 2]> = BTreeMap::new();
@@ -353,13 +324,7 @@ pub fn build_as(
         let made = geom::edge_curve(e, e.tolerance).map_err(|c| BuildError::at(site, c))?;
         let [a, z] = e.vertices;
         let vs = [at(&index.vertices, a, site)?, at(&index.vertices, z, site)?];
-        let mut rec = EdgeGeom::new(
-            EdgeShape::Curve {
-                curve: made.curve,
-                interval: made.interval,
-            },
-            vs,
-        );
+        let mut rec = EdgeGeom::new(EdgeShape::Curve { curve: made.curve, interval: made.interval }, vs);
         rec.accuracy = stated(e.tolerance, zone);
         let id = draft.add_edge(rec).map_err(full(site))?;
         ends.insert(id, vs);
@@ -369,11 +334,7 @@ pub fn build_as(
     // Under a heal, a curve end off its vertex is decided before any loop meeting there is
     // written (PF2472): the exact writer holds each joint to its ends' reaches, so a vertex
     // the finish would raise refuses its faces first, `LoopOpen`.
-    let mut raised = if trust == Trust::Heal {
-        raise_ends(&mut draft, &index.edges, *doc)
-    } else {
-        Vec::new()
-    };
+    let mut raised = if trust == Trust::Heal { raise_ends(&mut draft, &index.edges, *doc) } else { Vec::new() };
 
     // Regions: the first is the outside already in the draft.
     index.regions.push(RegionId::OUTSIDE);
@@ -381,9 +342,7 @@ pub fn build_as(
         if sheets {
             break;
         }
-        let id = draft
-            .add_region(!region.void)
-            .map_err(full(Site::Region(r as u32)))?;
+        let id = draft.add_region(!region.void).map_err(full(Site::Region(r as u32)))?;
         index.regions.push(id);
     }
 
@@ -395,16 +354,10 @@ pub fn build_as(
         let one = [(0usize, false)];
         let listed: &[(usize, bool)] = if sheets { &one } else { listed };
         let mut make = |region: usize| -> Result<ShellId, BuildError> {
-            let region_id = index
-                .regions
-                .get(region)
-                .copied()
-                .ok_or_else(|| missing(site))?;
+            let region_id = index.regions.get(region).copied().ok_or_else(|| missing(site))?;
             let mut rec = ShellRecord::new(region_id);
             if listed.len() == 1 || listed.iter().any(|&(r, outer)| r == region && outer) {
-                let edges = |list: &[u32]| -> Result<Vec<EdgeId>, BuildError> {
-                    list.iter().map(|&e| at(&index.edges, e, site)).collect()
-                };
+                let edges = |list: &[u32]| -> Result<Vec<EdgeId>, BuildError> { list.iter().map(|&e| at(&index.edges, e, site)).collect() };
                 match shell {
                     Shell::Faces { wires, .. } => rec.wires = edges(wires)?,
                     Shell::Wire { edges: list } => rec.wires = edges(list)?,
@@ -420,16 +373,10 @@ pub fn build_as(
             let (inside, other) = if a.1 { (a.0, b.0) } else { (b.0, a.0) };
             let i = make(inside)?;
             let o = make(other)?;
-            ShellIds {
-                inside: i,
-                outside: Some(o),
-            }
+            ShellIds { inside: i, outside: Some(o) }
         } else {
             let (region, _) = *listed.first().ok_or_else(|| missing(site))?;
-            ShellIds {
-                inside: make(region)?,
-                outside: None,
-            }
+            ShellIds { inside: make(region)?, outside: None }
         };
         index.shells.push(ids);
     }
@@ -459,8 +406,7 @@ pub fn build_as(
                 [sh, sh]
             }
             Some([(s, forward)]) => {
-                let (sides, turn) =
-                    sides(body, &plan, &index, *s, *forward).ok_or_else(|| missing(site))?;
+                let (sides, turn) = sides(body, &plan, &index, *s, *forward).ok_or_else(|| missing(site))?;
                 if turn {
                     turned.push(fi as u32);
                 }
@@ -468,16 +414,12 @@ pub fn build_as(
             }
             _ => return Err(BuildError::at(site, BuildCause::SharedFace)),
         };
-        let (surf, kept) =
-            geom::surface(f, body.tolerance, budget, stop).map_err(|c| BuildError::at(site, c))?;
+        let (surf, kept) = geom::surface(f, body.tolerance, budget, stop).map_err(|c| BuildError::at(site, c))?;
         if let Kept::Exact { owed: o } = &kept {
             owed.extend(o.iter().map(|&k| (fi as u32, k)));
         }
         if let Kept::Form(why) = kept {
-            forms.push(FormFace {
-                face: fi as u32,
-                why,
-            });
+            forms.push(FormFace { face: fi as u32, why });
             if matches!(
                 f.surface,
                 record::Surface::BallPatch { .. }
@@ -485,10 +427,7 @@ pub fn build_as(
                     | record::Surface::Blend { .. }
                     | record::Surface::Sweep { .. }
             ) {
-                stored.push(Stored {
-                    face: fi as u32,
-                    surface: f.surface.clone(),
-                });
+                stored.push(Stored { face: fi as u32, surface: f.surface.clone() });
             }
         }
         let mut all = loops(&index, f, site)?;
@@ -499,48 +438,17 @@ pub fn build_as(
                 LoopIn::Vertex(..) => None,
             })
             .collect();
-        let same_uv =
-            matches!(surf, Surface::Nurbs(_)) || matches!(kept, Kept::Defined { same_uv: true });
-        let mut given = if same_uv {
-            givens(body, &intervals, f, &edge_loops)
-        } else {
-            Vec::new()
-        };
+        let same_uv = matches!(surf, Surface::Nurbs(_)) || matches!(kept, Kept::Defined { same_uv: true });
+        let mut given = if same_uv { givens(body, &intervals, f, &edge_loops) } else { Vec::new() };
         if matches!(surf, Surface::Nurbs(_)) {
-            at_collapsed_sides(
-                &mut draft,
-                &ends,
-                &surf,
-                f,
-                zone,
-                &mut edge_loops,
-                &mut given,
-                site,
-                budget,
-                stop,
-            )?;
+            at_collapsed_sides(&mut draft, &ends, &surf, f, zone, &mut edge_loops, &mut given, site, budget, stop)?;
         }
         let poles = poles(&surf);
         if !poles.is_empty() {
-            at_poles(
-                &mut draft,
-                &ends,
-                &poles,
-                zone,
-                &mut edge_loops,
-                &mut all,
-                site,
-            )?;
+            at_poles(&mut draft, &ends, &poles, zone, &mut edge_loops, &mut all, site)?;
         }
         if trust == Trust::Heal {
-            raise_off_surface(
-                &mut draft,
-                &surf,
-                &edge_loops,
-                &given,
-                doc.resolution(),
-                &mut raised,
-            );
+            raise_off_surface(&mut draft, &surf, &edge_loops, &given, doc.resolution(), &mut raised);
         }
         let pc = |c| BuildError::at(site, BuildCause::Pcurve(c));
         let mut heals = Vec::new();
@@ -566,66 +474,34 @@ pub fn build_as(
         let mut records = Vec::with_capacity(all.len());
         for l in &all {
             records.push(match l {
-                LoopIn::Edges(_) => written
-                    .next()
-                    .ok_or_else(|| pc(PcurveWriteError::NoCurveUse { lp: 0 }))?,
+                LoopIn::Edges(_) => written.next().ok_or_else(|| pc(PcurveWriteError::NoCurveUse { lp: 0 }))?,
                 LoopIn::Vertex(v) => {
                     // A vertex loop off any pole: a loop of one collapsed edge there.
-                    let c = draft
-                        .add_edge(EdgeGeom::new(EdgeShape::Collapsed, [*v, *v]))
-                        .map_err(full(site))?;
+                    let c = draft.add_edge(EdgeGeom::new(EdgeShape::Collapsed, [*v, *v])).map_err(full(site))?;
                     vertex_loop(&draft, &surf, c, *v, budget, stop).map_err(pc)?
                 }
             });
         }
-        let id = draft
-            .add_face(FaceRecord::new(surf, sides, records))
-            .map_err(full(site))?;
+        let id = draft.add_face(FaceRecord::new(surf, sides, records)).map_err(full(site))?;
         index.faces.push(id);
-        raised.extend(heals.into_iter().map(|after| Raise {
-            entity: id.into(),
-            before: Accuracy::ZERO,
-            after,
-        }));
+        raised.extend(heals.into_iter().map(|after| Raise { entity: id.into(), before: Accuracy::ZERO, after }));
     }
     // An open shell whose faces share no vertex (a record's shell need not be connected; the
     // pin takes it as it comes) is one kernel shell per piece, in the same region (PF7470).
     // Under `Layout::Sheets` every shell is open and the stitch joins what meets.
-    draft
-        .split_sheets()
-        .map_err(|e| BuildError::at(Site::Body, BuildCause::TableFull(e)))?;
+    draft.split_sheets().map_err(|e| BuildError::at(Site::Body, BuildCause::TableFull(e)))?;
     if let Some(&first) = turned.first() {
-        let ids: Vec<FaceId> = turned
-            .iter()
-            .filter_map(|&fi| index.faces.get(fi as usize).copied())
-            .collect();
+        let ids: Vec<FaceId> = turned.iter().filter_map(|&fi| index.faces.get(fi as usize).copied()).collect();
         draft.turn_over(doc, &ids).map_err(|e| {
             let at = match &e {
                 ReverseError::NotSheet { face } => index.faces.iter().position(|f| f == face),
-                ReverseError::Pcurve(TransformError::Pcurve { face, .. }) => {
-                    index.faces.iter().position(|f| f == face)
-                }
+                ReverseError::Pcurve(TransformError::Pcurve { face, .. }) => index.faces.iter().position(|f| f == face),
                 _ => None,
             };
-            BuildError::at(
-                Site::Face(at.map_or(first, |p| p as u32)),
-                BuildCause::BackwardSheetFace {
-                    kind: e.kind(),
-                    why: e.name(),
-                },
-            )
+            BuildError::at(Site::Face(at.map_or(first, |p| p as u32)), BuildCause::BackwardSheetFace { kind: e.kind(), why: e.name() })
         })?;
     }
-    Ok(Built {
-        draft,
-        index,
-        forms,
-        owed,
-        stored,
-        fitted,
-        raised,
-        turned,
-    })
+    Ok(Built { draft, index, forms, owed, stored, fitted, raised, turned })
 }
 
 /// The two sides of a face the shell `s` uses `forward`: `[front, back]`, front the side its
@@ -633,13 +509,7 @@ pub fn build_as(
 /// shell (one region lists it: a sheet's) has the face on both sides; one it uses backward is
 /// turned over ([`Draft::turn_over`]), so that its front is the record's side, as the pin's
 /// reader turns it (`backward_sheet_faces`, `Brep::sided`, `Body::turn_over_listed`).
-fn sides(
-    body: &Brep,
-    plan: &Plan,
-    index: &Index,
-    s: usize,
-    forward: bool,
-) -> Option<([ShellId; 2], bool)> {
+fn sides(body: &Brep, plan: &Plan, index: &Index, s: usize, forward: bool) -> Option<([ShellId; 2], bool)> {
     let ids = *index.shells.get(s)?;
     match ids.outside {
         None => Some(([ids.inside, ids.inside], !forward)),
@@ -648,19 +518,8 @@ fn sides(
             // (into the region around it), into a void it encloses.
             let enclosed = plan.listed.get(s)?.iter().find(|l| l.1).map(|l| l.0)?;
             let into_void = body.regions.get(enclosed).is_some_and(|r| r.void);
-            let (normal, other) = if into_void {
-                (ids.inside, outside)
-            } else {
-                (outside, ids.inside)
-            };
-            Some((
-                if forward {
-                    [normal, other]
-                } else {
-                    [other, normal]
-                },
-                false,
-            ))
+            let (normal, other) = if into_void { (ids.inside, outside) } else { (outside, ids.inside) };
+            Some((if forward { [normal, other] } else { [other, normal] }, false))
         }
     }
 }
@@ -685,8 +544,7 @@ fn at_pole(draft: &Draft, v: VertexId, poles: &[Point3], zone: f64) -> bool {
 
 /// The vertex a use starts at: its edge's start forward, its end reversed.
 fn start(ends: &BTreeMap<EdgeId, [VertexId; 2]>, (e, s): (EdgeId, Sense)) -> Option<VertexId> {
-    ends.get(&e)
-        .map(|v| if s == Sense::Forward { v[0] } else { v[1] })
+    ends.get(&e).map(|v| if s == Sense::Forward { v[0] } else { v[1] })
 }
 
 /// A collapsed edge at each joint of an edge loop at a pole (none beside it already), and the
@@ -715,9 +573,7 @@ fn at_poles(
                 && let Some(v) = start(ends, here)
                 && at_pole(draft, v, poles, zone)
             {
-                let c = draft
-                    .add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v]))
-                    .map_err(full(site))?;
+                let c = draft.add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v])).map_err(full(site))?;
                 l.insert(at, (c, Sense::Forward));
                 through.push(v);
                 at += 1;
@@ -785,17 +641,9 @@ fn at_collapsed_sides(
                     return None;
                 };
                 let d = n.domain();
-                let at = |t| {
-                    n.point(t, Approach::Above)
-                        .ok()
-                        .map(|[x, y]| Point2::new(x, y))
-                };
+                let at = |t| n.point(t, Approach::Above).ok().map(|[x, y]| Point2::new(x, y));
                 let (a, b) = (at(d.min())?, at(d.max())?);
-                Some(if sense == Sense::Forward {
-                    [a, b]
-                } else {
-                    [b, a]
-                })
+                Some(if sense == Sense::Forward { [a, b] } else { [b, a] })
             })
             .collect();
         let Some(uv) = uv else { continue };
@@ -816,67 +664,34 @@ fn at_collapsed_sides(
                 continue;
             };
             let Some(vx) = draft.vertex(v) else { continue };
-            let reach = vx
-                .accuracy()
-                .map_or(zone, |r| r.acc.length().mm().max(zone));
+            let reach = vx.accuracy().map_or(zone, |r| r.acc.length().mm().max(zone));
             let at = vx.point();
             // The whole segment's image within the reach of the vertex, certified by the gap
             // search against the vertex as a constant curve (EC2b; nine points before). Not
             // proved is not collapsed: the writer refuses the jump as before.
-            let (Some(segment), Some(point), Some(unit)) =
-                (uv_segment(from, to), constant(at), Extent1d::new(0.0, 1.0))
-            else {
+            let (Some(segment), Some(point), Some(unit)) = (uv_segment(from, to), constant(at), Extent1d::new(0.0, 1.0)) else {
                 continue;
             };
-            let collapses = match pcurve_edge_gap(
-                surf,
-                &segment,
-                &point,
-                &unit,
-                Aim::Against(reach),
-                budget,
-                stop,
-            ) {
+            let collapses = match pcurve_edge_gap(surf, &segment, &point, &unit, Aim::Against(reach), budget, stop) {
                 Ok(b) => b.exceeds(reach) == Some(false),
-                Err(GapError::Undecided {
-                    why: Short::Exhausted(e),
-                    ..
-                }) => {
-                    return Err(BuildError::at(
-                        site,
-                        BuildCause::Surface(SurfaceError::Exhausted(e)),
-                    ));
+                Err(GapError::Undecided { why: Short::Exhausted(e), .. }) => {
+                    return Err(BuildError::at(site, BuildCause::Surface(SurfaceError::Exhausted(e))));
                 }
-                Err(GapError::Undecided {
-                    why: Short::Stopped,
-                    ..
-                }) => {
-                    return Err(BuildError::at(
-                        site,
-                        BuildCause::Surface(SurfaceError::Stopped),
-                    ));
+                Err(GapError::Undecided { why: Short::Stopped, .. }) => {
+                    return Err(BuildError::at(site, BuildCause::Surface(SurfaceError::Stopped)));
                 }
                 Err(_) => false,
             };
             if !collapses {
                 continue;
             }
-            let c = draft
-                .add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v]))
-                .map_err(full(site))?;
+            let c = draft.add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v])).map_err(full(site))?;
             inserts.push((k + 1, c, from, to));
         }
         for &(pos, c, from, to) in inserts.iter().rev() {
             lp.insert(pos.min(lp.len()), (c, Sense::Forward));
-            if let (Some(pcurve), Some(interval)) = (uv_segment(from, to), Extent1d::new(0.0, 1.0))
-            {
-                given.push(Given {
-                    edge: c,
-                    sense: Sense::Forward,
-                    pcurve,
-                    interval,
-                    bound: None,
-                });
+            if let (Some(pcurve), Some(interval)) = (uv_segment(from, to), Extent1d::new(0.0, 1.0)) {
+                given.push(Given { edge: c, sense: Sense::Forward, pcurve, interval, bound: None });
             }
         }
     }
@@ -902,8 +717,7 @@ const JUMP: f64 = 1e-6;
 
 /// The vertex a use ends at: its edge's end forward, its start reversed.
 fn end(ends: &BTreeMap<EdgeId, [VertexId; 2]>, (e, s): (EdgeId, Sense)) -> Option<VertexId> {
-    ends.get(&e)
-        .map(|v| if s == Sense::Forward { v[1] } else { v[0] })
+    ends.get(&e).map(|v| if s == Sense::Forward { v[1] } else { v[0] })
 }
 
 /// A face's loop as the writer takes it, or a lone vertex.
@@ -922,11 +736,7 @@ fn loops(index: &Index, f: &record::Face, site: Site) -> Result<Vec<LoopIn>, Bui
                 edges
                     .iter()
                     .map(|u| {
-                        let sense = if u.forward {
-                            Sense::Forward
-                        } else {
-                            Sense::Reversed
-                        };
+                        let sense = if u.forward { Sense::Forward } else { Sense::Reversed };
                         Ok((at(&index.edges, u.edge, site)?, sense))
                     })
                     .collect::<Result<_, BuildError>>()?,
@@ -946,22 +756,9 @@ fn vertex_loop(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<LoopRecord, PcurveWriteError> {
-    let at = draft
-        .vertex(vertex)
-        .map(scx_brep::Vertex::point)
-        .ok_or_else(|| {
-            PcurveWriteError::Absent(scx_brep::Absent {
-                entity: vertex.into(),
-            })
-        })?;
-    let foot = surface
-        .invert(at, None, None, budget, stop)
-        .map_err(|_| PcurveWriteError::Pending { edge })?;
-    Ok(LoopRecord::new(vec![EdgeUse::new(
-        edge,
-        Sense::Forward,
-        UseGeom::Point(foot.foot().at),
-    )]))
+    let at = draft.vertex(vertex).map(scx_brep::Vertex::point).ok_or_else(|| PcurveWriteError::Absent(scx_brep::Absent { entity: vertex.into() }))?;
+    let foot = surface.invert(at, None, None, budget, stop).map_err(|_| PcurveWriteError::Pending { edge })?;
+    Ok(LoopRecord::new(vec![EdgeUse::new(edge, Sense::Forward, UseGeom::Point(foot.foot().at))]))
 }
 
 /// Each vertex a curve end stands off past the reaches, raised to the gap measured
@@ -977,9 +774,7 @@ fn raise_ends(draft: &mut Draft, edges: &[EdgeId], doc: Document) -> Vec<Raise> 
         // Each raise puts the end it answers within (its reach is past the gap), so an edge
         // is met at most once per end.
         for _ in 0..2 {
-            let Some(scx_brep::GeometryCause::EdgeEndOffVertex { vertex, gap, .. }) =
-                draft.edge_end_off(e, &doc)
-            else {
+            let Some(scx_brep::GeometryCause::EdgeEndOffVertex { vertex, gap, .. }) = draft.edge_end_off(e, &doc) else {
                 break;
             };
             let Some(after) = Recorded::measured(gap).map(Arc::new) else {
@@ -989,20 +784,10 @@ fn raise_ends(draft: &mut Draft, edges: &[EdgeId], doc: Document) -> Vec<Raise> 
             let Some(rec) = draft.vertex_mut(vertex) else {
                 break;
             };
-            let before = rec
-                .accuracy
-                .replace(after)
-                .map_or(Accuracy::ZERO, |r| r.acc);
-            match raised
-                .iter_mut()
-                .find(|r| r.entity == Entity::Vertex(vertex))
-            {
+            let before = rec.accuracy.replace(after).map_or(Accuracy::ZERO, |r| r.acc);
+            match raised.iter_mut().find(|r| r.entity == Entity::Vertex(vertex)) {
                 Some(r) => r.after = acc,
-                None => raised.push(Raise {
-                    entity: Entity::Vertex(vertex),
-                    before,
-                    after: acc,
-                }),
+                None => raised.push(Raise { entity: Entity::Vertex(vertex), before, after: acc }),
             }
         }
     }
@@ -1033,13 +818,7 @@ fn raise_off_surface(
         seen.push(e);
         let kept = matches!(surface, Surface::Nurbs(_))
             && given.iter().any(|g| g.edge == e)
-            && matches!(
-                draft.edge(e).and_then(scx_brep::Edge::shape),
-                Some(EdgeShape::Curve {
-                    curve: Curve::Nurbs(_),
-                    ..
-                })
-            );
+            && matches!(draft.edge(e).and_then(scx_brep::Edge::shape), Some(EdgeShape::Curve { curve: Curve::Nurbs(_), .. }));
         if kept {
             continue;
         }
@@ -1055,17 +834,10 @@ fn raise_off_surface(
         let Some(rec) = draft.edge_mut(e) else {
             continue;
         };
-        let before = rec
-            .accuracy
-            .replace(after)
-            .map_or(Accuracy::ZERO, |r| r.acc);
+        let before = rec.accuracy.replace(after).map_or(Accuracy::ZERO, |r| r.acc);
         match raised.iter_mut().find(|r| r.entity == Entity::Edge(e)) {
             Some(r) => r.after = acc,
-            None => raised.push(Raise {
-                entity: Entity::Edge(e),
-                before,
-                after: acc,
-            }),
+            None => raised.push(Raise { entity: Entity::Edge(e), before, after: acc }),
         }
     }
 }
@@ -1077,34 +849,16 @@ fn raise_off_surface(
 /// an edge for it, `1.1 g - tau_0` (its `calc_gap_zone_tol`, [`TOL_GAP_GAIN`]; `tau_0` the
 /// zone), at least `g`. `None` for a curve proved within its reach, and for a gap the search
 /// cannot bracket (the writer then decides the use as before).
-fn kept_off_surface(
-    draft: &Draft,
-    e: EdgeId,
-    surface: &Surface,
-    res: Resolution,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Option<f64> {
+fn kept_off_surface(draft: &Draft, e: EdgeId, surface: &Surface, res: Resolution, budget: &mut Budget, stop: &Stop) -> Option<f64> {
     let view = draft.edge(e)?;
     let EdgeShape::Curve { curve, interval } = view.shape()? else {
         return None;
     };
     let zone = res.zone().mm();
-    let re = view
-        .accuracy()
-        .map_or(zone, |r| r.acc.length().mm().max(zone));
+    let re = view.accuracy().map_or(zone, |r| r.acc.length().mm().max(zone));
     let past = move |b: Bracket| b.exceeds(re) != Some(false);
-    let (first, then) = curve_surface_gap_then(
-        curve,
-        interval,
-        surface,
-        Aim::near(re),
-        Aim::Width((TOL_GAP_GAIN - 1.0) * re),
-        past,
-        budget,
-        stop,
-    )
-    .ok()?;
+    let (first, then) =
+        curve_surface_gap_then(curve, interval, surface, Aim::near(re), Aim::Width((TOL_GAP_GAIN - 1.0) * re), past, budget, stop).ok()?;
     if !past(first) {
         return None;
     }
@@ -1145,32 +899,18 @@ fn write_loops(
     // a recorded trim curve), so such a face is written by the fitter, which hands it on.
     let mut fitting = matches!(surface, Surface::Nurbs(_))
         && loops.iter().flatten().any(|&(e, _)| {
-            draft
-                .edge(e)
-                .and_then(scx_brep::Edge::shape)
-                .is_some_and(|s| {
-                    matches!(
-                        s,
-                        EdgeShape::Curve {
-                            curve: Curve::Nurbs(_),
-                            ..
-                        }
-                    )
-                })
+            draft.edge(e).and_then(scx_brep::Edge::shape).is_some_and(|s| matches!(s, EdgeShape::Curve { curve: Curve::Nurbs(_), .. }))
         });
     let joints: usize = loops.iter().map(Vec::len).sum();
     let mut inserted = 0usize;
     loop {
         let written = if fitting {
             match face {
-                Some(face) => draft
-                    .fitted_loops_in_face(surface, loops, given, face, &doc, proofs, budget, stop),
+                Some(face) => draft.fitted_loops_in_face(surface, loops, given, face, &doc, proofs, budget, stop),
                 None => draft.fitted_loops(surface, loops, given, &doc, proofs, budget, stop),
             }
         } else {
-            draft
-                .exact_loops(surface, loops, &doc)
-                .map(|r| (r, Vec::new()))
+            draft.exact_loops(surface, loops, &doc).map(|r| (r, Vec::new()))
         };
         match written {
             Ok(r) => return Ok(r),
@@ -1180,9 +920,7 @@ fn write_loops(
                 let n = l.len().max(1);
                 let &u = l.get(at % n).ok_or(Written::Pcurve(e))?;
                 let v = start(ends, u).ok_or(Written::Pcurve(e))?;
-                let c = draft
-                    .add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v]))
-                    .map_err(Written::Full)?;
+                let c = draft.add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v])).map_err(Written::Full)?;
                 l.insert(at % n, (c, Sense::Forward));
                 inserted += 1;
             }
@@ -1204,17 +942,10 @@ fn write_loops(
                     && rec.accuracy.as_ref().is_none_or(|r| r.acc < after.acc)
                 {
                     let acc = after.acc;
-                    let before = rec
-                        .accuracy
-                        .replace(after)
-                        .map_or(Accuracy::ZERO, |r| r.acc);
+                    let before = rec.accuracy.replace(after).map_or(Accuracy::ZERO, |r| r.acc);
                     match raised.iter_mut().find(|r| r.entity == Entity::Edge(edge)) {
                         Some(r) => r.after = acc,
-                        None => raised.push(Raise {
-                            entity: Entity::Edge(edge),
-                            before,
-                            after: acc,
-                        }),
+                        None => raised.push(Raise { entity: Entity::Edge(edge), before, after: acc }),
                     }
                     continue;
                 }
@@ -1224,13 +955,8 @@ fn write_loops(
                 if !given.iter().any(|g| g.edge == edge) {
                     given.extend(exact_givens(draft, edge, surface, loops, doc.resolution()));
                 }
-                let g = given
-                    .iter_mut()
-                    .find(|g| g.edge == edge && g.bound.is_none())
-                    .ok_or(Written::Pcurve(e))?;
-                let after = Recorded::measured(Length::from_mm(gap.upper()))
-                    .map(Arc::new)
-                    .ok_or(Written::Pcurve(e))?;
+                let g = given.iter_mut().find(|g| g.edge == edge && g.bound.is_none()).ok_or(Written::Pcurve(e))?;
+                let after = Recorded::measured(Length::from_mm(gap.upper())).map(Arc::new).ok_or(Written::Pcurve(e))?;
                 heals.push(after.acc);
                 g.bound = Some(after);
                 // The writer reads the bound only from a pcurve it is handed: a face of exact
@@ -1245,16 +971,8 @@ fn write_loops(
 /// The uses of `edge` in `loops`, each with the exact form the writer finds for it on
 /// `surface`: for a heal's bound on a use the record's trim was not handed on for (an offset
 /// face whose saved form has its parameters swapped, PF7470). Empty where the edge has none.
-fn exact_givens(
-    draft: &Draft,
-    edge: EdgeId,
-    surface: &Surface,
-    loops: &[Vec<(EdgeId, Sense)>],
-    res: Resolution,
-) -> Vec<Given> {
-    let Some(EdgeShape::Curve { curve, interval }) =
-        draft.edge(edge).and_then(scx_brep::Edge::shape)
-    else {
+fn exact_givens(draft: &Draft, edge: EdgeId, surface: &Surface, loops: &[Vec<(EdgeId, Sense)>], res: Resolution) -> Vec<Given> {
+    let Some(EdgeShape::Curve { curve, interval }) = draft.edge(edge).and_then(scx_brep::Edge::shape) else {
         return Vec::new();
     };
     let Ok(pcurve) = pcurve_of(curve, surface, *interval, res) else {
@@ -1264,13 +982,7 @@ fn exact_givens(
         .iter()
         .flatten()
         .filter(|&&(e, _)| e == edge)
-        .map(|&(edge, sense)| Given {
-            edge,
-            sense,
-            pcurve: pcurve.clone(),
-            interval: *interval,
-            bound: None,
-        })
+        .map(|&(edge, sense)| Given { edge, sense, pcurve: pcurve.clone(), interval: *interval, bound: None })
         .collect()
 }
 
@@ -1301,12 +1013,7 @@ fn face_tolerance(body: &Brep, f: &record::Face) -> f64 {
 
 /// The record's pcurves of a face whose geometry is a spline, for each use whose edge has no
 /// form (the record's parameter is the edge's): its uv is the kernel's.
-fn givens(
-    body: &Brep,
-    intervals: &[Extent1d],
-    f: &record::Face,
-    loops: &[Vec<(EdgeId, Sense)>],
-) -> Vec<Given> {
+fn givens(body: &Brep, intervals: &[Extent1d], f: &record::Face, loops: &[Vec<(EdgeId, Sense)>]) -> Vec<Given> {
     let mut out = Vec::new();
     let edge_loops = f.loops.iter().filter_map(|l| match l {
         Loop::Edges { edges } => Some(edges),
@@ -1314,29 +1021,16 @@ fn givens(
     });
     for (uses, edges) in edge_loops.zip(loops) {
         for (u, &(edge, sense)) in uses.iter().zip(edges) {
-            let (Some(e), Some(&interval)) = (
-                body.edges.get(u.edge as usize),
-                intervals.get(u.edge as usize),
-            ) else {
+            let (Some(e), Some(&interval)) = (body.edges.get(u.edge as usize), intervals.get(u.edge as usize)) else {
                 continue;
             };
-            if e.nurbs.is_some()
-                || out
-                    .iter()
-                    .any(|g: &Given| g.edge == edge && g.sense == sense)
-            {
+            if e.nurbs.is_some() || out.iter().any(|g: &Given| g.edge == edge && g.sense == sense) {
                 continue;
             }
             let Some(pcurve) = pcurve(&u.pcurve) else {
                 continue;
             };
-            out.push(Given {
-                edge,
-                sense,
-                pcurve,
-                interval,
-                bound: None,
-            });
+            out.push(Given { edge, sense, pcurve, interval, bound: None });
         }
     }
     out
@@ -1347,16 +1041,11 @@ fn givens(
 fn pcurve(c: &record::Curve2) -> Option<Curve2> {
     let n = match c {
         record::Curve2::Spline { knots, points } => {
-            let kv =
-                KnotVector::new(knots.len().checked_sub(points.len() + 1)?, knots.clone()).ok()?;
+            let kv = KnotVector::new(knots.len().checked_sub(points.len() + 1)?, knots.clone()).ok()?;
             NurbsCurve::new(kv, points.clone(), None).ok()?
         }
         record::Curve2::RationalSpline { knots, homogeneous } => {
-            let kv = KnotVector::new(
-                knots.len().checked_sub(homogeneous.len() + 1)?,
-                knots.clone(),
-            )
-            .ok()?;
+            let kv = KnotVector::new(knots.len().checked_sub(homogeneous.len() + 1)?, knots.clone()).ok()?;
             let weighted = homogeneous.iter().map(|h| [h[0], h[1]]).collect();
             let weights = homogeneous.iter().map(|h| h[2]).collect();
             NurbsCurve::from_homogeneous(kv, weighted, weights).ok()?

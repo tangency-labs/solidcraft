@@ -39,10 +39,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use scx_brep::op::{Cx, Outcome, Proofs, Raise, Report, Warning, WarningKind};
-use scx_brep::{
-    Brep, Changes, Draft, EdgeId, Entity, FaceId, FinishCause, GeometryCause, OrientationCause,
-    ShellId, Unfinished, VertexId,
-};
+use scx_brep::{Brep, Changes, Draft, EdgeId, Entity, FaceId, FinishCause, GeometryCause, OrientationCause, ShellId, Unfinished, VertexId};
 use scx_num::cert::Recorded;
 use scx_num::error::ErrorKind;
 use scx_num::frame::Sense;
@@ -87,9 +84,7 @@ impl Index {
 }
 
 fn position<T: PartialEq>(list: &[T], id: &T) -> Option<u32> {
-    list.iter()
-        .position(|x| x == id)
-        .and_then(|i| u32::try_from(i).ok())
+    list.iter().position(|x| x == id).and_then(|i| u32::try_from(i).ok())
 }
 
 /// How far a record is believed.
@@ -178,10 +173,7 @@ impl OpenError {
 
 impl From<BuildError> for OpenError {
     fn from(e: BuildError) -> Self {
-        Self {
-            site: Some(e.site),
-            cause: OpenCause::Build(e.cause),
-        }
+        Self { site: Some(e.site), cause: OpenCause::Build(e.cause) }
     }
 }
 
@@ -257,39 +249,15 @@ pub fn open(record: &Record, trust: Trust, cx: &mut Cx<'_>) -> Result<Opened, Op
     // The writer's proofs (PF2828): `cx`'s under Exact, where a kept trim's gap is a bound
     // only and a `PastReach` refusal is proved either way ([`build_as`]); Prove under a heal,
     // which repairs where a gap is found past its tube, a decision on the gap itself.
-    let proofs = if heal {
-        Proofs::Prove
-    } else {
-        cx.settings.proofs
-    };
+    let proofs = if heal { Proofs::Prove } else { cx.settings.proofs };
     let mut raised = Vec::new();
     let mut reversed = Vec::new();
-    let refuse = |index: &Index, cause: FinishCause| OpenError {
-        site: site(index, &cause),
-        cause: OpenCause::Finish(cause),
-    };
+    let refuse = |index: &Index, cause: FinishCause| OpenError { site: site(index, &cause), cause: OpenCause::Finish(cause) };
     // As written; `None` sends a heal to the sheets build: a shell its regions misplace, or a
     // structure the checks refuse.
-    let exact = match build_as(
-        record,
-        Layout::Record,
-        trust,
-        proofs,
-        &doc,
-        &mut budget,
-        cx.stop,
-    ) {
+    let exact = match build_as(record, Layout::Record, trust, proofs, &doc, &mut budget, cx.stop) {
         Ok(built) => {
-            let Built {
-                draft,
-                index,
-                forms,
-                owed,
-                stored,
-                fitted,
-                raised: built_raised,
-                turned,
-            } = built;
+            let Built { draft, index, forms, owed, stored, fitted, raised: built_raised, turned } = built;
             raised.extend(built_raised);
             match settle(draft, trust, doc, &mut raised, &mut reversed) {
                 Ok(body) => Some((body, index, forms, owed, stored, fitted, turned)),
@@ -297,15 +265,7 @@ pub fn open(record: &Record, trust: Trust, cx: &mut Cx<'_>) -> Result<Opened, Op
                 Err(cause) => return Err(refuse(&index, cause)),
             }
         }
-        Err(e)
-            if heal
-                && matches!(
-                    e.cause,
-                    BuildCause::Structure(StructureCause::ShellRegions { .. })
-                ) =>
-        {
-            None
-        }
+        Err(e) if heal && matches!(e.cause, BuildCause::Structure(StructureCause::ShellRegions { .. })) => None,
         Err(e) => return Err(e.into()),
     };
     let (body, index, forms, owed, stored, fitted, turned, changes, stitched, mut report) =
@@ -313,95 +273,36 @@ pub fn open(record: &Record, trust: Trust, cx: &mut Cx<'_>) -> Result<Opened, Op
             // Copies of one line where the body touches itself, each end a vertex of its
             // own (the pin's saved self-touch, #26967), are one edge of four fins: the
             // join is made here, once, so that operands are finished bodies.
-            let touching = join_touching(&body, cx).map_err(|e| OpenError {
-                site: None,
-                cause: OpenCause::Stitch(e),
-            })?;
+            let touching = join_touching(&body, cx).map_err(|e| OpenError { site: None, cause: OpenCause::Stitch(e) })?;
             let (body, changes, report) = match touching {
                 Some(t) => (t.done.body, t.done.changes, t.done.report),
                 None => (body, Changes::default(), Report::empty(0)),
             };
-            (
-                body, index, forms, owed, stored, fitted, turned, changes, None, report,
-            )
+            (body, index, forms, owed, stored, fitted, turned, changes, None, report)
         } else {
             // Built again as sheets, stitched and oriented. The ids are the same in both
             // layouts.
             raised.clear();
             reversed.clear();
-            let Built {
-                draft,
-                index,
-                forms,
-                owed,
-                stored,
-                fitted,
-                raised: built_raised,
-                turned: _,
-            } = build_as(
-                record,
-                Layout::Sheets,
-                trust,
-                proofs,
-                &doc,
-                &mut budget,
-                cx.stop,
-            )?;
+            let Built { draft, index, forms, owed, stored, fitted, raised: built_raised, turned: _ } =
+                build_as(record, Layout::Sheets, trust, proofs, &doc, &mut budget, cx.stop)?;
             raised.extend(built_raised);
-            let body = settle(draft, trust, doc, &mut raised, &mut reversed)
-                .map_err(|c| refuse(&index, c))?;
-            let want = if record.regions.iter().skip(1).any(|r| !r.void) {
-                Want::Solid
-            } else {
-                Want::Sheets
-            };
-            let sewn = sew(&body, want, cx).map_err(|e| OpenError {
-                site: None,
-                cause: OpenCause::Stitch(e),
-            })?;
-            (
-                sewn.done.body,
-                index,
-                forms,
-                owed,
-                stored,
-                fitted,
-                Vec::new(),
-                sewn.done.changes,
-                Some(sewn.report),
-                sewn.done.report,
-            )
+            let body = settle(draft, trust, doc, &mut raised, &mut reversed).map_err(|c| refuse(&index, c))?;
+            let want = if record.regions.iter().skip(1).any(|r| !r.void) { Want::Solid } else { Want::Sheets };
+            let sewn = sew(&body, want, cx).map_err(|e| OpenError { site: None, cause: OpenCause::Stitch(e) })?;
+            (sewn.done.body, index, forms, owed, stored, fitted, Vec::new(), sewn.done.changes, Some(sewn.report), sewn.done.report)
         };
     report.work = report.work.saturating_add(budget.used());
     for r in raised {
-        report.warnings.push(Warning {
-            entity: r.entity,
-            kind: WarningKind::AccuracyRaised,
-        });
+        report.warnings.push(Warning { entity: r.entity, kind: WarningKind::AccuracyRaised });
         report.raised.push(r);
     }
-    report
-        .warnings
-        .extend(reversed.into_iter().map(|shell| Warning {
-            entity: Entity::Shell(shell),
-            kind: WarningKind::ShellReversed,
-        }));
+    report.warnings.extend(reversed.into_iter().map(|shell| Warning { entity: Entity::Shell(shell), kind: WarningKind::ShellReversed }));
     // every Sampled or Decided record the opened body holds is warned of (row PF3740)
     report.warnings = scx_brep::op::marked(core::mem::take(&mut report.warnings), &body);
     report.warnings.dedup();
     report.raised.sort_by_key(|r| r.entity);
-    Ok(Opened {
-        body,
-        index,
-        changes,
-        report,
-        stitched,
-        forms,
-        owed,
-        stored,
-        fitted,
-        turned,
-    })
+    Ok(Opened { body, index, changes, report, stitched, forms, owed, stored, fitted, turned })
 }
 
 /// What a gap leaves off: a vertex, or one use of an edge in a face.
@@ -460,9 +361,7 @@ fn settle(
         };
         let again = done.iter().position(|d| d.0 == target);
         if let Some(i) = again
-            && done
-                .get(i)
-                .is_none_or(|d| gap.is_nan() || gap <= d.2 || d.3 >= RAISES)
+            && done.get(i).is_none_or(|d| gap.is_nan() || gap <= d.2 || d.3 >= RAISES)
         {
             return Err(cause);
         }
@@ -471,19 +370,12 @@ fn settle(
         };
         let acc = after.acc;
         let (entity, before) = match target {
-            Off::Vertex(v) => (
-                Entity::Vertex(v),
-                draft.vertex_mut(v).map(|rec| rec.accuracy.replace(after)),
-            ),
+            Off::Vertex(v) => (Entity::Vertex(v), draft.vertex_mut(v).map(|rec| rec.accuracy.replace(after))),
             Off::Use(f, e, sense) => {
                 // The face's accuracy is its uses' bounds: the raise is reported on it.
                 let mut before = None;
-                for u in draft
-                    .face_mut(f)
-                    .into_iter()
-                    .flat_map(|rec| &mut rec.loops)
-                    .flat_map(|l| &mut l.uses)
-                    .filter(|u| u.edge == e && u.sense == sense)
+                for u in
+                    draft.face_mut(f).into_iter().flat_map(|rec| &mut rec.loops).flat_map(|l| &mut l.uses).filter(|u| u.edge == e && u.sense == sense)
                 {
                     before = Some(u.bound.replace(Arc::clone(&after)));
                 }
@@ -502,11 +394,7 @@ fn settle(
             d.3 = d.3.saturating_add(1);
         } else {
             done.push((target, raised.len(), gap, 1));
-            raised.push(Raise {
-                entity,
-                before: before.map_or(Accuracy::ZERO, |r| r.acc),
-                after: acc,
-            });
+            raised.push(Raise { entity, before: before.map_or(Accuracy::ZERO, |r| r.acc), after: acc });
         }
     }
 }
@@ -514,11 +402,7 @@ fn settle(
 /// `shell` turned the other way out: each face with it on a side has its two sides swapped,
 /// so its normal points to what was its back. Exact (no geometry moves) and every id stays.
 fn reverse(draft: &mut Draft, shell: ShellId) {
-    let faces: Vec<FaceId> = draft
-        .faces()
-        .filter(|f| f.record().sides.contains(&shell))
-        .map(scx_brep::Face::id)
-        .collect();
+    let faces: Vec<FaceId> = draft.faces().filter(|f| f.record().sides.contains(&shell)).map(scx_brep::Face::id).collect();
     for f in faces {
         if let Some(rec) = draft.face_mut(f) {
             rec.sides.swap(0, 1);
@@ -531,17 +415,10 @@ fn reverse(draft: &mut Draft, shell: ShellId) {
 /// that use's bound.
 fn off(cause: &FinishCause) -> Option<(Off, f64)> {
     match cause {
-        FinishCause::Geometry(
-            GeometryCause::EdgeEndOffVertex { vertex, gap, .. }
-            | GeometryCause::UseEndOffVertex { vertex, gap, .. },
-        ) => Some((Off::Vertex(*vertex), gap.mm())),
-        FinishCause::Geometry(GeometryCause::PcurveOffEdge {
-            face,
-            edge,
-            sense,
-            gap,
-            ..
-        }) => Some((Off::Use(*face, *edge, *sense), gap.mm())),
+        FinishCause::Geometry(GeometryCause::EdgeEndOffVertex { vertex, gap, .. } | GeometryCause::UseEndOffVertex { vertex, gap, .. }) => {
+            Some((Off::Vertex(*vertex), gap.mm()))
+        }
+        FinishCause::Geometry(GeometryCause::PcurveOffEdge { face, edge, sense, gap, .. }) => Some((Off::Use(*face, *edge, *sense), gap.mm())),
         _ => None,
     }
 }
@@ -550,11 +427,10 @@ fn off(cause: &FinishCause) -> Option<(Off, f64)> {
 fn site(index: &Index, cause: &FinishCause) -> Option<Site> {
     let e = match cause {
         FinishCause::Geometry(g) => match *g {
-            GeometryCause::EdgeEndOffVertex { edge, .. }
-            | GeometryCause::EdgeTooShort { edge, .. } => Entity::Edge(edge),
-            GeometryCause::OutsideDomain { face, .. }
-            | GeometryCause::PcurveOffEdge { face, .. }
-            | GeometryCause::UseEndOffVertex { face, .. } => Entity::Face(face),
+            GeometryCause::EdgeEndOffVertex { edge, .. } | GeometryCause::EdgeTooShort { edge, .. } => Entity::Edge(edge),
+            GeometryCause::OutsideDomain { face, .. } | GeometryCause::PcurveOffEdge { face, .. } | GeometryCause::UseEndOffVertex { face, .. } => {
+                Entity::Face(face)
+            }
             _ => return g.face().and_then(|f| index.site_of(Entity::Face(f))),
         },
         _ => return None,

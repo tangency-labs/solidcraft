@@ -69,30 +69,15 @@ pub fn text(s: &str, out: &mut Vec<u8>) {
 pub fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b))
-        }
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .zip(y.iter())
-                    .all(|((ka, va), (kb, vb))| ka == kb && same(va, vb))
-        }
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b)),
+        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| ka == kb && same(va, vb)),
         _ => a == b,
     }
 }
 
 /// The object of `entries` (keys must ascend).
 pub fn object(entries: Vec<(&str, Value)>) -> Value {
-    Value::Object(
-        solidcraft_solidcore_compat::Object::new(
-            entries
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v))
-                .collect(),
-        )
-        .unwrap(),
-    )
+    Value::Object(solidcraft_solidcore_compat::Object::new(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()).unwrap())
 }
 
 /// The offsets, in `file(value)`, of every float's tag, in byte order.

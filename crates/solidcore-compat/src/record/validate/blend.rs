@@ -6,10 +6,9 @@ use core::fmt;
 
 use super::StructureCause as C;
 use crate::record::blend::{
-    BlendDefinition, BlendDefinitionRecord, BlendOffsetRecord, ChamferKindRecord, ChamferRecord,
-    ChamferSizeRecord, ExactClassRecord, ExactRoundDefinition, NurbsCurveRecord,
-    NurbsSurfaceRecord, OffsetDefinitionRecord, PlaneSupportRecord, ProceduralBlendRecord,
-    RadiusRecord, RevolutionRecord, SupportRecord,
+    BlendDefinition, BlendDefinitionRecord, BlendOffsetRecord, ChamferKindRecord, ChamferRecord, ChamferSizeRecord, ExactClassRecord,
+    ExactRoundDefinition, NurbsCurveRecord, NurbsSurfaceRecord, OffsetDefinitionRecord, PlaneSupportRecord, ProceduralBlendRecord, RadiusRecord,
+    RevolutionRecord, SupportRecord,
 };
 
 /// How deep blends nest in blends, the outermost one counted.
@@ -94,15 +93,9 @@ impl fmt::Display for BlendWhy {
             Self::PlaneSupport => "a plane's numbers are finite with non-zero scales",
             Self::TooDeep => "blends nest at most 3 definitions deep",
             Self::DefinitionNumbers => "a definition's numbers are finite",
-            Self::Setbacks => {
-                "a chamfer of setbacks has positive sizes, no wedge, and no distance-and-angle size"
-            }
-            Self::SetbackRadius => {
-                "a chamfer of setbacks, of order 0, has the edge for its radius, and only it has"
-            }
-            Self::LocalWedge => {
-                "a local wedge needs a chamfer of two positive setbacks, of order 0"
-            }
+            Self::Setbacks => "a chamfer of setbacks has positive sizes, no wedge, and no distance-and-angle size",
+            Self::SetbackRadius => "a chamfer of setbacks, of order 0, has the edge for its radius, and only it has",
+            Self::LocalWedge => "a local wedge needs a chamfer of two positive setbacks, of order 0",
             Self::SupportIsBlend => "an exact round's supports are faces",
             Self::ExactNumbers => "an exact round's numbers are finite",
             Self::SingularMap => "the leader's map has a scale",
@@ -133,15 +126,11 @@ fn points_finite(points: &[[f64; 3]]) -> bool {
 }
 
 fn revolution_finite(r: &RevolutionRecord) -> bool {
-    points_finite(&[r.origin, r.x_axis, r.y_axis])
-        && r.radius.is_finite()
-        && r.semi_angle_deg.is_finite()
+    points_finite(&[r.origin, r.x_axis, r.y_axis]) && r.radius.is_finite() && r.semi_angle_deg.is_finite()
 }
 
 fn knot_count(count: usize, degree: u32) -> Option<usize> {
-    count
-        .checked_add(usize::try_from(degree).ok()?)?
-        .checked_add(1)
+    count.checked_add(usize::try_from(degree).ok()?)?.checked_add(1)
 }
 
 fn curve(c: &NurbsCurveRecord, field: &'static str) -> R {
@@ -175,9 +164,7 @@ fn surface(s: &NurbsSurfaceRecord, field: &'static str) -> R {
     if nu.checked_mul(nv) != Some(s.points.len()) {
         return Err(refuse(field, W::SurfaceCount));
     }
-    if knot_count(nu, s.u_degree) != Some(s.u_knots.len())
-        || knot_count(nv, s.v_degree) != Some(s.v_knots.len())
-    {
+    if knot_count(nu, s.u_degree) != Some(s.u_knots.len()) || knot_count(nv, s.v_degree) != Some(s.v_knots.len()) {
         return Err(refuse(field, W::SurfaceKnotCount));
     }
     if let Some(w) = &s.weights
@@ -192,17 +179,10 @@ fn surface(s: &NurbsSurfaceRecord, field: &'static str) -> R {
 }
 
 fn plane_finite(p: &PlaneSupportRecord) -> bool {
-    points_finite(&[p.origin, p.x_axis, p.y_axis])
-        && finite(&p.uv_scale)
-        && p.uv_scale.iter().all(|&s| s != 0.0)
+    points_finite(&[p.origin, p.x_axis, p.y_axis]) && finite(&p.uv_scale) && p.uv_scale.iter().all(|&s| s != 0.0)
 }
 
-fn support_form(
-    form: &NurbsSurfaceRecord,
-    revolution: Option<&RevolutionRecord>,
-    plane: Option<&PlaneSupportRecord>,
-    field: &'static str,
-) -> R {
+fn support_form(form: &NurbsSurfaceRecord, revolution: Option<&RevolutionRecord>, plane: Option<&PlaneSupportRecord>, field: &'static str) -> R {
     surface(form, field)?;
     if revolution.is_some_and(|r| !revolution_finite(r)) {
         return Err(refuse(field, BlendWhy::SupportNumbers));
@@ -215,12 +195,7 @@ fn support_form(
 
 fn support(s: &SupportRecord, depth: u32, field: &'static str) -> R {
     match s {
-        SupportRecord::Nurbs {
-            form,
-            revolution,
-            plane,
-            ..
-        } => support_form(form, revolution.as_ref(), plane.as_ref(), field),
+        SupportRecord::Nurbs { form, revolution, plane, .. } => support_form(form, revolution.as_ref(), plane.as_ref(), field),
         SupportRecord::Blend(b) => nested(b, depth + 1),
     }
 }
@@ -238,9 +213,7 @@ fn setbacks_refused(c: &ChamferRecord) -> bool {
         return false;
     }
     let [a, b, _] = chamfer_sizes(c);
-    !(a > 0.0 && b > 0.0)
-        || c.wedge != 0.0
-        || matches!(c.size, ChamferSizeRecord::DistanceAngle { .. })
+    !(a > 0.0 && b > 0.0) || c.wedge != 0.0 || matches!(c.size, ChamferSizeRecord::DistanceAngle { .. })
 }
 
 fn definition(d: &BlendDefinitionRecord, depth: u32) -> R {
@@ -251,31 +224,17 @@ fn definition(d: &BlendDefinitionRecord, depth: u32) -> R {
     for s in &d.supports {
         support(s, depth, "definition.supports")?;
     }
-    let numbers = [
-        d.sides[0],
-        d.sides[1],
-        d.thumbweight,
-        d.bound,
-        d.map.a[0],
-        d.map.a[1],
-        d.map.b[0],
-        d.map.b[1],
-    ];
+    let numbers = [d.sides[0], d.sides[1], d.thumbweight, d.bound, d.map.a[0], d.map.a[1], d.map.b[0], d.map.b[1]];
     if !finite(&numbers) {
         return Err(refuse("definition", W::DefinitionNumbers));
     }
-    if d.chamfer
-        .as_ref()
-        .is_some_and(|c| !finite(&chamfer_sizes(c)))
-    {
+    if d.chamfer.as_ref().is_some_and(|c| !finite(&chamfer_sizes(c))) {
         return Err(refuse("definition.chamfer", W::DefinitionNumbers));
     }
     if d.chamfer.as_ref().is_some_and(setbacks_refused) {
         return Err(refuse("definition.chamfer", W::Setbacks));
     }
-    let setbacks = d
-        .chamfer
-        .is_some_and(|c| c.kind == ChamferKindRecord::Setbacks);
+    let setbacks = d.chamfer.is_some_and(|c| c.kind == ChamferKindRecord::Setbacks);
     if setbacks != matches!(d.radius, RadiusRecord::Edge) || (setbacks && d.order != 0) {
         return Err(refuse("definition.radius", W::SetbackRadius));
     }
@@ -315,12 +274,7 @@ fn exact(r: &ExactRoundDefinition) -> R {
     use BlendWhy as W;
     for s in &r.supports {
         match s {
-            SupportRecord::Nurbs {
-                form,
-                revolution,
-                plane,
-                ..
-            } => support_form(form, revolution.as_ref(), plane.as_ref(), "supports")?,
+            SupportRecord::Nurbs { form, revolution, plane, .. } => support_form(form, revolution.as_ref(), plane.as_ref(), "supports")?,
             SupportRecord::Blend(_) => return Err(refuse("supports", W::SupportIsBlend)),
         }
     }
@@ -425,26 +379,17 @@ pub(super) fn validate(d: &BlendDefinition) -> R {
 }
 
 fn curve_items(c: &NurbsCurveRecord) -> usize {
-    c.knots
-        .len()
-        .saturating_add(c.points.len())
-        .saturating_add(c.weights.as_ref().map_or(0, Vec::len))
+    c.knots.len().saturating_add(c.points.len()).saturating_add(c.weights.as_ref().map_or(0, Vec::len))
 }
 
 fn surface_items(s: &NurbsSurfaceRecord) -> usize {
-    s.u_knots
-        .len()
-        .saturating_add(s.v_knots.len())
-        .saturating_add(s.points.len())
-        .saturating_add(s.weights.as_ref().map_or(0, Vec::len))
+    s.u_knots.len().saturating_add(s.v_knots.len()).saturating_add(s.points.len()).saturating_add(s.weights.as_ref().map_or(0, Vec::len))
 }
 
 fn support_items(s: &SupportRecord) -> usize {
     match s {
         SupportRecord::Nurbs { form, .. } => surface_items(form),
-        SupportRecord::Blend(b) => {
-            items_of_definition(&b.definition).saturating_add(surface_items(&b.net))
-        }
+        SupportRecord::Blend(b) => items_of_definition(&b.definition).saturating_add(surface_items(&b.net)),
     }
 }
 
@@ -465,15 +410,10 @@ fn items_of_definition(d: &BlendDefinitionRecord) -> usize {
 pub(super) fn items(d: &BlendDefinition) -> usize {
     match d {
         BlendDefinition::Procedural(p) => items_of_definition(p),
-        BlendDefinition::ExactRound(r) => r
-            .supports
-            .iter()
-            .map(support_items)
-            .chain([r.leader.as_ref().map_or(0, curve_items)])
-            .fold(0usize, usize::saturating_add),
-        BlendDefinition::Offset(o) => surface_items(&o.base),
-        BlendDefinition::BlendOffset(o) => {
-            items_of_definition(&o.blend.definition).saturating_add(surface_items(&o.blend.net))
+        BlendDefinition::ExactRound(r) => {
+            r.supports.iter().map(support_items).chain([r.leader.as_ref().map_or(0, curve_items)]).fold(0usize, usize::saturating_add)
         }
+        BlendDefinition::Offset(o) => surface_items(&o.base),
+        BlendDefinition::BlendOffset(o) => items_of_definition(&o.blend.definition).saturating_add(surface_items(&o.blend.net)),
     }
 }

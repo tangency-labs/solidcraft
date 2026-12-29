@@ -82,17 +82,7 @@ pub struct SweepMap {
 
 impl SweepDefinition {
     pub(super) fn read(v: &Value, depth: usize) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &[
-                "bound",
-                "half_angles",
-                "map",
-                "motion",
-                "profile",
-                "stations",
-            ],
-        )?;
+        let f = Fields::new(v, &["bound", "half_angles", "map", "motion", "profile", "stations"])?;
         Ok(Self {
             profile: f.req("profile", |v| Curve::read(v, depth + 1))?,
             motion: f.req("motion", SweepMotion::read)?,
@@ -136,10 +126,6 @@ impl RadialLaw {
 impl SweepMap {
     fn read(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["a", "b", "swapped"])?;
-        Ok(Self {
-            a: f.req("a", |v| fixed(v, float))?,
-            b: f.req("b", |v| fixed(v, float))?,
-            swapped: f.req("swapped", boolean)?,
-        })
+        Ok(Self { a: f.req("a", |v| fixed(v, float))?, b: f.req("b", |v| fixed(v, float))?, swapped: f.req("swapped", boolean)? })
     }
 }

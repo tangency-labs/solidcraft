@@ -14,14 +14,14 @@
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::PlainCx;
 use scx_brep::{Brep, Document};
-use solidcraft_solidcore_compat::build::Why;
-use solidcraft_solidcore_compat::{Limits, Opened, Trust, open, read};
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Definition, Motion, Surface};
 use scx_testkit::bodies::made::{block, cylinder};
+use solidcraft_solidcore_compat::build::Why;
+use solidcraft_solidcore_compat::{Limits, Opened, Trust, open, read};
 
 /// At SolidCraft's tolerance.
 const COARSE: &[u8] = include_bytes!("data/thread_rod_m10_one_turn.brep");
@@ -37,9 +37,7 @@ fn volume(b: &Brep, doc: Document) -> f64 {
     let mut px = PlainCx::new();
     let cx = px.cx(&doc);
     let spec = MassSpec::new(RelAccuracy::new(1e-10).unwrap()).with_about(Point3::ORIGIN);
-    mass(b, &spec, cx.scratch, &mut cx.budget(), cx.stop)
-        .unwrap()
-        .volume
+    mass(b, &spec, cx.scratch, &mut cx.budget(), cx.stop).unwrap().volume
 }
 
 /// The screw sweeps among the body's faces.
@@ -53,43 +51,18 @@ fn screw_faces(b: &Brep) -> usize {
 }
 
 fn near(got: f64, want: f64, what: &str) {
-    assert!(
-        (got - want).abs() <= 1e-9 * want.abs(),
-        "{what}: {got} against the pin's {want}"
-    );
+    assert!((got - want).abs() <= 1e-9 * want.abs(), "{what}: {got} against the pin's {want}");
 }
 
 /// The three Booleans of the probe: half the rod cut away by a box, the groove's start cut
 /// off by a slab, and a boss joined over its end, each against the pin's volume.
 fn booleans(body: &Brep, doc: Document, want: [f64; 3]) {
-    let fr = |x: f64, y: f64, z: f64| {
-        Frame::new(
-            Point3::new(x, y, z),
-            Vec3::new(0.0, 0.0, 1.0),
-            Vec3::new(1.0, 0.0, 0.0),
-        )
-        .unwrap()
-    };
+    let fr = |x: f64, y: f64, z: f64| Frame::new(Point3::new(x, y, z), Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)).unwrap();
     let mm = Length::from_mm;
     let tools = [
-        (
-            block(&fr(0.0, -8.0, -1.0), [8.0, 16.0, 22.0].map(mm), &doc)
-                .unwrap()
-                .body,
-            BooleanOp::Subtract,
-        ),
-        (
-            block(&fr(-8.0, -8.0, -1.0), [16.0, 16.0, 4.0].map(mm), &doc)
-                .unwrap()
-                .body,
-            BooleanOp::Subtract,
-        ),
-        (
-            cylinder(&fr(0.0, 0.0, 15.0), mm(8.0), mm(10.0), &doc)
-                .unwrap()
-                .body,
-            BooleanOp::Union,
-        ),
+        (block(&fr(0.0, -8.0, -1.0), [8.0, 16.0, 22.0].map(mm), &doc).unwrap().body, BooleanOp::Subtract),
+        (block(&fr(-8.0, -8.0, -1.0), [16.0, 16.0, 4.0].map(mm), &doc).unwrap().body, BooleanOp::Subtract),
+        (cylinder(&fr(0.0, 0.0, 15.0), mm(8.0), mm(10.0), &doc).unwrap().body, BooleanOp::Union),
     ];
     for ((tool, op), want) in tools.iter().zip(want) {
         let r = boolean(body, tool, *op, &mut PlainCx::new().cx(&doc)).unwrap();
@@ -108,11 +81,7 @@ fn a_thread_at_solidcrafts_tolerance_keeps_its_nets() {
     assert!(o.forms.iter().all(|f| f.why == Why::Sweep));
     assert_eq!(o.stored.len(), 4);
     near(volume(&o.body, doc), 1561.1265046071471, "the rod");
-    booleans(
-        &o.body,
-        doc,
-        [780.5632523035736, 1331.9536010784336, 3179.04672120589],
-    );
+    booleans(&o.body, doc, [780.5632523035736, 1331.9536010784336, 3179.04672120589]);
 }
 
 /// A thread made within 1e-6 (bound 9.3e-7): on its nets too, and as the pin's.
@@ -125,9 +94,5 @@ fn a_finely_made_thread_keeps_its_nets_and_measures_as_the_pins() {
     assert!(o.forms.iter().all(|f| f.why == Why::Sweep));
     assert_eq!(o.stored.len(), 4);
     near(volume(&o.body, doc), 1561.1265046071474, "the rod");
-    booleans(
-        &o.body,
-        doc,
-        [780.5632523035737, 1331.9536037130179, 3179.0467212058907],
-    );
+    booleans(&o.body, doc, [780.5632523035737, 1331.9536037130179, 3179.0467212058907]);
 }

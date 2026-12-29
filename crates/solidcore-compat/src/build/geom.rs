@@ -84,24 +84,21 @@ fn knot_vector(knots: &[f64], count: usize) -> Result<KnotVector, B> {
 /// A spline curve record as a NURBS curve, points and weights as written.
 pub(crate) fn nurbs_curve(c: &record::Curve) -> Option<Result<NurbsCurve<3>, B>> {
     Some(match c {
-        record::Curve::Spline { knots, points } => knot_vector(knots, points.len())
-            .and_then(|kv| NurbsCurve::new(kv, points.clone(), None).map_err(B::Nurbs)),
-        record::Curve::RationalSpline { knots, homogeneous } => {
-            knot_vector(knots, homogeneous.len()).and_then(|kv| {
-                let weights = homogeneous.iter().map(|h| h[3]).collect();
-                let weighted = homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect();
-                NurbsCurve::from_homogeneous(kv, weighted, weights).map_err(B::Nurbs)
-            })
+        record::Curve::Spline { knots, points } => {
+            knot_vector(knots, points.len()).and_then(|kv| NurbsCurve::new(kv, points.clone(), None).map_err(B::Nurbs))
         }
+        record::Curve::RationalSpline { knots, homogeneous } => knot_vector(knots, homogeneous.len()).and_then(|kv| {
+            let weights = homogeneous.iter().map(|h| h[3]).collect();
+            let weighted = homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect();
+            NurbsCurve::from_homogeneous(kv, weighted, weights).map_err(B::Nurbs)
+        }),
         record::Curve::Polyline { points } => {
             let n = points.len();
             let mut all = Vec::with_capacity(n + 2);
             all.push(0.0);
             all.extend((0..n).map(|i| i as f64));
             all.push(n.saturating_sub(1) as f64);
-            KnotVector::new(1, all)
-                .and_then(|kv| NurbsCurve::new(kv, points.clone(), None))
-                .map_err(B::Nurbs)
+            KnotVector::new(1, all).and_then(|kv| NurbsCurve::new(kv, points.clone(), None)).map_err(B::Nurbs)
         }
         _ => return None,
     })
@@ -166,41 +163,25 @@ pub(crate) fn edge_curve(e: &record::Edge, allowance: f64) -> Result<EdgeCurve, 
     let Some(form) = &e.nurbs else {
         // The record's parameter is the curve's own.
         let curve = match &e.curve {
-            record::Curve::Line { start, end } => {
-                Curve::Line(Line::through(p3(*start), p3(*end)).map_err(B::Curve)?)
-            }
+            record::Curve::Line { start, end } => Curve::Line(Line::through(p3(*start), p3(*end)).map_err(B::Curve)?),
             other => {
                 let n = nurbs_curve(other).ok_or(B::IntersectionCurve)??;
                 Curve::Nurbs(std::sync::Arc::new(n))
             }
         };
-        return Ok(EdgeCurve {
-            curve,
-            interval: extent(lo, hi)?,
-        });
+        return Ok(EdgeCurve { curve, interval: extent(lo, hi)? });
     };
     let nurbs = nurbs_curve(form).ok_or(B::IntersectionCurve)??;
-    let at =
-        |t: f64| -> Result<Point3, B> { nurbs.point(t, Approach::Above).map(p3).map_err(B::Nurbs) };
+    let at = |t: f64| -> Result<Point3, B> { nurbs.point(t, Approach::Above).map(p3).map_err(B::Nurbs) };
     let knots = nurbs.knots();
     let params = sample_params(knots, lo, hi);
-    let points = params
-        .iter()
-        .map(|&t| at(t))
-        .collect::<Result<Vec<_>, _>>()?;
+    let points = params.iter().map(|&t| at(t)).collect::<Result<Vec<_>, _>>()?;
     let sampled_off = |label: &Curve| -> Result<(), B> {
         let mut worst = 0.0f64;
         for &p in &points {
             worst = worst.max(distance_to(label, p)?);
         }
-        if worst <= allowance {
-            Ok(())
-        } else {
-            Err(B::FormOffLabel {
-                distance: worst,
-                allowance,
-            })
-        }
+        if worst <= allowance { Ok(()) } else { Err(B::FormOffLabel { distance: worst, allowance }) }
     };
     match &e.curve {
         record::Curve::Line { start, end } => {
@@ -214,31 +195,18 @@ pub(crate) fn edge_curve(e: &record::Edge, allowance: f64) -> Result<EdgeCurve, 
             if t1 <= t0 {
                 return Err(B::FormBackward);
             }
-            Ok(EdgeCurve {
-                curve,
-                interval: extent(t0, t1)?,
-            })
+            Ok(EdgeCurve { curve, interval: extent(t0, t1)? })
         }
         record::Curve::Circle { frame: f, radius } => {
             let fr = frame(f)?;
-            let curve = Curve::Circle(
-                Circle::new(fr, Length::from_mm(*radius), Sense::Forward).map_err(B::Curve)?,
-            );
+            let curve = Curve::Circle(Circle::new(fr, Length::from_mm(*radius), Sense::Forward).map_err(B::Curve)?);
             sampled_off(&curve)?;
             let interval = turn(&points, &fr, *radius, *radius)?;
             Ok(EdgeCurve { curve, interval })
         }
         record::Curve::Ellipse { frame: f, radii } => {
             let fr = frame(f)?;
-            let curve = Curve::Ellipse(
-                Ellipse::new(
-                    fr,
-                    Length::from_mm(radii[0]),
-                    Length::from_mm(radii[1]),
-                    Sense::Forward,
-                )
-                .map_err(B::Curve)?,
-            );
+            let curve = Curve::Ellipse(Ellipse::new(fr, Length::from_mm(radii[0]), Length::from_mm(radii[1]), Sense::Forward).map_err(B::Curve)?);
             sampled_off(&curve)?;
             let interval = turn(&points, &fr, radii[0], radii[1])?;
             Ok(EdgeCurve { curve, interval })
@@ -304,47 +272,33 @@ fn grid(form: &record::Surface) -> Option<(NurbsSurface<3>, Vec<f64>, Vec<f64>)>
 /// ([`offset_bound`]) is not read as another (the pin's `solidcore_convert::blend::net`).
 pub(crate) fn nurbs_surface(s: &record::Surface) -> Option<Result<NurbsSurface<3>, B>> {
     fn ragged<T>(cols: usize, rows: &[Vec<T>]) -> Option<B> {
-        rows.iter()
-            .any(|r| r.len() != cols)
-            .then_some(B::Structure(record::StructureCause::RaggedNet))
+        rows.iter().any(|r| r.len() != cols).then_some(B::Structure(record::StructureCause::RaggedNet))
     }
     let err = B::NurbsSurface;
-    let make =
-        |u: &[f64], v: &[f64], rows: usize, cols: usize| -> Result<(KnotVector, KnotVector), B> {
-            let kv = |axis, k: &[f64], count: usize| {
-                KnotVector::new(k.len().saturating_sub(count + 1), k.to_vec())
-                    .map_err(|cause| err(NurbsSurfaceError::BadKnots { axis, cause }))
-            };
-            Ok((kv(ParamAxis::U, u, rows)?, kv(ParamAxis::V, v, cols)?))
+    let make = |u: &[f64], v: &[f64], rows: usize, cols: usize| -> Result<(KnotVector, KnotVector), B> {
+        let kv = |axis, k: &[f64], count: usize| {
+            KnotVector::new(k.len().saturating_sub(count + 1), k.to_vec()).map_err(|cause| err(NurbsSurfaceError::BadKnots { axis, cause }))
         };
+        Ok((kv(ParamAxis::U, u, rows)?, kv(ParamAxis::V, v, cols)?))
+    };
     Some(match s {
-        record::Surface::Spline {
-            u_knots,
-            v_knots,
-            points,
-        } => (|| {
+        record::Surface::Spline { u_knots, v_knots, points } => (|| {
             let (rows, cols) = (points.len(), points.first().map_or(0, Vec::len));
             if let Some(e) = ragged(cols, points) {
                 return Err(e);
             }
             let (u, v) = make(u_knots, v_knots, rows, cols)?;
-            let net =
-                Net::new(rows, cols, points.iter().flatten().copied().collect()).map_err(err)?;
+            let net = Net::new(rows, cols, points.iter().flatten().copied().collect()).map_err(err)?;
             NurbsSurface::new(u, v, net, None).map_err(err)
         })(),
-        record::Surface::RationalSpline {
-            u_knots,
-            v_knots,
-            homogeneous,
-        } => (|| {
+        record::Surface::RationalSpline { u_knots, v_knots, homogeneous } => (|| {
             let (rows, cols) = (homogeneous.len(), homogeneous.first().map_or(0, Vec::len));
             if let Some(e) = ragged(cols, homogeneous) {
                 return Err(e);
             }
             let (u, v) = make(u_knots, v_knots, rows, cols)?;
             let flat = || homogeneous.iter().flatten();
-            let weighted =
-                Net::new(rows, cols, flat().map(|h| [h[0], h[1], h[2]]).collect()).map_err(err)?;
+            let weighted = Net::new(rows, cols, flat().map(|h| [h[0], h[1], h[2]]).collect()).map_err(err)?;
             let weights = Net::new(rows, cols, flat().map(|h| h[3]).collect()).map_err(err)?;
             NurbsSurface::from_homogeneous(u, v, weighted, weights).map_err(err)
         })(),
@@ -420,20 +374,11 @@ fn net(n: NurbsSurface<3>) -> Surface {
 /// errors for numbers its constructors refuse.
 ///
 /// An offset's definition is [`B::Offset`] where its net is not the offset it says.
-pub(crate) fn surface(
-    f: &record::Face,
-    allowance: f64,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Result<(Surface, Kept), B> {
+pub(crate) fn surface(f: &record::Face, allowance: f64, budget: &mut Budget, stop: &Stop) -> Result<(Surface, Kept), B> {
     use record::Surface as S;
     use record::blend::BlendDefinition;
     let form = || -> Result<Surface, B> {
-        let n = f
-            .nurbs
-            .as_ref()
-            .and_then(nurbs_surface)
-            .ok_or(B::Structure(record::StructureCause::LabelWithoutForm))??;
+        let n = f.nurbs.as_ref().and_then(nurbs_surface).ok_or(B::Structure(record::StructureCause::LabelWithoutForm))??;
         Ok(net(n))
     };
     let mm = Length::from_mm;
@@ -442,51 +387,25 @@ pub(crate) fn surface(
         Ok((s, Kept::Exact { owed }))
     };
     match &f.surface {
-        S::Plane {
-            origin,
-            u_axis,
-            v_axis,
-        } => exact((plane(*origin, v3(*u_axis), v3(*v_axis))?, Vec::new())),
-        S::PlaneThrough {
-            origin,
-            u_point,
-            v_point,
-        } => exact((
-            plane(
-                *origin,
-                p3(*u_point) - p3(*origin),
-                p3(*v_point) - p3(*origin),
-            )?,
-            Vec::new(),
-        )),
+        S::Plane { origin, u_axis, v_axis } => exact((plane(*origin, v3(*u_axis), v3(*v_axis))?, Vec::new())),
+        S::PlaneThrough { origin, u_point, v_point } => exact((plane(*origin, p3(*u_point) - p3(*origin), p3(*v_point) - p3(*origin))?, Vec::new())),
         S::Cylinder { frame: fr, radius } => {
             let fr = frame(fr)?;
-            let make =
-                |sense| Cylinder::new(on(fr, sense), mm(*radius), sense).map(Surface::Cylinder);
+            let make = |sense| Cylinder::new(on(fr, sense), mm(*radius), sense).map(Surface::Cylinder);
             exact(natural(f, make, allowance, budget, stop)?.map_err(B::Surface)?)
         }
-        S::Cone {
-            frame: fr,
-            radius_at_origin,
-            half_angle,
-        } => {
+        S::Cone { frame: fr, radius_at_origin, half_angle } => {
             let fr = frame(fr)?;
             // A cone of no angle is the cylinder of its radius about the same frame, exactly
             // (PF1247): the kernel's cone refuses the angle, its cylinder takes the numbers.
             if *half_angle == 0.0 {
-                let make = |sense| {
-                    Cylinder::new(on(fr, sense), mm(*radius_at_origin), sense)
-                        .map(Surface::Cylinder)
-                };
+                let make = |sense| Cylinder::new(on(fr, sense), mm(*radius_at_origin), sense).map(Surface::Cylinder);
                 return match natural(f, make, allowance, budget, stop)? {
                     Ok(c) => exact(c),
                     Err(_) => Ok((form()?, Kept::Form(Why::Degenerate))),
                 };
             }
-            let make = |sense| {
-                Cone::new(on(fr, sense), mm(*radius_at_origin), *half_angle, sense)
-                    .map(Surface::Cone)
-            };
+            let make = |sense| Cone::new(on(fr, sense), mm(*radius_at_origin), *half_angle, sense).map(Surface::Cone);
             match natural(f, make, allowance, budget, stop)? {
                 Ok(c) => exact(c),
                 Err(_) => Ok((form()?, Kept::Form(Why::Degenerate))),
@@ -497,37 +416,17 @@ pub(crate) fn surface(
             let make = |sense| Sphere::new(on(fr, sense), mm(*radius), sense).map(Surface::Sphere);
             exact(natural(f, make, allowance, budget, stop)?.map_err(B::Surface)?)
         }
-        S::Torus {
-            frame: fr,
-            major_radius,
-            minor_radius,
-            ..
-        } => {
+        S::Torus { frame: fr, major_radius, minor_radius, .. } => {
             let fr = frame(fr)?;
-            let make = |sense| {
-                Torus::new(on(fr, sense), mm(*major_radius), mm(*minor_radius), sense)
-                    .map(Surface::Torus)
-            };
+            let make = |sense| Torus::new(on(fr, sense), mm(*major_radius), mm(*minor_radius), sense).map(Surface::Torus);
             match natural(f, make, allowance, budget, stop)? {
                 Ok(t) => exact(t),
                 Err(_) => Ok((form()?, Kept::Form(Why::Degenerate))),
             }
         }
         S::BallPatch { .. } => Ok((form()?, Kept::Form(Why::BallPatch))),
-        S::PlacedRevolution {
-            profile,
-            origin,
-            axis,
-            matrix,
-            forward,
-        } => {
-            let placed = Placed {
-                profile,
-                origin: *origin,
-                axis: *axis,
-                matrix,
-                forward: *forward,
-            };
+        S::PlacedRevolution { profile, origin, axis, matrix, forward } => {
+            let placed = Placed { profile, origin: *origin, axis: *axis, matrix, forward: *forward };
             match placed_quadric(f, &placed, allowance, budget, stop) {
                 Some(s) => exact(s?),
                 None => Ok((form()?, Kept::Form(Why::PlacedRevolution))),
@@ -535,22 +434,15 @@ pub(crate) fn surface(
         }
         S::Blend { definition } => match &**definition {
             BlendDefinition::Offset(o) => {
-                let n = f
-                    .nurbs
-                    .as_ref()
-                    .and_then(nurbs_surface)
-                    .ok_or(B::Structure(record::StructureCause::LabelWithoutForm))??;
+                let n = f.nurbs.as_ref().and_then(nurbs_surface).ok_or(B::Structure(record::StructureCause::LabelWithoutForm))??;
                 offset(o, n, budget, stop)
             }
             BlendDefinition::ExactRound(r) => Ok((canal_on(form()?, r), Kept::Form(Why::Blend))),
-            BlendDefinition::Procedural(_) | BlendDefinition::BlendOffset(_) => {
-                Ok((form()?, Kept::Form(Why::Blend)))
-            }
+            BlendDefinition::Procedural(_) | BlendDefinition::BlendOffset(_) => Ok((form()?, Kept::Form(Why::Blend))),
         },
         S::Sweep { .. } => Ok((form()?, Kept::Form(Why::Sweep))),
         s @ (S::Spline { .. } | S::RationalSpline { .. }) => {
-            let n =
-                nurbs_surface(s).ok_or(B::Structure(record::StructureCause::FormOnWrongKind))??;
+            let n = nurbs_surface(s).ok_or(B::Structure(record::StructureCause::FormOnWrongKind))??;
             Ok((net(n), Kept::Form(Why::Spline)))
         }
     }
@@ -568,11 +460,7 @@ fn canal_on(s: Surface, r: &record::blend::ExactRoundDefinition) -> Surface {
     let Some(spine) = leader_curve(leader) else {
         return s;
     };
-    let map = scx_nurbs_surface::SpineMap {
-        a: r.leader_map.a,
-        b: r.leader_map.b,
-        along_v: r.leader_map.along_v,
-    };
+    let map = scx_nurbs_surface::SpineMap { a: r.leader_map.a, b: r.leader_map.b, along_v: r.leader_map.along_v };
     match NurbsSurface::clone(n).with_proved_canal(spine, map, r.radius.abs()) {
         Ok(tagged) => Surface::Nurbs(std::sync::Arc::new(tagged)),
         Err(_) => s,
@@ -594,10 +482,8 @@ fn leader_curve(c: &record::blend::NurbsCurveRecord) -> Option<NurbsCurve<3>> {
 /// A definition's NURBS surface, points (weighted where rational) and weights as written.
 fn definition_surface(s: &NurbsSurfaceRecord) -> Result<NurbsSurface<3>, B> {
     let err = B::NurbsSurface;
-    let kv = |axis, degree: u32, k: &[f64]| {
-        KnotVector::new(degree as usize, k.to_vec())
-            .map_err(|cause| err(NurbsSurfaceError::BadKnots { axis, cause }))
-    };
+    let kv =
+        |axis, degree: u32, k: &[f64]| KnotVector::new(degree as usize, k.to_vec()).map_err(|cause| err(NurbsSurfaceError::BadKnots { axis, cause }));
     let u = kv(ParamAxis::U, s.u_degree, &s.u_knots)?;
     let v = kv(ParamAxis::V, s.v_degree, &s.v_knots)?;
     let (rows, cols) = (s.u_count as usize, s.v_count as usize);
@@ -617,26 +503,13 @@ fn definition_surface(s: &NurbsSurfaceRecord) -> Result<NurbsSurface<3>, B> {
 /// reverses reversed, and its knots mapped. The certificate is the moved net's, so the rounding
 /// of moving a knot is in it. Each direction reversed is then turned back on the offset, and a
 /// swap, which turns the normal, is undone in the normal by reversing `u`.
-fn offset(
-    o: &OffsetDefinitionRecord,
-    net: NurbsSurface<3>,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Result<(Surface, Kept), B> {
+fn offset(o: &OffsetDefinitionRecord, net: NurbsSurface<3>, budget: &mut Budget, stop: &Stop) -> Result<(Surface, Kept), B> {
     let (made, same_uv) = defined_offset(o, net, budget, stop)?;
-    Ok((
-        Surface::Procedural(std::sync::Arc::new(made)),
-        Kept::Defined { same_uv },
-    ))
+    Ok((Surface::Procedural(std::sync::Arc::new(made)), Kept::Defined { same_uv }))
 }
 
 /// [`offset`]'s procedural surface, and whether it has the net's uv.
-fn defined_offset(
-    o: &OffsetDefinitionRecord,
-    net: NurbsSurface<3>,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Result<(Procedural, bool), B> {
+fn defined_offset(o: &OffsetDefinitionRecord, net: NurbsSurface<3>, budget: &mut Budget, stop: &Stop) -> Result<(Procedural, bool), B> {
     let ParameterMapRecord { a, b, swapped } = o.map;
     let mut n = if swapped { net.swapped() } else { net };
     let mut turned = Vec::new();
@@ -649,12 +522,8 @@ fn defined_offset(
             n = mapped(&n, axis, a, b.abs())?;
         }
     }
-    let base = Surface::Nurbs(std::sync::Arc::new(
-        definition_surface(&o.base)?.with_older_sides(),
-    ));
-    let made = Offset::from_net(base, Length::from_mm(o.distance), n, o.bound, budget, stop)
-        .and_then(Procedural::new)
-        .map_err(B::Offset)?;
+    let base = Surface::Nurbs(std::sync::Arc::new(definition_surface(&o.base)?.with_older_sides()));
+    let made = Offset::from_net(base, Length::from_mm(o.distance), n, o.bound, budget, stop).and_then(Procedural::new).map_err(B::Offset)?;
     if swapped {
         turned.push(ParamAxis::U);
     }
@@ -665,12 +534,7 @@ fn defined_offset(
 
 /// The bound [`offset`] proves for the definition `o` and the net record `net`
 /// ([`crate::build::offset_bound`]).
-pub(crate) fn offset_bound(
-    o: &OffsetDefinitionRecord,
-    net: &record::Surface,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Result<f64, B> {
+pub(crate) fn offset_bound(o: &OffsetDefinitionRecord, net: &record::Surface, budget: &mut Budget, stop: &Stop) -> Result<f64, B> {
     let n = nurbs_surface(net).ok_or(B::Structure(record::StructureCause::FormOnWrongKind))??;
     Ok(defined_offset(o, n, budget, stop)?.0.bound())
 }
@@ -683,8 +547,7 @@ fn mapped(n: &NurbsSurface<3>, axis: ParamAxis, a: f64, b: f64) -> Result<NurbsS
             return Ok(k.clone());
         }
         let knots = k.knots().iter().map(|t| a + b * t).collect();
-        KnotVector::new(k.degree(), knots)
-            .map_err(|cause| B::NurbsSurface(NurbsSurfaceError::BadKnots { axis, cause }))
+        KnotVector::new(k.degree(), knots).map_err(|cause| B::NurbsSurface(NurbsSurfaceError::BadKnots { axis, cause }))
     };
     let (u, v) = (moved(ParamAxis::U)?, moved(ParamAxis::V)?);
     let sides = *n.side_origins();
@@ -721,13 +584,7 @@ const RIGID: f64 = 1e-9;
 /// against it ([`form_opposes`]). The record's form is then checked on it ([`sampled_on`])
 /// as on any analytic label; the surface comes with what the side proof left unread.
 /// `Some(Err)` is the side proof's budget or stop.
-fn placed_quadric(
-    f: &record::Face,
-    r: &Placed<'_>,
-    allowance: f64,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Option<Result<(Surface, Vec<Owed>), B>> {
+fn placed_quadric(f: &record::Face, r: &Placed<'_>, allowance: f64, budget: &mut Budget, stop: &Stop) -> Option<Result<(Surface, Vec<Owed>), B>> {
     // Column-major: m[column][row].
     let [k0, k1, k2, k3] = *r.matrix;
     let col = |k: [f64; 4]| Vec3::new(k[0], k[1], k[2]);
@@ -750,9 +607,7 @@ fn placed_quadric(
     let place = |p: [f64; 3]| Point3::ORIGIN + turn(v3(p)) + t;
     let arr = |p: Point3| [p.x, p.y, p.z];
     let curve = match r.profile {
-        record::Curve::Line { start, end } => {
-            Curve::Line(Line::through(place(*start), place(*end)).ok()?)
-        }
+        record::Curve::Line { start, end } => Curve::Line(Line::through(place(*start), place(*end)).ok()?),
         record::Curve::Circle { frame: fr, radius } => {
             let placed = record::Frame {
                 origin: arr(place(fr.origin)),
@@ -770,10 +625,7 @@ fn placed_quadric(
         }
         record::Curve::Spline { knots, points } => {
             let points = points.iter().map(|q| arr(place(*q))).collect();
-            let c = record::Curve::Spline {
-                knots: knots.clone(),
-                points,
-            };
+            let c = record::Curve::Spline { knots: knots.clone(), points };
             Curve::Nurbs(std::sync::Arc::new(nurbs_curve(&c)?.ok()?))
         }
         record::Curve::RationalSpline { knots, homogeneous } => {
@@ -783,10 +635,7 @@ fn placed_quadric(
                 let q = place([h[0] / w, h[1] / w, h[2] / w]);
                 placed.push([q.x * w, q.y * w, q.z * w, w]);
             }
-            let c = record::Curve::RationalSpline {
-                knots: knots.clone(),
-                homogeneous: placed,
-            };
+            let c = record::Curve::RationalSpline { knots: knots.clone(), homogeneous: placed };
             Curve::Nurbs(std::sync::Arc::new(nurbs_curve(&c)?.ok()?))
         }
         _ => return None,
@@ -797,11 +646,7 @@ fn placed_quadric(
     let [a, b] = if r.forward { f.domain[0] } else { f.domain[1] };
     let mid = 0.5 * (a + b);
     let generator = |reversed: bool| scx_surface::SweptCurve {
-        curve: if reversed {
-            curve.reversed()
-        } else {
-            curve.clone()
-        },
+        curve: if reversed { curve.reversed() } else { curve.clone() },
         mid: mid.is_finite().then_some(if reversed { -mid } else { mid }),
         ends: None,
     };
@@ -816,9 +661,7 @@ fn placed_quadric(
     let s = made(&generator(r.forward), budget)?;
     // A side not proved keeps the form, as a revolution that is no quadric does.
     match form_opposes(f, &s, allow, budget, stop) {
-        Ok(Some(side)) if side.opposed => {
-            made(&generator(!r.forward), budget).map(|t| Ok((t, side.owed)))
-        }
+        Ok(Some(side)) if side.opposed => made(&generator(!r.forward), budget).map(|t| Ok((t, side.owed))),
         Ok(Some(side)) => Some(Ok((s, side.owed))),
         Ok(None) => None,
         Err(e) => Some(Err(e)),
@@ -879,35 +722,17 @@ fn natural<E>(
 /// cleared only where the box the side is proved over holds the whole of the face's own extent. A face with
 /// no form, or a form that is no NURBS surface,
 /// takes `exact` as it is: the record's parameters are then the label's own.
-fn form_opposes(
-    f: &record::Face,
-    exact: &Surface,
-    within: Length,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Result<Option<NormalSide>, B> {
+fn form_opposes(f: &record::Face, exact: &Surface, within: Length, budget: &mut Budget, stop: &Stop) -> Result<Option<NormalSide>, B> {
     let Some(Ok(n)) = f.nurbs.as_ref().and_then(nurbs_surface) else {
-        return Ok(Some(NormalSide {
-            opposed: false,
-            owed: Vec::new(),
-            short: None,
-        }));
+        return Ok(Some(NormalSide { opposed: false, owed: Vec::new(), short: None }));
     };
     let d = n.domain();
     let poles = Boundary::ALL.map(|b| n.boundary_collapsed(b, 0.0).unwrap_or(false));
     let [[u0, u1], [v0, v1]] = f.domain;
-    let over = Extent2d::from_bounds(
-        u0.max(d.x_min()),
-        v0.max(d.y_min()),
-        u1.min(d.x_max()),
-        v1.min(d.y_max()),
-    )
-    .unwrap_or(d);
+    let over = Extent2d::from_bounds(u0.max(d.x_min()), v0.max(d.y_min()), u1.min(d.x_max()), v1.min(d.y_max())).unwrap_or(d);
     let form = Surface::Nurbs(std::sync::Arc::new(n));
     let (trim, over) = (over, to_poles(over, d, poles));
-    let Some(mut side) = scx_surface::normals_oppose(exact, &form, &over, within, budget, stop)
-        .map_err(B::Surface)?
-    else {
+    let Some(mut side) = scx_surface::normals_oppose(exact, &form, &over, within, budget, stop).map_err(B::Surface)? else {
         return Ok(None);
     };
     // the strip left out matters where the face reaches it, not where only the run on to the pole does
@@ -960,23 +785,11 @@ fn sampled_on(f: &record::Face, exact: &Surface, allowance: f64) -> Result<(), B
     let mut worst = 0.0f64;
     for &u in &us {
         for &v in &vs {
-            let p = n
-                .point([u, v], [Approach::Above; 2])
-                .map(p3)
-                .map_err(B::NurbsSurface)?;
+            let p = n.point([u, v], [Approach::Above; 2]).map(p3).map_err(B::NurbsSurface)?;
             let mut budget = Budget::unlimited();
-            let foot = exact
-                .invert(p, None, None, &mut budget, &stop)
-                .map_err(B::Surface)?;
+            let foot = exact.invert(p, None, None, &mut budget, &stop).map_err(B::Surface)?;
             worst = worst.max(foot.foot().distance);
         }
     }
-    if worst <= allowance {
-        Ok(())
-    } else {
-        Err(B::FormOffLabel {
-            distance: worst,
-            allowance,
-        })
-    }
+    if worst <= allowance { Ok(()) } else { Err(B::FormOffLabel { distance: worst, allowance }) }
 }

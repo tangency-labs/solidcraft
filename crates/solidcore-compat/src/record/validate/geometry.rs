@@ -4,13 +4,8 @@
 
 use core::f64::consts::{FRAC_PI_2, TAU};
 
-use super::{
-    Brep, Curve, MAX_DEPTH, MAX_SPLINE_CONTROLS, MAX_SPLINE_DEGREE, Site, StructureCause as C,
-    StructureError, Surface, SweepWhy, blend,
-};
-use crate::record::sweep::{
-    MAX_HALF_ANGLE, MAX_LAW, MAX_STATIONS, SweepDefinition, SweepMap, SweepMotion,
-};
+use super::{Brep, Curve, MAX_DEPTH, MAX_SPLINE_CONTROLS, MAX_SPLINE_DEGREE, Site, StructureCause as C, StructureError, Surface, SweepWhy, blend};
+use crate::record::sweep::{MAX_HALF_ANGLE, MAX_LAW, MAX_STATIONS, SweepDefinition, SweepMap, SweepMotion};
 use crate::record::{Curve2, Frame, Loop};
 
 type R = Result<(), C>;
@@ -28,20 +23,12 @@ impl Budget {
 
     pub(super) fn add(&mut self, n: usize) -> R {
         self.used = self.used.checked_add(n).ok_or(C::Budget)?;
-        if self.used <= self.limit {
-            Ok(())
-        } else {
-            Err(C::Budget)
-        }
+        if self.used <= self.limit { Ok(()) } else { Err(C::Budget) }
     }
 }
 
 fn numbers(values: impl IntoIterator<Item = f64>) -> R {
-    if values.into_iter().all(|v| v.is_finite() && v.abs() <= 1e12) {
-        Ok(())
-    } else {
-        Err(C::Coordinate)
-    }
+    if values.into_iter().all(|v| v.is_finite() && v.abs() <= 1e12) { Ok(()) } else { Err(C::Coordinate) }
 }
 
 fn points<const N: usize>(values: &[[f64; N]], b: &mut Budget) -> R {
@@ -52,14 +39,8 @@ fn points<const N: usize>(values: &[[f64; N]], b: &mut Budget) -> R {
 fn knots(values: &[f64], count: usize, b: &mut Budget) -> R {
     b.add(values.len())?;
     numbers(values.iter().copied())?;
-    let degree = values
-        .len()
-        .checked_sub(count.saturating_add(1))
-        .ok_or(C::SplineShape)?;
-    if !((2..=MAX_SPLINE_CONTROLS).contains(&count)
-        && (1..=MAX_SPLINE_DEGREE).contains(&degree)
-        && degree < count)
-    {
+    let degree = values.len().checked_sub(count.saturating_add(1)).ok_or(C::SplineShape)?;
+    if !((2..=MAX_SPLINE_CONTROLS).contains(&count) && (1..=MAX_SPLINE_DEGREE).contains(&degree) && degree < count) {
         return Err(C::SplineShape);
     }
     if !values.windows(2).all(|w| matches!(w, [a, b] if a <= b)) {
@@ -70,11 +51,7 @@ fn knots(values: &[f64], count: usize, b: &mut Budget) -> R {
     }
     let mut run = 1;
     for pair in values.windows(2) {
-        run = if matches!(pair, [a, b] if a == b) {
-            run + 1
-        } else {
-            1
-        };
+        run = if matches!(pair, [a, b] if a == b) { run + 1 } else { 1 };
         if run > degree + 1 {
             return Err(C::KnotMultiplicity);
         }
@@ -83,11 +60,7 @@ fn knots(values: &[f64], count: usize, b: &mut Budget) -> R {
 }
 
 fn weights(values: &[[f64; 4]]) -> R {
-    if values.iter().all(|p| p[3] >= 1e-12) {
-        Ok(())
-    } else {
-        Err(C::Weight)
-    }
+    if values.iter().all(|p| p[3] >= 1e-12) { Ok(()) } else { Err(C::Weight) }
 }
 
 fn grid<const N: usize>(u: &[f64], v: &[f64], rows: &[Vec<[f64; N]>], b: &mut Budget) -> R {
@@ -108,19 +81,11 @@ fn frame(f: &Frame, b: &mut Budget) -> R {
 }
 
 fn radius(r: f64) -> R {
-    if r.is_finite() && (1e-12..=1e12).contains(&r) {
-        Ok(())
-    } else {
-        Err(C::Radius)
-    }
+    if r.is_finite() && (1e-12..=1e12).contains(&r) { Ok(()) } else { Err(C::Radius) }
 }
 
 fn tolerance(t: f64) -> R {
-    if t.is_finite() && t > 0.0 && t <= 1e3 {
-        Ok(())
-    } else {
-        Err(C::Tolerance)
-    }
+    if t.is_finite() && t > 0.0 && t <= 1e3 { Ok(()) } else { Err(C::Tolerance) }
 }
 
 /// A parameter's natural range: periodic with period 2 pi, or between two bounds.
@@ -157,22 +122,12 @@ pub(crate) fn curve_natural(c: &Curve) -> Natural {
 fn parameter_natural(s: &Surface) -> Option<[Natural; 2]> {
     Some(match s {
         Surface::Plane { .. } | Surface::PlaneThrough { .. } => [UNBOUNDED; 2],
-        Surface::Spline {
-            u_knots,
-            v_knots,
-            points,
-        } => [
-            knot_domain(u_knots, points.len()),
-            knot_domain(v_knots, points.first().map_or(0, Vec::len)),
-        ],
-        Surface::RationalSpline {
-            u_knots,
-            v_knots,
-            homogeneous,
-        } => [
-            knot_domain(u_knots, homogeneous.len()),
-            knot_domain(v_knots, homogeneous.first().map_or(0, Vec::len)),
-        ],
+        Surface::Spline { u_knots, v_knots, points } => {
+            [knot_domain(u_knots, points.len()), knot_domain(v_knots, points.first().map_or(0, Vec::len))]
+        }
+        Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+            [knot_domain(u_knots, homogeneous.len()), knot_domain(v_knots, homogeneous.first().map_or(0, Vec::len))]
+        }
         _ => return None,
     })
 }
@@ -186,11 +141,7 @@ fn interval(r: &[f64; 2], natural: Natural) -> R {
     match natural {
         Natural::Periodic => {
             let slack = 1e-12 * (1.0 + r[0].abs().max(r[1].abs()));
-            if r[1] - r[0] <= TAU + slack {
-                Ok(())
-            } else {
-                Err(C::PastATurn)
-            }
+            if r[1] - r[0] <= TAU + slack { Ok(()) } else { Err(C::PastATurn) }
         }
         Natural::Range(a, b) => {
             if a <= r[0] && r[1] <= b {
@@ -203,11 +154,7 @@ fn interval(r: &[f64; 2], natural: Natural) -> R {
 }
 
 fn depth(d: usize) -> R {
-    if d <= MAX_DEPTH {
-        Ok(())
-    } else {
-        Err(C::Depth)
-    }
+    if d <= MAX_DEPTH { Ok(()) } else { Err(C::Depth) }
 }
 
 fn curve(c: &Curve, d: usize, b: &mut Budget) -> R {
@@ -216,16 +163,9 @@ fn curve(c: &Curve, d: usize, b: &mut Budget) -> R {
     match c {
         Curve::Line { start, end } => {
             points(&[*start, *end], b)?;
-            if start == end {
-                Err(C::CollapsedLine)
-            } else {
-                Ok(())
-            }
+            if start == end { Err(C::CollapsedLine) } else { Ok(()) }
         }
-        Curve::Circle {
-            frame: f,
-            radius: r,
-        } => {
+        Curve::Circle { frame: f, radius: r } => {
             frame(f, b)?;
             radius(*r)
         }
@@ -238,32 +178,18 @@ fn curve(c: &Curve, d: usize, b: &mut Budget) -> R {
                 return Err(C::ShortPolyline);
             }
             points(p, b)?;
-            if p.windows(2).all(|w| matches!(w, [a, b] if a != b)) {
-                Ok(())
-            } else {
-                Err(C::CollapsedSegment)
-            }
+            if p.windows(2).all(|w| matches!(w, [a, b] if a != b)) { Ok(()) } else { Err(C::CollapsedSegment) }
         }
-        Curve::Spline {
-            knots: k,
-            points: p,
-        } => {
+        Curve::Spline { knots: k, points: p } => {
             knots(k, p.len(), b)?;
             points(p, b)
         }
-        Curve::RationalSpline {
-            knots: k,
-            homogeneous: p,
-        } => {
+        Curve::RationalSpline { knots: k, homogeneous: p } => {
             knots(k, p.len(), b)?;
             points(p, b)?;
             weights(p)
         }
-        Curve::SurfaceIntersection {
-            surfaces,
-            leader,
-            tolerance,
-        } => {
+        Curve::SurfaceIntersection { surfaces, leader, tolerance } => {
             if !(tolerance.is_finite() && (0.0..=1e3).contains(tolerance)) {
                 return Err(C::IntersectionTolerance);
             }
@@ -283,10 +209,7 @@ fn curve(c: &Curve, d: usize, b: &mut Budget) -> R {
                     }
                     points(p, b)
                 }
-                Curve::Spline {
-                    knots: k,
-                    points: p,
-                } => {
+                Curve::Spline { knots: k, points: p } => {
                     knots(k, p.len(), b)?;
                     points(p, b)
                 }
@@ -300,26 +223,13 @@ fn curve(c: &Curve, d: usize, b: &mut Budget) -> R {
 /// may be degenerate (a cone of half angle under 1e-12, a torus whose tube reaches its axis).
 fn face_label(s: &Surface, b: &mut Budget) -> R {
     match s {
-        Surface::Cone {
-            frame: f,
-            radius_at_origin,
-            half_angle,
-        } => {
+        Surface::Cone { frame: f, radius_at_origin, half_angle } => {
             b.add(1)?;
             frame(f, b)?;
             numbers([*radius_at_origin, *half_angle])?;
-            if *radius_at_origin >= 0.0 && half_angle.abs() < FRAC_PI_2 {
-                Ok(())
-            } else {
-                Err(C::ConeDimensions)
-            }
+            if *radius_at_origin >= 0.0 && half_angle.abs() < FRAC_PI_2 { Ok(()) } else { Err(C::ConeDimensions) }
         }
-        Surface::Torus {
-            frame: f,
-            major_radius,
-            minor_radius,
-            tube_start,
-        } => {
+        Surface::Torus { frame: f, major_radius, minor_radius, tube_start } => {
             b.add(1)?;
             frame(f, b)?;
             radius(*major_radius)?;
@@ -331,92 +241,41 @@ fn face_label(s: &Surface, b: &mut Budget) -> R {
 }
 
 fn tube(t: f64) -> R {
-    if t.is_finite() && t.abs() <= TAU {
-        Ok(())
-    } else {
-        Err(C::TubeStart)
-    }
+    if t.is_finite() && t.abs() <= TAU { Ok(()) } else { Err(C::TubeStart) }
 }
 
 fn surface(s: &Surface, d: usize, b: &mut Budget) -> R {
     depth(d)?;
     b.add(1)?;
     match s {
-        Surface::Plane {
-            origin,
-            u_axis,
-            v_axis,
-        } => points(&[*origin, *u_axis, *v_axis], b),
-        Surface::PlaneThrough {
-            origin,
-            u_point,
-            v_point,
-        } => points(&[*origin, *u_point, *v_point], b),
-        Surface::Cylinder {
-            frame: f,
-            radius: r,
-        }
-        | Surface::Sphere {
-            frame: f,
-            radius: r,
-        } => {
+        Surface::Plane { origin, u_axis, v_axis } => points(&[*origin, *u_axis, *v_axis], b),
+        Surface::PlaneThrough { origin, u_point, v_point } => points(&[*origin, *u_point, *v_point], b),
+        Surface::Cylinder { frame: f, radius: r } | Surface::Sphere { frame: f, radius: r } => {
             frame(f, b)?;
             radius(*r)
         }
-        Surface::Cone {
-            frame: f,
-            radius_at_origin,
-            half_angle,
-        } => {
+        Surface::Cone { frame: f, radius_at_origin, half_angle } => {
             frame(f, b)?;
             numbers([*radius_at_origin, *half_angle])?;
-            if *radius_at_origin >= 0.0 && half_angle.abs() >= 1e-12 && half_angle.abs() < FRAC_PI_2
-            {
-                Ok(())
-            } else {
-                Err(C::ConeDimensions)
-            }
+            if *radius_at_origin >= 0.0 && half_angle.abs() >= 1e-12 && half_angle.abs() < FRAC_PI_2 { Ok(()) } else { Err(C::ConeDimensions) }
         }
-        Surface::Torus {
-            frame: f,
-            major_radius,
-            minor_radius,
-            tube_start,
-        } => {
+        Surface::Torus { frame: f, major_radius, minor_radius, tube_start } => {
             frame(f, b)?;
             radius(*major_radius)?;
             radius(*minor_radius)?;
             tube(*tube_start)?;
-            if major_radius > minor_radius {
-                Ok(())
-            } else {
-                Err(C::RingTorus)
-            }
+            if major_radius > minor_radius { Ok(()) } else { Err(C::RingTorus) }
         }
         Surface::BallPatch { center, radius: r } => {
             points(&[*center], b)?;
             radius(*r)
         }
-        Surface::Spline {
-            u_knots,
-            v_knots,
-            points: p,
-        } => grid(u_knots, v_knots, p, b),
-        Surface::RationalSpline {
-            u_knots,
-            v_knots,
-            homogeneous: p,
-        } => {
+        Surface::Spline { u_knots, v_knots, points: p } => grid(u_knots, v_knots, p, b),
+        Surface::RationalSpline { u_knots, v_knots, homogeneous: p } => {
             grid(u_knots, v_knots, p, b)?;
             p.iter().try_for_each(|row| weights(row))
         }
-        Surface::PlacedRevolution {
-            profile,
-            origin,
-            axis,
-            matrix,
-            ..
-        } => {
+        Surface::PlacedRevolution { profile, origin, axis, matrix, .. } => {
             points(&[*origin, *axis], b)?;
             points(matrix, b)?;
             curve(profile, d + 1, b)
@@ -453,29 +312,18 @@ fn sweep(d: &SweepDefinition, b: &mut Budget) -> R {
     use SweepWhy as W;
     b.add(1)?;
     match &d.profile {
-        Curve::Spline {
-            knots: k,
-            points: p,
-        } => {
+        Curve::Spline { knots: k, points: p } => {
             knots(k, p.len(), b)?;
             points(p, b)?;
         }
-        Curve::RationalSpline {
-            knots: k,
-            homogeneous,
-        } => {
+        Curve::RationalSpline { knots: k, homogeneous } => {
             knots(k, homogeneous.len(), b)?;
             points(homogeneous, b)?;
             weights(homogeneous)?;
         }
         _ => return Err(sweep_refused(W::Profile)),
     }
-    let SweepMotion::Screw {
-        origin,
-        axis,
-        pitch,
-        law,
-    } = &d.motion;
+    let SweepMotion::Screw { origin, axis, pitch, law } = &d.motion;
     points(&[*origin, *axis], b)?;
     numbers([*pitch])?;
     if !unit(*axis) {
@@ -510,11 +358,7 @@ fn sweep(d: &SweepDefinition, b: &mut Budget) -> R {
     if !d.stations.windows(2).all(|w| w.first() < w.get(1)) {
         return Err(sweep_refused(W::StationOrder));
     }
-    if !d
-        .half_angles
-        .iter()
-        .all(|&h| h > 0.0 && h <= MAX_HALF_ANGLE)
-    {
+    if !d.half_angles.iter().all(|&h| h > 0.0 && h <= MAX_HALF_ANGLE) {
         return Err(sweep_refused(W::HalfAngle));
     }
     if !(d.bound.is_finite() && (0.0..=1e3).contains(&d.bound)) {
@@ -522,11 +366,7 @@ fn sweep(d: &SweepDefinition, b: &mut Budget) -> R {
     }
     let SweepMap { a, b: scale, .. } = d.map;
     numbers(a.into_iter().chain(scale))?;
-    if scale.iter().all(|&x| x != 0.0) {
-        Ok(())
-    } else {
-        Err(sweep_refused(W::MapScale))
-    }
+    if scale.iter().all(|&x| x != 0.0) { Ok(()) } else { Err(sweep_refused(W::MapScale)) }
 }
 
 /// A label kind: its geometry is its form.
@@ -555,20 +395,14 @@ fn edge(e: &crate::record::Edge, vertices: usize, b: &mut Budget) -> R {
         if !matches!(n, Curve::Spline { .. } | Curve::RationalSpline { .. }) {
             return Err(C::FormNotNurbs);
         }
-        if !matches!(
-            e.curve,
-            Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. }
-        ) {
+        if !matches!(e.curve, Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. }) {
             return Err(C::FormOnWrongKind);
         }
     }
     if e.nurbs.is_none() && matches!(e.curve, Curve::Circle { .. } | Curve::Ellipse { .. }) {
         return Err(C::LabelWithoutForm);
     }
-    interval(
-        &e.interval,
-        curve_natural(e.nurbs.as_ref().unwrap_or(&e.curve)),
-    )?;
+    interval(&e.interval, curve_natural(e.nurbs.as_ref().unwrap_or(&e.curve)))?;
     if !e.vertices.iter().all(|&v| (v as usize) < vertices) {
         return Err(C::Reference);
     }
@@ -595,8 +429,7 @@ fn face(f: &crate::record::Face, b: &mut Budget) -> R {
     if f.nurbs.is_none() && is_label(&f.surface) {
         return Err(C::LabelWithoutForm);
     }
-    let [u, v] =
-        parameter_natural(f.nurbs.as_ref().unwrap_or(&f.surface)).ok_or(C::LabelWithoutForm)?;
+    let [u, v] = parameter_natural(f.nurbs.as_ref().unwrap_or(&f.surface)).ok_or(C::LabelWithoutForm)?;
     interval(&f.domain[0], u)?;
     interval(&f.domain[1], v)?;
     b.add(f.loops.len())?;
@@ -619,18 +452,11 @@ fn curve2(c: &Curve2, b: &mut Budget) -> R {
             b.add(points.len())?;
             numbers(points.iter().flatten().copied())
         }
-        Curve2::RationalSpline {
-            knots: k,
-            homogeneous,
-        } => {
+        Curve2::RationalSpline { knots: k, homogeneous } => {
             knots(k, homogeneous.len(), b)?;
             b.add(homogeneous.len())?;
             numbers(homogeneous.iter().flatten().copied())?;
-            if homogeneous.iter().all(|p| p[2] >= 1e-12) {
-                Ok(())
-            } else {
-                Err(C::Weight)
-            }
+            if homogeneous.iter().all(|p| p[2] >= 1e-12) { Ok(()) } else { Err(C::Weight) }
         }
     }
 }
@@ -646,8 +472,7 @@ pub(super) fn check(body: &Brep, items: usize) -> Result<(), StructureError> {
     if body.regions.is_empty() || body.regions.len() > 2 * super::MAX_SHELLS + 1 {
         return Err(whole(C::RegionCount));
     }
-    b.add(body.regions.len() + body.faces.len() + body.edges.len())
-        .map_err(whole)?;
+    b.add(body.regions.len() + body.faces.len() + body.edges.len()).map_err(whole)?;
     for (i, v) in body.vertices.iter().enumerate() {
         let at = at(Site::Vertex(i as u32));
         points(&[v.point], &mut b).map_err(at)?;

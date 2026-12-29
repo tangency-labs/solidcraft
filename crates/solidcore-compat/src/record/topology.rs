@@ -25,9 +25,7 @@ fn offsets_in_version_4(faces: &[Face]) -> R<()> {
         let what = match &face.surface {
             Surface::Blend { definition } => match definition.as_ref() {
                 D::Offset(_) => "an offset needs record version 5",
-                D::BlendOffset(_) => {
-                    "an offset of a blend by its definition needs record version 5"
-                }
+                D::BlendOffset(_) => "an offset of a blend by its definition needs record version 5",
                 _ => continue,
             },
             _ => continue,
@@ -186,27 +184,11 @@ impl Brep {
     ///
     /// [`RecordError`] with the path of the field that failed.
     pub fn from_value(v: &Value) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &[
-                "edges",
-                "faces",
-                "regions",
-                "shells",
-                "tolerance",
-                "version",
-                "vertices",
-            ],
-        )?;
+        let f = Fields::new(v, &["edges", "faces", "regions", "shells", "tolerance", "version", "vertices"])?;
         let version = f.req("version", super::read::unsigned)?;
         if !(OLDEST_VERSION..=VERSION).contains(&version) {
-            return Err(RecordError::new(RecordCause::Version {
-                what: "solid",
-                found: version,
-                oldest: OLDEST_VERSION,
-                newest: VERSION,
-            })
-            .within(Step::Field("version")));
+            return Err(RecordError::new(RecordCause::Version { what: "solid", found: version, oldest: OLDEST_VERSION, newest: VERSION })
+                .within(Step::Field("version")));
         }
         let faces: Vec<Face> = f.req("faces", |v| list(v, Face::from_value))?;
         if version < OFFSET_VERSION {
@@ -231,20 +213,14 @@ impl Region {
     /// [`RecordError`] with the path of the field that failed.
     pub fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["shells", "void"])?;
-        Ok(Self {
-            shells: f.req("shells", indices)?,
-            void: f.req("void", boolean)?,
-        })
+        Ok(Self { shells: f.req("shells", indices)?, void: f.req("void", boolean)? })
     }
 }
 
 impl OrientedFace {
     fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["face", "forward"])?;
-        Ok(Self {
-            face: f.req("face", u32_of)?,
-            forward: f.req("forward", boolean)?,
-        })
+        Ok(Self { face: f.req("face", u32_of)?, forward: f.req("forward", boolean)? })
     }
 }
 
@@ -259,22 +235,15 @@ impl Shell {
         match kind {
             "faces" => {
                 let f = Fields::of(obj, &["faces", "kind", "wires"])?;
-                Ok(Self::Faces {
-                    faces: f.req("faces", |v| list(v, OrientedFace::from_value))?,
-                    wires: f.req("wires", indices)?,
-                })
+                Ok(Self::Faces { faces: f.req("faces", |v| list(v, OrientedFace::from_value))?, wires: f.req("wires", indices)? })
             }
             "wire" => {
                 let f = Fields::of(obj, &["edges", "kind"])?;
-                Ok(Self::Wire {
-                    edges: f.req("edges", indices)?,
-                })
+                Ok(Self::Wire { edges: f.req("edges", indices)? })
             }
             "vertex" => {
                 let f = Fields::of(obj, &["kind", "vertex"])?;
-                Ok(Self::Vertex {
-                    vertex: f.req("vertex", u32_of)?,
-                })
+                Ok(Self::Vertex { vertex: f.req("vertex", u32_of)? })
             }
             other => unknown_kind(other),
         }
@@ -309,15 +278,11 @@ impl Loop {
         match kind {
             "edges" => {
                 let f = Fields::of(obj, &["edges", "kind"])?;
-                Ok(Self::Edges {
-                    edges: f.req("edges", |v| list(v, OrientedEdge::from_value))?,
-                })
+                Ok(Self::Edges { edges: f.req("edges", |v| list(v, OrientedEdge::from_value))? })
             }
             "vertex" => {
                 let f = Fields::of(obj, &["kind", "vertex"])?;
-                Ok(Self::Vertex {
-                    vertex: f.req("vertex", u32_of)?,
-                })
+                Ok(Self::Vertex { vertex: f.req("vertex", u32_of)? })
             }
             other => unknown_kind(other),
         }
@@ -327,11 +292,7 @@ impl Loop {
 impl OrientedEdge {
     fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["edge", "forward", "pcurve"])?;
-        Ok(Self {
-            edge: f.req("edge", u32_of)?,
-            forward: f.req("forward", boolean)?,
-            pcurve: f.req("pcurve", Curve2::from_value)?,
-        })
+        Ok(Self { edge: f.req("edge", u32_of)?, forward: f.req("forward", boolean)?, pcurve: f.req("pcurve", Curve2::from_value)? })
     }
 }
 
@@ -342,17 +303,7 @@ impl Edge {
     ///
     /// [`RecordError`] with the path of the field that failed.
     pub fn from_value(v: &Value) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &[
-                "curve",
-                "interval",
-                "nurbs",
-                "tolerance",
-                "uses",
-                "vertices",
-            ],
-        )?;
+        let f = Fields::new(v, &["curve", "interval", "nurbs", "tolerance", "uses", "vertices"])?;
         Ok(Self {
             curve: f.req("curve", Curve::from_value)?,
             nurbs: f.opt("nurbs", Curve::from_value)?,
@@ -384,9 +335,6 @@ impl Vertex {
     /// [`RecordError`] with the path of the field that failed.
     pub fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["point", "tolerance"])?;
-        Ok(Self {
-            point: f.req("point", floats)?,
-            tolerance: f.req("tolerance", float)?,
-        })
+        Ok(Self { point: f.req("point", floats)?, tolerance: f.req("tolerance", float)? })
     }
 }

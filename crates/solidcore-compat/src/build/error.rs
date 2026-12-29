@@ -138,15 +138,10 @@ impl BuildCause {
             Self::Pcurve(e) => e.kind(),
             Self::TableFull(e) => e.kind(),
             Self::BackwardSheetFace { kind, .. } => *kind,
-            Self::IntersectionCurve | Self::SharedFace | Self::PoleVertexLoop => {
-                ErrorKind::Unsupported
+            Self::IntersectionCurve | Self::SharedFace | Self::PoleVertexLoop => ErrorKind::Unsupported,
+            Self::NotRightHanded | Self::DegeneratePlane | Self::FormOffLabel { .. } | Self::FormDirection | Self::FormBackward | Self::FormSide => {
+                ErrorKind::Refused
             }
-            Self::NotRightHanded
-            | Self::DegeneratePlane
-            | Self::FormOffLabel { .. }
-            | Self::FormDirection
-            | Self::FormBackward
-            | Self::FormSide => ErrorKind::Refused,
         }
     }
 
@@ -189,30 +184,16 @@ impl fmt::Display for BuildCause {
             Self::Nurbs(e) => write!(f, "spline curve: {e}"),
             Self::NurbsSurface(e) => write!(f, "spline surface: {e}"),
             Self::Offset(e) => write!(f, "offset: {e}"),
-            Self::FormOffLabel {
-                distance,
-                allowance,
-            } => write!(
-                f,
-                "the form is {distance:e} mm from its label, allowed {allowance:e}"
-            ),
-            Self::FormDirection => {
-                f.write_str("a conic's form turns counter-clockwise, at most once round")
-            }
+            Self::FormOffLabel { distance, allowance } => write!(f, "the form is {distance:e} mm from its label, allowed {allowance:e}"),
+            Self::FormDirection => f.write_str("a conic's form turns counter-clockwise, at most once round"),
             Self::FormBackward => f.write_str("a line's form runs forward along the line"),
-            Self::FormSide => {
-                f.write_str("a form's normals take one side of its label's over the face")
-            }
-            Self::IntersectionCurve => {
-                f.write_str("an intersection curve has no constructor from its leader")
-            }
+            Self::FormSide => f.write_str("a form's normals take one side of its label's over the face"),
+            Self::IntersectionCurve => f.write_str("an intersection curve has no constructor from its leader"),
             Self::BackwardSheetFace { why, .. } => {
                 write!(f, "a sheet's face used backward was not turned over: {why}")
             }
             Self::SharedFace => f.write_str("a face used by two shells is not built yet"),
-            Self::PoleVertexLoop => {
-                f.write_str("a vertex loop at a pole no edge loop passes would need a seam")
-            }
+            Self::PoleVertexLoop => f.write_str("a vertex loop at a pole no edge loop passes would need a seam"),
             Self::Pcurve(e) => write!(f, "pcurve: {e}"),
             Self::TableFull(e) => e.fmt(f),
         }

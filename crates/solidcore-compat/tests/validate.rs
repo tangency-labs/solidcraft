@@ -9,32 +9,26 @@
 mod common;
 
 use common::fixtures::*;
+use scx_num::error::ErrorKind;
 use solidcraft_solidcore_compat::record::blend::*;
 use solidcraft_solidcore_compat::record::{
-    BlendWhy, Brep, Curve, Edge, Loop, MAX_DEPTH, MAX_ITEMS, MAX_SPLINE_CONTROLS, OrientedFace,
-    Region, Shell, Site, StructureCause as C, Surface, Table, Vertex,
+    BlendWhy, Brep, Curve, Edge, Loop, MAX_DEPTH, MAX_ITEMS, MAX_SPLINE_CONTROLS, OrientedFace, Region, Shell, Site, StructureCause as C, Surface,
+    Table, Vertex,
 };
-use scx_num::error::ErrorKind;
 
 /// An edit of an offset definition's record.
 type OffsetEdit = fn(&mut OffsetDefinitionRecord);
 
 fn refused(b: &Brep) -> (Site, C) {
-    let Err(e) = b.validate() else {
-        panic!("accepted")
-    };
+    let Err(e) = b.validate() else { panic!("accepted") };
     (e.site, e.cause)
 }
 
 #[test]
 fn every_valid_shape_is_accepted() {
-    for (name, b) in [
-        ("sheet", sheet()),
-        ("closed", tetra()),
-        ("void", hollow()),
-        ("lower forms", sheet_with_lower_forms()),
-        ("cylinder", cylinder(2.0, 3.0)),
-    ] {
+    for (name, b) in
+        [("sheet", sheet()), ("closed", tetra()), ("void", hollow()), ("lower forms", sheet_with_lower_forms()), ("cylinder", cylinder(2.0, 3.0))]
+    {
         b.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
@@ -57,61 +51,34 @@ fn one_defect_fixtures_are_refused_each_for_its_cause() {
             b.vertices[0].point[0] = 1e13;
             b
         }),
-        (
-            "edge reference",
-            Site::Use {
-                face: 0,
-                r#loop: 0,
-                position: 0,
-            },
-            C::Reference,
-            {
-                let mut b = sheet();
-                if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
-                    edges[0].edge = u32::MAX;
-                }
-                b
-            },
-        ),
+        ("edge reference", Site::Use { face: 0, r#loop: 0, position: 0 }, C::Reference, {
+            let mut b = sheet();
+            if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
+                edges[0].edge = u32::MAX;
+            }
+            b
+        }),
         ("edge vertices", Site::Edge(0), C::Reference, {
             let mut b = sheet();
             b.edges[0].vertices[0] = u32::MAX;
             b
         }),
-        (
-            "disconnected loop",
-            Site::Use {
-                face: 0,
-                r#loop: 0,
-                position: 1,
-            },
-            C::DisconnectedLoop,
-            {
-                let mut b = sheet();
-                if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
-                    edges.swap(1, 2);
-                }
-                list_uses(&mut b);
-                b
-            },
-        ),
-        (
-            "reversed use",
-            Site::Use {
-                face: 0,
-                r#loop: 0,
-                position: 1,
-            },
-            C::DisconnectedLoop,
-            {
-                let mut b = sheet();
-                if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
-                    edges[1].forward = false;
-                }
-                list_uses(&mut b);
-                b
-            },
-        ),
+        ("disconnected loop", Site::Use { face: 0, r#loop: 0, position: 1 }, C::DisconnectedLoop, {
+            let mut b = sheet();
+            if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
+                edges.swap(1, 2);
+            }
+            list_uses(&mut b);
+            b
+        }),
+        ("reversed use", Site::Use { face: 0, r#loop: 0, position: 1 }, C::DisconnectedLoop, {
+            let mut b = sheet();
+            if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
+                edges[1].forward = false;
+            }
+            list_uses(&mut b);
+            b
+        }),
         ("outer vertex loop", Site::Face(0), C::OuterLoopNotEdges, {
             let mut b = sheet_with_lower_forms();
             b.faces[0].loops.swap(0, 1);
@@ -144,183 +111,105 @@ fn one_defect_fixtures_are_refused_each_for_its_cause() {
             b.edges[4].uses.push(u);
             b
         }),
-        (
-            "edge interval outside a spline",
-            Site::Edge(0),
-            C::OutsideDomain,
-            {
-                let mut b = sheet();
-                b.edges[0].curve = Curve::Spline {
-                    knots: vec![0., 0., 1., 1.],
-                    points: vec![SQUARE[0], SQUARE[1]],
-                };
-                b.edges[0].interval = [0.0, 1.5];
-                b
-            },
-        ),
+        ("edge interval outside a spline", Site::Edge(0), C::OutsideDomain, {
+            let mut b = sheet();
+            b.edges[0].curve = Curve::Spline { knots: vec![0., 0., 1., 1.], points: vec![SQUARE[0], SQUARE[1]] };
+            b.edges[0].interval = [0.0, 1.5];
+            b
+        }),
         ("empty edge interval", Site::Edge(0), C::EmptyInterval, {
             let mut b = sheet();
             b.edges[0].interval = [1.0, 1.0];
             b
         }),
-        (
-            "face domain outside a spline surface",
-            Site::Face(0),
-            C::OutsideDomain,
-            {
-                let mut b = sheet();
-                b.faces[0].surface = Surface::Spline {
-                    u_knots: vec![0., 0., 1., 1.],
-                    v_knots: vec![0., 0., 1., 1.],
-                    points: vec![
-                        vec![[0.; 3], [0., 1., 0.]],
-                        vec![[1., 0., 0.], [1., 1., 0.]],
-                    ],
-                };
-                b
-            },
-        ),
-        (
-            "edges out of order",
-            Site::Use {
-                face: 0,
-                r#loop: 0,
-                position: 0,
-            },
-            C::Order(Table::Edges),
-            {
-                let mut b = sheet();
-                b.edges.swap(0, 1);
-                for f in &mut b.faces {
-                    for l in &mut f.loops {
-                        if let Loop::Edges { edges } = l {
-                            for u in edges {
-                                u.edge = [1, 0, 2, 3][u.edge as usize];
-                            }
+        ("face domain outside a spline surface", Site::Face(0), C::OutsideDomain, {
+            let mut b = sheet();
+            b.faces[0].surface = Surface::Spline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: vec![0., 0., 1., 1.],
+                points: vec![vec![[0.; 3], [0., 1., 0.]], vec![[1., 0., 0.], [1., 1., 0.]]],
+            };
+            b
+        }),
+        ("edges out of order", Site::Use { face: 0, r#loop: 0, position: 0 }, C::Order(Table::Edges), {
+            let mut b = sheet();
+            b.edges.swap(0, 1);
+            for f in &mut b.faces {
+                for l in &mut f.loops {
+                    if let Loop::Edges { edges } = l {
+                        for u in edges {
+                            u.edge = [1, 0, 2, 3][u.edge as usize];
                         }
                     }
                 }
-                list_uses(&mut b);
-                b
-            },
-        ),
-        (
-            "vertices out of order",
-            Site::Edge(0),
-            C::Order(Table::Vertices),
-            {
-                let mut b = sheet();
-                b.vertices.swap(0, 1);
-                for e in &mut b.edges {
-                    e.vertices = e.vertices.map(|v| [1, 0, 2, 3][v as usize]);
-                }
-                b
-            },
-        ),
-        (
-            "faces out of order",
-            Site::Shell(0),
-            C::Order(Table::Faces),
-            {
-                let mut b = tetra();
-                if let Shell::Faces { faces, .. } = &mut b.shells[0] {
-                    faces.swap(0, 1);
-                }
-                b
-            },
-        ),
-        ("orphan vertex", Site::Body, C::Order(Table::Vertices), {
-            let mut b = sheet();
-            b.vertices.push(Vertex {
-                point: [9.0; 3],
-                tolerance: TOL,
-            });
+            }
+            list_uses(&mut b);
             b
         }),
-        (
-            "shell twice in a region",
-            Site::Region(2),
-            C::ShellListedTwice,
-            {
-                let mut b = hollow();
-                let void = b.regions.last_mut().unwrap();
-                void.shells.push(void.shells[0]);
-                b
-            },
-        ),
+        ("vertices out of order", Site::Edge(0), C::Order(Table::Vertices), {
+            let mut b = sheet();
+            b.vertices.swap(0, 1);
+            for e in &mut b.edges {
+                e.vertices = e.vertices.map(|v| [1, 0, 2, 3][v as usize]);
+            }
+            b
+        }),
+        ("faces out of order", Site::Shell(0), C::Order(Table::Faces), {
+            let mut b = tetra();
+            if let Shell::Faces { faces, .. } = &mut b.shells[0] {
+                faces.swap(0, 1);
+            }
+            b
+        }),
+        ("orphan vertex", Site::Body, C::Order(Table::Vertices), {
+            let mut b = sheet();
+            b.vertices.push(Vertex { point: [9.0; 3], tolerance: TOL });
+            b
+        }),
+        ("shell twice in a region", Site::Region(2), C::ShellListedTwice, {
+            let mut b = hollow();
+            let void = b.regions.last_mut().unwrap();
+            void.shells.push(void.shells[0]);
+            b
+        }),
         ("void infinite region", Site::Region(0), C::InfiniteVoid, {
             let mut b = sheet();
             b.regions[0].void = true;
             b
         }),
-        (
-            "open outer shell",
-            Site::Shell(0),
-            C::ShellRegions { closed: false },
-            {
-                let mut b = sheet();
-                b.regions.push(Region {
-                    shells: vec![0],
-                    void: false,
-                });
-                b
-            },
-        ),
-        (
-            "closed shell in one region",
-            Site::Shell(0),
-            C::ShellRegions { closed: true },
-            {
-                let mut b = tetra();
-                b.regions.pop();
-                b
-            },
-        ),
-        (
-            "bounded region without shells",
-            Site::Region(2),
-            C::NoOuterShell,
-            {
-                let mut b = tetra();
-                b.regions.push(Region {
-                    shells: vec![],
-                    void: true,
-                });
-                b
-            },
-        ),
-        (
-            "unlisted shell",
-            Site::Shell(1),
-            C::ShellRegions { closed: true },
-            {
-                let mut b = hollow();
-                b.regions[1].shells.pop();
-                b.regions.pop();
-                b
-            },
-        ),
+        ("open outer shell", Site::Shell(0), C::ShellRegions { closed: false }, {
+            let mut b = sheet();
+            b.regions.push(Region { shells: vec![0], void: false });
+            b
+        }),
+        ("closed shell in one region", Site::Shell(0), C::ShellRegions { closed: true }, {
+            let mut b = tetra();
+            b.regions.pop();
+            b
+        }),
+        ("bounded region without shells", Site::Region(2), C::NoOuterShell, {
+            let mut b = tetra();
+            b.regions.push(Region { shells: vec![], void: true });
+            b
+        }),
+        ("unlisted shell", Site::Shell(1), C::ShellRegions { closed: true }, {
+            let mut b = hollow();
+            b.regions[1].shells.pop();
+            b.regions.pop();
+            b
+        }),
         ("face used three times", Site::Face(0), C::FaceUses, {
             let mut b = tetra();
             if let Shell::Faces { faces, .. } = &mut b.shells[0] {
-                faces.push(OrientedFace {
-                    face: 0,
-                    forward: false,
-                });
-                faces.push(OrientedFace {
-                    face: 0,
-                    forward: true,
-                });
+                faces.push(OrientedFace { face: 0, forward: false });
+                faces.push(OrientedFace { face: 0, forward: true });
             }
             b
         }),
         ("face twice in one shell", Site::Face(0), C::FaceSides, {
             let mut b = tetra();
             if let Shell::Faces { faces, .. } = &mut b.shells[0] {
-                faces.push(OrientedFace {
-                    face: 0,
-                    forward: false,
-                });
+                faces.push(OrientedFace { face: 0, forward: false });
             }
             b
         }),
@@ -334,11 +223,7 @@ fn one_defect_fixtures_are_refused_each_for_its_cause() {
 #[test]
 fn the_item_budget_bounds_input_records_and_not_the_callers_own() {
     let mut big = sheet();
-    big.edges[0].curve = Curve::Polyline {
-        points: (0..MAX_ITEMS)
-            .map(|i| [i as f64 * 1e-6, 0.0, 0.0])
-            .collect(),
-    };
+    big.edges[0].curve = Curve::Polyline { points: (0..MAX_ITEMS).map(|i| [i as f64 * 1e-6, 0.0, 0.0]).collect() };
     let e = big.validate().unwrap_err();
     assert_eq!(e.cause, C::Budget);
     assert_eq!(e.kind(), ErrorKind::Exhausted);
@@ -348,10 +233,7 @@ fn the_item_budget_bounds_input_records_and_not_the_callers_own() {
     if let Curve::Polyline { points } = &mut big.edges[0].curve {
         points[1] = points[0];
     }
-    assert_eq!(
-        big.validate_within(usize::MAX).unwrap_err().cause,
-        C::CollapsedSegment
-    );
+    assert_eq!(big.validate_within(usize::MAX).unwrap_err().cause, C::CollapsedSegment);
 }
 
 fn one_curve(c: &Curve) -> Result<(), C> {
@@ -360,23 +242,11 @@ fn one_curve(c: &Curve) -> Result<(), C> {
 
 #[test]
 fn spline_domains_weights_and_nesting_are_bounded() {
-    let spline = |k: Vec<f64>| Curve::Spline {
-        knots: k,
-        points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
-    };
+    let spline = |k: Vec<f64>| Curve::Spline { knots: k, points: vec![[0.0; 3], [1.0, 0.0, 0.0]] };
     one_curve(&spline(vec![0., 0., 1., 1.])).unwrap();
-    assert_eq!(
-        one_curve(&spline(vec![0., 0., 0., 0.])),
-        Err(C::EmptyDomain)
-    );
-    assert_eq!(
-        one_curve(&spline(vec![0., 1., 0., 1.])),
-        Err(C::UnorderedKnots)
-    );
-    assert_eq!(
-        one_curve(&spline(vec![0., 0., 1e13, 1.])),
-        Err(C::Coordinate)
-    );
+    assert_eq!(one_curve(&spline(vec![0., 0., 0., 0.])), Err(C::EmptyDomain));
+    assert_eq!(one_curve(&spline(vec![0., 1., 0., 1.])), Err(C::UnorderedKnots));
+    assert_eq!(one_curve(&spline(vec![0., 0., 1e13, 1.])), Err(C::Coordinate));
     // Too few knots for two points, and a degree past the points.
     assert_eq!(one_curve(&spline(vec![0., 1.])), Err(C::SplineShape));
     // #25446: up to MAX_SPLINE_CONTROLS points per direction (the pin's 131072, was 4096).
@@ -384,34 +254,19 @@ fn spline_domains_weights_and_nesting_are_bounded() {
         let mut knots = vec![0.0];
         knots.extend((0..n).map(|i| i as f64));
         knots.push((n - 1) as f64);
-        Curve::Spline {
-            knots,
-            points: (0..n).map(|i| [i as f64, 0.0, 0.0]).collect(),
-        }
+        Curve::Spline { knots, points: (0..n).map(|i| [i as f64, 0.0, 0.0]).collect() }
     };
     one_curve(&line_of(4097)).unwrap();
     one_curve(&line_of(MAX_SPLINE_CONTROLS)).unwrap();
-    assert_eq!(
-        one_curve(&line_of(MAX_SPLINE_CONTROLS + 1)),
-        Err(C::SplineShape)
-    );
+    assert_eq!(one_curve(&line_of(MAX_SPLINE_CONTROLS + 1)), Err(C::SplineShape));
     // A knot repeated past degree + 1: degree 1 allows two copies.
-    let c = Curve::Spline {
-        knots: vec![0., 0., 0., 1., 1.],
-        points: vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
-    };
+    let c = Curve::Spline { knots: vec![0., 0., 0., 1., 1.], points: vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]] };
     assert_eq!(one_curve(&c), Err(C::KnotMultiplicity));
-    let rational = Curve::RationalSpline {
-        knots: vec![0., 0., 1., 1.],
-        homogeneous: vec![[0., 0., 0., 0.], [1., 0., 0., 1.]],
-    };
+    let rational = Curve::RationalSpline { knots: vec![0., 0., 1., 1.], homogeneous: vec![[0., 0., 0., 0.], [1., 0., 0., 1.]] };
     assert_eq!(one_curve(&rational), Err(C::Weight));
     // Geometry nested past the cap: an intersection curve of surfaces whose revolution profile
     // is again such a curve, MAX_DEPTH + 1 deep.
-    let mut nested = Curve::Line {
-        start: [0.0; 3],
-        end: [1.0, 0.0, 0.0],
-    };
+    let mut nested = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
     for _ in 0..=MAX_DEPTH {
         nested = Curve::SurfaceIntersection {
             surfaces: Box::new([
@@ -419,19 +274,12 @@ fn spline_domains_weights_and_nesting_are_bounded() {
                     profile: Box::new(nested),
                     origin: [0.0; 3],
                     axis: [0.0, 0.0, 1.0],
-                    matrix: [
-                        [1., 0., 0., 0.],
-                        [0., 1., 0., 0.],
-                        [0., 0., 1., 0.],
-                        [0., 0., 0., 1.],
-                    ],
+                    matrix: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
                     forward: true,
                 },
                 plane(),
             ]),
-            leader: Box::new(Curve::Polyline {
-                points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
-            }),
+            leader: Box::new(Curve::Polyline { points: vec![[0.0; 3], [1.0, 0.0, 0.0]] }),
             tolerance: 1e-6,
         };
     }
@@ -440,11 +288,7 @@ fn spline_domains_weights_and_nesting_are_bounded() {
 }
 
 fn plane() -> Surface {
-    Surface::Plane {
-        origin: [0.0; 3],
-        u_axis: [1., 0., 0.],
-        v_axis: [0., 1., 0.],
-    }
+    Surface::Plane { origin: [0.0; 3], u_axis: [1., 0., 0.], v_axis: [0., 1., 0.] }
 }
 
 fn labels_need_their_forms(b: &Brep) -> Result<(), C> {
@@ -453,11 +297,7 @@ fn labels_need_their_forms(b: &Brep) -> Result<(), C> {
 
 #[test]
 fn a_label_is_its_form_and_a_form_names_only_what_has_one() {
-    let frame = solidcraft_solidcore_compat::record::Frame {
-        origin: [0.0; 3],
-        x_axis: [1., 0., 0.],
-        y_axis: [0., 1., 0.],
-    };
+    let frame = solidcraft_solidcore_compat::record::Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] };
     // A circle edge without its form.
     let mut b = cylinder(2.0, 3.0);
     b.edges[0].nurbs = None;
@@ -475,34 +315,15 @@ fn a_label_is_its_form_and_a_form_names_only_what_has_one() {
     b.faces[0].nurbs = None;
     assert_eq!(labels_need_their_forms(&b), Err(C::LabelWithoutForm));
     // A bare cone or torus keeps the plain limits; with a form they may be degenerate.
-    let cone = |half: f64| Surface::Cone {
-        frame: frame.clone(),
-        radius_at_origin: 1.0,
-        half_angle: half,
-    };
-    assert_eq!(
-        cone(1e-13).validate(MAX_ITEMS).unwrap_err().cause,
-        C::ConeDimensions
-    );
+    let cone = |half: f64| Surface::Cone { frame: frame.clone(), radius_at_origin: 1.0, half_angle: half };
+    assert_eq!(cone(1e-13).validate(MAX_ITEMS).unwrap_err().cause, C::ConeDimensions);
     cone(0.3).validate(MAX_ITEMS).unwrap();
-    let torus = |major: f64| Surface::Torus {
-        frame: frame.clone(),
-        major_radius: major,
-        minor_radius: 2.0,
-        tube_start: 0.0,
-    };
-    assert_eq!(
-        torus(1.0).validate(MAX_ITEMS).unwrap_err().cause,
-        C::RingTorus
-    );
+    let torus = |major: f64| Surface::Torus { frame: frame.clone(), major_radius: major, minor_radius: 2.0, tube_start: 0.0 };
+    assert_eq!(torus(1.0).validate(MAX_ITEMS).unwrap_err().cause, C::RingTorus);
     torus(3.0).validate(MAX_ITEMS).unwrap();
     let mut b = cylinder(2.0, 3.0);
     b.faces[0].surface = cone(1e-13);
-    assert_eq!(
-        labels_need_their_forms(&b),
-        Ok(()),
-        "a degenerate label with its form"
-    );
+    assert_eq!(labels_need_their_forms(&b), Ok(()), "a degenerate label with its form");
 }
 
 fn curve3() -> NurbsCurveRecord {
@@ -530,34 +351,20 @@ fn net() -> NurbsSurfaceRecord {
 }
 
 fn free() -> SupportRecord {
-    SupportRecord::Nurbs {
-        kind: SupportKindRecord::Free,
-        form: net(),
-        revolution: None,
-        plane: None,
-    }
+    SupportRecord::Nurbs { kind: SupportKindRecord::Free, form: net(), revolution: None, plane: None }
 }
 
 fn procedural(inner: Option<ProceduralBlendRecord>) -> BlendDefinitionRecord {
     BlendDefinitionRecord {
-        supports: [
-            free(),
-            inner.map_or_else(free, |p| SupportRecord::Blend(Box::new(p))),
-        ],
+        supports: [free(), inner.map_or_else(free, |p| SupportRecord::Blend(Box::new(p)))],
         sides: [1.0, -1.0],
-        radius: RadiusRecord::Constant {
-            offsets: [1.0, 1.0],
-        },
+        radius: RadiusRecord::Constant { offsets: [1.0, 1.0] },
         order: 1,
         thumbweight: 0.5,
         leader: curve3(),
         seeds: [curve3(), curve3()],
         bound: 1e-6,
-        map: ParameterMapRecord {
-            a: [0.0, 1.0],
-            b: [2.0, 3.0],
-            swapped: false,
-        },
+        map: ParameterMapRecord { a: [0.0, 1.0], b: [2.0, 3.0], swapped: false },
         chamfer: None,
     }
 }
@@ -578,19 +385,13 @@ fn exact_round() -> ExactRoundDefinition {
             radii_can_change: false,
         },
         chamfer: None,
-        leader_map: LeaderMapRecord {
-            a: 0.5,
-            b: 2.0,
-            along_v: true,
-        },
+        leader_map: LeaderMapRecord { a: 0.5, b: 2.0, along_v: true },
         net_kind: ExactNetKindRecord::BSpline,
     }
 }
 
 fn blend_face(d: BlendDefinition) -> Surface {
-    Surface::Blend {
-        definition: Box::new(d),
-    }
+    Surface::Blend { definition: Box::new(d) }
 }
 
 type CurveEdit = Box<dyn Fn(&mut NurbsCurveRecord)>;
@@ -622,10 +423,7 @@ fn exact_with(f: impl FnOnce(&mut ExactRoundDefinition)) -> BlendDefinition {
 fn nest(levels: u32) -> BlendDefinition {
     let mut inner: Option<ProceduralBlendRecord> = None;
     for _ in 1..levels {
-        inner = Some(ProceduralBlendRecord {
-            definition: procedural(inner.take()),
-            net: net(),
-        });
+        inner = Some(ProceduralBlendRecord { definition: procedural(inner.take()), net: net() });
     }
     BlendDefinition::Procedural(Box::new(procedural(inner)))
 }
@@ -634,17 +432,11 @@ fn nest(levels: u32) -> BlendDefinition {
 fn blend_definitions_are_checked_for_structure() {
     use BlendWhy as W;
     assert_eq!(blend_why(proc(|_| {})), None);
-    assert_eq!(
-        blend_why(BlendDefinition::ExactRound(Box::new(exact_round()))),
-        None
-    );
+    assert_eq!(blend_why(BlendDefinition::ExactRound(Box::new(exact_round()))), None);
 
     // Nesting: three levels hold, a fourth does not.
     assert_eq!(blend_why(nest(3)), None);
-    assert_eq!(
-        blend_why(nest(4)),
-        Some(("definition.supports", W::TooDeep))
-    );
+    assert_eq!(blend_why(nest(4)), Some(("definition.supports", W::TooDeep)));
 
     // Curves.
     let bad_curve: Vec<(&str, CurveEdit, W)> = vec![
@@ -658,11 +450,7 @@ fn blend_definitions_are_checked_for_structure() {
             W::CurveDimension,
         ),
         ("degree", Box::new(|c| c.degree = 0), W::CurveDegree),
-        (
-            "as many points as degree",
-            Box::new(|c| c.degree = 2),
-            W::CurveDegree,
-        ),
+        ("as many points as degree", Box::new(|c| c.degree = 2), W::CurveDegree),
         (
             "knots",
             Box::new(|c| {
@@ -670,21 +458,9 @@ fn blend_definitions_are_checked_for_structure() {
             }),
             W::CurveKnotCount,
         ),
-        (
-            "weights",
-            Box::new(|c| c.weights = Some(vec![1.0])),
-            W::CurveWeights,
-        ),
-        (
-            "nan weight",
-            Box::new(|c| c.weights = Some(vec![1.0, f64::NAN])),
-            W::CurveWeights,
-        ),
-        (
-            "nan point",
-            Box::new(|c| c.points[0][0] = f64::NAN),
-            W::CurveNumbers,
-        ),
+        ("weights", Box::new(|c| c.weights = Some(vec![1.0])), W::CurveWeights),
+        ("nan weight", Box::new(|c| c.weights = Some(vec![1.0, f64::NAN])), W::CurveWeights),
+        ("nan point", Box::new(|c| c.points[0][0] = f64::NAN), W::CurveNumbers),
     ];
     for (name, edit, why) in bad_curve {
         let got = blend_why(proc(|d| edit(&mut d.leader)));
@@ -701,21 +477,9 @@ fn blend_definitions_are_checked_for_structure() {
             }),
             W::SurfaceCount,
         ),
-        (
-            "knots",
-            Box::new(|s| s.v_knots.push(1.0)),
-            W::SurfaceKnotCount,
-        ),
-        (
-            "weights",
-            Box::new(|s| s.weights = Some(vec![1.0])),
-            W::SurfaceWeights,
-        ),
-        (
-            "nan",
-            Box::new(|s| s.points[1][1] = f64::INFINITY),
-            W::SurfaceNumbers,
-        ),
+        ("knots", Box::new(|s| s.v_knots.push(1.0)), W::SurfaceKnotCount),
+        ("weights", Box::new(|s| s.weights = Some(vec![1.0])), W::SurfaceWeights),
+        ("nan", Box::new(|s| s.points[1][1] = f64::INFINITY), W::SurfaceNumbers),
     ];
     for (name, edit, why) in bad_net {
         let got = blend_why(proc(|d| {
@@ -727,59 +491,30 @@ fn blend_definitions_are_checked_for_structure() {
     }
 
     // Numbers and the chamfer rules.
-    assert_eq!(
-        blend_why(proc(|d| d.thumbweight = f64::NAN)),
-        Some(("definition", W::DefinitionNumbers))
-    );
+    assert_eq!(blend_why(proc(|d| d.thumbweight = f64::NAN)), Some(("definition", W::DefinitionNumbers)));
     let setbacks = |size, wedge| {
         proc(move |d| {
-            d.chamfer = Some(ChamferRecord {
-                size,
-                wedge,
-                kind: ChamferKindRecord::Setbacks,
-            });
+            d.chamfer = Some(ChamferRecord { size, wedge, kind: ChamferKindRecord::Setbacks });
             d.radius = RadiusRecord::Edge;
             d.order = 0;
         })
     };
-    assert_eq!(
-        blend_why(setbacks(ChamferSizeRecord::Distances([1.0, 2.0]), 0.0)),
-        None
-    );
+    assert_eq!(blend_why(setbacks(ChamferSizeRecord::Distances([1.0, 2.0]), 0.0)), None);
     for (size, wedge) in [
         (ChamferSizeRecord::Distances([0.0, 2.0]), 0.0),
         (ChamferSizeRecord::Distances([1.0, 2.0]), 0.5),
-        (
-            ChamferSizeRecord::DistanceAngle {
-                distance: 1.0,
-                angle: 0.5,
-            },
-            0.0,
-        ),
+        (ChamferSizeRecord::DistanceAngle { distance: 1.0, angle: 0.5 }, 0.0),
     ] {
-        assert_eq!(
-            blend_why(setbacks(size, wedge)),
-            Some(("definition.chamfer", W::Setbacks))
-        );
+        assert_eq!(blend_why(setbacks(size, wedge)), Some(("definition.chamfer", W::Setbacks)));
     }
     // Only a chamfer of setbacks has the edge for its radius, and it has order 0.
-    assert_eq!(
-        blend_why(proc(|d| d.radius = RadiusRecord::Edge)),
-        Some(("definition.radius", W::SetbackRadius))
-    );
-    assert_eq!(
-        blend_why(proc(|d| d.radius = RadiusRecord::EqualSetback)),
-        Some(("definition.radius", W::LocalWedge))
-    );
+    assert_eq!(blend_why(proc(|d| d.radius = RadiusRecord::Edge)), Some(("definition.radius", W::SetbackRadius)));
+    assert_eq!(blend_why(proc(|d| d.radius = RadiusRecord::EqualSetback)), Some(("definition.radius", W::LocalWedge)));
     assert_eq!(
         blend_why(proc(|d| {
             d.radius = RadiusRecord::EqualSetback;
             d.order = 0;
-            d.chamfer = Some(ChamferRecord {
-                size: ChamferSizeRecord::Distances([1.0, 1.0]),
-                wedge: 0.0,
-                kind: ChamferKindRecord::Offsets,
-            });
+            d.chamfer = Some(ChamferRecord { size: ChamferSizeRecord::Distances([1.0, 1.0]), wedge: 0.0, kind: ChamferKindRecord::Offsets });
         })),
         None
     );
@@ -789,60 +524,29 @@ fn blend_definitions_are_checked_for_structure() {
         blend_why(proc(|d| {
             d.radius = RadiusRecord::EqualSetback;
             d.order = 0;
-            d.chamfer = Some(ChamferRecord {
-                size: ChamferSizeRecord::Distances(size),
-                wedge: 1.5,
-                kind: ChamferKindRecord::Offsets,
-            });
+            d.chamfer = Some(ChamferRecord { size: ChamferSizeRecord::Distances(size), wedge: 1.5, kind: ChamferKindRecord::Offsets });
         }))
     };
     assert_eq!(local([1.0, 2.0]), None);
     assert_eq!(local([0.2, 0.3]), None);
     for size in [[1.0, 0.0], [0.0, 1.0], [-1.0, 2.0]] {
-        assert_eq!(
-            local(size),
-            Some(("definition.radius", W::LocalWedge)),
-            "{size:?}"
-        );
+        assert_eq!(local(size), Some(("definition.radius", W::LocalWedge)), "{size:?}");
     }
 
     // Offsets.
     let offset_with = |f: OffsetEdit| {
-        let mut d = OffsetDefinitionRecord {
-            base: net(),
-            distance: -0.5,
-            bound: 1e-6,
-            map: ParameterMapRecord {
-                a: [0.0; 2],
-                b: [1.0; 2],
-                swapped: false,
-            },
-        };
+        let mut d =
+            OffsetDefinitionRecord { base: net(), distance: -0.5, bound: 1e-6, map: ParameterMapRecord { a: [0.0; 2], b: [1.0; 2], swapped: false } };
         f(&mut d);
         blend_why(BlendDefinition::Offset(Box::new(d)))
     };
     let bad_offset: [(OffsetEdit, Option<(&str, W)>); 8] = [
         (|_| {}, None),
-        (
-            |o| o.base.v_knots.push(1.0),
-            Some(("offset.base", W::SurfaceKnotCount)),
-        ),
-        (
-            |o| o.distance = f64::NAN,
-            Some(("offset", W::DefinitionNumbers)),
-        ),
-        (
-            |o| o.bound = f64::INFINITY,
-            Some(("offset", W::DefinitionNumbers)),
-        ),
-        (
-            |o| o.map.a[1] = f64::NAN,
-            Some(("offset", W::DefinitionNumbers)),
-        ),
-        (
-            |o| o.distance = 0.0,
-            Some(("offset.distance", W::OffsetDistance)),
-        ),
+        (|o| o.base.v_knots.push(1.0), Some(("offset.base", W::SurfaceKnotCount))),
+        (|o| o.distance = f64::NAN, Some(("offset", W::DefinitionNumbers))),
+        (|o| o.bound = f64::INFINITY, Some(("offset", W::DefinitionNumbers))),
+        (|o| o.map.a[1] = f64::NAN, Some(("offset", W::DefinitionNumbers))),
+        (|o| o.distance = 0.0, Some(("offset.distance", W::OffsetDistance))),
         (|o| o.bound = -1e-9, Some(("offset.bound", W::OffsetBound))),
         (|o| o.map.b[0] = 0.0, Some(("offset.map", W::OffsetMap))),
     ];
@@ -852,51 +556,25 @@ fn blend_definitions_are_checked_for_structure() {
 
     // Exact rounds.
     assert_eq!(
-        blend_why(exact_with(|r| r.supports[0] =
-            SupportRecord::Blend(Box::new(ProceduralBlendRecord {
-                definition: procedural(None),
-                net: net(),
-            })))),
+        blend_why(exact_with(|r| r.supports[0] = SupportRecord::Blend(Box::new(ProceduralBlendRecord { definition: procedural(None), net: net() })))),
         Some(("supports", W::SupportIsBlend))
     );
-    assert_eq!(
-        blend_why(exact_with(|r| r.radius = f64::NAN)),
-        Some(("inputs", W::ExactNumbers))
-    );
-    assert_eq!(
-        blend_why(exact_with(|r| r.leader_map.b = 0.0)),
-        Some(("leader_map", W::SingularMap))
-    );
-    assert_eq!(
-        blend_why(exact_with(|r| r.radius = 0.0)),
-        Some(("radius", W::BallRadius))
-    );
-    assert_eq!(
-        blend_why(exact_with(|r| r.order = 0)),
-        Some(("order", W::BallOrder))
-    );
+    assert_eq!(blend_why(exact_with(|r| r.radius = f64::NAN)), Some(("inputs", W::ExactNumbers)));
+    assert_eq!(blend_why(exact_with(|r| r.leader_map.b = 0.0)), Some(("leader_map", W::SingularMap)));
+    assert_eq!(blend_why(exact_with(|r| r.radius = 0.0)), Some(("radius", W::BallRadius)));
+    assert_eq!(blend_why(exact_with(|r| r.order = 0)), Some(("order", W::BallOrder)));
     let chord = |f: &dyn Fn(&mut ExactRoundDefinition)| {
         exact_with(|r| {
             r.class = ExactClassRecord::Chord;
             r.order = 0;
             r.radius = 0.0;
-            r.chamfer = Some(ChamferRecord {
-                size: ChamferSizeRecord::Chord(1.0),
-                wedge: 0.0,
-                kind: ChamferKindRecord::Offsets,
-            });
+            r.chamfer = Some(ChamferRecord { size: ChamferSizeRecord::Chord(1.0), wedge: 0.0, kind: ChamferKindRecord::Offsets });
             f(r);
         })
     };
     assert_eq!(blend_why(chord(&|_| {})), None);
-    assert_eq!(
-        blend_why(chord(&|r| r.chamfer = None)),
-        Some(("chamfer", W::ChordSizes))
-    );
-    assert_eq!(
-        blend_why(chord(&|r| r.order = 1)),
-        Some(("order", W::ChordOrder))
-    );
+    assert_eq!(blend_why(chord(&|r| r.chamfer = None)), Some(("chamfer", W::ChordSizes)));
+    assert_eq!(blend_why(chord(&|r| r.order = 1)), Some(("order", W::ChordOrder)));
     assert_eq!(
         blend_why(chord(&|r| if let Some(c) = &mut r.chamfer {
             c.kind = ChamferKindRecord::Setbacks;
@@ -927,23 +605,13 @@ fn an_edge_of_another_kind_is_not_confused_with_a_blend() {
 #[test]
 fn bad_circles_and_intervals_are_refused() {
     // The pin's `arc_of` refusals: a radius of nothing or less, an interval past a turn or empty.
-    let frame = solidcraft_solidcore_compat::record::Frame {
-        origin: [0.0; 3],
-        x_axis: [1., 0., 0.],
-        y_axis: [0., 1., 0.],
-    };
+    let frame = solidcraft_solidcore_compat::record::Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] };
     for r in [0.0, -1.0, f64::NAN, 1e13] {
-        let c = Curve::Circle {
-            frame: frame.clone(),
-            radius: r,
-        };
+        let c = Curve::Circle { frame: frame.clone(), radius: r };
         assert_eq!(c.validate(MAX_ITEMS).unwrap_err().cause, C::Radius, "{r}");
     }
     // An ellipse's second radius is checked as the first.
-    let e = Curve::Ellipse {
-        frame: frame.clone(),
-        radii: [1.0, 0.0],
-    };
+    let e = Curve::Ellipse { frame: frame.clone(), radii: [1.0, 0.0] };
     assert_eq!(e.validate(MAX_ITEMS).unwrap_err().cause, C::Radius);
     // Intervals on the cylinder fixture's circle (its form's domain is [0, 4]).
     let mut b = cylinder(2.0, 3.0);
@@ -958,12 +626,7 @@ fn bad_circles_and_intervals_are_refused() {
 fn sweep_why(f: impl FnOnce(&mut solidcraft_solidcore_compat::record::sweep::SweepDefinition)) -> Option<C> {
     let mut d = common::record_samples::sweep();
     f(&mut d);
-    Surface::Sweep {
-        definition: Box::new(d),
-    }
-    .validate(MAX_ITEMS)
-    .err()
-    .map(|e| e.cause)
+    Surface::Sweep { definition: Box::new(d) }.validate(MAX_ITEMS).err().map(|e| e.cause)
 }
 
 #[test]
@@ -971,16 +634,9 @@ fn sweep_definitions_are_checked_for_structure_in_the_pins_order() {
     use solidcraft_solidcore_compat::record::SweepWhy as W;
     use solidcraft_solidcore_compat::record::sweep::{MAX_HALF_ANGLE, MAX_LAW, MAX_STATIONS, SweepMotion};
     type Edit = Box<dyn Fn(&mut solidcraft_solidcore_compat::record::sweep::SweepDefinition)>;
-    let motion = |f: fn(
-        &mut [f64; 3],
-        &mut f64,
-        &mut Option<solidcraft_solidcore_compat::record::sweep::RadialLaw>,
-    )|
-     -> Edit {
+    let motion = |f: fn(&mut [f64; 3], &mut f64, &mut Option<solidcraft_solidcore_compat::record::sweep::RadialLaw>)| -> Edit {
         Box::new(move |d| {
-            let SweepMotion::Screw {
-                axis, pitch, law, ..
-            } = &mut d.motion;
+            let SweepMotion::Screw { axis, pitch, law, .. } = &mut d.motion;
             f(axis, pitch, law);
         })
     };
@@ -994,15 +650,7 @@ fn sweep_definitions_are_checked_for_structure_in_the_pins_order() {
         "a sweep without a law"
     );
     let cases: Vec<(Edit, C)> = vec![
-        (
-            Box::new(|d| {
-                d.profile = Curve::Line {
-                    start: [0.0; 3],
-                    end: [1.0, 0.0, 0.0],
-                }
-            }),
-            C::Sweep(W::Profile),
-        ),
+        (Box::new(|d| d.profile = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] }), C::Sweep(W::Profile)),
         (motion(|a, _, _| a[2] = 1.1), C::Sweep(W::Axis)),
         (motion(|_, p, _| *p = 0.0), C::Sweep(W::Pitch)),
         (
@@ -1019,14 +667,8 @@ fn sweep_definitions_are_checked_for_structure_in_the_pins_order() {
             }),
             C::Sweep(W::LawCounts),
         ),
-        (
-            motion(|_, _, l| l.as_mut().unwrap().angles = vec![1.0, 1.0]),
-            C::Sweep(W::LawAngles),
-        ),
-        (
-            motion(|_, _, l| l.as_mut().unwrap().direction = [0.0, 0.0, 1.0]),
-            C::Sweep(W::LawDirection),
-        ),
+        (motion(|_, _, l| l.as_mut().unwrap().angles = vec![1.0, 1.0]), C::Sweep(W::LawAngles)),
+        (motion(|_, _, l| l.as_mut().unwrap().direction = [0.0, 0.0, 1.0]), C::Sweep(W::LawDirection)),
         (
             Box::new(|d| {
                 d.stations = vec![0.0];
@@ -1041,16 +683,10 @@ fn sweep_definitions_are_checked_for_structure_in_the_pins_order() {
             }),
             C::Sweep(W::Stations),
         ),
-        (
-            Box::new(|d| d.half_angles.push(0.1)),
-            C::Sweep(W::HalfAngleCount),
-        ),
+        (Box::new(|d| d.half_angles.push(0.1)), C::Sweep(W::HalfAngleCount)),
         (Box::new(|d| d.stations[2] = 0.5), C::Sweep(W::StationOrder)),
         (Box::new(|d| d.half_angles[0] = 0.0), C::Sweep(W::HalfAngle)),
-        (
-            Box::new(|d| d.half_angles[1] = MAX_HALF_ANGLE * 1.01),
-            C::Sweep(W::HalfAngle),
-        ),
+        (Box::new(|d| d.half_angles[1] = MAX_HALF_ANGLE * 1.01), C::Sweep(W::HalfAngle)),
         (Box::new(|d| d.bound = -1e-9), C::Sweep(W::Bound)),
         (Box::new(|d| d.bound = 1e3 * 1.01), C::Sweep(W::Bound)),
         (Box::new(|d| d.map.b[1] = 0.0), C::Sweep(W::MapScale)),
@@ -1069,49 +705,24 @@ fn a_blend_offset_is_checked_with_its_blend_and_numbers() {
     use BlendWhy as W;
     type Case = (fn(&mut BlendOffsetRecord), Option<(&'static str, W)>);
     let with = |f: fn(&mut BlendOffsetRecord)| {
-        let mut o = BlendOffsetRecord {
-            blend: ProceduralBlendRecord {
-                definition: procedural(None),
-                net: net(),
-            },
-            distance: 0.5,
-            net_bound: 1e-6,
-        };
+        let mut o = BlendOffsetRecord { blend: ProceduralBlendRecord { definition: procedural(None), net: net() }, distance: 0.5, net_bound: 1e-6 };
         f(&mut o);
         blend_why(BlendDefinition::BlendOffset(Box::new(o)))
     };
     let cases: [Case; 8] = [
         (|_| {}, None),
-        (
-            |o| o.distance = f64::NAN,
-            Some(("blend_offset.distance", W::DefinitionNumbers)),
-        ),
-        (
-            |o| o.distance = 0.0,
-            Some(("blend_offset.distance", W::OffsetDistance)),
-        ),
+        (|o| o.distance = f64::NAN, Some(("blend_offset.distance", W::DefinitionNumbers))),
+        (|o| o.distance = 0.0, Some(("blend_offset.distance", W::OffsetDistance))),
         (|o| o.distance = -0.5, None),
-        (
-            |o| o.net_bound = f64::INFINITY,
-            Some(("blend_offset.net_bound", W::DefinitionNumbers)),
-        ),
-        (
-            |o| o.net_bound = -1e-9,
-            Some(("blend_offset.net_bound", W::OffsetBound)),
-        ),
-        (
-            |o| o.blend.net.v_knots.push(1.0),
-            Some(("net", W::SurfaceKnotCount)),
-        ),
+        (|o| o.net_bound = f64::INFINITY, Some(("blend_offset.net_bound", W::DefinitionNumbers))),
+        (|o| o.net_bound = -1e-9, Some(("blend_offset.net_bound", W::OffsetBound))),
+        (|o| o.blend.net.v_knots.push(1.0), Some(("net", W::SurfaceKnotCount))),
         // The offset blend counts as the outer level: two more nest, a third is too deep.
         (
             |o| {
                 let mut inner = None;
                 for _ in 0..3 {
-                    inner = Some(ProceduralBlendRecord {
-                        definition: procedural(inner.take()),
-                        net: net(),
-                    });
+                    inner = Some(ProceduralBlendRecord { definition: procedural(inner.take()), net: net() });
                 }
                 o.blend.definition = procedural(inner);
             },
@@ -1137,12 +748,6 @@ fn a_plane_support_needs_finite_numbers_and_scales() {
         })
     };
     assert_eq!(blend_why(plane_with(|_| {})), None);
-    assert_eq!(
-        blend_why(plane_with(|p| p.uv_scale[1] = 0.0)),
-        Some(("definition.supports", W::PlaneSupport))
-    );
-    assert_eq!(
-        blend_why(plane_with(|p| p.x_axis[0] = f64::NAN)),
-        Some(("definition.supports", W::PlaneSupport))
-    );
+    assert_eq!(blend_why(plane_with(|p| p.uv_scale[1] = 0.0)), Some(("definition.supports", W::PlaneSupport)));
+    assert_eq!(blend_why(plane_with(|p| p.x_axis[0] = f64::NAN)), Some(("definition.supports", W::PlaneSupport)));
 }

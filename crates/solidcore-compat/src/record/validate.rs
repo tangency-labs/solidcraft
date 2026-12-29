@@ -104,11 +104,7 @@ impl fmt::Display for Site {
             Self::Shell(i) => write!(f, "shell {i}"),
             Self::Face(i) => write!(f, "face {i}"),
             Self::Loop { face, r#loop: lp } => write!(f, "loop {lp} of face {face}"),
-            Self::Use {
-                face,
-                r#loop: lp,
-                position,
-            } => write!(f, "use {position} of loop {lp} of face {face}"),
+            Self::Use { face, r#loop: lp, position } => write!(f, "use {position} of loop {lp} of face {face}"),
             Self::Edge(i) => write!(f, "edge {i}"),
             Self::Vertex(i) => write!(f, "vertex {i}"),
         }
@@ -170,12 +166,7 @@ impl StructureError {
 
 impl fmt::Display for StructureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "body record not well formed at {}: {}",
-            self.site.name(),
-            self.cause
-        )
+        write!(f, "body record not well formed at {}: {}", self.site.name(), self.cause)
     }
 }
 
@@ -369,13 +360,9 @@ impl fmt::Display for StructureCause {
             Self::Tolerance => f.write_str("a tolerance is finite, above 0 and at most 1000 mm"),
             Self::Coordinate => f.write_str("a coordinate is finite and at most 1e12 in size"),
             Self::Radius => f.write_str("a radius is finite and within 1e-12 to 1e12"),
-            Self::ConeDimensions => {
-                f.write_str("a cone has a radius of 0 or more and a half angle under a right angle")
-            }
+            Self::ConeDimensions => f.write_str("a cone has a radius of 0 or more and a half angle under a right angle"),
             Self::TubeStart => f.write_str("a torus's tube start is finite and within a turn"),
-            Self::RingTorus => {
-                f.write_str("a torus with no form has its major radius past its minor")
-            }
+            Self::RingTorus => f.write_str("a torus with no form has its major radius past its minor"),
             Self::CollapsedLine => f.write_str("a line's two points differ"),
             Self::ShortPolyline => f.write_str("a polyline has two points or more"),
             Self::CollapsedSegment => f.write_str("a polyline segment has length"),
@@ -386,25 +373,17 @@ impl fmt::Display for StructureCause {
             Self::Weight => f.write_str("a rational weight is at least 1e-12"),
             Self::RaggedNet => f.write_str("every row of a net has the same length"),
             Self::Depth => write!(f, "geometry nests past {MAX_DEPTH} levels"),
-            Self::IntersectionTolerance => {
-                f.write_str("an intersection curve's tolerance is finite, 0 to 1000")
-            }
-            Self::IntersectionLeader => {
-                f.write_str("an intersection curve's leader is a polyline or a spline")
-            }
+            Self::IntersectionTolerance => f.write_str("an intersection curve's tolerance is finite, 0 to 1000"),
+            Self::IntersectionLeader => f.write_str("an intersection curve's leader is a polyline or a spline"),
             Self::FormNotNurbs => f.write_str("a form is a spline"),
             Self::FormOnWrongKind => f.write_str("this kind has no form"),
-            Self::LabelWithoutForm => {
-                f.write_str("this kind is a label for its form, which is absent")
-            }
+            Self::LabelWithoutForm => f.write_str("this kind is a label for its form, which is absent"),
             Self::EmptyInterval => f.write_str("an interval has its minimum below its maximum"),
             Self::PastATurn => f.write_str("a periodic interval is at most a turn"),
             Self::OutsideDomain => f.write_str("an interval lies within its natural domain"),
             Self::Budget => f.write_str("the record holds more items than the budget"),
             Self::ShellCount => f.write_str("a body has one to 1024 shells"),
-            Self::RegionCount => {
-                f.write_str("a body has regions, at most two per shell and the infinite one")
-            }
+            Self::RegionCount => f.write_str("a body has regions, at most two per shell and the infinite one"),
             Self::Reference => f.write_str("an index is past its table"),
             Self::InfiniteVoid => f.write_str("the infinite region is not a void"),
             Self::ShellListedTwice => f.write_str("a region lists a shell once"),
@@ -413,20 +392,14 @@ impl fmt::Display for StructureCause {
             Self::EmptyShell => f.write_str("a shell is not empty"),
             Self::WireEdgeUsed => f.write_str("a wire edge is used by no face"),
             Self::FaceUses => f.write_str("a face is used by one or two oriented faces"),
-            Self::FaceSides => {
-                f.write_str("a face's two uses are in two shells, facing opposite ways")
-            }
+            Self::FaceSides => f.write_str("a face's two uses are in two shells, facing opposite ways"),
             Self::OuterLoopNotEdges => f.write_str("a face's first loop is an edge loop"),
             Self::EmptyLoop => f.write_str("a loop has edges"),
             Self::DisconnectedLoop => f.write_str("a loop's edges run end to end"),
             Self::OpenLoop => f.write_str("a loop returns to its start"),
             Self::PcurveInterval => f.write_str("a pcurve runs over its edge's interval"),
-            Self::ShellRegions { closed: true } => {
-                f.write_str("a closed shell bounds two regions and encloses one")
-            }
-            Self::ShellRegions { closed: false } => {
-                f.write_str("an open, wire or vertex shell lies in one region")
-            }
+            Self::ShellRegions { closed: true } => f.write_str("a closed shell bounds two regions and encloses one"),
+            Self::ShellRegions { closed: false } => f.write_str("an open, wire or vertex shell lies in one region"),
             Self::Order(t) => write!(f, "{} are in first-appearance order", t.name()),
             Self::UseList => f.write_str("an edge lists exactly its uses"),
             Self::PrimaryUse => f.write_str("an edge's first listed use is its first met"),

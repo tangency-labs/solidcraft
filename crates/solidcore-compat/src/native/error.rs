@@ -131,11 +131,9 @@ impl DecodeCause {
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
-            Self::TooLarge { .. }
-            | Self::TooDeep { .. }
-            | Self::TooManyItems { .. }
-            | Self::TextTooLong { .. }
-            | Self::TooManyValues { .. } => ErrorKind::Exhausted,
+            Self::TooLarge { .. } | Self::TooDeep { .. } | Self::TooManyItems { .. } | Self::TextTooLong { .. } | Self::TooManyValues { .. } => {
+                ErrorKind::Exhausted
+            }
             Self::Version { .. } => ErrorKind::Unsupported,
             Self::NotNative
             | Self::Truncated
@@ -181,14 +179,8 @@ impl fmt::Display for DecodeCause {
                 write!(f, "the file has {bytes} bytes, past the cap of {limit}")
             }
             Self::NotNative => f.write_str("not a body file (no SCBREP magic)"),
-            Self::Version { found } => write!(
-                f,
-                "body file version `{}`, not 05",
-                String::from_utf8_lossy(found)
-            ),
-            Self::Truncated => {
-                f.write_str("the file ends inside a field, or a count claims more than it holds")
-            }
+            Self::Version { found } => write!(f, "body file version `{}`, not 05", String::from_utf8_lossy(found)),
+            Self::Truncated => f.write_str("the file ends inside a field, or a count claims more than it holds"),
             Self::Trailing => f.write_str("bytes follow the value"),
             Self::UnknownTag { found } => write!(f, "unknown tag {found}"),
             Self::NonFinite => f.write_str("a float is a NaN or an infinity"),
@@ -199,10 +191,7 @@ impl fmt::Display for DecodeCause {
             Self::KeyOrder => f.write_str("an object's keys are not in ascending order"),
             Self::TooDeep { limit } => write!(f, "values nest past depth {limit}"),
             Self::TooManyItems { count, limit } => {
-                write!(
-                    f,
-                    "a collection claims {count} entries, past the cap of {limit}"
-                )
+                write!(f, "a collection claims {count} entries, past the cap of {limit}")
             }
             Self::TextTooLong { len, limit } => {
                 write!(f, "a text claims {len} bytes, past the cap of {limit}")

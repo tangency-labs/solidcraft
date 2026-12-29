@@ -46,9 +46,7 @@ impl fmt::Display for SweepWhy {
             Self::Stations => "a sweep has two to 12001 stations",
             Self::HalfAngleCount => "a sweep has one half angle per span",
             Self::StationOrder => "a sweep's stations ascend strictly",
-            Self::HalfAngle => {
-                "a sweep's spans turn more than nothing and at most an eighth of a turn"
-            }
+            Self::HalfAngle => "a sweep's spans turn more than nothing and at most an eighth of a turn",
             Self::Bound => "a sweep's bound is finite, 0 to 1000 mm",
             Self::MapScale => "a sweep's map has non-zero scales",
         })

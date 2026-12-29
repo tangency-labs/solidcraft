@@ -10,24 +10,15 @@ mod common;
 use common::fixtures::*;
 use proptest::prelude::*;
 use scx_brep::Document;
+use scx_num::budget::{Budget, Stop};
 use solidcraft_solidcore_compat::build::build;
 use solidcraft_solidcore_compat::record::{Brep, Curve, Loop, Shell, Surface};
-use scx_num::budget::{Budget, Stop};
 
 const ISSUE_17016: &[u8] = include_bytes!("data/issue_17016_six_section_loft_boss.brep");
 
 fn bodies() -> Vec<Brep> {
-    let real = solidcraft_solidcore_compat::read(ISSUE_17016, &solidcraft_solidcore_compat::Limits::FORMAT)
-        .unwrap()
-        .solid;
-    vec![
-        tetra(),
-        hollow(),
-        sheet(),
-        sheet_with_lower_forms(),
-        cylinder(2.0, 3.0),
-        real,
-    ]
+    let real = solidcraft_solidcore_compat::read(ISSUE_17016, &solidcraft_solidcore_compat::Limits::FORMAT).unwrap().solid;
+    vec![tetra(), hollow(), sheet(), sheet_with_lower_forms(), cylinder(2.0, 3.0), real]
 }
 
 fn number(pick: u8) -> f64 {

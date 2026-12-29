@@ -26,10 +26,7 @@ pub(super) const fn shape(v: &Value) -> Shape {
 }
 
 fn wrong<T>(expected: Want, v: &Value) -> R<T> {
-    err(RecordCause::WrongType {
-        expected,
-        found: shape(v),
-    })
+    err(RecordCause::WrongType { expected, found: shape(v) })
 }
 
 pub(super) fn object(v: &Value) -> R<&Object> {
@@ -80,37 +77,21 @@ pub(super) fn float32(v: &Value) -> R<f32> {
     let x = float(v)?;
     #[allow(clippy::cast_possible_truncation)]
     let y = x as f32;
-    if f64::from(y).to_bits() == x.to_bits() {
-        Ok(y)
-    } else {
-        err(RecordCause::OutOfRange { what: "f32" })
-    }
+    if f64::from(y).to_bits() == x.to_bits() { Ok(y) } else { err(RecordCause::OutOfRange { what: "f32" }) }
 }
 
 /// Every item through `f`, each failure under its position.
 pub(super) fn list<T>(v: &Value, mut f: impl FnMut(&Value) -> R<T>) -> R<Vec<T>> {
-    array(v)?
-        .iter()
-        .enumerate()
-        .map(|(i, x)| f(x).map_err(|e| e.within(Step::Item(i))))
-        .collect()
+    array(v)?.iter().enumerate().map(|(i, x)| f(x).map_err(|e| e.within(Step::Item(i)))).collect()
 }
 
 /// An array of exactly `N` items through `f`.
 pub(super) fn fixed<T, const N: usize>(v: &Value, f: impl FnMut(&Value) -> R<T>) -> R<[T; N]> {
     let n = array(v)?.len();
     if n != N {
-        return err(RecordCause::Length {
-            expected: N,
-            found: n,
-        });
+        return err(RecordCause::Length { expected: N, found: n });
     }
-    list(v, f)?.try_into().or_else(|_| {
-        err(RecordCause::Length {
-            expected: N,
-            found: n,
-        })
-    })
+    list(v, f)?.try_into().or_else(|_| err(RecordCause::Length { expected: N, found: n }))
 }
 
 /// `N` floats.
@@ -148,9 +129,7 @@ impl<'a> Fields<'a> {
     /// `obj`, whose keys must all be in `known`.
     pub(super) fn of(obj: &'a Object, known: &[&'static str]) -> R<Self> {
         if let Some(k) = obj.keys().find(|k| !known.contains(k)) {
-            return err(RecordCause::Unknown {
-                field: k.to_owned(),
-            });
+            return err(RecordCause::Unknown { field: k.to_owned() });
         }
         Ok(Self { obj })
     }
@@ -165,11 +144,7 @@ impl<'a> Fields<'a> {
 
     /// The optional field `name` through `read`: absent and null are both `None`, as the
     /// schema's `Option` fields are written (null) or skipped (absent).
-    pub(super) fn opt<T>(
-        &self,
-        name: &'static str,
-        read: impl FnOnce(&Value) -> R<T>,
-    ) -> R<Option<T>> {
+    pub(super) fn opt<T>(&self, name: &'static str, read: impl FnOnce(&Value) -> R<T>) -> R<Option<T>> {
         match self.obj.get(name) {
             None | Some(Value::Null) => Ok(None),
             Some(v) => at(Step::Field(name), read(v)).map(Some),
@@ -189,10 +164,7 @@ pub(super) fn tagged(v: &Value) -> R<(&str, &Object)> {
 
 /// The error for a tag the schema does not name, at the `kind` field.
 pub(super) fn unknown_kind<T>(found: &str) -> R<T> {
-    Err(RecordError::new(RecordCause::UnknownVariant {
-        found: found.to_owned(),
-    })
-    .within(Step::Field("kind")))
+    Err(RecordError::new(RecordCause::UnknownVariant { found: found.to_owned() }).within(Step::Field("kind")))
 }
 
 /// A variant spelled the way serde spells an externally tagged enum: bare text for a variant
@@ -217,18 +189,10 @@ pub(super) fn external(v: &Value) -> R<External<'_>> {
 }
 
 pub(super) fn unknown_variant<T>(found: &str) -> R<T> {
-    err(RecordCause::UnknownVariant {
-        found: found.to_owned(),
-    })
+    err(RecordCause::UnknownVariant { found: found.to_owned() })
 }
 
 /// The nesting cap's check.
 pub(super) fn nest(depth: usize) -> R<()> {
-    if depth > super::MAX_NEST {
-        err(RecordCause::TooDeep {
-            limit: super::MAX_NEST,
-        })
-    } else {
-        Ok(())
-    }
+    if depth > super::MAX_NEST { err(RecordCause::TooDeep { limit: super::MAX_NEST }) } else { Ok(()) }
 }

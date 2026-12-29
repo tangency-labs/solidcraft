@@ -4,27 +4,20 @@
 //! exactly and healed by one measured raise; a face turned against its neighbours (with its own
 //! copies of their edges) is refused exactly and stitched and oriented by a heal.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::expect_used
-)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic, clippy::expect_used)]
 
 mod common;
 
 use common::fixtures::*;
 use scx_brep::op::{Cx, NoTrace, Proofs, Scratch, Settings, WarningKind};
-use scx_brep::{
-    Brep, Document, Entity, FinishCause, GeometryCause, OrientationCause, PcurveWriteError,
-};
-use solidcraft_solidcore_compat::build::BuildCause;
-use solidcraft_solidcore_compat::record::{self, Loop, Region, Site, StructureCause};
-use solidcraft_solidcore_compat::{OpenCause, OpenError, Opened, Trust, open};
+use scx_brep::{Brep, Document, Entity, FinishCause, GeometryCause, OrientationCause, PcurveWriteError};
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::cert::{Basis, Owed};
 use scx_num::error::ErrorKind;
 use scx_num::vector3d::Point3;
+use solidcraft_solidcore_compat::build::BuildCause;
+use solidcraft_solidcore_compat::record::{self, Loop, Region, Site, StructureCause};
+use solidcraft_solidcore_compat::{OpenCause, OpenError, Opened, Trust, open};
 
 fn run<R>(f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
     let (doc, settings, stop) = (Document::default(), Settings::new(), Stop::new());
@@ -71,19 +64,11 @@ fn an_exact_record_opens_with_nothing_healed_at_either_trust() {
             assert_eq!(o.index.face_of(f), Some(k as u32));
         }
         for (k, &v) in o.index.vertices.iter().enumerate() {
-            assert_eq!(
-                o.index.site_of(Entity::Vertex(v)),
-                Some(Site::Vertex(k as u32))
-            );
+            assert_eq!(o.index.site_of(Entity::Vertex(v)), Some(Site::Vertex(k as u32)));
         }
     }
     let o = opened(&hollow(), Trust::Exact).unwrap();
-    near(
-        measures(&o.body).0,
-        (1.0 - 1e-3) / 6.0,
-        1e-12,
-        "hollow volume",
-    );
+    near(measures(&o.body).0, (1.0 - 1e-3) / 6.0, 1e-12, "hollow volume");
 }
 
 #[test]
@@ -99,37 +84,16 @@ fn a_tolerance_past_the_zone_is_a_stated_accuracy_of_half_of_it() {
     assert_eq!(acc.basis, Basis::Stated);
     near(acc.acc.length().mm(), 5e-4, 0.0, "vertex accuracy");
     let e = o.body.edge(o.index.edges[0]).unwrap();
-    near(
-        e.accuracy().unwrap().acc.length().mm(),
-        2e-4,
-        0.0,
-        "edge accuracy",
-    );
-    assert!(
-        o.body
-            .vertex(o.index.vertices[2])
-            .unwrap()
-            .accuracy()
-            .is_none()
-    );
-    assert!(
-        o.body
-            .vertex(o.index.vertices[0])
-            .unwrap()
-            .accuracy()
-            .is_none()
-    );
+    near(e.accuracy().unwrap().acc.length().mm(), 2e-4, 0.0, "edge accuracy");
+    assert!(o.body.vertex(o.index.vertices[2]).unwrap().accuracy().is_none());
+    assert!(o.body.vertex(o.index.vertices[0]).unwrap().accuracy().is_none());
     assert!(o.report.raised.is_empty());
 }
 
 /// The tetrahedron with vertex 3 (the apex) moved `by` along z, its edges left where they were.
 fn apex_off(by: f64) -> record::Brep {
     let mut r = tetra();
-    let apex = r
-        .vertices
-        .iter()
-        .position(|v| v.point == [0., 0., 1.])
-        .unwrap();
+    let apex = r.vertices.iter().position(|v| v.point == [0., 0., 1.]).unwrap();
     r.vertices[apex].point[2] += by;
     r
 }
@@ -139,36 +103,19 @@ fn a_vertex_off_its_edges_is_refused_exactly_and_raised_once_by_a_heal() {
     let r = apex_off(3e-4);
     let e = opened(&r, Trust::Exact).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
-    assert!(
-        matches!(
-            e.cause,
-            OpenCause::Finish(FinishCause::Geometry(
-                GeometryCause::EdgeEndOffVertex { .. }
-            ))
-        ),
-        "{e:?}"
-    );
+    assert!(matches!(e.cause, OpenCause::Finish(FinishCause::Geometry(GeometryCause::EdgeEndOffVertex { .. }))), "{e:?}");
     assert!(matches!(e.site, Some(Site::Edge(_))), "{e:?}");
 
     let o = opened(&r, Trust::Heal).unwrap();
     assert_eq!(o.report.raised.len(), 1, "{:?}", o.report.raised);
     let raise = o.report.raised[0];
-    let Entity::Vertex(v) = raise.entity else {
-        panic!("{raise:?}")
-    };
+    let Entity::Vertex(v) = raise.entity else { panic!("{raise:?}") };
     let apex = o.index.vertex_of(v).unwrap();
     assert_eq!(r.vertices[apex as usize].point[2], 1.0 + 3e-4);
     near(raise.after.length().mm(), 3e-4, 1e-12, "raised to the gap");
     let rec = o.body.vertex(v).unwrap().accuracy().unwrap();
     assert_eq!(rec.basis, Basis::Measured);
-    assert_eq!(
-        o.report
-            .warnings
-            .iter()
-            .map(|w| (w.entity, w.kind))
-            .collect::<Vec<_>>(),
-        vec![(raise.entity, WarningKind::AccuracyRaised)]
-    );
+    assert_eq!(o.report.warnings.iter().map(|w| (w.entity, w.kind)).collect::<Vec<_>>(), vec![(raise.entity, WarningKind::AccuracyRaised)]);
     assert!(o.changes.is_empty() && o.stitched.is_none());
     near(measures(&o.body).0, 1.0 / 6.0, 1e-9, "volume");
 }
@@ -178,28 +125,10 @@ fn a_face_turned_against_its_neighbours_is_stitched_and_oriented_by_a_heal() {
     // The last face wound the other way: its normal points into the material and it has its
     // own copies of the edges its neighbours run the same way.
     let faces: [&[usize]; 4] = [&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[2, 3, 0]];
-    let r = faceted(
-        &TETRA,
-        &[&faces],
-        vec![
-            infinite(vec![0]),
-            Region {
-                shells: vec![0],
-                void: false,
-            },
-        ],
-    );
+    let r = faceted(&TETRA, &[&faces], vec![infinite(vec![0]), Region { shells: vec![0], void: false }]);
     // Its three edges used once each leave the shell open, though the record encloses a solid.
     let e = opened(&r, Trust::Exact).unwrap_err();
-    assert!(
-        matches!(
-            e.cause,
-            OpenCause::Build(BuildCause::Structure(StructureCause::ShellRegions {
-                closed: false
-            }))
-        ),
-        "{e:?}"
-    );
+    assert!(matches!(e.cause, OpenCause::Build(BuildCause::Structure(StructureCause::ShellRegions { closed: false }))), "{e:?}");
     let o = opened(&r, Trust::Heal).unwrap();
     let s = o.stitched.as_ref().unwrap();
     assert!(!s.joined.is_empty(), "{s:?}");
@@ -239,18 +168,11 @@ fn cone() -> record::Brep {
     let mut b = cylinder(1.0, 1.0);
     b.vertices[1].point = [0., 0., 1.];
     // Edge 0 is the bottom circle, 1 the seam, 2 the top circle.
-    b.edges[1].curve = record::Curve::Line {
-        start: [1., 0., 0.],
-        end: [0., 0., 1.],
-    };
+    b.edges[1].curve = record::Curve::Line { start: [1., 0., 0.], end: [0., 0., 1.] };
     b.edges.truncate(2);
     b.faces.truncate(2);
     let wall = &mut b.faces[0];
-    wall.surface = record::Surface::Cone {
-        frame: frame([0., 0., 0.]),
-        radius_at_origin: 1.0,
-        half_angle: -std::f64::consts::FRAC_PI_4,
-    };
+    wall.surface = record::Surface::Cone { frame: frame([0., 0., 0.]), radius_at_origin: 1.0, half_angle: -std::f64::consts::FRAC_PI_4 };
     if let Some(record::Surface::RationalSpline { homogeneous, .. }) = &mut wall.nurbs {
         for row in homogeneous.iter_mut() {
             let w = row[1][3];
@@ -299,30 +221,18 @@ fn bowed_trim(by: f64) -> record::Brep {
     r.faces[0].surface = record::Surface::Spline {
         u_knots: vec![0., 0., 0., 1., 1., 1.],
         v_knots: vec![0., 0., 1., 1.],
-        points: vec![
-            vec![[0., 0., 0.], [0., 1., 0.]],
-            vec![[0.5, 0., 0.5], [0.5, 1., 0.5]],
-            vec![[1., 0., 0.], [1., 1., 0.]],
-        ],
+        points: vec![vec![[0., 0., 0.], [0., 1., 0.]], vec![[0.5, 0., 0.5], [0.5, 1., 0.5]], vec![[1., 0., 0.], [1., 1., 0.]]],
     };
     r.faces[0].domain = [[0., 1.], [0., 1.]];
     for (e, y, x0, x1) in [(0, 0., 0., 1.), (2, 1., 1., 0.)] {
-        r.edges[e].curve = record::Curve::Spline {
-            knots: vec![0., 0., 0., 1., 1., 1.],
-            points: vec![[x0, y, 0.], [0.5, y, 0.5], [x1, y, 0.]],
-        };
+        r.edges[e].curve = record::Curve::Spline { knots: vec![0., 0., 0., 1., 1., 1.], points: vec![[x0, y, 0.], [0.5, y, 0.5], [x1, y, 0.]] };
     }
-    let Loop::Edges { edges } = &mut r.faces[0].loops[0] else {
-        panic!("the square's loop is a chain")
-    };
+    let Loop::Edges { edges } = &mut r.faces[0].loops[0] else { panic!("the square's loop is a chain") };
     for (k, u) in edges.iter_mut().enumerate() {
         let [a, b] = [k, (k + 1) % 4].map(|i| [SQUARE[i][0], SQUARE[i][1]]);
         u.pcurve = segment2(a, b, 0., 1.);
     }
-    edges[0].pcurve = record::Curve2::Spline {
-        knots: vec![0., 0., 0., 1., 1., 1.],
-        points: vec![[0., 0.], [0.5, 2. * by], [1., 0.]],
-    };
+    edges[0].pcurve = record::Curve2::Spline { knots: vec![0., 0., 0., 1., 1., 1.], points: vec![[0., 0.], [0.5, 2. * by], [1., 0.]] };
     r
 }
 
@@ -334,21 +244,13 @@ fn a_trim_past_its_edges_reach_is_refused_exactly_and_raised_once_by_a_heal() {
     let by = 1e-4;
     let r = bowed_trim(by);
     let e = opened(&r, Trust::Exact).unwrap_err();
-    assert!(
-        matches!(
-            e.cause,
-            OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))
-        ),
-        "{e:?}"
-    );
+    assert!(matches!(e.cause, OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))), "{e:?}");
     assert_eq!(e.site, Some(Site::Face(0)), "{e:?}");
 
     let o = opened(&r, Trust::Heal).unwrap();
     assert_eq!(o.report.raised.len(), 1, "{:?}", o.report.raised);
     let raise = o.report.raised[0];
-    let Entity::Face(f) = raise.entity else {
-        panic!("{raise:?}")
-    };
+    let Entity::Face(f) = raise.entity else { panic!("{raise:?}") };
     assert_eq!(o.index.face_of(f), Some(0));
     // The bow's middle is `by` off the line; the bound is the certified bracket's upper end.
     let after = raise.after.length().mm();
@@ -365,14 +267,7 @@ fn a_trim_past_its_edges_reach_is_refused_exactly_and_raised_once_by_a_heal() {
         .map(|b| b.acc)
         .collect();
     assert_eq!(bounds, vec![raise.after], "the bowed use alone, measured");
-    assert_eq!(
-        o.report
-            .warnings
-            .iter()
-            .map(|w| (w.entity, w.kind))
-            .collect::<Vec<_>>(),
-        vec![(raise.entity, WarningKind::AccuracyRaised)]
-    );
+    assert_eq!(o.report.warnings.iter().map(|w| (w.entity, w.kind)).collect::<Vec<_>>(), vec![(raise.entity, WarningKind::AccuracyRaised)]);
     assert!(o.changes.is_empty() && o.stitched.is_none());
     // The arch's area, `(sqrt 2 + asinh 1) / 2`: the face is measured up to its stored edges, not
     // to the bowed trim beside one of them (row PF7143).
@@ -415,36 +310,17 @@ fn a_trim_within_its_edges_reach_plus_the_faces_tolerance_opens_as_written() {
         .filter(|b| matches!(b.basis, Basis::Certified(_)))
         .map(|b| b.acc.length().mm())
         .collect();
-    assert!(
-        bounds.iter().any(|&g| g >= by && g <= 0.5 * t + 0.5 * t),
-        "{bounds:?}"
-    );
+    assert!(bounds.iter().any(|&g| g >= by && g <= 0.5 * t + 0.5 * t), "{bounds:?}");
 
     let e = opened(&bowed_trim_within(2e-4, t), Trust::Exact).unwrap_err();
-    assert!(
-        matches!(
-            e.cause,
-            OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))
-        ),
-        "{e:?}"
-    );
+    assert!(matches!(e.cause, OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))), "{e:?}");
     assert_eq!(e.site, Some(Site::Face(0)), "{e:?}");
-    assert!(
-        e.to_string()
-            .starts_with("body record did not open at face 0: "),
-        "{e}"
-    );
+    assert!(e.to_string().starts_with("body record did not open at face 0: "), "{e}");
 
     let mut tight = bowed_trim_within(by, t);
     tight.edges[1].tolerance = 2.0000000001e-5;
     let e = opened(&tight, Trust::Exact).unwrap_err();
-    assert!(
-        matches!(
-            e.cause,
-            OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))
-        ),
-        "{e:?}"
-    );
+    assert!(matches!(e.cause, OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))), "{e:?}");
 }
 
 /// [`opened`] under `proofs` (the caller's `cx.settings.proofs`).
@@ -462,16 +338,7 @@ fn use_bounds(o: &Opened, deferred: bool) -> Vec<f64> {
         .faces()
         .flat_map(|f| f.record().loops.iter().flat_map(|l| &l.uses))
         .filter_map(|u| u.bound.as_ref())
-        .filter(|b| {
-            if deferred {
-                b.basis
-                    == (Basis::Deferred {
-                        owed: Owed::PcurveEdgeGap,
-                    })
-            } else {
-                matches!(b.basis, Basis::Certified(_))
-            }
-        })
+        .filter(|b| if deferred { b.basis == (Basis::Deferred { owed: Owed::PcurveEdgeGap }) } else { matches!(b.basis, Basis::Certified(_)) })
         .map(|b| b.acc.length().mm())
         .collect()
 }
@@ -491,22 +358,14 @@ fn an_exact_open_under_defer_states_a_kept_trims_gap_and_a_heal_proves_it() {
     let proved = opened_under(&r, Trust::Exact, Proofs::Prove).unwrap();
     assert!(use_bounds(&proved, true).is_empty());
     let certified = use_bounds(&proved, false);
-    assert!(
-        certified
-            .iter()
-            .any(|&g| g >= by && g <= by * (1.0 + 1.0 / 64.0)),
-        "{certified:?}"
-    );
+    assert!(certified.iter().any(|&g| g >= by && g <= by * (1.0 + 1.0 / 64.0)), "{certified:?}");
 
     let fast = opened_under(&r, Trust::Exact, Proofs::Defer).unwrap();
     // seen at 16 points a span, the nearest 1/32 of the span from the bow's middle; the
     // straight trim on its edge states the 0 it saw (a sample proves no exactness)
     let mut stated = use_bounds(&fast, true);
     stated.sort_by(f64::total_cmp);
-    assert!(
-        matches!(stated[..], [0.0, s] if s >= by && s <= 2.0 * by && s <= t),
-        "{stated:?}"
-    );
+    assert!(matches!(stated[..], [0.0, s] if s >= by && s <= 2.0 * by && s <= t), "{stated:?}");
     assert!(use_bounds(&fast, false).iter().all(|&g| g < by), "{fast:?}");
     assert!(fast.report.raised.is_empty(), "{:?}", fast.report.raised);
     // the same body, only its bound stated
@@ -520,21 +379,10 @@ fn an_exact_open_under_defer_states_a_kept_trims_gap_and_a_heal_proves_it() {
     // 1e-4 off: `2 s` past the tube (1.6e-4), so searched, and taken with its certified gap
     let near = opened_under(&bowed_trim_within(1e-4, t), Trust::Exact, Proofs::Defer).unwrap();
     assert!(use_bounds(&near, true).iter().all(|&g| g == 0.0));
-    assert!(
-        use_bounds(&near, false)
-            .iter()
-            .any(|&g| g >= 1e-4 && g <= t),
-        "{near:?}"
-    );
+    assert!(use_bounds(&near, false).iter().any(|&g| g >= 1e-4 && g <= t), "{near:?}");
     for (off, proofs) in [(2e-4, Proofs::Prove), (2e-4, Proofs::Defer)] {
         let e = opened_under(&bowed_trim_within(off, t), Trust::Exact, proofs).unwrap_err();
-        assert!(
-            matches!(
-                e.cause,
-                OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))
-            ),
-            "{proofs:?}: {e:?}"
-        );
+        assert!(matches!(e.cause, OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))), "{proofs:?}: {e:?}");
     }
 }
 
@@ -550,18 +398,10 @@ fn an_exact_open_under_defer_states_a_kept_trims_gap_and_a_heal_proves_it() {
 fn a_heal_restates_a_kept_edges_accuracy_from_its_curves_gap_and_the_check_reads_it() {
     let (lift, t) = (2e-4, 1.6e-4);
     let mut r = bowed_trim_within(0.0, t);
-    r.edges[0].curve = record::Curve::Spline {
-        knots: vec![0., 0., 0., 1., 1., 1.],
-        points: vec![[0., 0., 0.], [0.5, 0., 0.5 + 2. * lift], [1., 0., 0.]],
-    };
+    r.edges[0].curve =
+        record::Curve::Spline { knots: vec![0., 0., 0., 1., 1., 1.], points: vec![[0., 0., 0.], [0.5, 0., 0.5 + 2. * lift], [1., 0., 0.]] };
     let e = opened(&r, Trust::Exact).unwrap_err();
-    assert!(
-        matches!(
-            e.cause,
-            OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))
-        ),
-        "{e:?}"
-    );
+    assert!(matches!(e.cause, OpenCause::Build(BuildCause::Pcurve(PcurveWriteError::PastReach { .. }))), "{e:?}");
 
     let o = opened(&r, Trust::Heal).unwrap();
     let edge = o.index.edges[0];
@@ -572,10 +412,7 @@ fn a_heal_restates_a_kept_edges_accuracy_from_its_curves_gap_and_the_check_reads
     // The lift is the curve's distance at its middle; the pin's gain on the bracket's upper
     // end, less the zone.
     let after = acc.acc.length().mm();
-    assert!(
-        after >= lift && after <= 1.1 * lift * (1.0 + 1.0 / 64.0),
-        "{after}"
-    );
+    assert!(after >= lift && after <= 1.1 * lift * (1.0 + 1.0 / 64.0), "{after}");
     let measured: Vec<_> = o
         .body
         .faces()
@@ -591,10 +428,7 @@ fn a_heal_restates_a_kept_edges_accuracy_from_its_curves_gap_and_the_check_reads
 fn hollow_inside_out() -> record::Brep {
     let mut points = TETRA.to_vec();
     points.extend(TETRA.map(|p| p.map(|x| 0.2 + 0.1 * x)));
-    let inner: Vec<Vec<usize>> = TETRA_FACES
-        .iter()
-        .map(|c| c.iter().map(|i| i + 4).collect())
-        .collect();
+    let inner: Vec<Vec<usize>> = TETRA_FACES.iter().map(|c| c.iter().map(|i| i + 4).collect()).collect();
     let inner: Vec<&[usize]> = inner.iter().map(Vec::as_slice).collect();
     let mut r = hollow();
     let turned = faceted(&points, &[&TETRA_FACES, &inner], r.regions.clone());
@@ -612,27 +446,13 @@ fn hollow_inside_out() -> record::Brep {
 fn a_void_turned_inside_out_is_refused_exactly_and_reversed_in_place_by_a_heal() {
     let r = hollow_inside_out();
     let e = opened(&r, Trust::Exact).unwrap_err();
-    assert!(
-        matches!(
-            e.cause,
-            OpenCause::Finish(FinishCause::Orientation(OrientationCause::Inward { .. }))
-        ),
-        "{e:?}"
-    );
+    assert!(matches!(e.cause, OpenCause::Finish(FinishCause::Orientation(OrientationCause::Inward { .. }))), "{e:?}");
     let o = opened(&r, Trust::Heal).unwrap();
     assert!(o.report.raised.is_empty(), "{:?}", o.report.raised);
     assert!(o.changes.is_empty() && o.stitched.is_none());
-    let reversed: Vec<_> = o
-        .report
-        .warnings
-        .iter()
-        .map(|w| (w.entity, w.kind))
-        .collect();
+    let reversed: Vec<_> = o.report.warnings.iter().map(|w| (w.entity, w.kind)).collect();
     assert_eq!(reversed.len(), 1, "{reversed:?}");
-    assert!(
-        matches!(reversed[0], (Entity::Shell(_), WarningKind::ShellReversed)),
-        "{reversed:?}"
-    );
+    assert!(matches!(reversed[0], (Entity::Shell(_), WarningKind::ShellReversed)), "{reversed:?}");
     // The same body as the hollow written the right way out, ids and all.
     let right = opened(&hollow(), Trust::Exact).unwrap();
     assert_eq!(o.index.faces, right.index.faces);
@@ -643,31 +463,12 @@ fn a_void_turned_inside_out_is_refused_exactly_and_reversed_in_place_by_a_heal()
 fn corners(lo: [f64; 3], hi: [f64; 3]) -> [[f64; 3]; 8] {
     let [x0, y0, z0] = lo;
     let [x1, y1, z1] = hi;
-    [
-        [x0, y0, z0],
-        [x1, y0, z0],
-        [x1, y1, z0],
-        [x0, y1, z0],
-        [x0, y0, z1],
-        [x1, y0, z1],
-        [x1, y1, z1],
-        [x0, y1, z1],
-    ]
+    [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]
 }
 
 /// A box's six faces over the corners at `at..at + 8`, normals out of the material.
 fn box_cycles(at: usize) -> Vec<Vec<usize>> {
-    [
-        [0, 3, 2, 1],
-        [4, 5, 6, 7],
-        [0, 1, 5, 4],
-        [3, 7, 6, 2],
-        [0, 4, 7, 3],
-        [1, 2, 6, 5],
-    ]
-    .iter()
-    .map(|c| c.iter().map(|i| i + at).collect())
-    .collect()
+    [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [3, 7, 6, 2], [0, 4, 7, 3], [1, 2, 6, 5]].iter().map(|c| c.iter().map(|i| i + at).collect()).collect()
 }
 
 /// Boxes as one record, a shell and a solid region each, every box with vertices and edges of
@@ -675,17 +476,11 @@ fn box_cycles(at: usize) -> Vec<Vec<usize>> {
 fn boxes(each: &[([f64; 3], [f64; 3])]) -> record::Brep {
     let points: Vec<[f64; 3]> = each.iter().flat_map(|&(lo, hi)| corners(lo, hi)).collect();
     let cycles: Vec<Vec<Vec<usize>>> = (0..each.len()).map(|k| box_cycles(8 * k)).collect();
-    let shells: Vec<Vec<&[usize]>> = cycles
-        .iter()
-        .map(|s| s.iter().map(Vec::as_slice).collect())
-        .collect();
+    let shells: Vec<Vec<&[usize]>> = cycles.iter().map(|s| s.iter().map(Vec::as_slice).collect()).collect();
     let shells: Vec<&[&[usize]]> = shells.iter().map(Vec::as_slice).collect();
     let n = u32::try_from(each.len()).unwrap();
     let mut regions = vec![infinite((0..n).collect())];
-    regions.extend((0..n).map(|s| Region {
-        shells: vec![s],
-        void: false,
-    }));
+    regions.extend((0..n).map(|s| Region { shells: vec![s], void: false }));
     faceted(&points, &shells, regions)
 }
 
@@ -697,14 +492,8 @@ fn boxes(each: &[([f64; 3], [f64; 3])]) -> record::Brep {
 #[test]
 fn each_inside_out_cavity_is_turned_on_its_own() {
     let block = ([0.0; 3], [40.0, 20.0, 20.0]);
-    let cavities = [
-        ([5.0; 3], [15.0; 3]),
-        ([25.0, 6.0, 6.0], [33.0, 14.0, 14.0]),
-    ];
-    let points: Vec<[f64; 3]> = [block, cavities[0], cavities[1]]
-        .iter()
-        .flat_map(|&(lo, hi)| corners(lo, hi))
-        .collect();
+    let cavities = [([5.0; 3], [15.0; 3]), ([25.0, 6.0, 6.0], [33.0, 14.0, 14.0])];
+    let points: Vec<[f64; 3]> = [block, cavities[0], cavities[1]].iter().flat_map(|&(lo, hi)| corners(lo, hi)).collect();
     let record = |turned: [bool; 2]| {
         let mut cycles = [box_cycles(0), box_cycles(8), box_cycles(16)];
         for (cavity, inward) in cycles.iter_mut().skip(1).zip(turned) {
@@ -715,21 +504,10 @@ fn each_inside_out_cavity_is_turned_on_its_own() {
                 }
             }
         }
-        let shells: Vec<Vec<&[usize]>> = cycles
-            .iter()
-            .map(|s| s.iter().map(Vec::as_slice).collect())
-            .collect();
+        let shells: Vec<Vec<&[usize]>> = cycles.iter().map(|s| s.iter().map(Vec::as_slice).collect()).collect();
         let shells: Vec<&[&[usize]]> = shells.iter().map(Vec::as_slice).collect();
-        let region = |shells: &[u32], void| Region {
-            shells: shells.to_vec(),
-            void,
-        };
-        let regions = vec![
-            infinite(vec![0]),
-            region(&[0, 1, 2], false),
-            region(&[1], true),
-            region(&[2], true),
-        ];
+        let region = |shells: &[u32], void| Region { shells: shells.to_vec(), void };
+        let regions = vec![infinite(vec![0]), region(&[0, 1, 2], false), region(&[1], true), region(&[2], true)];
         faceted(&points, &shells, regions)
     };
     let right = opened(&record([false; 2]), Trust::Exact).unwrap();
@@ -738,12 +516,7 @@ fn each_inside_out_cavity_is_turned_on_its_own() {
         let warned: Vec<_> = o.report.warnings.iter().map(|w| w.kind).collect();
         let want = turned.iter().filter(|&&t| t).count();
         assert_eq!(warned.len(), want, "{turned:?}: {warned:?}");
-        assert!(
-            warned
-                .iter()
-                .all(|k| matches!(k, WarningKind::ShellReversed)),
-            "{turned:?}: {warned:?}"
-        );
+        assert!(warned.iter().all(|k| matches!(k, WarningKind::ShellReversed)), "{turned:?}: {warned:?}");
         assert_eq!(counts(&o.body), [18, 36, 24], "{turned:?}");
         assert_eq!(o.index.faces, right.index.faces, "{turned:?}");
         assert_eq!(findings(&o.body), Vec::<String>::new(), "{turned:?}");
@@ -757,11 +530,7 @@ fn each_inside_out_cavity_is_turned_on_its_own() {
 fn united(a: &record::Brep, b: &record::Brep) -> Brep {
     let a = opened(a, Trust::Exact).unwrap().body;
     let b = opened(b, Trust::Exact).unwrap().body;
-    run(|cx| {
-        scx_boolean::boolean(&a, &b, scx_boolean::BooleanOp::Union, cx)
-            .unwrap()
-            .body
-    })
+    run(|cx| scx_boolean::boolean(&a, &b, scx_boolean::BooleanOp::Union, cx).unwrap().body)
 }
 
 /// [faces, edges, vertices].
@@ -777,10 +546,7 @@ fn counts(b: &Brep) -> [usize; 3] {
 /// section, 10 faces, 24 edges and 16 vertices, as the pin builds it.
 #[test]
 fn a_join_filling_a_notch_beside_a_self_touch_line_with_split_ends_is_one_solid() {
-    let housing = boxes(&[
-        ([0., 0., 0.], [1., 10., 10.]),
-        ([1., 0., -1.], [11., 10., 0.]),
-    ]);
+    let housing = boxes(&[([0., 0., 0.], [1., 10., 10.]), ([1., 0., -1.], [11., 10., 0.])]);
     let at = |q: [f64; 3]| housing.vertices.iter().filter(|v| v.point == q).count();
     assert_eq!((at([1., 0., 0.]), at([1., 10., 0.])), (2, 2));
     // Opened, the copies are one edge of four fins and each end one vertex, warned.
@@ -788,13 +554,7 @@ fn a_join_filling_a_notch_beside_a_self_touch_line_with_split_ends_is_one_solid(
     assert_eq!(counts(&o.body), [12, 23, 14]);
     let line = o.body.edges().filter(|e| e.fins().len() == 4).count();
     assert_eq!(line, 1, "one edge of four fins");
-    let coincident = |o: &Opened| {
-        o.report
-            .warnings
-            .iter()
-            .filter(|w| w.kind == WarningKind::Coincident)
-            .count()
-    };
+    let coincident = |o: &Opened| o.report.warnings.iter().filter(|w| w.kind == WarningKind::Coincident).count();
     assert_eq!(coincident(&o), 3, "the edge and its two ends");
     let block = boxes(&[([0., 0., -5.], [1., 10., 0.])]);
     let r = united(&housing, &block);
@@ -808,15 +568,8 @@ fn a_join_filling_a_notch_beside_a_self_touch_line_with_split_ends_is_one_solid(
 /// keeps both, still touching through two vertices: 12 faces, 24 edges, 16 vertices, volume 3.
 #[test]
 fn coincident_vertices_of_bodies_touching_at_a_point_are_not_glued() {
-    let o = opened(
-        &boxes(&[([0.; 3], [1.; 3]), ([1.; 3], [2.; 3])]),
-        Trust::Exact,
-    )
-    .unwrap();
-    assert!(
-        o.changes.is_empty() && o.report.warnings.is_empty(),
-        "{o:?}"
-    );
+    let o = opened(&boxes(&[([0.; 3], [1.; 3]), ([1.; 3], [2.; 3])]), Trust::Exact).unwrap();
+    assert!(o.changes.is_empty() && o.report.warnings.is_empty(), "{o:?}");
     let pair = boxes(&[([0.; 3], [1.; 3]), ([1.; 3], [2.; 3])]);
     let under = boxes(&[([0., 0., -1.], [1., 1., 0.])]);
     let r = united(&pair, &under);
@@ -850,32 +603,19 @@ fn along_top_front(b: &Brep) -> (f64, usize) {
 #[test]
 fn cutting_a_loose_edge_again_and_again_does_not_raise_it() {
     let gap = 3e-3;
-    let cube = opened(&boxes(&[([0.; 3], [10.; 3])]), Trust::Exact)
-        .unwrap()
-        .body;
+    let cube = opened(&boxes(&[([0.; 3], [10.; 3])]), Trust::Exact).unwrap().body;
     let mut body = lifted_front(&cube, gap);
     let zone = Document::default().resolution().zone().mm();
     let mut rounds = Vec::new();
     for x in [4.0, 7.0, 1.0, 5.5] {
         let block = boxes(&[([x, -1., 9.], [x + 1., 1., 11.])]);
         let block = opened(&block, Trust::Exact).unwrap().body;
-        body = run(|cx| {
-            scx_boolean::boolean(&body, &block, scx_boolean::BooleanOp::Union, cx)
-                .unwrap()
-                .body
-        });
+        body = run(|cx| scx_boolean::boolean(&body, &block, scx_boolean::BooleanOp::Union, cx).unwrap().body);
         rounds.push(along_top_front(&body));
     }
     // each cut adds two pieces of the edge, outside the blocks' spans
-    assert_eq!(
-        rounds.iter().map(|r| r.1).collect::<Vec<_>>(),
-        [2, 3, 4, 5],
-        "{rounds:?}"
-    );
-    assert!(
-        rounds.iter().all(|&(acc, _)| acc <= reach(gap) + zone),
-        "an edge raised past its gap: {rounds:?}"
-    );
+    assert_eq!(rounds.iter().map(|r| r.1).collect::<Vec<_>>(), [2, 3, 4, 5], "{rounds:?}");
+    assert!(rounds.iter().all(|&(acc, _)| acc <= reach(gap) + zone), "an edge raised past its gap: {rounds:?}");
     // 1000, and 3 more for each block's part outside the cube (to the lift's sliver)
     near(measures(&body).0, 1012.0, 0.1, "volume");
 }
@@ -893,16 +633,10 @@ fn coincidence(size: f64) -> f64 {
 #[test]
 fn copies_twice_the_coincidence_apart_are_not_joined() {
     let d = 2.0 * coincidence(11.0 + 1.0);
-    let housing = boxes(&[
-        ([0., 0., 0.], [1., 10., 10.]),
-        ([1. + d, 0., -1.], [11. + d, 10., 0.]),
-    ]);
+    let housing = boxes(&[([0., 0., 0.], [1., 10., 10.]), ([1. + d, 0., -1.], [11. + d, 10., 0.])]);
     let o = opened(&housing, Trust::Exact).unwrap();
     assert_eq!(counts(&o.body), [12, 24, 16]);
-    assert!(
-        o.changes.is_empty() && o.report.warnings.is_empty(),
-        "{o:?}"
-    );
+    assert!(o.changes.is_empty() && o.report.warnings.is_empty(), "{o:?}");
 }
 
 /// #26967's line half shared: the floor plate runs only half the wall's length, so the two
@@ -910,16 +644,10 @@ fn copies_twice_the_coincidence_apart_are_not_joined() {
 /// pin's partial overlap, left alone): the body opens as written.
 #[test]
 fn a_line_shared_over_part_of_its_length_is_not_joined() {
-    let housing = boxes(&[
-        ([0., 0., 0.], [1., 10., 10.]),
-        ([1., 0., -1.], [11., 5., 0.]),
-    ]);
+    let housing = boxes(&[([0., 0., 0.], [1., 10., 10.]), ([1., 0., -1.], [11., 5., 0.])]);
     let o = opened(&housing, Trust::Exact).unwrap();
     assert_eq!(counts(&o.body), [12, 24, 16]);
-    assert!(
-        o.changes.is_empty() && o.report.warnings.is_empty(),
-        "{o:?}"
-    );
+    assert!(o.changes.is_empty() && o.report.warnings.is_empty(), "{o:?}");
 }
 
 /// `r` with every vertex standing exactly where an earlier one does merged into it (edges
@@ -931,13 +659,10 @@ fn shared_ends(mut r: record::Brep) -> record::Brep {
         .vertices
         .iter()
         .map(|v| {
-            let at = kept
-                .iter()
-                .position(|k| k.point == v.point)
-                .unwrap_or_else(|| {
-                    kept.push(v.clone());
-                    kept.len() - 1
-                });
+            let at = kept.iter().position(|k| k.point == v.point).unwrap_or_else(|| {
+                kept.push(v.clone());
+                kept.len() - 1
+            });
             u32::try_from(at).unwrap()
         })
         .collect();
@@ -952,27 +677,15 @@ fn shared_ends(mut r: record::Brep) -> record::Brep {
 /// record of one shell and one solid region, faces' normals out of the material.
 fn prism(xz: &[[f64; 2]]) -> Prism {
     let n = xz.len();
-    let points: Vec<[f64; 3]> = [0.0, 10.0]
-        .iter()
-        .flat_map(|&y| xz.iter().map(move |&[x, z]| [x, y, z]))
-        .collect();
-    let sum = points
-        .iter()
-        .fold([0.0; 3], |m, p| [m[0] + p[0], m[1] + p[1], m[2] + p[2]]);
+    let points: Vec<[f64; 3]> = [0.0, 10.0].iter().flat_map(|&y| xz.iter().map(move |&[x, z]| [x, y, z])).collect();
+    let sum = points.iter().fold([0.0; 3], |m, p| [m[0] + p[0], m[1] + p[1], m[2] + p[2]]);
     let mid = sum.map(|c| c / points.len() as f64);
     let mut cycles: Vec<Vec<usize>> = vec![(0..n).collect(), (n..2 * n).collect()];
     cycles.extend((0..n).map(|k| vec![k, (k + 1) % n, n + (k + 1) % n, n + k]));
     for c in &mut cycles {
         let [o, p, q] = [0, 1, 2].map(|k| points[c[k]]);
-        let (a, b) = (
-            [p[0] - o[0], p[1] - o[1], p[2] - o[2]],
-            [q[0] - o[0], q[1] - o[1], q[2] - o[2]],
-        );
-        let nrm = [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ];
+        let (a, b) = ([p[0] - o[0], p[1] - o[1], p[2] - o[2]], [q[0] - o[0], q[1] - o[1], q[2] - o[2]]);
+        let nrm = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
         let out = [o[0] - mid[0], o[1] - mid[1], o[2] - mid[2]];
         if nrm[0] * out[0] + nrm[1] * out[1] + nrm[2] * out[2] < 0.0 {
             c.reverse();
@@ -991,23 +704,13 @@ fn solids(bodies: &[Prism]) -> record::Brep {
     for (p, c) in bodies {
         let at = points.len();
         points.extend_from_slice(p);
-        cycles.push(
-            c.iter()
-                .map(|c| c.iter().map(|i| i + at).collect())
-                .collect(),
-        );
+        cycles.push(c.iter().map(|c| c.iter().map(|i| i + at).collect()).collect());
     }
-    let shells: Vec<Vec<&[usize]>> = cycles
-        .iter()
-        .map(|s| s.iter().map(Vec::as_slice).collect())
-        .collect();
+    let shells: Vec<Vec<&[usize]>> = cycles.iter().map(|s| s.iter().map(Vec::as_slice).collect()).collect();
     let shells: Vec<&[&[usize]]> = shells.iter().map(Vec::as_slice).collect();
     let n = u32::try_from(bodies.len()).unwrap();
     let mut regions = vec![infinite((0..n).collect())];
-    regions.extend((0..n).map(|s| Region {
-        shells: vec![s],
-        void: false,
-    }));
+    regions.extend((0..n).map(|s| Region { shells: vec![s], void: false }));
     faceted(&points, &shells, regions)
 }
 
@@ -1036,22 +739,13 @@ fn findings(b: &Brep) -> Vec<String> {
 /// the copy, and the full check finds no edge held twice (as written, it would).
 #[test]
 fn copies_of_a_touch_line_sharing_their_ends_are_one_edge_of_four_fins() {
-    let housing = shared_ends(boxes(&[
-        ([0., 0., 0.], [1., 10., 10.]),
-        ([1., 0., -1.], [11., 10., 0.]),
-    ]));
+    let housing = shared_ends(boxes(&[([0., 0., 0.], [1., 10., 10.]), ([1., 0., -1.], [11., 10., 0.])]));
     assert_eq!(housing.vertices.len(), 14);
     assert_eq!(housing.edges.len(), 24);
     let o = opened(&housing, Trust::Exact).unwrap();
     assert_eq!(counts(&o.body), [12, 23, 14]);
     assert_eq!(o.body.edges().filter(|e| e.fins().len() == 4).count(), 1);
-    let coincident: Vec<Entity> = o
-        .report
-        .warnings
-        .iter()
-        .filter(|w| w.kind == WarningKind::Coincident)
-        .map(|w| w.entity)
-        .collect();
+    let coincident: Vec<Entity> = o.report.warnings.iter().filter(|w| w.kind == WarningKind::Coincident).map(|w| w.entity).collect();
     assert_eq!(coincident.len(), 1, "the edge alone: no vertex moved");
     assert!(matches!(coincident[0], Entity::Edge(_)));
     assert!(!o.changes.is_empty(), "the copy is absorbed");
@@ -1077,10 +771,7 @@ fn copies_whose_sectors_overlap_are_not_joined() {
     let wedge = prism(&[[1., 0.], [1. + h, h], [1. - h, h]]);
     let r = shared_ends(solids(&[wall, wedge]));
     let o = opened(&r, Trust::Exact).unwrap();
-    assert!(
-        o.changes.is_empty() && o.report.warnings.is_empty(),
-        "{o:?}"
-    );
+    assert!(o.changes.is_empty() && o.report.warnings.is_empty(), "{o:?}");
     assert_eq!(o.body.edges().filter(|e| e.fins().len() == 4).count(), 0);
     let f = findings(&o.body);
     assert!(f.iter().any(|k| k == "EdgesWithinCoincidence"), "{f:?}");
@@ -1091,12 +782,7 @@ fn copies_whose_sectors_overlap_are_not_joined() {
 /// bodies saved side by side, each with its own vertices and edges.
 fn merged(a: &record::Brep, b: &record::Brep) -> record::Brep {
     let n = |x: usize| u32::try_from(x).unwrap();
-    let (nv, ne, nf, ns) = (
-        n(a.vertices.len()),
-        n(a.edges.len()),
-        n(a.faces.len()),
-        n(a.shells.len()),
-    );
+    let (nv, ne, nf, ns) = (n(a.vertices.len()), n(a.edges.len()), n(a.faces.len()), n(a.shells.len()));
     let mut r = a.clone();
     r.vertices.extend(b.vertices.iter().cloned());
     r.edges.extend(b.edges.iter().map(|e| {
@@ -1133,10 +819,7 @@ fn merged(a: &record::Brep, b: &record::Brep) -> record::Brep {
         }
         s
     }));
-    let moved = |g: &Region| Region {
-        shells: g.shells.iter().map(|s| s + ns).collect(),
-        void: g.void,
-    };
+    let moved = |g: &Region| Region { shells: g.shells.iter().map(|s| s + ns).collect(), void: g.void };
     r.regions[0].shells.extend(moved(&b.regions[0]).shells);
     r.regions.extend(b.regions.iter().skip(1).map(moved));
     r
@@ -1162,11 +845,7 @@ fn copies_whose_faces_leave_tangent_along_the_line_join_in_order_of_their_bends(
                 let what = format!("ys {ys:?}, {spelling} ends");
                 let o = opened(&r, Trust::Exact).unwrap();
                 assert_eq!(counts(&o.body), [9, 14, 8], "{what}");
-                assert_eq!(
-                    o.body.edges().filter(|e| e.fins().len() == 4).count(),
-                    1,
-                    "{what}"
-                );
+                assert_eq!(o.body.edges().filter(|e| e.fins().len() == 4).count(), 1, "{what}");
                 assert!(!o.changes.is_empty(), "{what}: the copy is absorbed");
                 let f = findings(&o.body);
                 assert!(f.is_empty(), "{what}: {f:?}");
@@ -1185,25 +864,15 @@ fn lifted_front(cube: &Brep, gap: f64) -> Brep {
     use scx_num::units::{Accuracy, Length};
     use std::sync::Arc;
     let on = |p: Point3| p.y == 0.0 && p.z == 10.0;
-    let front = cube
-        .edges()
-        .find(|e| on(e.start().point()) && on(e.end().point()))
-        .unwrap();
+    let front = cube.edges().find(|e| on(e.start().point()) && on(e.end().point())).unwrap();
     let (id, ends) = (front.id(), front.ends());
     let faces: Vec<_> = front.fins().map(|f| f.face).collect();
-    let EdgeShape::Curve {
-        curve: Curve::Line(l),
-        ..
-    } = front.shape()
-    else {
+    let EdgeShape::Curve { curve: Curve::Line(l), .. } = front.shape() else {
         panic!("a line");
     };
     let up = scx_num::vector3d::Vec3::new(0.0, 0.0, gap);
     let lifted = Line::new(l.origin() + up, l.direction()).unwrap();
-    let rec = Arc::new(Recorded {
-        acc: Accuracy::new(Length::from_mm(reach(gap))).unwrap(),
-        basis: Basis::Measured,
-    });
+    let rec = Arc::new(Recorded { acc: Accuracy::new(Length::from_mm(reach(gap))).unwrap(), basis: Basis::Measured });
     let mut d = cube.edit();
     let g = d.edge_mut(id).unwrap();
     if let EdgeShape::Curve { curve, .. } = &mut g.shape {
@@ -1216,14 +885,7 @@ fn lifted_front(cube: &Brep, gap: f64) -> Brep {
     run(|cx| {
         for f in faces {
             let mut budget = scx_num::budget::Budget::unlimited();
-            d.write_pcurves_projecting(
-                f,
-                cx.doc,
-                Length::from_mm(reach(gap)),
-                &mut budget,
-                cx.stop,
-            )
-            .unwrap();
+            d.write_pcurves_projecting(f, cx.doc, Length::from_mm(reach(gap)), &mut budget, cx.stop).unwrap();
         }
     });
     d.finish(&Document::default()).unwrap().0
@@ -1265,16 +927,7 @@ fn u_channel(slot: f64) -> record::Brep {
     let (xl, xr) = (5.0, 5.0 + slot);
     let mut points = Vec::new();
     for z in [0.0, 10.0] {
-        points.extend([
-            [0.0, 0.0, z],
-            [10.0, 0.0, z],
-            [10.0, 10.0, z],
-            [xr, 10.0, z],
-            [xr, 2.0, z],
-            [xl, 2.0, z],
-            [xl, 10.0, z],
-            [0.0, 10.0, z],
-        ]);
+        points.extend([[0.0, 0.0, z], [10.0, 0.0, z], [10.0, 10.0, z], [xr, 10.0, z], [xr, 2.0, z], [xl, 2.0, z], [xl, 10.0, z], [0.0, 10.0, z]]);
     }
     let cycles: [&[usize]; 10] = [
         &[7, 6, 5, 4, 3, 2, 1, 0],
@@ -1288,17 +941,7 @@ fn u_channel(slot: f64) -> record::Brep {
         &[6, 7, 15, 14],
         &[7, 0, 8, 15],
     ];
-    faceted(
-        &points,
-        &[&cycles],
-        vec![
-            infinite(vec![0]),
-            Region {
-                shells: vec![0],
-                void: false,
-            },
-        ],
-    )
+    faceted(&points, &[&cycles], vec![infinite(vec![0]), Region { shells: vec![0], void: false }])
 }
 
 /// The ends at `at` of the line edges from `at` to each of `others`, each moved by its `by`:
@@ -1340,10 +983,7 @@ fn pull_ends(r: &mut record::Brep, at: [f64; 3], moves: &[([f64; 3], [f64; 3])])
 fn line_ends_off_a_corner_near_the_slot_wall_open_by_one_raise_of_the_corner() {
     let mut r = u_channel(0.004);
     let corner = [5.0, 10.0, 10.0];
-    let moves = [
-        ([5.0, 10.0, 0.0], [0.0, 0.0, -0.02]),
-        ([5.0, 2.0, 10.0], [0.0, -0.02, 0.0]),
-    ];
+    let moves = [([5.0, 10.0, 0.0], [0.0, 0.0, -0.02]), ([5.0, 2.0, 10.0], [0.0, -0.02, 0.0])];
     assert_eq!(pull_ends(&mut r, corner, &moves), 2);
     let e = opened(&r, Trust::Exact).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
@@ -1351,51 +991,23 @@ fn line_ends_off_a_corner_near_the_slot_wall_open_by_one_raise_of_the_corner() {
     let o = opened(&r, Trust::Heal).unwrap();
     assert_eq!(o.report.raised.len(), 1, "{:?}", o.report.raised);
     let raise = o.report.raised[0];
-    let Entity::Vertex(v) = raise.entity else {
-        panic!("{raise:?}")
-    };
-    assert_eq!(
-        o.body.vertex(v).unwrap().point(),
-        Point3::new(corner[0], corner[1], corner[2])
-    );
+    let Entity::Vertex(v) = raise.entity else { panic!("{raise:?}") };
+    assert_eq!(o.body.vertex(v).unwrap().point(), Point3::new(corner[0], corner[1], corner[2]));
     assert_eq!(raise.before.length().mm(), 0.0);
-    near(
-        raise.after.length().mm(),
-        0.02,
-        1e-12,
-        "raised to the end gap",
-    );
+    near(raise.after.length().mm(), 0.02, 1e-12, "raised to the end gap");
     let rec = o.body.vertex(v).unwrap().accuracy().unwrap();
     assert_eq!(rec.basis, Basis::Measured);
-    assert_eq!(
-        o.report
-            .warnings
-            .iter()
-            .map(|w| (w.entity, w.kind))
-            .collect::<Vec<_>>(),
-        vec![(raise.entity, WarningKind::AccuracyRaised)]
-    );
+    assert_eq!(o.report.warnings.iter().map(|w| (w.entity, w.kind)).collect::<Vec<_>>(), vec![(raise.entity, WarningKind::AccuracyRaised)]);
     assert!(o.changes.is_empty() && o.stitched.is_none());
     // The pin's bar on its repaired body.
-    near(
-        measures(&o.body).0,
-        1000.0 - 0.004 * 8.0 * 10.0,
-        1e-3,
-        "volume",
-    );
+    near(measures(&o.body).0, 1000.0 - 0.004 * 8.0 * 10.0, 1e-3, "volume");
 }
 
 /// A 10 mm box with edge 0 (from the origin to (0, 10, 0)) its start pulled `by` along x off
 /// its vertex: the line also leaves the plane x = 0 of its face [3, 0, 4, 7] by up to `by`.
 fn box_end_pulled_sideways(by: f64) -> (record::Brep, [f64; 3]) {
     let mut r = boxes(&[([0.0; 3], [10.0; 3])]);
-    let record::Curve::Line {
-        start: at,
-        end: there,
-    } = r.edges[0].curve
-    else {
-        panic!("a line")
-    };
+    let record::Curve::Line { start: at, end: there } = r.edges[0].curve else { panic!("a line") };
     assert_eq!((at, there), ([0.0; 3], [0.0, 10.0, 0.0]));
     assert_eq!(pull_ends(&mut r, at, &[(there, [by, 0.0, 0.0])]), 1);
     (r, at)
@@ -1417,10 +1029,7 @@ fn a_line_end_pulled_off_its_box_face_opens_by_raising_the_corner_and_the_edge()
         for raise in &o.report.raised {
             near(raise.after.length().mm(), by, 1e-12, "raised to the gap");
             match raise.entity {
-                Entity::Vertex(v) => assert_eq!(
-                    o.body.vertex(v).unwrap().point(),
-                    Point3::new(at[0], at[1], at[2])
-                ),
+                Entity::Vertex(v) => assert_eq!(o.body.vertex(v).unwrap().point(), Point3::new(at[0], at[1], at[2])),
                 Entity::Edge(e) => {
                     assert_eq!(o.index.edge_of(e), Some(0));
                     let rec = o.body.edge(e).unwrap().accuracy().unwrap();
@@ -1449,12 +1058,7 @@ fn the_pin_s_box_opened_by_a_heal_is_refused_past_the_gap() {
     let o = opened(&box_end_pulled_sideways(0.35).0, Trust::Heal).unwrap();
     // The edge raised to 0.35 is the first item held, past the gap: refused by name.
     let e = hold(&o.body).unwrap_err();
-    let RepairError::Cause(RepairCause::Hold(
-        HoldCause::TooFar { gap, .. } | HoldCause::EndTooFar { gap, .. },
-    )) = e
-    else {
-        panic!("{e:?}")
-    };
+    let RepairError::Cause(RepairCause::Hold(HoldCause::TooFar { gap, .. } | HoldCause::EndTooFar { gap, .. })) = e else { panic!("{e:?}") };
     assert!(gap.lower() <= 0.35 && 0.35 <= gap.upper(), "{gap:?}");
 }
 
@@ -1471,12 +1075,7 @@ fn the_pin_s_box_opened_by_a_heal_has_its_end_snapped_by_the_hold() {
     let (r, at) = box_end_pulled_sideways(0.05);
     let o = opened(&r, Trust::Heal).unwrap();
     let corner = Point3::new(at[0], at[1], at[2]);
-    let v = o
-        .body
-        .vertices()
-        .find(|v| v.point() == corner)
-        .unwrap()
-        .id();
+    let v = o.body.vertices().find(|v| v.point() == corner).unwrap().id();
     assert!(o.body.vertex(v).unwrap().accuracy().is_some());
 
     let done = run(|cx| hold_gaps(&o.body, Length::from_mm(0.1), OnItemFailure::Stop, cx)).unwrap();
@@ -1485,10 +1084,7 @@ fn the_pin_s_box_opened_by_a_heal_has_its_end_snapped_by_the_hold() {
     assert!(healed.vertex(v).unwrap().accuracy().is_none());
     assert!(healed.edges().all(|e| e.accuracy().is_none()));
     let found = run(|cx| scx_check::check(healed, cx, scx_check::Scope::Full)).unwrap();
-    assert!(
-        found.list.is_empty() && found.undecided.is_empty(),
-        "{found:#?}"
-    );
+    assert!(found.list.is_empty() && found.undecided.is_empty(), "{found:#?}");
     let (volume, area) = measures(healed);
     near(volume, 1000.0, 1e-9, "volume");
     near(area, 600.0, 1e-9, "area");
@@ -1502,18 +1098,8 @@ fn the_pin_s_box_opened_by_a_heal_has_its_end_snapped_by_the_hold() {
 #[test]
 fn a_union_of_a_healed_cube_with_an_edge_off_its_vertex_checks_clean() {
     let mut r = boxes(&[([0.; 3], [10.; 3])]);
-    let e = r
-        .edges
-        .iter()
-        .position(|e| {
-            e.vertices
-                .iter()
-                .all(|&v| r.vertices[v as usize].point[0] == 0.0)
-        })
-        .unwrap();
-    let record::Curve::Line { start, end } = &mut r.edges[e].curve else {
-        panic!("a line")
-    };
+    let e = r.edges.iter().position(|e| e.vertices.iter().all(|&v| r.vertices[v as usize].point[0] == 0.0)).unwrap();
+    let record::Curve::Line { start, end } = &mut r.edges[e].curve else { panic!("a line") };
     let across = if start[1] == end[1] { 1 } else { 2 };
     start[across] += 4e-4;
     r.edges[e].tolerance = 2.6e-4;
@@ -1535,10 +1121,6 @@ fn a_union_of_a_healed_cube_with_an_edge_off_its_vertex_checks_clean() {
     let once = join(&cube, &a);
     sound(&once, 1008.0, "one box");
     sound(&join(&once, &b), 1016.0, "one after the other");
-    let all = run(|cx| {
-        scx_boolean::boolean_all(&cube, &[&a, &b], union, cx)
-            .unwrap()
-            .body
-    });
+    let all = run(|cx| scx_boolean::boolean_all(&cube, &[&a, &b], union, cx).unwrap().body);
     sound(&all, 1016.0, "together");
 }

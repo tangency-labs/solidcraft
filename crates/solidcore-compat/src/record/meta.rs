@@ -7,8 +7,8 @@
 use super::error::{RecordCause, RecordError, Step};
 use super::geom::Frame;
 use super::read::{
-    Fields, R, array, boolean, fixed, float, float32, floats, floats32, list, nest, tagged, text,
-    u8_of, u32_of, unknown_kind, unknown_variant, unsigned,
+    Fields, R, array, boolean, fixed, float, float32, floats, floats32, list, nest, tagged, text, u8_of, u32_of, unknown_kind, unknown_variant,
+    unsigned,
 };
 use crate::Value;
 
@@ -305,18 +305,7 @@ impl Metadata {
     ///
     /// [`RecordError`] with the path of the field that failed.
     pub fn from_value(v: &Value) -> R<Self> {
-        let f = Fields::new(
-            v,
-            &[
-                "boundaries",
-                "color",
-                "face_sources",
-                "history",
-                "paint",
-                "preserve_boundaries",
-                "version",
-            ],
-        )?;
+        let f = Fields::new(v, &["boundaries", "color", "face_sources", "history", "paint", "preserve_boundaries", "version"])?;
         let version = f.req("version", unsigned)?;
         if version != METADATA_VERSION {
             return Err(RecordError::new(RecordCause::Version {
@@ -331,15 +320,7 @@ impl Metadata {
             color: f.opt("color", floats32)?,
             paint: f.opt("paint", Paint::from_value)?,
             boundaries: f.opt("boundaries", |v| list(v, |b| list(b, floats)))?,
-            face_sources: f.opt("face_sources", |v| {
-                list(v, |s| {
-                    if s.is_null() {
-                        Ok(None)
-                    } else {
-                        FaceSource::from_value(s).map(Some)
-                    }
-                })
-            })?,
+            face_sources: f.opt("face_sources", |v| list(v, |s| if s.is_null() { Ok(None) } else { FaceSource::from_value(s).map(Some) }))?,
             history: f.opt("history", History::from_value)?,
             preserve_boundaries: f.req("preserve_boundaries", boolean)?,
         })
@@ -357,14 +338,8 @@ impl Runtime {
         Ok(Self {
             size: f.req("size", float)?,
             coarse_missing: f.opt("coarse_missing", |v| match array(v)? {
-                [a, b] => Ok((
-                    float(a).map_err(|e| e.within(Step::Item(0)))?,
-                    unsigned(b).map_err(|e| e.within(Step::Item(1)))?,
-                )),
-                items => Err(RecordError::new(RecordCause::Length {
-                    expected: 2,
-                    found: items.len(),
-                })),
+                [a, b] => Ok((float(a).map_err(|e| e.within(Step::Item(0)))?, unsigned(b).map_err(|e| e.within(Step::Item(1)))?)),
+                items => Err(RecordError::new(RecordCause::Length { expected: 2, found: items.len() })),
             })?,
         })
     }
@@ -373,21 +348,14 @@ impl Runtime {
 impl Paint {
     fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["faces", "opacity"])?;
-        Ok(Self {
-            opacity: f.req("opacity", float32)?,
-            faces: f.req("faces", |v| list(v, FacePaint::from_value))?,
-        })
+        Ok(Self { opacity: f.req("opacity", float32)?, faces: f.req("faces", |v| list(v, FacePaint::from_value))? })
     }
 }
 
 impl FacePaint {
     fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["color", "face", "opacity"])?;
-        Ok(Self {
-            face: f.req("face", u32_of)?,
-            color: f.req("color", floats32)?,
-            opacity: f.req("opacity", float32)?,
-        })
+        Ok(Self { face: f.req("face", u32_of)?, color: f.req("color", floats32)?, opacity: f.req("opacity", float32)? })
     }
 }
 
@@ -402,10 +370,7 @@ impl Segment {
         match kind {
             "line" => {
                 let f = Fields::of(obj, &["end", "kind", "start"])?;
-                Ok(Self::Line {
-                    start: f.req("start", floats)?,
-                    end: f.req("end", floats)?,
-                })
+                Ok(Self::Line { start: f.req("start", floats)?, end: f.req("end", floats)? })
             }
             "arc" => {
                 let f = Fields::of(obj, &["center", "kind", "radius", "start", "sweep"])?;
@@ -418,22 +383,15 @@ impl Segment {
             }
             "cubic" => {
                 let f = Fields::of(obj, &["kind", "points"])?;
-                Ok(Self::Cubic {
-                    points: f.req("points", |v| fixed(v, floats))?,
-                })
+                Ok(Self::Cubic { points: f.req("points", |v| fixed(v, floats))? })
             }
             "conic" => {
                 let f = Fields::of(obj, &["kind", "middle_weight", "points"])?;
-                Ok(Self::Conic {
-                    points: f.req("points", |v| fixed(v, floats))?,
-                    middle_weight: f.req("middle_weight", float)?,
-                })
+                Ok(Self::Conic { points: f.req("points", |v| fixed(v, floats))?, middle_weight: f.req("middle_weight", float)? })
             }
             "bezier" => {
                 let f = Fields::of(obj, &["kind", "points"])?;
-                Ok(Self::Bezier {
-                    points: f.req("points", |v| list(v, floats))?,
-                })
+                Ok(Self::Bezier { points: f.req("points", |v| list(v, floats))? })
             }
             other => unknown_kind(other),
         }
@@ -443,10 +401,7 @@ impl Segment {
 impl SketchRegion {
     fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["holes", "outer"])?;
-        Ok(Self {
-            outer: f.req("outer", |v| list(v, Segment::from_value))?,
-            holes: f.req("holes", |v| list(v, |h| list(h, Segment::from_value)))?,
-        })
+        Ok(Self { outer: f.req("outer", |v| list(v, Segment::from_value))?, holes: f.req("holes", |v| list(v, |h| list(h, Segment::from_value)))? })
     }
 }
 
@@ -495,12 +450,7 @@ impl FaceSource {
                 })
             }
             "certified_extrusion_cap" => {
-                let f = Fields::of(
-                    obj,
-                    &[
-                        "high", "holes", "kind", "outer", "plane", "producer", "sketch",
-                    ],
-                )?;
+                let f = Fields::of(obj, &["high", "holes", "kind", "outer", "plane", "producer", "sketch"])?;
                 Ok(Self::CertifiedExtrusionCap {
                     producer: f.req("producer", unsigned)?,
                     sketch: f.req("sketch", unsigned)?,
@@ -569,20 +519,14 @@ impl History {
 impl FaceHistory {
     fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["change", "origins"])?;
-        Ok(Self {
-            origins: f.req("origins", |v| list(v, FaceOrigin::from_value))?,
-            change: f.req("change", Change::from_value)?,
-        })
+        Ok(Self { origins: f.req("origins", |v| list(v, FaceOrigin::from_value))?, change: f.req("change", Change::from_value)? })
     }
 }
 
 impl EdgeHistory {
     fn from_value(v: &Value) -> R<Self> {
         let f = Fields::new(v, &["faces", "origins"])?;
-        Ok(Self {
-            faces: f.req("faces", |v| list(v, u32_of))?,
-            origins: f.req("origins", |v| list(v, EdgeOrigin::from_value))?,
-        })
+        Ok(Self { faces: f.req("faces", |v| list(v, u32_of))?, origins: f.req("origins", |v| list(v, EdgeOrigin::from_value))? })
     }
 }
 
@@ -606,30 +550,19 @@ impl FaceOrigin {
             "face" | "offset" => {
                 let f = Fields::of(obj, &["face", "kind", "operand"])?;
                 let (operand, face) = (f.req("operand", u32_of)?, f.req("face", u32_of)?);
-                Ok(if kind == "face" {
-                    Self::Face { operand, face }
-                } else {
-                    Self::Offset { operand, face }
-                })
+                Ok(if kind == "face" { Self::Face { operand, face } } else { Self::Offset { operand, face } })
             }
             "profile" => {
                 let f = Fields::of(obj, &["kind", "segment"])?;
-                Ok(Self::Profile {
-                    segment: f.req("segment", u32_of)?,
-                })
+                Ok(Self::Profile { segment: f.req("segment", u32_of)? })
             }
             "cap" => {
                 let f = Fields::of(obj, &["end", "kind"])?;
-                Ok(Self::Cap {
-                    end: f.req("end", boolean)?,
-                })
+                Ok(Self::Cap { end: f.req("end", boolean)? })
             }
             "edge" => {
                 let f = Fields::of(obj, &["edge", "kind", "operand"])?;
-                Ok(Self::Edge {
-                    operand: f.req("operand", u32_of)?,
-                    edge: f.req("edge", u32_of)?,
-                })
+                Ok(Self::Edge { operand: f.req("operand", u32_of)?, edge: f.req("edge", u32_of)? })
             }
             other => unknown_kind(other),
         }
@@ -642,16 +575,11 @@ impl EdgeOrigin {
         match kind {
             "edge" => {
                 let f = Fields::of(obj, &["edge", "kind", "operand"])?;
-                Ok(Self::Edge {
-                    operand: f.req("operand", u32_of)?,
-                    edge: f.req("edge", u32_of)?,
-                })
+                Ok(Self::Edge { operand: f.req("operand", u32_of)?, edge: f.req("edge", u32_of)? })
             }
             "meeting" => {
                 let f = Fields::of(obj, &["kind", "sides"])?;
-                Ok(Self::Meeting {
-                    sides: f.req("sides", |v| fixed(v, |s| list(s, FaceOrigin::from_value)))?,
-                })
+                Ok(Self::Meeting { sides: f.req("sides", |v| fixed(v, |s| list(s, FaceOrigin::from_value)))? })
             }
             other => unknown_kind(other),
         }
