@@ -1611,3 +1611,59 @@ fn a_tool_past_both_walls_of_a_sharp_edge_is_not_fitted() {
     let one = cubic_sheet([[0.0, 0.0], [1e-3, 4e-4], [5.0, 0.0], [12.0, 0.0]], 0.0);
     assert!(fitted_tool(&one, &wedge, 1e-3).unwrap().is_some());
 }
+
+/// A flat sheet in the plane x = 4 through the four points (y, z), one after the other.
+fn upright(yz: [[f64; 2]; 4]) -> Body {
+    use crate::sweep::{planar_faces, Curve};
+    let edges = [0, 1, 2, 3].map(|i| {
+        let [from, to] = [yz[i], yz[(i + 1) % 4]].map(|[y, z]| [4.0, y, z]);
+        Curve::Line {
+            start: from,
+            end: to,
+        }
+    });
+    planar_faces(&edges).unwrap()
+}
+
+/// The cube [0, 10]^3 and sheets in the plane x = 4: past it all round, half way in, wholly inside,
+/// clear of it, and ending on its faces. In a plate 0.01 mm thick, whose top is z = 0.01, a sheet from
+/// z = -50 to 50 that stops half way along y has its upright edge inside for a ten thousandth of its length.
+#[test]
+fn a_sheet_ends_inside_where_its_rim_runs_through_the_solid() {
+    let (c, _) = cube();
+    let plate = make_box([0.0; 3], [10.0, 10.0, 0.01]).unwrap();
+    let across = |y: [f64; 2], z: [f64; 2]| {
+        upright([[y[0], z[0]], [y[1], z[0]], [y[1], z[1]], [y[0], z[1]]])
+    };
+    for (name, body, y, z, inside) in [
+        ("past it", &c, [-5.0, 15.0], [-5.0, 15.0], false),
+        ("half way", &c, [-5.0, 5.0], [-5.0, 15.0], true),
+        ("inside", &c, [4.0, 6.0], [4.0, 6.0], true),
+        ("clear of it", &c, [20.0, 30.0], [-5.0, 15.0], false),
+        ("on its faces", &c, [0.0, 10.0], [0.0, 10.0], false),
+        ("past a plate", &plate, [-5.0, 15.0], [-50.0, 50.0], false),
+        (
+            "half way into a plate",
+            &plate,
+            [-5.0, 5.0],
+            [-50.0, 50.0],
+            true,
+        ),
+    ] {
+        let sheet = across(y, z);
+        let ends = sheet_ends_inside(body, &sheet, &sheet.own_order(), &[0]).unwrap();
+        assert_eq!(ends, inside, "{name}");
+    }
+    let sheet = across([-5.0, 5.0], [-5.0, 15.0]);
+    let past = sheet_ends_inside(&c, &sheet, &sheet.own_order(), &[1]);
+    assert!(matches!(past, Err(Error::Argument)));
+}
+
+/// The edge an L of two faces folds at is no rim of the two, and is one of either alone.
+#[test]
+fn an_edge_two_faces_share_is_a_rim_of_one_alone() {
+    let (c, _) = cube();
+    let (sheet, order) = lid(true);
+    let ends = |faces: &[usize]| sheet_ends_inside(&c, &sheet, &order, faces).unwrap();
+    assert_eq!([ends(&[0, 1]), ends(&[0]), ends(&[1])], [false, true, true]);
+}

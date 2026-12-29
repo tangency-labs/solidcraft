@@ -23,7 +23,9 @@ use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::geom::tol::approx_tol3d;
 use solidcore::geom::vector3d::{Point3, Vec3};
+use solidcore::intersect::api_intersectors::curve_face_contacts;
 use solidcore::kernel::Kernel;
+use solidcore::nurbs::knots::span_midpoints;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepFaceServices;
 use solidcore::query::face::p1::calculate_bounding_box;
@@ -45,7 +47,8 @@ use solidcore::topology::brep::p9::{orient_sheet_surfaces, OrientSheetNote};
 use solidcore::topology::brep::planar_section::face_plane_section_curves;
 use solidcore::topology::brep::sheet::sheet_on;
 use solidcore::topology::brep_cache::CacheObject;
-use solidcore::topology::edge::{is_embedded, NotifyEnv};
+use solidcore::topology::edge::{self, is_embedded, NotifyEnv};
+use solidcore::topology::edgeuse::p1 as edgeuse;
 use solidcore::topology::face::p2 as face_p2;
 use solidcore::topology::face::p4 as face_p4;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -57,6 +60,7 @@ use solidcore_record::brep::Surface as RecordSurface;
 
 use crate::body::Body;
 use crate::error::status;
+use crate::measure::PointClass;
 use crate::session::{run_on, with_body};
 use crate::{Error, Result};
 
@@ -696,6 +700,72 @@ pub fn touch_on_plane(body: &Body, origin: [f64; 3], normal: [f64; 3]) -> Result
         plane_touch::touch_on_plane(k, b, origin, normal)
     })?;
     Ok(at.map(|p| [p.x, p.y, p.z]))
+}
+
+/// Whether the sheet that faces `faces` of `sheet` (`order` its record's) make ends inside the solid
+/// `body`: an edge of its rim, one that a single one of them uses once, runs through the solid's inside. Such
+/// a sheet cannot part it. Each rim edge is cut where it meets a face of the body
+/// ([`curve_face_contacts`]), and the middle of each piece says for the whole piece whether it is inside, so a
+/// body much thinner than the edge is long is not stepped over. An edge that runs along the body's
+/// faces, or only ends on them, is not inside.
+///
+/// # Errors
+/// [`Error::Argument`] for a face index past `order.faces`; the kernel's error;
+/// [`Error::Internal`] for a body a panic left unfinished.
+pub fn sheet_ends_inside(
+    body: &Body,
+    sheet: &Body,
+    order: &Order,
+    faces: &[usize],
+) -> Result<bool> {
+    let picked = faces
+        .iter()
+        .map(|&f| crate::order::face(order, f))
+        .collect::<Result<HashSet<FaceId>>>()?;
+    let inputs = [("brep", body), ("sheet", sheet)];
+    let middles = run_on("sheet_ends_inside", &inputs, |k| {
+        let sheet = sheet.lock().clone_sharing_surface_caches();
+        let mut target = body.lock().clone_sharing_surface_caches();
+        let tolerance = target.tolerance();
+        let walls = target.face_list().to_vec();
+        let mut middles = Vec::new();
+        for e in sheet.edge_list().to_vec() {
+            // a face uses each edge of its boundary from both its sides, and a seam twice as often
+            let mut uses = 0usize;
+            for eu in edge::edgeuses(&sheet, e, None, None)? {
+                if edgeuse::is_loop_edgeuse(&sheet, eu)?
+                    && edgeuse::face(&sheet, eu)?.is_some_and(|f| picked.contains(&f))
+                {
+                    uses += 1;
+                }
+            }
+            if uses != 2 {
+                continue;
+            }
+            let Some(curve) = edge::curve(&sheet, e)? else {
+                continue;
+            };
+            let (curve, along) = (curve.copy(k)?, edge::interval(&sheet, e)?);
+            let mut cuts = vec![along.min(), along.max()];
+            for &f in &walls {
+                for c in curve_face_contacts(k, &curve, &mut target, f, tolerance)? {
+                    cuts.extend(c.t);
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            for middle in span_midpoints(&cuts, [along.min(), along.max()]) {
+                let p = curve.evaluate_point(k, middle)?;
+                middles.push([p.x, p.y, p.z]);
+            }
+        }
+        Ok(middles)
+    })?;
+    for class in body.classify_points(&middles)? {
+        if class? == PointClass::Inside {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A body's two parts behind and in front of a tool, `None` where a side is left empty.

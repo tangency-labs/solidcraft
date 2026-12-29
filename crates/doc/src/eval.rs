@@ -43023,14 +43023,15 @@ fn eval_feature_kind(
                     }
                     // A surface body to split is cut by a solid along the solid's faces.
                     let shown = if in_frame { tool.body.clone() } else { body_in_body_frame(tool)? };
-                    let tool = if shown.is_surface() { shown } else { kernel::as_surface(&shown)? };
+                    let sheet = if shown.is_surface() { None } else { Some(kernel::as_surface(&shown)?) };
+                    let tool = sheet.as_ref().unwrap_or(&shown);
                     for piece in pieces {
                         // Every piece of a surface body is one too; a closed
                         // sheet's shells close, so the body's kind decides.
                         let parts = if mb.is_surface() {
-                            kernel::split_sheet_where_it_cuts(&piece.body, &tool)?
+                            kernel::split_sheet_where_it_cuts(&piece.body, tool)?
                         } else {
-                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, &tool, side)?
+                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, tool, side)?
                         };
                         match parts {
                             Some(parts) => {
@@ -43043,7 +43044,7 @@ fn eval_feature_kind(
                         }
                     }
                     if !cut {
-                        let why = LeftWhole::of(&mb.body, &tool, None)?.why(doc);
+                        let why = LeftWhole::of(&mb.body, &shown, None)?.why(doc);
                         return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through{why}")));
                     }
                     pieces = next;
@@ -48211,29 +48212,15 @@ fn or_why_left_whole(doc: &Document, parts: kernel::Result<Vec<Body>>, body: &Bo
     let left = LeftWhole::of(body, sheet, Some(faces))?;
     let why = match left {
         LeftWhole::Clear(_) | LeftWhole::Within => left.why(doc),
-        LeftWhole::Stops if ends_inside(body, sheet, faces) => ": the tool ends inside the body".into(),
+        LeftWhole::Stops => match kernel::sheet_ends_inside(body, sheet, faces) {
+            Ok(true) => ": the tool ends inside the body".into(),
+            Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+            Ok(false) | Err(_) => return Err(refused.into()),
+        },
         _ => return Err(refused.into()),
     };
     Err(DocError::Invalid(format!("the tool faces do not cut the body through{why}")))
 }
-
-/// Whether an edge that only one of `faces` has runs inside `body`, clear of its faces, read at
-/// [`ENDS_INSIDE_POINTS`] places along it: a body much thinner than the edge is long can be stepped over.
-fn ends_inside(body: &Body, sheet: &Body, faces: &[usize]) -> bool {
-    let clear = |p: Vec3| body.contains(p) && matches!(body.face_within(p, TOUCHING_MM), Ok(None));
-    let q = solidcraft_feature_sheet_metal::Query::of(sheet);
-    (0..sheet.edge_count()).any(|e| {
-        q.edge_faces(e).iter().filter(|f| faces.contains(f)).count() == 1
-            && q.edge_interval(e).is_some_and(|[from, to]| {
-                (1..ENDS_INSIDE_POINTS)
-                    .filter_map(|k| q.edge_at(e, from + (to - from) * (f64::from(k) / f64::from(ENDS_INSIDE_POINTS))))
-                    .any(|(p, _)| clear(p))
-            })
-    })
-}
-
-/// Into how many stretches [`ends_inside`] parts an edge.
-const ENDS_INSIDE_POINTS: u32 = 100;
 
 /// A tool nearer the body than this touches it, in mm.
 const TOUCHING_MM: f64 = 1e-5;

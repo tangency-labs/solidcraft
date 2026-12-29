@@ -219,6 +219,13 @@ pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Resul
     solidcraft_kernel_solidcore::split_body_not_continued(body, sheet, face)
 }
 
+/// [`solidcraft_kernel_solidcore::sheet_ends_inside`]: whether the sheet some faces make ends inside a
+/// solid, so that it can't part it.
+pub fn sheet_ends_inside(body: &Body, sheet: &Body, faces: &[usize]) -> Result<bool> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::sheet_ends_inside(body, sheet, faces)
+}
+
 /// [`solidcraft_kernel_solidcore::touch_on_plane`]: where a plane crosses a place at which a
 /// body touches itself.
 pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {

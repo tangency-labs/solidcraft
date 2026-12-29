@@ -582,6 +582,20 @@ fn split_body_says_how_a_tool_that_does_not_cut_lies() {
     }
 }
 
+/// #36522: a surface body wholly inside a solid tool isn't said to be missed by it. The 10 mm plane
+/// from (5, 5) lies 5 mm inside a 20 mm cube.
+#[test]
+fn split_body_says_a_surface_body_lies_inside_a_solid_tool() {
+    let mut s = cube_and(&[]);
+    s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Flat"})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [5, 5], "p1": [15, 15]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("surface.patch", &json!({"sketch": "Flat", "body_name": "Sheet"})).unwrap();
+    let p = json!({"body": "Sheet", "tool": {"body": "Cube", "point": [0, 5, 5]}, "tool_sheet": "body"});
+    let e = s.execute("solid.split_body", &p).unwrap_err().to_string();
+    assert!(e.contains("`Cube` does not cut `Sheet` through: the whole body lies inside the tool"), "{e}");
+}
+
 /// #13303: what Split Body with several surface bodies refuses, each leaving the design as it
 /// was: other bodies without `tool_sheet` "body" or with a plane, a body the design lacks, a solid that misses the body, the tool's
 /// body again, one body twice, and a body that cuts no piece.
