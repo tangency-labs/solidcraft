@@ -5102,7 +5102,14 @@ impl OffsetFacesExecutive {
             .collect::<Vec<_>>();
         let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
         let swallowed = super::offset_executive::p2::local_operation_simple_for_thread(
-            k, body, &faces, surfaces, ends,
+            k,
+            body,
+            &faces,
+            surfaces,
+            local_operation::Moves {
+                ends,
+                ..local_operation::Moves::default()
+            },
         )?;
         self.join_across_closed_walls(k, body, &targets, tol, swallowed)
     }
