@@ -1227,7 +1227,7 @@ impl<'a> Panel<'a> {
                     }
                 };
                 let accessory = toggle.map(|_| (t.form_close_size, &mut button as &mut dyn FnMut(&mut Ui)));
-                header_actions(ui, (heading.icon, None), heading.title, collapsed.as_deref_mut(), true, || close = true, accessory, true);
+                close = header_actions(ui, (heading.icon, None), heading.title, collapsed.as_deref_mut(), true, accessory, true);
                 None
             };
             let bottom = self.height_limit(ui.ctx())
