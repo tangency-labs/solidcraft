@@ -170,6 +170,11 @@
 //!   (the fork's tangency-labs/smlib@23c5b0a); any other failure of `ExtendTrimEdges` is
 //!   only reported, as upstream's (the fork's passed every failure on, refusing a lone
 //!   disc's lamina edge).
+//! - **The rail of a round made again (solidcraft#42589, not upstream).** In a local operation
+//!   `ExtendTrimEdges` lifts a tangent edge from the other edge use where the use its own rule
+//!   takes is off the other face's new surface and that other use's is on both
+//!   (`moved_tangent_rail`): a wall moved beside a round resting on an edge is touched along
+//!   another line than before.
 //! - **UV curve off the extended domain (#21743, not upstream).** `ExtendTrimEdges`
 //!   lifts the piece of the extended UV curve that `FindUVCurveIvlInDomain` keeps (the
 //!   one holding the original curve's midpoint) only when that midpoint is inside the
@@ -266,6 +271,7 @@
 //!
 
 mod contact_branches;
+mod moved_tangent_rail;
 mod net_cells;
 mod thread_cap_rail;
 mod thread_corner;
@@ -9915,6 +9921,18 @@ impl OffsetGeometryCreation {
                 None
             };
             let default_radial = min_rad_uv < min_uv - EFF_ZERO && other_offset_edgeuse.is_some();
+            // (not upstream, solidcraft#42589: a round made again beside its moved wall touches it
+            // along another line of the wall)
+            let moved_rail = shifted_rail.is_none()
+                && self.moved_rail_is_the_other_uses(
+                    k,
+                    brep,
+                    executive,
+                    [uv_curve, uv_rad],
+                    [offset_edgeuse, other_offset_edgeuse],
+                    default_radial,
+                )?;
+            let default_radial = default_radial != moved_rail;
             if shifted_rail.is_some() {
                 shifted_rail_tolerance = Some(brep.brep_tolerance(edge)?);
             }

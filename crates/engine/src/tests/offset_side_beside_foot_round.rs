@@ -929,7 +929,7 @@ fn a_wall_moved_beside_a_round_on_an_edge_by_0_75_0_is_kept_and_said() {
 /// #42589: a fillet that a cut ended later looks the same as one that rests on an edge, and the face
 /// that cut it still moves. A 40 x 24 pocket with corners of 6 in a 60 x 40 x 10 plate, opened by a
 /// slot 16 wide, wider than what is left of the pocket's end between the corners. The pocket's side
-/// beside such a corner was moved wrong, without the corner, and is refused.
+/// beside such a corner takes the corner along the slot's edge; it used to move without it.
 #[test]
 fn the_side_of_a_slot_that_cut_into_a_pocket_s_corners_still_moves() {
     let slot = json!({"body": "P", "faces": [[25, 8, 5]]});
@@ -966,9 +966,20 @@ fn the_side_of_a_slot_that_cut_into_a_pocket_s_corners_still_moves() {
         let got = volume(&mut s);
         assert!(rel(got, made(d)) < 1e-9, "transformed by {d}: {got}, want {}", made(d));
         run(&mut s, "edit.undo", json!({}));
-        let side = json!({"body": "P", "faces": [[0, 12, 5]], "distance": d});
-        let e = s.execute("solid.offset_face", &side).unwrap_err().to_string();
-        assert!(e.contains("move the face first, then make the fillet"), "the pocket's side by {d}: {e}");
+        // the pocket's side to y 12 - d: the corner of 6 touches it and still goes through the slot's
+        // edge at (14 + sqrt 32, 8), so its centre is t = sqrt(s (12 - s)) before that edge, where
+        // s = 4 - d is the height left above the slot's side
+        let above = |d: f64| {
+            let (r, s) = (6.0_f64, 4.0 - d);
+            let t = (s * (2.0 * r - s)).sqrt();
+            let centre = 14.0 + 32.0_f64.sqrt() - t;
+            let under_arc = 0.5 * (t * (r * r - t * t).sqrt() + r * r * (t / r).det_asin());
+            10.0 * ((centre + 14.0) * s + under_arc - (r - s) * t - r * d)
+        };
+        run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[0, 12, 5]], "distance": d}));
+        let (got, want) = (volume(&mut s), before + above(0.0) - above(d));
+        assert!(rel(got, want) < 1e-9, "the pocket's side by {d}: {got}, want {want}");
+        run(&mut s, "edit.undo", json!({}));
     }
 }
 
