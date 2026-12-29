@@ -1119,6 +1119,8 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
         let name_now = solidcraft_doc::project::saved_name_now;
         sk.find_kept_dimensions(|link, name| name_now(&st, link, name).or_else(|| name_now(&raw, link, name)));
     }
+    // The links that are still found have moved, and with one lost no solve follows.
+    solidcraft_sketch::keep_driven_angles_inside(sk);
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
     let warnings = match refreshed {
@@ -1229,9 +1231,7 @@ fn resolve_new_placed_fit(
     // A mesh body's face is found again by its point, not a name (#13464), as on the ordinary path.
     let named = |body: &str| raw.body(body).filter(|body| !body.body.is_mesh());
     let face_name = match (&r.source, r.face_index) {
-        (LinkSource::Face { body, .. }, Some(index)) => {
-            named(body).and_then(|body| solidcraft_doc::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned())
-        }
+        (LinkSource::Face { body, at }, Some(index)) => named(body).and_then(|body| body.picked_face_name(index, *at)),
         (LinkSource::Face { body, at }, None) => named(body).and_then(|body| solidcraft_doc::naming::face_name_at_body(body, *at)),
         _ => None,
     };
@@ -1412,11 +1412,7 @@ fn add_link_unless_present(
     // the point instead (#13464), as an edge of a mesh body keeps no name.
     let name = if let LinkSource::Face { body, at } = &r.source {
         st.body(body).filter(|body| !body.body.is_mesh()).and_then(|body| {
-            if let Some(index) = r.face_index {
-                solidcraft_doc::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
-            } else {
-                solidcraft_doc::naming::face_name_at_body(body, *at)
-            }
+            if let Some(index) = r.face_index { body.picked_face_name(index, *at) } else { solidcraft_doc::naming::face_name_at_body(body, *at) }
         })
     } else {
         None
@@ -2376,13 +2372,14 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
 
 /// Private compatibility projection for generated face profiles. Named legacy links follow
 /// edits, but cannot provide the construction certificate required by public attachments.
-pub(super) fn project_internal_face(s: &mut Session, id: u64, body: &str, index: usize) -> Result<String> {
-    project_internal_faces(s, id, body, &[index])?.pop().ok_or_else(|| bad("face profile", "empty face projection"))
+pub(super) fn project_internal_face(s: &mut Session, id: u64, body: &str, face: (usize, Vec3)) -> Result<String> {
+    project_internal_faces(s, id, body, &[face])?.pop().ok_or_else(|| bad("face profile", "empty face projection"))
 }
 
-/// Capture individual replay names together, against the same unchanged source body.
-pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indices: &[usize]) -> Result<Vec<String>> {
-    if indices.len() > 1024 {
+/// Capture individual replay names together, against the same unchanged source body: each face's
+/// index and where it was picked, in the body's own coordinates.
+pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, faces: &[(usize, Vec3)]) -> Result<Vec<String>> {
+    if faces.len() > 1024 {
         return Err(bad("face profile", "too many faces"));
     }
     let mut doc = (*s.doc).clone();
@@ -2390,17 +2387,16 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
     let component = doc.sketch_component(id);
     let state = solidcraft_doc::state_in_frame_at(&doc, &raw, component, owner_frame(s, &doc, component))?;
     let plane = sketch_plane(&doc, id, &state)?;
-    let names = state.body(body).map(solidcraft_doc::naming::face_names).unwrap_or_default();
 
     let mut sk = sketch_store::read(&doc, id)?.clone();
-    let mut links = Vec::with_capacity(indices.len());
-    for &index in indices {
+    let mut links = Vec::with_capacity(faces.len());
+    for &(index, clicked) in faces {
         let resolved =
             solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, body, &[index], &Default::default(), None, false)?;
         let link = sk.add_link_with_wires(LinkKind::Project, resolved.source, &resolved.geom, &resolved.wires)?;
         sk.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
         if let Some(entry) = sk.links.iter_mut().find(|entry| entry.id == link) {
-            entry.face_name = names.get(index).cloned();
+            entry.face_name = raw.body(body).and_then(|source| source.picked_face_name(index, clicked));
         }
         links.push(link);
     }
