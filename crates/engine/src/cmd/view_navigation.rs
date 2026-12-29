@@ -98,6 +98,14 @@ CommandSpec::new("view.level", "Level View", crate::checked!("view.level", level
     .icon("camera").noundo().doc_only().any_part()
     .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
     .params("no parameters → turn a rolled view about its line of sight until up (the design's own top, when it has one) is up on the screen; keeps the direction, target, zoom and projection; display only"),
+CommandSpec::new("view.roll_left", "Roll View Left", crate::checked!("view.roll_left", roll_left))
+    .icon("camera").key("Alt+Left").noundo().doc_only().any_part()
+    .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
+    .params("no parameters → roll the view 15° counterclockwise about its line of sight; keeps the direction, target, zoom and projection; display only"),
+CommandSpec::new("view.roll_right", "Roll View Right", crate::checked!("view.roll_right", roll_right))
+    .icon("camera").key("Alt+Right").noundo().doc_only().any_part()
+    .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
+    .params("no parameters → roll the view 15° clockwise about its line of sight; keeps the direction, target, zoom and projection; display only"),
 CommandSpec::new("view.tool", "Navigation Tool", crate::checked!("view.tool", tool))
     .icon("orbit").noundo().doc_only().any_part()
     .contract(&TOOL_CONTRACT).output(output_schema_for::<ToolResult>)
@@ -456,6 +464,16 @@ fn home(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn level(_s: &mut Session, p: &Value) -> Result<Value> {
     view_params(p, "view.level", &[])?;
+    Ok(json!({}))
+}
+
+fn roll_left(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_params(p, "view.roll_left", &[])?;
+    Ok(json!({}))
+}
+
+fn roll_right(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_params(p, "view.roll_right", &[])?;
     Ok(json!({}))
 }
 
@@ -1648,6 +1666,10 @@ mod tests {
         }
         assert_eq!(s.execute("view.level", &json!({})).unwrap(), json!({}));
         assert!(s.execute("view.level", &json!({"roll": 1})).is_err(), "no parameters");
+        for id in ["view.roll_left", "view.roll_right"] {
+            assert_eq!(s.execute(id, &json!({})).unwrap(), json!({}));
+            assert!(s.execute(id, &json!({"degrees": 15})).is_err(), "{id} takes no parameters");
+        }
         assert!(s.undo.is_empty(), "display only");
     }
 

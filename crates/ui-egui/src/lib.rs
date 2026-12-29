@@ -3037,6 +3037,7 @@ impl SolveApp {
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
+                "view.roll_left" | "view.roll_right" => crate::navigation::roll(self, id == "view.roll_right", crate::navigation::ROLL_STEP_DEGREES),
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {

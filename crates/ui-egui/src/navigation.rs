@@ -719,8 +719,8 @@ fn zoom_key(key: egui::Key) -> Option<bool> {
 
 /// View keys (#1541): the arrows turn the view 15° (with Shift a quarter turn, as the navigation
 /// navigator's arrows), Ctrl+arrows pan it a tenth of the view, and Ctrl+8 looks straight at the
-/// selected face, plane or sketch. Alt+← → roll the view 15° about the line of sight (with Shift
-/// a quarter turn). PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
+/// selected face, plane or sketch. Alt+← →, or the keys set for Roll View Left and Right, roll the
+/// view 15° about the line of sight (Alt+Shift+← → a quarter turn). PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
 /// an arrow keeps turning the view at a steady rate (`step_key_hold`); the operating system's key
 /// repeat does nothing. Not while a menu, the command box or a focused widget has the keys; the
 /// arrows a focused Browser takes never get here (`browser::takes_key`).
@@ -732,8 +732,11 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     if menu_open {
         return false;
     }
+    if let Some(rolled) = roll_key(app, key, mods, ctrl, repeat) {
+        return rolled;
+    }
     if mods.alt {
-        return roll_key(app, key, mods, ctrl, repeat);
+        return false;
     }
     let result = crate::render_workspace::result_active(app);
     if key == Key::Num8 && ctrl && !mods.shift && !result {
@@ -789,25 +792,50 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     ctrl || !result
 }
 
-/// Alt+← and Alt+→ (`view_key`): roll the view 15° counterclockwise or clockwise about the line
-/// of sight, a quarter turn with Shift. One step a press, animated as the arrows' steps are; the
-/// operating system's key repeat does nothing. Not with Ctrl, nor over a rendered result.
-fn roll_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers, ctrl: bool, repeat: bool) -> bool {
-    let action = match key {
-        egui::Key::ArrowLeft => "counterclockwise",
-        egui::Key::ArrowRight => "clockwise",
-        _ => return false,
+/// How far one press of Roll View Left or Right rolls the view.
+pub(crate) const ROLL_STEP_DEGREES: f64 = 15.0;
+
+/// The way a command rolls the view (true: clockwise), if it is Roll View Left or Right.
+pub(crate) fn rolls_view(id: &str) -> Option<bool> {
+    match id {
+        "view.roll_left" => Some(false),
+        "view.roll_right" => Some(true),
+        _ => None,
+    }
+}
+
+/// Roll the view about the line of sight, animated as the arrows' steps are.
+pub(crate) fn roll(app: &mut SolveApp, clockwise: bool, degrees: f64) {
+    let action = if clockwise { "clockwise" } else { "counterclockwise" };
+    // From where a step in flight is going, so taps add up.
+    let from = app.cam_anim.map_or(app.cam, |a| a.to);
+    let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
+}
+
+/// The keys that roll the view (`view_key`): those of Roll View Left and Right (#43604; Alt+← and
+/// Alt+→ unless changed) by 15°, and Alt+Shift+← and → by a quarter turn. One step a press; the
+/// operating system's key repeat does nothing. Not over a rendered result. Whether the key was
+/// used, or `None` for any other key.
+fn roll_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers, ctrl: bool, repeat: bool) -> Option<bool> {
+    let quarter = match key {
+        egui::Key::ArrowLeft if mods.alt && mods.shift && !ctrl => Some(false),
+        egui::Key::ArrowRight if mods.alt && mods.shift && !ctrl => Some(true),
+        _ => None,
     };
-    if ctrl || crate::render_workspace::result_active(app) {
-        return false;
+    let (clockwise, degrees) = match quarter {
+        Some(clockwise) => (clockwise, 90.0),
+        None => {
+            let id = crate::keymap::command_for(app, &crate::keymap::key_name(key, mods))?;
+            (rolls_view(id)?, ROLL_STEP_DEGREES)
+        }
+    };
+    if crate::render_workspace::result_active(app) {
+        return Some(false);
     }
     if !repeat {
-        let degrees = if mods.shift { 90.0 } else { 15.0 };
-        // From where a step in flight is going, so taps add up.
-        let from = app.cam_anim.map_or(app.cam, |a| a.to);
-        let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
+        roll(app, clockwise, degrees);
     }
-    true
+    Some(true)
 }
 
 /// Level View (#29141): turn a rolled view about its line of sight until up is up, gliding as
@@ -9347,8 +9375,8 @@ mod view_key_tests {
         }
     }
 
-    /// Alt+← → roll the view 15° about the line of sight, a quarter turn with Shift; the keys are
-    /// reserved like the arrows.
+    /// Alt+← → roll the view 15° about the line of sight, a quarter turn with Shift; the quarter
+    /// turns' keys are reserved like the arrows.
     #[test]
     fn alt_arrows_roll_the_view() {
         let mut h = Harness::new();
@@ -9366,9 +9394,58 @@ mod view_key_tests {
         h.step(&json!({"key": "ArrowLeft", "alt": true, "shift": true})).unwrap();
         h.frames(2);
         assert!((turned(rolled, h.app.cam.roll) - 270.0).abs() < 1e-6, "Alt+Shift+← a quarter turn back: {}", h.app.cam.roll);
-        for key in ["Alt+Left", "Alt+Right", "Alt+Shift+Left", "Alt+Shift+Right"] {
+        for key in ["Alt+Shift+Left", "Alt+Shift+Right"] {
             assert!(crate::keymap::reserved_for("solid.fillet", key), "{key} is the window's");
         }
+    }
+
+    /// #43604: Roll View Left and Right take any key in Keyboard Shortcuts, one more or another or
+    /// none. A press rolls once, held or not, a tool under way stays, and Alt+Shift+arrows keep
+    /// their quarter turns.
+    #[test]
+    fn the_roll_commands_keys_can_be_added_replaced_and_cleared() {
+        let mut h = Harness::new();
+        h.app.preferences.navigation.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        assert_eq!(crate::keymap::keys(&h.app, "view.roll_left"), ["Alt+Left"]);
+        assert_eq!(crate::keymap::keys(&h.app, "view.roll_right"), ["Alt+Right"]);
+        // How far a key press turns the view, in degrees clockwise.
+        let rolls = |h: &mut Harness, key: Value| {
+            let before = h.app.cam.roll;
+            h.step(&key).unwrap();
+            h.frames(2);
+            let turned = (h.app.cam.roll - before).to_degrees().rem_euclid(360.0);
+            (if turned > 180.0 { turned - 360.0 } else { turned }).round()
+        };
+        let (left, right) = (json!({"key": "ArrowLeft", "alt": true}), json!({"key": "ArrowRight", "alt": true}));
+        assert_eq!((rolls(&mut h, left.clone()), rolls(&mut h, right.clone())), (-15.0, 15.0));
+
+        // One more key: both roll.
+        crate::keymap::bind_at(&mut h.app, "view.roll_left", Some(1), "F9", true).unwrap();
+        assert_eq!((rolls(&mut h, json!({"key": "F9"})), rolls(&mut h, left.clone())), (-15.0, -15.0));
+        // Held, the key rolls no further, and the tool under way stays.
+        h.app.start("solid.fillet");
+        let ctx = h.ctx.clone();
+        let held = h.app.cam.roll;
+        assert!(crate::navigation::view_key(&mut h.app, &ctx, egui::Key::F9, egui::Modifiers::NONE, true));
+        assert_eq!(h.app.cam.roll, held);
+        assert!(h.app.dialog.is_some());
+        crate::dialogs::cancel(&mut h.app);
+
+        // Another key instead: Alt+→ is free again, for any command.
+        crate::keymap::bind(&mut h.app, "view.roll_right", "Alt+F10", true).unwrap();
+        assert_eq!((rolls(&mut h, json!({"key": "F10", "alt": true})), rolls(&mut h, right.clone())), (15.0, 0.0));
+        crate::keymap::bind(&mut h.app, "view.home", "Alt+Right", false).unwrap();
+        // None: nothing rolls but the quarter turns.
+        crate::keymap::bind(&mut h.app, "view.roll_left", "", false).unwrap();
+        assert_eq!((rolls(&mut h, left), rolls(&mut h, json!({"key": "F9"}))), (0.0, 0.0));
+        assert_eq!(rolls(&mut h, json!({"key": "ArrowLeft", "alt": true, "shift": true})), -90.0);
+        // The command search and the tools' interface run the commands too.
+        let before = h.app.cam.roll;
+        h.app.run("view.roll_right", json!({})).unwrap();
+        h.frames(2);
+        assert!(((h.app.cam.roll - before).to_degrees().rem_euclid(360.0) - 15.0).abs() < 1e-6);
     }
 
     /// #717: PageUp/PageDown and +/− zoom the view; the keys are reserved like the arrows, OS

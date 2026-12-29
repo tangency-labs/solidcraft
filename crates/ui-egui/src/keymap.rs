@@ -49,8 +49,6 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+Right",
     "Ctrl+Up",
     "Ctrl+Down",
-    "Alt+Left",
-    "Alt+Right",
     "Alt+Shift+Left",
     "Alt+Shift+Right",
     "Ctrl+8",
@@ -736,6 +734,11 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
         }
         if id == DRAG_ZOOM {
             // The viewport reads the held chord. A key press must not latch Zoom.
+            return;
+        }
+        if crate::navigation::rolls_view(id).is_some() {
+            // `navigation::view_key` has rolled the view already, or left it alone while a menu
+            // or a rendered result is up.
             return;
         }
         // Pressed again while a tool of the same family is out, with Preferences › Sketch asking

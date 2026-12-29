@@ -336,6 +336,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.layout"
             | "view.navigate"
             | "view.level"
+            | "view.roll_left"
+            | "view.roll_right"
             | "view.ambient_occlusion"
             | "view.isolate_others"
             | "view.perspective"
