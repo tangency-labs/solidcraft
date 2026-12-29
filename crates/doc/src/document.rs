@@ -7794,7 +7794,9 @@ pub struct Feature {
     #[serde(default, skip_serializing_if = "is_root")]
     pub started_component: u64,
     /// For each picked edge (fillets, chamfers): where it sat in its body when picked, so it
-    /// is found again when earlier edits move or resize the body.
+    /// is found again when earlier edits move or resize the body. A patch, a boundary surface and
+    /// an extension keep it to tell whether the edge `edge_names` finds is the one picked (#37158):
+    /// one a name, [`crate::EdgeRef::NONE`] for a pick with none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_refs: Vec<crate::EdgeRef>,
     /// Persistent names of the picked edges (resolved first; see `naming`).

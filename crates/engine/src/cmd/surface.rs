@@ -21713,3 +21713,7 @@ mod tests {
         assert!((got - want).abs() < 1e-2, "got={got}, want={want}");
     }
 }
+
+#[cfg(test)]
+#[path = "surface_edge_pick_tests.rs"]
+mod edge_pick_tests;
