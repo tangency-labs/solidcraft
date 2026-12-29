@@ -279,6 +279,88 @@ fn rails_the_loft_cannot_follow_are_refused() {
     }
 }
 
+/// Two circles of radius 5 square to each other at the ends of a quarter bend of radius 20, along the
+/// straight line from (25, 0) to (0, 25). The loft's middle is the bend, and the line comes inside it
+/// where `25 / (cos a + sin a) = 20`, at 17.1 and at 72.9 degrees: refused with one of those places, as a
+/// solid and as a surface (scx PF11666). Before, the loft was built and shrank to a point twice.
+#[test]
+fn a_rail_that_crosses_the_lofts_middle_is_refused_at_its_place() {
+    let sections = [(1.0, 0.0), (0.0, 1.0)]
+        .map(|(x, y)| (Plane { origin: Vec3::new(20.0 * x, 20.0 * y, 0.0), x: Vec3::new(x, y, 0.0), y: Vec3::Z }, circle(5.0)));
+    let rails = [vec![Vec3::new(25.0, 0.0, 0.0), Vec3::new(0.0, 25.0, 0.0)]];
+    let open = sections.clone().map(|(p, l)| (p, l.segs));
+    let from_the_diagonal = (25.0 / (20.0 * 2.0_f64.sqrt())).det_acos();
+    for fit in [RailFit::Scale, RailFit::Stretch] {
+        for made in [loft_with_rails(&sections, &rails, fit), loft_sheet_with_rails(&open, &rails, fit)] {
+            let e = made.unwrap_err();
+            let words = e.to_string();
+            assert!(
+                words.contains("the guide rail crosses the middle of the loft between sections 1 and 2") && words.contains("bow the rail outwards"),
+                "{words}"
+            );
+            let [x, y, z] = e.location().and_then(|l| l.point).expect("the place");
+            let near = [-1.0, 1.0].into_iter().any(|side| {
+                let a = PI / 4.0 + side * from_the_diagonal;
+                Vec3::new(x, y, z).dist(Vec3::new(20.0 * a.det_cos(), 20.0 * a.det_sin(), 0.0)) < 5e-3
+            });
+            assert!(near, "{fit:?}: ({x}, {y}, {z})");
+        }
+    }
+}
+
+/// A bar 10 x 10 round a corner of 60 degrees, on a rail up its outer side whose corner is cut off by a
+/// chord, with a section on the chord. A chord 8 long may be a corner's or a bend's: the loft is built and
+/// the user is told which section, given either way round, as a solid and as a surface (scx PF11526). A
+/// step 1 long is refused by that section and its length (PF11335). A straight bar says nothing.
+#[test]
+fn a_section_across_a_corner_of_the_rail_is_said() {
+    let turn = PI / 3.0;
+    let (s, c) = (turn.det_sin(), turn.det_cos());
+    let (half_s, half_c) = ((turn / 2.0).det_sin(), (turn / 2.0).det_cos());
+    // The rectangle from `lo` to `hi` out of the turn and 10 high, square to the way `a` on.
+    let bar = |x: f64, y: f64, a: f64, lo: f64, hi: f64| {
+        let corners = [Vec2::new(lo, -5.0), Vec2::new(hi, -5.0), Vec2::new(hi, 5.0), Vec2::new(lo, 5.0)];
+        (Plane { origin: Vec3::new(x, y, 0.0), x: Vec3::new(a.det_cos(), a.det_sin(), 0.0), y: Vec3::Z }, Loop2::polygon(&corners))
+    };
+    let bent = |long: f64| {
+        let off = long / (2.0 * half_c);
+        let t = 5.0 * half_s / half_c;
+        let sections = vec![
+            bar(0.0, -30.0, 0.0, -5.0, 5.0),
+            bar(0.0, 0.0, turn / 2.0, -5.0 / half_c, 5.0 / half_c - off * half_s),
+            bar(-30.0 * s, 30.0 * c, turn, -5.0, 5.0),
+        ];
+        let rail = [(5.0, -30.0), (5.0, t - off), (5.0 - off * s, t + off * c), (-30.0 * s + 5.0 * c, 30.0 * c + 5.0 * s)];
+        (sections, rail.map(|(x, y)| Vec3::new(x, y, 0.0)).to_vec())
+    };
+    let straight = ([-30.0, 0.0, 30.0].map(|y| bar(0.0, y, 0.0, -5.0, 5.0)).to_vec(), vec![Vec3::new(5.0, -30.0, 0.0), Vec3::new(5.0, 30.0, 0.0)]);
+    for ((mut sections, mut rail), said, refused) in [(bent(8.0), true, false), (bent(1.0), false, true), (straight, false, false)] {
+        for back in [false, true] {
+            if back {
+                sections.reverse();
+                rail.reverse();
+            }
+            let open: Vec<(Plane, Vec<Seg2>)> = sections.iter().map(|(p, l)| (*p, l.segs.clone())).collect();
+            for sheet in [false, true] {
+                let what = format!("said {said}, refused {refused}, back {back}, sheet {sheet}");
+                let _ = crate::take_feature_notices();
+                let rails = std::slice::from_ref(&rail);
+                let made =
+                    if sheet { loft_sheet_with_rails(&open, rails, RailFit::Scale) } else { loft_with_rails(&sections, rails, RailFit::Scale) };
+                let notes = crate::take_feature_notices();
+                if refused {
+                    let words = made.unwrap_err().to_string();
+                    assert!(words.contains("the guide rail cuts the corner at section 2 by a step 1 mm long"), "{what}: {words}");
+                    continue;
+                }
+                made.unwrap();
+                let named = notes.iter().filter(|n| n.starts_with("section 2 of the loft may stand across a corner of the guide rail")).count();
+                assert_eq!((named, notes.len()), (usize::from(said), usize::from(said)), "{what}: {notes:?}");
+            }
+        }
+    }
+}
+
 /// Six rails around a loft between equal circles, all bulging out to radius 15 halfway up: the
 /// rails' solid of revolution (as one rail makes it), and every rail on the loft.
 #[test]
@@ -1581,8 +1663,11 @@ fn a_sheet_loft_between_sections_in_one_plane_is_the_ring_between_them() {
     // The larger square drawn on the plane from behind, and turned in it: the same ring, facing
     // the way the first section's plane does.
     let (up, s) = (at(5.0), std::f64::consts::FRAC_1_SQRT_2);
-    let turned: Vec<Seg2> =
-        square(20.0).segs.iter().map(|g| g.mapped(|p| Vec2::new(s * (p.x - p.y), s * (p.x + p.y)), solidcraft_geom::ArcMap::turn(PI / 4.0, false))).collect();
+    let turned: Vec<Seg2> = square(20.0)
+        .segs
+        .iter()
+        .map(|g| g.mapped(|p| Vec2::new(s * (p.x - p.y), s * (p.x + p.y)), solidcraft_geom::ArcMap::turn(PI / 4.0, false)))
+        .collect();
     for (what, plane, segs) in [
         ("from behind", Plane { origin: up.origin, x: up.x, y: up.y * -1.0 }, square(20.0).segs),
         ("turned axes", Plane { origin: up.origin, x: (up.x - up.y) * s, y: (up.x + up.y) * s }, turned),
