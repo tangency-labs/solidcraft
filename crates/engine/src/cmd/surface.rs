@@ -13383,6 +13383,125 @@ mod tests {
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[0, 10, 5]], "distance": built}));
     }
 
+    /// The arc of radius 10 about the origin from (10, 0) to `degrees` round, extruded `height` up:
+    /// the sheet "C". With `wall`, a straight wall 15 long runs into its start.
+    fn tall_arc(s: &mut Session, wall: bool, degrees: f64, height: i32) {
+        let at = |degrees: f64| [10.0 * degrees.to_radians().det_cos(), 10.0 * degrees.to_radians().det_sin()];
+        run(s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        if wall {
+            run(s, "sketch.line", json!({"points": [[10, -15], [10, 0]], "ids": ["wall"]}));
+        }
+        let arc = run(s, "sketch.arc.three_point", json!({"start": at(0.0), "through": at(0.5 * degrees), "end": at(degrees)}));
+        let arc = arc["created"]["curves"][0].as_str().unwrap().to_string();
+        if wall {
+            run(s, "sketch.constraint.coincident", json!({"a": "wall.end", "b": format!("{arc}.start")}));
+        }
+        run(s, "sketch.finish", json!({}));
+        let curves = if wall { vec!["wall".to_string(), arc] } else { vec![arc] };
+        run(s, "surface.extrude", json!({"sketch": "A", "curves": curves, "distance": height, "body_name": "C"}));
+    }
+
+    /// The plane `up_to` takes that crosses the circle of radius 10 about Z at `first` and `second`
+    /// degrees.
+    fn plane_across(first: f64, second: f64) -> Value {
+        let (middle, half) = ((0.5 * (first + second)).to_radians(), (0.5 * (second - first)).to_radians());
+        let (x, y, off) = (middle.det_cos(), middle.det_sin(), 10.0 * half.det_cos());
+        json!({"origin": [x * off, y * off, 0], "normal": [x, y, 0]})
+    }
+
+    /// #41326, the issue's sheet, 1000 high: up to x = -6 it goes from (10, 0) round to (-6, 8),
+    /// π - acos 0.6 = 126.87°, and there is no mirrored piece beside (10, 0), which doubled it.
+    /// With both ends out up to the plane through 130° and 320° each goes 40°: 170° in all. With a
+    /// wall 15 long before the arc, up to 110°: that and the 15; and after an arc of 240° up to
+    /// 315°, where the search comes to the full turn at 20 high too, and the far end needs more room
+    /// beside the wall than on a sheet of one face. Those two had the piece on the far side for the
+    /// same reason; both ends at once were refused, the rim between them taken for a far end. The
+    /// plane through 315° and 345° crosses the wall too, at y = -2, and splits it there in two, which
+    /// both stay: three faces, all of one sheet.
+    #[test]
+    fn extend_a_tall_sheet_up_to_a_plane_stops_at_the_first_crossing() {
+        let once = 10.0 * (std::f64::consts::PI - 0.6f64.det_acos());
+        let round = |degrees: f64| 10.0 * degrees.to_radians();
+        for height in [20, 1000] {
+            let up = 0.5 * f64::from(height);
+            let end = json!([0, 10, up]);
+            let far = [10.0 * 240f64.to_radians().det_cos(), 10.0 * 240f64.to_radians().det_sin(), up];
+            let x6 = json!({"origin": [-6, 0, 0], "normal": [-1, 0, 0]});
+            for (what, wall, degrees, edges, target, long, faces) in [
+                ("one end", false, 90.0, json!([end]), x6, once, 1),
+                ("both ends", false, 90.0, json!([end, [10, 0, up]]), plane_across(130.0, 320.0), round(170.0), 1),
+                ("after a wall", true, 90.0, json!([end]), plane_across(110.0, 250.0), 15.0 + round(110.0), 2),
+                ("after a wall, far round", true, 240.0, json!([far]), plane_across(315.0, 345.0), 15.0 + round(315.0), 3),
+            ] {
+                let mut s = Session::default();
+                tall_arc(&mut s, wall, degrees, height);
+                run(&mut s, "surface.extend", json!({"body": "C", "edges": edges, "mode": "natural", "up_to": target}));
+                let want = long * f64::from(height);
+                assert!((area(&s, "C") - want).abs() < want * 1e-6, "{what}, {height} high: {} vs {want}", area(&s, "C"));
+                let state = s.world_state().unwrap();
+                let sheet = &state.body("C").unwrap().body;
+                assert_eq!((sheet.face_count(), sheet.shell_count()), (faces, 1), "{what}, {height} high");
+            }
+        }
+    }
+
+    /// #41326 on a cone, 1000 high, radius 10 at the bottom and 7.5 or 1.5 at the top, a quarter
+    /// turn, up to x = -6 or -1.2. At radius r it ends acos(-k / r) round (k = 6 or 1.2), so the
+    /// area is the slant for each mm of radius times ∫ r acos(-k / r) dr, which is
+    /// r² / 2 · acos(-k / r) + k / 2 · √(r² - k²). It was doubled.
+    #[test]
+    fn extend_a_tall_cone_up_to_a_plane_stops_at_the_first_crossing() {
+        for (top, k) in [(7.5_f64, 6.0_f64), (1.5, 1.2)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 0], [top, -1000]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["l1"], "axis": "y", "angle": 90, "body_name": "C"}));
+            let edge = json!([0, 0.5 * (10.0 + top), 500]);
+            run(&mut s, "surface.extend", json!({"body": "C", "edges": [edge], "up_to": {"origin": [-k, 0, 0], "normal": [-1, 0, 0]}}));
+            let to = |r: f64| 0.5 * r * r * (-k / r).det_acos() + 0.5 * k * (r * r - k * k).sqrt();
+            let slant = (1.0 + (1000.0 / (10.0 - top)).det_powi(2)).sqrt();
+            let want = slant * (to(10.0) - to(top));
+            assert!((area(&s, "C") - want).abs() < want * 1e-5, "{top}: {} vs {want}", area(&s, "C"));
+        }
+    }
+
+    /// #41326: a plane that leans away and crosses only the lower two thirds of the sheet's
+    /// cylinder doesn't cut an extension off. The tube the search ended with hid its far end on the
+    /// sheet's own edge, and almost all of it came back up to 200 high; now it is refused, naming
+    /// the full turn, with a wall before the arc too.
+    #[test]
+    fn extend_up_to_a_plane_that_crosses_part_of_the_turn_is_refused() {
+        for (height, wall) in [(200, false), (1000, false), (20, true), (200, true), (1000, true)] {
+            let mut s = Session::default();
+            tall_arc(&mut s, wall, 90.0, height);
+            let before = s.doc.features.len();
+            // x = -6 at the bottom, and x = -10, past which the cylinder has nothing, at 2/3
+            let target = json!({"origin": [-6, 0, 0], "normal": [-1, 0, -6.0 / f64::from(height)]});
+            let ask = json!({"body": "C", "edges": [[0, 10, 0.5 * f64::from(height)]], "up_to": target});
+            let e = s.execute("surface.extend", &ask).unwrap_err().to_string();
+            // 1000 high the split along the target's sharp tip is refused by its own check first
+            let turn = e.contains("can't reach the target") && e.contains("past a full turn");
+            assert!(turn || height == 1000 && e.contains("split face"), "{height}, wall {wall}: {e}");
+            assert_eq!(s.doc.features.len(), before, "{height}, wall {wall}");
+        }
+    }
+
+    /// The issue's design (#41326) saved by the 0.73.0 release CLI (`solidcraft-cli run --save`)
+    /// with its second face, twice 1e4 (π - acos 0.6). It opens as saved and says that it came out
+    /// differently; Undo shows the one face.
+    #[test]
+    fn a_tall_extension_saved_doubled_by_0_73_0_is_rebuilt_whole_when_opened() {
+        let right = 1e4 * (std::f64::consts::PI - 0.6f64.det_acos());
+        let mut s = opened_0_62_0("surface-extend-up-to-closed-turn-0.73.0.sc");
+        assert!((area(&s, "C") - 2.0 * right).abs() < right * 1e-6, "shown as saved: {}", area(&s, "C"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("C came out differently") && said.contains("Undo"), "{said}");
+        assert!((area(&s, "C") - 2.0 * right).abs() < right * 1e-6, "kept as saved: {}", area(&s, "C"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "C") - right).abs() < right * 1e-6, "rebuilt: {} vs {right}", area(&s, "C"));
+    }
+
     /// A tube of radius 10, 20 high, trimmed by the sheet x = 0 to its half x > 0 (#38414).
     fn half_tube(s: &mut Session) {
         run(s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
