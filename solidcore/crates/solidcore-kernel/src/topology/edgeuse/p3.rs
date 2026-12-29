@@ -1819,8 +1819,11 @@ fn create_uv_trim_curve_fitted(
                 // Sometimes the uv curve can actually come back longer, due to noise. In
                 // that case, trim the uv curve.
                 if uv_ivl.max() > edge_domain.max() {
-                    let mut new_ivl = Extent1d::from_min_max(uv_ivl.min(), edge_domain.max());
                     if let Some(c) = uv_curves.first_mut() {
+                        // From where the curve starts now: the trim at its start may have
+                        // moved that up to a knot, past `uv_ivl.min()` (#43651).
+                        let start = c.natural_interval().min();
+                        let mut new_ivl = Extent1d::from_min_max(start, edge_domain.max());
                         // may snap sIvl by tol to existing knots
                         c.trim(k, &mut new_ivl, TrimMode::Notify)?;
                     }
