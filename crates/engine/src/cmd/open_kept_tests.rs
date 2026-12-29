@@ -3716,3 +3716,82 @@ fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
         }
     }
 }
+
+/// What the features of `s` say on their timeline rows, beside warnings: each feature's name with it.
+fn said_by_features(s: &mut Session) -> Vec<(String, String)> {
+    let reply = s.execute("document.inspect", &json!({"bodies": false, "timeline": "summary"})).unwrap();
+    let rows = reply["timeline"].as_array().or_else(|| reply["timeline"]["features"].as_array()).unwrap_or_else(|| panic!("{reply}"));
+    let texts = |f: &Value| {
+        [&f["note"], &f["notice"]["message"], &f["notice"]["action"]["label"]].map(|v| v.as_str().unwrap_or_default().to_string()).join("|")
+    };
+    rows.iter().map(|f| (f["name"].as_str().unwrap_or_default().to_string(), texts(f))).filter(|(_, said)| said != "||").collect()
+}
+
+/// #44107: a design opened with its saved model says what it said before it was saved: that a cut split a
+/// body, that a join kept bodies apart with the action that joins them, and that a hole's start moved. So
+/// does one whose file kept the final state only, and one in which a piece was renamed since; Compute All
+/// changes none of it. A model saved without the list opens as before, and one with a damaged list is refused.
+#[test]
+fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "Plate", "name": "Plate"})),
+        (
+            "solid.box",
+            json!({"length": 5, "width": 60, "height": 40, "corner": [20, -5, -5], "operation": "cut", "targets": ["Plate"], "name": "Slot"}),
+        ),
+        (
+            "solid.box",
+            json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0], "operation": "new", "body_name": "Block", "name": "Block"}),
+        ),
+        (
+            "solid.box",
+            json!({"length": 20, "width": 20, "height": 20, "corner": [120, 20, 0], "operation": "join", "targets": ["Block"], "name": "Second"}),
+        ),
+        ("solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [200, 0, 0], "operation": "new", "body_name": "Pad", "name": "Pad"})),
+        ("solid.hole", json!({"position": [215, 15, 30], "direction": [0, 0, -1], "diameter": 5, "depth": 4, "name": "Hole"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let said = said_by_features(&mut s);
+    assert_eq!(said.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Slot", "Second", "Hole"], "{said:?}");
+    assert!(said[0].1.contains("split `Plate` into 2 bodies") && said[1].1.ends_with("|Make one body") && said[2].1.contains("10 mm"), "{said:?}");
+
+    let saved = s.model.saved(&s.doc).unwrap();
+    let mut opened = Session::opened((*s.doc).clone(), Some(&saved));
+    assert_eq!(opened.model.last_recomputed, 0, "taken from the file");
+    assert_eq!(said_by_features(&mut opened), said);
+    // Saved again without a rebuild between, it is the same model.
+    assert_eq!(opened.model.saved(&opened.doc).unwrap().records["feature_notes"], saved.records["feature_notes"]);
+    opened.execute("timeline.compute_all", &json!({})).unwrap();
+    assert_eq!(said_by_features(&mut opened), said);
+    let mut thinned = Session::opened((*s.doc).clone(), Some(&final_state_only(&saved)));
+    assert_eq!(said_by_features(&mut thinned), said);
+
+    // A piece renamed: the note names it, with its volume, now, opened and rebuilt.
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| name.starts_with("Plate (")).unwrap();
+    s.execute("body.rename", &json!({"body": piece, "name": "Offcut"})).unwrap();
+    let renamed = said_by_features(&mut s);
+    assert!(renamed[0].1.contains("`Offcut` (") && !renamed[0].1.contains('?') && !renamed[0].1.contains(&piece), "{renamed:?}");
+    let mut opened = Session::opened((*s.doc).clone(), Some(&s.model.saved(&s.doc).unwrap()));
+    assert_eq!(said_by_features(&mut opened), renamed);
+    opened.execute("timeline.compute_all", &json!({})).unwrap();
+    assert_eq!(said_by_features(&mut opened), renamed);
+
+    // As a model saved before.
+    let mut older = s.model.saved(&s.doc).unwrap();
+    older.records.as_object_mut().unwrap().remove("feature_notes");
+    for state in older.records["states"].as_array_mut().unwrap() {
+        state.as_object_mut().unwrap().remove("feature_notes");
+    }
+    let mut opened = Session::opened((*s.doc).clone(), Some(&older));
+    assert_eq!((opened.model.last_recomputed, said_by_features(&mut opened)), (0, Vec::new()));
+    // Notes of a list that isn't there, and one feature's twice.
+    let mut lost = s.model.saved(&s.doc).unwrap();
+    lost.records.as_object_mut().unwrap().remove("feature_notes");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &lost).is_err());
+    let mut twice = s.model.saved(&s.doc).unwrap();
+    let first = twice.records["feature_notes"][0].clone();
+    twice.records["feature_notes"][1] = first;
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &twice).is_err());
+}
