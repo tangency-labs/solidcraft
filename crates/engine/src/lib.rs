@@ -1586,6 +1586,16 @@ impl ComputedCommands {
         Ok(reply)
     }
 
+    /// Run one more command on the computed copy, after the ones it holds, as a step and an undo step
+    /// of its own. One that fails is not among them.
+    pub fn execute_after(&mut self, id: &str, params: &Value) -> Result<()> {
+        let stop = self.computed.stop.clone();
+        let step = stop.within(|| ComputedCommand::run(&mut self.computed, id, params))?;
+        self.step_undo = None;
+        self.steps.push(step);
+        Ok(())
+    }
+
     /// The design as the computed commands leave it.
     pub fn computed_doc(&self) -> &Arc<Document> {
         &self.computed.doc
@@ -8438,8 +8448,11 @@ impl Session {
         }
         // Visibility may have changed while the worker ran. Undoing its first command must
         // restore that current view, including sketches, folders and joint glyphs.
-        if let Some(before) = prepared.computed.undo.first_mut() {
-            before.visibility.clone_from(&self.visibility);
+        let shown = &prepared.source.visibility;
+        for (n, before) in prepared.computed.undo.iter_mut().enumerate() {
+            if n == 0 || before.visibility == *shown {
+                before.visibility.clone_from(&self.visibility);
+            }
         }
         for step in &prepared.steps {
             // Every command folded into the step, in order, as a replay runs them: the first from

@@ -4382,6 +4382,39 @@ fn small_copies_that_wait_go_in_together() {
     assert_eq!((h.app.deferred_queue.len(), h.app.pastes.len()), (0, 0));
 }
 
+/// Copies that wait behind one that computes are computed with it, and are still operations of their
+/// own: each has its undo step, and one cancelled meanwhile is not pasted, nor is its name said
+/// (#42177 review).
+#[test]
+fn copies_computed_together_stay_operations_of_their_own() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 4));
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    // The second, alone; then the third with the three behind it, one of which goes meanwhile.
+    let ctx = egui::Context::default();
+    while !h.app.deferred.as_mut().expect("the second computes").finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.poll_deferred(&ctx);
+    let job = h.app.deferred.as_ref().expect("the third computes");
+    assert_eq!((job.ahead.len(), h.app.deferred_queue.len(), component_names(&h).len()), (3, 3, before + 2));
+    let gone = h.app.deferred_queue.get(1).map(|(_, _, serial)| format!("history:{serial}")).unwrap();
+    crate::operations::control(&mut h.app, &json!({ "cancel": gone })).unwrap();
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 5, "{:?}", status(&h));
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1, Left:1, Left:1, Left:1".into(), false)));
+    assert_eq!(h.app.session.selection.len(), 5);
+    h.app.apply_off_thread = None;
+    for left in (0..5).rev() {
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(component_names(&h).len(), before + left, "an undo step each");
+    }
+}
+
 /// What waits goes on by itself: while the next command can start, the next frame is asked for at once,
 /// whether or not anything on screen moves (#42177 review). Here two undos asked for during a paste,
 /// a frame each after its copies, looked at through a context of its own, which nothing else asks.

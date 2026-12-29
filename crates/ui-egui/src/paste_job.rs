@@ -49,6 +49,27 @@ pub(crate) fn runs(id: &str) -> bool {
     id == HERE || id == FROM_DESIGN
 }
 
+/// How long a worker goes on with the copies that wait behind the one it computes. A design copy, a
+/// thread and a frame for each made a paste of 240 small parts take 1.6 times as long as one run on
+/// the window thread; a large copy is past this by itself, and lands alone (#42177 review). A Cancel
+/// loses no more than this of small ones.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const TOGETHER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The copies that wait right behind the paste `serial`, which its worker goes on with: their
+/// operations and parameters. Only those of components of this design: what another design copied is
+/// put in place for each paste ([`prepare`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ahead(app: &SolveApp, id: &str, serial: u64) -> impl Iterator<Item = (u64, Value)> {
+    let queued = app.deferred_queue.iter().filter(move |_| id == HERE);
+    queued.take_while(move |(next, _, asked)| next == HERE && *asked > serial).map(|(_, params, asked)| (*asked, params.clone()))
+}
+
+/// Whether the copies `ahead` still wait, in the order they were computed in.
+pub(crate) fn still_ahead(app: &SolveApp, ahead: &[u64]) -> bool {
+    app.deferred_queue.len() >= ahead.len() && app.deferred_queue.iter().zip(ahead).all(|((_, _, queued), ahead)| queued == ahead)
+}
+
 /// Paste independent copies of components of this design: `asked`, the parameters of each
 /// `component.paste_new`, into the placement `into`. False when the first of them failed at once.
 pub(crate) fn components(app: &mut SolveApp, asked: Vec<Value>, names: Vec<String>, into: Vec<u64>) -> bool {

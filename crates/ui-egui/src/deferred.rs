@@ -63,6 +63,9 @@ pub struct Deferred {
     /// The finished command, for one its worker computes whole ([`computes_whole`]): in before
     /// `done` says so.
     whole: Option<std::sync::mpsc::Receiver<Whole>>,
+    /// The copies of a paste its worker goes on with ([`crate::paste_job::ahead`]): they stay in the
+    /// queue until they land with it.
+    pub(crate) ahead: Vec<u64>,
 }
 
 /// A command computed whole beside the window, or why it failed.
@@ -83,6 +86,7 @@ impl Deferred {
             serial: crate::operations::serial(),
             kept: None,
             whole: None,
+            ahead: Vec::new(),
         };
         (job, tx)
     }
@@ -115,6 +119,7 @@ impl Deferred {
             serial: crate::operations::serial(),
             kept: None,
             whole: None,
+            ahead: Vec::new(),
         };
         (job, tx)
     }
@@ -517,9 +522,13 @@ impl SolveApp {
         let revision = self.session.revision;
         let selected_before = self.session.selection.clone();
         let all_bodies = self.session.selection_all_bodies;
-        let r = whole
-            .and_then(|prepared| self.session.accept_commands(prepared).map_err(|e| e.to_string()))
-            .and_then(|replies| replies.into_iter().next_back().map(|(_, reply)| reply).ok_or_else(|| NO_RESULT.to_string()));
+        let r = whole.and_then(|prepared| self.session.accept_commands(prepared).map_err(|e| e.to_string())).and_then(|replies| {
+            let mut replies = replies.into_iter().map(|(_, reply)| reply);
+            let first = replies.next().ok_or_else(|| NO_RESULT.to_string())?;
+            // The copies computed with it ([`crate::paste_job::ahead`]) are the next in the queue.
+            self.landed_with.extend(self.deferred_queue.drain(..replies.len()).zip(replies));
+            Ok(first)
+        });
         if crate::drawing_workspace::selection_is_drawings(self) {
             // The command selected in the model, and the picks here are those of a sheet that has the
             // focus by now. Pinned by `a_paste_that_ends_leaves_the_picks_of_a_focused_sheet`.
@@ -527,6 +536,16 @@ impl SolveApp {
             self.session.selection_all_bodies = all_bodies;
         }
         self.after_command(id, params, revision, selected_before, r)
+    }
+
+    /// Each copy that landed with the one just finished is finished as if it had landed after it.
+    fn finish_landed_with(&mut self) {
+        for ((id, params, serial), reply) in std::mem::take(&mut self.landed_with) {
+            let selected = self.session.selection.clone();
+            let r = self.after_command(&id, &params, self.session.revision, selected, Ok(reply));
+            crate::paste_job::finished(self, serial, &r);
+            crate::operations::ended(self, &format!("history:{serial}"), crate::operations::Outcome::Done);
+        }
     }
 
     /// A file being read, picked or written, during which no command runs ([`Self::run`]).
@@ -660,6 +679,7 @@ impl SolveApp {
         crate::paste_job::finished(self, serial, result);
         crate::joint_drag::heavy_finished(self, serial, result);
         self.finish_plane_change(serial, result);
+        self.finish_landed_with();
     }
 
     /// Run the command computing as the operation `serial` now, waiting for the rest of its
@@ -753,7 +773,8 @@ impl SolveApp {
                             // A paste selects what it pasted, whatever was picked before.
                             prepared.whatever_is_selected(&self.session);
                         }
-                        !prepared.is_current(&self.session)
+                        // One of the copies computed with it was taken out of the queue.
+                        !prepared.is_current(&self.session) || !crate::paste_job::still_ahead(self, &job.ahead)
                     }
                     _ => job.revision != self.session.revision,
                 };
@@ -882,6 +903,7 @@ impl SolveApp {
             serial,
             kept: Some(kept),
             whole: None,
+            ahead: Vec::new(),
         })
     }
 
@@ -903,6 +925,7 @@ impl SolveApp {
         let copy = self.session.scratch();
         let command = (id.to_string(), params.clone());
         let commands = [command.clone()];
+        let (ahead, after): (Vec<u64>, Vec<Value>) = crate::paste_job::ahead(self, id, serial).unzip();
         let quality = crate::prefs::drawn_quality(self);
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
@@ -916,9 +939,17 @@ impl SolveApp {
         #[cfg(target_os = "windows")]
         let worker = worker.stack_size(8 * 1024 * 1024);
         let spawned = worker.spawn(move || {
+            let since = std::time::Instant::now();
             let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
                 files.run(|| {
-                    let prepared = copy.compute_commands(&commands, None).map_err(|e| e.to_string())?;
+                    let mut prepared = copy.compute_commands(&commands, None).map_err(|e| e.to_string())?;
+                    let [(id, _)] = &commands;
+                    for params in after {
+                        // One that fails is computed again alone, and says why.
+                        if watching.is_cancelled() || since.elapsed() > crate::paste_job::TOGETHER || prepared.execute_after(id, &params).is_err() {
+                            break;
+                        }
+                    }
                     // Its meshes only spare the window making them: without them it still lands.
                     let _ = prepared.warm_display(quality, || !watching.is_cancelled());
                     Ok(prepared)
@@ -952,6 +983,7 @@ impl SolveApp {
             serial,
             kept: None,
             whole: Some(whole),
+            ahead,
         }))
     }
 
@@ -996,6 +1028,7 @@ impl SolveApp {
             serial,
             kept: None,
             whole: None,
+            ahead: Vec::new(),
         })
     }
 }
