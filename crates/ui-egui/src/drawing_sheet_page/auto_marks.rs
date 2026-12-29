@@ -9,7 +9,7 @@ use std::sync::Arc;
 use cad_values::Vec2;
 use egui::{Color32, Pos2, Stroke};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::ids::encode;
+use solidcraft_engine::doc::{drawing::dimension::ModelEdge, ids::encode};
 use solidcraft_engine::drawing_scene::{self, AutoMarkState};
 use solidcraft_engine::geom::Seg2Geom;
 use solidcraft_engine::geom::paper::Item;
@@ -23,6 +23,40 @@ pub(crate) struct State {
     drawn: Arc<[AutoMarkState]>,
     /// The one picked, as the last frame drew it.
     picked: Option<AutoMarkState>,
+}
+
+/// Which automatic mark of the sheet: the rim it stands on, in its view.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Which {
+    view: u64,
+    reference: ModelEdge,
+    /// Whether it is a centre line, not a centre mark.
+    pub line: bool,
+}
+
+impl Which {
+    pub(crate) fn of(mark: &AutoMarkState) -> Self {
+        Self { view: mark.view, reference: mark.reference.clone(), line: mark.line }
+    }
+
+    /// What names it in a menu row.
+    pub(crate) fn params(&self) -> Value {
+        json!({"view": encode(self.view), "reference": self.reference})
+    }
+
+    fn is(&self, mark: &AutoMarkState) -> bool {
+        self.view == mark.view && self.reference == mark.reference
+    }
+}
+
+/// `which` as the last frame drew it.
+pub(crate) fn find(app: &SolveApp, which: &Which) -> Option<AutoMarkState> {
+    app.drawing_workspace.page.auto_marks.drawn.iter().find(|mark| which.is(mark)).cloned()
+}
+
+/// Whether `which` is the mark picked on the sheet.
+pub(super) fn is_picked(app: &SolveApp, which: &Which) -> bool {
+    picked(app).is_some_and(|mark| which.is(mark))
 }
 
 fn same(a: &AutoMarkState, b: &AutoMarkState) -> bool {
@@ -42,6 +76,16 @@ pub(super) fn keep(app: &mut SolveApp, drawn: Arc<[AutoMarkState]>) {
 pub(super) fn at(app: &SolveApp, point: Vec2, on: OnScreen) -> Option<AutoMarkState> {
     let drawn = &app.drawing_workspace.page.auto_marks.drawn;
     drawing_scene::auto_mark_hit(drawn, point, HOVER_BAND / on.scale).and_then(|index| drawn.get(index)).cloned()
+}
+
+/// Every automatic mark under paper point `point`, the one [`at`] finds first.
+pub(super) fn all_at(app: &SolveApp, point: Vec2, on: OnScreen) -> Vec<AutoMarkState> {
+    let mut left = app.drawing_workspace.page.auto_marks.drawn.to_vec();
+    let mut found = Vec::new();
+    while let Some(index) = drawing_scene::auto_mark_hit(&left, point, HOVER_BAND / on.scale) {
+        found.push(left.remove(index));
+    }
+    found
 }
 
 /// Pick `mark`, in place of the selection, as a click on anything else replaces it.
@@ -88,6 +132,12 @@ pub(super) fn paint_lit(app: &SolveApp, painter: &egui::Painter, on: OnScreen, h
     let t = solidcraft_theme::Tokens::get();
     let picked = picked(app);
     paint(painter, on, picked.into_iter().chain(hover), t.accent, t.space_2);
+}
+
+/// Paint `which` alone, for the row of the menu the pointer is on.
+pub(super) fn paint_listed(app: &SolveApp, painter: &egui::Painter, on: OnScreen, which: &Which) {
+    let t = solidcraft_theme::Tokens::get();
+    paint(painter, on, find(app, which).as_ref(), t.accent, t.space_2);
 }
 
 /// The reference `drawing.auto_center_mark.exclude` and `include` take for `mark`'s rim.

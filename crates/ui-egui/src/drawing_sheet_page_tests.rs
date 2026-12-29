@@ -10907,6 +10907,70 @@ fn line_ends(h: &mut Harness) -> [Vec2; 2] {
     })
 }
 
+/// Two views in one place draw their automatic centre lines over each other: Select Other lists both
+/// lines and both views, each to be chosen, and the choice holds on those same things only. With Shift
+/// a view joins what was selected before the right-click, though that picked the line (#37120).
+#[test]
+fn select_other_tells_marks_apart_and_adds_to_what_was_selected() {
+    let (mut h, view, ends) = shaft_with_centre_line();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    h.app.run("drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true})).unwrap();
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [60, 250], "content": "Aside"})).unwrap();
+    settle(&mut h);
+    let id = |view: &str| solidcraft_engine::doc::ids::decode(view).unwrap();
+    let views = [id(&view), id(made["view"].as_str().unwrap())];
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes[0].id;
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let middle = ends[0].lerp(ends[1], 0.5);
+    let on_lines = on_screen(middle.x, middle.y);
+    let right_click = |h: &mut Harness, at: [f32; 2], shift: bool| {
+        h.step(&json!({"click": at, "button": "right", "shift": shift})).unwrap();
+        h.frames(3);
+        crate::context_menu::sheet_under_rows(&h.app)
+    };
+    let choose = |h: &mut Harness, row: &crate::ui_kit::Item| {
+        let at = h.app.viewport.context_menu.unwrap();
+        crate::context_menu::select_listed(&mut h.app, row, at);
+        crate::context_menu::close(&mut h.app);
+        h.frames(3);
+    };
+    let picked = |h: &Harness| -> Vec<u64> {
+        h.app.session.selection.iter().filter_map(|s| if let Sel::Drawing { object, .. } = s { Some(*object) } else { None }).collect()
+    };
+    let line_of = |h: &Harness| auto_marks::picked(&h.app).map(|mark| mark.view);
+
+    let rows = right_click(&mut h, on_lines, false);
+    assert_eq!(rows.iter().filter(|row| row.label == "Center Line").count(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 4);
+    let first = line_of(&h).expect("the right-click picks the line on top");
+    let other = views[usize::from(views[0] == first)];
+    choose(&mut h, &rows[1]);
+    assert_eq!(line_of(&h), Some(other), "the line beneath it is picked");
+    let rows = right_click(&mut h, on_lines, false);
+    assert_eq!(line_of(&h), Some(other), "and the next right-click is about it");
+    assert_eq!(rows.len(), 4);
+
+    // The view beneath, chosen on the lines, is no choice where only the two views lie.
+    choose(&mut h, &rows[3]);
+    let beneath = picked(&h);
+    assert_eq!(beneath.len(), 1);
+    let rows = right_click(&mut h, on_screen(middle.x, middle.y + 6.0), false);
+    assert_eq!(rows.len(), 2);
+    assert_ne!(picked(&h), beneath, "the view on top is taken there");
+    crate::context_menu::close(&mut h.app);
+
+    // With Shift, the view joins the note, and stays what the next right-click is about.
+    crate::viewport::select(&mut h.app, Some(Sel::Drawing { drawing, object: note }), false, false);
+    h.frames(2);
+    let rows = right_click(&mut h, on_lines, true);
+    assert!(picked(&h).is_empty() && line_of(&h).is_some(), "the line is picked in the note's place");
+    choose(&mut h, &rows[3]);
+    assert_eq!(picked(&h), [note, beneath[0]]);
+    right_click(&mut h, on_lines, false);
+    assert_eq!(picked(&h), [note, beneath[0]]);
+    assert_eq!(line_of(&h), None);
+}
+
 /// A right-click on the end of an automatic centre line that reaches past its view opens the
 /// line's menu, as a click there picks the line.
 #[test]

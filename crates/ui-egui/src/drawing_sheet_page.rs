@@ -332,7 +332,7 @@ pub struct Page {
     listed: Option<Under>,
     /// What was chosen from that list last, and the list: a right-click that finds the same objects
     /// again is about it.
-    chosen: Option<(Vec<Under>, solidcraft_engine::Sel)>,
+    chosen: Option<(Vec<Under>, Under)>,
     /// The sheet the last frame drew and where its paper was on screen: a right-click's menu finds
     /// the model line under the pointer with it ([`line_under`]).
     drawn_at: Option<(u64, OnScreen)>,
@@ -526,12 +526,22 @@ pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
 }
 
 /// Something under the pointer on the sheet, as its menu's Select Other lists it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Under {
     /// An object of the drawing, by its id.
     Object(u64),
     /// An automatic centre mark, or centre line: part of its view, picked on its own.
-    AutoMark { line: bool },
+    AutoMark(auto_marks::Which),
+}
+
+impl Under {
+    /// Whether it is selected, or for an automatic mark picked.
+    fn is_selected(&self, app: &SolveApp) -> bool {
+        match self {
+            Self::Object(id) => app.session.selection.iter().any(|sel| matches!(sel, solidcraft_engine::Sel::Drawing { object, .. } if object == id)),
+            Self::AutoMark(which) => auto_marks::is_picked(app, which),
+        }
+    }
 }
 
 /// Every object of the open drawing under screen point `at` on the sheet the last frame drew: what
@@ -546,19 +556,24 @@ pub(crate) fn all_under(app: &SolveApp, at: Pos2) -> Vec<u64> {
 /// Light `under` alone on the sheet from the next frame on, or what is hovered and selected again.
 /// Whether that changes anything.
 pub(crate) fn light_listed(app: &mut SolveApp, under: Option<Under>) -> bool {
-    std::mem::replace(&mut app.drawing_workspace.page.listed, under) != under
+    let listed = &mut app.drawing_workspace.page.listed;
+    let changed = *listed != under;
+    *listed = under;
+    changed
 }
 
-/// Keep `sel`, chosen from `list`, for the next right-click there ([`chosen_from`]).
-pub(crate) fn keep_chosen(app: &mut SolveApp, list: Vec<Under>, sel: solidcraft_engine::Sel) {
-    app.drawing_workspace.page.chosen = Some((list, sel));
+/// Keep `chosen` from `list` for the next right-click there ([`chosen_from`]).
+pub(crate) fn keep_chosen(app: &mut SolveApp, list: Vec<Under>, chosen: Under) {
+    app.drawing_workspace.page.chosen = Some((list, chosen));
 }
 
-/// What was chosen from `list` last, while it is still all that is selected: the menu opened there
-/// again is about it, not about what covers it.
-pub(crate) fn chosen_from(app: &SolveApp, list: &[Under]) -> Option<solidcraft_engine::Sel> {
-    let (chosen_from, sel) = app.drawing_workspace.page.chosen.as_ref()?;
-    (chosen_from == list && app.session.selection.as_slice() == std::slice::from_ref(sel)).then(|| sel.clone())
+/// What was chosen from the things in `list` last, while it is still selected: the menu opened on
+/// the same things again is about it, not about what covers it. Of two marks as near the pointer,
+/// either may come first, so their order says nothing.
+pub(crate) fn chosen_from(app: &SolveApp, list: &[Under]) -> Option<Under> {
+    let (of, chosen) = app.drawing_workspace.page.chosen.as_ref()?;
+    let same = of.len() == list.len() && of.iter().all(|under| list.contains(under));
+    (same && chosen.is_selected(app)).then(|| chosen.clone())
 }
 
 /// The model line under screen point `at` on the sheet the last frame drew, within the band the
@@ -592,8 +607,8 @@ pub(crate) fn clear_view_selection(app: &mut SolveApp) -> bool {
 
 /// The automatic centre mark or line under screen point `at` on the sheet the last frame drew,
 /// inside its view: `None` where something placed on the view is under the pointer (#34859).
-pub(crate) fn auto_mark_under(app: &SolveApp, at: Pos2) -> Option<drawing_scene::AutoMarkState> {
-    let (_, on_screen) = app.drawing_workspace.page.drawn_at?;
+pub(crate) fn auto_marks_under(app: &SolveApp, at: Pos2) -> Vec<drawing_scene::AutoMarkState> {
+    let Some((_, on_screen)) = app.drawing_workspace.page.drawn_at else { return Vec::new() };
     let over_placed = match &app.drawing_workspace.page.hover {
         Some(solidcraft_engine::Sel::Drawing { object, .. }) => {
             app.session.drawing(drawing_scene::CMD).ok().is_none_or(|drawing| drawing.view(*object).is_none())
@@ -601,9 +616,9 @@ pub(crate) fn auto_mark_under(app: &SolveApp, at: Pos2) -> Option<drawing_scene:
         _ => false,
     };
     if over_placed {
-        return None;
+        return Vec::new();
     }
-    auto_marks::at(app, on_screen.paper(at), on_screen)
+    auto_marks::all_at(app, on_screen.paper(at), on_screen)
 }
 
 /// The sheet's selected drawing view, shared by every camera that shows that sheet.
@@ -1081,7 +1096,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     app.drawing_workspace.page.objects = view.objects.clone();
     // A choice from the menu's list ends with its selection: selecting the same object again later,
     // on its own, says nothing about what covers it elsewhere.
-    if app.drawing_workspace.page.chosen.as_ref().is_some_and(|(_, sel)| app.session.selection.as_slice() != std::slice::from_ref(sel)) {
+    if app.drawing_workspace.page.chosen.as_ref().is_some_and(|(_, chosen)| !chosen.is_selected(app)) {
         app.drawing_workspace.page.chosen = None;
     }
     // A right-click, as in the model and a sketch: it finishes the tool in hand, keeping its work as
@@ -1148,9 +1163,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
     // The menu's list of what is under the pointer lights the one it is on, and nothing else.
-    match app.drawing_workspace.page.listed {
-        Some(Under::Object(object)) => lit = vec![object],
-        Some(Under::AutoMark { .. }) => lit.clear(),
+    match &app.drawing_workspace.page.listed {
+        Some(Under::Object(object)) => lit = vec![*object],
+        Some(Under::AutoMark(_)) => lit.clear(),
         None => {}
     }
     lit.retain(|object| !live.contains(object));
@@ -1159,8 +1174,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
     }
-    if !matches!(app.drawing_workspace.page.listed, Some(Under::Object(_))) {
-        auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref());
+    match &app.drawing_workspace.page.listed {
+        Some(Under::Object(_)) => {}
+        Some(Under::AutoMark(which)) => auto_marks::paint_listed(app, &painter, at, which),
+        None => auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref()),
     }
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
