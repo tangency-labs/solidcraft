@@ -1994,7 +1994,7 @@ fn smooth_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
 /// The faces of the surface body `sheet` joined to its face `face`, edge to edge, and through
 /// those faces' neighbours in turn: the whole sheet the face is part of, in face order, however
 /// its faces meet (smoothly or at a crease, #17250). Only `face` for a closed body.
-fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
+pub fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
     sheet.require_brep("a split tool")?;
     let r = sheet.record();
     if r.faces.get(face).is_none() {

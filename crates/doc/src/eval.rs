@@ -43144,7 +43144,9 @@ fn eval_feature_kind(
                                     )));
                                 }
                                 if parts.len() < 2 {
-                                    let why = LeftWhole::of(&mb.body, &shown, Some(&[face]))?.why(doc);
+                                    // the faces the split tried: the whole sheet the face belongs to
+                                    let tried = kernel::whole_sheet(&shown, face)?;
+                                    let why = LeftWhole::of(&mb.body, &shown, Some(&tried))?.why(doc);
                                     return Err(DocError::Invalid(format!("the tool face does not cut `{body}` through, even extended{why}")));
                                 }
                                 traced(parts)?
@@ -48167,20 +48169,21 @@ enum LeftWhole {
 }
 
 impl LeftWhole {
-    /// `faces` of `tool`, or all of them, against `body`.
+    /// `faces` of `tool`, or all of them, against `body`. Faces are a sheet, whatever body they are of.
     fn of(body: &Body, tool: &Body, faces: Option<&[usize]>) -> Result<LeftWhole> {
         let all = |b: &Body| (0..b.face_count()).collect::<Vec<_>>();
+        let sheet = faces.is_some() || tool.is_surface();
         let of_tool = faces.map_or_else(|| all(tool), <[usize]>::to_vec);
         Ok(match kernel::faces_closest(body, &all(body), tool, &of_tool) {
             Ok(Some(near)) if near.distance < TOUCHING_MM => {
-                if tool.is_surface() {
+                if sheet {
                     LeftWhole::Stops
                 } else {
                     LeftWhole::Touches
                 }
             }
             Ok(Some(near)) if !body.is_surface() && body.contains(near.to) => LeftWhole::Within,
-            Ok(Some(near)) if !tool.is_surface() && tool.contains(near.from) => LeftWhole::Around,
+            Ok(Some(near)) if !sheet && tool.contains(near.from) => LeftWhole::Around,
             Ok(Some(near)) => LeftWhole::Clear(near.distance),
             Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
             Ok(None) | Err(_) => LeftWhole::Unknown,

@@ -567,7 +567,21 @@ fn split_body_says_how_a_tool_that_does_not_cut_lies() {
     let curves = run("sketch.line", json!({"points": [[5, 4], [5, 6]]}))["created"]["curves"].clone();
     run("sketch.finish", json!({}));
     run("surface.extrude", json!({"sketch": "Within", "curves": curves, "distance": 2, "body_name": "Within"}));
+    run("sketch.create", json!({"plane": "XY", "name": "Bent"}));
+    let curves = run("sketch.line", json!({"points": [[40, -5], [40, 5], [5, 5]]}))["created"]["curves"].clone();
+    run("sketch.finish", json!({}));
+    run("surface.extrude", json!({"sketch": "Bent", "curves": curves, "distance": 20, "body_name": "Bent"}));
+    run("solid.box", json!({"corner": [-5, 5, -5], "length": 10, "width": 25, "height": 30, "body_name": "Block"}));
     for (tool, point, sheet, says) in [
+        // its other face is tried too, and reaches the cube
+        (
+            "Bent",
+            [40, 0, 10],
+            "extended",
+            "the tool face does not cut `Cube` through, even extended: the tool reaches the body, but does not go all the way through",
+        ),
+        // a face of a solid is a sheet as well
+        ("Block", [0, 5, 22], "faces", "the tool faces do not cut the body through: the tool ends inside the body"),
         ("Away", [50, 2, 10], "extended", "the tool face does not cut `Cube` through, even extended: the tool misses the body by 40.000 mm"),
         ("Away", [50, 2, 10], "body", "the tool faces do not cut the body through: the tool misses the body by 40.000 mm"),
         ("Away", [50, 2, 10], "faces", "the tool faces do not cut the body through: the tool misses the body by 40.000 mm"),

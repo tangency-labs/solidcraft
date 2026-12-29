@@ -226,6 +226,13 @@ pub fn sheet_ends_inside(body: &Body, sheet: &Body, faces: &[usize]) -> Result<b
     solidcraft_kernel_solidcore::sheet_ends_inside(body, sheet, faces)
 }
 
+/// [`solidcraft_kernel_solidcore::whole_sheet`]: the faces of the sheet a face belongs to, which
+/// [`split_body`] tries where the face alone leaves the body whole.
+pub fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::whole_sheet(sheet, face)
+}
+
 /// [`solidcraft_kernel_solidcore::touch_on_plane`]: where a plane crosses a place at which a
 /// body touches itself.
 pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {

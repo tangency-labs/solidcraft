@@ -1709,6 +1709,14 @@ pub fn sheet_ends_inside(_body: &Body, _sheet: &Body, _faces: &[usize]) -> Resul
     Ok(false)
 }
 
+/// The faces of the sheet a face belongs to: the face alone in the stub build.
+///
+/// # Errors
+/// None in the stub build.
+pub fn whole_sheet(_sheet: &Body, face: usize) -> Result<Vec<usize>> {
+    Ok(vec![face])
+}
+
 /// Where a plane crosses a place at which a body touches itself: never asked in the stub build.
 ///
 /// # Errors

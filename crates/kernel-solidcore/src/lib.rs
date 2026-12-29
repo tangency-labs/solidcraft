@@ -69,7 +69,7 @@ pub use prism::extrude_planar_regions;
 /// registered kernel first.
 pub use splitface::{
     sheet_ends_inside, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_body_not_continued, split_faces,
-    split_faces_where_crossed, split_faces_with_map, touch_on_plane,
+    split_faces_where_crossed, split_faces_with_map, touch_on_plane, whole_sheet,
 };
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
