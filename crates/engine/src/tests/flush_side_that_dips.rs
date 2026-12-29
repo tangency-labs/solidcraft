@@ -343,6 +343,49 @@ fn a_plate_whose_side_waves_through_a_box_is_joined_to_two_bodies_at_once() {
     }
 }
 
+/// #37415: a 40 x 8 x 1 plate whose side waves up to 0.008 mm through the top of two boxes that meet
+/// end to end, joined to them, a peg, a lid and a cube apart from it at once. The union is right and was
+/// refused: beside a loose edge the points between the dip and the box's top lie on the plate's end face.
+/// By hand: the plate is 320 less the integral of its side (0.013510); the boxes add 42 x 3 x 1.75, of
+/// which 0.75 times the dips' area (0.047281) is the plate's; the peg 1 x 2 x 1.55 below them, the lid 48 and
+/// the cube 1.
+#[test]
+fn a_plate_whose_side_waves_through_two_boxes_is_joined_to_five_bodies_at_once() {
+    let heights = [
+        0.0,
+        0.0,
+        -0.006682103983160345,
+        0.004910732438078974,
+        -0.003962047534737047,
+        0.0077566587352757435,
+        -0.00546110817588104,
+        0.0018924899661169124,
+        0.010427038335641148,
+        -0.002604410261160233,
+        -0.005796573879402325,
+    ];
+    let points: Vec<[f64; 2]> = (0_u32..).zip(heights).map(|(i, y)| [4.0 * f64::from(i), y]).collect();
+    let mut commands = plate_with_side(&points, 2, 1.0);
+    for (id, params) in &mut commands {
+        if *id == "sketch.line" {
+            *params = json!({"points": [points[0], [0, 8], [40, 8], points[points.len() - 1]], "infer": false});
+        }
+    }
+    let bodies = [
+        ("B1", [-1.0, -3.0, 0.25], [20.84, 3.0, 1.75]),
+        ("B2", [19.84, -3.0, 0.25], [21.16, 3.0, 1.75]),
+        ("Peg", [-0.7, -5.0, 0.35], [1.0, 2.5, 1.55]),
+        ("Lid", [8.0, 7.0, 0.0], [24.0, 3.0, 1.0]),
+        ("Far", [49.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+    ];
+    commands.extend(bodies.map(|(name, corner, [length, width, height])| {
+        ("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "new", "body_name": name}))
+    }));
+    commands.push(("solid.combine", json!({"target": "Plate", "tools": bodies.map(|b| b.0), "operation": "join"})));
+    let volume = combined(&commands);
+    assert!(volume.as_ref().is_ok_and(|v| (v - 592.55103).abs() < 2e-5), "{volume:?}");
+}
+
 /// #37415: a plate whose lower side waves through the box's top at a clear angle, joined to the box,
 /// to the box and a peg that stands 2 mm out of it (1 x 2 x 4 mm more) at once, and cut by a box. The
 /// first join and the cut came out with a rise or dip of the side lost, 0.0085 and 0.138 mm³ too large:
