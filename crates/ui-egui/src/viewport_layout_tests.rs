@@ -1822,3 +1822,15 @@ fn navigator_position_moves_all_styles_and_keeps_overlays_clear() {
         }
     }
 }
+
+#[test]
+fn cube_scales_down_before_a_small_window_hides_the_navigator() {
+    use crate::prefs::NavigatorStyle;
+    use crate::viewport::navigator_extent;
+    let view = vec2(640.0, 375.0);
+    let extent = navigator_extent(NavigatorStyle::Cube, view);
+    assert_eq!(extent, 125.0);
+    assert!(crate::small_window::navigator_shown(vec2(900.0, 600.0), view, extent));
+    assert_eq!(navigator_extent(NavigatorStyle::Axes, view), 116.0);
+    assert_eq!(navigator_extent(NavigatorStyle::Custom, view), 112.0);
+}

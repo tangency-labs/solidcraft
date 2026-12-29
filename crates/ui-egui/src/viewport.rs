@@ -10210,6 +10210,14 @@ pub(crate) fn axis_view_size(style: crate::prefs::NavigatorStyle) -> f32 {
         crate::prefs::NavigatorStyle::Custom => navigator_controls::SIZE,
     }
 }
+
+/// Fit the cube into the same third of the view a small window allows
+/// for the other navigators. Its labels and click targets scale together.
+pub(crate) fn navigator_extent(style: crate::prefs::NavigatorStyle, view: egui::Vec2) -> f32 {
+    let size = axis_view_size(style);
+    if style == crate::prefs::NavigatorStyle::Cube { (view.min_elem() / 3.0).clamp(navigator_controls::SIZE, size) } else { size }
+}
+
 // Keep command panels anchored independently of the navigator's display size.
 pub const AXIS_VIEW_CLEARANCE: f32 = 168.0;
 
@@ -18287,22 +18295,23 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
             let style = crate::view_gizmo::style(app);
             // A small window's view shows the navigator only while it takes a third of its shorter side.
-            let fits =
-                crate::small_window::navigator_shown(ctx.content_rect().size(), crate::shell::panel_bounds(app, rect).size(), axis_view_size(style));
+            let view = crate::shell::panel_bounds(app, rect).size();
+            let extent = navigator_extent(style, view);
+            let fits = crate::small_window::navigator_shown(ctx.content_rect().size(), view, extent);
             let axis = crate::navigation_bar_view::canvas_caps(app).orbit && fits;
             let position = app.preferences.navigator_position;
             let (usable, full) = usable;
             let layout = if app.viewport.card {
-                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, egui::Vec2::ZERO, navigation, axis)
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, extent, position, egui::Vec2::ZERO, navigation, axis)
             } else if let Some(confirm) = app.viewport.host_confirm {
-                crate::viewport_layout::Layout::host_with_retained_confirm_at(rect, &usable, style, position, confirm, navigation, axis)
+                crate::viewport_layout::Layout::host_with_retained_confirm_at(rect, &usable, extent, position, confirm, navigation, axis)
             } else {
-                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, crate::view_confirm::size(app), navigation, axis)
+                crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, extent, position, crate::view_confirm::size(app), navigation, axis)
             };
             let layout = if position == crate::prefs::NavigatorPosition::TopRight {
                 let beside = crate::shell::navigator_clears(app)
                     .into_iter()
-                    .chain(crate::shell::collapsed_in_corner(app, rect, axis_view_size(style)))
+                    .chain(crate::shell::collapsed_in_corner(app, rect, extent))
                     .reduce(|a, b| if b.left() < a.left() { b } else { a });
                 layout.axis_left_of(beside)
             } else {
@@ -18485,7 +18494,7 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
         .filter(|layout| layout.viewport == rect || layout.viewport == crate::render_workspace::camera_rect(app, rect))
         .map(|layout| app.viewport.axis_glide.unwrap_or(layout.axis_view))
         .unwrap_or_else(|| {
-            let size = axis_view_size(crate::view_gizmo::style(app));
+            let size = navigator_extent(crate::view_gizmo::style(app), rect.size());
             let pos = app.preferences.navigator_position;
             let x = if pos.is_left() { rect.left() } else { rect.right() - size };
             let y = if pos.is_top() { rect.top() } else { rect.bottom() - size };

@@ -1,6 +1,7 @@
 //! A labelled navigator in the design's Front/Top frame. The bevels are real click
 //! targets. Project once so the paint, hover, click and control handles always agree.
 use super::*;
+use cad_geom::vector;
 use solidcraft_viewport::StandardView;
 
 // Leave space for the surrounding orbit, roll and Home controls at any angle.
@@ -15,15 +16,19 @@ struct Facet {
     face: Option<(StandardView, &'static str)>,
 }
 
+fn on_inner_side(p: Pos2, a: Pos2, b: Pos2) -> bool {
+    let point = |v: Pos2| Vec2::new(f64::from(v.x), f64::from(v.y));
+    cad_geom::polyline::segment_side(point(p), point(a), point(b)) > 0.0
+}
+
 impl Facet {
     // All polygons are convex, in clockwise screen order.
     fn contains(&self, p: Pos2) -> bool {
-        self.points.iter().zip(self.points.iter().cycle().skip(1)).all(|(&a, &b)| (b - a).rot90().dot(p - a) <= 0.001)
+        self.points.iter().zip(self.points.iter().cycle().skip(1)).all(|(&a, &b)| on_inner_side(p, a, b))
     }
 
     fn paint(&self, painter: &egui::Painter, t: &Tokens, scale: f32, hovered: bool) {
-        let n = self.direction;
-        let shade = 0.14 + 0.10 * n.x + 0.04 * n.y - 0.12 * n.z;
+        let shade = 0.14 + vector::dot(self.direction.into(), [0.10, 0.04, -0.12]);
         let fill = if hovered { t.navigator_hover } else { t.navigator_face.lerp_to_gamma(t.navigator_border, shade.clamp(0.0, 0.34) as f32) };
         let stroke = if hovered { Stroke::new(1.6, t.accent) } else { Stroke::new(0.9, t.navigator_border) };
         painter.add(Shape::convex_polygon(self.points.clone(), fill, stroke));
@@ -44,17 +49,20 @@ impl Facet {
 
 fn visible(cam: &Camera, center: Pos2, scale: f32) -> Vec<Facet> {
     let (r, u, b) = cam.basis();
-    let (r, u, b) = (cam.to_frame(r), cam.to_frame(u), cam.to_frame(b));
-    let project = |p: Vec3| center + vec2(p.dot(r) as f32, -p.dot(u) as f32) * (HALF * scale);
+    let axes = crate::view_compass::ViewAxes { right: cam.to_frame(r).into(), up: cam.to_frame(u).into(), back: cam.to_frame(b).into() };
+    let project = |p: Vec3| {
+        let ([x, y], _) = axes.pose(p.into());
+        center + vec2(x as f32, y as f32) * (HALF * scale)
+    };
     let mut facets = Vec::with_capacity(13);
     let mut add = |direction: Vec3, corners: &[Vec3], key: String, face| {
         // Standard top and bottom stop just short of the pole.
-        if direction.dot(b) <= 1e-5 {
+        if axes.pose(direction.into()).1 <= 1e-5 {
             return;
         }
         let mut points: Vec<_> = corners.iter().copied().map(project).collect();
         let middle = project(corners.iter().copied().fold(Vec3::ZERO, |a, p| a + p) / corners.len() as f64);
-        if (points[1] - points[0]).rot90().dot(middle - points[0]) > 0.0 {
+        if !on_inner_side(middle, points[0], points[1]) {
             points.reverse();
         }
         facets.push(Facet { points, center: middle, direction, key, face });
@@ -71,18 +79,18 @@ fn visible(cam: &Camera, center: Pos2, scale: f32) -> Vec<Facet> {
     // orthogonal pair makes a rectangular bevel, each triple a triangular corner.
     for (i, &(n, name, view, label)) in sides.iter().enumerate() {
         let x = if n.x == 0.0 { Vec3::X } else { Vec3::Y } * INSET;
-        let y = n.cross(x);
+        let y = Vec3::from(vector::cross(n.into(), x.into()));
         add(n, &[n - x - y, n + x - y, n + x + y, n - x + y], format!("view_cube:{name}"), Some((view, label)));
         for (j, &(m, other, ..)) in sides.iter().enumerate().skip(i + 1) {
-            if n.dot(m) != 0.0 {
+            if n == -m {
                 continue;
             }
             let a = n + m * INSET;
             let b = m + n * INSET;
-            let span = n.cross(m) * INSET;
+            let span = Vec3::from(vector::cross(n.into(), m.into())) * INSET;
             add(n + m, &[a - span, b - span, b + span, a + span], format!("view_cube:edge:{name}:{other}"), None);
             for &(k, last, ..) in &sides[j + 1..] {
-                if k.dot(n + m) == 0.0 {
+                if k != -n && k != -m {
                     add(n + m + k, &[a + k * INSET, b + k * INSET, k + (n + m) * INSET], format!("view_cube:corner:{name}:{other}:{last}"), None);
                 }
             }
@@ -164,6 +172,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_vi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::vector;
     use solidcraft_viewport::{UpAxis, ViewFrame};
 
     #[test]
