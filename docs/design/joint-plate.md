@@ -178,7 +178,7 @@ the feature was ported onto it. References name the item, not its line, so they 
 - `FeatureKind::Hole` and `HoleKind`: `crates/doc/src/document.rs`
 - `Feature.participants` limits which bodies a feature cuts (`document.rs`). Evaluation is in
   `hole_targets` and `hole_scope` (`crates/doc/src/eval.rs`).
-- ISO 273 clearances: `crates/doc/src/iso273.rs` (`clearance_diameter`, `clearance_sizes`),
+- ISO 273 clearances: `crates/doc/src/hole_clearance.rs` (`clearance_diameter`, `clearance_sizes`),
   re-exported as `solidcraft_engine::cmd::clearance_diameter`.
 - Tap drills: `METRIC_DRILLS` and `metric_tap_drill` in `crates/doc/src/thread_catalog.rs`
 - The clearance table was in the engine crate. Joint Plate evaluation lives in `doc`, so the table
@@ -546,7 +546,7 @@ The JSON exchange format is documented in `docs/formats/joint-rule-sets.md`.
 
 ### 7.4 Shared fastener data
 
-ISO 273 clearances moved from `crates/engine/src/cmd/features.rs` into `crates/doc/src/iso273.rs`,
+ISO 273 clearances moved from `crates/engine/src/cmd/features.rs` into `crates/doc/src/hole_clearance.rs`,
 re-exported for `solid.hole`, so both use one table with unchanged values. Tap drills are already in
 `thread_catalog.rs`.
 

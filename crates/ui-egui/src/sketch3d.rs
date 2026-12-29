@@ -736,7 +736,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
         "sketch.line" => {
             if let Some(a) = chain().last().copied() {
                 let r = match (on_plane(app, a), on_plane(app, p)) {
-                    (Some(qa), Some(qb)) => app.run("sketch.line", json!({"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": true})),
+                    (Some(qa), Some(qb)) => {
+                        let infer = app.preferences.sketch_infer_constraints;
+                        app.run("sketch.line", json!({"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": infer}))
+                    }
                     _ => app.run("sketch.line3d", json!({"points": [[a.x, a.y, a.z], [p.x, p.y, p.z]]})),
                 };
                 report(app, r);
@@ -963,13 +966,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             painter.galley(hint.min, galley, tk.text);
             crate::scenario::publish_rect("viewport:snap_hint", hint);
         }
-        painter.text(
-            crate::tool_cursor::readout_at(painter, proj.rect, s),
-            egui::Align2::LEFT_TOP,
-            format!("{}, {}, {}", crate::prefs::show_mm(app, h.x, 1), crate::prefs::show_mm(app, h.y, 1), crate::prefs::show_mm(app, h.z, 1)),
-            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-            tk.text_dim,
-        );
+        let start = crate::tool_cursor::readout_at(painter, proj.rect, s);
+        let xyz = format!("{}, {}, {}", crate::prefs::show_mm(app, h.x, 1), crate::prefs::show_mm(app, h.y, 1), crate::prefs::show_mm(app, h.z, 1));
+        crate::sketch_cursor_readout::paint(painter, start, xyz);
     }
     if matches!(t.cmd, "sketch.arc.three_point" | "sketch.arc3d") && pts.len() == 2 {
         // The arc the third click would finish: from the first point to the second, through the cursor.
@@ -1086,17 +1085,13 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
     let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
     pick(app, hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
     let Some((w, _, p)) = hit else { return false };
-    let how = if app.preferences.sketch_move_classic {
-        "drag an arrow (X, Y, Z) or the square (in the sketch plane)"
+    let [x, y, z] = [p.x, p.y, p.z].map(|v| crate::prefs::show_mm(app, v, 1));
+    let hint = if app.preferences.sketch_move_classic {
+        tr!(app, "sketch.point_3d_hint_arrows", name = &w, x = &x, y = &y, z = &z)
     } else {
-        "drag it to move it in the plane of the view, or use Move/Copy to move it along X, Y or Z"
+        tr!(app, "sketch.point_3d_hint", name = &w, x = &x, y = &y, z = &z)
     };
-    app.set_tool_hint(format!(
-        "{w} at {}, {}, {}: {how}; Delete removes it",
-        crate::prefs::show_mm(app, p.x, 1),
-        crate::prefs::show_mm(app, p.y, 1),
-        crate::prefs::show_mm(app, p.z, 1)
-    ));
+    app.set_tool_hint(hint);
     true
 }
 

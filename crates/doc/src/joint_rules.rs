@@ -799,7 +799,7 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
             let screws = SCREWS
                 .iter()
                 .map(|&d| {
-                    let hole = crate::iso273::clearance_diameter(&format!("M{d}"), "medium")?;
+                    let hole = crate::hole_clearance::clearance_diameter(&format!("M{d}"), "medium")?;
                     Some(BoltRow { name: format!("{d} mm"), d, hole: checked(hole, "ISO 273 medium", ISO_273), edge: None })
                 })
                 .collect::<Option<Vec<_>>>()?;
