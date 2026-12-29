@@ -3696,6 +3696,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A part with a box and its mirror across the box's own side comes in with its history (#44259):
+    /// it kept two bodies without one. The mirror then follows the box: 10 x 20 x 5 twice, and
+    /// 10 x 30 x 5 twice once the box is wider.
+    #[test]
+    fn break_link_brings_a_mirror_across_a_face_in_with_its_history() {
+        let dir = folder("break-mirror");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut part, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
+        run(&mut part, "solid.mirror", json!({"bodies": ["Plate"], "plane": {"face": [5, 20, 2.5]}}));
+        run(&mut part, "file.save", json!({"path": file}));
+
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6);
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], true, "{out}");
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!(s.doc.features.iter().any(|f| f.component == comp && matches!(f.kind, FeatureKind::Mirror { .. })));
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!((total_volume(&s) - 3000.0).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A part whose `w` drives the width of its 10 x w x 5 box, with rows Default 20, Small (its
     /// cell reads `narrow`, 10 mm, a parameter nothing but the table names) and Large 40 mm.
     fn save_configured_part(path: &Path) {

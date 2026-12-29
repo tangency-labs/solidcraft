@@ -1734,9 +1734,13 @@ fn build_to(
         };
         let feature_comp = f.component;
         if let (
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. },
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::Mirror { plane, .. }
+            | FeatureKind::FramePlate { plane, .. },
             FeatureKind::Sketch { plane: old_plane, .. }
             | FeatureKind::ConstructionPlane { plane: old_plane }
+            | FeatureKind::Mirror { plane: old_plane, .. }
             | FeatureKind::FramePlate { plane: old_plane, .. },
         ) = (&mut f.kind, &old.kind)
             && let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(old_plane))

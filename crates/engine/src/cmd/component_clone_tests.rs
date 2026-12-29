@@ -1517,6 +1517,51 @@ fn paste_new_copies_a_revolve_that_stops_at_a_face_of_its_own_component() {
     near(volume(&mut s, part), want);
 }
 
+/// A Mirror across the x = 40 side of a 40 x 30 x 10 box of its component, the box picked with and
+/// without its placement (#44259). Paste New builds the copy with no failing feature, its mirror
+/// plane anchored to the copy's own box: that box made 50 long, the copy mirrors from x = 50, while
+/// the original still mirrors from x = 40.
+#[test]
+fn paste_new_copies_a_mirror_across_a_face_of_its_own_component() {
+    use solidcraft_doc::FeatureKind;
+    for placed in [false, true] {
+        let mut s = Session::default();
+        let part = component(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":30,"height":10,"body_name":"Block"}));
+        let mut mirror = json!({"bodies":["Block"],"plane":{"face":[40,15,5]}});
+        if placed {
+            mirror["placements"] = json!([[s.doc.occurrence_of(part).unwrap().id]]);
+        }
+        run(&mut s, "solid.mirror", mirror);
+        near(volume(&mut s, part), 24000.0);
+        run(&mut s, "component.activate", json!({"component":0}));
+        let new = copy(&mut s, part)["component"].as_u64().unwrap();
+        let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(failing.is_empty(), "{failing:?}");
+        near(volume(&mut s, new), 24000.0);
+
+        let mirror = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Mirror { .. })).unwrap();
+        let FeatureKind::Mirror { plane, .. } = &mirror.kind else { panic!("{:?}", mirror.kind) };
+        let anchor = super::super::sketch::face::anchor(plane).unwrap();
+        assert_eq!(anchor.component, new, "{anchor:?}");
+
+        let mirrored = |s: &Session, component: u64| -> (f64, f64) {
+            let mirror = s.doc.features.iter().find(|f| f.component == component && matches!(f.kind, FeatureKind::Mirror { .. })).unwrap().id;
+            let state = s.model.state();
+            let bounds = state.bodies.iter().find(|b| b.feature == mirror).unwrap().mesh().bounds();
+            (bounds.min.x, bounds.max.x)
+        };
+        let block = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Box { .. })).unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 50}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        for (component, from, to) in [(part, 40.0, 80.0), (new, 50.0, 100.0)] {
+            let (min, max) = mirrored(&s, component);
+            near(min, from);
+            near(max, to);
+        }
+    }
+}
+
 /// A Form Revolve of a cube's upright edge about another of its upright edges, in the cube's
 /// component: Paste New builds the copy with no failing feature, and its profile edge and its
 /// axis name the copy's cube's edges.
