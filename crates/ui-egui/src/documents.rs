@@ -221,7 +221,8 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         None => {
             app.ui.ribbon_context = None;
             // A design that comes back on a sheet is in its drawing, not in the model (#44004).
-            app.ui.tab = if crate::workspace::sheet_scope(app) { "DRAWING LAYOUT" } else { "MODEL" }.into();
+            let drawing = app.preferences.workspace_follows_view && crate::workspace::sheet_scope(app);
+            app.ui.tab = if drawing { "DRAWING LAYOUT" } else { "MODEL" }.into();
         }
     }
     crate::workspace::sync_context(app);
@@ -10018,6 +10019,7 @@ mod tests {
     fn a_design_left_on_its_sheet_comes_back_in_its_drawing() {
         for keep in [false, true] {
             let mut a = app();
+            assert!(a.preferences.workspace_follows_view, "on by default");
             a.preferences.keep_work_on_tab_switch = keep;
             let [sheet, _] = two_sheet_drawing(&mut a);
             crate::drawing_sheet_page::select_sheet(&mut a, sheet);
