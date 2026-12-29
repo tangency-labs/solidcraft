@@ -173,6 +173,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             };
             start_rename(app, what, at);
         }
+        "ui.editParameterValue" => {
+            if let Some(name) = p.get("name").and_then(Value::as_str) {
+                crate::browser::parameters::edit(app, name);
+            }
+        }
         "ui.properties" => {
             // On one of several selected placements: all of them, measured together (#32005).
             if p.get("occurrence").is_some() && crate::design_properties::open_selected_placements(app, p.get("path")) {

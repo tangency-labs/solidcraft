@@ -775,6 +775,78 @@ fn card_and_column_keep_body_eyes_menus_and_group_drops() {
     }
 }
 
+/// Whether the last frame painted `text`: a row's trailing text is not in the accessibility tree.
+fn painted(h: &Harness, text: &str) -> bool {
+    fn has(shape: &egui::Shape, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text() == text,
+            egui::Shape::Vec(list) => list.iter().any(|shape| has(shape, text)),
+            _ => false,
+        }
+    }
+    h.shapes.iter().any(|s| has(&s.shape, text))
+}
+
+/// #5298: the Parameters folder lists the design's parameters with their values, closed at first,
+/// and a double-click on one types a new value in its row, as one undo step.
+#[test]
+fn a_parameter_is_changed_by_a_double_click_in_the_browser() {
+    let mut h = Harness::new();
+    h.settle();
+    assert!(handle_at("row:parameters").is_none(), "a design without parameters looks as it did");
+    h.app.run("parameters.add", json!({"name":"width","expression":"40 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"height","expression":"width / 3"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"stock","expression":"Aluminium","unit":"text"})).unwrap();
+    h.settle();
+    assert!(handle_at("row:parameters").is_some() && handle_at("row:parameter:width").is_none(), "the folder starts closed");
+    h.step(&json!({"click":{"handle":"row:parameters"}})).unwrap();
+    h.settle();
+    for (row, value) in [("width", "40 mm"), ("height", "13.3333 mm"), ("stock", "Aluminium")] {
+        assert!(handle_at(&format!("row:parameter:{row}")).is_some(), "{row} is listed");
+        assert!(painted(&h, value), "{row} shows {value}");
+    }
+    let typed = |h: &mut Harness, row: &str, text: &str| {
+        h.step(&json!({"click":{"handle":format!("row:parameter:{row}")},"double":true})).unwrap();
+        h.frames(2);
+        assert!(handle_at(&format!("parameter_value:{row}")).is_some(), "a double-click opens the value of {row}");
+        h.step(&json!({"text":text})).unwrap();
+    };
+    let expr = |h: &Harness, name: &str| h.app.session.doc.param(name).unwrap().expr.clone();
+    typed(&mut h, "width", "60 mm");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert_eq!(expr(&h, "width"), "60 mm");
+    assert!(handle_at("parameter_value:width").is_none(), "Enter closes the field");
+    assert!(painted(&h, "20 mm"), "the height follows");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(expr(&h, "width"), "40 mm", "one undo step");
+    // Escape gives up what was typed; a value the design refuses stays open.
+    typed(&mut h, "width", "70 mm");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(expr(&h, "width") == "40 mm" && handle_at("parameter_value:width").is_none());
+    typed(&mut h, "width", "nothing_like_it");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert!(expr(&h, "width") == "40 mm" && handle_at("parameter_value:width").is_some());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    // A text is typed as it is, and a click elsewhere keeps it.
+    typed(&mut h, "stock", "Steel");
+    h.step(&json!({"click":{"handle":"row:Origin"}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.text_param("stock").unwrap().text, "Steel");
+    // The row's menu does the same, and Collapse All closes the folder.
+    let menu = crate::context_menu::items(&h.app, &Target::Parameter { name: "width".into() });
+    crate::context_menu::run_item(&mut h.app, &menu[0], Pos2::ZERO);
+    h.frames(2);
+    assert!(handle_at("parameter_value:width").is_some());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    crate::browser::menu_action(&mut h.app, "collapse-all").unwrap();
+    h.settle();
+    assert!(handle_at("row:parameter:width").is_none());
+}
+
 /// A second click on a Document Settings entry closes the window it opened, the way that
 /// window's own × does, and a third opens it again (#4150): the Units menu, Preferences (a change
 /// made there is put back), Parameters (a value typed but not applied is dropped) and Design

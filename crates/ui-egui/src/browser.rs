@@ -23,6 +23,7 @@ mod occurrence_gizmo_tests;
 mod model;
 
 mod features;
+pub(crate) mod parameters;
 mod point_clouds;
 pub use point_clouds::CloudPanel;
 pub(crate) use point_clouds::point_cloud_tracks;
@@ -418,6 +419,8 @@ pub fn drawn_occurrences() -> Vec<crate::semantic_content::DrawnOccurrence> {
 pub struct TreeState {
     /// Geometry and assembly queries, independent of the camera, selection and row visibility.
     model: Option<model::Model>,
+    /// The Parameters folder: what it lists, and the value being typed in it.
+    parameters: parameters::Folder,
     /// Rows closed by the user (keys like `c0/bodies`): read for rows that start open.
     pub collapsed: BTreeSet<String>,
     /// Rows opened by the user: read for rows that start closed. A row opened or closed by hand
@@ -1628,7 +1631,7 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
 /// Whether the rows take the keyboard at all: Preferences › Navigation says so, and the app's own
 /// name editor, which needs Enter, F2 and the arrows itself, is not open.
 fn takes_keyboard(app: &SolveApp) -> bool {
-    app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none()
+    app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none() && !app.tree.parameters.editing()
 }
 
 /// Whether Enter opens the row under the keyboard. With a form open (Redefine Sketch Plane's too),
@@ -2965,6 +2968,7 @@ fn component_rows_inner(
             crate::dialogs_assembly::browser_routes(app, rows, d);
             let prev = set_tab_color(rows, None);
             doc_settings(app, rows, d);
+            parameters::rows(app, rows, d, acts);
             named_view_rows(app, rows, d, acts);
             named_selection_rows(app, rows, d, acts);
             exploded_view_rows(app, rows, d, acts);

@@ -151,8 +151,8 @@ Right-click the design or a component and choose
 **Organize → Collapse All** to close every component, folder and group in the whole tree, at
 every level (the design row stays open, so its first level stays listed). On the design,
 **Organize → Expand All** opens everything, and **Organize → Expand All Visible** opens only
-visible branches while collapsing hidden rows and folders such as Document Settings, Named Views,
-Origin (when hidden) and Features; on a component, folder or group, **Expand Below**, **Expand
+visible branches while collapsing hidden rows and folders such as Document Settings, Parameters,
+Named Views, Origin (when hidden) and Features; on a component, folder or group, **Expand Below**, **Expand
 Visible Below** and **Collapse Below** open or close only the rows under it. **Expand All**
 (`Alt+Shift+E`), **Expand All Visible** and **Collapse All** (`Alt+Shift+C`) for the whole
 tree are also in the Browser panel's **⋯** menu and can be rebound in **Preferences › Keyboard

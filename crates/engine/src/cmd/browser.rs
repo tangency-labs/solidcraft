@@ -860,6 +860,12 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
     }
 }
 
+/// Whether the Browser has a Parameters folder: the design has a parameter of its own, or a
+/// favourite, for it to list.
+pub fn has_parameters_folder(doc: &solidcraft_doc::Document) -> bool {
+    !doc.text_params.is_empty() || !doc.favorites.is_empty() || doc.params.iter().any(|p| !p.model)
+}
+
 /// The kinds of annotation the Annotations folder's type filter hides one at a time.
 pub(crate) const ANNOTATION_KINDS: [&str; 5] = ["dimensions", "frames", "datums", "notes", "welds"];
 
@@ -2590,6 +2596,13 @@ fn collect_component_keys(
             keys.add_closed("docsettings".into())?;
             keys.add_closed("namedviews".into())?;
             keys.add_closed("origin".into())?;
+        }
+        if has_parameters_folder(&s.doc) {
+            if visible_only {
+                keys.add_close("parameters".into())?;
+            } else {
+                keys.add_closed("parameters".into())?;
+            }
         }
         // Named Selections and Exploded Views start open: Expand All and Collapse All fold them
         // like the other root folders (#35493). Expand All Visible leaves them as they are.
@@ -9436,12 +9449,15 @@ mod tests {
         assert!(open.contains(&format!("o:{occ}")), "{open:?}");
         assert!(closed.contains(&"origin".into()) && closed.contains(&"namedviews".into()) && closed.contains(&"docsettings".into()), "{closed:?}");
         assert!(closed.contains(&"c0/features".into()), "{closed:?}");
+        assert!(!closed.contains(&"parameters".into()), "no parameters, no folder: {closed:?}");
         assert_eq!(s.undo.len(), n, "display-only: no undo step");
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
 
         let collapsed = run(&mut s, "browser.collapse_all", json!({}));
         assert_eq!(collapsed["open"], false);
         let open = strs(&collapsed, "open_by_default");
         assert!(!open.contains(&"c0".into()), "the design row stays visible: {open:?}");
+        assert!(strs(&collapsed, "closed_by_default").contains(&"parameters".into()), "{collapsed}");
         assert!(open.contains(&"c0/bodies".into()) && open.contains(&format!("o:{occ}")), "{open:?}");
 
         let below = run(&mut s, "browser.collapse_all", json!({"path": [occ]}));

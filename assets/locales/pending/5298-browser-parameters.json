@@ -1,0 +1,26 @@
+{
+  "en": {
+    "browser.edit_parameter_value": "Edit Value"
+  },
+  "ar": {
+    "browser.edit_parameter_value": "تحرير القيمة"
+  },
+  "de": {
+    "browser.edit_parameter_value": "Wert bearbeiten"
+  },
+  "he": {
+    "browser.edit_parameter_value": "עריכת הערך"
+  },
+  "ja": {
+    "browser.edit_parameter_value": "値を編集"
+  },
+  "ko": {
+    "browser.edit_parameter_value": "값 편집"
+  },
+  "vi": {
+    "browser.edit_parameter_value": "Chỉnh sửa giá trị"
+  },
+  "zh": {
+    "browser.edit_parameter_value": "编辑数值"
+  }
+}

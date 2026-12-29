@@ -71,6 +71,7 @@ mod board_layers;
 mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
+pub use browser::has_parameters_folder;
 mod cell_grid;
 mod check_body;
 mod clash_review;

@@ -155,6 +155,11 @@ pub enum Target {
     ViewGizmo,
     /// The Named Views folder, and one view (saved or standard) in it.
     NamedViews,
+    /// The Parameters folder, and one parameter in it (#5298).
+    Parameters,
+    Parameter {
+        name: String,
+    },
     NamedView {
         name: String,
     },
@@ -942,6 +947,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::SketchGroup { sketch, group } => sketch_group_row_items(app, *sketch, group),
         Target::Origin => crate::browser::origin_items(app),
         Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
+        Target::Parameters => crate::browser::parameters::folder_items(),
+        Target::Parameter { name } => crate::browser::parameters::items(app, name),
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
@@ -4446,6 +4453,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::NamedView { name } => {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
+        Target::Parameters => solidcraft_engine::cmd::has_parameters_folder(doc),
+        Target::Parameter { name } => crate::browser::parameters::lists(doc, name),
         Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
         Target::ExplodedViews => crate::browser::has_exploded_views_folder(app),
         Target::ExplodedView { id } => doc.assembly.exploded.iter().any(|v| v.id == *id),
