@@ -1759,9 +1759,15 @@ fn a_refused_hole_move_takes_a_bounded_number_of_tries() {
         .unwrap();
         assert!(just_short(l, m.longest, d), "{name}: {l:?}");
         assert_eq!(l, named(&mut k, &m), "{name}");
+        // the distance named builds, its moved edges proved
+        let longest = l.unwrap();
+        match all_runs(&mut k, &m.b, m.f, &runs, longest, way, Proof::Now) {
+            Ok(Ok(made)) => assert_eq!(made.brep.face_list().len(), 1, "{name}"),
+            other => panic!("{name} by {longest}: {:?}", other.map(|r| r.map(|_| ()))),
+        }
         let mut most = 9;
         if bound.is_none() {
-            let stop = tol.max(SEARCH_STEP * l.unwrap());
+            let stop = tol.max(SEARCH_STEP * longest);
             let mut width = d;
             most = 1;
             while width > stop {
