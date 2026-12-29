@@ -1,6 +1,8 @@
 //! Rectangles drawn in a sketch's plane, on `[x, y]` pairs.
 
-use crate::det;
+use crate::det::{self, DetMath};
+use crate::vec_geom::Vec2Geom;
+use cad_values::Vec2;
 
 /// The opposite corner of an axis-aligned rectangle, from its anchor and cursor. Width and height
 /// are full side lengths, including when the anchor is the centre. A square uses the larger cursor
@@ -44,6 +46,63 @@ pub fn rectangle_corner(
     ];
     let [cx, cy] = corner;
     (corner.iter().all(|v| v.is_finite()) && (!square || (cx != ax && cy != ay))).then_some(corner)
+}
+
+/// The corners of the axis-aligned rectangle from `a` to the opposite corner `b`, in order round it
+/// from `a`; `centered` takes `a` as the centre instead, and starts at the corner opposite `b`.
+/// `None` for numbers that are not finite or a side without a length.
+#[must_use]
+pub fn rectangle_corners(a: [f64; 2], b: [f64; 2], centered: bool) -> Option<[[f64; 2]; 4]> {
+    let [bx, by] = b;
+    let [ax, ay] = if centered {
+        [a[0] * 2.0 - bx, a[1] * 2.0 - by]
+    } else {
+        a
+    };
+    let corners = [[ax, ay], [bx, ay], [bx, by], [ax, by]];
+    (corners.iter().flatten().all(|v| v.is_finite()) && ax != bx && ay != by).then_some(corners)
+}
+
+/// The closed outline of a rectangle with `corners` in order round it, each rounded by `radius`
+/// (clamped to fit) and drawn as `steps` chords (at least one), its first point repeated last. For a
+/// preview: the points lie on the arcs. A collapsed rectangle gives its own corners. `None` for
+/// numbers that are not finite.
+#[must_use]
+pub fn rounded_rectangle_outline(
+    corners: [[f64; 2]; 4],
+    radius: f64,
+    steps: u32,
+) -> Option<Vec<[f64; 2]>> {
+    let [a, b, c, d] = corners.map(Vec2::from);
+    let (along, across) = (b - a, d - a);
+    let (length, height) = (along.len(), across.len());
+    if !(corners.iter().flatten().all(|v| v.is_finite())
+        && length.is_finite()
+        && height.is_finite())
+    {
+        return None;
+    }
+    let (Some(u), Some(v)) = (along.normalized(), across.normalized()) else {
+        return Some([a, b, c, d, a].map(|p| [p.x, p.y]).to_vec());
+    };
+    let r = if radius.is_finite() {
+        radius.clamp(0.0, 0.5 * length.min(height))
+    } else {
+        0.0
+    };
+    let steps = steps.max(1);
+    let mut points = Vec::new();
+    // Each corner with the directions out of it: the side before it, then the side after it.
+    for (corner, before, after) in [(a, v, u), (b, -u, v), (c, -v, -u), (d, u, -v)] {
+        let centre = corner + (before + after) * r;
+        for i in 0..=steps {
+            let turn = std::f64::consts::FRAC_PI_2 * f64::from(i) / f64::from(steps);
+            let (sin, cos) = turn.det_sin_cos();
+            points.push(centre - (after * cos + before * sin) * r);
+        }
+    }
+    points.extend(points.first().copied());
+    Some(points.into_iter().map(|p| [p.x, p.y]).collect())
 }
 
 struct RectangleFrame {
@@ -126,4 +185,67 @@ pub fn rectangle_three_point(
     let corners = [a, b, far_b, far_a];
     (corners.iter().flatten().all(|v| v.is_finite()) && far_b != b && far_a != a && far_b != far_a)
         .then_some(corners)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From a corner or from the centre, in any quadrant, starting opposite the corner given.
+    #[test]
+    fn rectangle_corners_run_round_from_the_far_corner() {
+        assert_eq!(
+            rectangle_corners([1.0, 2.0], [-3.0, 5.0], false),
+            Some([[1.0, 2.0], [-3.0, 2.0], [-3.0, 5.0], [1.0, 5.0]])
+        );
+        assert_eq!(
+            rectangle_corners([1.0, 2.0], [-3.0, 5.0], true),
+            Some([[5.0, -1.0], [-3.0, -1.0], [-3.0, 5.0], [5.0, 5.0]])
+        );
+        for b in [
+            [1.0, 9.0],
+            [9.0, 2.0],
+            [f64::NAN, 9.0],
+            [f64::INFINITY, 9.0],
+        ] {
+            assert_eq!(rectangle_corners([1.0, 2.0], b, true), None, "{b:?}");
+        }
+    }
+
+    /// A turned rectangle's outline: each point on a side or a round of the given radius, closed,
+    /// in the order of the corners either way round; a radius too large is fitted, and a rectangle
+    /// without a width keeps its corners.
+    #[test]
+    fn a_rounded_outline_lies_on_its_sides_and_rounds() {
+        // 50 along (30, 40), 20 across.
+        let corners = [[0.0, 0.0], [30.0, 40.0], [14.0, 52.0], [-16.0, 12.0]];
+        let mirrored = [corners[0], corners[3], corners[2], corners[1]];
+        for (corners, radius, r) in [
+            (corners, 4.0, 4.0),
+            (mirrored, 4.0, 4.0),
+            (corners, 99.0, 10.0),
+        ] {
+            let outline = rounded_rectangle_outline(corners, radius, 8).unwrap_or_default();
+            assert_eq!(outline.len(), 37);
+            assert_eq!(outline.first(), outline.last());
+            for p in &outline {
+                // In the rectangle's own frame, from its middle.
+                let (x, y) = (p[0] - 7.0, p[1] - 26.0);
+                let (u, v) = ((0.6 * x + 0.8 * y).abs(), (0.6 * y - 0.8 * x).abs());
+                let (du, dv) = (u - (25.0 - r), v - (10.0 - r));
+                assert!(du > -1e-9 && dv > -1e-9, "{p:?} is not at a corner");
+                assert!(
+                    (du.max(0.0).det_hypot(dv.max(0.0)) - r).abs() < 1e-9,
+                    "{p:?}"
+                );
+            }
+        }
+        let sharp = rounded_rectangle_outline(corners, f64::NAN, 0).unwrap_or_default();
+        assert_eq!(sharp.len(), 9);
+        assert!(sharp.iter().all(|p| corners.contains(p)));
+        let flat = [[0.0, 0.0], [5.0, 0.0], [5.0, 0.0], [0.0, 0.0]];
+        let closed = [flat[0], flat[1], flat[2], flat[3], flat[0]].to_vec();
+        assert_eq!(rounded_rectangle_outline(flat, 1.0, 8), Some(closed));
+        assert_eq!(rounded_rectangle_outline([[f64::NAN; 2]; 4], 1.0, 8), None);
+    }
 }

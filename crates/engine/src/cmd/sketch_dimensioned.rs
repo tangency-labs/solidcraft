@@ -27,8 +27,10 @@ pub fn dimension_roles(creator: &str) -> Option<&'static [&'static str]> {
     Some(match creator {
         "sketch.line" | "sketch.line.midpoint" => &["length", "angle"],
         // The first edge as drawn by the first two clicks, then the width across from it (#29733).
-        "sketch.rectangle.three_point" => &["length", "angle", "width"],
-        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" => &["width", "height"],
+        "sketch.rectangle.three_point" | "sketch.rectangle.rounded_three_point" => &["length", "angle", "width"],
+        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.rounded_center" => {
+            &["width", "height"]
+        }
         // A circle is dimensioned by its diameter unless a radius is given.
         "sketch.circle.center" | "sketch.circle.two_point" | "sketch.circle.three_point" => &["diameter", "radius"],
         "sketch.arc.center_point" => &["radius", "diameter", "sweep"],
@@ -178,8 +180,11 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             ("sketch.line" | "sketch.line.midpoint", "length") => (vec![curve(0)?], "length"),
             ("sketch.line" | "sketch.line.midpoint", "angle") => (vec![curve(0)?], "angle"),
             // A rounded rectangle's sides stop at the arcs: its size is between opposite sides.
-            ("sketch.rectangle.rounded", "width" | "height") => {
-                let [a, b] = if role == "width" { ["left", "right"] } else { ["bottom", "top"] };
+            ("sketch.rectangle.rounded" | "sketch.rectangle.rounded_center", "width" | "height")
+            | ("sketch.rectangle.rounded_three_point", "length" | "width") => {
+                // The 3-point one's length is along its first edge, the bottom.
+                let along = role == if create == "sketch.rectangle.rounded_three_point" { "length" } else { "width" };
+                let [a, b] = if along { ["left", "right"] } else { ["bottom", "top"] };
                 let side =
                     |k: &str| out["sides"].get(k).filter(|v| v.is_string()).cloned().ok_or_else(|| bad(cmd, "creator did not return its sides"));
                 (vec![side(a)?, side(b)?], "distance")
@@ -189,6 +194,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             ("sketch.rectangle.edge_center", "width") => (vec![curve(1)?], "length"),
             // A 3-Point Rectangle's first edge takes the length and the angle; the width is the
             // side running out from it (#29733).
+            ("sketch.rectangle.rounded_three_point", "angle") => (vec![curve(0)?], "angle"),
             ("sketch.rectangle.three_point", "length" | "angle") => (vec![curve(0)?], if role == "angle" { "angle" } else { "length" }),
             ("sketch.rectangle.three_point", "width") => (vec![curve(1)?], "length"),
             (c, "width" | "height") if c.starts_with("sketch.rectangle.") => (vec![curve(usize::from(role == "height"))?], "length"),

@@ -13958,13 +13958,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // With square rectangles off, a rectangle tool has no descriptor of its own: Shift keeps
         // preferring a line midpoint there.
         let descriptor = |cmd: &str| {
-            crate::tool_modifiers::descriptor(cmd).filter(|_| {
-                app.preferences.sketch_square_rectangles
-                    || !matches!(
-                        cmd,
-                        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point"
-                    )
-            })
+            crate::tool_modifiers::descriptor(cmd).filter(|_| app.preferences.sketch_square_rectangles || !crate::sketch_dims::squarable(cmd))
         };
         let mid = if let Some(cmd) = app.tool.as_ref().map(|t| t.cmd) {
             let live = crate::tool_modifiers::resolve(

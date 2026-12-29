@@ -327,6 +327,80 @@ fn rounded_rectangle_takes_typed_width_height_and_radius() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
 }
 
+/// The rounded rectangle from its centre and from three points (#8255) take their typed sizes and
+/// radius as one undo step, and show the outline they are about to make.
+#[test]
+fn rounded_rectangles_from_a_centre_and_three_points_take_typed_sizes_and_radius() {
+    for (command, stages) in [
+        ("sketch.rectangle.rounded_center", vec![(vec!["Width", "Height", "Radius"], vec!["30", "16", "4"])]),
+        ("sketch.rectangle.rounded_three_point", vec![(vec!["Length", "Angle"], vec!["30", "20"]), (vec!["Width", "Radius"], vec!["16", "4"])]),
+    ] {
+        let mut h = drawing(command);
+        let undo = h.app.session.undo.len();
+        let last = stages.len() - 1;
+        for (stage, (labels, values)) in stages.into_iter().enumerate() {
+            if stage > 0 {
+                h.step(&json!({"move": {"world": [5, 20, 0]}})).unwrap();
+            }
+            assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), labels, "{command}");
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    tab(&mut h, false);
+                }
+                assert_focus(&h, i);
+                type_value(&mut h, value);
+            }
+            if stage == last {
+                h.settle();
+                assert_eq!(
+                    crate::scenario::count_of("rounded_rectangle_preview"),
+                    Some(36.0),
+                    "{command}: four sides and four rounds of eight chords"
+                );
+            }
+            h.step(&json!({"key": "Enter"})).unwrap();
+        }
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{command}: {:?}", h.app.status);
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!((sketch.sketch.curves.len(), sketch.profiles.len()), (9, 1), "{command}: the shape and its centre's diagonal");
+        let want = 30.0 * 16.0 - (4.0 - std::f64::consts::PI) * 16.0;
+        assert!((sketch.profiles[0].area - want).abs() < 1e-5, "{command}: area {} want {want}", sketch.profiles[0].area);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{command}: one undo step");
+    }
+}
+
+/// Clicks alone round the corners by a fifth of the shorter side.
+#[test]
+fn rounded_rectangles_from_a_centre_and_three_points_use_a_default_radius() {
+    for (command, clicks, sides) in [
+        ("sketch.rectangle.rounded_center", vec![[0, 0], [20, 10]], [40.0, 20.0]),
+        ("sketch.rectangle.rounded_three_point", vec![[0, 0], [24, 18], [0, 25]], [30.0, 20.0]),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.step(&json!({"start": command})).unwrap();
+        for at in clicks {
+            h.step(&json!({"click": {"sketch": at}})).unwrap();
+        }
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.profiles.len(), 1, "{command}: {:?}", h.app.status);
+        let [w, hh] = sides;
+        let want = w * hh - (4.0 - std::f64::consts::PI) * 16.0;
+        assert!((sketch.profiles[0].area - want).abs() < 0.05 * want, "{command}: area {} want about {want}", sketch.profiles[0].area);
+        // The clicks land on whole pixels, so the shorter side is 20 only to about one of them.
+        let radii: Vec<f64> = (sketch.sketch.curves.iter())
+            .filter_map(|c| match &c.kind {
+                solidcraft_engine::sketch::CurveKind::Arc { c, a, .. } => Some(sketch.sketch.point(*c)?.dist(sketch.sketch.point(*a)?)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(radii.len(), 4, "{command}");
+        assert!(radii.iter().all(|r| (r - 4.0).abs() < 0.2), "{command}: a fifth of the shorter side, not {radii:?}");
+    }
+}
+
 /// Without a typed radius the corners get a fifth of the shorter side.
 #[test]
 fn rounded_rectangle_clicks_use_a_default_radius() {
@@ -348,14 +422,14 @@ fn rounded_rectangle_clicks_use_a_default_radius() {
 fn a_typed_rectangle_side_still_previews_while_the_other_side_is_collapsed() {
     let h = Harness::new();
     crate::tool_modifiers::set_square_rectangle(false);
-    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded"] {
+    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded", "sketch.rectangle.rounded_center"] {
         for axis in 0..2 {
             let mut tool = crate::tools::Tool::for_command(command).unwrap();
             tool.pts.push((super::Vec2::ZERO, None));
             tool.dims = super::boxes_for(command, 1);
             tool.dims[axis].value = "10".into();
             tool.dims[axis].locked = true;
-            let extent = if command == "sketch.rectangle.center" { 5.0 } else { 10.0 };
+            let extent = if super::from_centre(command) { 5.0 } else { 10.0 };
             let (pointer, expected) = if axis == 0 {
                 (super::Vec2::new(20.0, 0.0), super::Vec2::new(extent, 0.0))
             } else {
@@ -369,14 +443,14 @@ fn a_typed_rectangle_side_still_previews_while_the_other_side_is_collapsed() {
 #[test]
 fn a_typed_square_side_drops_a_matching_corner_snap_so_the_size_can_change() {
     let h = Harness::new();
-    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded"] {
+    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded", "sketch.rectangle.rounded_center"] {
         let mut tool = crate::tools::Tool::for_command(command).unwrap();
         tool.pts.push((super::Vec2::ZERO, None));
         tool.dims = super::boxes_for(command, 1);
         tool.dims[0].value = "10".into();
         tool.dims[0].locked = true;
         tool.square = true;
-        let extent = if command == "sketch.rectangle.center" { 5.0 } else { 10.0 };
+        let extent = if super::from_centre(command) { 5.0 } else { 10.0 };
         let corner = super::Vec2::new(extent, extent);
         let snapped = (corner, Some(format!("on:side:{extent},{extent}")));
         assert_eq!(super::placed(&h.app, &tool, &snapped), (corner, None), "{command}: the typed side must remain free to resize");
@@ -387,7 +461,7 @@ fn a_typed_square_side_drops_a_matching_corner_snap_so_the_size_can_change() {
 
 #[test]
 fn square_rectangle_keeps_a_single_typed_size_after_shift_is_released() {
-    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded"] {
+    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded", "sketch.rectangle.rounded_center"] {
         let mut h = drawing(command);
         h.app.preferences.sketch_square_rectangles = true;
         h.step(&json!({"move": {"world": [20, 10, 0]}})).unwrap();
@@ -401,7 +475,7 @@ fn square_rectangle_keeps_a_single_typed_size_after_shift_is_released() {
         assert!(!h.app.tool.as_ref().unwrap().square, "{command}: the next shape starts without a latched modifier");
         let state = h.app.session.world_state().unwrap();
         let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        let want = if command == "sketch.rectangle.rounded" { 100.0 - (4.0 - std::f64::consts::PI) * 4.0 } else { 100.0 };
+        let want = if super::rounded_rectangle(command) { 100.0 - (4.0 - std::f64::consts::PI) * 4.0 } else { 100.0 };
         assert_eq!(sketch.profiles.len(), 1, "{command}");
         assert!((sketch.profiles[0].area - want).abs() < 1e-6, "{command}: area {} want {want}", sketch.profiles[0].area);
         assert!(sketch.sketch.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Equal { .. })), "{command}");
@@ -478,13 +552,18 @@ fn releasing_shift_before_typing_keeps_a_rectangle_and_two_typed_sizes_override_
 
 #[test]
 fn shift_makes_rounded_and_rotated_three_point_rectangles_square() {
-    for command in ["sketch.rectangle.rounded", "sketch.rectangle.three_point"] {
+    for (command, want) in [
+        ("sketch.rectangle.rounded", 400.0 - (4.0 - std::f64::consts::PI) * 16.0),
+        ("sketch.rectangle.rounded_center", 1600.0 - (4.0 - std::f64::consts::PI) * 64.0),
+        ("sketch.rectangle.three_point", 100.0),
+        ("sketch.rectangle.rounded_three_point", 100.0 - (4.0 - std::f64::consts::PI) * 4.0),
+    ] {
         let mut h = Harness::new();
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
         h.app.preferences.sketch_square_rectangles = true;
         h.step(&json!({"start": command})).unwrap();
         h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
-        if command == "sketch.rectangle.three_point" {
+        if super::from_first_edge(command) {
             h.step(&json!({"click": {"sketch": [6, 8]}})).unwrap();
         }
         h.step(&json!({"move": {"sketch": [20, -3]}, "shift": true})).unwrap();
@@ -492,7 +571,6 @@ fn shift_makes_rounded_and_rotated_three_point_rectangles_square() {
         assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{command}: {:?}", h.app.status);
         let state = h.app.session.world_state().unwrap();
         let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        let want = if command == "sketch.rectangle.rounded" { 400.0 - (4.0 - std::f64::consts::PI) * 16.0 } else { 100.0 };
         assert_eq!(sketch.profiles.len(), 1, "{command}");
         assert!((sketch.profiles[0].area - want).abs() < 1e-6, "{command}: area {} want {want}", sketch.profiles[0].area);
         assert!(sketch.sketch.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Equal { .. })), "{command}");
@@ -851,7 +929,7 @@ fn rectangle_boxes_sit_beside_it_between_the_panels_too() {
 /// pointer to a distant part of the view. The field stays beside the edge it measures.
 #[test]
 fn rectangle_boxes_stay_near_their_edges_at_window_borders() {
-    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded"] {
+    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded", "sketch.rectangle.rounded_center"] {
         for (a, b, dimension) in
             [(egui::pos2(400.0, 230.0), egui::pos2(900.0, 450.0), 0usize), (egui::pos2(450.0, 650.0), egui::pos2(10.0, 850.0), 1usize)]
         {
@@ -859,7 +937,7 @@ fn rectangle_boxes_stay_near_their_edges_at_window_borders() {
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             h.call("ui.view", json!({"view":"top"}));
             h.step(&json!({"start":command})).unwrap();
-            let first = if command == "sketch.rectangle.center" { a + (b - a) * 0.5 } else { a };
+            let first = if super::from_centre(command) { a + (b - a) * 0.5 } else { a };
             h.step(&json!({"click":[first.x, first.y]})).unwrap();
             h.step(&json!({"move":[b.x, b.y]})).unwrap();
             h.frames(3);

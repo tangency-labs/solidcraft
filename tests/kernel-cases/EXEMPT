@@ -770,6 +770,8 @@ sketch.point.divide               2D sketch only; crates/engine/tests/unit/cmd/s
 sketch.point3d                    2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.polygon.edge               2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.rectangle.edge_center      2D sketch only; crates/engine/tests/unit/cmd/sketch_rect_tests.rs: the edge_center_rectangle_* tests
+sketch.rectangle.rounded_center   2D sketch only; crates/engine/tests/unit/cmd/sketch_rounded_rect_tests.rs; the rounded profile itself is sketch.rectangle.rounded's
+sketch.rectangle.rounded_three_point  2D sketch only; crates/engine/tests/unit/cmd/sketch_rounded_rect_tests.rs; the rounded profile itself is sketch.rectangle.rounded's
 sketch.rectangle.three_point      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.redefine                   2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.references                 projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs

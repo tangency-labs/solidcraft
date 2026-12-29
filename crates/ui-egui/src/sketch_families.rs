@@ -34,6 +34,8 @@ pub const FAMILIES: &[Family] = &[
             "sketch.rectangle.center",
             "sketch.rectangle.edge_center",
             "sketch.rectangle.rounded",
+            "sketch.rectangle.rounded_center",
+            "sketch.rectangle.rounded_three_point",
         ],
     },
     Family {

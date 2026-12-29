@@ -562,6 +562,8 @@ fn a_tools_shortcut_pressed_again_cycles_its_modes() {
         "sketch.rectangle.center",
         "sketch.rectangle.edge_center",
         "sketch.rectangle.rounded",
+        "sketch.rectangle.rounded_center",
+        "sketch.rectangle.rounded_three_point",
         "sketch.rectangle.two_point",
     ] {
         press(&mut h, "R");

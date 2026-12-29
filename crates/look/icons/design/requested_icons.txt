@@ -321,6 +321,8 @@ rect3	false
 rect_center	false
 rect_edge_center	false
 rect_rounded	false
+rect_rounded3	false
+rect_rounded_center	false
 redo	false
 refold	false
 refresh	false

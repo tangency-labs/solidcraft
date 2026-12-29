@@ -331,6 +331,20 @@ pub fn rectangle_three_point(a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool
     cad_geom::planar::rectangle_three_point(a, b, h, square)
 }
 
+/// The corners of the axis-aligned rectangle from `a` to the opposite corner `b`, in order round it
+/// from `a`; `centered` takes `a` as the centre, and starts opposite `b`. `None` for a side without
+/// a length or numbers that are not finite.
+pub fn rectangle_corners(a: [f64; 2], b: [f64; 2], centered: bool) -> Option<[[f64; 2]; 4]> {
+    cad_geom::planar::rectangle_corners(a, b, centered)
+}
+
+/// The closed outline of the rectangle with `corners` in order round it, each rounded by `radius`
+/// (clamped to fit): points on the shape for a preview, the first repeated last. `None` for numbers
+/// that are not finite.
+pub fn rounded_rectangle_outline(corners: [[f64; 2]; 4], radius: f64) -> Option<Vec<[f64; 2]>> {
+    cad_geom::planar::rounded_rectangle_outline(corners, radius, 8)
+}
+
 /// How a rectangle `aspect` times as high as wide fits a frame pinned at `bl`, `br` and `tl`:
 /// its width, and whether the frame stretches it. `None` for no area.
 pub fn fit_aspect(bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)> {

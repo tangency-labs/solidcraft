@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Rounded three-point rectangle</title>
+  <path d="M14.3 31.2L34.3 14.4A8 8 0 0 1 45.5 15.4L50.7 21.6A8 8 0 0 1 49.7 32.8L29.7 49.6A8 8 0 0 1 18.5 48.6L13.3 42.4A8 8 0 0 1 14.3 31.2Z" fill="#b9ddf8" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="8.2" cy="36.3" r="5.8" fill="#ffffff"/>
+  <circle cx="8.2" cy="36.3" r="3.4" fill="#236ead"/>
+  <circle cx="40.4" cy="9.3" r="5.8" fill="#ffffff"/>
+  <circle cx="40.4" cy="9.3" r="3.4" fill="#236ead"/>
+  <circle cx="55.8" cy="27.7" r="5.8" fill="#ffffff"/>
+  <circle cx="55.8" cy="27.7" r="3.4" fill="#236ead"/>
+</svg>

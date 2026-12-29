@@ -1473,7 +1473,8 @@ Parameters dialog. `record_ui.sh` records it and draws the pointer and the capti
 ## Equal-sided rectangles
 
 The `execute` and `batch` tools accept `equal: true` on `sketch.rectangle.two_point`,
-`sketch.rectangle.center`, `sketch.rectangle.three_point` and `sketch.rectangle.rounded`.
+`sketch.rectangle.center`, `sketch.rectangle.three_point`, `sketch.rectangle.rounded`,
+`sketch.rectangle.rounded_center` and `sketch.rectangle.rounded_three_point`.
 The option defaults to false. The command creates a square and keeps adjacent straight sides equal,
 so one side dimension can size the square later.
 
@@ -1484,6 +1485,8 @@ Center rectangles use twice the larger center-to-corner offset for their side le
 Three-point rectangles keep the first edge and use the third point to choose the side.
 Rounded rectangles square the outline before checking the radius. Referenced points and
 expression coordinates retain their constraints; incompatible constraints fail atomically.
+`sketch.rectangle.rounded_three_point` takes plain numbers for its points, not expressions; its
+`radius` can be an expression.
 Two-point and center rectangles also accept `rotatable: true`, which keeps only the bottom side
 horizontal instead of locking all four sides to the axes. Combine this with `equal: true` to
 keep the sides equal; delete that single Horizontal constraint to let the square turn.

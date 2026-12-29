@@ -4,7 +4,8 @@ use solidcraft_derive::json;
 use super::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, DrawResult, LineParams, PointParams,
     PointResult, PolygonCircumscribedParams, PolygonEdgeParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectResult,
-    RectRoundedParams, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
+    RectRoundedCenterParams, RectRoundedParams, RectRoundedThreePointParams, RectThreePointParams, RectTwoPointParams, RoundedRectResult,
+    SlotCenterToCenterParams, SlotOverallParams,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
@@ -40,6 +41,10 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RectThreePointParams>(), &["connect", "construction", "equal", "p0", "p1", "p2", "sketch"]);
     assert_keys(input_schema_for::<RectCenterParams>(), &["center", "connect", "construction", "corner", "equal", "rotatable", "sketch"]);
     assert_keys(input_schema_for::<RectRoundedParams>(), &["connect", "construction", "equal", "p0", "p1", "radius", "sketch"]);
+    let center = &["center", "connect", "construction", "corner", "equal", "radius", "sketch"];
+    assert_keys(input_schema_for::<RectRoundedCenterParams>(), center);
+    let three = &["connect", "construction", "equal", "p0", "p1", "p2", "radius", "sketch"];
+    assert_keys(input_schema_for::<RectRoundedThreePointParams>(), three);
     // The polygons draw no construction geometry: their handlers never read `construction`.
     assert_keys(input_schema_for::<PolygonInscribedParams>(), &["angle", "center", "connect", "diameter", "radius", "sides", "sketch"]);
     assert_keys(input_schema_for::<PolygonCircumscribedParams>(), &["angle", "center", "connect", "diameter", "radius", "sides", "sketch"]);
@@ -53,6 +58,8 @@ fn equal_rectangle_options_are_typed_and_false_preserves_the_default() {
         ("sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9], "connect": false})),
         ("sketch.rectangle.three_point", json!({"p0": [1, 2], "p1": [4, 6], "p2": [-1, 6], "connect": false})),
         ("sketch.rectangle.rounded", json!({"p0": [1, 2], "p1": [41, 22], "radius": 3, "connect": false})),
+        ("sketch.rectangle.rounded_center", json!({"center": [1, 2], "corner": [41, 22], "radius": 3, "connect": false})),
+        ("sketch.rectangle.rounded_three_point", json!({"p0": [1, 2], "p1": [41, 22], "p2": [30, 50], "radius": 3, "connect": false})),
     ] {
         for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
             let mut baseline = session(level);
@@ -154,6 +161,12 @@ fn strict_keeps_todays_errors() {
         ("sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [10, 10], "radius": 0})),
         ("sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [10, 10], "radius": true})),
         ("sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [1], "radius": 1})),
+        ("sketch.rectangle.rounded_center", json!({"center": [0, 0], "corner": [5, 5], "radius": 5})),
+        ("sketch.rectangle.rounded_center", json!({"center": [0, 0], "corner": [5, 0], "radius": 1})),
+        ("sketch.rectangle.rounded_center", json!({"center": "mid:l1", "corner": [5, 5], "radius": 1})),
+        ("sketch.rectangle.rounded_three_point", json!({"p0": [0, 0], "p1": [0, 0], "p2": [1, 1], "radius": 0.1})),
+        ("sketch.rectangle.rounded_three_point", json!({"p0": [0, 0], "p1": [5, 0], "p2": [9, 0], "radius": 1})),
+        ("sketch.rectangle.rounded_three_point", json!({"p0": [0, 0], "p1": [50, 0], "p2": [9, 4], "radius": 2})),
         ("sketch.rectangle.three_point", json!({"p0": [0, 0], "p1": [0, 0], "p2": [1, 1]})),
         ("sketch.rectangle.three_point", json!({"p0": [0, 0], "p1": [5, 0], "p2": [9, 0]})),
         ("sketch.rectangle.three_point", json!({"p0": "l1.end", "p1": [5, 0], "p2": [5, 5]})),
@@ -345,6 +358,8 @@ fn rectangles_and_polygons_reply_with_their_types() {
         ("rect", "sketch.rectangle.center", json!({"center": [150, 5], "corner": [155, 10]})),
         ("rect", "sketch.rectangle.center", json!({"center": ["150 mm", 25], "corner": [145, 20], "connect": false})),
         ("rounded", "sketch.rectangle.rounded", json!({"p0": [170, 0], "p1": [190, 10], "radius": 2})),
+        ("rounded", "sketch.rectangle.rounded_center", json!({"center": [180, 45], "corner": [190, 50], "radius": 2})),
+        ("rounded", "sketch.rectangle.rounded_three_point", json!({"p0": [170, 60], "p1": [190, 65], "p2": [185, 80], "radius": "2 mm"})),
         ("rounded", "sketch.rectangle.rounded", json!({"p0": [170, 20], "p1": [190, 30], "radius": "1 mm", "construction": true})),
         ("polygon", "sketch.polygon.inscribed", json!({"center": [210, 5], "radius": 4})),
         ("polygon", "sketch.polygon.inscribed", json!({"center": {"x": 210, "y": 25}, "diameter": 8, "sides": 5, "angle": 0})),

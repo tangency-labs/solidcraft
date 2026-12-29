@@ -1205,6 +1205,15 @@ sketch.rectangle.rounded .p0<CornerPoint>[] LengthExpr
 sketch.rectangle.rounded .p1<CornerPoint> Point2
 sketch.rectangle.rounded .p1<CornerPoint>[] LengthExpr
 sketch.rectangle.rounded .radius LengthExpr
+sketch.rectangle.rounded_center .center<CornerPoint> Point2
+sketch.rectangle.rounded_center .center<CornerPoint>[] LengthExpr
+sketch.rectangle.rounded_center .corner<CornerPoint> Point2
+sketch.rectangle.rounded_center .corner<CornerPoint>[] LengthExpr
+sketch.rectangle.rounded_center .radius LengthExpr
+sketch.rectangle.rounded_three_point .p0 Point2
+sketch.rectangle.rounded_three_point .p1 Point2
+sketch.rectangle.rounded_three_point .p2 Point2
+sketch.rectangle.rounded_three_point .radius LengthExpr
 sketch.rectangle.three_point .p0 Point2
 sketch.rectangle.three_point .p1 Point2
 sketch.rectangle.three_point .p2 Point2

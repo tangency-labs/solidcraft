@@ -325,6 +325,8 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.rectangle.center",
     "sketch.rectangle.edge_center",
     "sketch.rectangle.rounded",
+    "sketch.rectangle.rounded_center",
+    "sketch.rectangle.rounded_three_point",
     "sketch.rectangle.three_point",
     "sketch.rectangle.two_point",
     "sketch.scale",

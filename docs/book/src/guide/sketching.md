@@ -205,7 +205,7 @@ tool that was drawing lines is back on lines. With the option on, the way you dr
 chooses its start too.
 
 Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
-rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a
+rectangle, the rounded one also from its centre or from three points; the circle, arc, slot, polygon and spline variants) share one toolbar button with a
 drop-down. The button and the family's shortcut start the variant you picked last, so a
 shortcut such as L can start a Midpoint Line; pick the variant you want from the drop-down to
 change it ([Keyboard shortcuts](shortcuts.md)).
