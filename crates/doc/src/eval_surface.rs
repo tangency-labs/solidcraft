@@ -1785,7 +1785,7 @@ pub(super) fn eval(
             let (made, kept_apart, cross) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
-                let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
+                let picks = if *chain { smooth_chain(mb, &faces)? } else { faces.clone() };
                 let mut picked: Vec<usize> = Vec::new();
                 for p in &picks {
                     let fi = crate::appearance::face_index_at(mb, *p)

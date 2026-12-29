@@ -205,7 +205,7 @@ pub fn tangent_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> 
     let (ops, order) = &*form;
     solidcore_ops::tangent::tangent_face_chain_ordered(ops, order, faces, angle)
         .map(|chain| chain.members)
-        .map_err(|e| KernelError::Failed(format!("a face chain: {e}")))
+        .map_err(|e| crate::body::ops_failure("a face chain", e))
 }
 
 /// Whether a chain of `body`'s edges closes back on itself.

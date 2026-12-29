@@ -41019,81 +41019,54 @@ fn trim_to_plane(tools: Vec<Traced>, face_plane: &Plane, plane: &Plane, start: f
     Ok(out)
 }
 
-/// One point on each face of a body (a triangle centre, so it lies on the face).
-fn face_samples(b: &ModelBody) -> Vec<Vec3> {
-    let m = b.mesh();
-    let mut out: Vec<Option<Vec3>> = Vec::new();
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let f = *f as usize;
-        if out.len() <= f {
-            out.resize(f + 1, None);
-        }
-        if let (Some(slot @ None), Some([a, bb, c])) = (out.get_mut(f), m.tri(t)) {
-            *slot = Some((a + bb + c) * (1.0 / 3.0));
-        }
-    }
-    out.into_iter().flatten().collect()
+/// A point on each face of a body, inside its trims, in face order ([`kernel::Body::point_inside_face`]).
+///
+/// # Errors
+/// The kernel's, for a face it can place no point in: a wall is never left out unsaid.
+fn face_samples(b: &ModelBody) -> Result<Vec<Vec3>> {
+    (0..b.body.face_count()).map(|f| Ok(b.body.point_inside_face(f)?)).collect()
 }
 
-/// The picked faces and every face joined to them smoothly (across tangent edges).
-/// Each face appears once, with a point on it. Shell evaluation and selection feedback use
-/// the same expansion; callers keep the original picks when saving the feature.
+/// The faces `picks` are on, in face order, each with the first pick on it.
+fn picked_faces(b: &ModelBody, picks: &[Vec3]) -> BTreeMap<usize, Vec3> {
+    let mut picked = BTreeMap::new();
+    for p in picks {
+        if let Some(f) = crate::appearance::face_index_at(b, *p) {
+            picked.entry(f).or_insert(*p);
+        }
+    }
+    picked
+}
+
+/// The picked faces and every face joined to them smoothly all along an edge
+/// ([`kernel::tangent_face_chain_of_faces`], exact). Each face appears once, the picked ones
+/// first, with a point on it: its pick, or one inside it. A mesh body's faces join no others.
+///
+/// # Errors
+/// The kernel's, where it can't walk the chain or place a point in one of its faces.
+fn smooth_faces(b: &ModelBody, picks: &[Vec3]) -> Result<Vec<(usize, Vec3)>> {
+    let picked = picked_faces(b, picks);
+    if picked.is_empty() || b.body.is_mesh() {
+        return Ok(picked.into_iter().collect());
+    }
+    let faces: Vec<usize> = picked.keys().copied().collect();
+    let chain = kernel::tangent_face_chain_of_faces(&b.body, &faces, solidcraft_geom::TANGENT_CHAIN)?;
+    let on = |f: usize| picked.get(&f).map_or_else(|| b.body.point_inside_face(f), |p| Ok(*p));
+    chain.into_iter().map(|f| Ok((f, on(f)?))).collect()
+}
+
+/// The faces a tangent chain from `picks` takes, each once with a point on it, to show them: the
+/// picked faces alone where the kernel can't walk the chain, which the feature then says. Shell
+/// evaluation and selection feedback use the same expansion; callers keep the original picks when
+/// saving the feature.
 pub fn tangent_face_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<(usize, Vec3)> {
-    let m = b.mesh();
-    let samples = face_samples(b);
-    let face_of = |p: Vec3| crate::appearance::face_index_at(b, p);
-    // The surface normal of face f at its mesh vertex nearest q (vertex normals are the
-    // surface's, so a tangent edge reads the same from both sides).
-    let normal_near = |f: u32, q: Vec3| -> Option<Vec3> {
-        m.triangles
-            .iter()
-            .zip(&m.tri_face)
-            .filter(|(_, tf)| **tf == f)
-            .flat_map(|(t, _)| t.iter().copied())
-            .filter_map(|i| Some((m.positions.get(i as usize)?.dist(q), *m.normals.get(i as usize)?)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .and_then(|(_, n)| n.normalized())
-    };
-    let mut chosen: Vec<u32> = picks.iter().filter_map(|p| face_of(*p).map(|f| f as u32)).collect();
-    chosen.sort_unstable();
-    chosen.dedup();
-    let mut k = 0;
-    while k < chosen.len() && chosen.len() < 10_000 {
-        let f = chosen[k];
-        k += 1;
-        for (e, fs) in m.edges.iter().zip(&m.edge_faces) {
-            let (Some(&a), Some(&bb)) = (fs.first(), fs.get(1)) else { continue };
-            let other = if a == f {
-                bb
-            } else if bb == f {
-                a
-            } else {
-                continue;
-            };
-            if chosen.contains(&other) {
-                continue;
-            }
-            let Some(mid) = e.get(e.len() / 2).copied() else { continue };
-            if let (Some(n1), Some(n2)) = (normal_near(f, mid), normal_near(other, mid))
-                && n1.dot(n2) > solidcraft_geom::TANGENT_CHAIN.det_cos()
-            {
-                chosen.push(other);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for f in chosen {
-        if let Some(p) = picks.iter().chain(&samples).find(|p| face_of(**p) == Some(f as usize)) {
-            out.push((f as usize, *p));
-        }
-    }
-    out
+    smooth_faces(b, picks).unwrap_or_else(|_| picked_faces(b, picks).into_iter().collect())
 }
 
-fn smooth_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<Vec3> {
+fn smooth_chain(b: &ModelBody, picks: &[Vec3]) -> Result<Vec<Vec3>> {
     let mut out = picks.to_vec();
-    out.extend(tangent_face_chain(b, picks).into_iter().map(|(_, point)| point));
-    out
+    out.extend(smooth_faces(b, picks)?.into_iter().map(|(_, point)| point));
+    Ok(out)
 }
 
 /// Why `plane` finds no face when it is attached to a sheet face by the sheet's name for it (see
@@ -43187,7 +43160,7 @@ fn eval_feature_kind(
                 }
             }
             let open = if *tangent_chain {
-                let chain = tangent_face_chain(&mb, &picks);
+                let chain = smooth_faces(&mb, &picks)?;
                 if !chain.is_empty() && chain.len() == mb.body.face_count() {
                     // A pick on another body adds nothing to this body's chain: name the bodies,
                     // as a build would, rather than blame Tangent Chain (#29460).
@@ -43232,7 +43205,6 @@ fn eval_feature_kind(
                             ));
                         }
                         let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
-                        let samples = face_samples(&mb);
                         // Each pick's face found once, not again for every sample (#28161: up to
                         // 4096 picks); a pick on no face still matches a sample on none.
                         let open_faces: std::collections::HashSet<Option<usize>> =
@@ -43243,11 +43215,14 @@ fn eval_feature_kind(
                         let apart = crate::shell_outward::walls(&mb.body, &open_named)?;
                         // The halves of a round wall are one face to whoever picks it, and open together.
                         let open_whole = kernel::with_same_surface(&mb.body, &open_named);
-                        let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
                         // The walls moved by number, or by points on them where `numbered` is none.
                         let hollowed = |numbered: Option<&crate::shell_outward::Walls>| -> Result<_> {
+                            let walls: Vec<Vec3> = match numbered {
+                                Some(_) => Vec::new(),
+                                None => face_samples(&mb)?.into_iter().filter(|p| !opened(p)).collect(),
+                            };
                             let grown = match numbered {
                                 Some(w) => w.moved(&mb.body, &w.free, out)?,
                                 None => kernel::offset_faces(&mb.body, &walls, out)?,
@@ -48413,7 +48388,7 @@ mod chain_tests {
         let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
         assert!(!body.mesh().triangles.is_empty() && bare.mesh().triangles.is_empty());
         for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
-            let samples = face_samples(body);
+            let samples = face_samples(body).unwrap();
             assert_eq!(samples.len(), 7, "{what}: a point on every face");
             for (face, p) in samples.iter().enumerate() {
                 assert!(round.point_lies_on_face(face, *p, 1e-9).unwrap().is_some(), "{what}: {p:?} is off face {face}");
