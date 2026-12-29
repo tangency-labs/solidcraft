@@ -3763,10 +3763,17 @@ fn drag_arrow_to(
     let other = give_way.filter(|(from, to)| {
         (*to - *from).length() < (ts - tail).length() && to_segment(*to, tail, ts) <= ARROW_STEM_REACH && !ui.ctx().is_being_dragged(id)
     });
-    let own = |p: Pos2| if usual.contains(p) { 1.0 } else { scale };
-    let on_other =
-        |p: Pos2| other.is_some_and(|(from, to)| arrow_tip_area(to, own(p)).contains(p) || to_segment(p, from, to) <= ARROW_STEM_REACH * own(p));
-    let on_dot = |p: Pos2| base_dot && base_dot_area(bs, own(p)).contains(p);
+    // Past this arrow's usual reach, another's larger one has the press only where it is as near.
+    let shared = |p: Pos2, away: f32| !usual.contains(p) && away <= to_segment(p, start(tail, ts), ts);
+    let on_other = |p: Pos2| {
+        other.is_some_and(|(from, to)| {
+            let away = to_segment(p, from, to);
+            let taken = |scale: f32| arrow_tip_area(to, scale).contains(p) || away <= ARROW_STEM_REACH * scale;
+            taken(1.0) || (shared(p, away) && taken(scale))
+        })
+    };
+    let on_dot =
+        |p: Pos2| base_dot && (base_dot_area(bs, 1.0).contains(p) || (shared(p, to_segment(p, bs, bs)) && base_dot_area(bs, scale).contains(p)));
     let on_handle = hover.is_some_and(|p| crate::place_gizmo::drawn_at(p) || on_other(p) || on_dot(p));
     let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(tail, ts), ts) <= reach);
     let area =

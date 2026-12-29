@@ -992,6 +992,8 @@ fn write_dot(d: &mut Dialog, shown: &Shown, c: usize, k: usize, stored: &mut Opt
 /// The arrows at the first and the last section: strength and angle, and their drags.
 fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, shown: &Shown, held: &mut bool) {
     let ctx = ui.ctx().clone();
+    // The shortest arrow grows with the arrows' size, so that its head fits on it.
+    let least = ARROW_MIN_PX * f64::from(crate::canvas::arrow_scale(&ctx));
     // Where a press takes the grip of an arrow with its tip at `at`.
     let grip = |id: egui::Id, at: Pos2| {
         let area = |scale: f32| egui::Rect::from_center_size(at, egui::Vec2::splat((GRIP + 4.0) * scale));
@@ -1020,7 +1022,7 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let dir = l * turn.det_cos() + o * turn.det_sin();
         let across = o * turn.det_cos() - l * turn.det_sin();
         let base = px * ARROW_PX;
-        let shown_len = (base * strength).max(px * ARROW_MIN_PX);
+        let shown_len = (base * strength).max(px * least);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
         if strength_ok {
             crate::scenario::publish_handle(&format!("loft.strength.{e}"), st);
@@ -1124,7 +1126,7 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let turn = angle_now.to_radians();
         let dir = l * turn.det_cos() + o * turn.det_sin();
         let across = o * turn.det_cos() - l * turn.det_sin();
-        let shown_len = (base * strength_now).max(px * ARROW_MIN_PX);
+        let shown_len = (base * strength_now).max(px * least);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
         let ink = |hot: bool, rest: Color32, lit: Color32| if hot { lit } else { rest };
         if angle_ok {

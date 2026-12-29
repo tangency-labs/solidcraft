@@ -160,10 +160,25 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.drag_arrow_size"));
             ui_kit::settings_form(ui, label_width, |ui| {
-                setting::drag_arrow_scale(app, ui).backing_on_hover_text(tr!(app, "prefs.drag_arrow_size_note"));
+                drag_arrow_size(app, ui).backing_on_hover_text(tr!(app, "prefs.drag_arrow_size_note"));
             });
         });
     });
+}
+
+/// How large the arrows that drag a value in the view are, shown and typed in percent (#38924).
+fn drag_arrow_size(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
+    ui_kit::row(ui, tr!(app, "prefs.drag_arrow_size"), |ui| {
+        let scales = crate::canvas::ARROW_SCALES;
+        let mut percent = app.preferences.drag_arrow_scale * 100.0;
+        let options = ui_kit::Slider { step: Some(25.0), format: |v| format!("{v:.0}%"), ..Default::default() };
+        let response = ui_kit::slider(ui, &mut percent, scales.start() * 100.0..=scales.end() * 100.0, options);
+        if response.changed() {
+            app.preferences.drag_arrow_scale = (percent / 100.0).clamp(*scales.start(), *scales.end());
+        }
+        crate::scenario::publish_rect("prefs:drag_arrow_size", response.rect);
+        response
+    })
 }
 
 /// A single original figure beside a tool's complete setting stack. The columns wrap together

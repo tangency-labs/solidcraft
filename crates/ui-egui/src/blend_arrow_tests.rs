@@ -789,3 +789,65 @@ fn a_larger_drag_arrow_leaves_a_press_to_the_arrow_under_the_pointer() {
         assert_eq!(moved, [!secondary, secondary], "second arrow {secondary}: {before:?} to {after:?}");
     }
 }
+
+/// The reach of the handles at 200 % with the pointer at `p` (#38924), one per handle: twice the
+/// usual, or the usual where another handle is to take the press.
+fn larger_reaches<const N: usize>(p: egui::Pos2, handles: [crate::motion::Reach; N]) -> [f32; N] {
+    let ctx = egui::Context::default();
+    let mut scales = [0.0; N];
+    // The first pass shows the handles, the second knows them all.
+    for _ in 0..2 {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(p)], ..Default::default() }, |ui| {
+            for (k, (scale, reach)) in scales.iter_mut().zip(handles).enumerate() {
+                *scale = crate::motion::reach_scale(ui.ctx(), egui::Id::unique(("larger_reaches", k)), reach, 2.0);
+            }
+        });
+        out.textures_delta.clear();
+    }
+    scales
+}
+
+/// A handle gives its larger reach up only to a nearer one that takes the press, so a press in the
+/// larger reach of some handle always takes one. The sizes are the arrows': 6 beside the stem and
+/// 10 round the tip, at 200 % 12 and 20.
+#[test]
+fn a_larger_reach_gives_way_only_to_a_nearer_handle_that_takes_the_press() {
+    use crate::motion::Reach;
+    let at = egui::pos2;
+    let arrow = |to: egui::Pos2| Reach::Arrow { from: at(0.0, 0.0), to, stem: 6.0, tip: 10.0 };
+    let square = |c: egui::Pos2| Reach::Area(egui::Rect::from_center_size(c, egui::Vec2::splat(20.0)));
+    // In the first arrow's tip square alone (16 of 20): the second one's line is nearer
+    // (20.8 against 22.6 from the tip), but reaches 12.
+    assert_eq!(larger_reaches(at(96.0, 16.0), [arrow(at(80.0, 0.0)), arrow(at(200.0, 80.0))]), [2.0, 2.0]);
+    // Between two tips 30 apart, in both larger squares and neither usual one: 17.8 from the
+    // first and 19.4 from the second, in either order.
+    let (near, far) = (square(at(0.0, 0.0)), square(at(30.0, 0.0)));
+    assert_eq!(larger_reaches(at(14.0, 11.0), [near, far]), [2.0, 1.0]);
+    assert_eq!(larger_reaches(at(14.0, 11.0), [far, near]), [1.0, 2.0]);
+}
+
+/// The shortest strength arrow of a Loft, drawn for a small strength, grows with the setting
+/// (#38924): 16 points at 100 % and 32 at 200 %, where strength 1 is 80.
+#[test]
+fn the_shortest_loft_arrow_grows_with_the_drag_arrow_size() {
+    let steps: serde_json::Value = serde_json::from_str(include_str!("../tests/scenarios/loft_end_arrows_set_leave.json")).unwrap();
+    let mut h = Harness::new();
+    let strength = || crate::scenario::handle_at("loft.strength.0").expect("the strength arrow");
+    let mut full = None;
+    for step in steps.as_array().unwrap().iter().filter(|s| s.get("note").is_none()) {
+        if step.get("drag").is_some() {
+            full = Some(strength());
+        }
+        h.step(step).unwrap();
+        if full.is_some() {
+            break;
+        }
+    }
+    h.frames(5);
+    let (full, usual) = (full.expect("the strength arrow is dragged to its least strength"), strength());
+    h.app.preferences.drag_arrow_scale = 2.0;
+    h.frames(3);
+    let grown = (strength() - usual).length();
+    let left = (full - usual).length();
+    assert!(left > 5.0 && (grown - left * 16.0 / 64.0).abs() < 1.0, "grew by {grown} of {left} to strength 1");
+}

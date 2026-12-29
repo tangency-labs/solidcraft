@@ -16761,6 +16761,27 @@ mod perspective_fov_tests {
         h.call("ui.prefs", json!({"button": "ok"}));
     }
 
+    /// Tools › Drag arrow size is typed in percent, as it is shown (#38924): 150 is one and a half
+    /// times, and a value past the end keeps to 200 %.
+    #[test]
+    fn the_drag_arrow_size_is_typed_in_percent() {
+        let mut h = crate::scenario::Harness::new();
+        for (typed, scale) in [("150", 1.5), ("125%", 1.25), ("900", 2.0), ("1", 1.0)] {
+            h.call("ui.prefs", json!({"open": "Tools"}));
+            h.frames(4);
+            reveal_preference(&mut h, "prefs:drag_arrow_size");
+            let control = crate::scenario::rect_of("prefs:drag_arrow_size").expect("the size slider");
+            let value = pos2(control.right() - 10.0, control.center().y);
+            press(&mut h, value, true);
+            press(&mut h, value, false);
+            h.app.synthetic.push(Event::Text(typed.into()));
+            h.app.synthetic.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            h.frames(3);
+            assert_eq!(h.app.preferences.drag_arrow_scale, scale, "typed {typed}");
+            h.call("ui.prefs", json!({"button": "ok"}));
+        }
+    }
+
     /// `ui.prefs {perspective_fov}` takes 15° to 90° in radians and refuses anything else, changing
     /// nothing; a saved value the view can't use (a hand edit) draws at the default, never a broken view.
     #[test]
