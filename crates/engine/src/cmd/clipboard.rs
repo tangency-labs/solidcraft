@@ -262,15 +262,40 @@ impl AnchorPaste<'_> {
 /// later features that name it, and the body is renamed.
 pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
     let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
-    let mut names: std::collections::BTreeSet<String> =
-        later.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).cloned()).collect();
-    // A Frame Member keeps the names its lines' bodies are given with the feature's own settings.
-    for f in later {
-        if let FeatureKind::FrameMember { names: given, .. } = &f.kind {
-            names.extend(given.values().filter(|n| !n.is_empty()).cloned());
-        }
-    }
+    later.iter().flat_map(stored_body_names).cloned().collect()
+}
+
+/// The names `f` stores for the bodies it makes. A Frame Member keeps the names its lines' bodies
+/// are given with the feature's own settings.
+fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
+    let members = match &f.kind {
+        FeatureKind::FrameMember { names, .. } => Some(names.values().filter(|n| !n.is_empty())),
+        _ => None,
+    };
+    f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).chain(members.into_iter().flatten())
+}
+
+/// The names a new body can't be given: those of later bodies ([`later_body_names`]) and those of
+/// bodies that are gone and keep their settings ([`gone_body_names`]).
+pub(in crate::cmd) fn taken_body_names(s: &Session) -> std::collections::BTreeSet<String> {
+    let mut names = later_body_names(s);
+    names.extend(gone_body_names(s));
     names
+}
+
+/// The names of bodies that are gone and that the design still keeps something for (#41597, see
+/// `browser::move_recorded_body_aside`): a new body of that name would start with their material,
+/// mass setting and the rest. A suppressed feature's names are left out: the alternatives of a
+/// configuration table share them on purpose.
+pub(in crate::cmd) fn gone_body_names(s: &Session) -> std::collections::BTreeSet<String> {
+    let recorded = s.doc.recorded_body_names();
+    if recorded.is_empty() {
+        return Default::default();
+    }
+    let state = s.model.state();
+    let live: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    let earlier = s.doc.features.iter().take(s.doc.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
+    earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && !live.contains(n.as_str())).cloned().collect()
 }
 
 fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {
@@ -284,12 +309,7 @@ fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {
 
 /// Origin planes become explicit planes so a translation can move them.
 pub(in crate::cmd) fn explicit_planes(plane: &mut PlaneRef) {
-    let base = base_plane(plane);
-    if let PlaneRef::Origin { name } = base
-        && let Some(plane) = cad_values::Plane::named(name)
-    {
-        *base = PlaneRef::Custom { plane };
-    }
+    plane.make_origin_explicit();
 }
 
 /// The placement slot of a construction plane left behind. It is empty for a live reference.
@@ -451,7 +471,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
     let mut used: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
-    used.extend(later_body_names(s));
+    used.extend(taken_body_names(s));
     let mut notices: Vec<String> = transfers.iter().map(|f| format!("{} is a body transfer and was not pasted", f.name)).collect();
     // The placement the copies are authored in: the one named, the active one (into the active
     // component, as before), else the target's only (or active) placement.
@@ -493,6 +513,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // Every parameter the paste makes for a dimension: two dimensions of a copy can share one
     // original parameter (an offset's instances), and each gets its own.
     let mut fresh_params: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Undo takes the counter back but not what was copied, so a deleted source's id can be free here.
+    let left_out = s.doc_mut().ids_for_left_out_sources(&feats, true)?;
     let mut made = Vec::new();
     // The pieces the pasted joins are to split off, by join.
     let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
@@ -533,6 +555,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 Some((bodies.get(body)?.clone(), with.unwrap_or(m)))
             })
             .collect();
+        // An edit pasted without its body acts on the original again: the offset of the paste says
+        // where, as a split's second cut beside its first.
+        let again = f.kind.edits_in_body_frame() && f.kind.bodies_picked_on().first().is_some_and(|body| !bodies.contains_key(*body));
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
         let (participants, left) = pasted_participants(s, &f, comp, &bodies, &renames);
@@ -605,6 +630,29 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     anchors.apply(anchor, "trim", &mut notices)?;
                 }
             }
+        }
+        // So are the ends that end caps and end plates close, a gusset's two supports and the face
+        // a mounting plate lies on: the copy goes on the pasted members.
+        let (what, planes): (&str, Vec<&mut PlaneRef>) = match &mut kind {
+            FeatureKind::FrameEndCap { ends, .. } => ("end cap", ends.iter_mut().map(|end| &mut end.plane).collect()),
+            FeatureKind::FrameEndPlate { ends, .. } => ("end plate", ends.iter_mut().map(|end| &mut end.plane).collect()),
+            FeatureKind::FrameGusset { supports, .. } => ("gusset", supports.iter_mut().map(|support| &mut support.plane).collect()),
+            FeatureKind::FramePlate { plane, .. } => ("mounting plate", vec![plane]),
+            _ => ("", Vec::new()),
+        };
+        for plane in planes {
+            if let Some(anchor) = super::sketch::face::anchor_mut(plane) {
+                anchors.apply(anchor, what, &mut notices)?;
+            }
+        }
+        // A mirror's plane and a construction plane on a face follow it when its body and the feature
+        // that made the face are pasted too. On a face the paste leaves behind they stay where they are.
+        if let FeatureKind::Mirror { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind
+            && let Some(anchor) = super::sketch::face::anchor_mut(plane)
+            && bodies.contains_key(&anchor.target.body)
+            && sketches.contains_key(&anchor.target.origin_feature)
+        {
+            anchors.apply(anchor, "plane", &mut notices)?;
         }
         // So are a joint plate's faces, one per joint: the copy sits on the pasted members.
         if let FeatureKind::FrameJointPlate { joints, .. } = &mut kind {
@@ -748,7 +796,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
                 explicit_planes(plane);
             }
-            kind.transform_geometry_with_bodies(&m, &body_moved);
+            if again {
+                kind.transform_geometry(&m);
+            } else {
+                kind.transform_geometry_with_bodies(&m, &body_moved);
+            }
         } else if kind.keeps_picks_on_bodies() {
             kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_moved);
         }
@@ -794,6 +846,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
             nf.face_names = face_names;
+            // The copied features' names mean the sides of the copied sketch as its original has them.
+            nf.guessed_side_names = f.guessed_side_names;
             nf.plain_face_names = false;
             nf.piece_face_names = false;
             nf.participant_features =
@@ -803,8 +857,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.exact_box_pick = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Boundary Surface through a curve network names its face as its original does.
+            nf.network_face_history = f.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
+            // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
+            nf.copy_places = f.copy_places_with(&sketches, &left_out);
             // A copied Frame Member names its faces as its original does (by line), so a face
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
@@ -815,13 +873,17 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // record names a face the cut itself made. A cut or a join pasted without the feature
             // that made the body works on what the original left of it, and chooses anew.
             sketches.insert(f.id, id);
+            let kept =
+                |record: &Vec<(u64, String)>| matches!(nf.kind, FeatureKind::Split { .. }) || record.iter().all(|(id, _)| sketches.contains_key(id));
+            let anew = f.name_kept_by.as_ref().is_some_and(|record| !kept(record));
             nf.name_kept_by = f.name_kept_by.as_ref().map(|record| {
                 let pasted = |(id, piece): &(u64, String)| {
                     (sketches.get(id).copied().unwrap_or(*id), solidcraft_doc::remap_topology(piece, &sketches, &bodies))
                 };
-                let with_body = record.iter().all(|(id, _)| sketches.contains_key(id));
-                if with_body || matches!(nf.kind, FeatureKind::Split { .. }) { record.iter().map(pasted).collect() } else { Vec::new() }
+                if anew { Vec::new() } else { record.iter().map(pasted).collect() }
             });
+            // One that keeps the order of its original's pieces reads their names as that does (#42797).
+            nf.numbered_piece_order = f.numbered_piece_order && !anew;
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.

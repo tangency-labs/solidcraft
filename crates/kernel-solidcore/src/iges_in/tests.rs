@@ -998,6 +998,89 @@ fn a_hole_whose_first_trim_piece_is_reversed_stays_a_hole() {
     assert!(rel(m.area, 84.0) < 1e-6, "area {}", m.area);
 }
 
+/// A plate with a square hole whose trim curves list their pieces from the last to the first, in
+/// both the model-space and the parameter-space curve: read from the end of the list the pieces
+/// run on, so the face is kept and its hole stays a hole.
+#[test]
+fn trim_pieces_listed_from_the_last_to_the_first_keep_the_face_and_its_hole() {
+    let mut ents: Vec<(i64, i64, String)> = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
+    let mut backwards = |corners: [[f64; 2]; 4]| {
+        // `trim_loop` round the corners the other way, then each line end to start.
+        let mut corners = corners;
+        corners.reverse();
+        let first = ents.len();
+        let on = trim_loop(&mut ents, 1, &corners.map(|[x, y]| [x, y, 0.0]), &corners.map(|[x, y]| [x / 10.0, y / 10.0]), &[]);
+        for line in ents.iter_mut().skip(first).filter(|e| e.0 == 110) {
+            let v: Vec<&str> = line.2.split(',').collect();
+            line.2 = [&v[3..], &v[..3]].concat().join(",");
+        }
+        on
+    };
+    let outer = backwards([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]);
+    let hole = backwards([[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]]);
+    ents.push((144, 0, format!("1,1,1,{outer},{hole}")));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("not read") || w.contains("face #")), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.area, 84.0) < 1e-6, "area {}", m.area);
+}
+
+/// A round shank whose side is one B-spline face, trimmed by a seam line, a full circle, the seam
+/// again and the other circle, listed from the last to the first (a bolt's shank in #12194). A full
+/// circle can't be turned by its ends, so the loop only closes read from the end of the list. The
+/// side was left out; now the shank is one solid.
+#[test]
+fn a_shank_whose_trim_pieces_are_listed_from_the_last_to_the_first_is_a_solid() {
+    let (r, h) = (4.0, 25.0);
+    let fmt = |p: [f64; 3]| format!("{:?},{:?},{:?}", p[0], p[1], p[2]);
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let knots = "0.,0.,0.,0.25,0.25,0.5,0.5,0.75,0.75,1.,1.,1.";
+    let weights = ["1.".to_string(), format!("{half:?}")];
+    let weights = (0..9).map(|i| weights[i % 2].clone()).collect::<Vec<_>>().join(",");
+    // The nine poles of a full circle at height z, counter-clockwise from (r, 0).
+    let poles =
+        |z: f64| [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0]].map(|[x, y]| [r * f64::from(x), r * f64::from(y), z]);
+    let list = |p: &[[f64; 3]]| p.iter().map(|&p| fmt(p)).collect::<Vec<_>>().join(",");
+    let circle = |p: &[[f64; 3]]| (126, 0, format!("8,2,1,1,0,0,{knots},{weights},{},0.,1.,0.,0.,1.", list(p)));
+    let (low, high) = (poles(0.0), poles(h));
+    let mut high_back = high;
+    high_back.reverse();
+    let mut ents: Vec<(i64, i64, String)> = vec![
+        // The side: u once round, v up.
+        (128, 0, format!("8,1,2,1,1,0,0,0,0,{knots},0.,0.,1.,1.,{weights},{weights},{},{},0.,1.,0.,1.", list(&low), list(&high))),
+        // The seam down, the upper circle clockwise, the seam up, the lower circle.
+        line_entity([r, 0.0, h], [r, 0.0, 0.0]),
+        circle(&high_back),
+        line_entity([r, 0.0, 0.0], [r, 0.0, h]),
+        circle(&low),
+        (102, 0, "4,3,5,7,9".into()),
+        // The same four in the side's (u, v).
+        line_entity([0.0, 1.0, 0.0], [0.0, 0.0, 0.0]),
+        line_entity([1.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+        line_entity([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]),
+        line_entity([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        (102, 0, "4,13,15,17,19".into()),
+        (142, 0, "0,1,21,11,1".into()),
+        (144, 0, "1,1,0,23".into()),
+    ];
+    // The ends, each on a plane whose normal its circle runs counter-clockwise about.
+    for (plane, edge) in [("0.,0.,1.,0.".to_string(), 9), (format!("0.,0.,-1.,{:?}", -h), 5)] {
+        ents.push((108, 0, plane));
+        let plane = 2 * ents.len() - 1;
+        ents.push((142, 0, format!("0,{plane},0,{edge},2")));
+        ents.push((144, 0, format!("{plane},1,0,{}", plane + 2)));
+    }
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    // V = pi r² h = 400 pi mm³; A = 2 pi r h + 2 pi r² = 232 pi mm².
+    let (volume, area) = (400.0 * std::f64::consts::PI, 232.0 * std::f64::consts::PI);
+    assert!(rel(m.volume, volume) < 1e-6 && rel(m.area, area) < 1e-6, "{} {} vs {volume} {area}", m.volume, m.area);
+}
+
 /// The box of `trimmed_surfaces_sew_into_a_solid` with one edge written as a B-spline (126)
 /// over a knot span of 1e-7 or less, as some exporters write short curves: the STEP side read
 /// that span as a single value and refused the curve, and both faces it bounds were lost.
