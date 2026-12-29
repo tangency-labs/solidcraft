@@ -41744,6 +41744,103 @@ fn a_concave_round_keeps_a_tube_in_its_band() {
     assert_eq!(volume(&b).to_bits(), before.to_bits());
 }
 
+/// [`floor_and_wall`]'s floor with a slot 3 deep from 1.2 off the wall to 10, 4 wide at its bottom,
+/// whose two sides lean out by `lean` per unit of height, cut out of `b`.
+fn slotted_floor(b: Body, lean: [f64; 2]) -> Body {
+    let side = |y: f64, z: f64, out: f64| [1.2, y + out * (z + 3.0), z];
+    let [left, right] = [-lean[0], lean[1]];
+    let at = [
+        side(8.0, -3.0, left),
+        side(12.0, -3.0, right),
+        side(12.0, 1.0, right),
+        side(8.0, 1.0, left),
+    ];
+    let outline: Vec<Curve> = at
+        .iter()
+        .zip(at.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    let along = [1.0, 0.0, 0.0];
+    let slot = extrude(&outline, along, 8.8, 0.0, DraftCorner::default(), true).unwrap();
+    solidcore_ops::boolean::boolean(b, slot, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// What a round of 6 at the wall's foot, or a chamfer, leaves open over [`slotted_floor`]'s slot: its
+/// sides go on up at their lean, so at `x` off the wall, where the fill is `p` high, it is
+/// `w p + (a + b) p^2 / 2`, with `w` the slot's width on the floor and `a`, `b` the leans. Summed
+/// from 1.2 to 6, with `t = 6 - x` up to 4.8: a chamfer's `p` is `t`, a round's `6 - sqrt(36 - t^2)`.
+fn open_over_the_slot(lean: [f64; 2], chamfer: bool) -> f64 {
+    let (r, t) = (6.0_f64, 4.8_f64);
+    let disc = t * (r * r - t * t).sqrt() + r * r * det::asin(t / r);
+    let (p, squares) = if chamfer {
+        (t * t / 2.0, t * t * t / 3.0)
+    } else {
+        (
+            r * t - disc / 2.0,
+            2.0 * r * r * t - t * t * t / 3.0 - r * disc,
+        )
+    };
+    let leans = lean[0] + lean[1];
+    (4.0 + 3.0 * leans) * p + leans * squares / 2.0
+}
+
+/// A round or a chamfer at a wall's foot that runs over a slot in the floor ends on the slot's
+/// leaning sides (tangency-labs/solidcraft#44189). Its foot crosses only the side nearest the wall;
+/// carried on over the slot by the application, its ends stood upright, up to 5 % too much material.
+///
+/// Over upright sides it is refused here, for the application to carry the floor on: a short tube
+/// beside such a slot keeps its bore that way (tangency-labs/solidcraft#43900).
+#[test]
+fn a_foot_round_over_a_slot_ends_on_its_leaning_sides() {
+    all_fixes();
+    let mut failed = Vec::new();
+    let leans = [
+        [0.0, 0.0],
+        [0.25, 0.25],
+        [0.25, 0.0],
+        [-0.1, 0.2],
+        [0.01, 0.0],
+    ];
+    for (upright, lean) in leans.into_iter().enumerate().map(|(i, l)| (i == 0, l)) {
+        for chamfer in [false, true] {
+            let what = format!("leaning {lean:?}, chamfer {chamfer}");
+            let kind = if chamfer {
+                Blend::Chamfer
+            } else {
+                Blend::Round
+            };
+            let b = slotted_floor(floor_and_wall(), lean);
+            let before = volume(&b);
+            let foot = edge_at(&b, [0.0, -15.0, 0.0]);
+            let made = blend(&b, kind, &[foot], &[6.0], &[], Corners::Filled);
+            if upright {
+                let kept = volume(&b).to_bits() == before.to_bits();
+                if !matches!(made, Err(Error::TooLarge { .. })) || !kept {
+                    failed.push(format!("{what}: {:?}", made.err()));
+                }
+                continue;
+            }
+            if let Err(e) = made {
+                failed.push(format!("{what}: {e:?}"));
+                continue;
+            }
+            let section = if chamfer {
+                18.0
+            } else {
+                36.0 * (1.0 - PI / 4.0)
+            };
+            let want = section * 40.0 - open_over_the_slot(lean, chamfer);
+            let (got, report) = (volume(&b) - before, b.check(CheckLevel::All).unwrap());
+            if !report.is_valid() || (got - want).abs() > 1e-6 * want {
+                failed.push(format!("{what}: {got} for {want}, {}", report.text));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// #37977: a boss with no hole but with more faces (72 sides and a top) than the 64 that the
 /// caller's search for lost bosses takes, in the same band. The caller doesn't watch it, so the
 /// round must keep it or be refused, never be made without it. Kept, it adds to the rounded part
