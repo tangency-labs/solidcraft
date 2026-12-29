@@ -2684,7 +2684,9 @@ pub enum FeatureKind {
         /// With 3D curves and no `direction`: a closed curve on the faces whose cut would also run
         /// where the curve is not is cut so, with a warning, not refused. Only designs saved
         /// before that was refused set it, so they rebuild as they were saved; new splits leave
-        /// it off.
+        /// it off, and no command turns it on. It keeps old designs as they were and protects
+        /// nothing: a design file or script edited by hand can set it, and then gets the cut
+        /// with its warning.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cuts_off_curve: bool,
     },
