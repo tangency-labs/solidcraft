@@ -93,6 +93,11 @@ pub struct MidsurfaceParams {
     /// cut in pieces across a carried hole. Default: true.
     #[serde(default)]
     pub stitch: Option<bool>,
+    /// Default true: two sheets that run on into each other across a seam a third ends on are joined
+    /// there, so they face the same way whatever the order they come in. False: sewn in that order,
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub faces_one_way: Option<bool>,
     /// How far the sheet of a freeform wall may lie from the wall's true mid-surface (the centres
     /// of the balls that touch both faces). A freeform wall is two faces, at least one neither a
     /// plane nor a cylinder (a sphere, cone, torus or spline), one the other's offset: its sheet is
@@ -329,8 +334,10 @@ pub struct MidsurfaceJoint {
     /// A joint the build makes is listed made whatever the angle between the walls. `not_joined`
     /// (see `why`): the build leaves the first pair's sheet its own edge there and says so in its
     /// warning, or the build moved both sheets onto the line but they share no stretch of it (the
-    /// lower index first; the build says nothing about it); between walls meeting at a slant (not square to each other), `why` says so and
-    /// gives the angle, as the build does not make every such joint yet. When the build would
+    /// lower index first; the build says nothing about it), or two walls meet at a slight kink
+    /// (their halfway planes within the angular tolerance of one plane, so no joint line is made;
+    /// `why` gives the angle). Walls meeting at a slant are joined like square ones, and when such
+    /// a joint is not made `why` gives the build's reason. When the build would
     /// fail on one of these joints, every flat joint is `not_joined`, each two pairs once, and the
     /// first one's `why` holds the build's error. `unread` (see `why`): how the build joins the two
     /// flat walls is not known, so nothing is said either way (the build may join them): a sheet

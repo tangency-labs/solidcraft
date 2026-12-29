@@ -81,7 +81,7 @@ pub fn smooth_corners(drawn: &mut [Body], other: &[Body], mine: &[LaidJoint], th
             // (against the beads as they are by now: a joint noted twice finds its end taken)
             let ends = |beads: &[Body]| beads.iter().any(|bead| end_to_end(bead, &piece));
             if ends(other) && ends(drawn) {
-                turned.extend(join_corners(out_of_parts(vec![piece], parts), drawn, other));
+                turned.extend(join_corners(out_of_parts(vec![piece], parts).0, drawn, other));
             }
         }
     }

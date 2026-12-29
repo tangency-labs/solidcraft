@@ -1981,7 +1981,7 @@ fn lay(
         };
         match made {
             Some(beads) => {
-                kept.extend(super::out_of_parts(beads, parts));
+                kept.extend(super::out_of_parts(beads, parts).0);
                 own = true;
             }
             None if spans.iter().any(|(k, span)| paths.get(*k).is_some_and(|path| span.iter().any(|&t| near(path, t)))) => return Err(NOT_CUT),

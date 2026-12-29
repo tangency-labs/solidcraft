@@ -1095,16 +1095,25 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], [throug
         // the second part's toe: where its groove meets its outer faces, the nearest the first's
         // (the cut's origin; a cut across one wall of a channel's end meets its other wall too,
         // just as far across the joint, B15 SM34)
-        let outer: Vec<Vec2> = pieces(right, right.outer, &plane, &at)?.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).collect();
-        let nearest = |on: &dyn Fn(Vec2) -> bool| {
-            let points = right_pieces.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).filter(|p| on(*p));
-            points.min_by(|&p, &q| cad_geom::section_points::leaning(p, p).total_cmp(&cad_geom::section_points::leaning(q, q)))
-        };
+        // (an end on an outer face as the kernel finds it: a bend held as a spline, an extruded
+        // channel's, gives no section of its own to meet, B15 SM34)
+        let mut right_toe: Option<Vec2> = None;
+        for q in right_pieces.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))) {
+            if right_toe.is_some_and(|r| r.x * r.x + r.y * r.y <= q.x * q.x + q.y * q.y) {
+                continue;
+            }
+            let world = affine::parallelogram_point(p, across, y, q.x, q.y);
+            if right.part.closest_to_point(right.outer, &[], world)?.is_some_and(|c| c.distance <= tol) {
+                right_toe = Some(q);
+            }
+        }
         // (square to a round corner of a hollow section the cut runs aslant off the plate it stands on: the plate's sides
         // give no line there, and its face ends on the weld's side)
-        let right_toe = nearest(&|p| outer.iter().any(|q| near(p, *q, tol)))
-            .or_else(|| if hollow { nearest(&|p| p.y >= -tol) } else { None })
-            .ok_or(no(JointPart::Right))?;
+        if right_toe.is_none() && hollow {
+            let points = right_pieces.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).filter(|p| p.y >= -tol);
+            right_toe = points.min_by(|&p, &q| cad_geom::section_points::leaning(p, p).total_cmp(&cad_geom::section_points::leaning(q, q)));
+        }
+        let right_toe = right_toe.ok_or(no(JointPart::Right))?;
         walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?
     };
     let in_pieces = |pieces: &[(usize, Seg2)], wall: &[(usize, Seg2)]| {

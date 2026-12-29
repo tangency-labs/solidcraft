@@ -230,6 +230,19 @@ impl Cover {
         body.classify_points(&[p]).is_ok_and(|classes| classes.first().is_some_and(|class| *class != PointClass::Outside))
     }
 
+    /// Whether the part holds any of `points` ([`Cover::holds`]), in one call: the kernel makes the part's search
+    /// structures again for each.
+    fn holds_any(&self, points: &[Vec3]) -> bool {
+        let near: Vec<Vec3> = points.iter().copied().filter(|p| self.near(*p)).collect();
+        if near.is_empty() {
+            return false;
+        }
+        let body = self.skin().as_ref().unwrap_or(&self.body);
+        // (one place that cannot be told fails them all: then each by itself)
+        body.classify_points(&near)
+            .map_or_else(|_| near.iter().any(|p| self.holds(*p)), |classes| classes.iter().any(|class| *class != PointClass::Outside))
+    }
+
     /// Where the part is ([`hull_of`]).
     fn hull(&self) -> Option<Hull> {
         self.place().hull
@@ -946,7 +959,14 @@ fn save_slow_cut(bead: &Body, tool: &Body, ms: f64) {
     let n = CASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for (body, which) in [(bead, "bead"), (tool, "tool")] {
         let path = std::path::Path::new(&dir).join(format!("cut-{ms:05.0}ms-{n:02}-{which}.smb"));
+        // the stub kernel build (no solidcore) holds no SMLib body to write
+        #[cfg(feature = "solidcore")]
         let written = body.smlib().map_err(|e| e.to_string()).and_then(|b| b.write(&path, false).map_err(|e| e.to_string()));
+        #[cfg(not(feature = "solidcore"))]
+        let written: std::result::Result<(), String> = {
+            let _ = body;
+            Err(format!("{}: no SMLib body in the stub build", path.display()))
+        };
         // a case that cannot be written is left out: these are kept for the kernel's people only
         let _ = written;
     }

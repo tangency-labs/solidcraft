@@ -13,11 +13,13 @@
 mod backend;
 mod batch_report;
 mod code_mode;
+mod conjure;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 mod mesh_warnings;
 mod options;
+mod own_steps;
 mod plugin_tools;
 mod prompts;
 mod resources;
@@ -40,10 +42,13 @@ pub use backend::Headless;
 pub use backend::Remote;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::SubscribeOutcome;
+pub use conjure::CheckpointStore;
 pub use options::ALL_TOOLS_ENV;
 pub use options::ALL_TOOLS_FLAG;
 pub use options::COMPACT_ENV;
 pub use options::COMPACT_FLAG;
+pub use options::CONJURE_FLAG;
+pub use options::CONJURE_TEXT_ONLY_FLAG;
 pub use options::Options;
 pub use options::STEP_MODE_ENV;
 pub use options::STEP_MODE_FLAG;
@@ -53,12 +58,18 @@ pub use server::NotificationSink;
 pub use server::Server;
 pub use skill_reference::skill_file;
 pub use skill_reference::skills;
+#[cfg(not(target_arch = "wasm32"))]
+pub use solidcraft_control::client::not_loopback;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
+pub use solidcraft_mcp_server::requests_in_progress;
+pub use solidcraft_mcp_server::servers_holding_work;
+pub use solidcraft_mcp_server::stop_when_idle;
 pub use step_log::STEP_LOG_ENV;
 pub use step_log::STEP_LOG_FLAG;
 pub use step_log::StepLog;
 pub use tools::ASSISTANT_TOOLS;
+pub use tools::CONJURE_TOOLS;
 pub use tools::CORE_TOOLS;
 pub use tools::CallContext;
 pub use tools::call_tool;
@@ -138,7 +149,9 @@ static SCRATCH_HOLD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex:
 /// then: a client that stops its MCP server by terminating it (as clients on Windows do) never
 /// lets [`cleanup_scratch_dir`] run, and each such run left an empty folder in the temp folder.
 /// The folder is held open with delete-on-close until the process ends; everyone may still read,
-/// write and delete in it. Elsewhere [`cleanup_scratch_dir`] at shutdown is all there is.
+/// write and delete in it, but Windows refuses to rename a file into it, which is how a file is
+/// saved whole (`vfs::write`): pictures go in folders inside it ([`ScratchPicture`]). Elsewhere
+/// [`cleanup_scratch_dir`] at shutdown is all there is.
 #[cfg(windows)]
 fn remove_at_exit(dir: &std::path::Path) {
     use std::os::windows::fs::OpenOptionsExt;
@@ -178,8 +191,62 @@ fn let_go() {}
 /// folder must survive. Looking up the cached path never creates a folder just to clean it up.
 pub fn cleanup_scratch_dir() {
     if let Some(Some(dir)) = SCRATCH_DIR.get() {
+        if let Ok(mut unsettled) = UNSETTLED.lock() {
+            unsettled.clear();
+        }
         let_go();
         let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// A picture this server has written, reads back and deletes: a file in a new folder of its own
+/// inside [`scratch_dir`], since on Windows no file can be saved in the held folder itself
+/// ([`remove_at_exit`]). Both go when this is dropped, which [`ScratchPicture::done`] puts off
+/// while the app may still write it.
+pub(crate) struct ScratchPicture {
+    folder: Option<PathBuf>,
+    path: String,
+}
+
+/// Pictures whose request was still running in the app when its call returned: the app writes them
+/// when it finishes, and `pending` gives that result.
+static UNSETTLED: std::sync::Mutex<Vec<ScratchPicture>> = std::sync::Mutex::new(Vec::new());
+
+impl ScratchPicture {
+    /// The place for the picture `<name>.png`; `name` is used once per process. Without a scratch
+    /// folder it is a file in the temporary folder.
+    pub(crate) fn new(name: &str) -> Result<ScratchPicture, String> {
+        let folder = scratch_dir().map(|d| d.join(name));
+        if let Some(d) = &folder {
+            std::fs::create_dir(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        let path = folder.clone().unwrap_or_else(vfs::temp_dir).join(format!("{name}.png")).to_string_lossy().into_owned();
+        Ok(ScratchPicture { folder, path })
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The call that asked for the picture has ended, with this error if it failed. A picture whose
+    /// request may still run is kept until a later one succeeds, since a call waits for the
+    /// request before it, or until the server ends.
+    pub(crate) fn done(self, error: Option<&str>) {
+        let Ok(mut unsettled) = UNSETTLED.lock() else { return };
+        match error {
+            None => unsettled.clear(),
+            Some(e) if e.contains(backend::STILL_RUNNING) => unsettled.push(self),
+            Some(_) => {}
+        }
+    }
+}
+
+impl Drop for ScratchPicture {
+    fn drop(&mut self) {
+        let _ = vfs::remove(&self.path);
+        if let Some(d) = &self.folder {
+            let _ = std::fs::remove_dir(d);
+        }
     }
 }
 

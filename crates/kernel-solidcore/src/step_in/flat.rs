@@ -43,7 +43,7 @@ pub(super) fn with_planes(record: &Brep) -> Option<Brep> {
         for (l, made) in to.loops.iter_mut().zip(pcurves) {
             if let Loop::Edges { edges } = l {
                 for (u, pcurve) in edges.iter_mut().zip(made) {
-                    u.pcurve = pcurve;
+                    u.pcurve = pcurve.into();
                 }
             }
         }

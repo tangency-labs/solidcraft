@@ -1,1 +1,0 @@
-offset: joined surface pieces whose knots across the joint differ keep their shape; Surface Extend reaches the join through sheet::one_surface (#33808)

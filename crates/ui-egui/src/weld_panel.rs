@@ -136,6 +136,8 @@ pub struct SizeValues {
     pub e: String,
     pub t: String,
     pub w: String,
+    /// How far in from its edge a row of spots lies ([`WeldPanelState::spot_row`]).
+    pub o: String,
 }
 impl Default for SizeValues {
     fn default() -> Self {
@@ -154,6 +156,7 @@ impl Default for SizeValues {
             e: String::new(),
             t: "3.0".into(),
             w: "6.0".into(),
+            o: String::new(),
         }
     }
 }
@@ -219,6 +222,7 @@ pub struct WeldTypeDraft {
     blend_toes: bool,
     process: String,
     overlap: String,
+    spot_look: usize,
 }
 
 /// A length of an intermittent row on its run (6d): `start` mm from the run's first end and
@@ -231,6 +235,15 @@ pub struct SectionSpan {
     pub length: f64,
     pub room: [f64; 2],
     pub of: usize,
+}
+
+/// How a spot weld's row along an edge is laid out (#24180 W48).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotRow {
+    /// One spot every `e`.
+    Pitch,
+    /// `n` spots spread evenly.
+    Count,
 }
 
 /// The command adapter consumes the active draft.
@@ -431,6 +444,9 @@ pub struct WeldPanelState {
     pub spot_held: Option<solidcraft_engine::doc::weld_build::Held>,
     /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each.
     pub spots_grouped: bool,
+    /// The edited spot weld is a row along a picked edge, with its inset `o` and its pitch or count.
+    /// None: a spot at each click, as every spot weld made in the panel.
+    pub spot_row: Option<SpotRow>,
     /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
     pub spot_points: Vec<[f64; 3]>,
     /// The 3D symbol's own font, size and line width (W79); unset parts take the design's.
@@ -640,6 +656,7 @@ impl Default for WeldPanelState {
             spot_proposed: None,
             spot_held: None,
             spots_grouped: false,
+            spot_row: None,
             spot_points: Vec::new(),
             symbol_look: Default::default(),
             symbol_colour: String::new(),
@@ -700,11 +717,16 @@ impl Default for WeldPanelState {
 /// selection colour, a second part's (a backing strip, a stud's plate) and Size up to's each in
 /// a colour of its own (theme tokens, no new ones).
 pub(crate) fn pick_colour(role: usize) -> egui::Color32 {
-    let t = solidcraft_theme::Tokens::get();
+    crate::tool_form::pick_colour(pick_ink(role))
+}
+
+/// The view colour of a box's picks by its role: the first box's, the second's, any later one's.
+pub(crate) fn pick_ink(role: usize) -> solidcraft_ui_intent::form::PickColour {
+    use solidcraft_ui_intent::form::PickColour;
     match role {
-        0 => t.sel_face,
-        1 => t.principal_axis_1,
-        _ => t.principal_axis_3,
+        0 => PickColour::Selection,
+        1 => PickColour::FirstAxis,
+        _ => PickColour::ThirdAxis,
     }
 }
 
@@ -1444,6 +1466,7 @@ impl WeldPanelState {
             blend_toes: std::mem::take(&mut self.blend_toes),
             process: std::mem::take(&mut self.process),
             overlap: std::mem::take(&mut self.overlap),
+            spot_look: std::mem::take(&mut self.spot_look),
         });
         // tacks and spots are numbered on their own, not as a row's lengths: no skip carries
         // over to or from them (pg2-4); nor to a layer's rows, whose lengths are not set one by one
@@ -1461,6 +1484,7 @@ impl WeldPanelState {
             self.blend_toes = draft.blend_toes;
             self.process = draft.process;
             self.overlap = draft.overlap;
+            self.spot_look = draft.spot_look;
             return;
         }
         // An edge weld's width is asked only when typed: left empty, the cap spans the stack.

@@ -236,7 +236,7 @@ fn alone(s: &WeldSettings, parts: &[(&str, &Body)], every: bool) -> Option<Built
         all.notices.push(WeldNotice::PassesNotShown);
     }
     beside::told(s, parts, &mut all);
-    all.bodies = out_of_parts(std::mem::take(&mut all.bodies), parts);
+    all.bodies = out_of_parts(std::mem::take(&mut all.bodies), parts).0;
     let past = meant::past_notch(s, parts, &all);
     for notice in past.into_iter().chain(not_picked(&bare)) {
         if !all.notices.contains(&notice) {
@@ -302,7 +302,7 @@ fn lifted(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
     }
     // (a penetration's fused root lies inside the parts on purpose, as in [`build_as_set`])
     if !s.size.contains_key("s") {
-        all.bodies = out_of_parts(std::mem::take(&mut all.bodies), parts);
+        all.bodies = out_of_parts(std::mem::take(&mut all.bodies), parts).0;
     }
     (!all.bodies.is_empty()).then_some(all)
 }

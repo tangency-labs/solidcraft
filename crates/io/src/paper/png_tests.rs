@@ -640,7 +640,8 @@ fn weld_identification_renders_end_dashes_and_a_real_gap_in_png() {
     let (data, _) = bytes(&scene(p(10.0, 6.0), vec![carrier]), RGB_254);
     let image = read(&data);
     for (x, expected) in [(10, [0, 0, 0]), (20, [255, 255, 255]), (35, [0, 0, 0]), (50, [255, 255, 255]), (60, [0, 0, 0]), (80, [255, 255, 255])] {
-        // (0.6 of the 1 mm lettering up a sheet 6 high: the line covers rows 53 and 54)
+        // the dashed line 0.6 mm (IDENTIFICATION_GAP of a 1 mm height) up the 6 mm sheet at 10
+        // pixels a millimetre: row (6 - 0.6) * 10 = 54, inside its 0.2 mm (2 pixel) stroke
         assert_eq!(image.at(x, 54), expected, "column {x}, on the identification line");
     }
 }
@@ -756,7 +757,7 @@ fn a_glyph_is_filled_nonzero_where_the_scene_puts_it() {
 #[test]
 fn real_text_lands_inside_its_outlines_whatever_the_band() {
     let style = solidcraft_sketch::TextStyle::default();
-    for line in ["\u{d8}12 \u{b1}0.1 30\u{b0}", "\u{5e7}\u{5d5} 12"] {
+    for line in ["⌀12 \u{b1}0.1 30\u{b0}", "\u{5e7}\u{5d5} 12"] {
         // 2 mm high, so the line fits the 20 mm sheet and a run moved along it shows.
         let (runs, fonts) = solidcraft_sketch::paper_text(line, None, "", p(2.0, 3.0), 2.0, 0.0, &style).unwrap().unwrap();
         let font = |run: &TextRun| fonts.iter().find(|f| f.id == run.font).unwrap();

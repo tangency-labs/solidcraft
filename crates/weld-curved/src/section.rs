@@ -1386,7 +1386,7 @@ impl<'a> Tracer<'a> {
         {
             return true;
         }
-        let found = self.others.iter().position(|other| other.holds(on) || other.holds(into));
+        let found = self.others.iter().position(|other| other.holds_any(&[on, into]));
         if let Some(k) = found {
             face.beyond.borrow_mut().insert(edge, k);
         }
@@ -1633,6 +1633,7 @@ mod tests {
         let (under, off) = (Vec3::new(5.0, 0.0, 25.0), Vec3::new(10.2, 0.0, 25.0));
         assert!(cover.may_hold(under) && cover.holds(under));
         assert!(!cover.may_hold(off) && !cover.holds(off));
+        assert!(cover.holds_any(&[off, under]) && !cover.holds_any(&[far, off]) && !cover.holds_any(&[]));
         assert!(cover.place.get().is_some());
     }
 

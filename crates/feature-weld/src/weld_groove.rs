@@ -72,8 +72,8 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
 use solidcraft_kernel::{
-    Body, BoolOp, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillSide, KernelError, PlanarPiece, Straight, boolean, extrude_planar_regions,
-    fill_channel, fill_margin, profiles, straight_direction,
+    Body, BoolOp, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillSide, KernelError, PlanarPiece, Straight, boolean,
+    extrude_planar_regions, fill_channel, fill_margin, profiles, straight_direction,
 };
 
 mod tapered;
@@ -2097,9 +2097,9 @@ fn clear_under(pick: &GroovePick<'_>, seam: &Seam, piece: &Piece<'_>) -> Result<
     let (near, far) = if seam.normal.y > 0.0 { (y + gap, y + MARK_HEIGHT) } else { (y - gap, y - MARK_HEIGHT) };
     // a part whose box ends short of the mark's space is clear of it (a plain plate's underside)
     let b = pick.part.exact_bounds()?;
-    let mut levels = [b.min.x, b.max.x].into_iter().flat_map(|x| {
-        [b.min.y, b.max.y].into_iter().flat_map(move |y| [b.min.z, b.max.z].map(|z| [x, y, z])).map(|p| piece.in_frame(p).y)
-    });
+    let mut levels = [b.min.x, b.max.x]
+        .into_iter()
+        .flat_map(|x| [b.min.y, b.max.y].into_iter().flat_map(move |y| [b.min.z, b.max.z].map(|z| [x, y, z])).map(|p| piece.in_frame(p).y));
     if levels.all(|v| if seam.normal.y > 0.0 { v <= near } else { v >= near }) {
         return Ok(true);
     }
@@ -2255,16 +2255,20 @@ fn build(
     // butt plates too far apart at the root to be a groove weld (a plate moved 1 m away): past
     // W30's butt gap band; under it the gap is kept as modelled and filled (the plates' own gap,
     // not one asked)
+    // the walls' root opening past what a groove weld can bridge: twice the thinner plate, at
+    // most 20 mm, as (opening, limit); refused in the middle, told at a lofted groove's ends
+    // below (#35749)
+    let past_cap = |opening: f64| -> Option<(f64, f64)> {
+        let (lf, ll, rf, rl) = (walls[0].first()?, walls[0].last()?, walls[1].first()?, walls[1].last()?);
+        let thinner = (ends(lf).0.y - ends(ll).1.y).abs().min((ends(rf).0.y - ends(rl).1.y).abs());
+        let limit = crate::weld_tolerance::butt_gap_past(thinner);
+        (opening > limit + tol).then_some((opening, limit))
+    };
     if butt
         && !joint.through
-        && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (walls[0].first(), walls[0].last(), walls[1].first(), walls[1].last())
-        && let Some(opening) = tapered::root_gap(walls)
+        && let Some((opening, limit)) = tapered::root_gap(walls).and_then(past_cap)
     {
-        let thinner = (ends(lf).0 - ends(ll).1).y.abs().min((ends(rf).0 - ends(rl).1).y.abs());
-        let limit = crate::weld_tolerance::butt_gap_past(thinner);
-        if opening > limit + tol {
-            return Err(GrooveRefusal::RootOpeningPastLimit { opening, limit });
-        }
+        return Err(GrooveRefusal::RootOpeningPastLimit { opening, limit });
     }
     let crossed = butt && !joint.through && left_wall.last().zip(right_wall.last()).is_some_and(|(l, r)| (ends(l).1 - ends(r).1).x > zone);
     let fill = fill_from_root([left_wall, right_wall], depth_normal, options, joint.lowest).map_err(|refused| match refused {
@@ -2342,6 +2346,16 @@ fn build(
                              AWS D1.1:2025 Figure 7.3: the weld follows it from end to end"
                         ),
                         warning: false,
+                    });
+                }
+                // an end opening past the cap still builds, as a saved design did, and says so (#35749)
+                for (opening, limit) in whole.gaps.into_iter().filter(|_| butt).filter_map(past_cap) {
+                    own.push(WeldNote {
+                        text: format!(
+                            "an end section opens {opening:.2} mm at the root, past the {limit:.2} mm a groove weld can bridge \
+                             (AWS D1.1:2025 7.21.4.2: twice the thinner plate, at most 20 mm)"
+                        ),
+                        warning: true,
                     });
                 }
                 followed = Some(whole.body);
@@ -2704,7 +2718,8 @@ fn with_stem_root_face(stem: &GroovePick<'_>, walls: &[Vec<Seg2>; 2], piece: &Pi
         let further = if aside > 1.0 + tol { thickness_below(stem, Vec2::new(toe.x - aside, toe.y), piece)? } else { None };
         let thickness = further.unwrap_or(thickness);
         let under = lerp([(a.y, *a), (b.y, *b)], toe.y - thickness);
-        if cad_geom::section_points::drop_to(end, under) > tol && stem.part.nearest_face(piece.in_space(under).into()).is_some_and(|(d, _)| d <= tol) {
+        if cad_geom::section_points::drop_to(end, under) > tol && stem.part.nearest_face(piece.in_space(under).into()).is_some_and(|(d, _)| d <= tol)
+        {
             // (a hole in the plate under the root ends its wall already)
             if cad_geom::section_points::height_between(*b, end) <= tol {
                 *b = under;

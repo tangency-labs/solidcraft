@@ -252,6 +252,85 @@ fn offset_plane_on_a_good_face_offers_no_fixed_plane() {
     assert!(h.widget("Use fixed plane").is_none());
 }
 
+/// Decal has no window of its own: refused on the same face, its panel offers the same "Use fixed
+/// plane", which places the decal where it was clicked, on the face's plane as it is now. The same
+/// refusal of a command that was run, not clicked, opens and offers nothing (#37893).
+#[test]
+fn decal_on_unsupported_modified_face_offers_explicit_fixed_plane() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Modified"})).unwrap();
+    h.app.run("solid.box", json!({"length":6,"width":4,"height":5,"corner":[4,3,5],"operation":"cut","targets":["Modified"]})).unwrap();
+    h.app.run("solid.split_face", json!({"body":"Modified","faces":[[2,5,10]],"plane":{"origin":[7,0,0],"normal":[1,0,0]}})).unwrap();
+    let image = crate::scenario::image_file(&solidcraft_viewport::png(1, 1, vec![255, 0, 0, 255]).unwrap());
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    let refused = h.app.run("canvas.decal", json!({"path":&image,"face":[8.5,1.5,10]})).unwrap_err();
+    assert!(refused.contains("can't keep an attachment"), "{refused}");
+    h.frames(4);
+    assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "a command that was run opens nothing");
+    assert!(h.widget("Use fixed plane").is_none(), "a command that was run offers nothing");
+
+    crate::sketch_tools::start_image_placement(&mut h.app, "canvas.decal", image);
+    h.settle();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    assert!(h.widget("Use fixed plane").is_none(), "nothing refused yet");
+    h.app.status = None;
+    h.step(&json!({"click":{"world":[8.5,1.5,10]}})).unwrap();
+    h.frames(4);
+    let said = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(said.contains("can't keep an attachment"), "the refusal is shown: {said}");
+    assert!(h.widget("Use fixed plane").is_some(), "the refusal offers its way out");
+    assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("canvas.decal"), "another face can still be clicked");
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    // While a save runs nothing can be placed: that is said, and the offer stays.
+    let (_save, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    crate::sketch_tools::place_on_fixed_plane(&mut h.app);
+    let said = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(said.contains("file operation is in progress"), "{said}");
+    h.app.saving = None;
+    assert!(crate::sketch_tools::fixed_plane_offered(&h.app), "it can be used again");
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.frames(2);
+    h.step(&json!({"widget":"Use fixed plane"})).unwrap();
+    h.frames(4);
+    assert!(h.app.tool.is_none(), "placing it ends the tool");
+    assert!(h.widget("Use fixed plane").is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let [decal] = h.app.session.doc.canvases.as_slice() else { panic!("one decal: {:?}", h.app.status) };
+    let PlaneRef::Custom { plane } = &decal.plane else {
+        panic!("fixed choice must never create a durable-looking Face reference: {:?}", decal.plane);
+    };
+    // The box is 10 high, so its top is the plane z = 10, and the image is centred on the click at
+    // (8.5, 1.5): a pixel of the fitted view is about 0.02 mm.
+    let centre = plane.to_world(decal.center);
+    assert!((centre.x - 8.5).abs() < 0.05 && (centre.y - 1.5).abs() < 0.05 && (centre.z - 10.0).abs() < 1e-7, "{centre:?}");
+    assert!((plane.normal().z - 1.0).abs() < 1e-9, "it faces out of the box");
+}
+
+/// A decal on a face that keeps an attachment is placed by the click and follows the face.
+#[test]
+fn decal_on_a_good_face_offers_no_fixed_plane() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plain"})).unwrap();
+    let image = crate::scenario::image_file(&solidcraft_viewport::png(1, 1, vec![255, 0, 0, 255]).unwrap());
+    crate::sketch_tools::start_image_placement(&mut h.app, "canvas.decal", image);
+    h.settle();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    h.step(&json!({"click":{"world":[5,5,10]}})).unwrap();
+    h.frames(4);
+    assert!(h.widget("Use fixed plane").is_none());
+    let [decal] = h.app.session.doc.canvases.as_slice() else { panic!("one decal: {:?}", h.app.status) };
+    assert!(matches!(&decal.plane, PlaneRef::Face { anchor: Some(_), .. }), "it follows the face: {:?}", decal.plane);
+}
+
 fn occurrence_click(h: &mut Harness, path: &[u64], control: &str) {
     h.step(&json!({"click":{"occurrence":path,"control":control}})).unwrap();
 }
@@ -374,6 +453,7 @@ fn nested_anchor_saved_fixed_conversion_preserves_rotated_second_author_plane() 
         pivot: None,
         through_axis: false,
         auto_base: false,
+        along_line: None,
     };
     h.app.session = solidcraft_engine::Session::new(document);
     let raw = h.app.session.doc.sketch(id).unwrap().clone();
@@ -1058,4 +1138,31 @@ fn redefine_panel_lights_the_plane_a_sketch_is_built_on() {
     assert_eq!(highlighted(&h.app), vec![Sel::Plane { name: "Shelf".into(), feature: Some(shelf) }]);
     h.step(&json!({"widget":"Use XZ plane"})).unwrap();
     assert!(highlighted(&h.app).is_empty(), "a chosen plane ends the light");
+}
+
+#[test]
+fn palette_plane_previews_without_changing_visibility_and_asks_before_finishing() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    let id = h.app.run("sketch.create", json!({"plane":"XY","offset":"7 mm"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.frames(4);
+    let field = "sketch_palette:plane";
+    h.step(&json!({"move":{"handle":field}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.hovered_sketch_plane, Some((h.app.session.uid, id)));
+    assert!(!h.app.origin_shown());
+    crate::test_support::click(&mut h, field);
+    crate::test_support::click(&mut h, "dialog:cancel");
+    assert_eq!(h.app.session.active_sketch, Some(id));
+    assert!(h.app.tree.redefine.is_none());
+    crate::test_support::click(&mut h, field);
+    crate::test_support::click(&mut h, "dialog:ok");
+    h.settle();
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.tree.redefine, Some(id));
+    h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+    crate::test_support::click(&mut h, "dialog:cancel");
+    assert!(matches!(h.app.session.doc.feature(id).unwrap().kind, FeatureKind::Sketch { plane: PlaneRef::Offset { .. }, .. }));
 }

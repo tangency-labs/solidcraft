@@ -179,7 +179,7 @@ fn cut_by(bodies: Vec<Body>, others: &[(&str, &Body)]) -> (Vec<Body>, bool) {
     }
     let volume = |bodies: &[Body]| bodies.iter().filter_map(|body| body.volume_at(1e-9)).sum::<f64>();
     let whole = volume(&bodies);
-    let left = out_of_parts(bodies, others);
+    let left = out_of_parts(bodies, others).0;
     let cut = whole - volume(&left) > INSIDE_SHARE * whole;
     (left, cut)
 }

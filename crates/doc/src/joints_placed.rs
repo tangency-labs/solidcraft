@@ -242,6 +242,12 @@ impl<'a> Worlds<'a> {
     pub(crate) fn has(&self, occurrence: u64) -> bool {
         self.index.at.contains_key(&occurrence)
     }
+
+    /// The outermost occurrence of `group` that `occurrence` is inside, or `occurrence` itself
+    /// when it is inside none of them.
+    pub(crate) fn outermost(&self, occurrence: u64, group: &[u64]) -> u64 {
+        self.index.chain(occurrence).iter().map(|o| o.id).find(|id| group.contains(id)).unwrap_or(occurrence)
+    }
 }
 
 /// A design's occurrences by id, and each component's first: what a walk of many placements
@@ -384,6 +390,27 @@ impl Document {
             return side.clone();
         }
         JointOrigin { occurrence: top.id, inside, snap: side.snap.clone() }
+    }
+
+    /// [`Self::through_subassembly`] for many joint sides at once, indexing occurrences once.
+    pub fn through_subassemblies(&self, sides: &mut [JointOrigin]) {
+        let structured =
+            |component: u64| self.links.get(&component).and_then(|link| link.tree.as_ref()).is_some_and(|tree| !tree.occurrences.is_empty());
+        if !self.links.values().any(|link| link.tree.as_ref().is_some_and(|tree| !tree.occurrences.is_empty())) {
+            return;
+        }
+        let index = Index::of(self);
+        for side in sides {
+            let chain = index.chain(side.occurrence);
+            let top = chain.iter().position(|o| structured(o.component));
+            let Some((top, below)) = top.and_then(|i| Some((chain.get(i)?, chain.get(i + 1..)?))) else { continue };
+            let inside: Vec<u64> = below.iter().map(|o| o.id).chain(side.inside.iter().copied()).collect();
+            if below.is_empty() || inside.len() > MAX_PLACEMENT_DEPTH {
+                continue;
+            }
+            side.occurrence = top.id;
+            side.inside = inside;
+        }
     }
 
     /// The transform of `o`, the last occurrence of `path`, in its parent, as the world shows
@@ -570,19 +597,41 @@ impl Document {
     /// its own occurrence. `None` for a side whose geometry is gone, and for one on a second
     /// place of what a flexible occurrence's joints move, which no solve can follow.
     pub fn sides_as_solved(&self, st: &ModelState, sides: &[&JointOrigin]) -> Vec<Option<JointOrigin>> {
-        let own = |side: &JointOrigin| Some(JointOrigin::new(side.occurrence, frame_snap(&super::resolve_origin(self, st, side).ok()?)));
+        self.sides_as_solved_with_reason(st, sides)
+            .into_iter()
+            .map(|side| match side {
+                SolvedSide::Resolved(origin) => Some(origin),
+                SolvedSide::Elsewhere | SolvedSide::NotFound => None,
+            })
+            .collect()
+    }
+
+    /// Like [`Self::sides_as_solved`], distinguishing a side on a second place of what a flexible
+    /// occurrence's joints move from a side whose geometry or placement cannot be found.
+    pub fn sides_as_solved_with_reason(&self, st: &ModelState, sides: &[&JointOrigin]) -> Vec<SolvedSide> {
+        let own = |side: &JointOrigin| match super::resolve_origin(self, st, side) {
+            Ok(frame) => SolvedSide::Resolved(JointOrigin::new(side.occurrence, frame_snap(&frame))),
+            Err(_) => SolvedSide::NotFound,
+        };
         let Some(copies) = Copies::of(self, true) else { return sides.iter().map(|side| own(side)).collect() };
         sides
             .iter()
             .map(|side| match copies.on(side) {
                 On::Outside => own(side),
-                On::Elsewhere(_) => None,
+                On::Elsewhere(_) => SolvedSide::Elsewhere,
                 On::Inside { top, body, inside, from } => {
-                    let on_part = resolve_on_part(self, st, side, &|comp| component_bodies(self, st, comp)).ok()?;
+                    let Ok(on_part) = resolve_on_part(self, st, side, &|comp| component_bodies(self, st, comp)) else {
+                        return SolvedSide::NotFound;
+                    };
                     let from = if body == top.id { 0 } else { from };
-                    let carried = copies.index.down(copies.poses.as_ref(), top, &inside, from)?;
+                    let Some(carried) = copies.index.down(copies.poses.as_ref(), top, &inside, from) else {
+                        return SolvedSide::NotFound;
+                    };
+                    let Some(path) = inside.get(..from) else {
+                        return SolvedSide::NotFound;
+                    };
                     let snap = frame_snap(&mat_mul(&carried, &on_part));
-                    Some(JointOrigin { occurrence: top.id, inside: inside.get(..from)?.to_vec(), snap })
+                    SolvedSide::Resolved(JointOrigin { occurrence: top.id, inside: path.to_vec(), snap })
                 }
             })
             .collect()
@@ -595,6 +644,18 @@ impl Document {
         let trees = self.links.values().filter_map(|link| link.tree.as_ref());
         trees.flat_map(|tree| tree.flexible.keys().chain(tree.nested.iter()).copied()).collect()
     }
+}
+
+/// Result of resolving one joint side as a frame on what the solver moves
+/// ([`Document::sides_as_solved_with_reason`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolvedSide {
+    /// A frame on the occurrence or copy that the solver moves.
+    Resolved(JointOrigin),
+    /// The side is on a second place of what a flexible occurrence's joints move.
+    Elsewhere,
+    /// The side's geometry or placement cannot be found.
+    NotFound,
 }
 
 /// Where a joint side is in a linked subassembly, as the joint solver takes it.
@@ -997,6 +1058,11 @@ fn moving<K: Ord + Clone>(sides: &[[Option<K>; 2]]) -> BTreeSet<K> {
     reached.into_iter().cloned().collect()
 }
 
+/// Whether `doc` has flexible occurrences of linked subassemblies, whose parts have places of their own.
+pub(crate) fn has_flexible(doc: &Document) -> bool {
+    Copies::of(doc, false).is_some()
+}
+
 /// The design as the solver takes it: every copy of an inner occurrence that a flexible
 /// occurrence's joints move has a place of its own, and each joint side on an occurrence inside
 /// a linked subassembly is a frame on such a copy, or on the subassembly's occurrence itself
@@ -1065,7 +1131,8 @@ pub(crate) fn expand(doc: &Document, st: &ModelState) -> Option<Expanded> {
         j.suppressed = true;
         errors.push((j.id, j.name.clone(), why));
     }
-    // With nothing fixed among the joined occurrences, the first joint's A side is held: the
+    // With nothing fixed among the joined occurrences, the first joint's A side is held (or the
+    // joined part it sits in): the
     // design's own occurrence there, which for a copy is the subassembly's occurrence.
     let anchor = assembly.joints.iter().find(|j| !j.suppressed).map(|j| {
         let body = copies.bodies.binary_search_by(|b| b.id.cmp(&j.a.occurrence)).ok().and_then(|at| copies.bodies.get(at));

@@ -8,12 +8,18 @@ use super::{BOX, Room, apart, in_view};
 use crate::scenario::Harness;
 
 fn drawing(command: &str) -> Harness {
+    let h = drawing_from_origin(command);
+    assert_focus(&h, 0);
+    h
+}
+
+/// `command` with its first point at the origin, whether or not it shows a box yet.
+fn drawing_from_origin(command: &str) -> Harness {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     h.step(&json!({"start": command})).unwrap();
     h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
     h.step(&json!({"move": {"world": [20, 10, 0]}})).unwrap();
-    assert_focus(&h, 0);
     h
 }
 
@@ -1374,8 +1380,8 @@ fn a_box_typed_name_equals_value_defines_the_parameter_driving_the_dimension() {
 
 /// #8899: after a centre-point circle is placed, another circle started on the same centre must
 /// keep its Diameter field after the button is released. A press places the centre for
-/// drag-to-draw (#1630); releasing on that same centre (a click, or a drag that ends there)
-/// must not clear the Diameter box (#2448 / #8899).
+/// drag-to-draw (#1630); letting go on that same centre or a short drift off it (a click, or a
+/// short drag) must not clear the Diameter box (#2448 / #8899).
 #[test]
 fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
     for (label, drive) in [("short-drag", "short"), ("zero-move", "zero"), ("click", "click")] {
@@ -1391,7 +1397,9 @@ fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
         let (x, y) = (p[0].as_f64().unwrap(), p[1].as_f64().unwrap());
         match drive {
             "short" => {
-                h.call("ui.drag", json!({"x0": x - 12.0, "y0": y, "x1": x, "y1": y, "steps": 4}));
+                // Pressed on the centre and let go 12 points off it: the press places the point
+                // (#35751), so the press is on the centre.
+                h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x + 12.0, "y1": y, "steps": 4}));
             }
             "zero" => {
                 h.call("ui.drag", json!({"x0": x, "y0": y, "x1": x, "y1": y, "steps": 1, "hold": 5}));
@@ -1404,6 +1412,7 @@ fn a_second_circle_on_the_same_centre_keeps_its_diameter_box_after_release() {
 
         let tool = h.app.tool.as_ref().unwrap_or_else(|| panic!("{label}: tool ended; status={:?}", h.app.status));
         assert_eq!(tool.pts.len(), 1, "{label}: pts={:?} status={:?}", tool.pts, h.app.status);
+        assert!(tool.pts[0].0.len() < 1e-9, "{label}: the centre is the existing one: {:?}", tool.pts);
         assert_eq!(
             tool.dims.iter().map(|d| d.label).collect::<Vec<_>>(),
             ["Diameter"],
@@ -1894,7 +1903,8 @@ fn right_click_while_drawing_a_circle_keeps_it_and_offers_radius() {
     assert_eq!(h.app.menu.target, crate::context_menu::Target::Viewport);
     let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
     assert_eq!((menu[0].id.as_str(), menu[0].label.as_str()), ("ui.togglePlacementDiameter", "Switch to Radius"));
-    assert_eq!(menu[1].id, "-");
+    assert_eq!((menu[1].id.as_str(), menu[1].label.as_str()), ("ui.cancelShape", "Cancel Circle"));
+    assert_eq!(menu[2].id, "-");
     assert!(menu.iter().any(|i| i.id == "ui.finishSketch"), "the whole sketch menu follows");
     click_switch_row(&mut h);
     assert_eq!(box_labels(&h), ["Radius"]);
@@ -1932,6 +1942,29 @@ fn right_click_while_drawing_a_center_arc_offers_diameter() {
     assert_eq!(sk.curves.len(), 1, "{:?}", h.app.status);
     assert!(sk.radius(0).is_some_and(|r| (r - 5.0).abs() < 1e-6), "{:?}", sk.radius(0));
     assert!(sketch_constraints(&h).iter().any(|k| matches!(k, ConstraintKind::Diameter { value, .. } if (*value - 10.0).abs() < 1e-6)));
+}
+
+/// #38400: the menu over a half-drawn circle or arc has a row that drops the shape, as Esc does:
+/// the tool stays for the next one, nothing is placed, and the next right-click ends the tool.
+#[test]
+fn the_placement_menu_cancels_the_circle_or_arc_being_drawn() {
+    for (tool, label) in
+        [("sketch.circle.center", "Cancel Circle"), ("sketch.circle.two_point", "Cancel Circle"), ("sketch.arc.center_point", "Cancel Arc")]
+    {
+        let mut h = drawing_from_origin(tool);
+        right_click(&mut h, [20.0, 10.0, 0.0]);
+        assert!(menu_open(&h), "{tool}");
+        let row = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).remove(1);
+        assert_eq!((row.id.as_str(), row.label.as_str(), row.shortcut.as_str()), ("ui.cancelShape", label, "Esc"), "{tool}");
+        h.step(&json!({"click": {"handle": "menu:ui.cancelShape"}})).unwrap();
+        h.frames(2);
+        assert!(!menu_open(&h), "{tool}: the row closes the menu");
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some((tool, 0)), "the shape goes, the tool stays");
+        let state = crate::open_meshing::session_world(&h.app.session);
+        assert!(state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty(), "{tool}: nothing is placed");
+        right_click(&mut h, [20.0, 10.0, 0.0]);
+        assert!(h.app.tool.is_none() && !menu_open(&h), "{tool}: with nothing drawn, a right-click ends the tool");
+    }
 }
 
 /// #26227: the click that closes the menu only closes it, and Escape closes the menu before it
