@@ -2157,6 +2157,7 @@ mod tests {
             ("max(w, 1)", Some("max(w, 1 in)")),
             ("w + 2*3", Some("w + 2 in*3")),
             ("w*2+1/2", Some("w*2+1 in/2")),
+            ("w + 1/4/2", Some("w + 1 in/4/2")),
             ("if(gt(w, 1), w, 2)", Some("if(gt(w, 1 in), w, 2 in)")),
             ("if(gt(n, 2), 4, w)", Some("if(gt(n, 2), 4 in, w)")),
             ("max(w, 3 mm) + 1", Some("max(w, 3 mm) + 1 in")),
