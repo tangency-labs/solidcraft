@@ -827,7 +827,8 @@ fn laid_bare(lines: &[hlr::Line], out: &[bool], cancel: &(dyn Fn() -> bool + Syn
             among.extend(piece.geometry.iter().map(|seg| (is, seg, strays(piece.accuracy))));
         }
     }
-    let boxes: Vec<Aabb3> = among.iter().map(|(_, seg, _)| flat_box(seg.bounds())).collect();
+    // Each as far as its line can stray, so none is missed that lies on another within that.
+    let boxes: Vec<Aabb3> = among.iter().map(|(_, seg, off)| flat_box(seg.bounds()).inflated(*off)).collect();
     let index = Bvh::new(&boxes);
     let all = index.bounds();
     // `hlr` takes lines this close as one, by the size of what it draws.

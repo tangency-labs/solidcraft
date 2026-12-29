@@ -3,12 +3,12 @@
 //! triangle coordinates are evaluated only in visited leaves. Covered line intervals prune
 //! subsequent nodes and instances, including the entire query once coverage is complete.
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use web_time::Instant;
 
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
 use solidcraft_doc::{apply_point, apply_vector};
 use solidcraft_geom::{Aabb3, Mesh};
 
@@ -645,6 +645,47 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
     Ok(Index { eps, shared })
 }
 
+/// Stretches of straight lines in the view, by the line each lies on ([`track`]): on one line in order
+/// along it, those that meet joined.
+#[derive(Default)]
+struct Stretches(BTreeMap<[i64; 3], Vec<(f64, f64)>>);
+
+impl Stretches {
+    fn new(lines: impl Iterator<Item = (Vec2, Vec2)>, eps: f64) -> Self {
+        let mut on: BTreeMap<[i64; 3], Vec<(f64, f64)>> = BTreeMap::new();
+        for (a, b) in lines {
+            let (line, from, to) = along(a, b, eps);
+            on.entry(line).or_default().push((from, to));
+        }
+        for stretches in on.values_mut() {
+            stretches.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            stretches.dedup_by(|next, last| {
+                let joined = next.0 <= last.1;
+                if joined {
+                    last.1 = last.1.max(next.1);
+                }
+                joined
+            });
+        }
+        Self(on)
+    }
+
+    /// Whether more than `eps` of the line from `a` to `b` lies on one of them.
+    fn meet(&self, a: Vec2, b: Vec2, eps: f64) -> bool {
+        let (line, from, to) = along(a, b, eps);
+        let Some(stretches) = self.0.get(&line) else { return false };
+        let next = stretches.partition_point(|(_, end)| *end <= from + eps);
+        stretches.get(next).is_some_and(|(start, _)| *start < to - eps)
+    }
+}
+
+/// The straight line `a` to `b` lies on, and where along it the two lie: by the axis it runs along more.
+fn along(a: Vec2, b: Vec2, eps: f64) -> ([i64; 3], f64, f64) {
+    let (line, dir) = track(a, b, eps);
+    let (p, q) = if dir.x.abs() > dir.y.abs() { (a.x, b.x) } else { (a.y, b.y) };
+    (line, p.min(q), p.max(q))
+}
+
 /// A sheet can reuse the stretches before the merge when it switches hidden lines.
 /// A hidden stretch can change where the merge splits a visible one and which owners
 /// it counts as covered. Filter before merging, in the original order, on every switch.
@@ -732,8 +773,8 @@ pub(crate) fn drawing_from(
     };
     let progress = Stage::new("dxf_occlusion", segment_count);
     // The visible stretches of the chunk's lines, and the hidden ones the drawing can need: all with
-    // hidden lines, else those on one of the lines `bared`, that only left out bodies hide.
-    let intervals_of = |chunk: &[(Vec3, Vec3, Option<Owner>)], bared: &BTreeSet<[i64; 3]>| {
+    // hidden lines, else those that only left out bodies hide and that lie on a stretch of `bared`.
+    let intervals_of = |chunk: &[(Vec3, Vec3, Option<Owner>)], bared: &Stretches| {
         progress.check()?;
         let mut budget = Budget::new(&global, &progress);
         let mut lines = Vec::new();
@@ -761,12 +802,12 @@ pub(crate) fn drawing_from(
             let covered = covered_by(false)?;
             // What the bodies whose lines are drawn cover of it, where a left out line lies on it: the
             // rest of its hidden stretches is drawn where that line was visible.
-            let lies_under = !covered.is_empty() && !left_out(owner) && bared.contains(&track(xy(a), xy(b), eps).0);
+            let lies_under = !covered.is_empty() && !left_out(owner) && bared.meet(xy(a), xy(b), eps);
             let kept = if lies_under { covered_by(true)? } else { vec![(0., 1.)] };
             let mut cursor = 0.;
             let mut emit = |lo: f64, hi: f64, is_hidden: bool, behind_left_out: bool| -> Result<(), Refused> {
                 let (p, q) = (xy(a + (b - a) * lo), xy(a + (b - a) * hi));
-                if p.dist(q) > eps && (hidden || behind_left_out || !is_hidden) {
+                if p.dist(q) > eps && (hidden || !is_hidden || behind_left_out && bared.meet(p, q, eps)) {
                     if !claim(&output, 1, MAX_LINES) {
                         return Err(too_many());
                     }
@@ -794,9 +835,9 @@ pub(crate) fn drawing_from(
         progress.advance(chunk.len())?;
         Ok((lines, budget.spent))
     };
-    let mut results = parallel(&chunks_of(true), |chunk| intervals_of(chunk, &BTreeSet::new()))?;
+    let mut results = parallel(&chunks_of(true), |chunk| intervals_of(chunk, &Stretches::default()))?;
     let visible = results.iter().flat_map(|(lines, _)| lines).filter(|line| !line.hidden);
-    let bared: BTreeSet<[i64; 3]> = visible.map(|line| track(line.a, line.b, eps).0).collect();
+    let bared = Stretches::new(visible.map(|line| (line.a, line.b)), eps);
     results.extend(parallel(&chunks_of(false), |chunk| intervals_of(chunk, &bared))?);
     let work = results.iter().map(|(_, n)| *n).sum();
     // Apart, so a reference line on one stretch with a model line never takes the model's place.
@@ -932,6 +973,17 @@ mod tests {
             let stroke = &drawing.lines[0];
             assert_eq!((stroke.a.x, stroke.b.x, stroke.owner, stroke.hidden, stroke.covered), (0., 10., edge(1), false, hidden));
         }
+    }
+
+    /// Beside a stretch on the same endless line, end to end with it, or on another line nothing meets it.
+    #[test]
+    fn only_a_line_on_a_stretch_meets_it() {
+        let v = cad_values::Vec2::new;
+        let on = Stretches::new([(v(6., 1.), v(4., 1.)), (v(0., 1.), v(2., 1.)), (v(5., 1.), v(8., 1.))].into_iter(), 1e-8);
+        let meets = |from: f64, to: f64, y: f64| on.meet(v(from, y), v(to, y), 1e-8);
+        assert!(meets(7., 9., 1.) && meets(1., 3., 1.) && meets(9., 3., 1.) && meets(-1., 10., 1.));
+        assert!(!meets(2., 4., 1.) && !meets(8., 9., 1.) && !meets(-2., 0., 1.) && !meets(5., 6., 2.));
+        assert!(!on.meet(v(5., 0.), v(5., 3.), 1e-8), "across it");
     }
 
     #[test]
