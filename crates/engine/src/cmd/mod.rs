@@ -445,6 +445,8 @@ mod parameter_sweep;
 mod parameters;
 mod plastic;
 mod print_face;
+mod print_weight;
+pub use print_weight::PrintSettings;
 mod remove_history;
 mod render;
 pub(crate) use render::PreparedCapture;
@@ -1150,6 +1152,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());
     v.extend(print_face::COMMANDS.iter());
+    v.extend(print_weight::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());

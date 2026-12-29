@@ -45,6 +45,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.print_weight",
+            reason: "it opens the Properties window on its 3D print estimate",
+        })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

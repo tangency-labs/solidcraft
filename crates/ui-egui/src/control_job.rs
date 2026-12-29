@@ -244,6 +244,7 @@ const READ_ON_A_COPY: &[&str] = &[
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",
     "inspect.center_of_mass",
+    "inspect.print_weight",
     // Reads the links of every design under a folder, never the design open here: 14 to 21 s
     // on a large folder.
     "inspect.where_used",
@@ -498,6 +499,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.machinability"
             | "inspect.undercuts"
             | "inspect.center_of_mass"
+            | "inspect.print_weight"
             | "assembly.mass_properties"
             | "inspect.compare"
             | "inspect.classify_points"
