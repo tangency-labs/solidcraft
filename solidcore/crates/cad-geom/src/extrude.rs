@@ -71,23 +71,24 @@ const ACROSS: f64 = 0.49;
 /// the run or at a corner of it. Where the run goes along `growth` only its middle is looked from.
 #[must_use]
 pub fn wall_rays(run: &[Vec3], growth: Vec3, thickness: f64) -> Vec<Vec3> {
-    let length: f64 = run.windows(2).map(|w| (w[1] - w[0]).len()).sum();
+    let legs = || run.iter().copied().zip(run.iter().copied().skip(1));
+    let length: f64 = legs().map(|(a, b)| (b - a).len()).sum();
     if !(length.is_finite() && length > 0.0 && thickness.is_finite() && thickness > 0.0) {
         return Vec::new();
     }
     let spacing = (thickness / 2.0).max(length / MAX_STATIONS as f64);
     let mut out = Vec::new();
-    for w in run.windows(2) {
-        let step = w[1] - w[0];
+    for (a, b) in legs() {
+        let step = b - a;
         let stations = (step.len() / spacing).ceil().max(1.0);
         let across = step
             .cross(growth)
             .normalized()
             .map(|a| a * (ACROSS * thickness));
         for k in 0..stations as usize {
-            let at = w[0] + step * ((k as f64 + 0.5) / stations);
+            let at = a + step * ((k as f64 + 0.5) / stations);
             out.push(at);
-            out.extend(across.into_iter().flat_map(|a| [at + a, at - a]));
+            out.extend(across.into_iter().flat_map(|side| [at + side, at - side]));
         }
     }
     out
