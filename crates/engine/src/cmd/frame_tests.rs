@@ -11541,6 +11541,37 @@ fn gusset_that_does_not_fit_says_the_largest_sizes_that_do() {
 }
 
 #[test]
+/// #36486: the sizes the window opens with are made no larger than fits, one by one, and build.
+fn gusset_largest_sizes_fit_the_picked_faces_and_change_nothing() {
+    let args = |s: &Session| {
+        json!({"supports":[gusset_pick(s,"Side",[10.,20.,2.],[1.,0.,0.]),gusset_pick(s,"Foot",[20.,10.,2.],[0.,1.,0.])],
+            "leg1":"75 mm","leg2":"75 mm","thickness":"6 mm","body_name":"Gusset"})
+    };
+    // The side stands 30 mm above the foot, which is 20 mm long: 10 mm bars, then 4 mm ones.
+    for (deep, thickness) in [(10.0, 6.0), (4.0, 4.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":10,"width":40,"height":deep,"body_name":"Side"}));
+        run(&mut s, "solid.box", json!({"corner":[10,0,0],"length":20,"width":10,"height":deep,"body_name":"Foot"}));
+        let mut p = args(&s);
+        let before = s.doc.to_json();
+        assert_eq!(crate::gusset_largest_sizes(&s, &p).unwrap(), Some([30.0, 20.0, thickness]));
+        assert_eq!(s.doc.to_json(), before);
+        p["leg1"] = json!(30);
+        p["leg2"] = json!(20);
+        p["thickness"] = json!(thickness);
+        assert_eq!(crate::gusset_largest_sizes(&s, &p).unwrap(), Some([30.0, 20.0, thickness]));
+        run(&mut s, "frame.gusset", p.clone());
+        assert!(rel(gusset_volume(&s), 30.0 * 20.0 / 2.0 * thickness) < 1e-7);
+        // Past the end of the faces no size fits.
+        p["offset"] = json!(50);
+        assert_eq!(crate::gusset_largest_sizes(&s, &p).unwrap(), None);
+    }
+    // Where they fit, the wanted sizes stay.
+    let s = gusset_joint();
+    assert_eq!(crate::gusset_largest_sizes(&s, &gusset_args(&s)).unwrap(), Some([80.0, 100.0, 6.0]));
+}
+
+#[test]
 /// Contact must cover the whole strip: a cut between valid endpoints still breaks support.
 fn gusset_contact_detects_a_hole_between_its_endpoints() {
     let mut s = gusset_joint();

@@ -118,6 +118,7 @@ pub use cmd::drawing_export::{PrintedPdf, print_pdf};
 pub use cmd::extrude_reach;
 pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
+pub use cmd::gusset_largest_sizes;
 pub use cmd::joinable_body;
 pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
