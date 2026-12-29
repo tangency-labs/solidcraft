@@ -3261,6 +3261,7 @@ fn roll_drag(app: &mut SolveApp, rect: Rect, press: Option<Pos2>, now: Option<Po
 /// One step of a mouse orbit drag with X, Y or Z held (#5398): the model turns about that world
 /// direction through the orbit point and nothing else ([`Camera::axis_drag_turn`]).
 fn axis_orbit_drag(app: &mut SolveApp, rect: Rect, press: Option<Pos2>, now: Option<Pos2>, delta: egui::Vec2, axis: Vec3) {
+    find_lost_view_centre(app, rect, app.viewport.orbit_pivot_at);
     let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);
@@ -5405,7 +5406,7 @@ mod tests {
                 h.frame_with(vec![button(true, at)]);
                 // Before the pointer has moved: the button is down, so the key is the drag's.
                 h.frame_with(vec![key(letter, true)]);
-                assert_eq!(h.app.keymap.axis_down.is_empty(), !on, "{letter:?}");
+                assert_eq!(h.app.keymap.axis_keys.is_empty(), !on, "{letter:?}");
                 assert_eq!(h.app.cam_anim.is_some(), !on, "{letter:?}: the key's own shortcut runs only with the setting off");
                 let mut pos = at;
                 for _ in 0..12 {
@@ -5415,7 +5416,7 @@ mod tests {
                 let held = h.app.cam;
                 let moved = on_screen(&held, axis).dist(on_screen(&start, axis));
                 if !on {
-                    assert!(h.app.keymap.axis_down.is_empty());
+                    assert!(h.app.keymap.axis_keys.is_empty());
                     continue;
                 }
                 assert!(moved < 1e-9, "{letter:?} free {free} arcball {arcball}: the axis stays put: {moved}");
@@ -5431,7 +5432,7 @@ mod tests {
                 h.frames(2);
                 // With no drag under way the key is its shortcut's again.
                 h.frame_with(vec![key(letter, true)]);
-                assert!(h.app.keymap.axis_down.is_empty(), "{letter:?}: not the orbit's between drags");
+                assert!(h.app.keymap.axis_keys.is_empty(), "{letter:?}: not the orbit's between drags");
             }
         }
     }
@@ -5462,6 +5463,149 @@ mod tests {
         assert_eq!(held(&h), Some(Vec3::X));
         h.frame_with(vec![Event::WindowFocused(false)]);
         assert_eq!(held(&h), None);
+    }
+
+    /// A window with the X, Y and Z orbit keys on, and the middle of its view (#5398).
+    fn axis_key_window() -> (crate::scenario::Harness, egui::Pos2) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.navigation.nav = "fusion".into();
+        h.app.preferences.axis_orbit_keys = true;
+        h.app.home.open = false;
+        h.frames(2);
+        let at = h.app.viewport.rect.expect("the viewport").center();
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        (h, at)
+    }
+    fn axis_key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+    fn mouse_button(button: egui::PointerButton, pressed: bool, pos: egui::Pos2, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::PointerButton { pos, button, pressed, modifiers }
+    }
+
+    /// #5398: a key belongs to the one drag it was pressed in. Held on into the next drag it does nothing,
+    /// neither there nor as a shortcut, and pressed as the drag's button comes up it is the shortcut's.
+    #[test]
+    fn an_axis_key_counts_only_for_the_drag_it_was_pressed_in() {
+        use cad_values::Vec3;
+        use egui::{Event, Key, Modifiers, PointerButton::Secondary, vec2};
+        let (mut h, at) = axis_key_window();
+        h.app.keymap.custom.insert("view.fit".into(), vec!["Z".into()]);
+        let held = |h: &crate::scenario::Harness| crate::prefs::axis_orbit::held(&h.app);
+        let right = |pressed, pos| mouse_button(Secondary, pressed, pos, Modifiers::NONE);
+        h.frame_with(vec![right(true, at)]);
+        h.frame_with(vec![Event::PointerMoved(at + vec2(30.0, 0.0))]);
+        h.frame_with(vec![axis_key(Key::Z, true)]);
+        assert_eq!(held(&h), Some(Vec3::Z));
+        h.frame_with(vec![right(false, at + vec2(30.0, 0.0))]);
+        assert_eq!(held(&h), None, "the drag is over");
+        h.frame_with(vec![right(true, at)]);
+        h.frame_with(vec![Event::PointerMoved(at + vec2(30.0, 0.0)), axis_key(Key::Z, true)]);
+        assert_eq!(held(&h), None, "still down from the drag before");
+        assert!(h.app.cam_anim.is_none(), "and no shortcut either");
+        h.frame_with(vec![axis_key(Key::Z, false)]);
+        h.frame_with(vec![axis_key(Key::Z, true)]);
+        assert_eq!(held(&h), Some(Vec3::Z), "pressed anew");
+        // The button up and down again between two frames is another drag too.
+        h.frame_with(vec![right(false, at), right(true, at)]);
+        assert_eq!(held(&h), None);
+        h.frame_with(vec![axis_key(Key::Z, false)]);
+        h.frame_with(vec![Event::PointerMoved(at + vec2(-30.0, 0.0))]);
+        assert!(h.app.viewport.orbit_flip.is_some(), "an orbit is under way");
+        h.frame_with(vec![right(false, at), axis_key(Key::Z, true)]);
+        assert!(h.app.keymap.axis_keys.is_empty() && h.app.cam_anim.is_some(), "pressed as the drag ended: the shortcut's");
+    }
+
+    /// #5398: a press on a window over the view isn't the view's, so the key pressed then isn't either.
+    #[test]
+    fn an_axis_key_is_left_alone_while_a_window_over_the_view_has_the_press() {
+        use egui::{Key, Modifiers, PointerButton::Secondary};
+        let (mut h, _) = axis_key_window();
+        h.app.prefs_window.shell.open = true;
+        h.frames(4);
+        let at = crate::scenario::rect_of("dialog:page_body").expect("Preferences").center();
+        assert!(h.app.viewport.rect.is_some_and(|rect| rect.contains(at)), "over the view");
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frame_with(vec![mouse_button(Secondary, true, at, Modifiers::NONE)]);
+        h.frame_with(vec![axis_key(Key::X, true)]);
+        assert!(h.app.keymap.axis_keys.is_empty());
+    }
+
+    /// #5398: Ctrl and a left drag on empty space orbit in every preset. With Ctrl down X arrives as Cut,
+    /// again for every repeat, so a held X must not count as a new press.
+    #[test]
+    fn x_holds_a_ctrl_left_orbit_and_a_held_x_is_not_a_new_press() {
+        use cad_values::Vec3;
+        use egui::{Event, Key, Modifiers, PointerButton::Primary, vec2};
+        let (mut h, centre) = axis_key_window();
+        // Off the origin's own planes and axes: empty space.
+        h.app.set_origin_shown(false);
+        let at = centre - vec2(60.0, 60.0);
+        h.frame_with(vec![Event::PointerMoved(at)]);
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let held = |h: &crate::scenario::Harness| crate::prefs::axis_orbit::held(&h.app);
+        h.frame_with_modifiers(vec![Event::Cut], ctrl);
+        h.frame_with_modifiers(vec![mouse_button(Primary, true, at, ctrl)], ctrl);
+        h.frame_with_modifiers(vec![Event::Cut], ctrl);
+        assert_eq!(held(&h), None, "X was down before the drag");
+        h.frame_with_modifiers(vec![axis_key(Key::X, false)], ctrl);
+        h.frame_with_modifiers(vec![Event::Cut], ctrl);
+        assert_eq!(held(&h), Some(Vec3::X), "a new press, before the pointer has moved");
+        let before = h.app.cam;
+        for step in 1..8 {
+            h.frame_with_modifiers(vec![Event::PointerMoved(at + vec2(0.0, 12.0) * step as f32), Event::Cut], ctrl);
+        }
+        assert_eq!(held(&h), Some(Vec3::X));
+        assert!(h.app.cam.back().dist(before.back()) > 1e-2, "the view turned");
+        let x = |cam: &solidcraft_viewport::Camera| Vec3::new(cam.basis().0.x, cam.basis().1.x, cam.basis().2.x);
+        assert!(x(&h.app.cam).dist(x(&before)) < 1e-9, "about X alone");
+        h.frame_with_modifiers(vec![axis_key(Key::X, false)], ctrl);
+        assert_eq!(held(&h), None);
+    }
+
+    /// #5398: what the key types goes with it, whatever letter the keyboard layout makes of it; the text
+    /// of any other key stays.
+    #[test]
+    fn a_text_field_does_not_see_what_an_axis_key_types() {
+        use egui::{Event, Key, Modifiers, PointerButton::Secondary};
+        let (mut h, at) = axis_key_window();
+        h.app.viewport.orbit_flip = Some(false);
+        let ctx = egui::Context::default();
+        let text = |t: &str| Event::Text(t.into());
+        let frame = |events| egui::RawInput { events, ..Default::default() };
+        ctx.begin_pass(frame(vec![Event::PointerMoved(at), mouse_button(Secondary, true, at, Modifiers::NONE)]));
+        ctx.end_pass().textures_delta.clear();
+        ctx.begin_pass(frame(vec![axis_key(Key::X, true), text("\u{447}"), axis_key(Key::A, true), text("\u{444}")]));
+        crate::prefs::axis_orbit::track(&mut h.app, &ctx);
+        let left: Vec<_> = ctx.input(|i| i.events.clone());
+        ctx.end_pass().textures_delta.clear();
+        assert!(matches!(left.as_slice(), [Event::Key { key: Key::A, .. }, Event::Text(t)] if t == "\u{444}"), "{left:?}");
+    }
+
+    /// #5398, #20257: held to an axis from its first step, a drag about the view's centre finds the part
+    /// again when the camera's target was left far behind it, as an ordinary orbit does.
+    #[test]
+    fn an_axis_drag_keeps_a_close_part_in_view_after_a_far_off_turn() {
+        use super::*;
+        let mut h = crate::scenario::Harness::new();
+        for x in [0, 2000] {
+            h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 40, "width": 40, "height": 40, "operation": "new"})).unwrap();
+        }
+        h.app.ui.perspective = false;
+        h.settle();
+        let rect = h.app.viewport.rect.expect("the viewport");
+        let part = Vec3::new(20.0, 20.0, 20.0);
+        h.app.cam = Camera { distance: 150.0, ..Camera::default() };
+        h.app.cam.target = part - h.app.cam.back() * 3000.0;
+        let start = h.app.cam;
+        let mut now = rect.center();
+        for _ in 0..10 {
+            now += egui::vec2(12.0, 4.0);
+            axis_orbit_drag(&mut h.app, rect, Some(rect.center()), Some(now), egui::vec2(12.0, 4.0), Vec3::Z);
+        }
+        assert!(h.app.cam.back().dist(start.back()) > 1e-2, "the drag turned the view");
+        let after = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+        assert!(rect.contains(after), "the part went to {after:?}");
     }
 
     #[test]
