@@ -858,6 +858,9 @@ impl Writer {
             .iter()
             .map(|m| {
                 let mut record = serde_json::to_value(m).ok()?;
+                if let Some(stock) = &m.joint_stock {
+                    record["joint_stock"] = json!(self.model_body(stock)?);
+                }
                 record["unmodified"] =
                     json!(body_by_name.get(m.body.as_str()).is_some_and(|b| b.feature == m.feature && !b.transferred && m.is_unchanged(&b.body)));
                 Some(record)
@@ -898,6 +901,9 @@ impl Writer {
         // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
+        }
+        if !st.rib_bounds.is_empty() {
+            r["rib_bounds"] = serde_json::to_value(&st.rib_bounds).ok()?;
         }
         // The pieces a join split off, so a rename of one finds the join that names it (#30840).
         if !st.split_off.is_empty() {
@@ -1174,6 +1180,9 @@ impl Model {
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
+            if has_inclined_walls(doc) {
+                records["rib_growth_records"] = json!(1);
+            }
             if has_move_read_by_copier(doc) {
                 records["move_records"] = json!(1);
             }
@@ -1250,7 +1259,17 @@ fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
     T::deserialize(v)
 }
 
+fn has_inclined_walls(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. }))
+}
+
 impl SavedModel {
+    /// An older writer can preserve an inclined wall's direction in the document
+    /// while saving a model evaluated without it. Never freeze that fallback.
+    pub fn supports_wall_directions(&self, doc: &Document) -> bool {
+        self.records.get("rib_growth_records").and_then(Json::as_u64) == Some(1) || !has_inclined_walls(doc)
+    }
+
     /// The model another build saved for `doc`, kept up to the first feature whose result this
     /// build may make otherwise: one whose tag of kernel families and their numbers
     /// (`kernel::result_versions`) is not this build's, or that has no tag, or a sketch whose tag
@@ -1566,6 +1585,9 @@ impl SavedModel {
                 held = held.saturating_add(surface_weight.get(index(Some(i), surface_weight.len())?).copied().unwrap_or(usize::MAX));
             }
             held = held.saturating_add(key_sets.get(index(s.get("sketch_key_set"), key_sets.len())?).map_or(0, BTreeMap::len));
+            if let Some(bounds) = s.get("rib_bounds") {
+                held = held.saturating_add(bounds.as_object().ok_or_else(|| bad("saved model: rib bounds"))?.len());
+            }
             if let Some(layouts) = s.get("pattern_body_layouts") {
                 let invalid = || bad("saved model: pattern layouts");
                 for layout in layouts.as_object().ok_or_else(invalid)?.values() {
@@ -1582,6 +1604,7 @@ impl SavedModel {
         // All states of a loaded model share one `OriginFrames` cache (as evaluated states do),
         // so joint origin resolution on one state is reused across the timeline.
         let origin_frames = OriginFrames::default();
+        let stock_bodies = vec![std::sync::OnceLock::new(); model_bodies.len()];
         let built = kernel::map_on_threads(records, 16, |s: &Json| -> Result<ModelState> {
             // Runs of consecutive indices, each within the list it indexes.
             let ids = |key: &str, len: usize| -> Result<Vec<usize>> {
@@ -1707,6 +1730,10 @@ impl SavedModel {
                     None => BTreeMap::new(),
                 },
                 named_faces,
+                rib_bounds: match s.get("rib_bounds") {
+                    Some(v) => decode(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
                 // Nor a living hinge's report: its result is read from the evaluation that cut it.
@@ -1748,6 +1775,15 @@ impl SavedModel {
                 past_holes: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
+                if let Some(stock) = record.get("joint_stock") {
+                    let id = index(Some(stock), model_bodies.len())?;
+                    let stock = model_bodies
+                        .get(id)
+                        .filter(|b| b.feature == member.feature && b.name == member.body && member.fitted.iter().any(Option::is_some))
+                        .ok_or_else(|| bad("saved model: fitted member stock"))?;
+                    let shared = stock_bodies.get(id).ok_or_else(|| bad("saved model: fitted member stock"))?;
+                    member.joint_stock = Some(shared.get_or_init(|| Arc::new(stock.clone())).clone());
+                }
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
                 let unmodified = record.get("unmodified").and_then(Json::as_bool).ok_or_else(|| bad("saved model: frame member identity"))?;
                 if unmodified {
@@ -1996,7 +2032,17 @@ impl SavedModel {
             }
             Some(out)
         };
-        let state_bodies = states.iter().map(|s| held(s, "bodies", model_bodies.len())).collect::<Option<Vec<_>>>()?;
+        let mut required_bodies = states.iter().map(|s| held(s, "bodies", model_bodies.len())).collect::<Option<Vec<_>>>()?;
+        // A fitted joint can refer to an uncut body that is not displayed.
+        // Count it in the budget and retain its names when thinning the cache.
+        let visible: Vec<_> = required_bodies.iter().map(Vec::len).collect();
+        for (state, required) in states.iter().zip(&mut required_bodies) {
+            for member in state.get("frame_members").and_then(Json::as_array).into_iter().flatten() {
+                if let Some(stock) = member.get("joint_stock") {
+                    required.push(at(Some(stock), model_bodies.len())?);
+                }
+            }
+        }
         let state_sketches = states.iter().map(|s| held(s, "sketches", sketches.len())).collect::<Option<Vec<_>>>()?;
         let body_of = model_bodies.iter().map(|r| at(r.get("body"), self.bodies.len())).collect::<Option<Vec<_>>>()?;
         let names_of = model_bodies.iter().map(|r| at(r.get("names"), names.len())).collect::<Option<Vec<_>>>()?;
@@ -2062,7 +2108,7 @@ impl SavedModel {
             if any_unusable { body_of.iter().map(|&k| with_before(k).iter().any(|b| unusable.get(*b) == Some(&true))).collect() } else { Vec::new() };
         for s in std::iter::once(last).chain(order) {
             // A state holding a body the cache cannot store exactly is not kept (see above).
-            if any_unusable && state_bodies.get(s)?.iter().any(|&m| bad.get(m) == Some(&true)) {
+            if any_unusable && required_bodies.get(s)?.iter().any(|&m| bad.get(m) == Some(&true)) {
                 if s == last {
                     return None;
                 }
@@ -2070,7 +2116,7 @@ impl SavedModel {
             }
             let (mut adds, mut new_names, mut new_sketches) = (HashMap::new(), std::collections::HashSet::new(), std::collections::HashSet::new());
             let mut records = *state_bytes.get(s)?;
-            for &m in state_bodies.get(s)? {
+            for &m in required_bodies.get(s)? {
                 if kept_bodies.get(m) == Some(&false) {
                     records = records.saturating_add(*body_bytes.get(m)?);
                     let n = *names_of.get(m)?;
@@ -2098,7 +2144,7 @@ impl SavedModel {
             }
             (used, bodies_used) = (total, bodies);
             stored.extend(adds.into_keys());
-            for &m in state_bodies.get(s)? {
+            for &m in required_bodies.get(s)? {
                 *kept_bodies.get_mut(m)? = true;
             }
             for n in new_names {
@@ -2133,10 +2179,15 @@ impl SavedModel {
         let kept_of = |list: &[Json], used: &[bool]| list.iter().zip(used).filter(|(_, u)| **u).map(|(v, _)| v.clone()).collect::<Vec<_>>();
         let mut out_states = Vec::new();
         for (s, st) in states.iter().enumerate().filter(|(s, _)| keep.get(*s) == Some(&true)) {
-            let bodies = state_bodies.get(s)?.iter().map(|m| new(&new_body, *m)).collect::<Option<Vec<_>>>()?;
+            let bodies = required_bodies.get(s)?.iter().take(*visible.get(s)?).map(|m| new(&new_body, *m)).collect::<Option<Vec<_>>>()?;
             let sketches = state_sketches.get(s)?.iter().map(|i| new(&new_sketch, *i)).collect::<Option<Vec<_>>>()?;
             let mut st = st.clone();
             let o = st.as_object_mut()?;
+            for member in o.get_mut("frame_members").and_then(Json::as_array_mut).into_iter().flatten() {
+                if let Some(stock) = member.get_mut("joint_stock") {
+                    *stock = json!(new(&new_body, at(Some(stock), model_bodies.len())?)?);
+                }
+            }
             o.insert("bodies".into(), json!(runs(&bodies)));
             o.insert("sketches".into(), json!(runs(&sketches)));
             out_states.push(st);
@@ -2205,6 +2256,9 @@ impl SavedModel {
         }
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
+        }
+        if let Some(version) = self.records.get("rib_growth_records") {
+            records["rib_growth_records"] = version.clone();
         }
         if let Some(version) = self.records.get("rib_new_body_records") {
             records["rib_new_body_records"] = version.clone();
@@ -2335,6 +2389,9 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        if !saved.supports_wall_directions(doc) {
+            return Err(bad("saved model: inclined walls need reevaluation"));
         }
         if !saved.supports_rib_new_body(doc) {
             return Err(bad("saved model: separate walls need reevaluation"));
@@ -2962,8 +3019,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         // A Frame Trim that copes with a gap above 0 to a body or a face's surface moves it by
         // the gap (`kernel::offset_surface`, marked only since #33587): a save from before names
         // no offset, so it is made again once rather than keep a cope an offset change moved.
-        // Every other trim (no gap, a gap of 0, or only members, planes, points and lines to
-        // trim to) offsets nothing and needs no offset number: its saves stand. The same test
+        // A member stop uses a plane or cylinder and needs no offset number. The same test
         // decides whether the evaluation offsets (`eval_frame_trim::trim`), and the evaluation
         // adds what this returns to the tag, so what this build saves is taken as it is. A gap
         // that does not evaluate fails the trim, whose saved failure needs no family.
