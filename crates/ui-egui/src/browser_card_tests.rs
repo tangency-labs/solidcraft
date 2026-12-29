@@ -1830,6 +1830,36 @@ fn semantic_click(h: &mut Harness, owners: &[ContentOwner], at: Pos2, modifiers:
     semantic_frame(h, owners, vec![semantic_button(at, egui::PointerButton::Primary, false, modifiers)], modifiers);
 }
 
+/// The Bodies rows at the top of the History take the arrows as the Browser's do, so a click on one
+/// keeps them from the view too, plain and with Shift.
+#[test]
+fn arrows_in_the_historys_bodies_rows_leave_the_view_alone() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    h.app.preferences.navigation.look_at_anim = false;
+    h.app.ui.show_browser = false;
+    h.app.run("view.history_layout", json!({"dock":"left","width":260})).unwrap();
+    h.app.preferences.timeline_origin_bodies = true;
+    h.frames(4);
+    let body = semantic_at(ContentOwner::HISTORY, "One");
+    h.step(&json!({"click":[body.x, body.y]})).unwrap();
+    h.frames(2);
+    let before = h.app.cam;
+    h.step(&json!({"key": "ArrowDown"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [Sel::Body { name: "Two".into() }], "Down goes to the next body");
+    assert_eq!(h.app.cam, before, "and does not turn the view");
+    h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection.len(), 2, "Shift+Down adds the third body");
+    assert_eq!(h.app.cam, before, "and does not turn the view");
+    // Closed, the History gives the arrows up at once, with no frame drawn in between.
+    h.app.run("view.timeline", json!({"visible": false})).unwrap();
+    h.step(&json!({"key": "ArrowLeft"})).unwrap();
+    h.frames(2);
+    assert!((h.app.cam.yaw - before.yaw).abs() > 0.1, "Left turns the view once the History is closed");
+}
+
 #[test]
 fn history_bodies_and_origin_work_with_browser_hidden() {
     let mut h = Harness::new();
@@ -3854,4 +3884,48 @@ fn exploded_views_folder_waits_while_the_exploded_view_dialog_previews() {
     crate::dialogs::cancel(&mut h.app);
     h.settle();
     assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty(), "cancel leaves the design assembled");
+}
+
+/// #40317: F2 renames the named selection or saved section whose row was clicked last, and their
+/// menus show F2.
+#[test]
+fn f2_renames_a_clicked_named_selection_or_saved_section() {
+    use crate::context_menu::{RenameWhat, Target, items};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
+    h.app.run("named_selection.save", json!({"items":[{"type":"body","name":"One"}],"name":"Picked"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Cut"})).unwrap();
+    h.app.tree.expanded.insert("namedselections".into());
+    h.app.tree.expanded.insert("analysis".into());
+    h.settle();
+    for (row, target, what) in [
+        ("namedselection:0", Target::NamedSelection { name: "Picked".into() }, RenameWhat::Selection("Picked".into())),
+        ("saved_section:Cut", Target::SavedSection { name: "Cut".into() }, RenameWhat::SavedSection("Cut".into())),
+    ] {
+        let menu = items(&h.app, &target);
+        assert_eq!(menu.iter().find(|i| i.label == "Rename").map(|i| i.shortcut.as_str()), Some("F2"), "{row}");
+        let label = match &what {
+            RenameWhat::SavedSection(_) => "row:Cut",
+            _ => "row:Picked",
+        };
+        h.step(&json!({"click":{"handle":label}})).unwrap();
+        h.step(&json!({"key":"F2"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(what), "{row}");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+    }
+    // A saved section that is not on show is still the row picked.
+    crate::browser::set_saved_section_shown(&mut h.app, "Cut", false);
+    assert!(crate::dialogs::saved_section_planes(&h.app, "Cut").is_empty());
+    h.settle();
+    // Another row first: a second click on the same one would be a double click.
+    h.step(&json!({"click":{"handle":"row:Picked"}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"click":{"handle":"row:Cut"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(RenameWhat::SavedSection("Cut".into())), "hidden");
 }
