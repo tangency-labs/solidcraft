@@ -2048,12 +2048,13 @@ these ends only, where Run on was refused.
 - **Tests:** engine `a_tilt_below_the_plate_cuts_in_or_stops_as_asked`, `a_saved_tilt_without_a_choice_keeps_its_shape_until_one_is_picked`; window `transform_face_offers_what_a_tilt_does_at_the_plate`.
 
 ### 249. A closed surface taken from a solid thickens to its outside, whichever way its faces look
-- **SolidCraft's main, and the port up to scx 0.3.0:** Thicken grows a surface body to the side its faces look to. After Reverse Normal on a whole closed surface a positive thickness went inward.
+- **SolidCraft's main, and the port up to scx 0.3.0:** Thicken grows a surface body to the side its faces look to. In main a positive thickness goes inward after Reverse Normal on a whole closed surface.
 - **Now** (scx 0.4.0, PF11450, scx's D196): on a closed surface that knows which space it encloses, a positive thickness goes outward and a negative one inward. A solid's faces sewn into a surface know it.
 - **Not yet** (scx PF11954): a surface that was swept or revolved into itself doesn't know its inside. There Thicken still follows the faces, and Reverse Normal still turns the side over, as on an open surface.
-- **For users:** on a closed surface taken from a solid, Reverse Normal no longer changes the side a new Thicken goes to. The sign of the thickness does.
-- **Also new:** such a surface with some of its faces turned over is thickened too.
-- **Example:** the six faces of a 10 mm cube as one surface, thickened by 2: 1744 mm³ outside it. After Reverse Normal it was 784 mm³ inside it before, and is outside now.
+- **Reverse Normal** is refused on a closed surface taken from a solid, in every scx version so far (0.1.0, 0.3.0 and the 0.4.0 candidate were tried). Regular SolidCraft turns it. scx is asked to allow it, with the inside kept.
+- **For users:** on such a surface the sign of the thickness chooses the side: negative goes inward.
+- **For later:** a surface of this kind with faces turned over also thickens to its outside. No command makes one yet, as Reverse Normal is refused.
+- **Example:** the six faces of a 10 mm cube as one surface, thickened by 2: 1744 mm³ outside it; thickened by -2: 784 mm³ inside it.
 - **Existing designs:** a saved Thicken keeps the side it had, through edits too. A new one is saved with the new rule only where every closed surface it thickens knows its inside. So one on a swept tube will not change sides when scx cures PF11954.
 - **Known, a design saved by SolidCraft with a swept closed tube:** its faces look outward there and inward in scx, so the wall is rebuilt on the inside, with the message that it came out differently (2 mm on a tube of radius 5 round a circle of radius 40: 18949.64 mm³ saved, 12633.09 mm³ rebuilt). So since scx 0.1.0; belongs to PF11954.
 - **Decided:** the port coordinator, 2026-12-29.
@@ -2067,3 +2068,11 @@ these ends only, where Run on was refused.
 - **Existing designs:** none builds otherwise; only the words change.
 - **Decided:** this port, 2026-12-29.
 - **Tests:** kernel `a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain`; engine `a_body_too_long_to_measure_is_said_to_be_without_volumes`.
+
+### 253. A saved Match on a target turned over by Reverse Normal may come out facing the other way, and says so
+- **SolidCraft's main** (#42459): a new Match takes the side of its target, turned over or not. One saved before 0.77.0 keeps the side of the target's surface, as if the target had not been turned.
+- **On scx:** Reverse Normal turns the surface itself over, where main keeps the surface and marks the face as turned. The original side can't be read from the target any more, so such a saved Match is rebuilt on the turned side. New ones are right.
+- **What the user sees:** the opened design says that the matched body came out differently, "it has the same shape, but faces the other way", and keeps it as saved. A Thicken made from it is kept and told as well. So since scx 0.1.0.
+- **Why it is left:** nothing changes in silence and nothing saved is lost. It needs a target turned by Reverse Normal and a Match from before 0.77.0. Looking for the Reverse Normal in the timeline would be a detour for a rare case.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Test:** kernel `a_match_takes_the_sense_of_a_turned_target`, whose last part (a match saved before) fails for this reason.
