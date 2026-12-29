@@ -222,7 +222,7 @@ mod tests {
         assert!(!active(&app));
         assert_eq!(
             app.status.as_ref().map(|status| status.0.as_str()),
-            Some("subdivision: the selected edges are not connected; slide one path or one loop at a time")
+            Some("subdivision: the selected edges are more than one chain: select edges that join end to end")
         );
         // A rim has one side: whichever way its first edge reads, the amount starts toward the sheet.
         let rim = [-20.0, -10.0, 0.0, 10.0, 20.0].map(|x| point(&app, x, -20.0));

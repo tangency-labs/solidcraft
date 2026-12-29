@@ -1,5 +1,6 @@
-//! Edit by Curve for Form points: which points a set of cage edges strings into one chain, and
-//! in which order. The curve through the chain and the points' places on it are the kernel's.
+//! Which points a set of cage edges strings into one chain, and in which order, for Edit by Curve
+//! and Slide Edge. The curve of Edit by Curve through the chain and the points' places on it are
+//! the kernel's.
 use super::symmetry::Symmetry;
 use super::{Result, bad};
 use cad_values::Vec3;
@@ -40,8 +41,8 @@ pub fn chain_of(faces: &[Vec<usize>], edges: &[[usize; 2]]) -> Result<Chain> {
         beside.entry(a).or_default().push(b);
         beside.entry(b).or_default().push(a);
     }
-    if beside.values().any(|others| others.len() > 2) {
-        return Err(bad("the selected edges branch: select one chain of edges, each point on at most two of them"));
+    if let Some((point, _)) = beside.iter().find(|(_, others)| others.len() > 2) {
+        return Err(bad(&format!("the selected edges branch at point {point}: select one chain of edges, each point on at most two of them")));
     }
     let ends: Vec<usize> = beside.iter().filter(|(_, others)| others.len() == 1).map(|(&point, _)| point).collect();
     let closed = ends.is_empty();
@@ -174,7 +175,7 @@ mod tests {
         assert_eq!(refusal(&[[0, 1], [1, 0]]), "subdivision: an edge is selected twice");
         assert_eq!(
             refusal(&[[0, 1], [1, 2], [1, 5]]),
-            "subdivision: the selected edges branch: select one chain of edges, each point on at most two of them"
+            "subdivision: the selected edges branch at point 1: select one chain of edges, each point on at most two of them"
         );
         let several = "subdivision: the selected edges are more than one chain: select edges that join end to end";
         // Two open chains; an open chain and a ring; two rings.

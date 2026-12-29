@@ -1,5 +1,6 @@
 //! Slide Edge: which cage edge each point of the selected edges slides along, and which point lies
 //! behind it for a way that follows the cage's curve. The positions are the kernel's.
+use super::chain_curve::{Chain, chain_of};
 use super::{Cage, Result, SubdivisionError, bad, key};
 use cad_values::Vec3;
 use solidcraft_kernel::form_services::form_cage;
@@ -36,47 +37,26 @@ impl Cage {
                 beside.insert([from, to], [before, after]);
             }
         }
-        let picked: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
         let Some(&[first, second]) = edges.first() else {
             return Err(bad("select edges to slide"));
         };
-        if picked.len() != edges.len() || edges.iter().any(|&[a, b]| !beside.contains_key(&[a, b]) && !beside.contains_key(&[b, a])) {
-            return Err(bad("select distinct existing cage edges"));
-        }
-        let mut ends: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for &(a, b) in &picked {
-            ends.entry(a).or_default().push(b);
-            ends.entry(b).or_default().push(a);
-        }
-        if let Some((point, _)) = ends.iter().find(|(_, ends)| ends.len() > 2) {
-            return Err(SubdivisionError(format!("the selected edges branch at point {point}; slide one path or one loop at a time")));
-        }
-        // From the first edge on to the end of the path, or once around the loop.
-        let on = |chain: &mut Vec<usize>| {
-            for _ in 0..picked.len() {
-                let (Some(&at), from) = (chain.last(), chain.iter().rev().nth(1)) else { break };
-                let Some(&to) = ends.get(&at).and_then(|ends| ends.iter().find(|&end| Some(end) != from)) else { break };
-                if chain.first() == Some(&to) {
-                    return true;
-                }
-                chain.push(to);
+        let Chain { points: mut chain, closed } = chain_of(&self.faces, edges)?;
+        // Read along the first edge: a loop from its first point, a path from the end behind it.
+        let at = |point: usize| chain.iter().position(|&other| other == point);
+        let (from, to) = (at(first), at(second));
+        if closed {
+            chain.rotate_left(from.unwrap_or_default());
+            if chain.get(1) != Some(&second) {
+                chain.reverse();
+                chain.rotate_right(1);
             }
-            false
-        };
-        let mut chain = vec![first, second];
-        let closed = on(&mut chain);
-        if !closed {
-            // And from the first point back to the other end.
+        } else if from > to {
             chain.reverse();
-            on(&mut chain);
-            chain.reverse();
-        }
-        if chain.len() != picked.len() + usize::from(!closed) {
-            return Err(bad("the selected edges are not connected; slide one path or one loop at a time"));
         }
         if back {
             chain.reverse();
         }
+        let picked: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
         let sharp: BTreeSet<_> = (self.vertex_creases.iter().filter(|crease| crease.sharpness > 0.0).map(|crease| crease.vertex))
             .chain(
                 self.edge_creases
@@ -242,6 +222,17 @@ mod tests {
         }
         let back = cage.slide_rails(&middle, true, true).unwrap();
         assert!(back.iter().all(|rail| cage.points[rail.toward].z == -side));
+        // The first edge gives the start and the direction, whichever edge of the loop it is.
+        for (a, b) in rails.iter().zip(rails.iter().cycle().skip(1)) {
+            let mut turned = middle.clone();
+            turned.sort_by_key(|&[c, d]| key(c, d) != key(a.point, b.point));
+            for (first, height) in [([a.point, b.point], side), ([b.point, a.point], -side)] {
+                turned[0] = first;
+                let slid = cage.slide_rails(&turned, false, false).unwrap();
+                assert_eq!([slid[0].point, slid[1].point], first);
+                assert!(slid.iter().all(|rail| cage.points[rail.toward].z == height));
+            }
+        }
         // The points in the order of the loop: each shares a cage edge with the next.
         let edges: BTreeSet<_> = middle.iter().map(|&[a, b]| key(a, b)).collect();
         assert!(rails.iter().zip(rails.iter().cycle().skip(1)).all(|(a, b)| edges.contains(&key(a.point, b.point))));
@@ -326,20 +317,17 @@ mod tests {
         let centre = at(&sheet, [0.0, 0.0, 0.0]);
         let up = [centre, at(&sheet, [0.0, 10.0, 0.0])];
         assert_eq!(refusal(&sheet, &[], false), "subdivision: select edges to slide");
-        for bad in [
-            vec![edges[0], edges[0]],
-            vec![edges[0], [edges[0][1], edges[0][0]]],
-            vec![[centre, centre]],
-            vec![[centre, at(&sheet, [10.0, 10.0, 0.0])]],
-            vec![[centre, 999]],
-        ] {
-            assert_eq!(refusal(&sheet, &bad, false), "subdivision: select distinct existing cage edges");
+        for twice in [edges[0], [edges[0][1], edges[0][0]]] {
+            assert_eq!(refusal(&sheet, &[edges[0], twice], false), "subdivision: an edge is selected twice");
+        }
+        for none in [[centre, centre], [centre, at(&sheet, [10.0, 10.0, 0.0])], [centre, 999]] {
+            assert_eq!(refusal(&sheet, &[none], false), "subdivision: a selected edge is not an edge of the Form");
         }
         assert_eq!(
             refusal(&sheet, &[edges[1], edges[2], up], false),
-            format!("subdivision: the selected edges branch at point {centre}; slide one path or one loop at a time")
+            format!("subdivision: the selected edges branch at point {centre}: select one chain of edges, each point on at most two of them")
         );
-        let apart = "subdivision: the selected edges are not connected; slide one path or one loop at a time";
+        let apart = "subdivision: the selected edges are more than one chain: select edges that join end to end";
         assert_eq!(refusal(&sheet, &[edges[0], edges[2]], false), apart);
         assert_eq!(refusal(&sheet, &[edges[0], edges[3], edges[1]], false), apart);
         // The loop around the face from (0, 0) to (10, 10), anticlockwise, and an edge apart from it.

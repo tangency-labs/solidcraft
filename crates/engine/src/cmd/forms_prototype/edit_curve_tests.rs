@@ -858,7 +858,7 @@ fn what_is_not_one_chain_or_no_curve_is_refused_in_words() {
         (json!({"edges":[edges[0], edges[0]]}), "subdivision: an edge is selected twice".to_owned()),
         (
             json!({"edges":branching}),
-            "subdivision: the selected edges branch: select one chain of edges, each point on at most two of them".to_owned(),
+            format!("subdivision: the selected edges branch at point {}: select one chain of edges, each point on at most two of them", ids[2]),
         ),
         (
             json!({"edges":[edges[0], upper[3]]}),

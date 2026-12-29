@@ -403,10 +403,10 @@ fn slide_refusals_leave_the_form_history_and_recovery_unchanged() {
         (json!({"edges":edges,"distance":9.999_995,"points":"control"}), reach),
         (json!({"edges":edges,"distance":-9.999_991,"points":"control"}), reach),
         (json!({"edges":[],"fraction":0.3}), "subdivision: select edges to slide"),
-        (json!({"edges":[edges[0],edges[0]],"fraction":0.3}), "subdivision: select distinct existing cage edges"),
+        (json!({"edges":[edges[0],edges[0]],"fraction":0.3}), "subdivision: an edge is selected twice"),
         (
             json!({"edges":[edges[0],edges[2]],"fraction":0.3}),
-            "subdivision: the selected edges are not connected; slide one path or one loop at a time",
+            "subdivision: the selected edges are more than one chain: select edges that join end to end",
         ),
         // The rim y = -20 read toward +X has its only face toward +Y.
         (
