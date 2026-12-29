@@ -722,7 +722,7 @@ pub enum BlendSeamKind {
 /// A seam of a blend face ([`blend_seams`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlendSeam {
-    /// The edge, by mesh edge index (the body's edge order).
+    /// The edge, by its index in the body's edge order.
     pub edge: usize,
     pub kind: BlendSeamKind,
     /// Whether one side is a corner patch: a blend face made from several replaced edges (its
@@ -766,9 +766,9 @@ pub fn blend_seams(b: &ModelBody) -> Vec<BlendSeam> {
         })
     };
     let mut out = Vec::new();
-    for (edge, faces) in b.mesh().edge_faces.iter().enumerate() {
-        let [f, g] = faces.as_slice() else { continue };
-        let (f, g) = (*f as usize, *g as usize);
+    let topology = b.body.topology();
+    for edge in 0..topology.edge_count() {
+        let &[f, g] = topology.edge_faces(edge).as_slice() else { continue };
         let kind = if blend(f) && blend(g) {
             BlendSeamKind::Blend
         } else if (blend(f) && contact(f, g)) || (blend(g) && contact(g, f)) {
