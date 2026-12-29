@@ -9182,7 +9182,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 if !with.is_empty() {
                     crate::ui_kit::text(ui, tr("Also deletes"), crate::ui_kit::Text::Report("also_deletes", false));
                 }
-                let failing = (!fail.is_empty()).then(|| ("will_fail", format!("{}: {}", tr("Will fail"), fail.join(", "))));
+                let failing = (!fail.is_empty()).then(|| ("will_fail", format!("{}: {}", tr!("Will fail"), fail.join(", "))));
                 let lost =
                     (!canvases.is_empty()).then(|| ("lost_canvases", tr!("delete.canvases_lose_sketch", names = &canvases.join(", ")).to_string()));
                 for (id, line) in failing.into_iter().chain(lost) {
