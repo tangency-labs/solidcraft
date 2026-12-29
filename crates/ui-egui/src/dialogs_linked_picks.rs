@@ -62,6 +62,11 @@ fn refusal_key(d: &Dialog) -> &'static str {
     if takes(d) == Some(LinkablePicks::Faces) { "ui.faces_linked" } else { "ui.edges_linked" }
 }
 
+/// Whether `why` is what [`refuses_pick`] says: it stays while a value field has the keyboard.
+pub(crate) fn refused(why: &str) -> bool {
+    matches!(why, "ui.edges_linked" | "ui.faces_linked")
+}
+
 /// A pick in the view while the picks are a named selection's changes nothing, and says why.
 pub(crate) fn refuses_pick(d: &mut Dialog) -> bool {
     let refused = d.active == 0 && d.linked_picks.is_some() && takes(d).is_some();

@@ -23,6 +23,7 @@
  {"widget": "OK"},
  {"until": {"dialog": null, "errors": 0, "volume": [5856, 0.0001]}},
  {"call": "ui.editFeature", "params": {"feature": "Shell1"}},
+ {"until": {"shown_handles": ["dialog:unlink_picks"]}},
  {"click": {"handle": "dialog:unlink_picks"}},
  {"expect": {"hidden_handles": ["dialog:unlink_picks"]}},
  {"widget": "OK"},
