@@ -641,7 +641,8 @@ fn outline(s: &mut Session, x: i32, w: i32) {
 fn flange_at(s: &mut Session) -> [f64; 2] {
     let b = bbox(s);
     assert!(b["max"][2].as_f64().is_some_and(|z| z > 15.0), "no flange stands: {b}");
-    let faces = run(s, "model.faces", json!({}));
+    let body = s.model.state().bodies[0].name.clone();
+    let faces = run(s, "model.faces", json!({"body": body}));
     let xs: Vec<f64> = faces["faces"]
         .as_array()
         .into_iter()
@@ -714,7 +715,8 @@ fn a_flange_beside_a_tab_stays_on_its_side_when_the_tab_parts_the_edge() {
     run(&mut s, "sheet.tab", json!({"sketch": "Tab"}));
     run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[170, 300, -87.5]], "height": 8}));
     let far = |s: &mut Session| {
-        let r = run(s, "model.faces", json!({"body": s.model.state().bodies[0].name.clone()}));
+        let body = s.model.state().bodies[0].name.clone();
+        let r = run(s, "model.faces", json!({"body": body}));
         let faces = r["faces"].as_array().cloned().unwrap_or_default();
         faces
             .iter()
@@ -752,7 +754,8 @@ fn a_flange_on_a_tabs_flange_stays_when_another_outline_of_the_sketch_goes() {
 fn a_pasted_tab_names_its_walls_after_its_own_sketch() {
     let mut s = crate::session();
     three_tabs(&mut s);
-    run(&mut s, "timeline.copy", json!({"features": s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>()}));
+    let all: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    run(&mut s, "timeline.copy", json!({"features": all}));
     let reply = run(&mut s, "timeline.paste", json!({"translate": [0, 100, 0]}));
     assert_eq!(errors(&s), [], "{reply}");
     let tabs: Vec<u64> = s
@@ -763,15 +766,18 @@ fn a_pasted_tab_names_its_walls_after_its_own_sketch() {
         .map(|f| f.id)
         .collect();
     assert_eq!(tabs.len(), 2, "{reply}");
-    let copy = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFlange { .. })).cloned();
-    let names = copy.map(|f| f.edge_names).unwrap_or_default();
-    assert!(names.iter().all(|n| n.contains(&format!("F{}:side:l7", tabs[1]))) && !names.is_empty(), "{names:?}");
+    let stands_on = |s: &Session| {
+        let wall = format!(":far:F{}:side:l7", tabs[1]);
+        s.model.state().bodies.iter().any(|b| solidcraft_doc::naming::face_names(b).iter().any(|n| n.ends_with(&wall)))
+    };
+    assert!(stands_on(&s), "the copy's flange stands on the copy's tab");
     let before = volume(&mut s);
     let sketch = reply["pasted"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()).find(|n| n.contains("Tabs")).map(str::to_string);
     run(&mut s, "sketch.edit", json!({"sketch": sketch}));
     run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(errors(&s), []);
+    assert!(stands_on(&s), "and stays there");
     // The first tab stood 16 x 12 mm out of the plate, 2.5 mm thick.
     assert!((before - volume(&mut s) - 16.0 * 12.0 * 2.5).abs() < 1e-6);
 }
