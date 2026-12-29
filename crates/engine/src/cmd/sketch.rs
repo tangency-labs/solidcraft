@@ -1109,13 +1109,31 @@ pub(super) fn counted_solve(
     solve_with(sk, hold, reference, analysis, budget)
 }
 
+/// What the driven dimensions measure in the model as it is now, which the values stored with the
+/// design may not be: the edit's own solve takes these, so the solves and values a command uses
+/// inside its edit must too. Read before the edit begins. `None` before the design is evaluated,
+/// and on a sheet, whose sketches are solved with the sheet's own values.
+pub(super) fn measured_now(s: &Session) -> Option<std::collections::BTreeMap<String, solidcraft_doc::expr::Value>> {
+    (!s.sheet_sketching() && !s.model.results.is_empty()).then(|| s.model.state().driven_params())
+}
+
 /// Inside an `edit` closure: solve the sketch for the document's parameter values from its
 /// stored solved state, as the edit's own solve does, for commands that work on the current
-/// geometry.
-pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document) -> Result<SolveReport> {
+/// geometry. `live_driven` is what [`measured_now`] gave before the edit began.
+pub(super) fn solve_current(
+    sk: &mut Sketch,
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+) -> Result<SolveReport> {
     let stored = sk.driving_values();
-    let (values, _) = doc.param_values();
+    let (values, _) = doc.param_values_with(live_driven);
     Ok(doc.solve_sketch_with_analysis(&values, sk, &stored, None, Analysis::Freedom)?)
+}
+
+/// Why a command that works on the solved sketch stops: `what`, with the constraints that do not
+/// solve named, so the user knows which ones to change (#4583).
+pub(super) fn unsolved(rep: &SolveReport, what: &str) -> String {
+    rep.failure(|ids| if ids.is_empty() { what.to_string() } else { format!("{what} (conflicting: {ids})") })
 }
 
 /// Copies of the whole design [`edit_solved`] made on this thread (#27954), and the one an
@@ -2233,6 +2251,14 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
     s.sketch_by_person == Some(id) && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
 }
 
+/// Put the history marker back where it was before Edit Sketch rolled the timeline back to its sketch.
+pub(crate) fn restore_history_marker(s: &mut Session, marker: Option<usize>) {
+    let marker = marker.filter(|m| *m < s.doc.features.len());
+    if s.doc.marker != marker {
+        s.doc_mut().marker = marker;
+    }
+}
+
 /// Finish the model receiver even when another window has a drawing open. `fold` groups the
 /// sketch's own steps into one undo step, as Finish Sketch does. Another edit that finishes
 /// the sketch leaves them apart (#15414): one Undo then takes back one change of the sketch,
@@ -2252,10 +2278,7 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             keep_edit_history(s, &entry, marker);
         }
         if restore {
-            let marker = marker.filter(|m| *m < s.doc.features.len());
-            if s.doc.marker != marker {
-                s.doc_mut().marker = marker;
-            }
+            restore_history_marker(s, marker);
         }
         s.selection.clear();
     } else if let Some(sketch) = id {
@@ -4539,6 +4562,95 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
 }
 
+/// For a value change that the sketch refuses: when the conflicting constraints `conflict`
+/// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
+/// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
+/// changing `d1` alone is refused because `d2` already sets it. `expr_of` gives a parameter's
+/// expression: a dimension driven by another parameter (`d1 = A`) is shown with it, as
+/// "`d1` (`A`)", since that is the name the person changed. `None` when no other driving
+/// dimension takes part, or a changed one has no parameter to name. `before` holds the
+/// dimensions' values from before the change, by constraint id: the hint to set one to the
+/// other is given only when that keeps them as they were and the sketch solves with it (#34371
+/// review): two equal lengths up to a fixed line or a projected edge add up to its distance, so
+/// setting one to the other is refused again.
+pub(crate) fn dimensions_holding(
+    sk: &Sketch,
+    changed: &[String],
+    conflict: &[String],
+    before: &std::collections::BTreeMap<String, f64>,
+    expr_of: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let is_name = |e: &str| e.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && e.chars().all(|c| c.is_alphanumeric() || c == '_');
+    // (the dimension's own parameter, the label the message shows)
+    let param = |c: &solidcraft_sketch::Constraint| {
+        let p = c.param.as_deref().filter(|_| !c.driven)?;
+        let label = match expr_of(p).map(|e| e.trim().to_string()) {
+            Some(e) if e != p && is_name(&e) => format!("`{p}` (`{e}`)"),
+            _ => format!("`{p}`"),
+        };
+        Some((format!("`{p}`"), label, std::mem::discriminant(&c.kind), c.id.clone()))
+    };
+    type Named = (String, String, std::mem::Discriminant<solidcraft_sketch::ConstraintKind>, String);
+    let mut own: Vec<Named> = Vec::new();
+    let mut others: Vec<Named> = Vec::new();
+    for c in &sk.constraints {
+        let Some(p) = param(c) else { continue };
+        let list = if changed.contains(&c.id) {
+            &mut own
+        } else if conflict.contains(&c.id) {
+            &mut others
+        } else {
+            continue;
+        };
+        if !list.iter().any(|q| q.0 == p.0) {
+            list.push(p);
+        }
+    }
+    if own.is_empty() || others.is_empty() {
+        return None;
+    }
+    let and = |names: &[Named]| {
+        let labels: Vec<&str> = names.iter().map(|(_, l, _, _)| l.as_str()).collect();
+        match labels.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => labels.concat(),
+        }
+    };
+    // Equal values keep the two in step only when both measure the same kind of size and were
+    // equal before the change: a diameter held by a radius needs twice it, and a half length
+    // held by a whole one, or an angle of 120 held by one of 60, is refused again when set
+    // to it.
+    let was_equal = |a: &str, b: &str| match (before.get(a), before.get(b)) {
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+        _ => false,
+    };
+    // Advice is tried before it is given: the sketch must solve with the other at the new value.
+    let solves_equal = |a: &str, b: &str| {
+        let mut t = sk.clone();
+        let Some(v) = t.constraints.iter().find(|c| c.id == a).and_then(|c| c.kind.value()) else { return false };
+        let Some(other) = t.constraints.iter_mut().find(|c| c.id == b) else { return false };
+        other.kind.set_value(v);
+        probe_holds(&t)
+    };
+    let keep_equal = match (own.as_slice(), others.as_slice()) {
+        ([(a, _, ka, ia)], [(b, _, kb, ib)]) if ka == kb && was_equal(ia, ib) && solves_equal(ia, ib) => {
+            format!(" (set {b} to the expression {a} to keep them equal)")
+        }
+        _ => String::new(),
+    };
+    // With several changed dimensions, not each need be held by the others: say only that the
+    // change meets them.
+    let held = if own.len() == 1 {
+        format!("{} is already set by {}", and(&own), and(&others))
+    } else {
+        format!("changing {} conflicts with {}", and(&own), and(&others))
+    };
+    Some(format!(
+        "{held} through the other constraints listed; change {} as well{keep_equal}, or make one of these dimensions driven (reference)",
+        and(&others),
+    ))
+}
+
 /// The fixed curves that take part in the conflict of the constraints `conflict` (ids), in words
 /// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
 /// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
@@ -5822,6 +5934,7 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(reply) = super::sketch_3d::fix_3d(s, p, cmd, &refs, want)? {
         return Ok(reply);
     }
+    let live_driven = measured_now(s);
     let (n, info) = edit(s, p, cmd, false, |sk, doc| {
         // Points and curves; a point is fixed by a Fix constraint, a curve by its flag (which
         // also holds its radius). Projected geometry is always fixed.
@@ -5844,7 +5957,7 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
         // A point placed by parameters is released where its expressions come to now, as plain
         // numbers (#16554).
         if !fix && pts.iter().any(|q| sk.points.get(*q).is_some_and(|x| x.exprs.is_some())) {
-            doc.apply_point_values(&doc.param_values().0, sk)?;
+            doc.apply_point_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
         }
         for q in pts {
             let Some(pt) = sk.points.get(q).filter(|pt| q != 0 && pt.link.is_none()) else { continue };
@@ -7224,6 +7337,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let letters = if model_edit { sketch_store::target(s, p, cmd).ok().map(|id| (id, letter_loops(s, id))) } else { None };
     let mut patterns = Vec::new();
+    let live_driven = measured_now(s);
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
         let mut curves = Vec::new();
@@ -7304,11 +7418,18 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         let gone = removed.iter().map(|id| id.to_string()).collect::<std::collections::BTreeSet<_>>();
         sk.release_offsets_following(&gone);
         if sk.constraints.iter().any(|c| cons.contains(&c.id) && matches!(c.kind, ConstraintKind::OffsetDistance { .. })) {
-            let report = solve_current(sk, doc)?;
+            // The solve takes away the corner arcs an offset has no room for any more, and can
+            // drop points of a spline's offset, which renumbers those after them: what to delete
+            // is found again by its id.
+            let named: Vec<String> = curves.iter().filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())).collect();
+            let named_points: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|q| q.id.clone())).collect();
+            let report = solve_current(sk, doc, live_driven.as_ref())?;
             if !report.keeps_orientation() {
-                return Err(bad(cmd, "cannot remove an offset dimension from a conflicting sketch"));
+                return Err(bad(cmd, unsolved(&report, "cannot remove an offset dimension from a conflicting sketch")));
             }
             sk.refresh_offsets()?;
+            curves = named.iter().filter_map(|id| sk.curve_index(id)).collect();
+            points = named_points.iter().filter_map(|id| sk.point_index(id)).collect();
         }
         sk.constraints.retain(|c| !cons.contains(&c.id));
         let (kept, mut broken) =
@@ -7901,6 +8022,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let analysis = if live { Analysis::Full } else { Analysis::Freedom };
+    let live_driven = measured_now(s);
     let step = |sk: &mut Sketch, doc: &mut solidcraft_doc::Document| {
         let r = p.get("entity").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`entity` must be a sketch point or curve"))?;
         let e = ent(sk, r).ok_or_else(|| bad(cmd, format!("unknown sketch entity `{r}`")))?;
@@ -7927,7 +8049,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
             return Ok((drag::Dragged { reached: 1.0, moving, ..Default::default() }, Left::Unsolved));
         }
         // The held solves work on the dimensions' current values (a solved step applies them).
-        doc.apply_dimension_values(&doc.param_values().0, sk)?;
+        doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
         let (d, left) = drag_entity(sk, e, &with, from, to, live, last);
         // A live frame's held solve is its only one; otherwise the sketch's own solve reports
         // its degrees of freedom.

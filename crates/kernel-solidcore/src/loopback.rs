@@ -218,6 +218,12 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(Ok(solidcraft_kernel_api::Imported { body: Arc::new(Loopback { body }), faces, edges }))
     }
 
+    /// Its ids are its record's indices, as [`Self::import`]'s.
+    fn from_neutral(&self, given: &solidcraft_kernel_api::NeutralBody) -> Option<Result<solidcraft_kernel_api::HandedOver, BackendError>> {
+        let read = crate::neutral::from_neutral(given).map_err(BackendError::from);
+        Some(read.map(|crossed| crossed.map(|body| Arc::new(Loopback { body }) as Arc<dyn HeldBody>)))
+    }
+
     fn primitive(&self, p: &solidcraft_kernel_api::Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
         Self::held(crate::backend::Solidcore.primitive(p))
@@ -1055,6 +1061,10 @@ impl HeldBody for Loopback {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn to_neutral(&self) -> Option<Result<solidcraft_kernel_api::NeutralBody, BackendError>> {
+        Some(crate::neutral::to_neutral(&self.body).map_err(BackendError::from))
     }
 
     fn tolerance(&self) -> Option<f64> {
