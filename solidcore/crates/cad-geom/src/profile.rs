@@ -1932,7 +1932,7 @@ fn blossom(h: &[Homogeneous], a: f64, b: f64, j: usize) -> Homogeneous {
 
 /// How many 5-point rules [`integrate_pieces`] may spend on one piece: past it the integral is
 /// not trusted. Weights anywhere in the range a profile allows (1e-12 to 1e12, degree 3 to 9)
-/// have needed under a thousand (the test `the_piece_integral_converges_across_the_weight_range`).
+/// have needed under two thousand (the test `the_piece_integral_converges_across_the_weight_range`).
 const INTEGRAL_BUDGET: usize = 1 << 16;
 
 /// ∫ f over rational piece `seg` for any `f(piece, t)` that does not change when a piece's parameter
@@ -2041,13 +2041,23 @@ pub fn rational_moments(seg: &Seg2) -> Option<[f64; 6]> {
 /// parts of the curve, each in its own parameter. The parts are [`rational_piece::halves`]:
 /// halved and each half balanced, which carries weights that crowd the curve into a sliver of its
 /// parameter into the middle of a part, where the next halving reaches it (#34064), where halving
-/// the parameter alone needs ever finer steps at the ends. A part is kept when its 5-point
-/// Gauss–Legendre rule and its halves' agree within `1e-13 · scale` plus `1e-12` of their size
-/// (`scale` that of the integral: the reach for a length, its square for an area term). `None`
+/// the parameter alone needs ever finer steps at the ends. A part's 5-point Gauss–Legendre rule and
+/// its halves' agree when they are within `1e-13 · scale` plus `1e-12` of their size (`scale` that
+/// of the integral: the reach for a length, its square for an area term). That is an estimate, no
+/// bound, so it is trusted only where
+///
+/// - the part's weights lie within a factor of 4 of each other
+///   ([`rational_piece::uneven`]): with weights far apart the curve can run a long way between
+///   the points of a rule, and the rules of the part and of its halves all miss it;
+/// - they agreed for the part it is a half of, too: two rules can share an error by chance (a
+///   piece of degree 9 can be made so), and here two pairs in a row would have to.
+///
+/// Such a part is kept, with the sum of its halves' rules. `None`
 /// when a part is still unsettled 100 halvings down or would take the rules spent past `budget`:
 /// the sum is not trusted then, and the caller says what to do.
 ///
 /// [`rational_piece::halves`]: crate::rational_piece::halves
+/// [`rational_piece::uneven`]: crate::rational_piece::uneven
 fn integrate_pieces(
     seg: &Seg2,
     scale: f64,
@@ -2059,22 +2069,25 @@ fn integrate_pieces(
         Seg2::Rational { n, ref p, ref w } => crate::rational_piece::balanced(n, p, w),
         _ => *seg,
     };
-    let mut stack = vec![(start, rule(&start), 0u8)];
+    // With each part, whether the part it is a half of agreed with its halves.
+    let mut stack = vec![(start, rule(&start), 0u8, false)];
     let (mut sum, mut spent) = (0.0, 1usize);
-    while let Some((piece, whole, depth)) = stack.pop() {
+    while let Some((piece, whole, depth, before)) = stack.pop() {
         if spent + 2 > budget {
             return None;
         }
         let (a, b) = crate::rational_piece::halves(&piece)?;
         let (left, right) = (rule(&a), rule(&b));
         spent += 2;
-        if (left + right - whole).abs() <= 1e-13 * scale + 1e-12 * (left.abs() + right.abs()) {
+        let agree = !crate::rational_piece::uneven(&piece)
+            && (left + right - whole).abs() <= 1e-13 * scale + 1e-12 * (left.abs() + right.abs());
+        if agree && before {
             sum += left + right;
         } else if depth >= 100 {
             return None;
         } else {
-            stack.push((a, left, depth + 1));
-            stack.push((b, right, depth + 1));
+            stack.push((a, left, depth + 1, agree));
+            stack.push((b, right, depth + 1, agree));
         }
     }
     sum.is_finite().then_some(sum)
@@ -2855,6 +2868,65 @@ pub(crate) mod tests {
             "{} {simpson}",
             s.length()
         );
+    }
+
+    /// The review's piece of degree 9, weights 2ⁱ: the curve (u⁸, u⁹ + a u⁷), whose area term is
+    /// ½∫(u⁸ (9u⁸ + 7a u⁶) − 8u⁷ (u⁹ + a u⁷)) du = ½(1/17 − a/15). For this `a` the 5-point rule over
+    /// the whole and over its halves agree to 7e-18, and both are 2.2e-7 off: at 1000 times the
+    /// size, 0.22 of 60 476.
+    #[test]
+    fn two_rules_that_share_an_error_do_not_settle_an_area() {
+        let a = 2.696_631_380_946_059_6;
+        for size in [1.0, 1000.0] {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            p[7] = Vec2::new(0.0, a / 36.0) * size;
+            p[8] = Vec2::new(1.0 / 9.0, 2.0 * a / 9.0) * size;
+            p[9] = Vec2::new(1.0, 1.0 + a) * size;
+            w.iter_mut()
+                .enumerate()
+                .for_each(|(i, w)| *w = det::powi(2.0, i as i32));
+            let got = Seg2::Rational { n: 9, p, w }.area_term();
+            let want = 0.5 * (1.0 / 17.0 - a / 15.0) * size * size;
+            assert!((got - want).abs() < 1e-12 * size * size, "{got} {want}");
+        }
+    }
+
+    /// Weights far apart hold the curve by the control points of the largest ones and take it from
+    /// one to the next in slivers of its parameter, so its area term is that of the polygon through
+    /// those points: ½ (0, 30) × (−20, 120) = 300 for the cubic, and ½ (−100, −60) × (10, 20) +
+    /// ½ (10, 20) × (−70, 70) = 350 for the piece of degree 8. The rules of a part and of its halves
+    /// miss such a sliver together: agreement alone gave 0 for the first and −700 for the second,
+    /// that one also where it was asked for twice in a row.
+    #[test]
+    fn rules_that_all_miss_a_sliver_do_not_settle_an_area() {
+        let piece = |of: &[(f64, f64, i32)]| {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for (i, &(x, y, e)) in of.iter().enumerate() {
+                (p[i], w[i]) = (Vec2::new(x, y), det::powi(10.0, e));
+            }
+            let n = (of.len() - 1) as u8;
+            Seg2::Rational { n, p, w }
+        };
+        let cubic = piece(&[
+            (0.0, 0.0, -11),
+            (0.0, 10.0, 8),
+            (0.0, 30.0, 11),
+            (-20.0, 120.0, -9),
+        ]);
+        let eighth = piece(&[
+            (0.0, 0.0, 0),
+            (-100.0, -60.0, 6),
+            (-20.0, -20.0, -11),
+            (-60.0, -50.0, -12),
+            (0.0, 70.0, -3),
+            (-50.0, -100.0, 0),
+            (-90.0, -60.0, -8),
+            (10.0, 20.0, 11),
+            (-70.0, 70.0, -12),
+        ]);
+        for (s, area) in [(cubic, 300.0), (eighth, 350.0)] {
+            assert!((s.area_term() - area).abs() < 0.01, "{}", s.area_term());
+        }
     }
 
     /// The review's second piece: controls (0, 10), (10, 0), (20, 0), (30, 30) with weights 1e-6,

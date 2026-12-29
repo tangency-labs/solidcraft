@@ -607,8 +607,13 @@ pub fn halves_along(s: &Seg2, along: Along) -> Option<((Seg2, Along), (Seg2, Alo
 /// parameter. Each half's weights lie nearer each other than the piece's, so halving again and
 /// again ends.
 pub fn uneven_halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
+    if uneven(s) { halves(s) } else { None }
+}
+
+/// Whether `s` is a rational piece whose largest weight is over 4 times its least.
+pub fn uneven(s: &Seg2) -> bool {
     let Seg2::Rational { n, ref w, .. } = *s else {
-        return None;
+        return false;
     };
     let (low, top) = w
         .iter()
@@ -616,7 +621,7 @@ pub fn uneven_halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
         .fold((f64::INFINITY, 0.0f64), |(low, top), k| {
             (low.min(*k), top.max(*k))
         });
-    if top > 4.0 * low { halves(s) } else { None }
+    top > 4.0 * low
 }
 
 /// Free-form piece `s` as pieces that end further than `gap` from where they start, in order: a
