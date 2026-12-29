@@ -873,7 +873,7 @@ fn frames_on(body: &Body, faces: &[usize], runs: &[Option<bool>], stations: &[St
             });
             // The face lies on the left of its boundary, seen from the surface's normal.
             let past = |n: Vec3| -> Result<Vec3> {
-                let out = run.and_then(|run| run.cross(n).normalized());
+                let out = run.and_then(|run| past_boundary(run, n));
                 let out = out.ok_or_else(|| KernelError::Invalid("the chain has no side beyond the support surface there".to_string()))?;
                 Ok(if matches!(leave, Leave::Past(false)) { -out } else { out })
             };
@@ -893,6 +893,13 @@ fn frames_on(body: &Body, faces: &[usize], runs: &[Option<bool>], stations: &[St
         return Err(refusal.unwrap_or_else(|| KernelError::Failed("bridge: a station's edge has no support face".into())));
     }
     Ok(out)
+}
+
+/// The unit direction out of a face past its boundary: the face lies on the left of the boundary's
+/// run, seen from its `normal`. None where the two are parallel. scx's `edge_inward` reads it at an
+/// edge's middle only, and refuses a seam.
+fn past_boundary(run: Vec3, normal: Vec3) -> Option<Vec3> {
+    run.cross(normal).normalized()
 }
 
 /// The frames of `body`'s face `face` at stations on its own boundary, each leaving the face
@@ -917,7 +924,7 @@ pub fn frames_across(body: &Body, face: usize, stations: &[(Vec3, Vec3)], length
             return Err(KernelError::Invalid("a boundary station must be finite".into()));
         }
         let away = |n: Vec3| -> Result<Vec3> {
-            tangent.cross(n * outward).normalized().ok_or_else(|| KernelError::Invalid("the boundary runs along the face's normal".to_string()))
+            past_boundary(*tangent, n * outward).ok_or_else(|| KernelError::Invalid("the boundary runs along the face's normal".to_string()))
         };
         let (frame, normal) = support.station(*p, &away, Some(*tangent * outward), &mut walk, shape)?;
         out.push((frame, normal * outward));
