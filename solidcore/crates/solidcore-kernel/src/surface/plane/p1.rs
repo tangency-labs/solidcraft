@@ -437,6 +437,35 @@ impl Plane {
         &self.position
     }
 
+    /// Whether the two infinite plane definitions are proved parallel and distinct.
+    /// Scalar triple products on the stored axes are evaluated as exact expansions:
+    /// both axes of the other plane must lie in this plane's direction space, and its
+    /// origin must not lie in this plane. Degenerate axes and unavailable arithmetic
+    /// prove nothing. No distance or angular tolerance participates.
+    #[must_use]
+    pub fn proved_disjoint(&self, other: &Self) -> bool {
+        use crate::geom::expansion::{cross, det3, is_zero, sub};
+
+        let (a, c) = (self.position(), other.position());
+        let attempt = || -> Option<bool> {
+            let (x, y) = (a.x_axis(), a.y_axis());
+            let finite_nonzero = |v: &[Vec<f64>; 3]| {
+                v.iter().flatten().all(|n| n.is_finite()) && v.iter().any(|n| !is_zero(n))
+            };
+            if !finite_nonzero(&cross(x, y)?)
+                || !finite_nonzero(&cross(c.x_axis(), c.y_axis())?)
+                || !is_zero(&det3(x, y, c.x_axis())?)
+                || !is_zero(&det3(x, y, c.y_axis())?)
+            {
+                return Some(false);
+            }
+            // Subtract the exact products, not the rounded difference of the origins.
+            let offset = sub(&det3(x, y, c.origin())?, &det3(x, y, a.origin())?);
+            Some(offset.iter().all(|n| n.is_finite()) && !is_zero(&offset))
+        };
+        attempt() == Some(true)
+    }
+
     /// The u and v scales (`GetUVScale`).
     #[must_use]
     pub const fn uv_scale(&self) -> Vec2 {
@@ -2652,6 +2681,28 @@ impl crate::geom::content::Content for Plane {
 mod tests {
     use super::*;
     use crate::error::SM_ERR_INVALID_INPUT;
+
+    /// A positive separation is a wall even below a model tolerance. A shift in
+    /// the plane is not, and two planes crossing at a small angle are not parallel.
+    /// Axis permutation, orientation reversal and operand order preserve the proof.
+    #[test]
+    fn disjoint_plane_proof_distinguishes_a_wall_from_a_crossing() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        for (x, y, n) in [
+            (Vec3::X, Vec3::Y, Vec3::Z),
+            (Vec3::Y, Vec3::Z, Vec3::X),
+            (Vec3::Z, -Vec3::X, -Vec3::Y),
+        ] {
+            let make = |origin, along| Plane::new(origin, x, along, Vec2::new(1.0, 1.0), &domain);
+            let a = make(Vec3::ZERO, y);
+            let wall = make(n * 1.8e-5, -y);
+            let same = make(x * 7.0, y);
+            let crossing = make(n * 1.8e-5, y + n * 1e-6);
+            assert!(a.proved_disjoint(&wall) && wall.proved_disjoint(&a));
+            assert!(!a.proved_disjoint(&same) && !same.proved_disjoint(&a));
+            assert!(!a.proved_disjoint(&crossing) && !crossing.proved_disjoint(&a));
+        }
+    }
 
     fn unit_plane() -> Plane {
         Plane::new(

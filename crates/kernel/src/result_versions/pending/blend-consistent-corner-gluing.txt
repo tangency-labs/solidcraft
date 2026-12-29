@@ -1,1 +1,1 @@
-blend: corner gluing preserves separate walls whose far ends stay distinct (#39970)
+blend: a refused Boolean, or one that squeezed a thin wall onto one edge, is made once more with the wall's corners kept apart; every other result stays the same (#39970)

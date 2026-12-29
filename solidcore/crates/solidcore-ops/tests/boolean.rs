@@ -13,7 +13,7 @@ use std::io::Read as _;
 use serde_json::Value;
 use solidcore::topology::vertex::corner;
 use solidcore_ops::boolean::{
-    boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
+    boolean, boolean_with, imprint, imprint_edges, union_all, union_all_with, union_copies,
 };
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{
@@ -76,7 +76,52 @@ fn two_overlapping_boxes() {
 /// web would remove another 1.8e-5 * 8 * 3.8743 = 0.0005578992 mm³, well above
 /// the volume bound. The wider neighbour's 1.2e-4 gap is beyond the cap at both ends.
 fn check_slots_with_separate_walls(extruded: bool, reflected: bool, swapped: bool, gap: f64) {
+    check_slot_walls(
+        extruded,
+        reflected,
+        swapped,
+        gap,
+        &SeparateSlots {
+            block: [24.0, 8.0, 12.0],
+            start: 4.0,
+            right_start: 7.25 + gap,
+            widths: [3.25, 2.75],
+            floors: [8.1257, 8.125],
+            tool_reach: [2.0, 18.0],
+            volume: 2118.0182,
+        },
+    );
+}
+
+struct SeparateSlots {
+    block: [f64; 3],
+    start: f64,
+    right_start: f64,
+    widths: [f64; 2],
+    floors: [f64; 2],
+    tool_reach: [f64; 2],
+    volume: f64,
+}
+
+fn check_slot_walls(
+    extruded: bool,
+    reflected: bool,
+    swapped: bool,
+    gap: f64,
+    dimensions: &SeparateSlots,
+) {
     all_fixes();
+    let &SeparateSlots {
+        block: size,
+        start,
+        right_start,
+        widths: [left_width, right_width],
+        floors: [left_floor, right_floor],
+        tool_reach: [margin, tool_height],
+        volume: expected,
+    } = dimensions;
+    let [_, width, height] = size;
+    let wall = start + left_width;
     let made = |[mut x, y, z]: [f64; 3], [dx, dy, dz]: [f64; 3]| {
         if reflected {
             x = -x - dx;
@@ -101,9 +146,15 @@ fn check_slots_with_separate_walls(extruded: bool, reflected: bool, swapped: boo
             make_box([x, y, z], [dx, dy, dz]).unwrap()
         }
     };
-    let block = made([0.0, 0.0, 0.0], [24.0, 8.0, 12.0]);
-    let q = made([4.0, -2.0, 8.1257], [3.25, 12.0, 18.0]);
-    let s = made([7.25 + gap, -2.0, 8.125], [2.75, 12.0, 18.0]);
+    let block = made([0.0, 0.0, 0.0], size);
+    let q = made(
+        [start, -margin, left_floor],
+        [left_width, width + 2.0 * margin, tool_height],
+    );
+    let s = made(
+        [right_start, -margin, right_floor],
+        [right_width, width + 2.0 * margin, tool_height],
+    );
     let (q, s) = if swapped { (s, q) } else { (q, s) };
     let tools = boolean(q, s, BooleanOp::Union).unwrap().unwrap();
     assert_eq!(tools.solid_count().unwrap(), 2);
@@ -120,10 +171,15 @@ fn check_slots_with_separate_walls(extruded: bool, reflected: bool, swapped: boo
     } else {
         (block, tools)
     };
-    let cut = boolean(block, tools, BooleanOp::Subtract).unwrap().unwrap();
+    // A pinched wall passes every test of the solid: it is what asks for the second reading.
+    let cut = boolean_with(block, tools, BooleanOp::Subtract, Contract::Proved)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    assert!(cut.is_manifold_solid().unwrap());
     assert_eq!(cut.counts().unwrap(), [14, 36, 24]);
     let got = cut.volume(1e-8).unwrap();
-    assert!((got - 2118.0182).abs() <= 1e-7, "volume {got:.12}");
+    assert!((got - expected).abs() <= 1e-7, "volume {got:.12}");
     let report = cut.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     let (record, _) = cut.to_record().unwrap();
@@ -141,11 +197,10 @@ fn check_slots_with_separate_walls(extruded: bool, reflected: bool, swapped: boo
     }
     // Both top corners and both floor corners at each end must remain distinct,
     // at their original positions. A correct volume alone misses the pinched web.
-    for x in [7.25, 7.25 + gap] {
-        let floor = if x == 7.25 { 8.1257 } else { 8.125 };
+    for (x, floor) in [(wall, left_floor), (right_start, right_floor)] {
         let x = if reflected { -x } else { x };
-        for y in [0.0, 8.0] {
-            for z in [floor, 12.0] {
+        for y in [0.0, width] {
+            for z in [floor, height] {
                 assert!(
                     record.vertices.iter().any(|v| {
                         (v.point[0] - x).abs() <= 1e-9
@@ -158,9 +213,11 @@ fn check_slots_with_separate_walls(extruded: bool, reflected: bool, swapped: boo
         }
     }
     let decoded = Body::from_record(&record, true).unwrap().0;
+    assert_eq!(decoded.solid_count().unwrap(), 1);
+    assert!(decoded.is_manifold_solid().unwrap());
     assert_eq!(decoded.counts().unwrap(), [14, 36, 24]);
     let got = decoded.volume(1e-8).unwrap();
-    assert!((got - 2118.0182).abs() <= 1e-7, "decoded volume {got:.12}");
+    assert!((got - expected).abs() <= 1e-7, "decoded volume {got:.12}");
     // A record's plane is only as wide as its face, and the surface check refuses a plane
     // narrower than the tolerance ("partially coincident boundaries"), whatever cut made it.
     if gap > 2e-5 {
@@ -192,6 +249,197 @@ fn slots_with_separate_walls_reflected_and_swapped() {
 #[test]
 fn slots_with_separate_walls_wider_neighbour_stays_separate() {
     check_slots_with_separate_walls(true, false, false, 1.2e-4);
+}
+
+/// The reported block is 20 × 10 × 10. The disjoint slots remove
+/// 3.3976 × 10 × (10 - 6.6029) = 115.4198696 and
+/// 3 × 10 × (10 - 6.6024) = 101.928 mm³, leaving
+/// 2000 - 115.4198696 - 101.928 = 1782.6521304 mm³.
+/// Their 0.00002 mm web connects to the block below both floors. Identifying its
+/// top corners alone pinches two distinct plane walls onto one edge. The first
+/// construction must then give way to the certified separate reading.
+/// The 0.00012 mm neighbour keeps exactly the same removed volumes and section.
+fn check_reported_slot_walls(reflected: bool, swapped: bool) {
+    for (gap, right_start) in [(2e-5, 8.39762), (1.2e-4, 8.39772)] {
+        check_slot_walls(
+            reflected,
+            reflected,
+            swapped,
+            gap,
+            &SeparateSlots {
+                block: [20.0, 10.0, 10.0],
+                start: 5.0,
+                right_start,
+                widths: [3.3976, 3.0],
+                floors: [6.6029, 6.6024],
+                tool_reach: [1.0, 20.0],
+                volume: 1782.6521304,
+            },
+        );
+    }
+}
+
+#[test]
+fn neighbouring_slot_floors_keep_the_reported_material() {
+    check_reported_slot_walls(false, false);
+}
+
+#[test]
+fn neighbouring_slot_floors_keep_the_reported_material_reflected_and_swapped() {
+    check_reported_slot_walls(true, true);
+}
+
+/// An oval bar from x = 2 to 30 in a 32 × 12 × 9 block, with a V groove across
+/// x = 12..18 whose bottom is z = 6.2. The ellipse has semiaxes a = 2.4, b = 1.9,
+/// turned 0.36 radians about the bar. Its vertical radius is
+/// r = sqrt((a sin(0.36))² + (b cos(0.36))²); its centre c puts its top 4e-6
+/// above the block. The two crossings at z = 9 are only
+/// 2ab/r * sqrt(1 - ((9-c)/r)²) apart. They belong to one connected intersection:
+/// below z = 6.2 a strip of the bar runs continuously under the entire groove.
+///
+/// Derivation: an affine disc's area below height z is
+/// A(z) = ab [pi/2 + asin(u) + u sqrt(1-u²)], u = (z-c)/r.
+/// An antiderivative is
+/// J(z) = ab r [pi u/2 + u asin(u) + sqrt(1-u²) - (1-u²)^(3/2)/3]. Outside the groove, 22 mm of bar keeps A(9).
+/// On each 3 mm slope, dz/dx has magnitude (9-6.2)/3, so the volume is
+/// 22 A(9) + 6/(9-6.2) [J(9)-J(6.2)] mm³. This is an elementary integral,
+/// independent of any Boolean output or numerical quadrature. In the neighbour the
+/// bar's top is 0.02 below the block: above the oval J is continued linearly.
+///
+/// Preservation control: the strip below the groove keeps the intersection connected.
+/// Both orders, a rigid turn and a reflection must keep one solid, before and after
+/// recording. The neighbour avoids the close crossings and must keep its analytically
+/// derived volume and connectivity too.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact test construction and independent integral
+fn an_oval_bar_crossing_a_groove_rim_twice_keeps_one_piece() {
+    all_fixes();
+    let (a, b) = (2.4_f64, 1.9_f64);
+    let (sin, cos) = det::sin_cos(0.36_f64);
+    let r = ((a * sin).powi(2) + (b * cos).powi(2)).sqrt();
+    for past_top in [4e-6, -0.02] {
+        let centre = 9.0 - r + past_top;
+        // The affine image of a unit disc has constant area factor ab. Below and above
+        // its vertical extent use the exact constant/linear extensions of A and J.
+        let area_and_integral = |z: f64| {
+            let u = (z - centre) / r;
+            if u <= -1.0 {
+                (0.0, 0.0)
+            } else if u >= 1.0 {
+                (a * b * PI, a * b * r * PI * u)
+            } else {
+                let root = (1.0 - u * u).sqrt();
+                let angle = det::asin(u);
+                (
+                    a * b * (PI / 2.0 + angle + u * root),
+                    a * b * r * (PI * u / 2.0 + u * angle + root - root.powi(3) / 3.0),
+                )
+            }
+        };
+        let (area, upper) = area_and_integral(9.0);
+        let (_, lower) = area_and_integral(6.2);
+        let expected = 22.0 * area + 6.0 / (9.0 - 6.2) * (upper - lower);
+        for pose in [None, Some(false), Some(true)] {
+            for swapped in [false, true] {
+                let block = make_box([0.0, 0.0, 0.0], [32.0, 12.0, 9.0]).unwrap();
+                let section = [
+                    [12.0, -1.0, 9.0],
+                    [15.0, -1.0, 6.2],
+                    [18.0, -1.0, 9.0],
+                    [18.0, -1.0, 12.0],
+                    [12.0, -1.0, 12.0],
+                ];
+                let [p, q, r, s, t] = section;
+                let profile = [(p, q), (q, r), (r, s), (s, t), (t, p)]
+                    .map(|(start, end)| Curve::Line { start, end });
+                let groove = extrude(
+                    &profile,
+                    [0.0, 1.0, 0.0],
+                    14.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                let grooved = boolean(block, groove, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                // Four exact rational quadrants of the ellipse, with Euclidean control
+                // points as Curve::Nurbs takes them, not a polygonal approximation.
+                let quadrants = [
+                    [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                    [[0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0]],
+                    [[-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0]],
+                    [[0.0, -1.0], [1.0, -1.0], [1.0, 0.0]],
+                ];
+                let oval = quadrants.map(|points| Curve::Nurbs {
+                    degree: 2,
+                    points: points
+                        .into_iter()
+                        .zip([1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0])
+                        .map(|([u, v], weight)| {
+                            [
+                                2.0,
+                                6.0 + a * u * cos - b * v * sin,
+                                centre + a * u * sin + b * v * cos,
+                                weight,
+                            ]
+                        })
+                        .collect(),
+                    knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                });
+                let bar = extrude(
+                    &oval,
+                    [1.0, 0.0, 0.0],
+                    28.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                if let Some(mirrored) = pose {
+                    let sign = if mirrored { -1.0 } else { 1.0 };
+                    // Orthogonal row-vector matrix, determinant ±1. Turn the whole part
+                    // out of its construction plane, then reflect its first local axis.
+                    let matrix = [
+                        [sign * 0.8, 0.0, sign * 0.6, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [-0.6, 0.0, 0.8, 0.0],
+                        [3.0, -4.0, 7.0, 1.0],
+                    ];
+                    grooved.transform(&matrix).unwrap();
+                    bar.transform(&matrix).unwrap();
+                }
+                let (first, second) = if swapped {
+                    (bar, grooved)
+                } else {
+                    (grooved, bar)
+                };
+                let answer = boolean(first, second, BooleanOp::Intersect)
+                    .unwrap()
+                    .unwrap();
+                let label = format!("past_top={past_top} pose={pose:?} swapped={swapped}");
+                assert_eq!(answer.solid_count().unwrap(), 1, "{label}");
+                let got = volume(&answer);
+                assert!(
+                    (got - expected).abs() < 1e-6,
+                    "{label}: {got} != {expected}"
+                );
+                let report = answer.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{label}: {}", report.text);
+                let (record, _) = answer.to_record().unwrap();
+                let decoded = Body::from_record(&record, true).unwrap().0;
+                assert_eq!(decoded.solid_count().unwrap(), 1, "decoded {label}");
+                let got = volume(&decoded);
+                assert!(
+                    (got - expected).abs() < 1e-6,
+                    "decoded {label}: {got} != {expected}"
+                );
+                let report = decoded.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "decoded {label}: {}", report.text);
+            }
+        }
+    }
 }
 
 /// A pocket cut into a block's top that stops a wall `w` short of the block's side, the two
