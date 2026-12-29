@@ -4704,6 +4704,29 @@ fn update_links_keeps_the_root_component_of_a_selected_step_body() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The linked design's joint changes type, so the value named here is gone: Update Links is refused
+/// while something reads the name, and takes the name away when nothing does.
+#[test]
+fn update_links_does_not_keep_the_name_of_a_joint_value_that_is_gone() {
+    let dir = scratch("flexible-value-name");
+    let hinge = save_hinge(&dir);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": hinge, "flexible": true}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Hinge", "name": "turn"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "twice", "expression": "2 * turn", "unit": "deg"}));
+    let mut source = open(&hinge);
+    run(&mut source, "joint.edit", json!({"joint": "Hinge", "type": "rigid"}));
+    run(&mut source, "file.save", json!({}));
+    let e = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("`turn`"), "{e}");
+    assert!(s.doc.joint_value_params().iter().any(|p| p.name == "turn"), "the design is as it was");
+    run(&mut s, "parameters.delete", json!({"name": "twice"}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!(!s.doc.has_joint_value_params() && !s.doc.is_joint_value_param("turn"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #42025: `component.update_links` names each uncarried joint (id, name, linked component, and
 /// exact reason) instead of collapsing them into one generic sentence.
 #[test]
@@ -4850,6 +4873,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
         constraint: None,
         dynamics: Vec::new(),
         center_faces: false,
+        value_params: Vec::new(),
     };
 
     let mut source_doc = Document {

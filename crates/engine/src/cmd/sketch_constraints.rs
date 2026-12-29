@@ -646,6 +646,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
                 if doc.param(dname).is_some()
                     || doc.text_param(dname).is_some()
                     || doc.is_driven_param(dname)
+                    || doc.is_joint_value_param(dname)
                     || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == dname))
                 {
                     return Err(bad(cmd, format!("name: there is already a parameter `{dname}`")));
@@ -674,6 +675,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
                     && (doc.param(dname).is_some()
                         || doc.text_param(dname).is_some()
                         || doc.is_driven_param(dname)
+                        || doc.is_joint_value_param(dname)
                         || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == dname)))
                 {
                     return Err(bad(cmd, format!("name: there is already a parameter `{dname}`")));

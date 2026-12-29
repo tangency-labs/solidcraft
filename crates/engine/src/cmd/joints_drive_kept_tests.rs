@@ -119,3 +119,43 @@ fn a_drive_after_a_move_not_captured_is_solved_again() {
     assert_eq!(s.doc.occurrences, twin.doc.occurrences);
     assert_eq!(s.pending_moves, twin.pending_moves);
 }
+
+/// A grounded Frame, a Carriage on a slider whose value is the parameter `travel`, and a Reader
+/// 4 x 4 mm as tall as `travel + 1 mm`.
+fn slider_with_reader() -> (Session, u64) {
+    let mut s = Session::default();
+    for (name, x) in [("Frame", 0), ("Carriage", 30)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Frame:1", "grounded": true}));
+    let made = run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Frame:1", "b": "Carriage:1", "limits": [[0, 50]]}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": made["joint"].clone(), "name": "travel"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "travel + 1 mm", "corner": [100, 0, 0], "body_name": "Reader"}));
+    (s, made["joint"].as_u64().expect("the joint"))
+}
+
+/// A drive a copy computed ahead leaves the readers of a named joint value as solving it on the
+/// session does.
+#[test]
+fn joint_value_drive_kept_from_a_copy_builds_the_reader_as_a_solve_does() {
+    let reader = |s: &Session| s.model.state().body("Reader").and_then(|b| b.volume()).unwrap_or(f64::NAN);
+    let (mut s, slide) = slider_with_reader();
+    let steps = [drive(slide, 12.0)];
+    let ahead = s.ahead();
+    let kept = ahead.kept();
+    let copied: Vec<Value> = ahead.replies(&steps).into_iter().map(|r| r.expect("driven on the copy")).collect();
+    s.model.keep(Some(kept));
+    let here: Vec<Value> = steps.iter().map(|(id, p)| run(&mut s, id, p.clone())).collect();
+    s.model.keep(None);
+    assert_eq!(here, copied);
+    let (mut twin, slide) = slider_with_reader();
+    let there: Vec<Value> = [drive(slide, 12.0)].iter().map(|(id, p)| run(&mut twin, id, p.clone())).collect();
+    assert_eq!(here, there);
+    assert!((reader(&s) - 16.0 * 13.0).abs() < 1e-6, "{}", reader(&s));
+    assert!((reader(&s) - reader(&twin)).abs() < 1e-9);
+    assert_eq!(s.doc.assembly.joints, twin.doc.assembly.joints);
+}

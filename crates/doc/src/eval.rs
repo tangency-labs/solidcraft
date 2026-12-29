@@ -7761,6 +7761,8 @@ fn evaluation_values_for_state(
 type DrivenTables = (BTreeMap<String, Value>, BTreeMap<String, String>);
 
 /// [`evaluation_values_for_state`]'s driven tables.
+/// `doc` is the design itself, never [`CaptureStepper::doc`]: before a captured position that one
+/// has the joints at the values they had then, and a named joint value is read as it is now.
 fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_meta: &[crate::DrivenParam]) -> DrivenTables {
     let solved = st.driven_params();
     let mut available = BTreeMap::new();
@@ -7794,6 +7796,8 @@ fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_m
             );
         }
     }
+    // A joint's value is the design's, the same for every feature.
+    available.extend(doc.joint_value_table());
     (available, unavailable)
 }
 
@@ -7832,11 +7836,13 @@ struct DrivenStep {
 
 impl DrivenStep {
     /// The step of feature `i` on the state `st` before it, from `last` when its tables and
-    /// `pass` are the same. `pass` is what the pass's validation, healing and rigor add to the
+    /// `pass` are the same. The values are read from `doc`, the contexts are `eval_doc`'s
+    /// ([`CaptureStepper::doc`]). `pass` is what the pass's validation, healing and rigor add to the
     /// contexts.
     fn at<'a>(
         last: &'a mut Option<Self>,
         doc: &Document,
+        eval_doc: &Document,
         i: usize,
         st: &ModelState,
         defs: &[expr::ParamDef],
@@ -7851,8 +7857,8 @@ impl DrivenStep {
             #[cfg(test)]
             cost_tests::count(|c| c.driven_step_evals += 1);
             let (vals, perr) = values_with_driven(doc, defs, &tables);
-            let ctx = context_digest(doc, &vals) ^ pass;
-            let shared_ctx = shared_context_digest(doc, &vals) ^ pass;
+            let ctx = context_digest(eval_doc, &vals) ^ pass;
+            let shared_ctx = shared_context_digest(eval_doc, &vals) ^ pass;
             DrivenStep { tables, pass, vals, perr, ctx, shared_ctx }
         })
     }
@@ -13790,6 +13796,14 @@ impl Model {
         self.results.iter().find(|r| r.id == id)
     }
 
+    /// Give the features `ids` the error `why`, as a feature that failed to build has one: for
+    /// the readers of a joint value that never settles (`Document::joint_values_moved_since`).
+    pub fn mark_failed(&mut self, ids: &[u64], why: &str) {
+        for r in self.results.iter_mut().filter(|r| ids.contains(&r.id)) {
+            r.error = Some(why.to_string());
+        }
+    }
+
     /// Where Combine `id`'s placement puts its tool, and how free the tool is left (#23542): solved
     /// again on the bodies as they are just before the Combine. `None` when `id` is not a Combine
     /// with a placement, or its target is not in the model.
@@ -13950,7 +13964,7 @@ impl Model {
                 s.flush_for_feature(f, &before);
             }
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
-            let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
+            let step_vals = has_driven.then(|| evaluation_values_for_state(doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
             prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions, &components);
             if let Some(r) = self.results.get_mut(i).filter(|r| r.id == f.id) {
@@ -14064,7 +14078,7 @@ impl Model {
                 s.flush_for_feature(f, &state);
             }
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
-            let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &state, &param_defs, &driven_meta).0);
+            let step_vals = has_driven.then(|| evaluation_values_for_state(doc, i, &state, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
             prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions, &components);
             let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state), &components));
@@ -14508,7 +14522,7 @@ impl Model {
                 let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
                 let step_eval = if has_driven {
                     let pass = validation_digest(validation) ^ heal_digest(heal) ^ certify;
-                    Some(DrivenStep::at(&mut driven_step, eval_doc, i, &state, &param_defs, &driven_meta, pass))
+                    Some(DrivenStep::at(&mut driven_step, doc, eval_doc, i, &state, &param_defs, &driven_meta, pass))
                 } else {
                     None
                 };
@@ -16450,7 +16464,7 @@ impl Model {
     /// solve: the solved copies the states keep of it take the new name as the design's sketch
     /// did ([`crate::params::rename_param_in_sketch`]), and their cache keys follow.
     pub fn rename_param(&mut self, previous: &Document, doc: &Document, old: &str, new: &str) -> bool {
-        if previous.has_driven_params() || doc.has_driven_params() {
+        if previous.has_driven_params() || doc.has_driven_params() || previous.has_joint_value_params() || doc.has_joint_value_params() {
             return false;
         }
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {
@@ -16661,7 +16675,7 @@ impl Model {
                 s.flush_for_feature(f, &before);
             }
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
-            let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
+            let step_vals = has_driven.then(|| evaluation_values_for_state(doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&*base_vals);
             prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
             r.refingerprint(prev, &mut self.import_layouts);
@@ -46407,6 +46421,7 @@ pub fn combine_tool_placement(
             constraint: Some(c.rule),
             center_faces: false,
             dynamics: Vec::new(),
+            value_params: Vec::new(),
         };
         rules.push(PlacementJoint { joint, a: fa, b: fb });
     }

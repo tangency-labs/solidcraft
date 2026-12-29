@@ -3509,6 +3509,47 @@ fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
     assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
 }
 
+/// A part that reads a joint's value cannot go into another design, where that name is something
+/// else. A joint that comes along keeps what it read as a number.
+#[test]
+fn a_part_that_reads_a_joint_value_is_not_pasted_into_another_design() {
+    let mut source = Session::default();
+    let rig = component(&mut source, "Rig");
+    for (name, x) in [("Base", 0), ("Slide", 30), ("Follow", 60)] {
+        run(&mut source, "component.activate", json!({"component": rig}));
+        component(&mut source, name);
+        run(&mut source, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[x,0,0],"body_name":format!("{name}Box")}));
+    }
+    run(&mut source, "component.activate", json!({"component": "root"}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
+    for (name, part, value) in [("Rail", "Slide", json!(3)), ("Second", "Follow", json!("x + 1 mm"))] {
+        run(&mut source, "joint.create", json!({"type":"slider","name":name,"a":at("Base"),"b":at(part),"flip":true,"values":[value]}));
+        if name == "Rail" {
+            run(&mut source, "parameters.name_joint_value", json!({"joint": "Rail", "name": "x"}));
+        }
+    }
+    let reader = component(&mut source, "Reader");
+    run(&mut source, "solid.box", json!({"length":4,"width":4,"height":"x + 2 mm","corner":[100,0,0]}));
+    let paste = |of: u64| {
+        let occ = source.doc.occurrence_of(of).unwrap().id;
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+            ..Session::default()
+        };
+        run(&mut target, "parameters.add", json!({"name": "x", "expression": "3 mm"}));
+        let r = target.execute("component.paste_from_design", &json!({}));
+        (target, r)
+    };
+    let (target, refused) = paste(reader);
+    let e = refused.unwrap_err().to_string();
+    assert!(e.contains("uses joint value `x`"), "{e}");
+    assert!(target.doc.features.is_empty(), "nothing came");
+    let (target, pasted) = paste(rig);
+    pasted.unwrap();
+    let second = target.doc.assembly.joints.iter().find(|j| j.name == "Second").unwrap();
+    assert!(second.exprs.is_empty() && (second.values[0] - 4.0).abs() < 1e-6, "{second:?}");
+}
+
 /// The counterbore diameters `inspect.holes` measures in `s`, to 1 µm, smallest first.
 fn counterbores(s: &mut Session) -> Vec<f64> {
     let r = run(s, "inspect.holes", json!({}));

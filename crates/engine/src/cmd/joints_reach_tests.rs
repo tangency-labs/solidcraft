@@ -1515,3 +1515,227 @@ fn a_scope_the_joints_given_leave_out_says_so() {
     assert_eq!(r["moved"], false, "{r}");
     assert_eq!(r["reason"], "none of the joints given is in the scope asked for", "{r}");
 }
+
+/// A grounded Base, a Carriage on a slider `Rail` whose value is the parameter `slide`, and a
+/// 4 x 4 box in its own part as tall as `slide`.
+fn rail_and_reader() -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    pin(&mut s, "slider", "Rail", "Base", "Carriage", Vec3::ZERO, Vec3::X);
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "slide"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "slide + 1 mm", "corner": [100, 0, 0], "body_name": "Reader"}));
+    s
+}
+
+fn joint_value_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+}
+
+#[test]
+fn joint_value_preview_frames_leave_evaluations_unchanged_and_the_release_evaluates_once() {
+    let mut s = rail_and_reader();
+    let st = s.model.state();
+    let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map_or(0, |j| j.id);
+    let (evaluations, volume) = (s.evaluations, joint_value_volume(&mut s));
+    let mut frame = (*s.doc).clone();
+    for wanted in [2.0, 5.0, 9.0] {
+        super::drive_preview(&mut frame, &st, rail, 0, wanted);
+        assert!((frame.param_values().0["slide"].v - wanted).abs() < 1e-6, "the frame's copy reads its value");
+    }
+    assert_eq!(s.evaluations, evaluations, "preview frames do not build the model");
+    assert!((joint_value_volume(&mut s) - volume).abs() < 1e-9);
+    let evaluations = s.evaluations;
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 9}));
+    assert_eq!(s.evaluations, evaluations + 1, "the release builds the readers once");
+    assert!((joint_value_volume(&mut s) - volume - 16.0 * 9.0).abs() < 1e-6);
+}
+
+/// A motion link's offset can be an expression, so it can read a named joint value: the linked
+/// joint, and what reads its own named value, follows in every frame of either kind of drag and on
+/// the release, and an offset that reads the value it sets is refused.
+#[test]
+fn joint_value_in_a_motion_link_offset_moves_the_linked_joint_in_each_frame() {
+    let mut s = rail_and_reader();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (name, x) in [("LeadPart", 200.0), ("TrailPart", 250.0)] {
+        part(&mut s, name, [x, -1.0, -1.0]);
+    }
+    pin(&mut s, "slider", "Lead", "Base", "LeadPart", Vec3::ZERO, Vec3::X);
+    pin(&mut s, "slider", "Trail", "Base", "TrailPart", Vec3::ZERO, Vec3::X);
+    run(&mut s, "joint.motion_link", json!({"a": "Lead", "b": "Trail", "ratio": 1, "offset": "slide"}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Trail", "name": "trail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "TrailReader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "trail + 5 mm", "corner": [100, 50, 0], "body_name": "TrailReader"}));
+    // What the joint is at, after its link: the design stores a linked joint's value as it was.
+    let value = |doc: &solidcraft_doc::Document, name: &str| {
+        let id = doc.assembly.joints.iter().find(|j| j.name == name).map_or(0, |j| j.id);
+        solidcraft_doc::joints::joint_values(&doc.assembly).get(&id).and_then(|q| q.first().copied()).unwrap_or(f64::NAN)
+    };
+    let st = s.model.state();
+    let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map_or(0, |j| j.id);
+    let mut frame = (*s.doc).clone();
+    for wanted in [2.0, 7.0] {
+        super::drive_preview(&mut frame, &st, rail, 0, wanted);
+        assert!((value(&frame, "Trail") - value(&frame, "Lead") - wanted).abs() < 1e-6, "at {wanted}: {}", value(&frame, "Trail"));
+        assert!((frame.param_values().0["trail"].v - value(&frame, "Trail")).abs() < 1e-6, "its named value goes with it");
+    }
+    // The part itself dragged: each frame is a reach.
+    let carriage = occ(&s, "Carriage");
+    let mut frame = (*s.doc).clone();
+    let mut carry = solidcraft_doc::joints::FrameCarry::default();
+    let start = solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&frame, carriage), Vec3::ZERO);
+    for d in [3.0, 6.0] {
+        let r = solidcraft_doc::joints::Reach {
+            occurrence: carriage,
+            point: Vec3::ZERO,
+            to: start + Vec3::X * d,
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: Default::default(),
+        };
+        super::reach_preview(&mut frame, &st, &r, &mut carry).unwrap();
+        let rail = value(&frame, "Rail");
+        assert!((rail.abs() - d).abs() < 1e-3, "the part follows the pointer: {rail}");
+        assert!((value(&frame, "Trail") - value(&frame, "Lead") - rail).abs() < 1e-6, "at {rail}: {}", value(&frame, "Trail"));
+        assert!((frame.param_values().0["trail"].v - value(&frame, "Trail")).abs() < 1e-6, "its named value goes with it");
+    }
+    let volume = joint_value_volume(&mut s);
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 9}));
+    assert!((joint_value_volume(&mut s) - volume - 2.0 * 16.0 * 9.0).abs() < 1e-6, "both readers are built for the release");
+    assert!((value(&s.doc, "Trail") - value(&s.doc, "Lead") - 9.0).abs() < 1e-6, "{}", value(&s.doc, "Trail"));
+
+    let before = s.doc.to_json();
+    let e = s.execute("joint.motion_link", &json!({"a": "Lead", "b": "Rail", "ratio": 1, "offset": "slide + 1 mm"})).unwrap_err().to_string();
+    assert!(e.contains("circular") && e.contains("slide"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "the design is as it was");
+}
+
+#[test]
+fn joint_value_frames_on_the_design_do_not_rebuild_readers_and_the_ui_release_does() {
+    let mut s = rail_and_reader();
+    // Placed and built once for where the drag starts.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 1}));
+    let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map_or(0, |j| j.id);
+    let reader = |s: &Session| s.model.state().body("Reader").and_then(|b| b.volume()).unwrap_or(f64::NAN);
+    let volume = reader(&s);
+    assert!((volume - 16.0 * 2.0).abs() < 1e-6, "{volume}");
+    // `continuous` alone is no hold: the reader follows each such frame.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3, "continuous": true, "quiet": true}));
+    assert!((reader(&s) - 16.0 * 4.0).abs() < 1e-6, "{}", reader(&s));
+    let volume = reader(&s);
+    // The frames of a drag: `frame`, and no other command between them.
+    for v in [4.0, 5.0, 8.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "frame": true, "quiet": true}));
+        let moved = solidcraft_doc::joints::joint_values(&s.doc.assembly).get(&rail).and_then(|q| q.first().copied()).unwrap_or(f64::NAN);
+        assert!((moved - v).abs() < 1e-9, "the joint itself moves: {moved}");
+        assert!((reader(&s) - volume).abs() < 1e-9, "the reader stays as it was while the drag runs");
+    }
+    // The release as the app sends it today: `continuous`, no `frame`. It builds the readers.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 8, "continuous": true, "quiet": true}));
+    assert!((reader(&s) - 16.0 * 9.0).abs() < 1e-6, "{}", reader(&s));
+    // A later drive follows as usual: the hold is over.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 2}));
+    assert!((reader(&s) - 16.0 * 3.0).abs() < 1e-6, "{}", reader(&s));
+}
+
+/// Copies a Pattern gains when a drag is let go look like their source, as after any command: its
+/// count reads the slider's value, which the drag's frames held.
+#[test]
+fn joint_value_copies_added_at_the_release_look_like_their_source() {
+    for by_command in [true, false] {
+        let mut s = rail_and_reader();
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 1}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Reader"], "color": "#ff8000"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Reader"], "dir1": [0, 1, 0], "count1": "round(slide / 1 mm) + 1", "spacing1": "10 mm", "body_name_template": "peg_{i}", "body_name_start": 2}),
+        );
+        let orange = s.doc.appearances.bodies.get("Reader").cloned().expect("the source is orange");
+        let pegs = |s: &Session| s.model.state().bodies.iter().filter(|b| b.name.starts_with("peg_")).map(|b| b.name.to_string()).collect::<Vec<_>>();
+        assert_eq!(pegs(&s).len(), 1, "{:?}", pegs(&s));
+        for v in [2.0, 3.0] {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "frame": true, "quiet": true}));
+            assert_eq!(pegs(&s).len(), 1, "a frame builds no copy");
+        }
+        if by_command {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3, "continuous": true, "quiet": true}));
+        } else {
+            s.hold_joint_values("", &Value::Null).unwrap();
+        }
+        assert_eq!(pegs(&s).len(), 3, "{:?}", pegs(&s));
+        for name in pegs(&s) {
+            assert_eq!(s.doc.appearances.bodies.get(&name), Some(&orange), "{name} looks like its source (release by a command: {by_command})");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(pegs(&s).len(), 1, "one undo step takes the drag back");
+    }
+}
+
+/// Six plates in a joined Pattern, 100 apart less the slider's value, copies 3 and 5 skipped and
+/// each plate moved up by its own height. A drag brings them 40 apart and adds a seventh: copy 4 is
+/// a piece of its own as before and copies 6 and 7 are one, each piece with its own move.
+#[test]
+fn joint_value_pattern_pieces_keep_their_names_at_the_release() {
+    for by_command in [true, false] {
+        let mut s = rail_and_reader();
+        let row = |skip: Value| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": "6 + round(slide / 60 mm)", "spacing1": "100 mm - slide", "join": true, "skip": skip, "name": "Row"});
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 40, "width": 40, "height": 5, "corner": [0, 500, 0], "operation": "new_body", "name": "PlateBox", "body_name": "Plate"}),
+        );
+        run(&mut s, "solid.pattern.rectangular", row(json!([2, 5])));
+        // Every body's ends along x and its height.
+        let places = |s: &mut Session| -> Vec<(String, i64, i64, i64)> {
+            let m = run(s, "inspect.measure", json!({}));
+            let at = |b: &Value, end: &str, axis: usize| b["bbox"][end][axis].as_f64().unwrap().round() as i64;
+            let mut all: Vec<_> = m["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| at(b, "min", 1) == 500)
+                .map(|b| (b["name"].as_str().unwrap().to_string(), at(b, "min", 0), at(b, "max", 0), at(b, "min", 2)))
+                .collect();
+            all.sort_by_key(|b| b.1);
+            all
+        };
+        for (name, x, ..) in places(&mut s).into_iter().skip(1) {
+            run(&mut s, "solid.move", json!({"bodies": [name], "translate": [0, 0, (x / 100 + 1) * 10], "name": format!("Lift {}", x / 100 + 1)}));
+        }
+        run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(json!([3, 5]))}));
+        let lifted = |s: &mut Session| places(s).into_iter().map(|b| (b.1, b.2, b.3)).filter(|b| b.2 != 0).collect::<Vec<_>>();
+        assert_eq!(lifted(&mut s), [(300, 340, 40), (500, 540, 60)], "apart");
+        // As in a design just opened: no piece has been worked out yet.
+        s.renote_patterns();
+        for v in [30.0, 60.0] {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "frame": true, "quiet": true}));
+        }
+        if by_command {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 60, "continuous": true, "quiet": true}));
+        } else {
+            s.hold_joint_values("", &Value::Null).unwrap();
+        }
+        assert_eq!(lifted(&mut s), [(120, 160, 40), (200, 280, 60)], "together (release by a command: {by_command})");
+    }
+}
+
+/// The check that refuses a conflicting parameter edit before the rebuild leaves out what reads a
+/// named joint value, straight or through a parameter: the joints are not solved yet, so the
+/// value it would read may be the old one.
+#[test]
+fn joint_value_readers_are_not_checked_before_the_joints_are_solved() {
+    let mut s = rail_and_reader();
+    run(&mut s, "parameters.add", json!({"name": "twice", "expression": "slide * 2"}));
+    run(&mut s, "parameters.add", json!({"name": "plain", "expression": "7 mm"}));
+    let affected = crate::driven_affected_params(&s.doc);
+    assert!(affected.contains("slide") && affected.contains("twice"), "{affected:?}");
+    assert!(!affected.contains("plain"), "{affected:?}");
+}

@@ -323,6 +323,7 @@ fn rigid(id: u64, (a, b): (u64, u64), relative: &Mat, joints: &[&Joint]) -> Join
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: true,
         offset: 0.0,
         angle: 0.0,

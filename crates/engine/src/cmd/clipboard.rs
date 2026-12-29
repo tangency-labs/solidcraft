@@ -766,6 +766,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                         let taken = doc.param(&cand).is_some()
                             || doc.text_param(&cand).is_some()
                             || doc.is_driven_param(&cand)
+                            || doc.is_joint_value_param(&cand)
                             || doc.features.iter().any(|x| x.param_names.iter().any(|y| y == &cand))
                             || taken_driven.contains(&cand);
                         if !taken {
@@ -1497,6 +1498,29 @@ mod tests {
         let text = &state.sketch(id).unwrap().sketch.links[0].source;
         assert!(matches!(text, solidcraft_sketch::LinkSource::Text { text, .. } if text == "ABC-X"));
         assert!(solidcraft_doc::Document::from_json(&target.doc.to_json()).is_ok());
+    }
+
+    /// A sketch dimension that reads a joint's value: the refusal says so, and does not call the
+    /// value a missing parameter.
+    #[test]
+    fn foreign_sketch_paste_names_the_joint_value_a_dimension_reads() {
+        let mut source = Session::default();
+        for (name, x) in [("Base", 0), ("Slide", 30)] {
+            run(&mut source, "component.activate", json!({"component":"root"}));
+            run(&mut source, "component.create", json!({"name":name}));
+            run(&mut source, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[x,0,0]}));
+        }
+        run(&mut source, "component.activate", json!({"component":"root"}));
+        let at = |o: &str| json!({"occurrence":o,"point":[0,0,0],"z":[1,0,0]});
+        run(&mut source, "joint.create", json!({"type":"slider","name":"Rail","a":at("Base"),"b":at("Slide"),"flip":true,"values":[3]}));
+        run(&mut source, "parameters.name_joint_value", json!({"joint":"Rail","name":"lift"}));
+        run(&mut source, "sketch.create", json!({"plane":"XY","offset":"lift","name":"Raised"}));
+        run(&mut source, "sketch.line", json!({"points":[[0,0],[10,0]]}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "timeline.copy", json!({"features":["Raised"]}));
+        let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+        let e = target.execute("timeline.paste", &json!({"from_design":true})).unwrap_err().to_string();
+        assert!(e.contains("`lift`, the value of a joint"), "{e}");
     }
 
     /// A plane offset typed as a formula (`=height`, #4681) in an inch design keeps its size when
