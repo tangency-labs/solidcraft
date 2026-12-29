@@ -188,6 +188,7 @@ pub use design_link::component_link_open_warning;
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
 pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;
+pub use drawing_dimension::followed_tolerance as drawing_followed_tolerance;
 pub use drawing_dimension::picked_extreme as drawing_picked_extreme;
 pub use drawing_dimension::picked_face_across as drawing_picked_face_across;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
@@ -296,7 +297,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
-pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
+pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
@@ -566,6 +567,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod undercuts;
 mod varying_size;
 mod vertex_chamfer;
 mod view_dxf;
@@ -1099,6 +1101,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
+    v.extend(undercuts::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(clash_review::COMMANDS.iter());
