@@ -15596,12 +15596,14 @@ fn tangent_chain_stops_at_an_edge_that_is_smooth_only_at_its_middle() {
         areas.push(m["bodies"][0]["area_mm2"].as_f64().unwrap());
     }
     assert!(rel(areas[1], areas[0]) < 1e-12, "{areas:?}");
-    // The wall alone is what a Shell opens as well: the same answer with the chain and without it.
-    let mut shelled = |chain: bool| {
+    // A Shell opens the picked wall alone as well, the chain on or off. Its other front wall can't
+    // be moved in then, and both say so; the chain opened the two and built.
+    let mut said = Vec::new();
+    for chain in [false, true] {
         let shell = json!({"body": "Body1", "faces": [[10, 0, 10]], "thickness": 1, "tangent_chain": chain});
-        s.execute("solid.shell", &shell).map(|_| ()).map_err(|e| e.to_string())
-    };
-    assert_eq!(shelled(true), shelled(false));
+        said.push(s.execute("solid.shell", &shell).unwrap_err().to_string());
+    }
+    assert!(said[0].contains("no longer meet at their corner") && said[0] == said[1], "{said:?}");
 }
 
 /// Tangent Chain still goes round a smooth edge: a 40 x 30 x 20 box with a 4 mm round on one long

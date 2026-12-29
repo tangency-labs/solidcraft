@@ -1785,14 +1785,19 @@ pub(super) fn eval(
             let (made, kept_apart, cross) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
-                let picks = if *chain { smooth_chain(mb, &faces)? } else { faces.clone() };
                 let mut picked: Vec<usize> = Vec::new();
-                for p in &picks {
+                for p in &faces {
                     let fi = crate::appearance::face_index_at(mb, *p)
                         .ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))?;
                     if !picked.contains(&fi) {
                         picked.push(fi);
                     }
+                }
+                if *chain {
+                    let mut from = picked.clone();
+                    from.sort_unstable();
+                    let joined = crate::eval::tangent_faces(mb, &from)?;
+                    picked.extend(joined.into_iter().filter(|f| !from.contains(f)));
                 }
                 let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
                 // Joined, two faces that share no corner can still move through each other: said,

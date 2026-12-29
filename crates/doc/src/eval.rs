@@ -41019,12 +41019,22 @@ fn trim_to_plane(tools: Vec<Traced>, face_plane: &Plane, plane: &Plane, start: f
     Ok(out)
 }
 
-/// A point on each face of a body, inside its trims, in face order ([`kernel::Body::point_inside_face`]).
+/// A point inside each face of `b` but those in `open`, in face order
+/// ([`kernel::Body::point_inside_face`]): the walls an outward shell moves. None for a mesh body,
+/// which has no walls to move.
 ///
 /// # Errors
-/// The kernel's, for a face it can place no point in: a wall is never left out unsaid.
-fn face_samples(b: &ModelBody) -> Result<Vec<Vec3>> {
-    (0..b.body.face_count()).map(|f| Ok(b.body.point_inside_face(f)?)).collect()
+/// The kernel's, for a wall it can place no point in: none is left where it is unsaid.
+fn wall_points(b: &ModelBody, open: &std::collections::HashSet<Option<usize>>) -> Result<Vec<Vec3>> {
+    let mut walls = Vec::new();
+    for f in (0..if b.body.is_mesh() { 0 } else { b.body.face_count() }).filter(|f| !open.contains(&Some(*f))) {
+        let p = b.body.point_inside_face(f)?;
+        // Where solids touch, a point on one's face may name the other's, which may be open.
+        if !open.contains(&crate::appearance::face_index_at(b, p)) {
+            walls.push(p);
+        }
+    }
+    Ok(walls)
 }
 
 /// The faces `picks` are on, in face order, each with the first pick on it.
@@ -41038,21 +41048,27 @@ fn picked_faces(b: &ModelBody, picks: &[Vec3]) -> BTreeMap<usize, Vec3> {
     picked
 }
 
-/// The picked faces and every face joined to them smoothly all along an edge
-/// ([`kernel::tangent_face_chain_of_faces`], exact). Each face appears once, the picked ones
-/// first, with a point on it: its pick, or one inside it. A mesh body's faces join no others.
+/// The faces `picked`, each once, then every face joined to one of them smoothly all along an edge,
+/// and so on ([`kernel::tangent_face_chain_of_faces`], exact). A mesh body's faces join no others.
+///
+/// # Errors
+/// The kernel's, where it can't walk the chain.
+pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize>> {
+    if picked.is_empty() || b.body.is_mesh() {
+        return Ok(picked.to_vec());
+    }
+    Ok(kernel::tangent_face_chain_of_faces(&b.body, picked, solidcraft_geom::TANGENT_CHAIN)?)
+}
+
+/// [`tangent_faces`] of the faces `picks` are on, each with a point on it: its pick, or one inside it.
 ///
 /// # Errors
 /// The kernel's, where it can't walk the chain or place a point in one of its faces.
 fn smooth_faces(b: &ModelBody, picks: &[Vec3]) -> Result<Vec<(usize, Vec3)>> {
     let picked = picked_faces(b, picks);
-    if picked.is_empty() || b.body.is_mesh() {
-        return Ok(picked.into_iter().collect());
-    }
     let faces: Vec<usize> = picked.keys().copied().collect();
-    let chain = kernel::tangent_face_chain_of_faces(&b.body, &faces, solidcraft_geom::TANGENT_CHAIN)?;
     let on = |f: usize| picked.get(&f).map_or_else(|| b.body.point_inside_face(f), |p| Ok(*p));
-    chain.into_iter().map(|f| Ok((f, on(f)?))).collect()
+    tangent_faces(b, &faces)?.into_iter().map(|f| Ok((f, on(f)?))).collect()
 }
 
 /// The faces a tangent chain from `picks` takes, each once with a point on it, to show them: the
@@ -41061,12 +41077,6 @@ fn smooth_faces(b: &ModelBody, picks: &[Vec3]) -> Result<Vec<(usize, Vec3)>> {
 /// saving the feature.
 pub fn tangent_face_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<(usize, Vec3)> {
     smooth_faces(b, picks).unwrap_or_else(|_| picked_faces(b, picks).into_iter().collect())
-}
-
-fn smooth_chain(b: &ModelBody, picks: &[Vec3]) -> Result<Vec<Vec3>> {
-    let mut out = picks.to_vec();
-    out.extend(smooth_faces(b, picks)?.into_iter().map(|(_, point)| point));
-    Ok(out)
 }
 
 /// Why `plane` finds no face when it is attached to a sheet face by the sheet's name for it (see
@@ -43209,7 +43219,6 @@ fn eval_feature_kind(
                         // 4096 picks); a pick on no face still matches a sample on none.
                         let open_faces: std::collections::HashSet<Option<usize>> =
                             open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
-                        let opened = |p: &Vec3| open_faces.contains(&crate::appearance::face_index_at(&mb, *p));
                         // Solids that touch have faces on each other, where a point names either (#41893).
                         let open_named: Vec<usize> = open_faces.iter().flatten().copied().collect();
                         let apart = crate::shell_outward::walls(&mb.body, &open_named)?;
@@ -43221,7 +43230,7 @@ fn eval_feature_kind(
                         let hollowed = |numbered: Option<&crate::shell_outward::Walls>| -> Result<_> {
                             let walls: Vec<Vec3> = match numbered {
                                 Some(_) => Vec::new(),
-                                None => face_samples(&mb)?.into_iter().filter(|p| !opened(p)).collect(),
+                                None => wall_points(&mb, &open_faces)?,
                             };
                             let grown = match numbered {
                                 Some(w) => w.moved(&mb.body, &w.free, out)?,
@@ -48388,8 +48397,10 @@ mod chain_tests {
         let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
         assert!(!body.mesh().triangles.is_empty() && bare.mesh().triangles.is_empty());
         for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
-            let samples = face_samples(body).unwrap();
+            let samples = wall_points(body, &Default::default()).unwrap();
             assert_eq!(samples.len(), 7, "{what}: a point on every face");
+            let open = [Some(joined[0]), Some(joined[1])].into();
+            assert_eq!(wall_points(body, &open).unwrap().len(), 5, "{what}: none on the opened ones");
             for (face, p) in samples.iter().enumerate() {
                 assert!(round.point_lies_on_face(face, *p, 1e-9).unwrap().is_some(), "{what}: {p:?} is off face {face}");
             }
@@ -48404,6 +48415,12 @@ mod chain_tests {
             assert_eq!(faces, joined, "{what}");
         }
         assert_eq!(tangent_face_chain(&bare, &[Vec3::new(500.0, 0.0, 0.0)]), [], "a pick on no face joins none");
+        // A mesh body's faces join no others, and it has no walls to move.
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]).unwrap();
+        let mesh = ModelBody::new("Scan".into(), mesh, 1);
+        assert_eq!(tangent_faces(&mesh, &[0]).unwrap(), [0]);
+        assert_eq!(wall_points(&mesh, &Default::default()).unwrap(), []);
     }
 
     /// A boss on a stepped plate: the boss's concave side edge at x 20 (z 20…40) runs on in a
