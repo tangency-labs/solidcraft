@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
-//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`.
+//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges`,
+//! `select.parallel_edges`, `select.grow` and `select.shrink`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -173,6 +173,20 @@ pub struct ParallelEdgesParams {
     /// The index of a straight edge of that body. Default: the selected edge.
     #[serde(default)]
     pub edge: Option<usize>,
+}
+
+/// Grow or shrink the selected faces and edges by their neighbours (`select.grow`,
+/// `select.shrink`). A face's neighbours share an edge with it, an edge's a corner. Growing adds
+/// the neighbours; shrinking takes out what has a neighbour that is not selected. Faces and edges
+/// stay in their own bodies, and other items stay selected. Refused with no face or edge of a
+/// solid or surface body selected. What it leaves is `select.set`'s own reply. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SelectionStepsParams {
+    /// How many times to do it, 1 to 100. Default: 1.
+    #[serde(default)]
+    pub steps: Option<u32>,
 }
 
 /// Select the sharp edges of solid bodies: every edge between two faces whose outward normals

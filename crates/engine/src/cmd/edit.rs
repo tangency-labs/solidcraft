@@ -28,7 +28,7 @@ use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
     EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams,
     SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult,
-    SharpEdgesParams, SharpEdgesResult, UnclassifiedEdge, read_item,
+    SelectionStepsParams, SharpEdgesParams, SharpEdgesResult, UnclassifiedEdge, read_item,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
@@ -376,6 +376,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PARALLEL_EDGES_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
         .params("body?: solid body name, edge?: edge index; both default to the selected edge → selects the body's straight edges parallel to that straight edge (exact lines)"),
+    CommandSpec::new("select.grow", "Grow Selection", crate::checked!("select.grow", select_grow))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&GROW_CONTRACT)
+        .output(output_schema_for::<SelectSetResult>)
+        .params("steps?: 1…100 (default 1) → adds, that many times, every face that shares an edge with a selected face, and every edge that shares a corner with a selected edge (exact topology); other items stay selected"),
+    CommandSpec::new("select.shrink", "Shrink Selection", crate::checked!("select.shrink", select_shrink))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&SHRINK_CONTRACT)
+        .output(output_schema_for::<SelectSetResult>)
+        .params("steps?: 1…100 (default 1) → takes out, that many times, every selected face that shares an edge with a face not selected, and every selected edge that shares a corner with an edge not selected (exact topology); other items stay selected"),
 ];
 
 const SELECT_SET_CONTRACT: TypedContract<SelectSetParams> = TypedContract::new();
@@ -388,6 +402,8 @@ const SAME_LOOK_CONTRACT: TypedContract<SameLookParams> = TypedContract::new();
 const SHARP_EDGES_CONTRACT: TypedContract<SharpEdgesParams> = TypedContract::new();
 const EDGE_LOOP_CONTRACT: TypedContract<EdgeLoopParams> = TypedContract::new();
 const PARALLEL_EDGES_CONTRACT: TypedContract<ParallelEdgesParams> = TypedContract::new();
+const GROW_CONTRACT: TypedContract<SelectionStepsParams> = TypedContract::new();
+const SHRINK_CONTRACT: TypedContract<SelectionStepsParams> = TypedContract::new();
 const COMPUTE_ALL_CONTRACT: TypedContract<TimelineComputeAllParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<TimelineDeleteParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<TimelineRenameParams> = TypedContract::new();
@@ -4570,6 +4586,123 @@ fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
     select_set(s, &json!({"items": items}))
+}
+
+/// The most steps one Grow or Shrink Selection takes.
+const MAX_SELECTION_STEPS: u32 = 100;
+
+fn select_grow(s: &mut Session, p: &Value) -> Result<Value> {
+    step_selection(s, p, "select.grow", true)
+}
+
+fn select_shrink(s: &mut Session, p: &Value) -> Result<Value> {
+    step_selection(s, p, "select.shrink", false)
+}
+
+/// Grow and Shrink Selection (#18106): the selected faces and edges of each body take in their
+/// neighbours, or lose the ones at their rim, `steps` times. Faces are neighbours over an edge
+/// and edges at a corner, both read from the body's exact topology. An item that stays keeps the
+/// point it was picked at, and items of other kinds are left alone.
+fn step_selection(s: &mut Session, p: &Value, cmd: &str, grow: bool) -> Result<Value> {
+    let request: SelectionStepsParams = crate::schema::read(cmd, p)?;
+    let steps = request.steps.unwrap_or(1);
+    if !(1..=MAX_SELECTION_STEPS).contains(&steps) {
+        return Err(bad(cmd, format!("`steps` must be 1…{MAX_SELECTION_STEPS}")));
+    }
+    let state = s.world_state()?;
+    let mut picked: BTreeMap<(&str, bool), Vec<usize>> = BTreeMap::new();
+    for sel in &s.selection {
+        match sel {
+            Sel::Face { body, index, .. } => picked.entry((body.as_str(), true)).or_default().push(*index),
+            Sel::Edge { body, index, .. } => picked.entry((body.as_str(), false)).or_default().push(*index),
+            _ => {}
+        }
+    }
+    // What each body's faces, or edges, are after the steps, and the ones that came in.
+    let mut after: BTreeMap<(String, bool), Vec<bool>> = BTreeMap::new();
+    let mut new: Vec<Value> = Vec::new();
+    for ((name, face), indices) in picked {
+        let Some(body) = state.body(name) else { continue };
+        let topology = body.body.topology();
+        // A mesh body has no exact faces to step over.
+        if topology.face_count() == 0 {
+            continue;
+        }
+        let (count, neighbours) = if face {
+            (topology.face_count(), (0..topology.edge_count()).map(|e| topology.edge_faces(e)).collect::<Vec<_>>())
+        } else {
+            (topology.edge_count(), edges_at_corners(topology))
+        };
+        let mut on = vec![false; count];
+        for index in indices {
+            if let Some(one) = on.get_mut(index) {
+                *one = true;
+            }
+        }
+        let before = on.clone();
+        for _ in 0..steps {
+            let last = on.clone();
+            let is_on = |i: &usize| last.get(*i).copied().unwrap_or(false);
+            for group in neighbours.iter().filter(|g| g.iter().any(is_on) && !g.iter().all(is_on)) {
+                for index in group {
+                    if let Some(one) = on.get_mut(*index) {
+                        *one = grow;
+                    }
+                }
+            }
+            if on == last {
+                break;
+            }
+        }
+        let kind = if face { "face" } else { "edge" };
+        for (index, _) in on.iter().zip(&before).enumerate().filter(|(_, (now, was))| **now && !**was) {
+            if s.selection.len() + new.len() >= MAX_SELECTION {
+                return Err(bad(cmd, "too many items"));
+            }
+            new.push(json!({"type": kind, "body": name, "index": index}));
+        }
+        after.insert((name.to_string(), face), on);
+    }
+    if after.is_empty() {
+        return Err(bad(cmd, "select faces or edges of a solid or surface body"));
+    }
+    let stays = |body: &str, face: bool, index: usize| after.get(&(body.to_string(), face)).is_none_or(|on| on.get(index).copied().unwrap_or(false));
+    let mut selection: Vec<Sel> = s
+        .selection
+        .iter()
+        .filter(|sel| match sel {
+            Sel::Face { body, index, .. } => stays(body, true, *index),
+            Sel::Edge { body, index, .. } => stays(body, false, *index),
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    drop(state);
+    // An item with no point to stand for it (a degenerate face or edge) is left out.
+    selection.extend(new.into_iter().filter_map(|item| selection_item(s, item).ok()));
+    s.selection = selection;
+    s.selection_all_bodies = false;
+    s.refresh_display();
+    reply(cmd, SelectSetResult { selected: s.selection.len(), param_warnings: Vec::new() })
+}
+
+/// The edges that meet at each corner of a body. A seam, the line where a round face closes on
+/// itself, is no edge anyone sees and is left out.
+fn edges_at_corners(topology: solidcraft_kernel::topology::BodyTopology<'_>) -> Vec<Vec<usize>> {
+    let mut corners = vec![Vec::new(); topology.vertex_count()];
+    for edge in 0..topology.edge_count() {
+        if topology.edge_face_pair(edge).is_some_and(|[a, b]| a == b) {
+            continue;
+        }
+        for vertex in topology.edge_vertices(edge).into_iter().flatten() {
+            if let Some(corner) = corners.get_mut(vertex as usize)
+                && !corner.contains(&edge)
+            {
+                corner.push(edge);
+            }
+        }
+    }
+    corners
 }
 
 /// Invert Selection (#18107): each kind of item, faces, edges and bodies, is swapped for the items

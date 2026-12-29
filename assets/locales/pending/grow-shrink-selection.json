@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.select.grow": "Grow Selection",
+    "cmd.select.shrink": "Shrink Selection"
+  },
+  "ar": {
+    "cmd.select.grow": "توسيع التحديد",
+    "cmd.select.shrink": "تقليص التحديد"
+  },
+  "de": {
+    "cmd.select.grow": "Auswahl erweitern",
+    "cmd.select.shrink": "Auswahl verkleinern"
+  },
+  "he": {
+    "cmd.select.grow": "הרחבת הבחירה",
+    "cmd.select.shrink": "צמצום הבחירה"
+  },
+  "ja": {
+    "cmd.select.grow": "選択範囲を広げる",
+    "cmd.select.shrink": "選択範囲を狭める"
+  },
+  "ko": {
+    "cmd.select.grow": "선택 확장",
+    "cmd.select.shrink": "선택 축소"
+  },
+  "vi": {
+    "cmd.select.grow": "Mở rộng vùng chọn",
+    "cmd.select.shrink": "Thu hẹp vùng chọn"
+  },
+  "zh": {
+    "cmd.select.grow": "扩大选择",
+    "cmd.select.shrink": "缩小选择"
+  }
+}

@@ -644,12 +644,14 @@ select.clear                      the selection
 select.dimensions_on_click        a view setting, no geometry; crates/engine/src/schema/edit.rs::dimensions_on_click_echoes_the_request_without_editing_the_design
 select.edge_loop                  the selection; crates/engine/src/cmd/edit_tests.rs::select_edge_loop_takes_the_rim_of_a_pocket_from_one_edge
 select.filter                     the selection
+select.grow                       the selection; crates/engine/src/cmd/edit_tests.rs::a_selection_grows_to_its_neighbours_and_shrinks_from_its_rim
 select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
 select.same_look                  the selection
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
+select.shrink                     the selection; crates/engine/src/cmd/edit_tests.rs::a_selection_grows_to_its_neighbours_and_shrinks_from_its_rim
 selection.delete                  deletes what is selected through the commands that own each kind
 selection.get                     reads the selection, read only; crates/engine/src/cmd/edit_tests.rs
 settings.profile.apply            settings profiles: preferences saved, applied and shared

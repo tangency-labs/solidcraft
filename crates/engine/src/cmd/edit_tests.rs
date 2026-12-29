@@ -3315,6 +3315,63 @@ fn select_parallel_edges_takes_a_box_edges_four_parallels_and_refuses_a_curved_e
     assert_eq!(history, (s.undo.len(), s.redo.len()));
 }
 
+/// Grow and Shrink Selection (#18106) on a block: the top face takes in its four sides, then
+/// the bottom, and shrinking takes the rim off again. The
+/// picked face keeps its point, a body picked beside it stays, and nothing is an undo step.
+#[test]
+fn a_selection_grows_to_its_neighbours_and_shrinks_from_its_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":5,"body_name":"Block"}));
+    run(&mut s, "solid.box", json!({"corner":[50,0,0],"length":5,"width":5,"height":5,"body_name":"Other"}));
+    let history = (s.undo.len(), s.redo.len());
+    let faces = |s: &Session| s.selection.iter().filter(|x| matches!(x, Sel::Face { body, .. } if body == "Block")).count();
+    let top = json!({"type":"face","body":"Block","point":[3,4,5]});
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":"Other"}, top]}));
+    let picked = s.selection.clone();
+    // Four sides, then the bottom; past the whole block there is nothing more.
+    for (steps, expected) in [(1, 5), (1, 6), (1, 6)] {
+        run(&mut s, "select.grow", json!({"steps": steps}));
+        assert_eq!(faces(&s), expected);
+    }
+    // The whole block has no rim to take off.
+    assert_eq!(run(&mut s, "select.shrink", json!({}))["selected"], 7);
+    run(&mut s, "select.set", json!({"items": picked}));
+    assert_eq!(run(&mut s, "select.grow", Value::Null)["selected"], 6);
+    assert_eq!(run(&mut s, "select.shrink", Value::Null)["selected"], 2);
+    assert_eq!(s.selection, picked, "the top face is back where it was picked, beside the other body");
+    // Two steps at once, and shrinking a lone face leaves only the body.
+    assert_eq!(run(&mut s, "select.grow", json!({"steps": 2}))["selected"], 7);
+    run(&mut s, "select.set", json!({"items": picked}));
+    assert_eq!(run(&mut s, "select.shrink", json!({"steps": 100}))["selected"], 1);
+
+    // Edges are neighbours at a corner: a box edge has two at each end, then the last seven.
+    let edge = json!({"type":"edge","body":"Block","point":[10,0,0]});
+    run(&mut s, "select.set", json!({"items":[edge]}));
+    let one = s.selection.clone();
+    assert_eq!(run(&mut s, "select.grow", json!({}))["selected"], 5);
+    assert_eq!(run(&mut s, "select.shrink", json!({}))["selected"], 1);
+    assert_eq!(s.selection, one);
+    assert_eq!(run(&mut s, "select.grow", json!({"steps": 3}))["selected"], 12);
+
+    for params in [json!({"steps": 0}), json!({"steps": 101}), json!({"steps": 1.5}), json!({"steps": 1, "body": "Block"})] {
+        assert!(s.execute("select.grow", &params).is_err(), "{params}");
+        assert_eq!(s.selection.len(), 12);
+    }
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":"Other"}]}));
+    assert!(s.execute("select.grow", &json!({})).is_err() && s.execute("select.shrink", &json!({})).is_err());
+    assert_eq!(history, (s.undo.len(), s.redo.len()));
+}
+
+/// The rims of a round hole meet only where the hole's wall closes on itself, a line nobody sees:
+/// growing one rim takes in nothing.
+#[test]
+fn growing_the_rim_of_a_hole_does_not_take_its_seam() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"center":[0,0,0],"diameter":10,"height":5,"body_name":"Rod"}));
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Rod","point":[5,0,5]}]}));
+    assert_eq!(run(&mut s, "select.grow", json!({}))["selected"], 1);
+}
+
 /// A body changed by a few hundred features in a row whose names nothing asks for, then
 /// filleted: reordering or moving an earlier feature evaluates them all again, and the fillet
 /// finds its edge by the names of the body before it, which are worked out from the body before
