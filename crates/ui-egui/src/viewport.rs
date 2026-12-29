@@ -26939,6 +26939,71 @@ mod tests {
         assert_built_blocks(&app, &patched);
     }
 
+    /// A body with a style of its own keeps its edges however small it gets on the screen, so a
+    /// zoom that leaves out its neighbour's edges leaves its own: a wireframe body has nothing else.
+    #[test]
+    fn a_zoom_out_keeps_the_lines_of_a_thin_body_with_its_own_style() {
+        let mut app = thin_strokes(2);
+        app.run("body.visual_style", json!({"body": "Ink", "style": "wireframe"})).unwrap();
+        rested_at(&mut app, 7.5);
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        let lined = |app: &SolveApp| ["Ink", "Ink1"].map(|name| app.viewport.body_lines.lock().unwrap().contains_key(name));
+        assert_eq!(lined(&app), [true, true], "up close both draw their edges");
+        rested_at(&mut app, 75.0);
+        let after = scene_key(&app);
+        assert_ne!(after, key, "the mask changes the scene's key");
+        assert!(patch_edge_steps(&mut app, after), "patched, not built again");
+        assert_eq!((app.viewport.key, app.viewport.scenes_built), (after, 1));
+        assert_eq!(lined(&app), [true, false], "far off only the wireframe one does");
+        let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+        assert_built_blocks(&app, &patched);
+    }
+
+    /// A body's edges follow a camera move by the style it is drawn in, not the view's: a
+    /// wireframe body in a Shaded view gets its new edge step, and a shaded one in a view with
+    /// edges has none.
+    #[test]
+    fn a_camera_move_changes_the_edge_step_of_a_body_with_its_own_style() {
+        for (view, own) in [(1, "wireframe"), (0, "shaded")] {
+            let mut app = row_of_cylinders(3);
+            let name = app.session.world_state().unwrap().bodies[0].name.clone();
+            app.run("body.visual_style", json!({"body": name, "style": own})).unwrap();
+            app.ui.visual_style = view;
+            let after = every_edge_step_changed(&mut app);
+            app.viewport.patch_budget_ms = Some(f64::INFINITY);
+            assert!(patch_edge_steps(&mut app, after), "{own}: patched, not built again");
+            assert_eq!((app.viewport.key, app.viewport.scenes_built), (after, 1), "{own}");
+            let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+            assert_built_blocks(&app, &patched);
+        }
+    }
+
+    /// Thread markings go with a thin body's edges, so those of a body with a style of its own
+    /// stay in a build as they do when a zoom only patches the scene.
+    #[test]
+    fn a_zoom_out_keeps_the_thread_markings_of_a_body_with_its_own_style() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.cylinder", &json!({"radius": 3, "height": 20})).unwrap();
+        s.execute("solid.thread", &json!({"face": [3, 0, 10], "designation": "M6"})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_origin_shown(false);
+        app.run("body.visual_style", json!({"body": "Body1", "style": "shaded"})).unwrap();
+        app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)));
+        rested_at(&mut app, 500.0);
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        rested_at(&mut app, 100_000.0);
+        let after = scene_key(&app);
+        assert_ne!(after, key, "the mask changes the scene's key");
+        assert!(patch_edge_steps(&mut app, after), "patched, not built again");
+        let count =
+            |scene: GpuScene| scene.merged().lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().filter(|line| is_thread_stroke(line)).count();
+        let patched = count(app.viewport.last_scene.lock().unwrap().clone().unwrap());
+        assert!(patched > 20, "{patched}");
+        assert_eq!(patched, count(build_scene(&app)), "as many as a build makes");
+    }
+
     /// A zoom back before a zoom's blocks are all rebuilt brings the scene key back to the
     /// published one: the blocks left are still rebuilt, and those done go back to the mask.
     #[test]
