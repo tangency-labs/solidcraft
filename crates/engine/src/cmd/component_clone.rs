@@ -128,6 +128,97 @@ fn material_probes_match(a: &Body, b: &Body, points: &[Vec3], reach: f64) -> Res
     Ok(true)
 }
 
+/// Whether the copied body `copy` of `design` had to be measured to be shown the same as its
+/// `original` of `source`; an error when it is not the same.
+fn same_as_original(source: &Document, original: &solidcraft_doc::ModelBody, design: &Document, copy: &solidcraft_doc::ModelBody) -> Result<bool> {
+    let (from, to) = (source.model_body_offset(original), design.model_body_offset(copy));
+    // Measuring and meshing both bodies takes most of a large paste (#35940).
+    if copied_exactly(&original.body, from, &copy.body, to) {
+        return Ok(false);
+    }
+    let a = solidcraft_kernel::transform_matrix(&original.body, *from.unwrap_or(&solidcraft_doc::IDENTITY))?;
+    let b = solidcraft_kernel::transform_matrix(&copy.body, *to.unwrap_or(&solidcraft_doc::IDENTITY))?;
+    // The copy holds the very record the source has where it stands: every measure below would
+    // agree, and measuring takes most of a large paste. `copy`, not `b`: moving a body by
+    // nothing can still round its record.
+    let in_place = design.model_body_offset(copy).is_none_or(|m| *m == solidcraft_doc::IDENTITY);
+    if in_place && !a.is_mesh() && !copy.body.is_mesh() && a.same_content(&copy.body) {
+        return Ok(false);
+    }
+    let ma = solidcraft_kernel::measure(&a)?;
+    let mb = solidcraft_kernel::measure(&b)?;
+    let tolerance = 1e-5 * (1.0 + ma.bbox.diagonal()) + ma.bbox.scaled_corner_lengths(64. * f64::EPSILON);
+    let members = |b: &Body, m: &solidcraft_kernel::BodyMeasure| {
+        if b.is_mesh() { m.faces } else { m.faces.saturating_add(m.edges).saturating_add(m.vertices) }
+    };
+    proof_work(members(&a, &ma), members(&b, &mb))?;
+    let fractions = [0.2, 0.5, 0.8];
+    let mut points = Vec::with_capacity(27);
+    for x in fractions {
+        for y in fractions {
+            for z in fractions {
+                points.push(ma.bbox.point_at_fractions(Vec3::new(x, y, z)));
+            }
+        }
+    }
+    // The two queries receive the same representable points. Each boundary can move within
+    // its own modelling tolerance, so add those two allowances rounded up.
+    let reach = cad_geom::interval::round_up(a.tolerance() + b.tolerance());
+    // Meshes of the same current circular section can have different
+    // chord-volume biases after STEP. Only independently certified current
+    // sections may replace that volume comparison; shape mismatches still
+    // refuse even when their volumes happen to agree.
+    let volume_matches = match solidcraft_kernel::certified_prism_equivalent(&a, &b)? {
+        Some(same) => same,
+        None => (ma.volume - mb.volume).abs() <= 1e-5 * (1.0 + ma.volume.abs()),
+    };
+    if !volume_matches
+        || (ma.area - mb.area).abs() > 1e-5 * (1.0 + ma.area.abs())
+        || ma.centroid.dist(mb.centroid) > tolerance
+        || ma.bbox.min.dist(mb.bbox.min) > tolerance
+        || ma.bbox.max.dist(mb.bbox.max) > tolerance
+        || !material_probes_match(&a, &b, &points, reach)?
+    {
+        return Err(bad(CMD, format!("copy geometry differs for body {}", original.name)));
+    }
+    Ok(true)
+}
+
+/// Checks each copied body against its original, on several threads: the checks only read, and they
+/// take most of a large paste (#35940). How many are done goes to whoever watches the paste.
+fn check_copies(source: &Document, design: &Document, pairs: &[(&solidcraft_doc::ModelBody, &solidcraft_doc::ModelBody)]) -> Result<()> {
+    // The free memory only says how many threads may work at once. Windows takes some 10 ms to tell it,
+    // as long as the copy of a small part itself, so it is not asked for one body (#42177 review).
+    let memory = if pairs.len() > 1 { solidcraft_kernel::available_memory_bytes() } else { None };
+    let threads = super::clearance::clearance_worker_limit(pairs.len(), memory);
+    // Counted and told under one lock: a thread that told its count late would set the count back.
+    let checked = std::sync::Mutex::new(0);
+    let told = |more: usize| {
+        let mut done = checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done += more;
+        if let Some(watch) = solidcraft_kernel::watch::current() {
+            watch.progress("checking", *done, pairs.len());
+        }
+    };
+    told(0);
+    let results = solidcraft_kernel::map_on_threads(pairs, threads, |(original, copy)| {
+        if solidcraft_kernel::watch::cancelled() {
+            return Err(bad(CMD, "cancelled"));
+        }
+        let same = same_as_original(source, original, design, copy);
+        told(1);
+        same
+    });
+    for ((original, _), result) in pairs.iter().zip(results) {
+        let measured = result.unwrap_or_else(|| Err(bad(CMD, format!("the copy of body {} could not be checked", original.name))))?;
+        #[cfg(test)]
+        MEASURED.set(MEASURED.get() + usize::from(measured));
+        #[cfg(not(test))]
+        let _ = measured;
+    }
+    Ok(())
+}
+
 fn cloned_path(source: &Document, path: &[u64], root: u64, destination: &[u64], occurrences: &BTreeMap<u64, u64>) -> Result<Vec<u64>> {
     // The design's own root (Break Link copies a whole design) has no placement: a path in it
     // starts inside the copy.
@@ -745,8 +836,9 @@ fn copied_piece<'a>(
         return features.get(&maker).map(|id| (*id, solidcraft_doc::remap_topology(piece, features, bodies))).into_iter().collect();
     }
     let on_base = |base: &&FrozenBodyInfo| {
-        // A split and a join record a face of the body without the number of its piece. Only the
-        // piece that keeps the name has faces of that name, so any one of them tells it.
+        // A split, a join, and a cut beside the face it made (#43524), record a face of the body
+        // without the number of its piece. Only the piece that keeps the name has faces of that name,
+        // so any one of them tells it.
         let of_import = base.face_map.iter().filter(|(name, _)| strip_piece(name) == piece).find_map(|(_, now)| now.clone());
         // A cut records a face it made, which may be told from others by faces of the body.
         let remap = |piece: &str| solidcraft_doc::remap_topology_faces(piece, features, bodies, &base.face_map).ok();
@@ -1489,6 +1581,7 @@ fn build_to(
         }
     }
     let source_roots = source.occurrences.iter().filter(|o| o.component == component).map(|o| o.id).collect();
+    let left_out = scratch.doc_mut().ids_for_left_out_sources(&feats, !origin.other_design)?;
     // From a design with other units, lengths typed without a unit keep that design's unit.
     let other_units = (origin.other_design && source.units != scratch.doc.units).then(|| (source.units.clone(), source.param_values().0));
     let empty_frozen_faces = BTreeMap::new();
@@ -1572,6 +1665,8 @@ fn build_to(
         };
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
             .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
+        // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
+        f.copy_places = old.copy_places_with(&features, &left_out);
         if f.suppressed && solidcraft_doc::names_follow_copies(&f) {
             if let Some(pieces) = &mut f.inactive_pattern_pieces {
                 std::sync::Arc::make_mut(pieces).remap_bodies(&bodies);
@@ -2460,62 +2555,13 @@ fn build_to(
             return Err(bad(CMD, "copy would modify a source body; external destructive dependencies are not supported"));
         }
     }
+    let mut pairs = Vec::with_capacity(expected_count);
     for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b))) {
         let new = bodies.get(&body.name).ok_or_else(|| bad(CMD, format!("body {} has no clone identity", body.name)))?;
         let cloned = copied_bodies.get(new.as_str()).ok_or_else(|| bad(CMD, format!("copy did not reproduce body {}", body.name)))?;
-        let (from, to) = (source.model_body_offset(body), scratch.doc.model_body_offset(cloned));
-        // Measuring and meshing both bodies takes most of a large paste (#35940).
-        if copied_exactly(&body.body, from, &cloned.body, to) {
-            continue;
-        }
-        let a = solidcraft_kernel::transform_matrix(&body.body, *from.unwrap_or(&solidcraft_doc::IDENTITY))?;
-        let b = solidcraft_kernel::transform_matrix(&cloned.body, *to.unwrap_or(&solidcraft_doc::IDENTITY))?;
-        // The copy holds the very record the source has where it stands: every measure below would
-        // agree, and measuring takes most of a large paste. `cloned`, not `b`: moving a body by
-        // nothing can still round its record.
-        let in_place = scratch.doc.model_body_offset(cloned).is_none_or(|m| *m == solidcraft_doc::IDENTITY);
-        if in_place && !a.is_mesh() && !cloned.body.is_mesh() && a.same_content(&cloned.body) {
-            continue;
-        }
-        #[cfg(test)]
-        MEASURED.set(MEASURED.get() + 1);
-        let ma = solidcraft_kernel::measure(&a)?;
-        let mb = solidcraft_kernel::measure(&b)?;
-        let tolerance = 1e-5 * (1.0 + ma.bbox.diagonal()) + ma.bbox.scaled_corner_lengths(64. * f64::EPSILON);
-        let members = |b: &Body, m: &solidcraft_kernel::BodyMeasure| {
-            if b.is_mesh() { m.faces } else { m.faces.saturating_add(m.edges).saturating_add(m.vertices) }
-        };
-        proof_work(members(&a, &ma), members(&b, &mb))?;
-        let fractions = [0.2, 0.5, 0.8];
-        let mut points = Vec::with_capacity(27);
-        for x in fractions {
-            for y in fractions {
-                for z in fractions {
-                    points.push(ma.bbox.point_at_fractions(Vec3::new(x, y, z)));
-                }
-            }
-        }
-        // The two queries receive the same representable points. Each boundary can move within
-        // its own modelling tolerance, so add those two allowances rounded up.
-        let reach = cad_geom::interval::round_up(a.tolerance() + b.tolerance());
-        // Meshes of the same current circular section can have different
-        // chord-volume biases after STEP. Only independently certified current
-        // sections may replace that volume comparison; shape mismatches still
-        // refuse even when their volumes happen to agree.
-        let volume_matches = match solidcraft_kernel::certified_prism_equivalent(&a, &b)? {
-            Some(same) => same,
-            None => (ma.volume - mb.volume).abs() <= 1e-5 * (1.0 + ma.volume.abs()),
-        };
-        if !volume_matches
-            || (ma.area - mb.area).abs() > 1e-5 * (1.0 + ma.area.abs())
-            || ma.centroid.dist(mb.centroid) > tolerance
-            || ma.bbox.min.dist(mb.bbox.min) > tolerance
-            || ma.bbox.max.dist(mb.bbox.max) > tolerance
-            || !material_probes_match(&a, &b, &points, reach)?
-        {
-            return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
-        }
+        pairs.push((body, *cloned));
     }
+    check_copies(source, &scratch.doc, &pairs)?;
     // What marks the source placement's bodies (hidden, locked, see-through), marks its copy's
     // (#25107), and the parts and folders hidden inside it are hidden in the copy (#37526).
     if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {

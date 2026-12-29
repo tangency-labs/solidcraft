@@ -2999,6 +2999,8 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
     let infinite = b.infinite_region();
     let mut tests = 0usize;
     let mut proven = true;
+    // the body's search trees, one for all its shells
+    let mut rays = None;
     for r in bl::regions(b, None).map_err(sc("GetRegions"))? {
         if Some(r) == infinite {
             continue;
@@ -3038,7 +3040,8 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                 if tests > MAX_CONTAINMENT_TESTS {
                     return Err(bad("too many shells to order (SmShell::IsInnerShellOf)"));
                 }
-                if shell::is_inner_shell_of(k, b, s, Some(candidate)).map_err(sc("SmShell::IsInnerShellOf"))? != shell::SM_TRUE {
+                let rays = rays.get_or_insert_with(|| shell::NestingRays::new(b));
+                if shell::is_inner_shell_of_kept(k, b, s, Some(candidate), rays).map_err(sc("SmShell::IsInnerShellOf"))? != shell::SM_TRUE {
                     encloses = false;
                     break;
                 }

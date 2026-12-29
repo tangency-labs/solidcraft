@@ -773,7 +773,7 @@ fn collect_link_source_prereqs(
                 prereqs.insert(id);
             }
         }
-        LinkSource::ConstructionPlane { feature } => {
+        LinkSource::ConstructionPlane { feature } | LinkSource::FeatureBodies { feature } => {
             prereqs.insert(*feature);
         }
         LinkSource::WrappedOnFace { sketch, body, place, .. } => {
