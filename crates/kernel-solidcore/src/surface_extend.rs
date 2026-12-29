@@ -2598,7 +2598,7 @@ struct Trial<'a> {
     /// The faces of `body` that grew, with the edges they grew past.
     grown: &'a GrownPast,
     /// The target.
-    tool: &'a SplitTool,
+    tool: &'a SplitTool<'a>,
     /// The face of `body` each face of `long` is ([`face_origins`]).
     origin: Vec<usize>,
     /// The faces of `long` the target is cut into ([`grown_shells`]).

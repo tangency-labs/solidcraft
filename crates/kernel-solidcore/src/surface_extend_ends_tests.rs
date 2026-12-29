@@ -83,13 +83,14 @@ fn an_arc_side_that_curves_in_reaches_a_slanted_target_all_along_or_is_refused()
 }
 
 /// A step whose top bulges, the arc (20, 10)-(40, 10) of radius 50 / 3 about (30, −10 / 3), beside a wall
-/// that climbs from (20, 10) along (−0.96, 0.28) to (−4, 17). Moved out d it ends at (20 − 0.6 d, 10 + 0.8 d)
-/// and runs on straight, along (−0.8, −0.6), to the wall at (20 − 1.2 d, 10 + 0.35 d). Up to y = 18, over
-/// the wall's top: past 10 out the arc is over the line and cut off whole, and what is left of the side
-/// is the lower part of that straight piece, never on the line: refused. Up to y = 14 it is reached all
-/// along from 80 / 7 out: 44 by 14, and the sheet's corner over the line, 72 / 7 by 3 halved, which the
-/// plane or the face's surface also runs through and which stays (#43244), 616 + 15.4286. The same with an upright face 8 high sewn to the sheet's lower
-/// side, 352 more: the sewing keeps the straight piece known as part of the side.
+/// that climbs from (20, 10) along (−0.96, 0.28) to (−4, 17). Moved out d it ends at (20 − 0.6 d, 10 + 0.8
+/// d) and runs on straight, along (−0.8, −0.6), to the wall at (20 − 1.2 d, 10 + 0.35 d). Up to y = 18,
+/// over the wall's top: past 10 out the arc is over the line and cut off whole, and what is left of the
+/// side is the lower part of that straight piece, never on the line: refused. Up to y = 14 it is reached
+/// all along from 80 / 7 out: 44 by 14, and the sheet's corner over the line, 72 / 7 by 3 halved, which the
+/// plane or the face's surface also runs through and which stays (#43244), 616 + 15.4286. The same with an
+/// upright face 8 high sewn to the sheet's lower side, 352 more: the sewing keeps the straight piece known
+/// as part of the side.
 #[test]
 fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
     let s = sheet(vec![
@@ -318,11 +319,10 @@ fn a_side_that_ends_on_its_neighbour_is_refused_up_to_what_it_cannot_fully_reach
     }
 }
 
-/// The same up to the line y = 22 − (x − 20) / 2, from 22 at the wall to 12 at x = 40: 12 out the side
-/// is past it all along, and the sheet right of the wall is 20 (22 + 12) / 2 = 340 in area. A plane
-/// there, and a face's surface extended, run on through the sheet left of the wall, across its corner
-/// from (20, 22) to (14, 25), and leave it whole (#43244): 500 + 340. So does a body that turns up along
-/// the wall there. One
+/// The same up to the line y = 22 − (x − 20) / 2, from 22 at the wall to 12 at x = 40: 12 out the side is
+/// past it all along, and the sheet right of the wall is 20 (22 + 12) / 2 = 340 in area. A plane there, and
+/// a face's surface extended, run on through the sheet left of the wall, across its corner from (20, 22) to
+/// (14, 25), and leave it whole (#43244): 500 + 340. So does a body that turns up along the wall there. One
 /// that only starts at the wall leaves the extension joined to the sheet above it at any length past 12,
 /// and is refused.
 #[test]
@@ -373,9 +373,9 @@ fn a_side_whose_end_on_its_neighbour_is_on_the_target_is_cut_off() {
     assert_area_to_a_body(&extended(&s, &[STEP], ExtendLimit::UpToBody(&bent)).unwrap(), 700.0 + 1475.0 / 3.0);
 }
 
-/// A body over the lines (28, 30)-(28, 16)-(50, 16), 6 from the side's middle: the search's first length
-/// is 7.5, and the side then ends at y = 17.5, the middle of the wall beside it, which an edge that is
-/// that wall also holds. The body cuts it off right of x = 28 and leaves it from 20 to 28: refused, as no length
+/// A body over the lines (28, 30)-(28, 16)-(50, 16), 6 from the side's middle: the search's first length is
+/// 7.5, and the side then ends at y = 17.5, the middle of the wall beside it, which an edge that is that
+/// wall also holds. The body cuts it off right of x = 28 and leaves it from 20 to 28: refused, as no length
 /// brings it onto the body there.
 #[test]
 fn a_side_that_ends_at_the_middle_of_its_neighbour_is_not_the_neighbour() {
@@ -383,11 +383,12 @@ fn a_side_that_ends_at_the_middle_of_its_neighbour_is_not_the_neighbour() {
     assert_refused(extended(&straight_ell(0.0, 25.0), &[STEP], ExtendLimit::UpToBody(&bent)));
 }
 
-/// Stairs down from y = 40 to 25 at x = 20 and to 10 at x = 40, 60 long. Both steps' upper sides picked
-/// in one go end on the wall beside them, and need as long an extension each up to a line that falls 3
-/// in 4: 14 up to the one through (20, 39), short of the 15 at which the walls are gone. Under it the
-/// sheet right of x = 20 is 40 (39 + 9) / 2 = 960 in area. The plane there also crosses the top's
-/// corner, from (20, 39) to (18.6667, 40), and leaves the 800 left of x = 20 whole (#43244). Up to the line through (20, 44) both would have to move 19: refused.
+/// Stairs down from y = 40 to 25 at x = 20 and to 10 at x = 40, 60 long. Both steps' upper sides picked in
+/// one go end on the wall beside them, and need as long an extension each up to a line that falls 3 in 4:
+/// 14 up to the one through (20, 39), short of the 15 at which the walls are gone. Under it the sheet right
+/// of x = 20 is 40 (39 + 9) / 2 = 960 in area. The plane there also crosses the top's corner, from (20, 39)
+/// to (18.6667, 40), and leaves the 800 left of x = 20 whole (#43244). Up to the line through (20, 44) both
+/// would have to move 19: refused.
 #[test]
 fn two_sides_that_end_on_their_neighbours_are_cut_all_along_or_refused() {
     let s = outline(&[[0.0, 0.0], [60.0, 0.0], [60.0, 10.0], [40.0, 10.0], [40.0, 25.0], [20.0, 25.0], [20.0, 40.0], [0.0, 40.0]]);
