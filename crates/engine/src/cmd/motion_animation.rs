@@ -204,7 +204,7 @@ pub(super) fn export_with_budget(
         }
         Motion::None | Motion::Drive(..) => crate::view::home_camera(s),
     };
-    let cam = camera(s, home, p.get("camera"), cmd)?;
+    let mut cam = camera(s, home, p.get("camera"), cmd)?;
     let camera_keys = p
         .get("camera_keys")
         .map(|v| -> Result<Vec<ResolvedCameraKey>> {
@@ -240,6 +240,24 @@ pub(super) fn export_with_budget(
     // A destination outside an agent's folders is refused before anything is drawn.
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
+    if matches!(motion, Motion::Drive(..)) && s.camera.is_none() && p.get("camera").is_none() && camera_keys.is_none() {
+        // The largest excursion need not be at either end or the midpoint. Replay the
+        // export samples in order with a separate plan so model keys and contact history
+        // cannot change the first rendered frame. Fit once to avoid a moving camera.
+        let (_, mut preview) = prepare_motion(s, p, cmd, false)?;
+        let mut staging = frame_session(s);
+        staging.clear_pending_moves();
+        let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+        let mut stop = None;
+        let mut unmoved = Vec::new();
+        for k in 0..n {
+            advance_frame(&mut staging, &mut preview, k, n, &mut stop, &mut unmoved)?;
+            bounds = bounds.union(&crate::view::bounds(&staging)?);
+        }
+        if !bounds.is_empty() && !cam.fit_aspect(&solidcraft_render::view_bounds(&bounds), f64::from(width) / f64::from(height)) {
+            return Err(bad(cmd, "motion exceeds the camera framing range"));
+        }
+    }
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
     let cuts = s.section_cuts();
     let mut ctx = RenderCtx {
