@@ -38,6 +38,8 @@ const TOP: usize = 8;
 const HALVES: u32 = 7;
 /// A cell is small enough where its remainders are below this share of the wall's size.
 const FINE: f64 = 1e-11;
+/// A cell this many times finer than asked could be twice as wide.
+const WIDER: f64 = 1024.0;
 /// A cell's polynomials hold this share of its width past it.
 const PAST: f64 = 1e-6;
 
@@ -66,7 +68,11 @@ fn built(top: usize, f: impl Fn(usize, &Row) -> Ivl) -> Row {
 fn folded(a: &Row, b: &Row, from: usize, k: usize) -> Ivl {
     let mut sum = ZERO;
     for i in from..=k {
-        sum = sum + nth(a, i) * nth(b, k - i);
+        let (x, y) = (nth(a, i), nth(b, k - i));
+        // Low degrees have many powers that are exactly 0.
+        if x != ZERO && y != ZERO {
+            sum = sum + x * y;
+        }
     }
     sum
 }
@@ -272,6 +278,13 @@ impl Cell {
         } else {
             lo
         }
+    }
+
+    /// What its flat is known to, `size` from its rail.
+    pub(super) fn known(&self, size: f64) -> f64 {
+        let wide = |x: Ivl| x.hi - x.lo;
+        let [x, y] = self.pose.o.map(wide);
+        x + y + size * wide(self.pose.phi)
     }
 
     pub(super) fn ranges(&self) -> Ranges {
@@ -691,8 +704,8 @@ pub(super) fn unroll(
         let [lo, hi] = span.u;
         let mut todo = vec![([lo, hi], 0_u32)];
         while let Some((u, level)) = todo.pop() {
-            // At most twice as wide as the last one had to be.
-            if level + 1 < before {
+            // As wide as the last one, or twice where that was far finer than asked.
+            if level < before {
                 let m = 0.5 * (u[0] + u[1]);
                 todo.push(([m, u[1]], level + 1));
                 todo.push(([u[0], m], level + 1));
@@ -700,13 +713,14 @@ pub(super) fn unroll(
             }
             let made = cell(net, (i, *span), u, rail, about);
             let half = 0.5 * (u[1] - u[0]);
-            let fine = made.as_ref().is_some_and(|c| {
-                let long = c.rail.iter().chain(&c.flat).map(|f| f.left(half));
+            // Its largest remainder, as a share of what is asked.
+            let left = made.as_ref().map_or(f64::INFINITY, |c| {
+                let long = c.rail.iter().chain(&c.flat).map(|f| f.left(half) / size);
                 let turns = c.ruling.iter().chain([&c.turn, &c.sin, &c.cos]);
-                let far = long.fold(0.0, f64::max);
-                let turned = turns.map(|f| f.left(half)).fold(0.0, f64::max);
-                far <= FINE * size && turned <= FINE
+                let turns = turns.map(|f| f.left(half));
+                long.chain(turns).fold(0.0, f64::max) / FINE
             });
+            let (fine, room) = (left <= 1.0, left <= 1.0 / WIDER);
             let m = 0.5 * (u[0] + u[1]);
             if !fine && level < HALVES && u[0] < m && m < u[1] {
                 todo.push(([m, u[1]], level + 1));
@@ -714,7 +728,7 @@ pub(super) fn unroll(
                 continue;
             }
             let mut made = made?;
-            before = level;
+            before = if room { level.saturating_sub(1) } else { level };
             // From the pose at its start to that at its middle, and on to its end.
             let [a, b] = made.ends.map(iv);
             let to = |x: Ivl| Pose {

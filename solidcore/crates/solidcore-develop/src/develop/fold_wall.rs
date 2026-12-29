@@ -136,6 +136,8 @@ pub(super) struct Wall {
     round: Option<Pose>,
     /// The parameters of its first and last ruling.
     ends: [f64; 2],
+    /// At most what the flat's places on it are known to.
+    known: f64,
     anchor: Node,
 }
 
@@ -320,6 +322,7 @@ fn counts(surface: &Surface) -> Option<[[usize; 2]; 2]> {
 }
 
 /// The point of the wall found for the anchor, or for the side the flat is read from.
+#[derive(Clone, Copy)]
 pub(super) struct Foot {
     pub at: Vec3,
     pub normal: Vec3,
@@ -574,7 +577,7 @@ impl Wall {
         let at_apex = || fail(DevelopFailure::AtApex);
         let (span, uv, size) = read.nearest(near)?;
         let foot = Foot::of(&read.at(span, uv).ok_or_else(at_apex)?);
-        let side = read.foot(on)?;
+        let side = if on == near { foot } else { read.foot(on)? };
         let net = read.flat.nurbs();
         let made = rail::unroll(net, &read.spans, size, read.about);
         let (cells, turn) = made.ok_or_else(at_apex)?;
@@ -601,6 +604,7 @@ impl Wall {
         .back();
         let ends = cells.first().zip(cells.last());
         let ends = ends.map(|(a, b)| [a.mid + a.end(false), b.mid + b.end(true)]);
+        let known = cells.iter().map(|c| c.known(size)).fold(0.0, f64::max);
         let anchor = Node {
             cell: at,
             turns: 0.0,
@@ -615,6 +619,7 @@ impl Wall {
             about: near,
             ranges,
             kinks,
+            known,
             round: read.round.then_some(turn),
             ends: ends.ok_or_else(at_apex)?,
             cells,
@@ -775,7 +780,7 @@ impl Wall {
             bend = bend.max(beside.bend(both.s).ok_or_else(apex)?);
             let turned = 2.0 * h * kink * c1;
             let jump = mine + there;
-            let pad = here.off + end.off + 2.0 * snap;
+            let pad = here.off + end.off + 2.0 * snap + self.known;
             let time = (pad / both.across.mig()).min(h);
             let spilt = jump * time * time + 4.0 / 27.0 * h * jump * time + turned;
             let by_chord = 0.25 * h * h * mine.max(there) + turned;
@@ -941,7 +946,7 @@ impl Wall {
         let d = f0.dq.map(|d| d + turned);
         let own = self.cells.get(here.cell)?;
         let place = self.place(here)?;
-        let pad = here.off + 2.0 * SNAP * ask.target;
+        let pad = here.off + 2.0 * SNAP * ask.target + 2.0 * self.known;
         // The ranges of the own piece over `u` from the start, and of the one past its end `up` as far.
         let mine = |u: Ivl| {
             let (lo, hi) = (here.x + u.lo, here.x + u.hi);
