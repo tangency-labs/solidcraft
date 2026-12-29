@@ -18160,7 +18160,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Stretch { body, stretches } => {
+        FeatureKind::Stretch { body, stretches, fill_straight } => {
             let mut d = start("solid.stretch")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
@@ -18168,6 +18168,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             // A Stretch step reopens as a step: there is no sketch change to make of it.
             d.extra.insert("edit_sketch".into(), json!(false));
+            d.extra.insert("fill_straight".into(), json!(*fill_straight));
             let faces: Vec<_> = stretches.iter().filter_map(|s| s.from).collect();
             if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = body_face_sels(s, Some(body.0.as_str()), &faces);

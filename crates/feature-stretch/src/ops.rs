@@ -1,12 +1,14 @@
 //! Stretch's recipe: the body cut by the plan's planes, the band behind the cut doubled and
 //! scaled, the part ahead moved, and the pieces joined, all with the SolidCraft kernel
 //! (`half_space`, `transform_matrix`, `union_all`). Whether a band or slab is a prism is the
-//! kernel's `prism_band`.
+//! kernel's `prism_band`. With a straight fill, a lengthening the band cannot make fills the gap
+//! with the section at the cut drawn straight (`plane_section_regions`, `extrude`), and a shrink
+//! takes its slab out unchecked.
 
 use solidcraft_kernel::{Body, KernelError, Result};
 use solidcraft_math::{Plane, Vec3};
 
-use crate::plan::{CutPlane, Refusal, Stretch};
+use crate::plan::{CutPlane, Fill, Refusal, Stretch};
 
 /// Why a stretch did not build.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,12 +31,15 @@ fn empty() -> KernelError {
 
 /// `body` stretched by `distance` along `normal` at the plane through `at`: the part on the
 /// normal's side of the plane moves by the distance (a negative distance shrinks it), the rest
-/// stays where it is. `body` is unchanged.
+/// stays where it is. `body` is unchanged. With `straight`, a face that slopes or curves across
+/// the cut no longer refuses it: a lengthening the body's own band cannot make fills the gap with
+/// the section at the cut drawn straight along the direction, and a shrink takes its slice out
+/// as it is, so that face gets a straight piece (or, shrunk, a step) where it was cut.
 ///
 /// # Errors
 /// The kernel's, from the cuts, maps and unions, and when a cut leaves no part where the plan
 /// has one.
-pub fn stretch(body: &Body, at: [f64; 3], normal: [f64; 3], distance: f64) -> Result<std::result::Result<Body, Refused>> {
+pub fn stretch(body: &Body, at: [f64; 3], normal: [f64; 3], distance: f64, straight: bool) -> Result<std::result::Result<Body, Refused>> {
     let b = body.exact_bounds()?;
     let s = match Stretch::of_box(b.min.into(), b.max.into(), at, normal, distance) {
         Ok(s) => s,
@@ -43,7 +48,17 @@ pub fn stretch(body: &Body, at: [f64; 3], normal: [f64; 3], distance: f64) -> Re
     if s.is_nothing() {
         return Ok(Ok(body.clone()));
     }
-    if s.grows() { lengthen(body, &s) } else { shrink(body, &s) }
+    if s.grows() {
+        match lengthen(body, &s)? {
+            Err(_) if straight => match s.fill() {
+                Some(fill) => fill_straight(body, &s, &fill),
+                None => Ok(Ok(body.clone())),
+            },
+            made => Ok(made),
+        }
+    } else {
+        shrink(body, &s, straight)
+    }
 }
 
 /// The lengthening: the deepest band behind the cut that is a prism, doubled and scaled.
@@ -82,13 +97,30 @@ fn lengthen(body: &Body, s: &Stretch) -> Result<std::result::Result<Body, Refuse
     Ok(Ok(solidcraft_kernel::ops::union_all(&pieces)?))
 }
 
-/// The shrink: the slab in front of the cut taken out, the part ahead moved back.
-fn shrink(body: &Body, s: &Stretch) -> Result<std::result::Result<Body, Refused>> {
+/// The straight fill: the body cut at the plane, the part ahead moved, and the section at the
+/// cut drawn straight across the gap.
+fn fill_straight(body: &Body, s: &Stretch, fill: &Fill) -> Result<std::result::Result<Body, Refused>> {
+    let plane = plane(&fill.cut);
+    let section = solidcraft_kernel::plane_section_regions(body, &plane, s.eps().max(1e-6))?;
+    if section.is_empty() {
+        return Ok(Err(Refused::Stretch(Refusal::Misses)));
+    }
+    let filler = solidcraft_kernel::extrude(&plane, &section, 0.0, fill.length)?;
+    let behind = side(body, &fill.cut, false)?.ok_or_else(empty)?;
+    let ahead = side(body, &fill.cut, true)?.ok_or_else(empty)?;
+    let ahead = solidcraft_kernel::ops::transform_matrix(&ahead, fill.shift)?;
+    let pieces: Vec<&Body> = [&behind].into_iter().chain(filler.iter()).chain([&ahead]).collect();
+    Ok(Ok(solidcraft_kernel::ops::union_all(&pieces)?))
+}
+
+/// The shrink: the slab in front of the cut taken out, the part ahead moved back. With
+/// `straight`, the slab is not checked: a face sloping across it leaves a step.
+fn shrink(body: &Body, s: &Stretch, straight: bool) -> Result<std::result::Result<Body, Refused>> {
     let plan = match s.shrink() {
         Ok(plan) => plan,
         Err(why) => return Ok(Err(Refused::Stretch(why))),
     };
-    let checked = if s.is_thin_shrink() { Ok(()) } else { prism(body, s, &plan.cut, &plan.far)? };
+    let checked = if straight || s.is_thin_shrink() { Ok(()) } else { prism(body, s, &plan.cut, &plan.far)? };
     if let Err(why) = checked {
         let mut search = s.shrink_search();
         while let Some((_, far)) = search.next(s) {
@@ -124,9 +156,13 @@ fn slab(body: &Body, from: &CutPlane, to: &CutPlane) -> Result<Option<Body>> {
 
 /// The part of `body` on one side of `plane`: ahead of it (on its normal's side, the part that
 /// moves) or behind it (the part that stays). `None` when nothing is there.
-fn side(body: &Body, plane: &CutPlane, ahead: bool) -> Result<Option<Body>> {
-    let p = Plane { origin: Vec3::from(plane.origin), x: Vec3::from(plane.u), y: Vec3::from(plane.v) };
-    Ok(solidcraft_kernel::half_space(body, &p, ahead)?.0)
+fn side(body: &Body, cut: &CutPlane, ahead: bool) -> Result<Option<Body>> {
+    Ok(solidcraft_kernel::half_space(body, &plane(cut), ahead)?.0)
+}
+
+/// The kernel's plane of a cut plane: its normal `u × v` is the stretch direction.
+fn plane(cut: &CutPlane) -> Plane {
+    Plane { origin: Vec3::from(cut.origin), x: Vec3::from(cut.u), y: Vec3::from(cut.v) }
 }
 
 #[cfg(test)]

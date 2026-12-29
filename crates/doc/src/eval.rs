@@ -43802,7 +43802,7 @@ fn eval_feature_kind(
             *target = result;
             Ok(())
         }
-        FeatureKind::Stretch { body, stretches } => {
+        FeatureKind::Stretch { body, stretches, fill_straight } => {
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             if source.body.is_mesh() {
@@ -43817,7 +43817,7 @@ fn eval_feature_kind(
                 // from the side that stays put.
                 let n = one.direction.vector();
                 let cut = solidcraft_feature_stretch::stretch_cut(&stretched, n, one.from.as_ref().map(|face| face.0), at)?;
-                stretched = solidcraft_feature_stretch::stretch(&stretched, cut, n, distance)?;
+                stretched = solidcraft_feature_stretch::stretch(&stretched, cut, n, distance, *fill_straight)?;
                 cuts.push((cut, n, distance));
             }
             // The body's cosmetic threads go with it: those beyond a cut move with the part, and

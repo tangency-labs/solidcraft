@@ -25,9 +25,12 @@ pub use crate::plan::{Lies as StretchLies, SketchPlane as StretchSketchPlane};
 /// on `normal`'s side of the plane moves by `distance` (a negative distance shrinks it), the rest
 /// stays where it is. Refused, with why, when the body is not a prism along `normal` at the plane,
 /// the plane misses the body, or a shrink would take out more than lies in front of the plane.
-pub fn stretch(body: &Body, at: Vec3, normal: Vec3, distance: f64) -> Result<Body> {
+/// With `straight` (Fill straight), a face sloping or curving across the cut is cut through
+/// instead: a lengthening fills the gap with the section at the cut drawn straight, and a shrink
+/// takes its slice out as it is ([`ops::stretch`]).
+pub fn stretch(body: &Body, at: Vec3, normal: Vec3, distance: f64, straight: bool) -> Result<Body> {
     body.require_brep("Stretch")?;
-    match ops::stretch(body, at.into(), normal.into(), distance)? {
+    match ops::stretch(body, at.into(), normal.into(), distance, straight)? {
         Ok(made) => Ok(made),
         Err(refused) => Err(KernelError::Invalid(words(&refused))),
     }
@@ -92,7 +95,7 @@ fn refusal(why: &Refusal) -> String {
                 Crossing::CurvedFace => "a curved face (a cone, a ball, a rounded edge or a free-form face)",
             };
             format!(
-                "The cut plane crosses {kind} near ({}, {}, {}), which a stretch would change: move the plane clear of it.",
+                "The cut plane crosses {kind} near ({}, {}, {}), which a stretch would change: move the plane clear of it, or tick Fill straight to cut through it.",
                 place(at[0]),
                 place(at[1]),
                 place(at[2])

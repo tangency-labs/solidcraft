@@ -11,6 +11,7 @@
     "Y cut at": "Y cut at",
     "Z cut at": "Z cut at",
     "Edit sketch": "Edit sketch",
+    "Fill straight": "Fill straight",
     "ui.stretch_sketch_changed": "Stretch changed the sketch: {changes}",
     "ui.stretch_sketch_not_changed": "The sketch was not changed ({why}), so a Stretch step was added"
   },
@@ -26,6 +27,7 @@
     "Y cut at": "Y 切断位置",
     "Z cut at": "Z 切断位置",
     "Edit sketch": "スケッチを編集",
+    "Fill straight": "直線で埋める",
     "ui.stretch_sketch_changed": "ストレッチでスケッチを変更しました: {changes}",
     "ui.stretch_sketch_not_changed": "スケッチは変更されませんでした ({why})。代わりにストレッチのステップを追加しました"
   },
@@ -40,6 +42,7 @@
     "Y cut at": "Y-Schnitt bei",
     "Z cut at": "Z-Schnitt bei",
     "Edit sketch": "Skizze bearbeiten",
+    "Fill straight": "Gerade füllen",
     "ui.stretch_sketch_changed": "Strecken hat die Skizze geändert: {changes}",
     "ui.stretch_sketch_not_changed": "Die Skizze wurde nicht geändert ({why}), daher wurde ein Strecken-Schritt hinzugefügt"
   },
@@ -54,6 +57,7 @@
     "Y cut at": "Coupe Y à",
     "Z cut at": "Coupe Z à",
     "Edit sketch": "Modifier l'esquisse",
+    "Fill straight": "Remplir en ligne droite",
     "ui.stretch_sketch_changed": "Étirer a modifié l'esquisse : {changes}",
     "ui.stretch_sketch_not_changed": "L'esquisse n'a pas été modifiée ({why}) ; une étape Étirer a été ajoutée"
   },
@@ -68,6 +72,7 @@
     "Y cut at": "Corte Y a",
     "Z cut at": "Corte Z a",
     "Edit sketch": "Editar boceto",
+    "Fill straight": "Rellenar en línea recta",
     "ui.stretch_sketch_changed": "Estirar cambió el boceto: {changes}",
     "ui.stretch_sketch_not_changed": "El boceto no se cambió ({why}), así que se añadió un paso Estirar"
   },
@@ -83,6 +88,7 @@
     "Y cut at": "Y 切割位置",
     "Z cut at": "Z 切割位置",
     "Edit sketch": "编辑草图",
+    "Fill straight": "直线填充",
     "ui.stretch_sketch_changed": "伸长已修改草图: {changes}",
     "ui.stretch_sketch_not_changed": "草图未修改 ({why})，因此添加了一个伸长步骤"
   },
@@ -98,6 +104,7 @@
     "Y cut at": "موضع القطع على Y",
     "Z cut at": "موضع القطع على Z",
     "Edit sketch": "تحرير الرسم",
+    "Fill straight": "ملء مستقيم",
     "ui.stretch_sketch_changed": "غيّر التمديد الرسم: {changes}",
     "ui.stretch_sketch_not_changed": "لم يتغير الرسم ({why})، لذا أُضيفت خطوة تمديد"
   },
@@ -113,6 +120,7 @@
     "Y cut at": "חיתוך Y ב־",
     "Z cut at": "חיתוך Z ב־",
     "Edit sketch": "עריכת סקיצה",
+    "Fill straight": "מילוי ישר",
     "ui.stretch_sketch_changed": "המתיחה שינתה את הסקיצה: {changes}",
     "ui.stretch_sketch_not_changed": "הסקיצה לא שונתה ({why}), ולכן נוסף שלב מתיחה"
   },
@@ -128,6 +136,7 @@
     "Y cut at": "Vị trí cắt Y",
     "Z cut at": "Vị trí cắt Z",
     "Edit sketch": "Sửa phác thảo",
+    "Fill straight": "Lấp thẳng",
     "ui.stretch_sketch_changed": "Kéo giãn đã thay đổi phác thảo: {changes}",
     "ui.stretch_sketch_not_changed": "Phác thảo không thay đổi ({why}), nên đã thêm bước Kéo giãn"
   }

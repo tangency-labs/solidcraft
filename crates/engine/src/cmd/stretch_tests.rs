@@ -570,3 +570,42 @@ fn deleting_what_made_the_body_takes_the_stretch_with_it_or_refuses_without_a_cr
         }
     }
 }
+
+/// A triangle with legs of 40 along x and y, drawn 10 up: its long side slopes across x and y.
+fn triangle() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Triangle"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [0, 40], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Triangle", "distance": 10, "body_name": "Block"}));
+    s
+}
+
+#[test]
+fn fill_straight_stretches_a_triangle_across_its_sloped_side_and_saves_the_choice() {
+    let mut s = triangle();
+    let before = s.doc.to_json();
+    let err = s.execute("solid.stretch", &json!({"body": "Block", "direction": "-y", "at": 20, "distance": 10})).unwrap_err().to_string();
+    assert!(err.contains("a sloped face"), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+    // Cut 20 in from the top corner (y = 20), the far part moves 10 toward -y, and the section
+    // there (20 wide, 10 high) fills the gap: 0.5 × 40 × 40 × 10 + 20 × 10 × 10.
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "-y", "at": 20, "distance": 10, "fill_straight": true}));
+    let (min, max, volume) = size(&s);
+    assert!(min.dist([0.0, -10.0, 0.0]) < 1e-6 && max.dist([40.0, 40.0, 10.0]) < 1e-6, "{min:?} {max:?}");
+    assert!((volume - (8000.0 + 2000.0)).abs() < 1e-6, "{volume}");
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"fill_straight\": true") || saved.contains("\"fill_straight\":true"), "the choice is saved");
+    let reopened = Session::new(Document::from_json(&saved).unwrap());
+    assert!((size(&reopened).2 - 10000.0).abs() < 1e-6);
+}
+
+#[test]
+fn fill_straight_shrinks_across_a_sloped_side_leaving_a_step() {
+    let mut s = triangle();
+    // Along +y from the bottom, the slice from y = 10 to 20 holds ∫₁₀²⁰ (40 − y) dy × 10.
+    run(&mut s, "solid.stretch", json!({"body": "Block", "direction": "+y", "at": 10, "distance": -10, "fill_straight": true}));
+    let (_, max, volume) = size(&s);
+    assert!((max.y - 30.0).abs() < 1e-6, "{max:?}");
+    assert!((volume - (8000.0 - 2500.0)).abs() < 1e-6, "{volume}");
+}

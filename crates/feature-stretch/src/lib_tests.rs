@@ -36,7 +36,7 @@ fn a_block_stretched_along_x_grows_by_the_distance_and_its_hole_stays_round() {
     let b = block_with_hole(6.0, 10.0);
     let before = measure(&b).unwrap();
     // Cut at x = 30, clear of the hole (7…13): the right part moves 15 mm along +X.
-    let s = stretch(&b, Vec3::new(30.0, 0.0, 0.0), Vec3::X, 15.0).unwrap();
+    let s = stretch(&b, Vec3::new(30.0, 0.0, 0.0), Vec3::X, 15.0, false).unwrap();
     let m = measure(&s).unwrap();
     assert!((m.bbox.min.x - 0.0).abs() < 1e-6 && (m.bbox.max.x - 55.0).abs() < 1e-6, "{:?}", m.bbox);
     assert!((m.bbox.max.y - 20.0).abs() < 1e-6 && (m.bbox.max.z - 10.0).abs() < 1e-6, "{:?}", m.bbox);
@@ -54,7 +54,7 @@ fn a_block_stretched_along_x_grows_by_the_distance_and_its_hole_stays_round() {
 #[test]
 fn a_stretch_toward_minus_x_keeps_the_far_side_and_moves_the_near_one() {
     let b = block_with_hole(0.0, 0.0);
-    let s = stretch(&b, Vec3::new(10.0, 0.0, 0.0), -Vec3::X, 5.0).unwrap();
+    let s = stretch(&b, Vec3::new(10.0, 0.0, 0.0), -Vec3::X, 5.0, false).unwrap();
     let m = measure(&s).unwrap();
     assert!((m.bbox.min.x + 5.0).abs() < 1e-6 && (m.bbox.max.x - 40.0).abs() < 1e-6, "{:?}", m.bbox);
     assert!(rel(m.volume, 45.0 * 20.0 * 10.0) < 1e-9, "{}", m.volume);
@@ -64,12 +64,12 @@ fn a_stretch_toward_minus_x_keeps_the_far_side_and_moves_the_near_one() {
 fn a_cut_through_a_hole_across_the_direction_is_refused_and_names_it() {
     // Stretching along Z through the plate's middle: the hole runs along Z, so this is fine.
     let b = block_with_hole(6.0, 10.0);
-    let s = stretch(&b, Vec3::new(0.0, 0.0, 5.0), Vec3::Z, 4.0).unwrap();
+    let s = stretch(&b, Vec3::new(0.0, 0.0, 5.0), Vec3::Z, 4.0, false).unwrap();
     let m = measure(&s).unwrap();
     assert!((m.bbox.max.z - 14.0).abs() < 1e-6, "{:?}", m.bbox);
     assert!(round_walls(&s, Vec3::Z).iter().all(|d| (d - 6.0).abs() < 1e-6));
     // Along X at x = 10 the plane crosses the hole's round wall, which runs along Z, not X.
-    let err = stretch(&b, Vec3::new(10.0, 0.0, 0.0), Vec3::X, 5.0).unwrap_err().to_string();
+    let err = stretch(&b, Vec3::new(10.0, 0.0, 0.0), Vec3::X, 5.0, false).unwrap_err().to_string();
     assert!(err.contains("round face across the direction"), "{err}");
 }
 
@@ -77,15 +77,15 @@ fn a_cut_through_a_hole_across_the_direction_is_refused_and_names_it() {
 fn a_shrink_takes_a_slice_out_and_one_into_a_detail_says_how_far_it_can_go() {
     let b = block_with_hole(6.0, 10.0);
     // Clear of the hole: x 20…30 is plain block.
-    let s = stretch(&b, Vec3::new(20.0, 0.0, 0.0), Vec3::X, -10.0).unwrap();
+    let s = stretch(&b, Vec3::new(20.0, 0.0, 0.0), Vec3::X, -10.0, false).unwrap();
     let m = measure(&s).unwrap();
     assert!((m.bbox.max.x - 30.0).abs() < 1e-6, "{:?}", m.bbox);
     assert!(rel(m.volume, 30.0 * 20.0 * 10.0 - PI * 9.0 * 10.0) < 1e-6, "{}", m.volume);
     // From x = 30 toward -X the block is plain down to the hole (x 7…13): 17 mm, not 20.
-    let err = stretch(&b, Vec3::new(30.0, 0.0, 0.0), -Vec3::X, -20.0).unwrap_err().to_string();
+    let err = stretch(&b, Vec3::new(30.0, 0.0, 0.0), -Vec3::X, -20.0, false).unwrap_err().to_string();
     assert!(err.contains("The most it can shrink here is 16.9"), "{err}");
     // More than lies in front of the plane.
-    let err = stretch(&b, Vec3::new(30.0, 0.0, 0.0), Vec3::X, -10.0).unwrap_err().to_string();
+    let err = stretch(&b, Vec3::new(30.0, 0.0, 0.0), Vec3::X, -10.0, false).unwrap_err().to_string();
     assert!(err.contains("takes out everything in front of the cut plane"), "{err}");
 }
 
@@ -98,10 +98,10 @@ fn hostile_input_is_refused_not_a_crash() {
         (Vec3::new(f64::NAN, 0.0, 0.0), Vec3::X, 5.0),
         (Vec3::new(10.0, 0.0, 0.0), Vec3::X, f64::INFINITY),
     ] {
-        assert!(stretch(&b, at, n, d).is_err(), "{at:?} {n:?} {d}");
+        assert!(stretch(&b, at, n, d, false).is_err(), "{at:?} {n:?} {d}");
     }
     // Zero distance changes nothing.
-    let same = stretch(&b, Vec3::new(10.0, 0.0, 0.0), Vec3::X, 0.0).unwrap();
+    let same = stretch(&b, Vec3::new(10.0, 0.0, 0.0), Vec3::X, 0.0, false).unwrap();
     assert!(rel(measure(&same).unwrap().volume, 8000.0) < 1e-12);
 }
 
@@ -116,7 +116,7 @@ fn a_long_stretch_is_one_valid_solid_whatever_the_distance() {
     let enclosure = solidcraft_kernel::union_all(&[&wall, &floor]).unwrap();
     let before = measure(&enclosure).unwrap().volume;
     for distance in [80.0, 500.0] {
-        let s = stretch(&enclosure, Vec3::new(56.0, 0.0, 0.0), Vec3::X, distance).unwrap_or_else(|e| panic!("{distance}: {e}"));
+        let s = stretch(&enclosure, Vec3::new(56.0, 0.0, 0.0), Vec3::X, distance, false).unwrap_or_else(|e| panic!("{distance}: {e}"));
         let m = measure(&s).unwrap();
         assert!((m.bbox.max.x - (112.0 + distance)).abs() < 1e-6, "{distance}: {:?}", m.bbox);
         // The section at the cut: the floor (112 wide is along X; across it 60 x 3) and the two

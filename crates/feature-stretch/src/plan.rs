@@ -86,6 +86,19 @@ pub struct Lengthen {
     pub shift: Matrix,
 }
 
+/// A straight fill: the body cut at `cut`, the part ahead moved by `shift`, and the gap filled
+/// with the body's section at `cut` drawn straight along the direction for `length`, so a face
+/// that slopes or curves across the cut gets a straight piece in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fill {
+    /// The cut plane.
+    pub cut: CutPlane,
+    /// How far the section is drawn: the distance.
+    pub length: f64,
+    /// The map of the part ahead of the cut.
+    pub shift: Matrix,
+}
+
 /// A shrink's work: the slab from `cut` to `far` that is taken out, and the move of the part
 /// ahead of `far` back onto `cut`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -238,6 +251,12 @@ impl Stretch {
             scale: scale_along(self.n, base, total / length),
             shift: translation(self.n * self.distance),
         })
+    }
+
+    /// The straight fill of a lengthening (see [`Fill`]). `None` for a shrink.
+    #[must_use]
+    pub fn fill(&self) -> Option<Fill> {
+        self.grows().then(|| Fill { cut: self.cut(), length: self.distance, shift: translation(self.n * self.distance) })
     }
 
     /// A shrink's slab and move.

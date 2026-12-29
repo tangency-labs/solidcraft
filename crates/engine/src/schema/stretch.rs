@@ -43,6 +43,12 @@ pub struct StretchParams {
     /// they give the same part. Default: false.
     #[serde(default)]
     pub edit_sketch: Option<bool>,
+    /// Where a face slopes or curves across a cut, cut through it anyway instead of refusing: a
+    /// stretch fills the gap with the section at the cut drawn straight along the direction, and
+    /// a shrink takes its slice out as it is, so that face gets a straight piece, or a step.
+    /// Default: false.
+    #[serde(default)]
+    pub fill_straight: Option<bool>,
     /// The feature's name in the timeline.
     #[serde(default)]
     pub name: Option<String>,

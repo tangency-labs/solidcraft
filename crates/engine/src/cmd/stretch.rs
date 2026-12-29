@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.stretch", "Stret
     .icon("stretch")
     .contract(&STRETCH_CONTRACT)
     .output(output_schema_for::<StretchResult>)
-    .params("body?: solid name (default: the selected body); stretches?: [{direction, from?, at?, distance}] (one to three, each along a different axis, applied in order; instead of the one stretch given by the fields below); direction: +x|-x|+y|-y|+z|-z (the way the moving side goes, in the body's component; the opposite side stays put); from?: [x,y,z] (a point on a face the cut is measured from; default: the side that stays put); at?: length expr (the cut plane's distance along the direction from `from`, or from the side that stays put; default: half the body's size along the direction, or 0 past `from`); distance: length expr (positive stretches, negative shrinks by taking a slice out): the body is cut square to the direction and the part beyond moves, the gap filled with the body's own section, so holes, rounds and walls keep their size. Refused, naming the face, where the body is not the same shape all along the direction at the cut; a refused shrink says how far it can go. A Stretch feature in the body's component; edit_sketch?: bool (default false: when the body was made by an Extrude of a sketch, grow the sketch's dimensions that span each cut, or the Extrude's depth, instead of adding a Stretch step, if the part they rebuild is the stretched one; otherwise a Stretch step, the reply's sketch_not_edited saying why); name?")];
+    .params("body?: solid name (default: the selected body); stretches?: [{direction, from?, at?, distance}] (one to three, each along a different axis, applied in order; instead of the one stretch given by the fields below); direction: +x|-x|+y|-y|+z|-z (the way the moving side goes, in the body's component; the opposite side stays put); from?: [x,y,z] (a point on a face the cut is measured from; default: the side that stays put); at?: length expr (the cut plane's distance along the direction from `from`, or from the side that stays put; default: half the body's size along the direction, or 0 past `from`); distance: length expr (positive stretches, negative shrinks by taking a slice out): the body is cut square to the direction and the part beyond moves, the gap filled with the body's own section, so holes, rounds and walls keep their size. Refused, naming the face, where the body is not the same shape all along the direction at the cut; a refused shrink says how far it can go. A Stretch feature in the body's component; edit_sketch?: bool (default false: when the body was made by an Extrude of a sketch, grow the sketch's dimensions that span each cut, or the Extrude's depth, instead of adding a Stretch step, if the part they rebuild is the stretched one; otherwise a Stretch step, the reply's sketch_not_edited saying why); fill_straight?: bool (default false: where a face slopes or curves across a cut, cut through it anyway, filling a stretch's gap with the section at the cut drawn straight along the direction and taking a shrink's slice out as it is, so that face gets a straight piece, or a step, instead of the stretch being refused); name?")];
 
 /// The body to stretch: `body`, else the one selected body.
 fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
@@ -92,9 +92,10 @@ fn stretch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // With `edit_sketch`, the sketch and Extrude that made the body change instead, when they
     // can give the same part; otherwise, and without it, a Stretch step.
+    let fill_straight = bool_(p, "fill_straight").unwrap_or(false);
     let mut not_edited = None;
     if bool_(p, "edit_sketch").unwrap_or(false) {
-        match edit_sketch(s, &body, &stretches) {
+        match edit_sketch(s, &body, &stretches, fill_straight) {
             Ok(reply) => return Ok(reply),
             Err(why) => not_edited = Some(why),
         }
@@ -102,7 +103,7 @@ fn stretch(s: &mut Session, p: &Value) -> Result<Value> {
     // The stretch edits the component definition, independent of its occurrence placement.
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
-    let result = add_feature(s, p, FeatureKind::Stretch { body: body.into(), stretches });
+    let result = add_feature(s, p, FeatureKind::Stretch { body: body.into(), stretches, fill_straight });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     let mut reply = result?;
@@ -116,7 +117,7 @@ fn stretch(s: &mut Session, p: &Value) -> Result<Value> {
 /// Stretch by changing the sketch and Extrude that made `body` (`stretch_sketch`): the changes
 /// are kept only when the part they rebuild has the box and volume the stretch gives;
 /// otherwise the design goes back as it was and the answer says why.
-fn edit_sketch(s: &mut Session, body: &str, stretches: &[AxisStretch]) -> std::result::Result<Value, String> {
+fn edit_sketch(s: &mut Session, body: &str, stretches: &[AxisStretch], fill_straight: bool) -> std::result::Result<Value, String> {
     let state = s.model.state();
     let source = state.body(body).ok_or("the body is gone")?;
     // What the stretch makes, and where each cut is, as the Stretch step would work them out.
@@ -127,7 +128,7 @@ fn edit_sketch(s: &mut Session, body: &str, stretches: &[AxisStretch]) -> std::r
         let distance = s.doc.eval(&one.distance, Kind::Length).map_err(|e| e.to_string())?;
         let n = one.direction.vector();
         let cut = solidcraft_feature_stretch::stretch_cut(&expected, n, one.from.as_ref().map(|face| face.0), at).map_err(|e| e.to_string())?;
-        expected = solidcraft_feature_stretch::stretch(&expected, cut, n, distance).map_err(|e| e.to_string())?;
+        expected = solidcraft_feature_stretch::stretch(&expected, cut, n, distance, fill_straight).map_err(|e| e.to_string())?;
         planned.push(stretch_sketch::Planned { direction: one.direction, cut: cut.into(), distance });
     }
     let (edited, changes) = stretch_sketch::changes(s, &state, body, &planned)?;

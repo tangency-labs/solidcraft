@@ -5205,10 +5205,14 @@ pub enum FeatureKind {
         joints: Vec<CapturedJoint>,
     },
     /// Stretch (#20512): `body` stretched along up to three of its component's axes, one
-    /// [`AxisStretch`] each, in order (`solidcraft_feature_stretch::stretch`).
+    /// [`AxisStretch`] each, in order (`solidcraft_feature_stretch::stretch`). With
+    /// `fill_straight`, a face sloping or curving across a cut is cut through: a lengthening
+    /// fills the gap with the section at the cut drawn straight, a shrink takes its slice out.
     Stretch {
         body: BodyName,
         stretches: Vec<AxisStretch>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fill_straight: bool,
     },
 }
 

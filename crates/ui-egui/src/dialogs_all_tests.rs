@@ -1153,7 +1153,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     }
     let checks: &[&str] = match command {
         "solid.shell" => &["Tangent Chain"],
-        "solid.stretch" => &["Edit sketch"],
+        "solid.stretch" => &["Edit sketch", "Fill straight"],
         "solid.rib" | "solid.web" | "solid.align" | "sheet.flange" | "sheet.hem" | "sheet.fold" | "sheet.jog" | "joint.create" => &["Flip"],
         "inspect.section" => &["Hatch lines", "Show Planes"],
         "solid.move" => &["Create Copy"],

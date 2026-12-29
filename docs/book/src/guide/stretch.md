@@ -63,12 +63,27 @@ origin, or a fixed line. A Stretch step is added instead when the body was not m
 one-sided Extrude of a sketch (an imported part or a box), when no dimension spans the cut, or
 when a dimension is a formula.
 
+## Fill straight
+
+Some parts have no plain place to cut: every cut across a triangle or a tapered side crosses a
+sloped face. Tick **Fill straight** to stretch them anyway. Stretch cuts the body where you put the
+cut, moves the far side and fills the gap with the body's shape at the cut drawn straight along
+the axis. A sloped or curved face that the cut crosses gets a straight piece in the middle: a
+triangle's long side becomes slope, straight, slope.
+
+A shrink with Fill straight ticked takes the slice out as it is, even across a slope or a round.
+The two ends of a sloped face then no longer line up, and the face is left with a step.
+
+Where the body is plain at the cut, Fill straight makes the same part as without it. It is off
+by default.
+
 ## When Stretch refuses
 
 Stretch tells you why it refuses, and changes nothing:
 
 - **The cut crosses a detail.** A sloped face, a round, a step, or a hole that runs across the
-  axis lies at the cut. The message names the face. Move the cut to a plain part of the body.
+  axis lies at the cut. The message names the face. Move the cut to a plain part of the body,
+  or tick [Fill straight](#fill-straight).
 - **A shrink goes into a detail.** The slice a shrink takes out must be plain all the way
   through. The message says how far the body can shrink there.
 - **A shrink is too large.** It would take out everything in front of the cut.
