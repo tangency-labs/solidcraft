@@ -1,0 +1,1 @@
+split: Surface Trim and Split Face retain both crossings where a line cuts a spline near a shallow dip (#43334)

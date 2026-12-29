@@ -51,6 +51,10 @@
 //!   its optional vectors into `SolveIt` (`SolveRequest::opt_vectors`) instead of passing
 //!   `NULL` (`&[]`), keeping `SmGlobalSolver::m_cpOptVectors` (`base.opt_vectors`)
 //!   populated throughout the solve.
+//! - **Line/spline crossings.** Where multiple crossings are possible, Bernstein
+//!   sign variation isolates crossings before the contact search. Isolation is
+//!   bounded by 48 halvings and 4096 pieces per Bezier span; cancellation is checked
+//!   per span and crossing. Unresolved tangencies retain the contact search.
 
 //!
 //! The crate-private `global_property_analysis_into` retains solutions when a later
@@ -62,6 +66,7 @@ use crate::curve::curve::p2::{
 use crate::curve::curve::p3::{eval_n, local_curve_intersect, set_param, PointSolveOptions};
 use crate::curve::curve::p4::filter_solution;
 use crate::curve::curve::p5::{find_additional_cc_tangent_guess, make_curve_cache};
+use crate::curve::curve::CurveKind;
 use crate::curve::curve_cache::BezierSpan;
 use crate::curve::projected_curve::{OwnsCurve, ProjectedCurve};
 use crate::error::curve::CurveFailure;
@@ -86,6 +91,9 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{max2, min2, rad_to_deg, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::ProjectionType;
+use crate::nurbs::bezier::bernstein_roots;
+use crate::nurbs::math::{NOW, NOZ};
+use crate::nurbs::nurbs_crv::{create_bez_segments, crv_trim};
 
 const OP_CCI: &str = "curve::curve::p7::CciGlobalSolver::local_solve_branch";
 const OP_GPA: &str = "curve::curve::p7::Curve::global_property_analysis";
@@ -125,6 +133,98 @@ fn leaf_span<O: Copy + PartialEq>(tree: &Tree<O>, node: &TreeNode<O>) -> Result<
         ));
     }
     Ok(*tree.curve_span(node)?)
+}
+
+/// Isolated line/NURBS crossings in operand order, independent of Newton basins.
+/// For a homogeneous Bezier point `(X, w)`, `(X - w P) x D` vanishes on the
+/// line `P + s D`. Every crossing is a root of each nonzero component polynomial.
+/// Isolate the component with the largest coefficients, then check the full 3D
+/// distance. The ordinary contact search still handles near misses and tangencies
+/// that the bounded scalar isolator cannot separate.
+fn line_span_crossings(
+    k: &Kernel,
+    curves: [&Curve; 2],
+    intervals: [Extent1d; 2],
+    tol: f64,
+) -> Result<Vec<([f64; 2], f64)>> {
+    let (line, spline, line_ivl, spline_ivl, reversed) = match (curves[0].kind(), curves[1].kind())
+    {
+        (CurveKind::Line(line), CurveKind::BSpline(spline)) => {
+            (line, spline, intervals[0], intervals[1], false)
+        }
+        (CurveKind::BSpline(spline), CurveKind::Line(line)) => {
+            (line, spline, intervals[1], intervals[0], true)
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let start = line.evaluate_point(line_ivl.min());
+    let delta = line.evaluate_point(line_ivl.max()) - start;
+    let length_squared = delta.length_squared();
+    if !length_squared.is_finite() || length_squared <= 0.0 {
+        return Ok(Vec::new());
+    }
+    k.check_cancelled(OP_CCI)?;
+    let Some(trimmed) = ignored(crv_trim(
+        spline.nurb_ref()?,
+        spline_ivl.min(),
+        spline_ivl.max(),
+    ))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let Some(pieces) = ignored(create_bez_segments(&trimmed))? else {
+        return Ok(out);
+    };
+    for piece in pieces {
+        k.check_cancelled(OP_CCI)?;
+        let mut components = [Vec::new(), Vec::new(), Vec::new()];
+        for cp in piece.cpts() {
+            let weight = if cp.w == NOW { 1.0 } else { cp.w };
+            if !weight.is_finite() || weight <= 0.0 {
+                return Ok(out);
+            }
+            let point = Vec3::new(cp.x, cp.y, if cp.z == NOZ { 0.0 } else { cp.z });
+            let cross = (point - line.line_point() * weight).cross(line.line_vector());
+            for (coefficients, value) in components.iter_mut().zip([cross.x, cross.y, cross.z]) {
+                coefficients.push(value);
+            }
+        }
+        let magnitude = |c: &[f64]| c.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let Some(coefficients) = components
+            .iter()
+            .max_by(|a, b| magnitude(a).total_cmp(&magnitude(b)))
+        else {
+            continue;
+        };
+        if magnitude(coefficients) == 0.0 || !coefficients.iter().all(|x| x.is_finite()) {
+            continue;
+        }
+        let mut roots = Vec::new();
+        let mut work = 4096;
+        if !bernstein_roots(coefficients, 0.0, 1.0, 48, &mut work, &mut roots) {
+            continue;
+        }
+        let knots = piece.knots();
+        let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
+            continue;
+        };
+        for root in roots {
+            k.check_cancelled(OP_CCI)?;
+            let t = lo + (hi - lo) * root;
+            let point = spline.evaluate_point(t)?;
+            let s = line_ivl.evaluate(line_closest_point(start, delta, point));
+            if !line_ivl.contains_value(s, 0.0) {
+                continue;
+            }
+            let deviation = point.distance(line.evaluate_point(s));
+            if deviation < tol {
+                let parameters = if reversed { [t, s] } else { [s, t] };
+                out.push((parameters, deviation));
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
@@ -910,7 +1010,26 @@ impl<'t, O: SolutionObject + 't> CciGlobalSolver<'t, O> {
             return Ok(needs_more_subdivision);
         }
 
+        // A finite set of Newton starts cannot enumerate multiple crossings in a
+        // leaf. Supply the isolated polynomial crossings before searching for
+        // tolerance contacts, using the same boundary filter and deduplication.
         let mut added_solution = false;
+        if !only_one_intersection_possible {
+            for (parameters, deviation) in
+                line_span_crossings(k, [curve1, curve2], [ivl1, ivl2], tol)?
+            {
+                let mut solution = Self::new_solution(branch, handles);
+                set_param(&mut solution.start, 0, parameters[0])?;
+                set_param(&mut solution.start, 1, parameters[1])?;
+                solution.start.solution_value = deviation;
+                if filter_solution(
+                    k, curve1, &ivl1, curve2, &ivl2, conts1, conts2, adjacency, &solution,
+                )? {
+                    self.add_sorted_solution(&solution, SortKey::ByAllParameters, true)?;
+                    added_solution = true;
+                }
+            }
+        }
 
         // for every guess point
         let mut i = 0;
@@ -1528,6 +1647,85 @@ mod tests {
         assert!((s.start.parameters[1] - 0.5).abs() < 1e-8);
         assert_eq!(s.objects[0], Some(Obj(0)));
         assert_eq!(s.objects[1], Some(Obj(1)));
+    }
+
+    /// The issue's cubic is x=100-100t, y=100-20t²+100t³. Its minimum
+    /// is at t=2/15, y=100-16/135; all the reported cuts have two crossings.
+    /// At d=144/1715 the crossings are exactly 3/35 and 6/35. The .10
+    /// and .11 cuts are neighbours that already found both crossings.
+    #[test]
+    fn a_line_finds_both_crossings_of_a_shallow_spline_dip() {
+        use crate::curve::curve::p8::CurveIntersectOptions;
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+
+        let k = Kernel::default();
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        for mirror in [1.0, -1.0] {
+            let points = [
+                Vec3::new(mirror * 100.0, 100.0, 0.0),
+                Vec3::new(mirror * (200.0 / 3.0), 100.0, 0.0),
+                Vec3::new(mirror * (100.0 / 3.0), 280.0 / 3.0, 0.0),
+                Vec3::new(0.0, 180.0, 0.0),
+            ];
+            let spline = Curve::from(
+                BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 3,
+                    control_points: &points,
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[4, 4],
+                    knots: &[0.0, 1.0],
+                    knot_type: KnotType::PiecewiseBezierKnots,
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap_or_else(|e| panic!("mirror {mirror}: {e:?}")),
+            );
+            for depth in [0.05, 0.09, 0.10, 0.11, 144.0 / 1715.0] {
+                let h = 100.0 - depth;
+                let line = Curve::from(Line::from_points(
+                    Vec3::new(mirror * -10.0, h, 0.0),
+                    Vec3::new(mirror * 210.0, h, 0.0),
+                    3,
+                ));
+                for reversed in [false, true] {
+                    let (a, b) = if reversed {
+                        (&line, &spline)
+                    } else {
+                        (&spline, &line)
+                    };
+                    let result = a
+                        .global_curve_intersect::<Crv>(
+                            &k,
+                            &interval,
+                            b,
+                            &interval,
+                            1e-7,
+                            &CurveIntersectOptions::default(),
+                        )
+                        .unwrap_or_else(|e| panic!("{mirror}, {depth}, {reversed}: {e:?}"));
+                    assert_eq!(result.len(), 2, "{mirror}, {depth}, {reversed}: {result:?}");
+                    let mut ts: Vec<f64> = result
+                        .as_slice()
+                        .iter()
+                        .map(|s| s.start.parameters[usize::from(reversed)])
+                        .collect();
+                    ts.sort_by(f64::total_cmp);
+                    assert!(ts[0] < 2.0 / 15.0 && ts[1] > 2.0 / 15.0, "{depth}: {ts:?}");
+                    for t in &ts {
+                        let residual = depth - 20.0 * t * t + 100.0 * t * t * t;
+                        assert!(residual.abs() < 1e-7, "{depth}, {t}: {residual}");
+                    }
+                    if depth == 144.0 / 1715.0 {
+                        assert!((ts[0] - 3.0 / 35.0).abs() < 1e-7, "{ts:?}");
+                        assert!((ts[1] - 6.0 / 35.0).abs() < 1e-7, "{ts:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// A handle that names a curve, so that solutions are compared over its interval.
