@@ -2763,6 +2763,27 @@ fn section_follow_keeps_draft_angles_and_refuses_a_moved_support() {
     assert!(dialogs::apply_commands(&h.app, &d).is_err());
 }
 
+/// A shelled part's faces have no construction plane. Follow reference takes the face already
+/// picked instead of asking for another, and Save keeps the section.
+#[test]
+fn section_follow_takes_the_picked_face_of_a_shelled_part_and_saves() {
+    use cad_values::Vec3;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    h.app.run("solid.shell", json!({"faces":[[30,18,30]],"thickness":2})).unwrap();
+    let wall = crate::dialogs::face_sel(&h.app.session, Vec3::new(60., 18., 15.)).unwrap();
+    h.app.session.selection = vec![wall];
+    h.app.start("inspect.section");
+    h.frames(3);
+    click(&mut h, "section:follow");
+    h.frames(3);
+    ok(&mut h);
+    let [saved] = &h.app.session.doc.saved_sections[..] else { panic!("{:?}", h.app.session.doc.saved_sections) };
+    assert!(saved.planes[0].attachment.as_ref().is_some_and(|a| !a.stale));
+    let (origin, normal) = only_cut(&h);
+    assert!((origin.x - 60.).abs() < 1e-9 && normal.dist(Vec3::X) < 1e-9, "{origin:?} {normal:?}");
+}
+
 #[test]
 fn section_toggle_keeps_an_incomplete_cut_visible_but_cannot_save_it() {
     let mut h = bore_block();

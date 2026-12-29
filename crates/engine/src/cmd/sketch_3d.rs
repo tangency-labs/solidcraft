@@ -20,7 +20,7 @@ use solidcraft_sketch::{
 use super::sketch::edit;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, vec3};
+use crate::params::{bad, string_list, vec3};
 use crate::schema::sketch::Constrained;
 use crate::schema::sketch_3d::{
     AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, BlendCurve3dParams, CURVE_END_MUST, ControlSpline3dParams, Create3dParams,
@@ -29,6 +29,7 @@ use crate::schema::sketch_3d::{
 };
 use crate::schema::sketch_dimension::DimensionResult;
 use crate::schema::sketch_modify::{FilletResult, TrimOutcome};
+use crate::schema::sketch_shapes::id_problem;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
@@ -56,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LINE3D_CONTRACT)
         .output(output_schema_for::<Curves3dResult>)
         .params(concat!(
-            "points: [[x,y,z]…] world points (2 or more; a coordinate may be an expression over the design's parameters, the point then held where it comes to and following them, in a sketch whose component is not moved): one 3D line per segment, joined end to end with a Coincident at each joint and to the drawn 3D ends it starts or ends on (needs 3D Sketch on); constraints lists the joints and placed points",
+            "points: [[x,y,z]…] world points (2 or more; a coordinate may be an expression over the design's parameters, the point then held where it comes to and following them, in a sketch whose component is not moved). ids?: unique names in segment order, automatic for omitted names. Draws one 3D line per segment, joined end to end with a Coincident at each joint and to the drawn 3D ends it starts or ends on (needs 3D Sketch on); constraints lists the joints and placed points",
             created_doc!()
         )),
     CommandSpec::new("sketch.spline3d", "3D Spline", crate::checked!("sketch.spline3d", spline3d))
@@ -80,7 +81,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ARC3D_CONTRACT)
         .output(output_schema_for::<Curves3dResult>)
         .params(concat!(
-            "start, through, end: [x,y,z] world points (coordinates numbers or expressions as for sketch.line3d): an exact circular arc through them, from start through through to end (needs 3D Sketch on). Stored exactly (centre, radius, angles), so path consumers can treat it as a true arc",
+            "start, through, end: [x,y,z] world points (coordinates numbers or expressions as for sketch.line3d). id?: unique name for the arc. Draws an exact circular arc from start to end through the middle point (needs 3D Sketch on). Stored exactly (centre, radius, angles), so path consumers can treat it as a true arc",
             created_doc!()
         )),
     CommandSpec::new("sketch.blend_curve3d", "3D Blend Curve", crate::checked!("sketch.blend_curve3d", blend_curve3d))
@@ -376,11 +377,22 @@ fn line3d(s: &mut Session, p: &Value) -> Result<Value> {
     let inverse = inverse_owner_frame(s, p, cmd)?;
     let target = sketch_store::target(s, p, cmd)?;
     let given = point_values(cmd, p, 2)?;
+    let names = string_list(cmd, p, "ids")?;
+    if names.len() >= given.len() {
+        return Err(bad(cmd, "give at most one id per segment"));
+    }
+    if let Some(why) = names.iter().find_map(|id| id_problem(id)) {
+        return Err(bad(cmd, why));
+    }
     let pts = points3(s, cmd, &given, &inverse)?;
     let ((ids, joints), info) = edit(s, p, cmd, false, |sk, doc| {
         needs_3d(sk, cmd)?;
         let at: Vec<Vec3> = pts.iter().map(|(at, _)| *at).collect();
-        let ids = at.windows(2).map(|w| sk.add_drawn_wire_in(w, WireSpace::Component).map_err(Into::into)).collect::<Result<Vec<String>>>()?;
+        let ids = at
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| sk.add_drawn_wire_in_with_id(w, WireSpace::Component, names.get(i).map(String::as_str)))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         // Joined end to end, and to the drawn ends they start or end on (#10608).
         let mut joints = join_in(sk, doc, target, &ids)?;
         // Point k is line k's start, and the last line's end.
@@ -439,6 +451,10 @@ fn drawn_spline(
 
 fn arc3d(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.arc3d";
+    let name = p.get("id").map(|v| v.as_str().ok_or_else(|| bad(cmd, "`id` must be text"))).transpose()?;
+    if let Some(why) = name.and_then(id_problem) {
+        return Err(bad(cmd, why));
+    }
     let inverse = inverse_owner_frame(s, p, cmd)?;
     let target = sketch_store::target(s, p, cmd)?;
     let given: Vec<(&Value, String)> = ["start", "through", "end"]
@@ -452,7 +468,7 @@ fn arc3d(s: &mut Session, p: &Value) -> Result<Value> {
     let ((id, placed), info) = edit(s, p, cmd, false, |sk, doc| {
         needs_3d(sk, cmd)?;
         let at: Vec<Vec3> = pts.iter().map(|(at, _)| *at).collect();
-        let id = sk.add_drawn_arc_in(&at, WireSpace::Component)?;
+        let id = sk.add_drawn_arc_in_with_id(&at, WireSpace::Component, name)?;
         let held: Vec<(WirePoint, Option<PointExprs3>)> =
             pts.iter().enumerate().map(|(index, (_, e))| (WirePoint { wire: id.clone(), index }, e.clone())).collect();
         let mut placed = join_in(sk, doc, target, std::slice::from_ref(&id))?;
@@ -804,6 +820,53 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
     Ok(Some(json!({"constraint": ids.first(), "sketch": info})))
 }
 
+/// `p` with the 3D points under `keys` (a ref, or a list of them) named as the commands name them.
+/// The selection names point `n` of a 3D curve with its sketch, `<sketch id>:<curve>:<n>`; here it
+/// becomes `<curve>@<n>`, or the curve's own id when that is one included point. Only for a point
+/// of the sketch the command works in: any other id stays as given.
+pub(super) fn selected_points<'a>(s: &Session, p: &'a Value, cmd: &str, keys: &[&str]) -> std::borrow::Cow<'a, Value> {
+    use std::borrow::Cow;
+    let parts = |r: &str| {
+        let (sketch, point) = crate::Sel::point_sketch(r)?;
+        let (curve, index) = point.rsplit_once(':')?;
+        Some((sketch, curve.to_string(), index.parse::<usize>().ok()?))
+    };
+    let refs = |v: &Value| match v {
+        Value::Array(list) => list.iter().any(|r| r.as_str().and_then(parts).is_some()),
+        v => v.as_str().and_then(parts).is_some(),
+    };
+    if s.sheet_sketching() || !keys.iter().any(|k| p.get(k).is_some_and(refs)) {
+        return Cow::Borrowed(p);
+    }
+    // A sketch that cannot be found is the command's to report.
+    let Some((id, sk)) = sketch_store::target(s, p, cmd).ok().and_then(|id| Some((id, sketch_store::read(&s.doc, id).ok()?))) else {
+        return Cow::Borrowed(p);
+    };
+    let own = |r: &str| -> Option<String> {
+        let (_, curve, index) = parts(r).filter(|(sketch, ..)| *sketch == id && sk.point_index(r).is_none())?;
+        let wire = sk.wires.iter().find(|w| w.id == curve)?;
+        if wire.link.is_some() {
+            return (wire.pts.len() == 1 && index == 0).then_some(curve);
+        }
+        let named = format!("{curve}@{index}");
+        sk.wire_point(&named).map(|_| named)
+    };
+    let rename = |v: &mut Value| {
+        if let Some(named) = v.as_str().and_then(own) {
+            *v = Value::String(named);
+        }
+    };
+    let mut p = p.clone();
+    for key in keys {
+        match p.get_mut(*key) {
+            Some(Value::Array(list)) => list.iter_mut().for_each(rename),
+            Some(v) => rename(v),
+            None => {}
+        }
+    }
+    Cow::Owned(p)
+}
+
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
 pub(super) fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
@@ -1084,8 +1147,9 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
 /// `sketch.constraint.parallel`, `.perpendicular`, `.collinear`, `.equal` and `.tangent` on 3D
 /// refs: two drawn 3D lines (equal: or two drawn 3D arcs, either one also a model edge or a 2D
 /// curve; tangent: a line and an arc that meet;
-/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel, perpendicular and
-/// collinear: or a line and a model edge `{edge: [x,y,z], body?}`, which is included first).
+/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel and perpendicular: or a
+/// line and an origin axis `{axis: X|Y|Z}`; parallel, perpendicular and collinear: or a line and a
+/// model edge `{edge: [x,y,z], body?}`, which is included first).
 /// `None` when neither operand is 3D, for the planar command.
 pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Constrained>> {
     if s.sheet_sketching() {
@@ -1102,6 +1166,46 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     // The side that is not 3D geometry may be a plane (an origin or construction plane, or a
     // planar model face).
     let (line_key, plane_key) = if three("a") { ("a", "b") } else { ("b", "a") };
+    // An origin axis: along it, or square to it, which is parallel to the origin plane it is the
+    // normal of.
+    if matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+        && let Some(axis) = p.get(plane_key).and_then(|v| v.get("axis"))
+        && let Ok(axis) = serde_json::from_value::<AxisName>(axis.clone())
+    {
+        let line = text(line_key).unwrap_or_default();
+        if !sk.is_drawn_line(&line) {
+            return Err(bad(cmd, "with an origin axis, this takes a drawn 3D line"));
+        }
+        let world = match axis {
+            AxisName::X => Axis::X,
+            AxisName::Y => Axis::Y,
+            AxisName::Z => Axis::Z,
+        };
+        // The axis is the design's, and the line is kept in its component's coordinates: the
+        // component's own axis that lies along it is the one held to.
+        let in_component = sk.wire_index(&line).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.space == WireSpace::Component);
+        let along =
+            if in_component { Axis::along(solidcraft_doc::apply_vector(&inverse_owner_frame(s, p, cmd)?, world.unit())) } else { Some(world) };
+        let Some(axis) = along else {
+            return Err(bad(
+                cmd,
+                "the component is turned so that none of its own axes lies along that origin axis; draw a line along the axis and use it instead",
+            ));
+        };
+        let square = match axis {
+            Axis::X => OriginPlane::Yz,
+            Axis::Y => OriginPlane::Xz,
+            Axis::Z => OriginPlane::Xy,
+        };
+        let kind = if cmd == "sketch.constraint.parallel" {
+            WireConstraintKind::AlongAxis { line, axis }
+        } else {
+            WireConstraintKind::ParallelToPlane { line, plane: square.into() }
+        };
+        let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
+        let constraint = ids.into_iter().next().ok_or_else(|| bad(cmd, "no 3D constraint was added"))?;
+        return Ok(Some(Constrained { constraint, sketch: info, redundant: None, determined_by: None }));
+    }
     let plane = match p.get(plane_key) {
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,
@@ -1928,6 +2032,7 @@ pub(super) fn insert_drawing_3d(s: &mut Session, p: &Value, cmd: &str, geom: &[s
             created_sketch: created,
             curves: total_curves,
             texts: 0,
+            text_sketch: None,
             fixed: None,
             group: None,
             info,

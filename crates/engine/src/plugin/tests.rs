@@ -1199,6 +1199,20 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
     assert!(host.session.doc.features.is_empty(), "the open design is untouched");
     host.evaluate_close();
     assert!(host.evaluate_run("inspect.measure", &json!({})).is_err(), "nothing stays open");
+    // A later design shares the evaluation cache and measures as it would on its own.
+    let measure = |host: &mut SolidCraftHost, s: &Session| {
+        host.evaluate_open(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap();
+        let measured = host.evaluate_run("inspect.measure", &json!({})).unwrap();
+        host.evaluate_close();
+        measured["bodies"].clone()
+    };
+    let alone = made.execute("inspect.measure", &json!({})).unwrap()["bodies"].clone();
+    made.execute("solid.cylinder", &json!({"base":[5,5,5],"radius":2,"height":3,"operation":"join"})).unwrap();
+    let grown = made.execute("inspect.measure", &json!({})).unwrap()["bodies"].clone();
+    assert_ne!(alone, grown);
+    assert_eq!(measure(&mut host, &made), grown);
+    made.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(measure(&mut host, &made), alone);
     assert!(matches!(host.evaluate_open(b"not a design"), Err(HostError::InvalidInput { .. })));
 }
 
@@ -5186,6 +5200,36 @@ mod native {
         s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
         assert!(!s.plugin_state.grants.contains_key("sample"));
         assert!(s.execute("plugin.run", &params).is_err());
+    }
+
+    /// A last failed run belongs to the package that ran: after the plugin is replaced or removed,
+    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing.
+    #[test]
+    fn replacing_or_removing_a_plugin_forgets_its_last_failed_run() {
+        let f = Fixture::new("call $box");
+        let component = std::fs::read(f.0.join("sample/plugin.wasm")).unwrap();
+        let bytes =
+            solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&manifest()).unwrap()), ("plugin.wasm", &component)]).unwrap();
+        let zip = f.0.join("package.zip");
+        std::fs::write(&zip, bytes).unwrap();
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(f.0.join("installed"));
+        s.execute("plugin.install", &json!({"path":zip})).unwrap();
+        let fail = |s: &mut Session| {
+            for plugin in ["sample", "another"] {
+                s.plugin_state.run_failures.record(plugin, "make", "an earlier trap");
+            }
+        };
+        fail(&mut s);
+        s.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_some(), "a dry run replaces nothing");
+        s.execute("plugin.install", &json!({"path":zip,"replace":true})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "replaced");
+        fail(&mut s);
+        s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "removed");
+        assert!(s.plugin_state.run_failures.get("another").is_some(), "another plugin keeps its own");
+        std::fs::remove_dir_all(&f.0).unwrap();
     }
 
     #[test]
