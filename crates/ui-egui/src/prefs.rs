@@ -736,6 +736,9 @@ pub enum DimensionInput {
 pub const DIMENSION_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
 pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
+/// The fixed steps (millimetres) Fillet's and Chamfer's arrows may be dragged in (#27544).
+pub const BLEND_STEP_MM: std::ops::RangeInclusive<f64> = 0.001..=1000.0;
+
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
@@ -5474,6 +5477,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_step_mm(&new) || !accepted::dimension_step_deg(&new) {
         return Err("`dimension_step_mm` must be 0.001…1000 and `dimension_step_deg` 0.001…180".into());
+    }
+    if !accepted::blend_step_mm(&new) {
+        return Err("`blend_step_mm` must be 0.001…1000".into());
     }
     if !accepted::max_sketch_points(&new) {
         use solidcraft_engine::sketch::limits::{CEILING_POINTS, DEFAULT_POINTS};

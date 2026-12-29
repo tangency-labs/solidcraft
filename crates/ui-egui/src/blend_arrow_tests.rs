@@ -165,6 +165,53 @@ fn dragging_out_along_the_arrow_grows_fillet_and_chamfer_on_both_kinds_of_edge()
     }
 }
 
+/// With Drag steps set to Fixed, a fillet's arrow and both arrows of a chamfer with two distances
+/// move in the step asked for, near and far; with Automatic they move in the view's step, which
+/// grows as the view is zoomed out (#27544). A pull to 10.4 mm ends on the multiple of 0.75 mm
+/// nearest to it, 10.5 mm.
+#[test]
+fn fixed_drag_steps_hold_a_fillets_and_a_chamfers_arrows_at_any_zoom() {
+    // The arrows' values after the pull, and the view's own step.
+    let pull = |command: &str, fixed: bool, zoom: f64| -> (Vec<f64>, f64) {
+        let mut h = l_step();
+        crate::prefs::set(&mut h.app, &json!({"blend_fixed_steps": fixed, "blend_step_mm": 0.75})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        h.app.session.selection = vec![edge(&h, OUTSIDE)];
+        h.app.start(command);
+        // At 8 mm the heads of a chamfer's two arrows stand apart, also from far away.
+        if let Some(Kind::Fillet { radius, ctype, distance2, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (*ctype, *radius, *distance2) = (1, "8 mm".into(), "8 mm".into());
+        }
+        h.app.cam.distance *= zoom;
+        h.frames(3);
+        let (base, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let arrows = match crate::canvas::chamfer_face_dirs(&h.app, h.app.dialog.as_ref().unwrap(), base) {
+            Some((first, second)) => vec![("arrow", first), ("arrow2", second)],
+            None => vec![("arrow", dir.unwrap())],
+        };
+        for (arrow, along) in &arrows {
+            let to = base + *along * 10.4;
+            h.step(&json!({"drag": [{"handle": arrow}, {"world": [to.x, to.y, to.z]}]})).unwrap();
+        }
+        let step = crate::canvas::snap_step(h.app.cam.half_height(), solidcraft_engine::view::GridDrawContext::default());
+        ((0..arrows.len()).map(|k| blend_distance(&h, k == 1)).collect(), step)
+    };
+    for (command, count) in [("solid.fillet", 1), ("solid.chamfer", 2)] {
+        for zoom in [1.0, 4.0] {
+            let (sizes, step) = pull(command, true, zoom);
+            assert!((step - 0.75).abs() > 1e-6, "the view has another step: {step}");
+            assert!(sizes.len() == count && sizes.iter().all(|v| (v - 10.5).abs() < 1e-9), "{command} at zoom {zoom}: {sizes:?}");
+        }
+        let ((near, fine), (far, coarse)) = (pull(command, false, 1.0), pull(command, false, 4.0));
+        assert!(coarse > fine, "{fine} near, {coarse} far");
+        for (sizes, step) in [(near, fine), (far, coarse)] {
+            let whole = |v: &f64| (v - 8.0).abs() > 1e-9 && (v / step - (v / step).round()).abs() < 1e-6;
+            assert!(sizes.len() == count && sizes.iter().all(whole), "{command} in steps of {step}: {sizes:?}");
+        }
+    }
+}
+
 /// Only the primary button drags a fillet's or a chamfer's arrow (owner, 12-04: a right click on
 /// a handle must never move it). A right drag and a middle drag along the arrow leave the value
 /// as it was; the middle one pans the view instead. A left drag after them still sets it.

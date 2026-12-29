@@ -1522,24 +1522,32 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // A chamfer of two distances: Distance 2 gets its own arrow along the other face.
     let faces = chamfer_face_dirs(app, d, base);
     let look2 = chamfer_look(d, 1);
+    let blend_step = fixed_blend_step(app, d);
     let mut dragged2 = false;
     let mut tip2 = None;
     if let (Kind::Fillet { chamfer: true, ctype: 1, distance2, .. }, Some((_, t2))) = (&mut d.kind, faces)
         && let Some(l2) = crate::length_input::eval(&app.session.doc, distance2, ValueKind::Length).ok().filter(|v| v.is_finite())
     {
         let before = distance2.clone();
-        tip2 = drag_arrow_looked(
-            &app.session.doc,
-            ui,
-            painter,
-            proj,
-            (base, bs, t2),
-            (l2, false, 0.0, true),
-            egui::Id::unique("sc_manipulator2"),
-            (half_height, decimals, grid_ctx),
-            look2,
-            distance2,
-        );
+        let line = ArrowLine {
+            base,
+            bs,
+            n: t2,
+            l: l2,
+            signed: false,
+            clear_px: 0.0,
+            keep_clear: false,
+            look: look2,
+            max: None,
+            head_on_value: true,
+            give_way: None,
+            base_dot: false,
+            step: blend_step,
+        };
+        let id = egui::Id::unique("sc_manipulator2");
+        let ink = [t.manipulator, t.accent];
+        tip2 =
+            drag_arrow_to(&app.session.doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, distance2, ink).map(|(ts, _, _)| ts);
         dragged2 = *distance2 != before || crate::motion::primary_dragging(ui.ctx(), egui::Id::unique("sc_manipulator2"));
     }
     if let Some(tip) = tip2 {
@@ -1969,6 +1977,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 head_on_value,
                 give_way: second_line,
                 base_dot: base_dot && clear == 0.0 && !dot_under,
+                step: blend_step,
             },
             arrow_id,
             half_height,
@@ -3123,6 +3132,7 @@ fn extent_arrow(
         head_on_value: false,
         give_way: None,
         base_dot: false,
+        step: None,
     };
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
@@ -3160,7 +3170,21 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, keep_clear: false, look, max: None, head_on_value, give_way: None, base_dot: false };
+    let line = ArrowLine {
+        base,
+        bs,
+        n,
+        l,
+        signed,
+        clear_px,
+        keep_clear: false,
+        look,
+        max: None,
+        head_on_value,
+        give_way: None,
+        base_dot: false,
+        step: None,
+    };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -3224,6 +3248,7 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             head_on_value: false,
             give_way: None,
             base_dot: false,
+            step: None,
         };
         let id = egui::Id::unique("sc_weld_extent_length");
         drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
@@ -3566,6 +3591,7 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         head_on_value: false,
         give_way: None,
         base_dot: false,
+        step: None,
     };
     drag_arrow_to(
         doc,
@@ -3611,6 +3637,8 @@ struct ArrowLine {
     give_way: Option<(Pos2, Pos2)>,
     /// The base dot takes presses at the base ([`drag_base_dot`]).
     base_dot: bool,
+    /// The step a drag moves in at any zoom ([`fixed_blend_step`]); none: the view's round steps.
+    step: Option<f64>,
 }
 
 /// Where a drag arrow from `base` along `n` showing `l` stands, as (tail, head) in model space,
@@ -3637,6 +3665,14 @@ pub(crate) fn arrow_ends(base: Vec3, n: Vec3, l: f64, min: f64, head_on_value: b
 fn one_size_blend(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Fillet { .. })
         && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance" | "full_round"))
+}
+
+/// The step the arrows and radius handles of a Fillet or Chamfer window move in, in model
+/// millimetres, where the user keeps one whatever the zoom (the window's Drag steps, #27544).
+/// None: the view's round steps ([`snap_step`]), as every other arrow takes them.
+fn fixed_blend_step(app: &SolveApp, d: &Dialog) -> Option<f64> {
+    let p = &app.preferences;
+    (matches!(d.kind, Kind::Fillet { .. }) && p.blend_fixed_steps).then_some(p.blend_step_mm).filter(|s| crate::prefs::BLEND_STEP_MM.contains(s))
 }
 
 /// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size
@@ -3690,7 +3726,7 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, keep_clear, look, max, head_on_value, give_way, base_dot } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, keep_clear, look, max, head_on_value, give_way, base_dot, step: fixed_step } = line;
     let mut stopped = None;
     let mut min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
     // Seen at a slant the shortest arrow is shorter on screen, and its head would cover what it is
@@ -3765,7 +3801,7 @@ fn drag_arrow_to(
         crate::tool_modifiers::set_manipulator_dragging(true);
         let v = v - ui.data(|d| d.get_temp::<f64>(grab)).unwrap_or(0.0);
         let free = crate::tool_modifiers::manipulator_free();
-        let step = snap_step(half_height, grid_ctx);
+        let step = fixed_step.unwrap_or_else(|| snap_step(half_height, grid_ctx));
         stopped = if free { None } else { crate::extrude_face_snap::nearest(proj, base, n, v, stops).cloned() };
         let mut v = match &stopped {
             Some(stop) => stop.distance,
@@ -3963,6 +3999,7 @@ fn radius_spline_handles(
     }
     let half_height = app.cam.half_height();
     let grid_ctx = grid_draw_context(app, proj);
+    let fixed_step = fixed_blend_step(app, d);
     let last = base.radii.len().saturating_sub(1);
     for (i, e) in drawn.iter().enumerate() {
         let at = |u: f64| e.start + (e.other - e.start) * u;
@@ -4002,7 +4039,7 @@ fn radius_spline_handles(
             {
                 crate::tool_modifiers::set_manipulator_dragging(true);
                 let free = crate::tool_modifiers::manipulator_free();
-                let step = snap_step(half_height, grid_ctx);
+                let step = fixed_step.unwrap_or_else(|| snap_step(half_height, grid_ctx));
                 let v = if free { v } else { (v / step).round() * step };
                 // Zero only at an end, where the round closes to a point.
                 let floor = if k == 0 || k == last {

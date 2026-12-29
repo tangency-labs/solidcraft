@@ -11,6 +11,12 @@ macro_rules! tools_preferences {
             /// Feature windows choose Join, New Body or Cut from what their material touches (`op_auto`,
             /// #6901). Off: they keep the operation they open with (Extrude its own Join or Cut), as before.
             auto_operation: bool = true, PAGE_TOOLS => check_id("prefs.auto_operation");
+            /// Dragging Fillet's and Chamfer's arrows and radius handles moves in steps of `blend_step_mm`
+            /// at any zoom (#27544). Off (the default): in the view's round steps, which follow the zoom.
+            /// Switched in the tool's Options section, never in Preferences; remembered between uses.
+            blend_fixed_steps: bool = false, PAGE_TOOLS;
+            /// The step of `blend_fixed_steps`, in millimetres.
+            blend_step_mm: f64 = 0.5, PAGE_TOOLS, accept(BLEND_STEP_MM);
             /// Work on the model directly in the viewport (pull a face to extrude or cut); off by default.
             direct_interaction: bool = false, PAGE_TOOLS;
             /// Drive Joints shows the moved parts' old place as a ghost (its Show ghost box, #5905).

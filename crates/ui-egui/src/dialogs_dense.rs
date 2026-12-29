@@ -1529,7 +1529,23 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
                     .with_help(tr!("ui.fillet_color_edges_tip")),
             );
+            // The step the arrows are dragged in, remembered for the next fillet or chamfer (#27544).
+            // A variable, a two distance and a full round fillet have no arrow in the view.
+            let dragged = *chamfer || !matches!(rtype, 2 | 5 | FULL_ROUND);
+            let mut steps = usize::from(app.preferences.blend_fixed_steps);
+            let step_choices = [tr!("move.steps_auto"), tr!("move.steps_fixed")];
+            if dragged {
+                options.push(Field::choice("blend_steps", tr!("move.drag_steps"), &mut steps, &step_choices).with_help(tr!("ui.blend_steps_help")));
+                if app.preferences.blend_fixed_steps {
+                    let (units, decimals) = (&app.session.doc.units, app.preferences.length_decimals);
+                    let step = &mut app.preferences.blend_step_mm;
+                    let field =
+                        crate::tool_form::Numeric::BoundedLength(tr!("move.linear_step"), step, units, decimals, crate::prefs::BLEND_STEP_MM, 0.1);
+                    options.push(Field::numeric("blend_step", field).target("dialog:blend_step"));
+                }
+            }
             render(host, [Field::section("fillet_options", "Options", true, options)]);
+            app.preferences.blend_fixed_steps = steps == 1;
             if keep_edges != kept_edges {
                 d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
             }
@@ -3852,6 +3868,34 @@ mod tests {
         h.step(&json!({"click":{"handle":"dialog:section:Options"}})).unwrap();
         h.frames(2);
         assert!(scenario::handle_at("dialog:Tangent Chain").is_some());
+    }
+    /// #27544: Drag steps is off at first and remembered, not a command parameter; its step shows
+    /// only with Fixed, and neither shows for a fillet with no arrow to drag.
+    #[test]
+    fn fillet_and_chamfer_offer_a_fixed_drag_step_that_is_remembered() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        sample(&mut h);
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames(4);
+        assert!(!h.app.preferences.blend_fixed_steps);
+        assert!(scenario::handle_at("dialog:blend_step").is_none());
+        let extra = h.app.dialog.as_ref().unwrap().extra.clone();
+        choose(&mut h, "Drag steps", "Fixed");
+        h.frames(2);
+        assert!(h.app.preferences.blend_fixed_steps && scenario::handle_at("dialog:blend_step").is_some());
+        assert_eq!(h.app.dialog.as_ref().unwrap().extra, extra);
+        choose(&mut h, "Type", "Variable radius");
+        h.frames(2);
+        assert!(scenario::handle_at("dialog:blend_step").is_none(), "a variable fillet has no arrow");
+        assert!(h.app.preferences.blend_fixed_steps, "and the choice stays");
+        cancel(&mut h.app);
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(4);
+        assert!(scenario::handle_at("dialog:blend_step").is_some(), "the next chamfer keeps the choice");
+        choose(&mut h, "Drag steps", "Automatic");
+        assert!(!h.app.preferences.blend_fixed_steps);
+        assert!(crate::prefs::set(&mut h.app, &json!({"blend_step_mm": 0.0})).is_err());
     }
     /// #15939: with Tangent Chain unticked, one picked edge is rounded alone, not with the edges
     /// that run on from it smoothly. A 40 x 30 x 20 box with one upright edge rounded: its top
