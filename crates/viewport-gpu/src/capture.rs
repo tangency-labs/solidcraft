@@ -773,6 +773,8 @@ fn frame_with_slot(
         slot,
         sketch_key: 0,
         sketch_slot: empty(),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: key,
         hl_slot: Arc::new(Mutex::new(Some(Default::default()))),
         pv_key: 0,
