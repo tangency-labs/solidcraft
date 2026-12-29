@@ -476,6 +476,8 @@ pub struct AutoCorner {
     pub overridden: bool,
     /// Its override's weld gap (mm); none: the frame's.
     pub gap: Option<f64>,
+    /// Whether its butt is coped, as its override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A member's end cut to fit the tubes already at its point.
@@ -487,6 +489,8 @@ pub struct Fit {
     pub against: Vec<usize>,
     /// The weld gap (mm) of the override of its point or crossing; none: the frame's.
     pub gap: Option<f64>,
+    /// Whether it fits the real shape of the tubes it meets, as its corner's override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A corner between two members in no group plane, chained and mitred unless an override says otherwise.
@@ -503,6 +507,8 @@ pub struct ChainCorner {
     pub overridden: bool,
     /// Its override's weld gap (mm); none: the frame's.
     pub gap: Option<f64>,
+    /// Whether its butt is coped, as its override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A stretch of one line between two of its cuts (or its ends): a member of its own (stage 3).
@@ -518,13 +524,16 @@ pub struct Piece {
     pub id: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     /// Every member is a piece: a line with no cut is one piece, from 0 to 1, with the line's id. Every member index
     /// in the plan (ranks, corners, fits, chained) indexes these.
     pub pieces: Vec<Piece>,
-    /// The points where a line was cut in two.
+    /// The points where lines cross, whether or not one was cut in two there.
     pub crossings: Vec<Vec3>,
+    /// The lines (indices into `segments`) that cross with x's tube not cutting m's there: (m, x, the crossing
+    /// override's gap), m giving way to x wherever their tubes overlap.
+    pub passing: Vec<(usize, usize, Option<f64>)>,
     /// The overrides (indices into `overrides`) that match a crossing: only their Flip counts.
     pub crossing_overrides: Vec<usize>,
     pub ranks: Vec<Rank>,
@@ -556,25 +565,30 @@ type End = (usize, usize, bool);
 ///
 /// Crossings come first, decided on the whole lines: where two or more of one group's lines pass through a point,
 /// the earliest stays whole (the second-earliest when a crossing override with Flip matches) and every other is cut
-/// there. Each line is then one or more [`Piece`]s, the members of everything after; a piece takes its line's place
+/// there by the first before it that covers its whole side (`covers(x, m)`: line x's tube, line m's, where the lines
+/// cross); one that none covers stays in one piece, cut only where the tubes themselves overlap ([`Plan::passing`],
+/// #42185). Each line is then one or more [`Piece`]s, the members of everything after; a piece takes its line's place
 /// in the laying order and counts as long or short by its line's length.
 ///
 /// Then at each point: with a group tube passing through, each group end there fits it and the ends laid earlier
 /// (never a sibling piece); else the two earliest group ends make a corner and later ones fit; one end alone is left.
-/// Members in no group plane come after: where no group tube passes through and no group end is, the two earliest of
-/// theirs chain (mitred, or as their override says); any other end fits every tube already there (ruling A17).
+/// Members in no group plane come after: where no tube passes through and no group end is, the two earliest of theirs
+/// chain (mitred); any other end fits every tube already there (ruling A17). An override naming the ends there still
+/// chains its two beside a tube of theirs that passes through, never beside a group's.
 ///
 /// An override matches the point whose ending lines, or whose crossing lines, are exactly its `members` (line ids,
 /// never piece ids; decision 3); one that matches nothing fails. Of three or more, its first two are the two that
-/// make the corner, or that a crossing's Flip chooses between ([`pair_first`]). `same_section` takes two line indices.
+/// make the corner, or that a crossing's Flip chooses between ([`pair_first`]). `same_section` and `covers` take two
+/// line indices.
 pub fn plan(
     segments: &[(String, Vec3, Vec3)],
     planes: &[MemberPlane],
     drawn: &[usize],
     same_section: &dyn Fn(usize, usize) -> bool,
+    covers: &dyn Fn(usize, usize) -> bool,
     overrides: &[Override],
 ) -> Result<Plan> {
-    let (plan, matched) = planned(segments, planes, drawn, same_section, overrides);
+    let (plan, matched) = planned(segments, planes, drawn, same_section, covers, overrides);
     if matched.contains(&false) {
         return Err(DocError::Invalid("A corner override is not at a corner of the frame".into()));
     }
@@ -582,9 +596,10 @@ pub fn plan(
 }
 
 /// The [`Piece`]s [`plan`] cuts the lines into, whether or not every override matches: for naming the members where
-/// only some of them are known (a sketch's lines, without the pairs).
+/// only some of them are known (a sketch's lines, without the pairs). Where the tubes lie isn't known here, so a line
+/// that passes a crossing whole ([`Plan::passing`]) is listed with the pieces it would have; no body is made for them.
 pub fn pieces(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: &[usize], overrides: &[Override]) -> Vec<Piece> {
-    planned(segments, planes, drawn, &|_, _| true, overrides).0.pieces
+    planned(segments, planes, drawn, &|_, _| true, &|_, _| true, overrides).0.pieces
 }
 
 /// [`plan`], and whether each override matched.
@@ -593,6 +608,7 @@ pub(crate) fn planned(
     planes: &[MemberPlane],
     drawn: &[usize],
     same_section: &dyn Fn(usize, usize) -> bool,
+    covers: &dyn Fn(usize, usize) -> bool,
     overrides: &[Override],
 ) -> (Plan, Vec<bool>) {
     let (laid, xs) = laying(segments, planes, drawn);
@@ -632,7 +648,7 @@ pub(crate) fn planned(
         }
     }
     let mut cuts: Vec<HashMap<usize, usize>> = vec![HashMap::new(); segments.len()];
-    let (mut crossings, mut crossing_overrides) = (Vec::new(), Vec::new());
+    let (mut crossings, mut passing, mut crossing_overrides) = (Vec::new(), Vec::new(), Vec::new());
     // Each overridden crossing's weld gap, by node: its pieces' ends there stand off by it.
     let mut crossing_gaps: HashMap<usize, f64> = HashMap::new();
     for (&n, ms) in &through {
@@ -643,7 +659,7 @@ pub(crate) fn planned(
                 sets.entry(r.group).or_default().push(m);
             }
         }
-        let mut cut = false;
+        let mut crossed = false;
         for mut set in sets.into_values() {
             set.sort_by_key(|&m| pos(m));
             set.dedup();
@@ -656,17 +672,21 @@ pub(crate) fn planned(
             if let Some(o) = o {
                 crossing_gaps.insert(n, o.gap);
             }
-            let set = pair_first(set, o, |&m| id(m));
-            let flip = o.is_some_and(|o| o.flip);
-            let Some(&whole) = set.get(usize::from(flip)) else { continue };
-            for &m in set.iter().filter(|&&m| m != whole) {
-                if let Some(c) = cuts.get_mut(m) {
-                    c.insert(n, whole);
-                    cut = true;
+            let mut set = pair_first(set, o, |&m| id(m));
+            if o.is_some_and(|o| o.flip) {
+                set.swap(0, 1);
+            }
+            crossed = true;
+            for (k, &m) in set.iter().enumerate().skip(1) {
+                let before = set.get(..k).unwrap_or_default();
+                // The first that covers m is itself whole here: one covering that would cover m too.
+                if let (Some(&x), Some(c)) = (before.iter().find(|&&x| covers(x, m)), cuts.get_mut(m)) {
+                    c.insert(n, x);
                 }
+                passing.extend(before.iter().filter(|&&x| !covers(x, m)).map(|&x| (m, x, o.map(|o| o.gap))));
             }
         }
-        if cut && let Some(&p) = points.at.get(n) {
+        if crossed && let Some(&p) = points.at.get(n) {
             crossings.push(p);
         }
     }
@@ -728,14 +748,16 @@ pub(crate) fn planned(
     let at = |k: usize| pos(parent(k));
     let key = |m: usize| (drawn.get(m).copied().unwrap_or(m), m);
     let (mut corners, mut fits, mut chained) = (Vec::new(), Vec::new(), Vec::new());
-    // End e fits against these pieces (not itself), in laying order, standing off by `gap`; against nothing it is left
-    // alone.
-    let fit = |e: &End, against: Vec<usize>, gap: Option<f64>, fits: &mut Vec<Fit>| {
-        let mut against: Vec<usize> = against.into_iter().filter(|&k| k != e.1).collect();
+    // End e fits against these pieces (not itself), in laying order, standing off by `gap` and coped as `coped` says;
+    // against nothing it is left alone.
+    let fit = |e: &End, against: Vec<usize>, (gap, coped): (Option<f64>, Option<bool>), fits: &mut Vec<Fit>| {
+        // One whose tube passes beside e's crossing is no tube e ends at there.
+        let passes = |k: usize| passing.iter().any(|&(m, x, _)| (m, x) == (parent(e.1), parent(k)) || (x, m) == (parent(e.1), parent(k)));
+        let mut against: Vec<usize> = against.into_iter().filter(|&k| k != e.1 && !passes(k)).collect();
         against.sort_by_key(|&k| at(k));
         against.dedup();
         if !against.is_empty() {
-            fits.push(Fit { member: e.1, at_start: e.2, against, gap });
+            fits.push(Fit { member: e.1, at_start: e.2, against, gap, coped });
         }
     };
     for (n, mut here) in ends {
@@ -772,7 +794,18 @@ pub(crate) fn planned(
             };
             let point = points.at.get(n).copied().unwrap_or(Vec3::ZERO);
             let (kind, flip) = o.map_or((CornerType::Auto, false), |o| (o.corner, o.flip));
-            corners.push(AutoCorner { point, long, short, angle_deg, joint, kind, flip, overridden: o.is_some(), gap: o.map(|o| o.gap) });
+            corners.push(AutoCorner {
+                point,
+                long,
+                short,
+                angle_deg,
+                joint,
+                kind,
+                flip,
+                overridden: o.is_some(),
+                gap: o.map(|o| o.gap),
+                coped: o.and_then(|o| o.coped),
+            });
         } else if group_whole.is_empty() {
             done = group.len(); // one end alone
         }
@@ -781,31 +814,43 @@ pub(crate) fn planned(
         let pair: Vec<usize> = group.iter().take(done).map(|e| e.1).filter(|_| o.is_some_and(|o| o.members.len() > 2)).collect();
         // The ends fitted here stand off by the gap of the override of this point, or of the crossing here.
         let gap = o.map(|o| o.gap).or_else(|| crossing_gaps.get(&n).copied());
+        // They are coped as that override says, where its type has a Coped (a butt, or Auto): on a mitre it has none.
+        let finish = (gap, o.filter(|o| o.corner.flips()).and_then(|o| o.coped));
         for e in group.iter().skip(done) {
             fit(
                 e,
                 group_whole.iter().copied().chain(pair.iter().copied()).chain(group.iter().filter(|o| o.0 < e.0).map(|o| o.1)).collect(),
-                gap,
+                finish,
                 &mut fits,
             );
         }
         let mut done = 0;
-        // A17: where a group tube passes through or group ends meet, the others are fitted, never chained.
-        if let ([a, b, ..], true) = (rest.as_slice(), group_whole.is_empty() && group.is_empty()) {
+        // A17: where a tube passes through or group ends meet, the others are fitted, never chained: two posts on
+        // either side of a rail each end at it (#42720). An override there joins its two all the same.
+        let free = group.is_empty() && if o.is_some() { group_whole.is_empty() } else { whole.is_empty() };
+        if let ([a, b, ..], true) = (rest.as_slice(), free) {
             done = 2;
             // An Auto override at a chain's corner is its own joint, a mitre.
             let o = matching(&ids).and_then(|o| overrides.get(o));
             let (kind, flip) = o.map_or((CornerType::Mitre, false), |o| (o.corner, o.flip));
             let kind = if kind == CornerType::Auto { CornerType::Mitre } else { kind };
-            chained.push(ChainCorner { a: (a.1, a.2), b: (b.1, b.2), kind, flip, overridden: o.is_some(), gap: o.map(|o| o.gap) });
+            chained.push(ChainCorner {
+                a: (a.1, a.2),
+                b: (b.1, b.2),
+                kind,
+                flip,
+                overridden: o.is_some(),
+                gap: o.map(|o| o.gap),
+                coped: o.and_then(|o| o.coped),
+            });
         }
         for (j, e) in rest.iter().enumerate().skip(done) {
             let earlier = rest.iter().take(j).map(|e| e.1);
-            fit(e, whole.iter().copied().chain(group.iter().map(|e| e.1)).chain(earlier).collect(), gap, &mut fits);
+            fit(e, whole.iter().copied().chain(group.iter().map(|e| e.1)).chain(earlier).collect(), finish, &mut fits);
         }
     }
     fits.sort_by_key(|f| (at(f.member), f.member));
-    (Plan { pieces, crossings, crossing_overrides, ranks, corners, fits, chained }, used)
+    (Plan { pieces, crossings, passing, crossing_overrides, ranks, corners, fits, chained }, used)
 }
 
 /// `items` (in laying order) with the two that override `o`'s first two lines name (`id`) first, in laying order, and

@@ -1,1 +1,0 @@
-offset: a shell whose inset meets the open face's plane keeps the cavity under it: the open face's copy is no longer cancelled against that inset, which left the part solid (#32439)

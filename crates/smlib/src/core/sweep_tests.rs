@@ -334,7 +334,7 @@ fn on_core(op: &Op) -> crate::Result<Body> {
         Op::Extrude(p, d, dist, draft, corner, cap) => extrude(p, *d, *dist, *draft, *corner, *cap),
         Op::Revolve(p, o, a, angle, cap) => revolve(p, *o, *a, *angle, *cap),
         Op::Sweep(p, path, frame, cap) => sweep_placed(p, path, *frame, *cap).map(|(b, _)| b),
-        Op::Loft(s, d, cap) => loft(s, *d, *cap),
+        Op::Loft(s, d, cap) => loft(s, *d, *cap, Default::default()),
         Op::LoftToPoint(s, apex) => loft_to_point(s, *apex),
         Op::Stations(p, s, e) => sweep_stations(p, s, *e),
         Op::Screw(p, o, a, pitch, turns, tol) => screw_sweep(p, *o, *a, *pitch, *turns, None, *tol, false),
@@ -365,7 +365,7 @@ fn judge(name: &str, who: &str, expect: &Expect, got: Got) -> Got {
     match (expect, &got) {
         (Expect::Corner(why), Err(g)) => {
             assert!(
-                matches!(g, Error::Corner { why: w, at } if w == why && at.iter().all(|x| x.is_finite())),
+                matches!(g, Error::Corner { why: w, at, .. } if w == why && at.iter().all(|x| x.is_finite())),
                 "{name}: {who} failed otherwise: {g:?}"
             )
         }
@@ -530,6 +530,67 @@ fn sweep_placed_reports_the_motions() {
     check_motions(&turned, &quarter_turn());
 }
 
+/// A path of two lines that turns by 5e-7 where they meet, as rounded coordinates leave a straight
+/// one: a square of side 2 sweeps one wall a side (6 faces with the caps) and ends where the path
+/// ends, 5e-6 off the first line, by its motion and by the body's corners. Every section square to
+/// x is the square, so V = 4 · 20. (A disc would stay the exact cylinder about its own axis, which
+/// the kernel keeps to 1e-5.)
+#[test]
+fn a_sweep_along_two_nearly_collinear_lines_ends_where_its_path_does() {
+    let (placed, corners, got, size) = timed("nearly collinear", || {
+        let square = polygon(&[[0.0, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 1.0, 1.0], [0.0, -1.0, 1.0]]);
+        let path = [line([0.0; 3], [10.0, 0.0, 0.0]), line([10.0, 0.0, 0.0], [20.0, 5e-6, 0.0])];
+        let (b, placed) = sweep_placed(&square, &path, SweepFrame::Follow, true).unwrap();
+        let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap();
+        let corners: Vec<[f64; 3]> = rec.vertices.iter().map(|v| v.point).collect();
+        (placed, corners, counts(&b).unwrap(), volume(&b, 1e-8).unwrap())
+    });
+    assert!(near(placed[2].t, [20.0, 5e-6, 0.0]), "{placed:?}");
+    for (y, z) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        assert!(corners.iter().any(|p| near(*p, [20.0, y + 5e-6, z])), "{y}, {z}: {corners:?}");
+    }
+    assert_eq!(got, [6, 12, 8]);
+    assert!(rel(size, 80.0) < 1e-9, "{size}");
+}
+
+/// A line, then a quarter turn about z of radius 10, turning with the path: a disc of radius 1 is
+/// swept exactly piece by piece, a cylinder and a torus between two caps, V = π (10 + 10 π/2). The
+/// motions are none, half of the path's length (all of the line, then (5π/2 - 5)/10 of a radian)
+/// and all of it.
+#[test]
+fn a_line_into_an_arc_sweeps_a_cylinder_and_a_torus() {
+    let (placed, got, topology, size) = timed("line into arc", || {
+        let Op::Sweep(profile, path, frame, cap) = case("sweep_along_a_bent_path").op else { panic!() };
+        let (b, placed) = sweep_placed(&profile, &path, frame, cap).unwrap();
+        let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap();
+        (placed, kinds(&rec), counts(&b).unwrap(), volume(&b, 1e-8).unwrap())
+    });
+    assert_eq!(got, BTreeMap::from([("cylinder".to_owned(), 1), ("plane".to_owned(), 2), ("torus".to_owned(), 1)]));
+    assert_eq!(topology, [4, 5, 3], "three circles and two seams, a corner on each circle");
+    assert!(rel(size, PI * (10.0 + 10.0 * FRAC_PI_2)) < 1e-9, "{size}");
+    // turned by `a` about z through (10, 10, 0), after the move of 10 along x
+    let turned = |a: f64| {
+        let (c, s) = (a.det_cos(), a.det_sin());
+        Affine { m: [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], t: [10.0 + 10.0 * s, 10.0 - 10.0 * c, 0.0] }
+    };
+    check_motions(&placed, &[translate([0.0; 3]), turned((2.5 * PI - 5.0) / 10.0), turned(FRAC_PI_2)]);
+}
+
+/// An open line that reaches past the centre of the path's bend is swept as a sheet: from z = 0 to 2
+/// at y = 2, along 10 of line and a quarter turn of radius 1.5, a plane 10 long and a quarter of a
+/// cylinder of radius 0.5 (the line stands 0.5 past the axis), 2 (10 + 0.5 π/2) of area.
+#[test]
+fn an_open_line_past_the_centre_of_a_bend_sweeps_a_sheet() {
+    let (faces, size) = timed("sheet past a bend", || {
+        let bend = Curve::Arc { center: [10.0, 1.5, 0.0], axis: Z, reference: [0.0, -1.0, 0.0], radius: 1.5, start: 0.0, end: FRAC_PI_2 };
+        let path = [line([0.0; 3], [10.0, 0.0, 0.0]), bend];
+        let (b, _) = sweep_placed(&[line([0.0, 2.0, 0.0], [0.0, 2.0, 2.0])], &path, SweepFrame::Follow, false).unwrap();
+        (counts(&b).unwrap()[0], area(&b, 1e-8).unwrap())
+    });
+    assert_eq!(faces, 2);
+    assert!(rel(size, 20.0 + 0.5 * PI) < 1e-9, "{size}");
+}
+
 /// A diagonal 10 above a 10 x 10 x 10 box's top, projected down onto the top: the same diagonal
 /// at z = 10.
 #[test]
@@ -588,7 +649,7 @@ fn square_frustum() -> Vec<Vec<Curve>> {
 #[test]
 fn a_lofted_wall_section_is_the_line_across_it() {
     let got = timed("section", || {
-        let b = loft(&square_frustum(), 1, true).unwrap();
+        let b = loft(&square_frustum(), 1, true, Default::default()).unwrap();
         face_section(&b, [5.0, 1.0, 5.0], 0.01, [0.0, 0.0, 5.0], [0.0, 0.0, 1.0], 1e-6)
     })
     .unwrap();
@@ -656,8 +717,8 @@ fn hostile_arguments_are_refused() {
     assert_eq!(revolve(&sq, [0.0; 3], Z, 0.0, true).err(), Some(Error::Argument), "no angle");
     assert_eq!(revolve(&sq, [0.0; 3], Z, 7.0, true).err(), Some(Error::Argument), "more than a turn");
     assert_eq!(revolve(&sq, [f64::INFINITY; 3], Z, 1.0, true).err(), Some(Error::Argument));
-    assert_eq!(loft(std::slice::from_ref(&sq), 1, true).err(), Some(Error::Argument), "one section");
-    assert_eq!(loft(&[sq.clone(), sq.clone()], 4, true).err(), Some(Error::Argument), "degree 4");
+    assert_eq!(loft(std::slice::from_ref(&sq), 1, true, Default::default()).err(), Some(Error::Argument), "one section");
+    assert_eq!(loft(&[sq.clone(), sq.clone()], 4, true, Default::default()).err(), Some(Error::Argument), "degree 4");
     assert_eq!(loft_to_point(&sq, [0.5, 0.5, 0.0]).err(), Some(Error::Argument), "apex in the base's plane");
     // A circle lofts to a point above it: the cone, pi r^2 h / 3 (#11216); in its plane it is refused.
     let cone = loft_to_point(&[circle([0.0; 3], Z, [1.0, 0.0, 0.0], 1.0)], Z).unwrap_or_else(|e| panic!("circle base: {e:?}"));
@@ -764,4 +825,90 @@ fn routed_curve_sweeps_are_solidcore_ops() {
         }
     }
     assert!(swept >= 24, "{swept} sweeps compared");
+}
+
+/// The sides of a tab `long` along +X from `foot`, the middle of its base, `radius` wide either way
+/// with a half-round end. A draft that uses that end up is refused: a smaller round goes on as a
+/// sharp corner (#38114).
+fn half_round_tab([x, y]: [f64; 2], long: f64, radius: f64) -> [Curve; 3] {
+    let (end, low, high) = (x + long, y - radius, y + radius);
+    [
+        line([x, low, 0.0], [end, low, 0.0]),
+        Curve::Arc { center: [end, y, 0.0], axis: Z, reference: [1.0, 0.0, 0.0], radius, start: -FRAC_PI_2, end: FRAC_PI_2 },
+        line([end, high, 0.0], [x, high, 0.0]),
+    ]
+}
+
+/// solidcraft#36572: a wall that closes before the far end is refused with the size of what
+/// closes, how far from the start, and a distance and a draft that build. Leaning in 45° over 5
+/// each part closes as far on as its half width or its radius: the half-round end, of radius 1, of a
+/// tab on a square at 1. With a strip 0.2 wide on that square too, the strip closes first, at 0.1,
+/// and is the one named, though the kernel refuses the round before it looks at the strip.
+#[test]
+fn a_wall_that_closes_says_the_lowest_closing_and_what_builds() {
+    use crate::sweeps::{ClosingPart, WallClosing};
+    let sides = |rest: &[[f64; 3]]| {
+        let mut c = vec![line([0.0; 3], [20.0, 0.0, 0.0]), line([20.0, 0.0, 0.0], [20.0, 9.0, 0.0])];
+        c.extend(half_round_tab([20.0, 10.0], 5.0, 1.0));
+        let ends = std::iter::once([20.0, 11.0, 0.0]).chain(rest.iter().copied()).collect::<Vec<_>>();
+        c.extend(ends.windows(2).map(|w| line(w[0], w[1])));
+        c
+    };
+    let square = sides(&[[20.0, 20.0, 0.0], [0.0, 20.0, 0.0], [0.0; 3]]);
+    let with_strip = sides(&[[20.0, 20.0, 0.0], [0.2, 20.0, 0.0], [0.2, 40.0, 0.0], [0.0, 40.0, 0.0], [0.0; 3]]);
+    let slope = 0.25 * PI;
+    for (profile, part, size, depth) in [(square, ClosingPart::Arc, 1.0, 1.0), (with_strip, ClosingPart::Strip, 0.2, 0.1)] {
+        let build = |distance: f64, draft: f64| extrude(&profile, Z, distance, draft, DraftCorner::Curvature, true);
+        let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(5.0, slope) else { panic!("{part:?}") };
+        let WallClosing { distance: Some(distance), draft: Some(draft), .. } = c else { panic!("{c:?}") };
+        assert_eq!(c.part, part);
+        assert!((c.depth - depth).abs() < 1e-6 && c.size.is_some_and(|s| (s - size).abs() < 1e-6), "{c:?}");
+        let gentlest = (depth / 5.0).det_atan() * 180.0 / PI;
+        assert!(distance < depth && distance > 0.99 * depth && draft < gentlest && draft > 0.99 * gentlest, "{c:?}");
+        assert!(build(distance, slope).is_ok() && build(5.0, draft / 180.0 * PI).is_ok(), "{c:?}");
+    }
+}
+
+/// solidcraft#36572: at the height a strip closes, its end wall closes and the corner at its foot
+/// reaches its other side. Whichever the kernel takes first, for any width beside the strip and any
+/// curve the outline starts at, it is the strip that closes: 0.2 wide and leaning in 45°, at 0.1.
+#[test]
+fn a_strip_is_named_wherever_its_outline_starts() {
+    for wide in [2.0, 10.0] {
+        for x in [0.0, 20.0] {
+            let corners = [[0.0, 0.0], [wide, 0.0], [wide, 20.0], [0.2, 20.0], [0.2, 40.0], [0.0, 40.0]].map(|[u, v]| [x + u, v, 0.0]);
+            for first in 0..corners.len() {
+                let mut outline: Vec<Curve> = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| line(*a, *b)).collect();
+                outline.rotate_left(first);
+                for lean in [0.25 * PI, 0.05] {
+                    let refused = extrude(&outline, Z, 10.0, lean, DraftCorner::Curvature, true);
+                    let at = format!("{wide} wide at {x} from curve {first}, leaning {lean}: {:?}", refused.as_ref().err());
+                    let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = refused else { panic!("{at}") };
+                    assert_eq!(c.part, crate::sweeps::ClosingPart::Strip, "{at}");
+                    assert!((c.depth * lean.det_tan() - 0.1).abs() < 1e-6 && c.distance.is_some() && c.draft.is_some(), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// solidcraft#36572: of the half-round ends of eight tabs, of radii 8 to 1 in the profile's order,
+/// the one of radius 1 closes first, though the kernel looks at it last: leaning in 45°, at 1.
+#[test]
+fn a_draft_that_closes_many_rounds_names_the_smallest() {
+    let mut comb = vec![line([0.0; 3], [40.0, 0.0, 0.0])];
+    let mut foot = [40.0, 0.0, 0.0];
+    for (tab, radius) in (0..8).zip((1..=8).rev()) {
+        let (radius, middle) = (f64::from(radius), 10.0 + 20.0 * f64::from(tab));
+        comb.push(line(foot, [40.0, middle - radius, 0.0]));
+        comb.extend(half_round_tab([40.0, middle], 10.0, radius));
+        foot = [40.0, middle + radius, 0.0];
+    }
+    let top = [40.0, 160.0, 0.0];
+    comb.extend([line(foot, top), line(top, [0.0, 160.0, 0.0]), line([0.0, 160.0, 0.0], [0.0; 3])]);
+    let build = |distance: f64| extrude(&comb, Z, distance, 0.25 * PI, DraftCorner::Curvature, true);
+    let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(20.0) else { panic!("built") };
+    assert_eq!(c.part, crate::sweeps::ClosingPart::Arc);
+    assert!((c.depth - 1.0).abs() < 1e-6 && c.size.is_some_and(|r| (r - 1.0).abs() < 1e-6), "{c:?}");
+    assert!(c.distance.is_some_and(|d| d < 1.0 && build(d).is_ok()), "{c:?}");
 }

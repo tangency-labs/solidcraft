@@ -1934,13 +1934,15 @@ fn a_round_foot_over_a_slot_gets_one_bead_up_to_it() {
 /// order (#26408). A base ending at x = 45 and a web standing beyond it at x = 45, touching it
 /// along the line x = 45, z = 10: the base's top edge and the web's foot both lie on that line
 /// along y from 0 to 100, found from both faces as one joint. The web's foot shortened to y from
-/// 0 to 60 (its interval set over that stretch) overlaps the base's edge in part.
+/// 0 to 60 (its interval set over that stretch) lies all along the base's edge, a joint over its
+/// whole 100: it is that joint, found once. The base's edge shortened too, to y from 40 to 100,
+/// neither lies all along the other: they overlap from 40 to 60, in part.
 #[test]
 fn joints_overlapping_only_in_part_are_refused_in_either_order() {
     use solidcore::blend::weld_bead::joints_between;
     use solidcore::geom::extent1d::Extent1d;
     let mut k = kernel();
-    let base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
+    let mut base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
     let mut web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 100.0, 50.0]);
     let side = face_at(&k, &web, [45.0, 50.0, 10.0], [45.0, 0.0, 35.0]);
     let top = face_at(&k, &base, [20.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
@@ -1950,18 +1952,34 @@ fn joints_overlapping_only_in_part_are_refused_in_either_order() {
     ] {
         assert_eq!(joints.len(), 1, "one joint found from both faces");
     }
-    let foot = edge_at(&k, &web, [45.0, 50.0, 10.0]);
-    let whole = edge::interval(&web, foot).unwrap();
-    let curve = edge::curve(&web, foot).unwrap().unwrap().clone();
-    let at_y0 = curve.evaluate_point(&k, whole.min()).unwrap().y.abs() < 1e-9;
-    let (t0, t1) = (whole.min(), whole.max());
-    let cut = 0.6 * (t1 - t0);
-    let part = if at_y0 {
-        Extent1d::from_min_max(t0, t0 + cut)
-    } else {
-        Extent1d::from_min_max(t1 - cut, t1)
+    // the edge on the joint's line, kept over the 60 at its end at y = 0 or the 60 at y = 100
+    let shorten = |k: &Kernel, body: &mut Brep, at_start: bool| {
+        let e = edge_at(k, body, [45.0, 50.0, 10.0]);
+        let whole = edge::interval(body, e).unwrap();
+        let curve = edge::curve(body, e).unwrap().unwrap().clone();
+        let from_y0 = curve.evaluate_point(k, whole.min()).unwrap().y.abs() < 1e-9;
+        let (t0, t1) = (whole.min(), whole.max());
+        let kept = 0.6 * (t1 - t0);
+        let part = if from_y0 == at_start {
+            Extent1d::from_min_max(t0, t0 + kept)
+        } else {
+            Extent1d::from_min_max(t1 - kept, t1)
+        };
+        edge::set_interval(body, e, &part).unwrap();
     };
-    edge::set_interval(&mut web, foot, &part).unwrap();
+    shorten(&k, &mut web, true);
+    for joints in [
+        joints_between(&k, &web, side, &base, top).unwrap(),
+        joints_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        let [joint] = joints.as_slice() else {
+            panic!("one joint, the longer: {}", joints.len());
+        };
+        let over = joint.natural_interval();
+        let ends = [over.min(), over.max()].map(|t| joint.evaluate_point(&k, t).unwrap());
+        assert!((ends[0].distance(ends[1]) - 100.0).abs() < 1e-9, "{ends:?}");
+    }
+    shorten(&k, &mut base, false);
     for got in [
         joints_between(&k, &web, side, &base, top),
         joints_between(&k, &base, top, &web, side),

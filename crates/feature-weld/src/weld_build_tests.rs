@@ -9,7 +9,7 @@ use std::f64::consts::TAU;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
-use super::{WeldBuildRefusal, WeldNotice, build_weld};
+use super::{BuiltWeld, WeldBuildRefusal, WeldEdit, WeldNotice, build_weld, fillet_picks_closed, sides_left_out};
 use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSection, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 use crate::weld_spot::SpotNotice;
@@ -7606,6 +7606,74 @@ fn an_open_corner_has_an_inside_and_an_outside_w443() {
     }
 }
 
+/// Plates 10 thick prepared from both faces, a V on one side and a V 3 deep on the other. With the
+/// plates' top faces named in `area` the other side is read from those faces too and lies wholly in
+/// the arrow side's bead: that one alone is built, and the weld says so. With the groove's faces
+/// alone each side is built in its own groove and nothing is said.
+#[test]
+fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], 0.0, a[1]], end: [b[0], 0.0, b[1]] };
+    // the edge 1 from the middle at z 5, 5 from it at the top and the bottom; 100 long
+    let plate = |side: f64| -> Body {
+        let corners = [[60.0, 0.0], [5.0, 0.0], [1.0, 5.0], [5.0, 10.0], [60.0, 10.0]].map(|[x, z]| [side * x, z]);
+        let outline: Vec<Curve> = (0..5).map(|i| l(corners[i], corners[(i + 1) % 5])).collect();
+        profiles::extrude_curves(&outline, [0.0, 1.0, 0.0], 100.0, true).unwrap()
+    };
+    let (left, right) = (plate(-1.0), plate(1.0));
+    let parts = [("left", &left), ("right", &right)];
+    let pick = |name: &str, body: &Body, n: [f64; 3], p: [f64; 3]| face(name, face_at(body, n, p), p);
+    // the upper bevel's normal, square to its run of 4 across and 5 up
+    let k = 41.0_f64.sqrt();
+    let groove =
+        vec![pick("left", &left, [5.0 / k, 0.0, 4.0 / k], [-3.0, 50.0, 7.5]), pick("right", &right, [-5.0 / k, 0.0, 4.0 / k], [3.0, 50.0, 7.5])];
+    let area = vec![pick("left", &left, UP, [-30.0, 50.0, 10.0]), pick("right", &right, UP, [30.0, 50.0, 10.0])];
+    let weld = |picks: Vec<(&str, Vec<WeldPick>)>| {
+        let s = saved("butt", &[("h", 1.0)], picks, |s| {
+            // (TIG: one bead a side, not laid in passes)
+            (s.groove, s.face, s.both_sides, s.process) = ("v".into(), "flat".into(), true, Some("141".into()));
+            let size = [("s".to_owned(), 3.0)].into_iter().collect();
+            s.other_side = Some(WeldOtherSide { penetration: "partial".into(), size, ..WeldOtherSide::of(s) });
+        });
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+        // each bead's volume, bottom and top
+        let beads: Vec<[f64; 3]> = got
+            .bodies
+            .iter()
+            .map(|b| {
+                let bounds = b.exact_bounds().unwrap();
+                [b.volume_at(1e-9).unwrap(), bounds.min.z, bounds.max.z]
+            })
+            .collect();
+        let why = got.notices.iter().find_map(|n| if let WeldNotice::OtherSideNotBuilt { why } = n { Some(why.clone()) } else { None });
+        (beads, why)
+    };
+    // the V: 2 wide at its root, 10 at the top, 5 deep; 3 deep it is 10 - 2 * 4 * 3 / 5 = 5.2 wide
+    // at its root
+    let (deep, shallow) = ((2.0 + 10.0) / 2.0 * 5.0 * 100.0, (5.2 + 10.0) / 2.0 * 3.0 * 100.0);
+    let near = |got: &[[f64; 3]], want: &[[f64; 3]]| {
+        got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() <= 1e-6 * w.max(1.0))
+    };
+    let (beads, why) = weld(vec![("groove", groove.clone()), ("area", area)]);
+    assert!(near(&beads, &[[deep, 5.0, 10.0]]), "{beads:?}");
+    assert_eq!(why.as_deref(), Some(super::FAR_SIDE_IS_FILLED));
+    let (beads, why) = weld(vec![("groove", groove)]);
+    assert!(near(&beads, &[[deep, 5.0, 10.0], [shallow, 0.0, 3.0]]), "{beads:?}");
+    assert_eq!(why, None);
+}
+
+/// An other side's bead that lies wholly in the arrow side's leaves nothing once it is cut back:
+/// the weld says so, and keeps what the other side's builder told.
+#[test]
+fn an_other_side_cut_to_nothing_is_told() {
+    let bead = |to: [f64; 3]| BuiltWeld { bodies: vec![block([0.0; 3], to)], notices: Vec::new() };
+    let mut built = bead([10.0, 5.0, 5.0]);
+    let spot = WeldNotice::SpotJoinsNothing { count: 1 };
+    let far = BuiltWeld { notices: vec![spot.clone()], ..bead([10.0, 5.0, 3.0]) };
+    super::other_side_added(&mut built, Ok(far), true);
+    assert_eq!(built.bodies.len(), 1);
+    assert_eq!(built.notices, [WeldNotice::OtherSideNotBuilt { why: super::FAR_SIDE_IS_FILLED.to_owned() }, spot]);
+}
+
 /// The volume of `bead` inside `part`.
 fn inside_of(bead: &Body, part: &Body) -> f64 {
     match solidcraft_kernel::boolean(bead, part, BoolOp::Intersect) {
@@ -13111,6 +13179,32 @@ fn lengths_all_around_a_box_of_notched_walls_fill_no_notch_they_do_not_reach_w48
     });
 }
 
+/// All around a post with one side flush with the plate's edge, every edge of its foot picked (a
+/// loop by itself, W127): the flush side has no bead, so the weld is not all around and says so, as
+/// 0.69.0 did, with the beads the picks alone give. Away from the edge the same picks say nothing.
+#[test]
+fn all_around_every_edge_of_a_foot_with_a_flush_side_tells_the_side_left_out() {
+    let post = block([-20.0, -20.0, 0.0], [20.0, 20.0, 40.0]);
+    let foot = [[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [-20.0, 0.0, 0.0], [0.0, -20.0, 0.0]];
+    let picks: Vec<WeldPick> = foot.iter().map(|&p| edge_pick("post", post.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p)).collect();
+    let weld = |plate: &Body, size: f64, all_around: bool| {
+        let s = saved("fillet", &[("a", size)], vec![("line", picks.clone())], |s| (s.face, s.all_around) = ("flat".into(), all_around));
+        assert!(fillet_picks_closed(&s, &[("post", &post), ("plate", plate)]));
+        build_weld(&s, &[("post", &post), ("plate", plate)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let volume = |weld: &BuiltWeld| weld.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let told = |weld: &BuiltWeld| weld.notices.iter().any(|n| matches!(n, WeldNotice::AroundNotBuilt { .. }));
+    let flush = block([-60.0, -20.0, -8.0], [60.0, 60.0, 0.0]);
+    for size in [3.0, 6.0] {
+        let (around, picked) = (weld(&flush, size, true), weld(&flush, size, false));
+        assert!(told(&around), "a{size}: {:?}", around.notices);
+        assert!(!told(&picked) && sides_left_out(&picked.notices), "a{size}: {:?}", picked.notices);
+        assert!((volume(&around) - volume(&picked)).abs() < 1e-6 * volume(&picked), "a{size}: {} {}", volume(&around), volume(&picked));
+    }
+    let free = weld(&block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]), 3.0, true);
+    assert!(!sides_left_out(&free.notices), "{:?}", free.notices);
+}
+
 /// WS6 (weld test guide): all around under a lid laid on a box's four walls, which stand apart at
 /// the notched corners: picked inside, one bead inside every wall and in the notches (All around keeps
 /// its side, so the outer sides, flush with the lid's edges, are not told); it laid the picked wall only.
@@ -14458,6 +14552,175 @@ fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
     }
 }
 
+/// #24180 W49: two spots from one click each on the upper sheet's top, no sheet below named, over
+/// a third sheet flush under the lower one on the left half only (x from -20 to 0). The left spot
+/// goes through three sheets (3T), the right one through two (2T): both build, and the weld tells
+/// the right spot's stack against the first's, each by its parts' names, top sheet first. Spots
+/// that all go through the same sheets tell nothing.
+#[test]
+fn spots_through_different_sheet_stacks_say_so() {
+    let [lower, upper] = sheets(false);
+    let bottom = block([-20.0, -20.0, -1.0], [0.0, 20.0, 0.0]);
+    let parts = [("lower", &lower), ("upper", &upper), ("bottom", &bottom)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let weld = |points: &[[f64; 3]]| {
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        build_weld(&saved("spot", &[("d", 5.0)], vec![("point", picks)], |_| {}), &parts).unwrap_or_else(|e| panic!("{points:?}: {e}"))
+    };
+    let mixed = weld(&[[-8.0, -6.0, 2.5], [8.0, 6.0, 2.5]]);
+    assert!(!mixed.bodies.is_empty());
+    let differs: Vec<_> = mixed.notices.iter().filter(|n| matches!(n, WeldNotice::StackDiffers { .. })).collect();
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        differs,
+        vec![&WeldNotice::StackDiffers { spot: 2, sheets: names(&["upper", "lower"]), first_spot: 1, first: names(&["upper", "lower", "bottom"]) }],
+        "{:?}",
+        mixed.notices
+    );
+    let told = differs[0].told().expect("told");
+    assert_eq!((told.code, told.values.clone()), ("stack_differs", vec![("spot", 2.0), ("count", 2.0), ("first_spot", 1.0), ("first_count", 3.0)]));
+    for same in [[[-8.0, -6.0, 2.5], [-12.0, 6.0, 2.5]], [[8.0, -6.0, 2.5], [12.0, 6.0, 2.5]]] {
+        let got = weld(&same);
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::StackDiffers { .. })), "{same:?}: {:?}", got.notices);
+    }
+    // a spot left out keeps its number: the third spot is still told as spot 3
+    let picks = [[-8.0, -6.0, 2.5], [-12.0, 6.0, 2.5], [8.0, 6.0, 2.5]].map(|p| face("upper", top, p)).to_vec();
+    let left_out = saved("spot", &[("d", 5.0)], vec![("point", picks)], |s| {
+        s.sections = vec![WeldSection { number: 2, skip: true, ..WeldSection::default() }];
+    });
+    let got = build_weld(&left_out, &parts).unwrap();
+    assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::StackDiffers { spot: 3, first_spot: 1, .. })), "{:?}", got.notices);
+    // a lone mark picked first, where the lower sheet has ended, joins nothing: spot 3 (2T) is
+    // told against spot 2 (3T), the first that joins a stack
+    let short = block([-20.0, -20.0, 0.0], [15.0, 20.0, 1.0]);
+    let parts = [("lower", &short), ("upper", &upper), ("bottom", &bottom)];
+    let picks = [[18.0, 0.0, 2.5], [-8.0, -6.0, 2.5], [8.0, 6.0, 2.5]].map(|p| face("upper", top, p)).to_vec();
+    let got = build_weld(&saved("spot", &[("d", 5.0)], vec![("point", picks)], |_| {}), &parts).unwrap();
+    let differs: Vec<_> = got.notices.iter().filter(|n| matches!(n, WeldNotice::StackDiffers { .. })).collect();
+    assert_eq!(
+        differs,
+        vec![&WeldNotice::StackDiffers { spot: 3, sheets: names(&["upper", "lower"]), first_spot: 2, first: names(&["upper", "lower", "bottom"]) }],
+        "{:?}",
+        got.notices
+    );
+}
+
+/// #24180 W48: a spot weld picked with the upper sheet's top edge at y = -20 (40 mm long) and a
+/// click on the top face beside it lays its spots in a row 5 mm in from the edge: 4 by count, a
+/// spot in the middle of each quarter of the edge, or one every 15 mm, centred (x = -15,
+/// 0 and 15). Spots of 5 mm through a 1 mm sheet are told against ISO 14373: the end spot 5 mm
+/// from the edge's end and the inset 5, each under 1.25 d = 6.25, and the spacing (10 or 15)
+/// under 16 t = 16. A click on the edge's own line, a count without its inset, a count past
+/// 10000 or a pitch giving more are refused; a spot weld saved before rows, a `line` pick
+/// without o, builds its clicked spot as it did.
+#[test]
+fn spots_in_a_row_along_an_edge_by_count_or_pitch() {
+    use crate::weld_build::SpotRowRule as Rule;
+    let [lower, upper] = sheets(false);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let edge = (0..upper.edge_count())
+        .find(|&e| solidcraft_kernel::picks::edge_distance(&upper, e, [0.0, -20.0, 2.5].into()).unwrap().is_some_and(|d| d < 1e-9))
+        .expect("the top edge at y = -20");
+    let row = |size: &[(&str, f64)], click: [f64; 3]| {
+        let line = WeldPick { edge: Some([0.0, -20.0, 2.5]), face: None, ..face("upper", edge, [0.0, -20.0, 2.5]) };
+        saved("spot", size, vec![("line", vec![line]), ("point", vec![face("upper", top, click)])], |_| {})
+    };
+    // the spots' middles across the sheets, by their bodies, and the row's notices
+    let middles = |s: &WeldSettings| {
+        let built = build_weld(s, &parts).unwrap_or_else(|e| panic!("{:?}: {e}", s.size));
+        let mut xy: Vec<[i64; 2]> = built
+            .bodies
+            .iter()
+            .map(|b| b.exact_bounds().unwrap())
+            .map(|b| [((b.min.x + b.max.x) * 5.0).round() as i64, ((b.min.y + b.max.y) * 5.0).round() as i64])
+            .collect();
+        xy.sort_unstable();
+        xy.dedup();
+        let told: Vec<(Rule, f64, f64)> = built
+            .notices
+            .iter()
+            .filter_map(|n| match n {
+                WeldNotice::SpotRow { rule, value, passes } => Some((*rule, *value, *passes)),
+                _ => None,
+            })
+            .collect();
+        (xy, told)
+    };
+    // tenths of a millimetre
+    let at = |xs: &[i64]| xs.iter().map(|x| [x * 10, -150]).collect::<Vec<_>>();
+    let near = |got: &[(Rule, f64, f64)], want: &[(Rule, f64, f64)]| {
+        got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9 && (a.2 - b.2).abs() < 1e-9)
+    };
+    let (xy, told) = middles(&row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -10.0, 2.5]));
+    assert_eq!(xy, at(&[-15, -5, 5, 15]));
+    assert!(near(&told, &[(Rule::EndGap, 5.0, 6.25), (Rule::Inset, 5.0, 6.25), (Rule::Spacing, 10.0, 16.0)]), "{told:?}");
+    let (xy, told) = middles(&row(&[("d", 5.0), ("o", 5.0), ("e", 15.0)], [3.0, -10.0, 2.5]));
+    assert_eq!(xy, at(&[-15, 0, 15]));
+    assert!(near(&told, &[(Rule::EndGap, 5.0, 6.25), (Rule::Inset, 5.0, 6.25), (Rule::Spacing, 15.0, 16.0)]), "{told:?}");
+    // the click only names the face: the kernel offsets the edge into it, so a click on the
+    // edge's own line lays the same row
+    let (xy, _) = middles(&row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -20.0, 2.5]));
+    assert_eq!(xy, at(&[-15, -5, 5, 15]));
+    // an inset wider than the flange is off the face: refused
+    let wide = build_weld(&row(&[("d", 5.0), ("o", 500.0), ("n", 4.0)], [3.0, -10.0, 2.5]), &parts);
+    assert!(wide.as_ref().is_err_and(|e| e.to_string().contains("give a smaller `o`")), "{:?}", wide.map(|b| b.bodies.len()));
+    let mut no_inset = row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -10.0, 2.5]);
+    no_inset.size.remove("o");
+    assert!(no_inset.validate().is_err(), "a count needs its inset");
+    let mut past = row(&[("d", 5.0), ("o", 5.0), ("n", 4.0)], [3.0, -10.0, 2.5]);
+    past.size.insert("n".into(), 20_000.0);
+    assert!(past.validate().is_err(), "a count past 10000");
+    let fine = build_weld(&row(&[("d", 5.0), ("o", 5.0), ("e", 0.001)], [3.0, -10.0, 2.5]), &parts);
+    assert!(fine.as_ref().is_err_and(|e| e.to_string().contains("more than 10000")), "{:?}", fine.map(|b| b.bodies.len()));
+    // saved before rows: a `line` pick, no o, the clicked spot
+    let mut before = row(&[("d", 5.0), ("e", 15.0)], [3.0, -10.0, 2.5]);
+    before.validate().unwrap_or_else(|e| panic!("a spot saved before rows: {e}"));
+    before.size.remove("e");
+    let (xy, told) = middles(&before);
+    assert_eq!(xy, vec![[30, -100]], "the clicked spot");
+    assert!(told.is_empty(), "{told:?}");
+}
+
+/// #24180 W48 review: a row round a hole's rim (radius 5 through the upper sheet) lays each spot
+/// 2 mm in on the face, the far side of the hole too, where the line to the click points into
+/// the hole (radius 7 every time); by a pitch of a quarter of the radius 7 row line, 4 spots, the
+/// start once. The pitch is measured on that line, where the spots are (review on #32481): a
+/// quarter of the radius 5 rim itself lays 5.
+#[test]
+fn a_row_round_a_hole_s_rim_stays_on_the_face_and_comes_round_once() {
+    let [lower, plain] = sheets(false);
+    let hole = solidcraft_kernel::cylinder([0.0, 0.0, 1.0].into(), UP.into(), 5.0, 3.0).unwrap();
+    let upper = solidcraft_kernel::boolean(&plain, &hole, BoolOp::Cut).unwrap().unwrap();
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [10.0, 0.0, 2.5]);
+    let rim = (0..upper.edge_count())
+        .find(|&e| solidcraft_kernel::picks::edge_distance(&upper, e, [5.0, 0.0, 2.5].into()).unwrap().is_some_and(|d| d < 1e-9))
+        .expect("the hole's top rim");
+    let quarter = std::f64::consts::TAU * 7.0 / 4.0;
+    let rim_quarter = std::f64::consts::TAU * 5.0 / 4.0;
+    for (size, count) in
+        [([("d", 2.0), ("o", 2.0), ("n", 4.0)], 4), ([("d", 2.0), ("o", 2.0), ("e", quarter)], 4), ([("d", 2.0), ("o", 2.0), ("e", rim_quarter)], 5)]
+    {
+        let line = WeldPick { edge: Some([5.0, 0.0, 2.5]), face: None, ..face("upper", rim, [5.0, 0.0, 2.5]) };
+        let s = saved("spot", &size, vec![("line", vec![line]), ("point", vec![face("upper", top, [10.0, 0.0, 2.5])])], |_| {});
+        let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{size:?}: {e}"));
+        let mut middles: Vec<[i64; 2]> = built
+            .bodies
+            .iter()
+            .map(|b| b.exact_bounds().unwrap())
+            .map(|b| [((b.min.x + b.max.x) * 5.0).round() as i64, ((b.min.y + b.max.y) * 5.0).round() as i64])
+            .collect();
+        middles.sort_unstable();
+        middles.dedup();
+        assert_eq!(middles.len(), count, "{size:?}: {middles:?}");
+        for [x, y] in &middles {
+            let r = ((x * x + y * y) as f64).sqrt() / 10.0;
+            assert!((r - 7.0).abs() < 0.15, "{size:?}: a spot at radius {r}, {middles:?}");
+        }
+    }
+}
+
 /// W24 wiring review: a spot under an upper sheet tilted 5° about y through the spot (touching
 /// it there), picked on the lower sheet's underside, is built exactly on the faces (the curved
 /// site's bodies, the pin cut by the tilted face) and tells both of the upper sheet's faces
@@ -14829,12 +15092,12 @@ fn a_bead_told_clear_of_a_part_is_not_cut_there_again_w205() {
         super::keep_clear(std::slice::from_ref(&bead), &parts, &[true, false]);
         assert!(super::known_clear(&bead, &web) && !super::known_clear(&bead, &wall) && !super::known_clear(&web, &wall));
         // the wall takes the last millimetre: 9 x 2 x 2
-        let left = volumes(&super::out_of_parts(vec![bead.clone()], &parts));
+        let left = volumes(&super::out_of_parts(vec![bead.clone()], &parts).0);
         assert!(left.len() == 1 && (left[0] - 36.0).abs() < 1e-6, "{left:?}");
     });
     assert!(!super::known_clear(&bead, &web), "nothing kept after it");
     // told nothing: 4 x 2 x 2 and 3 x 2 x 2 are left
-    let mut left = volumes(&super::out_of_parts(vec![bead.clone()], &parts));
+    let mut left = volumes(&super::out_of_parts(vec![bead.clone()], &parts).0);
     left.sort_by(f64::total_cmp);
     assert!(left.len() == 2 && (left[0] - 12.0).abs() < 1e-6 && (left[1] - 16.0).abs() < 1e-6, "{left:?}");
 }
@@ -19167,7 +19430,8 @@ fn near2(got: [f64; 2], want: [f64; 2]) -> bool {
 /// 6a: a fillet's From/To is one length from the end its saved start touches: 20 from 5 along the
 /// web's 40 foot (y -20 to 20) covers y -15 to 5 from the end at y = -20 and -5 to 15 from the end
 /// at y = 20, 20 of its triangle of 12.5 (legs 5). Running past the far end it stops there, with a
-/// notice; starting past it, it is refused. The run it tells for the drag arrows starts at that
+/// notice that names the joint's 40 mm (a From/To's own, not the one for a row of lengths);
+/// starting past it, it is refused. The run it tells for the drag arrows starts at that
 /// end.
 #[test]
 fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
@@ -19196,7 +19460,14 @@ fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
     let past = build_weld(&settings(-20.0, [30.0, 20.0]), &parts).unwrap_or_else(|e| panic!("{e}"));
     assert!(near2(reach_along(&past.bodies, 1), [10.0, 20.0]), "{:?}", reach_along(&past.bodies, 1));
     assert!(
-        matches!(past.notices.as_slice(), [WeldNotice::ExtentPastEnd { .. }, WeldNotice::PathLength { .. }, WeldNotice::PathRun { .. }]),
+        matches!(
+            past.notices.as_slice(),
+            [
+                WeldNotice::ExtentPastEnd { length },
+                WeldNotice::PathLength { .. },
+                WeldNotice::PathRun { .. }
+            ] if (length - 40.0).abs() < 1e-6
+        ),
         "{:?}",
         past.notices
     );
@@ -26222,6 +26493,13 @@ fn the_curved_builder_is_chosen_from_the_picks_curvedchosen() {
         // and it still gets its bead (the 90° cope the builders before it built, tubepast135)
         let bead = volume_of(&built(&s, &[("rod", &rod), ("tube", &tube)]));
         assert!(bead > 0.0, "{degrees}°: no bead");
+        // a preview a newer one superseded is refused, not built by the builders before the curved
+        // one: the weld editor would keep that weld for OK (rev-big-36 on #35311)
+        let edit = WeldEdit::default();
+        let task = edit.next_task();
+        edit.next_task();
+        assert!(task.build(&s, &[("rod", &rod), ("tube", &tube)]).is_err(), "{degrees}°: a superseded preview built a weld");
+        assert!(edit.next_task().build(&s, &[("rod", &rod), ("tube", &tube)]).is_ok(), "{degrees}°: the current preview builds");
     }
     let plate = block([-20.0, -20.0, -8.0], [20.0, 20.0, 0.0]);
     let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [0.0, 0.0, 1.0].into(), 6.0, 30.0).unwrap();

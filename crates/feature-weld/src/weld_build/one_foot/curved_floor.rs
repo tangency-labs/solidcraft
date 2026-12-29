@@ -347,7 +347,7 @@ pub(super) fn beside_touching(
     if all.bodies.is_empty() {
         return Err(NOT_ON_FOOT);
     }
-    all.bodies = out_of_parts(std::mem::take(&mut all.bodies), parts);
+    all.bodies = out_of_parts(std::mem::take(&mut all.bodies), parts).0;
     // (its length: the feet that touch and the ones laid beside them; not known where one of those has no bead)
     let off_too = meant.iter().any(|&k| !feet[k].touches());
     if touched && off_too && !s.all_around {

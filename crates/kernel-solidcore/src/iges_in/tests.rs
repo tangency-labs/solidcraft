@@ -382,6 +382,71 @@ fn groups_and_subfigure_instances_keep_names_structure_and_placements() {
     }
 }
 
+/// `text` with `status` as the status number of each entity in `seqs`.
+fn with_status(text: &str, seqs: &[usize], status: &str) -> String {
+    let marked = |line: &str| match line.as_bytes().get(72) {
+        Some(b'D') if line[73..80].trim().parse().is_ok_and(|seq| seqs.contains(&seq)) => format!("{}{status}{}", &line[..64], &line[72..]),
+        _ => line.to_string(),
+    };
+    text.lines().map(marked).collect::<Vec<_>>().join("\n")
+}
+
+/// The entities of type `typ`, in file order.
+fn entities(text: &str, typ: i64) -> Vec<usize> {
+    let f = parse(text.as_bytes(), &utf8_field).unwrap();
+    let mut seqs: Vec<usize> = f.des.iter().filter(|(_, d)| d.typ == typ).map(|(s, _)| *s).collect();
+    seqs.sort_unstable();
+    seqs
+}
+
+/// #39407: a solid or a sheet the file marks as blanked is read hidden, and is still there; a body
+/// sewn from surfaces is hidden when all of them are.
+#[test]
+fn a_blanked_body_is_read_hidden() {
+    let hidden = |text: &str| {
+        let imp = iges_import(text).unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert!(imp.bodies.iter().all(|b| measure(&b.body).unwrap().volume > 1.0));
+        imp.bodies.iter().map(|b| (b.name.clone(), b.hidden)).collect::<Vec<_>>()
+    };
+    let (a, b) = (box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap(), box_solid(Vec3::new(9.0, 0.0, 0.0), Vec3::new(12.0, 3.0, 4.0)).unwrap());
+    let bodies = [ExportBody { name: "BoxA".into(), body: &a, color: None }, ExportBody { name: "BoxB".into(), body: &b, color: None }];
+    let text = iges_export_bodies(&bodies, &StepHeader::default()).unwrap();
+    let solids = entities(&text, 186);
+    let both = |a: bool, b: bool| vec![("BoxA".to_string(), a), ("BoxB".to_string(), b)];
+    assert_eq!(hidden(&text), both(false, false));
+    assert_eq!(hidden(&with_status(&text, &solids[1..], "01000000")), both(false, true));
+    // Leading zeros left blank, as some systems write them.
+    assert_eq!(hidden(&with_status(&text, &solids[..1], " 1 0 0 0")), both(true, false));
+
+    let mut ents = Vec::new();
+    let faces = trimmed_box(&mut ents, 0.0);
+    let text = iges_file(&ents);
+    let sewn = |seqs: &[usize]| hidden(&with_status(&text, seqs, "01000000")).into_iter().map(|b| b.1).collect::<Vec<_>>();
+    assert_eq!(sewn(&faces), [true]);
+    assert_eq!(sewn(&faces[..1]), [false]);
+}
+
+/// #39407: a hidden group or subfigure hides what belongs to it, unless its status leaves that to
+/// its members. The two copies of a part share a body, so hiding one of them hides neither and says so.
+#[test]
+fn a_blanked_group_hides_its_bodies() {
+    let text = assembly_file(1, 1.0);
+    let read = |seqs: &[usize], status: &str| {
+        let imp = iges_import(&with_status(&text, seqs, status)).unwrap();
+        assert_eq!(imp.bodies.len(), 2);
+        (imp.bodies.iter().map(|b| b.hidden).collect::<Vec<_>>(), imp.warnings)
+    };
+    let (group, copies, definitions) = (entities(&text, 402), entities(&text, 408), entities(&text, 308));
+    for seqs in [&group, &copies, &definitions] {
+        assert_eq!(read(seqs, "01000000"), (vec![true, true], vec![]), "{seqs:?}");
+    }
+    assert_eq!(read(&group, "01000001"), (vec![false, false], vec![]));
+    let (hidden, warnings) = read(&copies[..1], "01000000");
+    assert_eq!(hidden, [false, false]);
+    assert!(warnings.len() == 1 && warnings[0].contains("another copy of the same part is shown"), "{warnings:?}");
+}
+
 #[test]
 fn invalid_assembly_references_and_counts_fail_before_geometry() {
     for (params, message) in [
@@ -486,6 +551,8 @@ fn trim_loops_with_small_gaps_still_close() {
     assert!(rel(m.volume, 6000.0) < 1e-3 && rel(m.area, 2200.0) < 1e-3, "{} {}", m.volume, m.area);
     if let Ok(imp) = with_gap(0.5) {
         assert!(imp.bodies.iter().all(|b| !b.closed), "a 0.5 mm gap was closed");
+        // What is left open is named, with its size.
+        assert!(imp.warnings.iter().any(|w| w.contains("trim-loop joins stay open") && w.contains("0.500 mm")), "{:?}", imp.warnings);
     }
 }
 
@@ -715,9 +782,218 @@ fn a_surface_an_offset_surface_points_at_is_not_a_root() {
 /// A root surface of a kind the reader cannot take on its own is named in a warning.
 #[test]
 fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
-    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (118, 1, "1,1,0,0,0".into())];
+    let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (114, 0, "1,1,1,1".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
-    assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
+    assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 114 form 0)")), "{:?}", imp.warnings);
+}
+
+fn line_entity(a: [f64; 3], b: [f64; 3]) -> (i64, i64, String) {
+    (110, 0, format!("{:?},{:?},{:?},{:?},{:?},{:?}", a[0], a[1], a[2], b[0], b[1], b[2]))
+}
+
+/// A quadratic Bezier curve (126, K = 2, M = 2) through `p`.
+fn bezier_entity(p: [[f64; 3]; 3]) -> (i64, i64, String) {
+    let pts: Vec<String> = p.iter().map(|q| format!("{:?},{:?},{:?}", q[0], q[1], q[2])).collect();
+    (126, 0, format!("2,2,0,0,1,0,0.,0.,0.,1.,1.,1.,1.,1.,1.,{},0.,1.,0.,0.,1.", pts.join(",")))
+}
+
+/// The one body of an import: its area and its z extent.
+fn area_and_z(imp: &crate::StepImport) -> (f64, f64, f64) {
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    (m.area, m.bbox.min.z, m.bbox.max.z)
+}
+
+/// A ruled surface (118) between two parallel 20 mm lines 20 mm apart is one 400 mm² face at
+/// z = 0, read the same by equal parameter (form 1) and by equal arc length (form 0): on lines
+/// the two agree (#34069).
+#[test]
+fn a_ruled_surface_between_two_lines_is_one_face() {
+    for form in [0, 1] {
+        let ents = vec![line_entity([0.0; 3], [20.0, 0.0, 0.0]), line_entity([0.0, 20.0, 0.0], [20.0, 20.0, 0.0]), (118, form, "1,3,0,0".into())];
+        let imp = iges_import(&iges_file(&ents)).unwrap();
+        assert!(!imp.warnings.iter().any(|w| w.contains("not read")), "form {form}: {:?}", imp.warnings);
+        let (area, z0, z1) = area_and_z(&imp);
+        assert!(rel(area, 400.0) < 1e-9, "form {form}: area {area}");
+        assert!(z0.abs() < 1e-9 && z1.abs() < 1e-9, "form {form}: z from {z0} to {z1}");
+    }
+}
+
+/// DIRFLG 1 joins the first curve's start to the second curve's end: the second line written the
+/// other way round gives the same flat square, not a twisted one.
+#[test]
+fn a_ruled_surface_with_dirflg_joins_start_to_end() {
+    let ents = vec![line_entity([0.0; 3], [20.0, 0.0, 0.0]), line_entity([20.0, 20.0, 0.0], [0.0, 20.0, 0.0]), (118, 1, "1,3,1,0".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let (area, ..) = area_and_z(&imp);
+    assert!(rel(area, 400.0) < 1e-9, "area {area}");
+}
+
+/// A ruled surface between a curved B-spline (126) and the same curve 20 mm above it is that
+/// curve's straight extrusion: its area is the curve's length times 20. The length is summed
+/// over a fine polyline (error below 1e-8 of it). By arc length (form 0) the same curves are
+/// refused with a warning naming the entity: between curved B-splines that surface is in
+/// general no B-spline, and it is not approximated.
+#[test]
+fn a_ruled_surface_between_b_splines_is_exact_and_form_0_is_refused() {
+    let p = [[0.0, 0.0, 0.0], [10.0, 10.0, 0.0], [20.0, 0.0, 0.0]];
+    let up = p.map(|q| [q[0], q[1], 20.0]);
+    let at = |t: f64| [0, 1].map(|c| (1.0 - t) * (1.0 - t) * p[0][c] + 2.0 * t * (1.0 - t) * p[1][c] + t * t * p[2][c]);
+    let n = 100_000;
+    let length: f64 = (0..n)
+        .map(|k| {
+            let (a, b) = (at(k as f64 / n as f64), at((k + 1) as f64 / n as f64));
+            (b[0] - a[0]).det_hypot(b[1] - a[1])
+        })
+        .sum();
+    let ents = vec![bezier_entity(p), bezier_entity(up), (118, 1, "1,3,0,0".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(!imp.warnings.iter().any(|w| w.contains("not read")), "{:?}", imp.warnings);
+    let (area, z0, z1) = area_and_z(&imp);
+    assert!(rel(area, 20.0 * length) < 1e-6, "area {area} vs {}", 20.0 * length);
+    assert!(z0.abs() < 1e-9 && (z1 - 20.0).abs() < 1e-9, "z from {z0} to {z1}");
+
+    let ents = vec![bezier_entity(p), bezier_entity(up), (118, 0, "1,3,0,0".into())];
+    let r = iges_import(&iges_file(&ents));
+    let warnings = match &r {
+        Ok(imp) => imp.warnings.clone(),
+        Err(e) => vec![e.to_string()],
+    };
+    assert!(warnings.iter().any(|w| w.contains("DE 5 (type 118 form 0)") && w.contains("form 0")), "{warnings:?}");
+}
+
+/// A trimmed surface (144) with no outer curve over a ruled surface is the whole ruled surface,
+/// and the ruled surface is not imported a second time as a face of its own.
+#[test]
+fn a_trimmed_surface_over_a_ruled_surface_is_bounded_by_its_curves() {
+    let ents = vec![
+        line_entity([0.0; 3], [20.0, 0.0, 0.0]),
+        line_entity([0.0, 20.0, 0.0], [20.0, 20.0, 0.0]),
+        (118, 1, "1,3,0,0".into()),
+        (144, 0, "5,0,0,0".into()),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let (area, ..) = area_and_z(&imp);
+    assert!(rel(area, 400.0) < 1e-9, "area {area}");
+}
+
+/// A ruled surface whose curves are missing, are itself, are not curves or are not pointers at
+/// all is refused with a warning that names it, never a panic.
+#[test]
+fn a_ruled_surface_with_bad_curves_is_refused() {
+    for params in ["999,1,0,0", "-1,1,0,0", "3,1,0,0", "1,3,0,0", "1,1e308,0,0", "1,0,0,0"] {
+        let ents = vec![line_entity([0.0; 3], [20.0, 0.0, 0.0]), (118, 1, params.to_string())];
+        let r = std::panic::catch_unwind(|| iges_import(&iges_file(&ents)));
+        let Ok(r) = r else { panic!("panicked on {params}") };
+        let warnings = match r {
+            Ok(imp) => {
+                assert!(imp.bodies.is_empty(), "{params}: {:?}", imp.warnings);
+                imp.warnings
+            }
+            Err(e) => vec![e.to_string()],
+        };
+        assert!(warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{params}: {warnings:?}");
+    }
+}
+
+/// A ruled surface whose B-spline curve is only part of its knot range (V(0) = 0.25, V(1) =
+/// 0.75 of a line from (0, 0, 0) to (20, 0, 0)) is refused with a warning that names it, not
+/// read over the whole curve: read right it is 10 mm by 10 mm, 100 mm², and read whole 150 mm².
+#[test]
+fn a_ruled_surface_over_part_of_a_b_spline_is_refused() {
+    let part = (126, 0, "1,1,0,0,1,0,0.,0.,1.,1.,1.,1.,0.,0.,0.,20.,0.,0.,0.25,0.75,0.,0.,1.".to_string());
+    let ents = vec![part, line_entity([5.0, 10.0, 0.0], [15.0, 10.0, 0.0]), (118, 1, "1,3,0,0".into())];
+    let warnings = match iges_import(&iges_file(&ents)) {
+        Ok(imp) => {
+            assert!(imp.bodies.is_empty(), "{:?}", imp.warnings);
+            imp.warnings
+        }
+        Err(e) => vec![e.to_string()],
+    };
+    assert!(warnings.iter().any(|w| w.contains("DE 5 (type 118 form 1)") && w.contains("V(0)")), "{warnings:?}");
+    // Over the whole curve it is read: V(0) = 0, V(1) = 1.
+    let whole = (126, 0, "1,1,0,0,1,0,0.,0.,1.,1.,1.,1.,0.,0.,0.,20.,0.,0.,0.,1.,0.,0.,1.".to_string());
+    let ents = vec![whole, line_entity([0.0, 10.0, 0.0], [20.0, 10.0, 0.0]), (118, 1, "1,3,0,0".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let (area, ..) = area_and_z(&imp);
+    assert!(rel(area, 200.0) < 1e-9, "area {area}");
+}
+
+/// Between rational curves of unequal weights, the net solidcore makes is the ruled surface,
+/// but its v is not the file's: a point given by the file's (u, v) (as a 142 curve's start is)
+/// is `(1 - v) C1(u) + v C2(u)` (IGES §4.17). C1 is a rational quadratic with middle weight 2,
+/// whose middle point is (10, 0, 20/3); C2 a straight quadratic, whose middle point is
+/// (10, 20, 0); halfway across lies (10, 10, 10/3).
+#[test]
+fn a_ruled_surface_point_between_curves_of_unequal_weights_is_the_files() {
+    let rational = (126, 0, "2,2,0,0,0,0,0.,0.,0.,1.,1.,1.,1.,2.,1.,0.,0.,0.,10.,0.,10.,20.,0.,0.,0.,1.,0.,1.,0.".to_string());
+    let ents = vec![rational, bezier_entity([[0.0, 20.0, 0.0], [10.0, 20.0, 0.0], [20.0, 20.0, 0.0]]), (118, 1, "1,3,0,0".into())];
+    let text = iges_file(&ents);
+    let f = parse(text.as_bytes(), &|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap();
+    let t = Tr {
+        f: &f,
+        o: Out { lines: Vec::new() },
+        warnings: Vec::new(),
+        tol: 1e-5,
+        surf_cache: HashMap::new(),
+        curve_work: 0,
+        composites: Vec::new(),
+        splines: Vec::new(),
+        curves: HashMap::new(),
+    };
+    let near = |p: V3, q: V3| norm(sub(p, q)) < 1e-9;
+    let x = Xf::ID;
+    let p = t.surface_point(5, &x, 0.5, 0.0).unwrap();
+    assert!(near(p, [10.0, 0.0, 20.0 / 3.0]), "{p:?}");
+    let p = t.surface_point(5, &x, 0.5, 1.0).unwrap();
+    assert!(near(p, [10.0, 20.0, 0.0]), "{p:?}");
+    let p = t.surface_point(5, &x, 0.5, 0.5).unwrap();
+    assert!(near(p, [10.0, 10.0, 10.0 / 3.0]), "{p:?}");
+}
+
+/// Curves, points and notes that nothing points at are not read: the import says how many and
+/// where the first is. The curves a trimmed surface's boundary uses are in use and are not counted.
+#[test]
+fn free_wireframe_geometry_is_counted_in_a_warning() {
+    let mut ents = Vec::new();
+    trimmed_box(&mut ents, 0.0);
+    let used = ents.len();
+    ents.push((110, 0, "0.,0.,0.,50.,0.,0.".into()));
+    ents.push((100, 0, "0.,0.,0.,5.,0.,-5.,0.".into()));
+    ents.push((116, 0, "1.,2.,3.,0".into()));
+    ents.push((212, 0, "1,1,1.,1.,1,0.,0,0,0.,0.,0.,5HHello".into()));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    let first = 2 * used + 1;
+    let want = format!(
+        "2 free curves, 1 free point, 1 annotation not read: IGES import reads solids and surfaces (the first is DE {first} (type 110 form 0))"
+    );
+    assert_eq!(imp.warnings, [want]);
+}
+
+/// Copious data (106) is an annotation where its form draws on a view (centre lines, section
+/// hatching, witness lines) and a free curve where it is points or a path.
+#[test]
+fn copious_data_drawn_on_a_view_is_counted_as_an_annotation() {
+    // No whole number here but 0, 1 and 2: another would count as a pointer to that entity.
+    let points = "1,2,0.,0.,0.,0.5,0.5";
+    let mut ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
+    ents.extend([11, 63, 20, 21, 31, 38, 40].map(|form| (106, form, points.into())));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let want = "2 free curves, 5 annotations not read: IGES import reads solids and surfaces (the first is DE 3 (type 106 form 11))";
+    assert!(imp.warnings.iter().any(|w| w == want), "{:?}", imp.warnings);
+}
+
+/// The count of what was left out is said even where the file already has as many warnings as are
+/// kept.
+#[test]
+fn the_free_wireframe_count_is_kept_past_the_cap_on_warnings() {
+    let mut ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
+    ents.extend((0..205).map(|_| (118, 1, "1,1,0,0,0".into())));
+    ents.push((110, 0, "0.,0.,0.,50.,0.,0.".into()));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.warnings.iter().filter(|w| w.contains("(type 118 form 1)")).count(), 200);
+    assert!(imp.warnings.iter().any(|w| w.starts_with("1 free curve not read")), "{:?}", imp.warnings.last());
 }
 
 /// A B-spline surface whose u or v knots decrease (0, 9.8, 9.3, 1) is refused with a warning that
@@ -785,6 +1061,89 @@ fn a_hole_whose_first_trim_piece_is_reversed_stays_a_hole() {
     assert!(!imp.warnings.iter().any(|w| w.contains("not read") || w.contains("face #")), "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(rel(m.area, 84.0) < 1e-6, "area {}", m.area);
+}
+
+/// A plate with a square hole whose trim curves list their pieces from the last to the first, in
+/// both the model-space and the parameter-space curve: read from the end of the list the pieces
+/// run on, so the face is kept and its hole stays a hole.
+#[test]
+fn trim_pieces_listed_from_the_last_to_the_first_keep_the_face_and_its_hole() {
+    let mut ents: Vec<(i64, i64, String)> = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
+    let mut backwards = |corners: [[f64; 2]; 4]| {
+        // `trim_loop` round the corners the other way, then each line end to start.
+        let mut corners = corners;
+        corners.reverse();
+        let first = ents.len();
+        let on = trim_loop(&mut ents, 1, &corners.map(|[x, y]| [x, y, 0.0]), &corners.map(|[x, y]| [x / 10.0, y / 10.0]), &[]);
+        for line in ents.iter_mut().skip(first).filter(|e| e.0 == 110) {
+            let v: Vec<&str> = line.2.split(',').collect();
+            line.2 = [&v[3..], &v[..3]].concat().join(",");
+        }
+        on
+    };
+    let outer = backwards([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]);
+    let hole = backwards([[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]]);
+    ents.push((144, 0, format!("1,1,1,{outer},{hole}")));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("not read") || w.contains("face #")), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.area, 84.0) < 1e-6, "area {}", m.area);
+}
+
+/// A round shank whose side is one B-spline face, trimmed by a seam line, a full circle, the seam
+/// again and the other circle, listed from the last to the first (a bolt's shank in #12194). A full
+/// circle can't be turned by its ends, so the loop only closes read from the end of the list. The
+/// side was left out; now the shank is one solid.
+#[test]
+fn a_shank_whose_trim_pieces_are_listed_from_the_last_to_the_first_is_a_solid() {
+    let (r, h) = (4.0, 25.0);
+    let fmt = |p: [f64; 3]| format!("{:?},{:?},{:?}", p[0], p[1], p[2]);
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let knots = "0.,0.,0.,0.25,0.25,0.5,0.5,0.75,0.75,1.,1.,1.";
+    let weights = ["1.".to_string(), format!("{half:?}")];
+    let weights = (0..9).map(|i| weights[i % 2].clone()).collect::<Vec<_>>().join(",");
+    // The nine poles of a full circle at height z, counter-clockwise from (r, 0).
+    let poles =
+        |z: f64| [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0]].map(|[x, y]| [r * f64::from(x), r * f64::from(y), z]);
+    let list = |p: &[[f64; 3]]| p.iter().map(|&p| fmt(p)).collect::<Vec<_>>().join(",");
+    let circle = |p: &[[f64; 3]]| (126, 0, format!("8,2,1,1,0,0,{knots},{weights},{},0.,1.,0.,0.,1.", list(p)));
+    let (low, high) = (poles(0.0), poles(h));
+    let mut high_back = high;
+    high_back.reverse();
+    let mut ents: Vec<(i64, i64, String)> = vec![
+        // The side: u once round, v up.
+        (128, 0, format!("8,1,2,1,1,0,0,0,0,{knots},0.,0.,1.,1.,{weights},{weights},{},{},0.,1.,0.,1.", list(&low), list(&high))),
+        // The seam down, the upper circle clockwise, the seam up, the lower circle.
+        line_entity([r, 0.0, h], [r, 0.0, 0.0]),
+        circle(&high_back),
+        line_entity([r, 0.0, 0.0], [r, 0.0, h]),
+        circle(&low),
+        (102, 0, "4,3,5,7,9".into()),
+        // The same four in the side's (u, v).
+        line_entity([0.0, 1.0, 0.0], [0.0, 0.0, 0.0]),
+        line_entity([1.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+        line_entity([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]),
+        line_entity([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        (102, 0, "4,13,15,17,19".into()),
+        (142, 0, "0,1,21,11,1".into()),
+        (144, 0, "1,1,0,23".into()),
+    ];
+    // The ends, each on a plane whose normal its circle runs counter-clockwise about.
+    for (plane, edge) in [("0.,0.,1.,0.".to_string(), 9), (format!("0.,0.,-1.,{:?}", -h), 5)] {
+        ents.push((108, 0, plane));
+        let plane = 2 * ents.len() - 1;
+        ents.push((142, 0, format!("0,{plane},0,{edge},2")));
+        ents.push((144, 0, format!("{plane},1,0,{}", plane + 2)));
+    }
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].closed);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    // V = pi r² h = 400 pi mm³; A = 2 pi r h + 2 pi r² = 232 pi mm².
+    let (volume, area) = (400.0 * std::f64::consts::PI, 232.0 * std::f64::consts::PI);
+    assert!(rel(m.volume, volume) < 1e-6 && rel(m.area, area) < 1e-6, "{} {} vs {volume} {area}", m.volume, m.area);
 }
 
 /// The box of `trimmed_surfaces_sew_into_a_solid` with one edge written as a B-spline (126)
@@ -1044,8 +1403,290 @@ fn separate_named_surfaces_keep_their_names() {
     let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,7")), (406, 15, "1,4HLeft".into()), (406, 15, "1,5HRight".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1"]);
+    // A ruled surface named by a property after its two curves and flags.
+    let ents = vec![
+        line_entity([0.0; 3], [20.0, 0.0, 0.0]),
+        line_entity([0.0, 20.0, 0.0], [20.0, 20.0, 0.0]),
+        (118, 1, "1,3,0,0,0,1,7".into()),
+        (406, 15, "1,5HSheer".into()),
+    ];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Sheer"]);
     // The same two named alike take that name.
     let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,5")), (406, 15, "1,5HPanel".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Panel"]);
+}
+
+/// The net solidcore makes for a ruled surface runs u along the curves and v from the first to
+/// the second, as a ruled surface's (u, v) do in IGES: a 142 curve's parameters on it find their
+/// points (`surface_point`).
+#[test]
+fn a_ruled_net_runs_u_along_its_curves_and_v_across() {
+    use solidcore_record::brep::Curve;
+    let a = Curve::Line { start: [0.0; 3], end: [20.0, 0.0, 0.0] };
+    let b = Curve::Line { start: [0.0, 20.0, 5.0], end: [20.0, 20.0, 5.0] };
+    let made = solidcore_ops::surface::ruled(&a, &b, false).unwrap();
+    let face = &made.faces[0];
+    let net = Net::of_record(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap();
+    let ((u0, u1), (v0, v1)) = (net.u_range(), net.v_range());
+    let near = |p: V3, q: V3| norm(sub(p, q)) < 1e-9;
+    assert!(near(net.point(u0, v0).unwrap(), [0.0; 3]));
+    assert!(near(net.point(u1, v0).unwrap(), [20.0, 0.0, 0.0]));
+    assert!(near(net.point(u0, v1).unwrap(), [0.0, 20.0, 5.0]));
+    assert!(near(net.point(u1, v1).unwrap(), [20.0, 20.0, 5.0]));
+}
+
+/// A cylinder of radius `r` and height `h` on the z axis as separate trimmed surfaces: its side
+/// in two halves (y > 0 and y < 0, a cylinder surface each) and two caps (planes), every
+/// boundary a composite of lines and arcs written again for each face that uses it. With
+/// `respaced`, the seam lines of the second half are written as quadratic B-splines whose
+/// control point is a quarter of the way up: the same straight line, but its middle parameter
+/// is at 3/8 of the height, not 1/2.
+fn split_cylinder(ents: &mut Vec<(i64, i64, String)>, r: f64, h: f64, respaced: bool) {
+    fn push(ents: &mut Vec<(i64, i64, String)>, e: (i64, i64, String)) -> usize {
+        ents.push(e);
+        2 * ents.len() - 1
+    }
+    let origin = push(ents, (116, 0, "0.,0.,0.".into()));
+    let axis = push(ents, (123, 0, "0.,0.,1.".into()));
+    let side = push(ents, (192, 0, format!("{origin},{axis},{r:?}")));
+    let floor = push(ents, (108, 0, "0.,0.,1.,0.".into()));
+    let roof = push(ents, (108, 0, format!("0.,0.,1.,{h:?}")));
+    // An arc round the axis at height z, from (x0, 0) to (x1, 0) counter-clockwise.
+    let arc = |ents: &mut Vec<(i64, i64, String)>, z: f64, x0: f64, x1: f64| push(ents, (100, 0, format!("{z:?},0.,0.,{x0:?},0.,{x1:?},0.")));
+    let seam = |ents: &mut Vec<(i64, i64, String)>, x: f64, spline: bool| {
+        if spline {
+            let quarter = h / 4.0;
+            let p = format!("2,2,0,0,1,0,0.,0.,0.,1.,1.,1.,1.,1.,1.,{x:?},0.,0.,{x:?},0.,{quarter:?},{x:?},0.,{h:?},0.,1.,0.,0.,1.");
+            push(ents, (126, 0, p))
+        } else {
+            push(ents, (110, 0, format!("{x:?},0.,0.,{x:?},0.,{h:?}")))
+        }
+    };
+    let face = |ents: &mut Vec<(i64, i64, String)>, surface: usize, pieces: &[usize]| {
+        let list = pieces.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+        let comp = push(ents, (102, 0, format!("{},{list}", pieces.len())));
+        let on = push(ents, (142, 0, format!("0,{surface},0,{comp},2")));
+        push(ents, (144, 0, format!("{surface},1,0,{on}")));
+    };
+    // The half with y > 0, then the half with y < 0.
+    for (upper, spline) in [(true, false), (false, respaced)] {
+        let (x0, x1) = if upper { (r, -r) } else { (-r, r) };
+        let (bottom, top) = (arc(ents, 0.0, x0, x1), arc(ents, h, x0, x1));
+        let (near, far) = (seam(ents, x1, spline), seam(ents, x0, spline));
+        face(ents, side, &[bottom, near, top, far]);
+    }
+    for (surface, z) in [(floor, 0.0), (roof, h)] {
+        let (up, down) = (arc(ents, z, r, -r), arc(ents, z, -r, r));
+        face(ents, surface, &[up, down]);
+    }
+}
+
+/// Faces that write one shared edge with different parameters sew along it. A cylinder from
+/// four trimmed surfaces, the second half of its side with its seam lines written as
+/// respaced splines, imports as one closed solid of volume pi r^2 h, not as an open body of
+/// faces whose middle points miss each other (the edge was matched by its curve's middle
+/// parameter, and a trimmed surface from another exporter has its own).
+#[test]
+fn a_cylinder_of_split_trimmed_surfaces_is_one_closed_solid() {
+    let (r, h) = (5.0, 10.0);
+    for respaced in [false, true] {
+        let mut ents = Vec::new();
+        split_cylinder(&mut ents, r, h, respaced);
+        let imp = iges_import(&iges_file(&ents)).unwrap();
+        assert!(imp.warnings.is_empty(), "respaced {respaced}: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1, "respaced {respaced}");
+        assert!(imp.bodies[0].closed, "respaced {respaced}: the cylinder stayed an open body");
+        let m = measure(&imp.bodies[0].body).unwrap();
+        // V = integral_0^h pi r² dz = 250 pi mm³; A = 2 pi r h + 2 pi r² = 150 pi mm².
+        let (volume, area) = (250.0 * std::f64::consts::PI, 150.0 * std::f64::consts::PI);
+        assert!(rel(m.volume, volume) < 1e-5 && rel(m.area, area) < 1e-5, "respaced {respaced}: {} {} vs {volume} {area}", m.volume, m.area);
+    }
+}
+
+/// The same edge written twice with a different parameter run is one edge only when it is one
+/// curve: a straight seam and an arc between the same two corners stay apart.
+#[test]
+fn different_curves_between_the_same_corners_do_not_sew() {
+    let line = |a: V3, b: V3| Seg::along(0, |t| add(a, mul(sub(b, a), t)));
+    let (a, b) = ([5.0, 0.0, 0.0], [-5.0, 0.0, 0.0]);
+    let half = Seg::along(0, |t| [5.0 * (t * std::f64::consts::PI).det_cos(), 5.0 * (t * std::f64::consts::PI).det_sin(), 0.0]);
+    let straight = (Curve::Line { start: a, end: b }, [0.0, 1.0]);
+    let circle = (
+        Curve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 5.0 },
+        [0.0, std::f64::consts::PI],
+    );
+    assert!(same_curve(&line(a, b).pts, &straight, &line(a, b).reversed().pts, &straight, 1e-4));
+    assert!(!same_curve(&line(a, b).pts, &straight, &half.pts, &circle, 1e-4));
+    // A half circle written with its parameter run unevenly is still that half circle.
+    let uneven = Seg::along(0, |t| {
+        let u = t * t * (3.0 - 2.0 * t);
+        [5.0 * (u * std::f64::consts::PI).det_cos(), 5.0 * (u * std::f64::consts::PI).det_sin(), 0.0]
+    });
+    assert!(same_curve(&half.pts, &circle, &uneven.pts, &circle, 1e-6));
+    // Same endpoints and almost the same arc, but outside the file resolution.
+    let ellipse = (
+        Curve::Ellipse { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radii: [5.0, 5.001] },
+        [0.0, std::f64::consts::PI],
+    );
+    let bowed = Seg::along(0, |t| [5.0 * (t * std::f64::consts::PI).det_cos(), 5.001 * (t * std::f64::consts::PI).det_sin(), 0.0]);
+    assert!(!same_curve(&half.pts, &circle, &bowed.pts, &ellipse, 1e-6));
+    // Projection onto the full circle must not merge complementary half arcs.
+    let lower = Seg::along(0, |t| [5.0 * (t * std::f64::consts::PI).det_cos(), -5.0 * (t * std::f64::consts::PI).det_sin(), 0.0]);
+    let lower_curve = (circle.0.clone(), [std::f64::consts::PI, std::f64::consts::TAU]);
+    assert!(!same_curve(&half.pts, &circle, &lower.pts, &lower_curve, 1e-6));
+}
+
+#[test]
+fn open_edge_diagnostics_bound_work_and_describe_invalid_uses() {
+    let mut sw = Sewer { tol: 1e-6, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
+    let mut face = FaceB { surface: 0, sense: true, loops: vec![Vec::new()], color: None, name: None, hidden: false };
+    for k in 0..1025 {
+        sw.verts.push([k as f64, 0., 0.]);
+        sw.edges.push(Edge { curve: 0, rev: false, v: [k, (k + 1) % 1025], pts: [[0.; 3]; SAMPLES] });
+        face.loops[0].push((k, true));
+    }
+    let text = open_edges_text(&sw, &[face]);
+    assert!(text.contains("1025 edges"));
+    assert!(text.contains("distances omitted"));
+    let face = FaceB { surface: 0, sense: true, loops: vec![vec![(0, true), (0, true), (0, false)]], color: None, name: None, hidden: false };
+    let text = open_edges_text(&sw, &[face]);
+    assert!(text.contains("without one face use in each direction"));
+    assert!(!text.contains("one face only"));
+}
+
+#[test]
+fn trim_gap_closed_by_later_unions_is_not_reported_open() {
+    // Parsing requires at least one entity. This line only supplies a valid file;
+    // the drafts below define all geometry used by the sewing assertion.
+    let text = iges_file(&[(110, 0, "0.,0.,0.,0.,0.,1.".into())]);
+    let f = parse(text.as_bytes(), &|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap();
+    let mut t = Tr {
+        f: &f,
+        o: Out { lines: Vec::new() },
+        warnings: Vec::new(),
+        tol: 1e-5,
+        surf_cache: HashMap::new(),
+        curve_work: 0,
+        composites: Vec::new(),
+        splines: Vec::new(),
+        curves: HashMap::new(),
+    };
+    let mut sw = Sewer { tol: t.tol, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
+    // A--B is 0.150 mm; A--C and C--B are each 0.075 mm. All incident
+    // pieces exceed 3 mm, so the two short joins unite all three vertices.
+    let mut drafts = Vec::new();
+    for (a, b) in [(0., 0.15), (0., 0.075), (0.075, 0.15)] {
+        let p = [a, 0., 0.];
+        let q = [b, 0., 0.];
+        let far = [0., 10., 0.];
+        let line = |a, b| Seg::along(0, |u| add(a, mul(sub(b, a), u))).with(Shape::Line);
+        drafts.push(Draft { surface: 0, loops: vec![vec![line(p, far), line(far, q)]], color: None, name: None, hidden: false });
+    }
+    sew(&mut t, &mut sw, drafts);
+    assert!(!t.warnings.iter().any(|w| w.contains("trim-loop joins stay open")), "{:?}", t.warnings);
+}
+
+/// A 10 mm box written by our IGES export, with the first 504 edge line along x on y = z = 0
+/// (from x = `v[0]` to `v[3]`) rewritten as `edit(v)` gives it.
+fn box_with_edge_line_rewritten(edit: impl Fn(&[f64]) -> String) -> String {
+    let good = iges_export_bodies(
+        &[ExportBody { name: "B".into(), body: &box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(), color: None }],
+        &StepHeader::default(),
+    )
+    .unwrap();
+    // Parameter data by directory pointer (columns 65 to 72), continuation lines joined.
+    let mut data: Vec<(String, String)> = Vec::new();
+    for l in good.lines().filter(|l| l.as_bytes().get(72) == Some(&b'P') && l.len() >= 72) {
+        let de = l[64..72].trim().to_string();
+        match data.last_mut() {
+            Some((d, text)) if *d == de => text.push_str(&l[..64]),
+            _ => data.push((de, l[..64].to_string())),
+        }
+    }
+    // The 3D curves of the edge list: `504,n,` then five fields per edge, the curve first.
+    let (_, list) = data.iter().find(|(_, t)| t.starts_with("504,")).expect("an edge list");
+    let fields: Vec<&str> = list.trim_end().trim_end_matches(';').split(',').map(str::trim).collect();
+    let curves: Vec<&str> = fields.iter().skip(2).step_by(5).copied().collect();
+    let mut changed = false;
+    let text = good
+        .lines()
+        .map(|l| {
+            let edge_line = l.as_bytes().get(72) == Some(&b'P') && l.starts_with("110,") && curves.contains(&l[64..72].trim());
+            if changed || !edge_line {
+                return l.to_string();
+            }
+            let v: Vec<f64> = l[4..64].trim_end().trim_end_matches(';').split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if !(v.len() == 6 && [v[1], v[2], v[4], v[5]].iter().all(|c| c.abs() < 1e-9) && (v[3] - v[0]).abs() > 9.0) {
+                return l.to_string();
+            }
+            changed = true;
+            format!("{:<64}{}", edit(&v), &l[64..])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(changed, "no edge line along x on y = z = 0");
+    text
+}
+
+/// A 504 edge's line may run past its vertices: here one runs from x = -1 to 11 between vertices
+/// at 0 and 10. The edge is the part between its vertices, so the 10 mm box still sews into one
+/// closed solid of 10 × 10 × 10 = 1000 mm³, as it did when copies were matched by midpoint.
+#[test]
+fn iges_box_with_an_edge_line_past_its_vertices_imports_closed() {
+    let text = box_with_edge_line_rewritten(|v| {
+        let s = (v[3] - v[0]).signum();
+        format!("110,{:?},0.,0.,{:?},0.,0.;", v[0] - s, v[3] + s)
+    });
+    let imp = iges_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(imp.bodies[0].closed && rel(m.volume, 1000.0) < 1e-6, "volume {} {:?}", m.volume, imp.warnings);
+}
+
+/// A 504 edge whose vertices sit just off its curve still imports. The export writes a
+/// resolution of 1e-6 mm, so the reader's tolerance is its floor of 1e-5 mm; here one edge
+/// line is moved 2e-5 mm (twice that) off its vertices in y. Its vertices cannot bound the
+/// curve within tolerance, so the edge keeps the curve's own samples and still sews by its
+/// ends: one closed box. The faces are the planes x, y, z = 0 and 10, untouched, so the
+/// volume stays 10 × 10 × 10 = 1000 mm³.
+#[test]
+fn iges_box_with_a_vertex_just_off_its_edge_curve_imports_closed() {
+    let text = box_with_edge_line_rewritten(|v| format!("110,{:?},0.00002,0.,{:?},0.00002,0.;", v[0], v[3]));
+    let imp = iges_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(imp.bodies[0].closed && rel(m.volume, 1000.0) < 1e-6, "volume {} {:?}", m.volume, imp.warnings);
+}
+
+/// A box drawn in file units, written as IGES with its length unit swapped for `flag` and `label`.
+fn box_in_unit(size: Vec3, flag: u32, label: &str) -> String {
+    let b = box_solid(Vec3::ZERO, size).unwrap();
+    let body = ExportBody { name: "B".into(), body: &b, color: None };
+    let text = iges_export_bodies(&[body], &StepHeader { file_name: "t.igs".into(), ..Default::default() }).unwrap();
+    assert!(text.contains("1.0,2,2HMM,"), "the exporter's unit field moved");
+    text.replace("1.0,2,2HMM,", &format!("1.0,{flag},2H{label},"))
+}
+
+#[test]
+fn a_part_in_miles_or_kilometres_too_large_to_measure_is_said_so_at_import() {
+    for (flag, label, mm_per_unit) in [(5, "MI", 1_609_344.0), (7, "KM", 1e6)] {
+        let imp = iges_import(&box_in_unit(Vec3::new(20.0, 10.0, 5.0), flag, label)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{label}");
+        let max = imp.bodies[0].body.exact_bounds().unwrap().max;
+        assert!(rel(max.x, 20.0 * mm_per_unit) < 1e-9, "{label}: {max:?}");
+        // The kernel refuses to measure it (an error, never a NaN), and the import says why.
+        assert!(measure(&imp.bodies[0].body).is_err(), "{label}");
+        let said = imp.warnings.iter().find(|w| w.contains("too large to measure")).unwrap_or_else(|| panic!("{label}: {:?}", imp.warnings));
+        assert!(said.contains("solid 'B'") && said.contains("length unit") && said.contains("mm"), "{said}");
+    }
+}
+
+#[test]
+fn a_part_in_metres_that_can_be_measured_gets_no_size_warning() {
+    let imp = iges_import(&box_in_unit(Vec3::new(20.0, 10.0, 5.0), 6, "M ")).unwrap();
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(m.volume.is_finite() && rel(m.volume, 1e12) < 1e-6, "{}", m.volume);
+    assert!(!imp.warnings.iter().any(|w| w.contains("too large")), "{:?}", imp.warnings);
 }
