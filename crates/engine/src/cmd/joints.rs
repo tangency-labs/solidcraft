@@ -5841,32 +5841,24 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         && offset.is_none_or(|o| (o - was_offset).abs() <= 1e-9)
         && offset_x.is_none_or(|x| (x - was_offset_xy[0]).abs() <= 1e-9)
         && offset_y.is_none_or(|y| (y - was_offset_xy[1]).abs() <= 1e-9)
-        && bool_(p, "flip").is_none_or(|f| f == was_flip)
-        && !turns_other_way;
+        && bool_(p, "flip").is_none_or(|f| f == was_flip);
     // Otherwise a relation or a constraint whose type, offset, tilt or flip changes, or whose
     // sides move, starts again from where its parts are.
-    // Alignment changes the joint's local basis, not the authored motion coordinates.
+    // Alignment changes the joint's local basis, not the authored motion coordinates, and
+    // `reverse` turns the part the other way for the same value (#33564).
     // The UI also sends unchanged type/offset/flip fields with an alignment edit.
-    let alignment_only = (p.get("a_alignment").is_some() || p.get("b_alignment").is_some())
+    let values_stay = (p.get("a_alignment").is_some() || p.get("b_alignment").is_some() || turns_other_way)
         && !sides
         && kind.is_none_or(|k| k == was_kind)
         && offset.is_none_or(|o| (o - was_offset).abs() <= 1e-9)
         && offset_x.is_none_or(|x| (x - was_offset_xy[0]).abs() <= 1e-9)
         && offset_y.is_none_or(|y| (y - was_offset_xy[1]).abs() <= 1e-9)
         && angle.is_none()
-        && bool_(p, "flip").is_none_or(|f| f == was_flip)
-        && !turns_other_way;
-    let reseat = !alignment_only
+        && bool_(p, "flip").is_none_or(|f| f == was_flip);
+    let reseat = !values_stay
         && !tilt_only
-        && (kind.is_some()
-            || offset.is_some()
-            || offset_x.is_some()
-            || offset_y.is_some()
-            || angle.is_some()
-            || p.get("flip").is_some()
-            || turns_other_way
-            || sides);
-    if reseat || kind.is_some() {
+        && (kind.is_some() || offset.is_some() || offset_x.is_some() || offset_y.is_some() || angle.is_some() || p.get("flip").is_some() || sides);
+    if reseat || turns_other_way || kind.is_some() {
         s.pending_joint_bases.remove(&id);
     }
     if reseat {
@@ -5881,7 +5873,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     // An edit that places the joint again (Edit Joint's OK, Unsuppress) meets a loop it closes as
     // joint.create does: a joint saved as a conflict before create turned its part (#9687), or
     // unsuppressed after its part was turned away, is met then. A rename alone moves nothing.
-    let placed = reseat || tilt_only || bool_(p, "suppressed") == Some(false);
+    let placed = reseat || tilt_only || turns_other_way || bool_(p, "suppressed") == Some(false);
     if placed && sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
         sol = resolve(s);
     }

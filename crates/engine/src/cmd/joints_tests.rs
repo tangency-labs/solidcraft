@@ -845,6 +845,21 @@ fn a_hinge_reversed_turns_the_other_way() {
     run(&mut back, "joint.edit", json!({"joint": "Hinge", "reverse": true, "keep_in_place": true}));
     assert!(same_world(&world_of(&back, "LeafB"), &before));
     assert!(back.doc.assembly.joints[0].reverse && (back.doc.assembly.joints[0].values[0] - 60f64.to_radians()).abs() < 1e-9);
+    // An Insert constraint turns the same way: it keeps its value too, whether the edit says only
+    // `reverse` or sends the rest unchanged as the window does.
+    for rest in [json!({}), json!({"type": "revolute", "offset_x": 0, "offset_y": 0, "offset": 0, "flip": true})] {
+        let mut s = hinge(json!({}));
+        s.doc_mut().assembly.joints[0].constraint = Some(solidcraft_doc::joints::Constraint::Insert);
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+        let mut p = rest;
+        (p["joint"], p["reverse"]) = (json!("Hinge"), json!(true));
+        run(&mut s, "joint.edit", p.clone());
+        assert!((s.doc.assembly.joints[0].values[0] - 30f64.to_radians()).abs() < 1e-9, "{p}: {:?}", s.doc.assembly.joints[0].values);
+        assert!(
+            near(place(&s, "LeafB", Vec3::new(20.0, 0.0, 0.0)), place(&hinge_at(&mut hinge(json!({})), -30), "LeafB", Vec3::new(20.0, 0.0, 0.0))),
+            "{p}"
+        );
+    }
     // Only a revolute joint takes it; another type drops it.
     let e = back.execute("joint.edit", &json!({"joint": "Hinge", "type": "slider", "reverse": true})).unwrap_err().to_string();
     assert!(e.contains("`reverse` takes a revolute joint"), "{e}");

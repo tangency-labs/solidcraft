@@ -4274,7 +4274,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     // Offset X and Y go along world axes; the joint keeps them along A's frame
                     // (#23822). Left as shown on a joint that turns no other way, they aren't sent,
                     // so the joint keeps its own offsets and their expressions exactly.
-                    let turns = ["a", "b", "angle", "a_alignment", "b_alignment"].iter().any(|k| p.get(k).is_some())
+                    let turns = ["a", "b", "angle", "a_alignment", "b_alignment", "reverse"].iter().any(|k| p.get(k).is_some())
                         || f.flip != old.flip
                         || f.joint_kind() != old.kind;
                     if turns || [&f.offset[0], &f.offset[1]] != [&shown[0], &shown[1]] {

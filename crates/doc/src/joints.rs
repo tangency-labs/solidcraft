@@ -1103,12 +1103,12 @@ impl Joint {
     }
 
     /// The frame the joint's values turn and move B about and along: [`Joint::lateral_frame_a`],
-    /// turned over (`HALF_TURN_X`) for a joint that turns the other way. [`flip_of`] turns it back
+    /// turned over ([`half_turn_x`]) for a joint that turns the other way. [`flip_of`] turns it back
     /// before the offset, the angle and the mate, so whatever reads the two together (the solve,
     /// drags, motion, exports) has the direction, and at 0 B is where it is without it.
     pub fn offset_frame_a(&self, frame: Mat) -> Mat {
         let frame = self.lateral_frame_a(frame);
-        if self.turns_back() { mat_mul(&frame, &HALF_TURN_X) } else { frame }
+        if self.turns_back() { cad_geom::affine::concat(&half_turn_x(), &frame) } else { frame }
     }
 }
 
@@ -2910,8 +2910,10 @@ fn joint_values_storing(asm: &Assembly, stored: &Values) -> Values {
     vals
 }
 
-/// A half turn about x, which turns a frame's z over.
-const HALF_TURN_X: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+/// The half turn about x, which turns a frame's z over: y and z the other way, exactly.
+fn half_turn_x() -> Mat {
+    cad_geom::affine::scaling([0.0; 3], [1.0, -1.0, -1.0], None)
+}
 
 /// The turn and offset from A's joint frame ([`Joint::offset_frame_a`]) to B's: mated (B's z against A's, as faces meet)
 /// unless flipped. Two datum references (a plane or an axis on each side) both point along the
@@ -2923,8 +2925,8 @@ pub fn flip_of(j: &Joint) -> Mat {
     let mut m = rot_z(turn);
     m[3][2] = j.offset;
     let datums = matches!(j.a.snap, Snap::Plane { .. } | Snap::Axis { .. }) && matches!(j.b.snap, Snap::Plane { .. } | Snap::Axis { .. });
-    let m = if datums == j.flip { mat_mul(&m, &HALF_TURN_X) } else { m };
-    if j.turns_back() { mat_mul(&HALF_TURN_X, &m) } else { m }
+    let m = if datums == j.flip { mat_mul(&m, &half_turn_x()) } else { m };
+    if j.turns_back() { cad_geom::affine::concat(&m, &half_turn_x()) } else { m }
 }
 
 /// Component-space frames stay fixed throughout one solve. Cache their inverses without
@@ -6021,7 +6023,7 @@ pub fn keep_in_place_params(
         }
         Ok(())
     };
-    let flip_mat = |flip: bool| -> Mat { if datums == flip { HALF_TURN_X } else { IDENTITY } };
+    let flip_mat = |flip: bool| -> Mat { if datums == flip { half_turn_x() } else { IDENTITY } };
     let zyz_from_rot = |r: &Mat| -> [f64; 3] {
         let pitch = r[2][2].clamp(-1.0, 1.0).det_acos();
         if pitch.det_sin().abs() > 1e-9 {
