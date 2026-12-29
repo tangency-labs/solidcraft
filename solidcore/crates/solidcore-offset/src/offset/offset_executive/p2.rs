@@ -6207,6 +6207,24 @@ fn offset_brep_plain(
     result
 }
 
+/// (not upstream) [`seamed_faces_onto_nets`](super::p1::seamed_faces_onto_nets) with notification
+/// identities of its own, preserving `brep`'s own attributes: for a caller that keeps no
+/// notification stores.
+///
+/// # Errors
+///
+/// Those of [`seamed_faces_onto_nets`](super::p1::seamed_faces_onto_nets) and of carrying the
+/// attributes.
+pub fn seamed_faces_onto_nets_simple(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    nets: Vec<(FaceId, crate::surface::surface::Surface)>,
+) -> Result<()> {
+    crate::offset::construction::extract::with_simple_notification_stores(brep, |brep, stores| {
+        super::p1::seamed_faces_onto_nets(kernel, brep, nets, stores)
+    })
+}
+
 /// Whether [`offset_brep_simple`] by `distance`, its convex edges extended, leaves out a face of
 /// `original` whose surface has no offset there: a bend moved in by its radius or more. The
 /// sheet it makes no longer shows where that face was, so nothing built from it can bring
