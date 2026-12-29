@@ -187,6 +187,7 @@ impl StraightPreview {
             refused: None,
             warning: None,
             hole_past_body: None,
+            boundary_sides: Vec::new(),
             bounds,
             layer: None,
             joints: Vec::new(),
