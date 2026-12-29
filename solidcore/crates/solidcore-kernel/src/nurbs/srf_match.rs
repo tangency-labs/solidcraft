@@ -82,6 +82,9 @@ use crate::nurbs::srf_basic::{Direction, Surface};
 #[cfg(test)]
 use crate::nurbs::srf_tool::p1::insert_knots;
 
+mod onto;
+pub use onto::{kept_behind, side_onto};
+
 const OP: &str = "nurbs::srf_match::match_boundary";
 
 /// The most knots of the target inserted along the boundary.

@@ -1,1 +1,0 @@
-blend: A round or chamfer asks fewer questions along its sections; on some bodies its points move by about 1e-15 mm or come in another order

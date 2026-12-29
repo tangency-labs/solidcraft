@@ -1,1 +1,0 @@
-offset: a shell keeps an edge where its two faces' offsets meet, where one half of it was traced twice and it ran on along another curve (#37302)
