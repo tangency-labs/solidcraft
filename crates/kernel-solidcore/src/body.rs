@@ -4368,12 +4368,24 @@ impl Body {
     /// gives the plan it made at [`display_tolerance`] before, the same allocation, rather than
     /// planning again. A plan at any other tolerance is made each time, as before.
     pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_kernel_api::TessPlan>> {
+        self.plan_is_solidcores()?;
         self.made_plan(t).map(MadePlan::into_data)
+    }
+
+    /// Refuses the display plan of a body another kernel holds, or of a placed copy that shows
+    /// one: it is drawn from its triangles ([`Body::mesh`]).
+    fn plan_is_solidcores(&self) -> Result<()> {
+        let shown = self.display_of.as_deref().and_then(|(shared, _)| shared.original.held_body());
+        match self.held_body().or(shown) {
+            Some(h) => Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend()))),
+            None => Ok(()),
+        }
     }
 
     /// [`Body::mesh_plan_shared`] and its mesh ([`Body::mesh_of`]), the plan copied into plain
     /// data once: for a plan made to be drawn at once (a finer refinement).
     pub fn mesh_plan_and_mesh(&self, t: &MeshTolerance) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        self.plan_is_solidcores()?;
         let made = self.made_plan(t)?;
         let mesh = self.mesh_of_made(&made)?;
         Ok((MadePlan::into_data(made), mesh))
@@ -4409,10 +4421,10 @@ impl Body {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
         }
-        // A body another kernel holds is drawn from its own triangles ([`Body::mesh`]): the plan
-        // is solidcore's, made of the record.
-        if let Some(h) = self.held_body() {
-            return Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend())));
+        // A body another kernel holds comes here when that kernel gives no triangles: the plan
+        // is made of its record, and refused with why when there is none.
+        if self.held_body().is_some() {
+            self.require_brep("the mesh of a body whose kernel gives no triangles")?;
         }
         // A placed copy is planned as its original, moved (as `Body::mesh` shows the original's
         // mesh): the part is planned once for every copy.
