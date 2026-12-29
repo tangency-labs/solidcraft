@@ -20,8 +20,9 @@ use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{
     AngleArm, AngleLine, Candidate, CentreEnd, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionRole, DimensionSpacing,
-    DimensionTolerance, EdgePick, Extreme, LinePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, RoundFace, SecondUnit, SeenCylinder,
-    SetKind, Silhouette, Status, TextPlace, along_view, check_centre_angle, check_centres, check_chain_length, check_set_targets,
+    DimensionTolerance, EdgePick, Extreme, LinePick, ModelEdge, ModelFace, ModelOutline, ModelPoint, OutlineRef, Reference, Resolved, RoundFace,
+    SecondUnit, SeenCylinder, SetKind, Silhouette, Status, TextPlace, along_view, check_centre_angle, check_centres, check_chain_length,
+    check_set_targets,
 };
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
 use solidcraft_doc::drawing::length_format::LengthFormat;
@@ -49,8 +50,8 @@ use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, AngleLineParam, ArmParam, ArrowResult, AttachParams, AttachPickParam, BendParam, CandidateResult, CentreEndParam, CentrePickParam,
     CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult, FaceParam, FlatPlaceParam, InspectParams,
-    KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SetPointParam, SilhouetteParam, SlotParam, SnapResult, SnapsParams, SnapsResult,
-    SpacingParams, SpacingResult, ToleranceParam,
+    KindParam, MemberResult, OutlineParam, OverallAxis, PickParam, RepairParams, SetPointParam, SilhouetteParam, SlotParam, SnapResult, SnapsParams,
+    SnapsResult, SpacingParams, SpacingResult, ToleranceParam,
 };
 use crate::schema::sketch_dimension::RoleParam;
 use crate::schema::{TypedContract, output_schema_for};
@@ -86,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); kind: {linear: {a, b: corners, direction?: aligned (default), horizontal, vertical or {along: [x, y]}, \
              reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: lines, each an edge \
-             (straight, or round and seen edge-on; also as {edge: an edge}) or {axis: a cylinder or cone face} for its axis; reading?, other_side?}}, \
+             (straight, or round and seen edge-on; also as {edge: an edge}) or {axis: a cylinder or cone face} for its axis, or {outline: {face, side|toward}} for an outline line of a cylinder or a cone (a `toward` across the surface's axis); reading?, other_side?}}, \
              {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
              half a turn or more}}, {pitch: {circle: a pitch circle's id on the same view, diameter?: true (default, its PCD) or false: \
              it follows the holes, is lost while the circle is deleted, and its text starts as the drawing's pitch_text}}, \
@@ -268,6 +269,20 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let edge = |e: &EdgeParam| names.edge(e);
     let corner = |c: &CornerParam| names.corner(c);
     let face = |f: &FaceParam| names.face(f);
+    // An outline line is one of its face's two as its view draws them, so its side is read on the
+    // session the view draws from (a posed or configured view tells them apart where it draws them):
+    // which, is saved as the way it faces on the body.
+    let outline = |o: &OutlineParam| {
+        let resolved = record.resolve_view(view).map_err(|why| bad(ADD, why.to_string()))?;
+        if resolved.flat.is_some() {
+            return Err(bad(ADD, "an outline is a line of a view of the model: a flat pattern view draws none"));
+        }
+        let basis = resolved.basis;
+        let named = face(&o.face)?;
+        let mut sessions = crate::drawing_view::ViewSessions::new(s);
+        let from = sessions.of_view(&record, view);
+        from.doc.outline_of_face(&from.model, named, &o.facing, &basis).map_err(|why| bad(ADD, why.to_string()))
+    };
     // A chain's point or a set's: a centre annotation of the view, or a corner.
     let set_point = |p: &SetPointParam| match p {
         SetPointParam::Corner(c) => corner(c),
@@ -276,6 +291,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let arm = |a: &ArmParam| match a {
         ArmParam::Edge(e) => edge(e).map(AngleArm::Edge),
         ArmParam::Line(line) => names.line(line),
+        ArmParam::Outline(o) => outline(o).map(|outline| AngleArm::Outline(OutlineRef { outline })),
     };
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
     // The flat a flat pattern dimension names its places on: its view's body's, read only for one.
@@ -1033,6 +1049,10 @@ impl Slot<'_> {
                 let line = LinePick::Axis { pick: p.clone(), path: arm.reference().path().to_vec() };
                 *arm = doc.line_reference(model, &line).map(AngleArm::from).map_err(named)?;
             }
+            (Slot::Arm(AngleArm::Outline(line)), PickParam::Face(p)) => {
+                let face = doc.face_reference(model, p, &line.outline.face.path).map_err(named)?;
+                put_outline_on(s, drawn, &mut line.outline, face, cmd)?;
+            }
             (reference, _) => return Err(reference.refused(cmd)),
         }
         Ok(())
@@ -1046,9 +1066,27 @@ impl Slot<'_> {
             Slot::Face(_) => bad(cmd, "this reference is a face: give {face: …}"),
             Slot::Arm(AngleArm::Edge(_)) => bad(cmd, "this reference is an edge: give {edge: …}"),
             Slot::Arm(AngleArm::Axis(_)) => bad(cmd, "this reference is an axis: give {face: …}, a face of the cylinder or cone"),
+            Slot::Arm(AngleArm::Outline(_)) => bad(cmd, "this reference is an outline line: give {face: …} of a cylinder or a cone"),
             Slot::Centre(_) => bad(cmd, CENTRE_REFERENCE),
         }
     }
+}
+
+/// Moves an outline line onto `face`, facing the way it faces now: that way first follows the face it
+/// was on, whose surface may have been turned since the line was picked, and the axis kept with it is
+/// then the new face's. Both are read on the session the view `drawn` draws from, as add and every
+/// later read have them: another configuration can turn a face's surface inside its body. Read on the
+/// design itself without a view, or for one whose session can't be made.
+fn put_outline_on(s: &Session, drawn: Option<&crate::drawing_view::DrawnView>, outline: &mut ModelOutline, face: ModelFace, cmd: &str) -> Result<()> {
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    let from = match drawn {
+        Some(drawn) => sessions.of(&drawn.view).unwrap_or(s),
+        None => s,
+    };
+    outline.toward = from.doc.outline_toward(&from.model, outline).map_err(|why| bad(cmd, why.to_string()))?;
+    outline.axis = from.doc.outline_axis(&from.model, &face).map_err(|why| bad(cmd, why.to_string()))?;
+    outline.face = face;
+    Ok(())
 }
 
 /// Repairs a reference of the open drawing as `cmd`, the user's own pick for one whose record reads
@@ -1239,6 +1277,10 @@ fn attached_kind(
         (Slot::Arm(arm), AttachPickParam::Edge(p)) if matches!(arm, AngleArm::Edge(_)) => *arm = AngleArm::Edge(names.edge(p)?),
         (Slot::Arm(arm), AttachPickParam::Face(p)) if matches!(arm, AngleArm::Axis(_)) => {
             *arm = names.line(&LinePick::Axis { pick: p.pick.clone(), path: p.path.clone() })?
+        }
+        // An outline line keeps the way it faces and takes the new face's axis, as a repair does.
+        (Slot::Arm(AngleArm::Outline(line)), AttachPickParam::Face(p)) => {
+            put_outline_on(s, names.drawn, &mut line.outline, names.face(p)?, ATTACH)?;
         }
         (reference, _) => return Err(reference.refused(ATTACH)),
     }
