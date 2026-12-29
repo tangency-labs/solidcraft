@@ -122,7 +122,7 @@ fn snap_points(app: &mut SolveApp, at: OnScreen, marks: &[Vec2], sheet: u64, vie
     let mut points = match under.map(|(_, line)| line.shape) {
         Some(edge_pick::Shape::Straight([a, b])) => vec![a, b, a.lerp(b, 0.5)],
         Some(edge_pick::Shape::Round(centre)) => vec![centre],
-        Some(edge_pick::Shape::Other) | None => Vec::new(),
+        Some(edge_pick::Shape::Ellipse(_) | edge_pick::Shape::Other) | None => Vec::new(),
     };
     let drawing = app.session.drawing("drawing.inspect").ok();
     points.extend(view.and_then(|view| drawing?.view_centre(view).ok()));

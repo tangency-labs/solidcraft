@@ -2023,6 +2023,123 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
 
+/// A body called [`BODY`] in a design that places it by `frame`, its faces named by their numbers.
+fn placed_body(body: solidcraft_kernel::Body, frame: Mat) -> (Document, Model, ModelBody) {
+    let (mut doc, _, mut b) = dimension_cylinder(false, frame);
+    let faces = (0..body.face_count()).map(|i| format!("F{}:face:{i}", b.feature)).collect();
+    b = ModelBody::new(BODY.into(), body, b.feature);
+    b.names = crate::naming::NameCell::known(Arc::new(faces));
+    doc.body_offsets.insert(BODY.into(), frame);
+    let model = Model::showing(&doc, Arc::new(crate::ModelState::default().with_bodies(vec![b.clone()])));
+    (doc, model, b)
+}
+
+/// The line that edge `index` of the body called [`BODY`] is named as.
+fn line_of(doc: &Document, model: &Model, index: usize) -> Result<ModelLine> {
+    doc.line_reference(model, &LinePick::Edge { pick: EdgePick::Index { body: BODY.into(), index }, path: Vec::new() })
+}
+
+/// A drawing takes the straight edges of a body another kernel holds (#42580): the probe kernel's
+/// box, 10 by 20 by 30, which never gives a record. Each of its 12 edges runs from the start to the end
+/// of its own curve, placed with the body. Each can be named as a line under a name of its own, and that
+/// name leads back to the same edge, for its line and for its midpoint. It isn't asked for its record.
+#[test]
+fn the_straight_edges_of_a_body_another_kernel_holds_are_read_without_its_record() {
+    for frame in dimension_frames() {
+        let probe = Arc::new(solidcraft_kernel_probe::ProbeBox::new([0.0; 3], [10.0, 20.0, 30.0]).unwrap());
+        let (doc, model, b) = placed_body(solidcraft_kernel::Body::held(probe.clone()), frame);
+        let (mut lengths, mut names) = (Vec::new(), BTreeSet::new());
+        for e in 0..12 {
+            let Some(Curve::Line { start, end }) = b.body.edge_exact(e).map(|e| e.curve) else { panic!("edge {e} is a line") };
+            lengths.push(Vec3::from(start).dist(Vec3::from(end)));
+            let want = [start, end].map(|p| apply_point(&frame, p.into()));
+            assert_eq!(straight_ends(&b, e, &frame), Some(want), "edge {e}");
+            let line = line_of(&doc, &model, e).unwrap_or_else(|why| panic!("edge {e}: {why}"));
+            let (read, ..) = Lookup::new(&doc, &model).model_line(&line, None).unwrap_or_else(|why| panic!("edge {e}: {why:?}"));
+            for end in want {
+                assert!((end - read.origin).cross(read.dir).len() <= 1e-9 * read.dir.len(), "edge {e}: {read:?} misses {end:?}");
+            }
+            let ModelLine::Edge(edge) = line else { panic!("edge {e} is named as an edge") };
+            assert!(names.insert(edge.name.clone()), "edge {e} shares the name `{}`", edge.name);
+            let middle = CornerPick::Midpoint(EdgePick::Index { body: BODY.into(), index: e });
+            let middle = doc.corner_reference(&model, &middle, &[]).unwrap_or_else(|why| panic!("edge {e}: {why}"));
+            let read = Lookup::new(&doc, &model).point(&middle, None, None, None).unwrap_or_else(|why| panic!("edge {e}: {why:?}"));
+            assert!(read.at.dist(want[0].lerp(want[1], 0.5)) < 1e-9, "edge {e}: {:?}", read.at);
+        }
+        lengths.sort_by(f64::total_cmp);
+        assert_eq!(lengths, [[10.0; 4], [20.0; 4], [30.0; 4]].concat());
+        assert_eq!(straight_ends(&b, 12, &frame), None, "past its edges");
+        assert_eq!(probe.exports(), 0, "its record was asked for");
+    }
+}
+
+/// The ends of a straight edge are its two vertices in the edge's own order, to the last bit, and no
+/// other edge has any: a cylinder of radius 5 and height 8 has one, its seam, and its two rims are
+/// closed circles. The plane x = 3 cuts the seam away and leaves the wall's two sides, two chords and
+/// two arcs. A body turned after it was made gives its turned vertices.
+#[test]
+fn a_straight_edges_ends_are_its_vertices_in_order_and_a_round_edge_has_none() {
+    let turned =
+        |b: &solidcraft_kernel::Body| solidcraft_kernel::transform(b, Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 2.0), 0.7).unwrap();
+    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 8.0).unwrap();
+    let (_, _, flat_sided) = dimension_cylinder(true, crate::IDENTITY);
+    let cube = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(0.1, 0.2, 0.3)).unwrap();
+    let bodies = [
+        ("a cylinder", cylinder.clone(), 1, 3),
+        ("a turned cylinder", turned(&cylinder), 1, 3),
+        ("a box", cube.clone(), 12, 12),
+        ("a turned box", turned(&cube), 12, 12),
+        ("a cylinder with a flat side", flat_sided.body, 4, 6),
+    ];
+    for (what, body, straight, edges) in bodies {
+        assert_eq!(body.edge_count(), edges, "{what}");
+        let record = body.try_record().unwrap().clone();
+        for frame in dimension_frames() {
+            let (doc, model, b) = placed_body(body.clone(), frame);
+            let mut lines = 0;
+            for (e, edge) in record.edges.iter().enumerate() {
+                let bits = |ends: Option<[Vec3; 2]>| ends.map(|ends| ends.map(|p| [p.x, p.y, p.z].map(f64::to_bits)));
+                let line = matches!(edge.curve, Curve::Line { .. });
+                let want = line.then(|| edge.vertices.map(|v| apply_point(&frame, record.vertices[v as usize].point.into())));
+                assert_eq!(bits(straight_ends(&b, e, &frame)), bits(want), "{what}, edge {e}");
+                lines += usize::from(line);
+                // A round edge is taken too: a view may see it edge-on.
+                assert!(line_of(&doc, &model, e).is_ok(), "{what}, edge {e}");
+            }
+            assert_eq!(lines, straight, "{what}");
+            assert_eq!(straight_ends(&b, edges, &frame), None, "{what}, past its edges");
+        }
+    }
+}
+
+/// What isn't a straight edge is still refused as a line. A cone of radius 4 at z = 0 and 1 at z = 6, cut
+/// by the plane x = 2, has a hyperbola there, from the base up to (2, 0, 4), where the cone's seam splits
+/// it: two edges, and every other edge is taken. A mesh body has no edges at all.
+#[test]
+fn a_hyperbola_and_a_mesh_body_give_no_line() {
+    let cutter = solidcraft_kernel::box_solid(Vec3::new(2.0, -10.0, -1.0), Vec3::new(12.0, 10.0, 9.0)).unwrap();
+    let (doc, model, b) = placed_body(less(cone_solid(4.0, 1.0, 6.0), cutter), crate::IDENTITY);
+    let refused: Vec<(usize, String)> =
+        (0..b.body.edge_count()).filter_map(|e| line_of(&doc, &model, e).err().map(|why| (e, why.to_string()))).collect();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    for (e, why) in refused {
+        assert!(why.contains("isn't straight or circular"), "{why}");
+        assert_eq!(straight_ends(&b, e, &crate::IDENTITY), None, "edge {e}");
+        let mut ends = b.body.topology().edge_vertices(e).unwrap().map(|v| b.body.vertex_point(v as usize).unwrap());
+        ends.sort_by(|p, q| p.z.total_cmp(&q.z));
+        let [foot, top] = ends;
+        assert!((foot.x - 2.0).abs() < 1e-6 && foot.z.abs() < 1e-6 && top.dist(Vec3::new(2.0, 0.0, 4.0)) < 1e-6, "edge {e}: {ends:?}");
+    }
+
+    let shown = b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mesh = solidcraft_kernel::mesh_body(&shown.positions, &shown.triangles).unwrap();
+    assert!(mesh.is_mesh());
+    let (doc, model, b) = placed_body(mesh, crate::IDENTITY);
+    assert_eq!(straight_ends(&b, 0, &crate::IDENTITY), None);
+    let why = line_of(&doc, &model, 0).unwrap_err().to_string();
+    assert!(why.contains("is a mesh body"), "{why}");
+}
+
 /// A second unit (#22084) writes a length again from its unrounded value: in brackets after the
 /// number (a text of the dimension's own carries both where it shows the number), or on a line under
 /// the whole text. Never the first unit again; the drawing's decimal mark; a length before its

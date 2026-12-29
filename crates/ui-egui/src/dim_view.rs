@@ -2174,7 +2174,8 @@ fn fold_above(app: &mut SolveApp, design: usize, keep: usize) {
 /// drag runs nothing.
 const PAUSE: u8 = 2;
 
-/// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
+/// Start dragging the text of the dimension under `press` (true: a dimension took the drag). One
+/// that is selected takes the other selected dimensions with it, as on a drawing's sheet.
 /// Its lines take it only off sketch geometry (`on_geometry`: a point or curve is under `press`).
 pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, on_geometry: bool) -> bool {
     // The values of the view pressed in (`view`, painted as this tile of its window), not of
@@ -2186,19 +2187,25 @@ pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, o
             .or_else(|| if on_geometry { None } else { d.iter().find(|x| x.segs.iter().any(|s| seg_dist(press, s[0], s[1]) <= HIT_PX)) })
             .cloned()
     };
-    let tile = app.viewport.tile;
-    let Some(d) = DRAWN_IN.with(|d| d.borrow().iter().find(|(r, t, _)| r.0 == view.0 && *t == tile).and_then(|(_, _, list)| pick(list))) else {
-        return false;
-    };
     // In the Dimension tool a dimension a closed group holds moves only with Edit Group Contents,
     // as a click on it there refuses to edit it. With no tool active its value is dragged to a
     // clearer spot, as on `main`: moving the text leaves the sketch as it is (#29997 review).
-    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) && held_by_closed_group(app, &d.id) {
-        return false;
-    }
+    let in_dimension_tool = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension);
+    let stays = |id: &str| in_dimension_tool && held_by_closed_group(app, id);
+    let selected = |id: &str| app.session.selection.iter().any(|s| matches!(s, Sel::SketchConstraint { id: picked } if picked == id));
+    let tile = app.viewport.tile;
+    let grabbed = DRAWN_IN.with(|d| {
+        let d = d.borrow();
+        let (_, _, list) = d.iter().find(|(r, t, _)| r.0 == view.0 && *t == tile)?;
+        let pressed = pick(list).filter(|x| !stays(&x.id))?;
+        let group = selected(&pressed.id);
+        let rest = list.iter().filter(|x| group && x.id != pressed.id && selected(&x.id) && !stays(&x.id));
+        Some(std::iter::once(&pressed).chain(rest).map(|x| (Dragged::Sketch(x.id.clone()), x.at)).collect::<Vec<_>>())
+    });
+    let Some(items) = grabbed else { return false };
     // Only the window pressed in moves or ends the drag: each window has its own button state.
     own_value_drag(view.0);
-    begin_drag(app, Dragged::Sketch(d.id), d.at, press_sketch);
+    begin_group_drag(app, items, press_sketch);
     DRAG.with(|g| {
         if let Some(drag) = g.borrow_mut().as_mut() {
             drag.view = Some((view, app.cam));
@@ -2383,6 +2390,8 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
                 let at = *from + by;
                 // One that can't go there stays where it is; the rest still move.
                 let _ = app.session.execute("sketch.dimension_text", &json!({"dimension": id, "at": [at.x, at.y]}));
+                // Folded one by one: a full history drops its oldest step for each step added.
+                drag.start.fold(&mut app.session.undo);
             }
             Dragged::Plane { sketch, id, .. } => {
                 let at = *from + by;
