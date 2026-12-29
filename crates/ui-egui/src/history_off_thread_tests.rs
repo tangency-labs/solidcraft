@@ -4288,38 +4288,58 @@ fn many_small_copies_do_not_hold_the_window_one_after_another() {
     assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
 }
 
-/// Small copies that wait their turn go in by themselves, each in a frame of its own: the window draws
-/// between two of them, and the paste asks for the next frame, whether or not anything on screen moves
-/// (#42177 review). Looked at through a context of its own, which nothing else asks.
+/// Small copies that wait their turn go in together, those done within the moment the window grants
+/// any one command: a frame drawn for each made a paste of hundreds take twice as long (#42177 review).
+/// Two frames here: the one that the paste started beside the window, then the rest.
 #[test]
-fn copies_that_wait_go_in_a_frame_each_and_ask_for_the_next() {
+fn small_copies_that_wait_go_in_together() {
     let mut h = two_copied_parts();
     let before = component_names(&h).len();
     let again = h.app.copied_placements.first().cloned().unwrap();
-    h.app.copied_placements.extend(std::iter::repeat_n(again, 4));
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 10));
     h.app.apply_off_thread = Some(Duration::from_secs(60));
     assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
-    let mut in_now = component_names(&h).len();
-    assert_eq!(in_now, before + 1, "the window waits for the first alone");
-    for _ in 0..2000 {
+    assert_eq!((component_names(&h).len(), h.app.deferred_queue.len()), (before + 1, 10));
+    let ctx = egui::Context::default();
+    while h.app.deferred.is_some() {
+        assert_eq!(h.app.deferred_queue.len(), 10, "none goes before the one that computes");
+        std::thread::sleep(Duration::from_millis(5));
+        h.app.poll_deferred(&ctx);
+    }
+    assert_eq!(component_names(&h).len(), before + 12, "the frame that found the second in took the rest");
+    assert_eq!((h.app.deferred_queue.len(), h.app.pastes.len()), (0, 0));
+}
+
+/// What waits goes on by itself: while the next command can start, the next frame is asked for at once,
+/// whether or not anything on screen moves (#42177 review). Here two undos asked for during a paste,
+/// a frame each after its copies, looked at through a context of its own, which nothing else asks.
+#[test]
+fn the_queue_asks_for_the_next_frame_while_a_command_can_start() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.undo_or_redo("edit.undo");
+    h.app.undo_or_redo("edit.undo");
+    assert_eq!((component_names(&h).len(), h.app.deferred_queue.len()), (before + 1, 2));
+    let mut waited_at_once = Vec::new();
+    while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let ctx = egui::Context::default();
         let asks = asked.clone();
         ctx.set_request_repaint_callback(move |info| asks.lock().unwrap().push(info.delay));
         h.app.poll_deferred(&ctx);
-        let now = component_names(&h).len();
-        // (the second computes beside the window from the start, and may land with the third)
-        assert!(now <= in_now + 2 && (now <= in_now + 1 || in_now == before + 1), "{in_now} then {now}");
-        in_now = now;
-        if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
-            break;
+        let (waiting, soonest) = (h.app.deferred_queue.len(), asked.lock().unwrap().iter().min().copied());
+        if h.app.deferred.is_some() {
+            assert!(soonest.is_some_and(|delay| delay <= Duration::from_millis(100)), "{soonest:?} while one computes");
+            std::thread::sleep(Duration::from_millis(5));
+        } else if waiting > 0 {
+            assert_eq!(soonest, Some(Duration::ZERO), "{waiting} can start");
+            waited_at_once.push(waiting);
         }
-        let soonest = asked.lock().unwrap().iter().min().copied();
-        assert!(soonest.is_some_and(|delay| delay <= Duration::from_millis(100)), "{soonest:?} with {now} in");
-        assert!(h.app.deferred.is_some() || soonest == Some(Duration::ZERO), "{soonest:?}: the next one can start");
-        std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(component_names(&h).len(), before + 6);
+    assert_eq!(waited_at_once, [1], "an undo in each of the last two frames");
+    assert_eq!(component_names(&h).len(), before, "both copies are taken back");
 }
 
 /// A paste of many parts keeps the operations panel: the first few that wait have a row each and one

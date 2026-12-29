@@ -683,6 +683,26 @@ impl SolveApp {
         crate::operations::ended(self, &format!("history:{serial}"), outcome);
     }
 
+    /// Start the next command waiting its turn, when none computes. True when it was a paste and is in.
+    fn start_next_queued(&mut self) -> bool {
+        // One computed whole waits in the queue while it could not land; the others go past it.
+        let next = if self.whole_waits() { self.deferred_queue.iter().position(|(id, _, _)| !computes_whole(id)) } else { Some(0) };
+        let Some(next) = next.filter(|next| self.deferred.is_none() && *next < self.deferred_queue.len()) else { return false };
+        let (id, params, serial) = self.deferred_queue.remove(next);
+        let param_changes = (id == "parameters.change").then(|| params.clone());
+        let r = self.run_heavy_as(&id, params, serial);
+        if let Some(params) = param_changes
+            && self.deferred.is_none()
+        {
+            crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+        }
+        if self.heavy_waiting(serial) {
+            return false;
+        }
+        self.heavy_finished(serial, &r);
+        crate::paste_job::runs(&id)
+    }
+
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
     pub(crate) fn poll_deferred(&mut self, ctx: &egui::Context) {
         crate::sketch_view::poll_refreshes(self, ctx);
@@ -772,27 +792,15 @@ impl SolveApp {
                 }
             }
         }
-        // One computed whole waits in the queue while it could not land; the others go past it.
-        let next = if self.whole_waits() { self.deferred_queue.iter().position(|(id, _, _)| !computes_whole(id)) } else { Some(0) };
-        if self.deferred.is_none() && next.is_none() && !self.deferred_queue.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        if self.deferred.is_none()
-            && let Some(next) = next.filter(|next| *next < self.deferred_queue.len())
-        {
-            let (id, params, serial) = self.deferred_queue.remove(next);
-            let param_changes = (id == "parameters.change").then(|| params.clone());
-            let r = self.run_heavy_as(&id, params, serial);
-            if let Some(params) = param_changes
-                && self.deferred.is_none()
-            {
-                crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
-            }
-            if !self.heavy_waiting(serial) {
-                self.heavy_finished(serial, &r);
-            }
-        }
-        // The queue goes on by itself, a command a frame, whether or not anything on screen moves
+        // Small copies that wait go in together, as many as are done within the wait the window grants
+        // any one command: with a frame drawn for each, hundreds of them took twice as long as
+        // before they left the window's thread (#42177 review).
+        let since = crate::now_ms();
+        while self.start_next_queued()
+            && self.apply_off_thread.is_some_and(|wait| crate::now_ms() - since < 1000.0 * wait.as_secs_f64())
+            && self.deferred_queue.first().is_some_and(|(id, _, _)| crate::paste_job::runs(id))
+        {}
+        // The queue goes on by itself, whether or not anything on screen moves
         // (#42177 review).
         if self.deferred.is_none() && (!self.whole_waits() || self.deferred_queue.iter().any(|(id, _, _)| !computes_whole(id))) {
             if !self.deferred_queue.is_empty() {
