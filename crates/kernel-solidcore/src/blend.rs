@@ -366,9 +366,16 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 
 /// [`fillet`], its rounds turning at side edges as `turn` says.
 pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Body> {
+    fillet_turning_removing(body, edges, radius, turn).map(|(b, _)| b)
+}
+
+/// [`fillet_turning`], with the picks whose edges a larger, overflowing round removed whole. The
+/// same body as [`fillet_turning`]'s: none of the other constructions [`fillet_removing`] tries
+/// where SMLib refuses the round.
+pub(crate) fn fillet_turning_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
-    let out = crate::blend_smlib::fillet(body, edges, radius, turn).and_then(|b| closed(body, b));
+    let out = crate::blend_smlib::fillet_removing(body, edges, radius, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
     unless_overlapping(body, edges, radius, out)
 }
 
@@ -1944,9 +1951,23 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 /// the radius is the largest whose rounds stay on
 /// the faces on both sides of their edges, if one builds.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
+    fillet_max_why_removing(body, edges, radius, turn, hint).map(|(search, _)| search)
+}
+
+/// [`fillet_max_why`], with the picks whose edges a larger, overflowing round removed whole at the
+/// radius found.
+fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<(FitSearch, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
-    let blend = |r: f64| fillet_turning(body, edges, r, turn);
-    attempts::run("app.fit.fillet_max", || {
+    // What each size that built removed, where it did: the search keeps the body alone.
+    let removed = std::cell::RefCell::new(Vec::new());
+    let blend = |r: f64| -> Result<Body> {
+        let (rounded, gone) = fillet_turning_removing(body, edges, r, turn)?;
+        if !gone.is_empty() {
+            removed.borrow_mut().push((r, gone));
+        }
+        Ok(rounded)
+    };
+    let search = attempts::run("app.fit.fillet_max", || -> Result<FitSearch> {
         let widest = largest_that_fits(radius, hint, blend)?;
         let off = match &widest.found {
             Some((r, rounded)) => leaves_a_sliver(body, rounded)? && cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
@@ -1965,7 +1986,11 @@ pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn
         let tried = widest.tried + beside.tried;
         let kept = if beside.found.is_some() { beside } else { widest };
         Ok(FitSearch { tried, ..kept })
-    })
+    })?;
+    // the size found is one the search built, the same number
+    let used = search.found.as_ref().map(|(r, _)| r.to_bits());
+    let gone = removed.into_inner().into_iter().find(|(r, _): &(f64, Vec<Vec3>)| Some(r.to_bits()) == used);
+    Ok((search, gone.map_or_else(Vec::new, |(_, gone)| gone)))
 }
 
 /// The part of a body's volume under which rounds that touch none of its faces leave a sliver of it.
@@ -2353,17 +2378,31 @@ fn searched(
 /// (T-5606: without it the search bisects from half the radius, each size refused above the
 /// largest that fits costing a whole blend).
 pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
+    Ok(fillet_max_each_removing(body, edges, radius, turn, hint)?.map(|(radii, b, _)| (radii, b)))
+}
+
+/// [`fillet_max_each`], with the picks whose edges a larger, overflowing round removed whole at the
+/// radii used: they are gone, so they are not rounded.
+///
+/// # Errors
+/// As [`fillet_max_each`].
+pub fn fillet_max_each_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<Reduced>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
     // A search of sizes: its refusals name solidcore's estimates ([`largest_that_fits`]).
     attempts::run("app.fit.fillet_max_each", || solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn, hint)))
 }
 
-/// [`fillet_max_each`], under [`solidcore_ops::with_estimated_sizes`].
-fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
+/// A reduced fillet: the radius per edge, the body and the picks whose edges are gone.
+type Reduced = (Vec<f64>, Body, Vec<Vec3>);
+
+/// [`fillet_max_each_removing`], under [`solidcore_ops::with_estimated_sizes`].
+fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<Reduced>> {
     const MAX_GROUPS: usize = 8;
     const MAX_SEARCHES: usize = 2;
-    let one =
-        || -> Result<Option<(Vec<f64>, Body)>> { Ok(fillet_max_why(body, edges, radius, turn, hint)?.found.map(|(r, b)| (vec![r; edges.len()], b))) };
+    let one = || -> Result<Option<Reduced>> {
+        let (search, gone) = fillet_max_why_removing(body, edges, radius, turn, hint)?;
+        Ok(search.found.map(|(r, b)| (vec![r; edges.len()], b, gone)))
+    };
     let Some(groups) = interacting_groups(body, edges).filter(|g| g.len() > 1 && g.len() <= MAX_GROUPS) else { return one() };
     let mut radii = vec![radius; edges.len()];
     let mut searches = 0;
@@ -2388,8 +2427,8 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
             }
         }
     }
-    match fillet_each(body, edges, &radii, turn) {
-        Ok(b) => Ok(Some((radii, b))),
+    match fillet_each_removing(body, edges, &radii, turn) {
+        Ok((b, gone)) => Ok(Some((radii, b, gone))),
         Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => one(),
         Err(e) => Err(e),
     }
@@ -2398,15 +2437,26 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// The fillet of each edge at its own radius (`radii` in `edges`' order), all in one SMLib
 /// blend.
 pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    fillet_each_removing(body, edges, radii, turn).map(|(b, _)| b)
+}
+
+/// [`fillet_each`], with the picks whose edges a larger, overflowing round removed whole.
+///
+/// # Errors
+/// As [`fillet_each`].
+pub fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_each");
     if radii.len() != edges.len() {
         return Err(KernelError::Invalid("one radius per edge".into()));
     }
     if let Some(r) = radii.first().filter(|r| radii.iter().all(|x| x.to_bits() == r.to_bits())) {
-        return fillet_turning(body, edges, *r, turn);
+        body.require_brep("fillet")?;
+        let out = crate::blend_smlib::fillet_removing(body, edges, *r, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
+        return unless_overlapping(body, edges, *r, out);
     }
     body.require_brep("fillet")?;
-    crate::blend_smlib::fillet_each(body, edges, radii, turn).and_then(|b| closed(body, b))
+    let (b, gone) = crate::blend_smlib::fillet_each_removing(body, edges, radii, turn)?;
+    Ok((closed(body, b)?, gone))
 }
 
 /// The edges a blend picks at `pts` (each point's nearest edge), in groups whose rounds may meet:
@@ -3451,6 +3501,39 @@ pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     picked_chain(body, picks).map(|(chain, _)| chain)
 }
 
+/// [`tangent_chain`] of each of `groups` on its own, each point with the edge it takes: a pattern's
+/// copies, every one with its picks. The picks are looked up and the body is made ready for the walk
+/// once for all of them, where a [`tangent_chain`] for each does both again.
+pub fn tangent_chains(body: &Body, groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
+    let picks: Vec<Vec3> = groups.iter().flatten().copied().collect();
+    if groups.iter().any(Vec::is_empty) || picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
+    }
+    let (edges, hidden) = crate::blend_smlib::picked_edges(body, &picks)?;
+    let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
+    let mut taken = edges.into_iter().zip(picks);
+    let picked: Vec<Vec<(usize, Vec3)>> = groups.iter().map(|group| taken.by_ref().take(group.len()).collect()).collect();
+    let mut seeds: Vec<Vec<usize>> = Vec::with_capacity(picked.len());
+    for group in &picked {
+        let mut each: Vec<usize> = Vec::with_capacity(group.len());
+        for (e, _) in group {
+            if !each.contains(e) {
+                each.push(*e);
+            }
+        }
+        seeds.push(each);
+    }
+    let mut out = Vec::with_capacity(picked.len());
+    for ((mut points, seeds), chain) in picked.into_iter().zip(&seeds).zip(chains_of(body, &seeds, &passed_over)?) {
+        for e in chain.into_iter().skip(seeds.len()) {
+            let middle = crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a chain edge".into()))?;
+            points.push((e, middle));
+        }
+        out.push(points);
+    }
+    Ok(out)
+}
+
 /// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
 /// vertex of its edges is an end of two of them, as on a rim rounded at every corner. One radius
 /// law runs along an open chain only ([`crate::fillet_variable_spline_chain`]).
@@ -3621,6 +3704,21 @@ fn chain_of(body: &Body, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>>
         return Ok(given);
     }
     chain_walk(body, seeds, &passed_over, asked)
+}
+
+/// [`chain_of`] for each of `seeds`, `passed_over` the edges a pick passed over: one walk each, on
+/// one copy of the body.
+fn chains_of(body: &Body, seeds: &[Vec<usize>], passed_over: &[usize]) -> Result<Vec<Vec<usize>>> {
+    let asked = solidcraft_kernel_api::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
+    if let Some(given) = seeds.iter().map(|s| body.held_tangent_chain(s, passed_over, asked)).collect::<Option<Vec<_>>>() {
+        return Ok(given);
+    }
+    let angles = solidcore_ops::ChainAngles { join: asked.join, smooth: asked.smooth, stop_where_creases_close: asked.stop_where_creases_close };
+    let form = body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
+    let (ops, order) = &*form;
+    let chains = solidcore_ops::tangent_chains_with(ops, order, seeds, passed_over, angles)
+        .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
+    Ok(chains.into_iter().map(|c| c.members).collect())
 }
 
 /// solidcore's walk of the tangent chain of `seeds` on `body` ([`chain_of`]), `passed_over` the
@@ -4096,6 +4194,111 @@ mod tests {
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
 
+    /// #42288: extending the low wall must not substitute a plane for the upper round.
+    /// The raw volume is `26.099*30*10 + 20*30*(7.717+8.702)/2 = 12755.4` mm³.
+    /// With `k = 0.985/30`, the top round removes `30*sqrt(1+k²)*r²*(1-π/4)`:
+    /// its normal section is a quarter-square spandrel, swept along the inclined axis.
+    /// The remaining wall is `h(y)-r*sqrt(1+k²)` high, or 1.772799 to 2.757799 mm.
+    /// Thus a 1.772 mm foot still touches both planes and adds exactly
+    /// `30*1.772²*(1-π/4)`. A 5.941 mm foot cannot touch that wall: its ball must touch
+    /// the upper cylinder instead. Its floor toe is `sqrt(4r²-d(y)²)-r`, where
+    /// `d(y) = (r*(1+sqrt(1+k²))-h(y))/sqrt(1+k²)`, rather than a constant `r`.
+    /// The core refuses that requested round today; keep its refusal and verified smaller fit.
+    /// Reflection and reversing the slope preserve all these volumes and support decisions.
+    /// A level top at the mean height `h = 8.2095` still builds at the full radius: equal
+    /// circular segment terms at the upper/foot contact cancel, leaving the section area
+    /// `260.99 + (20-r)*h + h*sqrt(h*(4r-h))/2`, swept 30 mm.
+    #[test]
+    fn a_sloped_step_keeps_the_requested_support_or_the_core_refusal() {
+        let radius = 5.941_f64;
+        let small = 1.772_f64;
+        let slope = 0.985_f64 / 30.0;
+        let q = (1.0_f64 + slope * slope).sqrt();
+        let top_volume = 12755.4 - 30.0 * q * radius * radius * (1.0 - PI / 4.0);
+        let small_volume = top_volume + 30.0 * small * small * (1.0 - PI / 4.0);
+        for (mirrored, reversed, level) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let (from, to, low, high) = if mirrored { (-20.0, 0.0, -20.0, 6.099) } else { (0.0, 20.0, -6.099, 20.0) };
+            let (h0, h1) = if level {
+                (18.2095, 18.2095)
+            } else if reversed {
+                (18.702, 17.717)
+            } else {
+                (17.717, 18.702)
+            };
+            let top_volume = if level { 12755.4 - 30.0 * radius * radius * (1.0 - PI / 4.0) } else { top_volume };
+            let base = crate::box_solid(Vec3::new(low, 0.0, 0.0), Vec3::new(high, 30.0, 10.0)).unwrap();
+            let outline = [Vec2::new(0.0, 10.0), Vec2::new(30.0, 10.0), Vec2::new(30.0, h1), Vec2::new(0.0, h0)];
+            let step = crate::extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], from, to).unwrap().pop().unwrap();
+            let raw = crate::boolean(&base, &step, crate::BoolOp::Union).unwrap().unwrap();
+            assert!((crate::measure(&raw).unwrap().volume - 12755.4).abs() < 1e-6);
+            let top = [Vec3::new(0.0, 5.0, h0 + (h1 - h0) / 6.0)];
+            let (part, _) = fillet_removing(&raw, &top, radius, FilletTurn::Auto).unwrap();
+            assert!((crate::measure(&part).unwrap().volume - top_volume).abs() < 1e-4);
+            let foot = [Vec3::new(0.0, 5.0, 10.0)];
+            let (picked, _) = crate::blend_smlib::picked_edges(&part, &foot).unwrap();
+            let [edge] = picked.as_slice() else { panic!("one foot edge") };
+            let form = part.ops_body().unwrap();
+            let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, radius).unwrap();
+            let mut crossing = Vec::new();
+            for c in &found {
+                crossing.push(solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge).unwrap().crosses_smooth_boundary);
+            }
+            assert_eq!(crossing.iter().filter(|&&c| c).count(), 1, "only the wall changes support: {crossing:?}");
+            if level {
+                let h = 8.2095_f64;
+                let expected = 30.0 * (260.99 + (20.0 - radius) * h + h * (h * (4.0 * radius - h)).sqrt() / 2.0);
+                let (neighbor, _) = fillet_removing(&part, &foot, radius, FilletTurn::Auto).unwrap();
+                assert!(neighbor.validity().is_empty(), "{:?}", neighbor.validity());
+                assert!((crate::measure(&neighbor).unwrap().volume - expected).abs() < 1e-4);
+                continue;
+            }
+            let direct = crate::blend_smlib::fillet_removing(&part, &foot, radius, FilletTurn::Auto).err().unwrap();
+            assert!(matches!(&direct, KernelError::TooLarge(_)), "{direct:?}");
+            // Exercise the recovery itself as well as the full app route. Carrying the floor
+            // on leaves the low wall in place, so it cannot repair the core's refusal either.
+            let recovered =
+                concave_rolling_round(&part, foot[0], radius, |b| crate::blend_smlib::fillet(b, &foot, radius, FilletTurn::Auto)).unwrap();
+            assert!(recovered.is_none(), "a planar extension is not the requested rolling ball");
+            let refused = fillet_removing(&part, &foot, radius, FilletTurn::Auto).err().unwrap();
+            assert_eq!(refused.to_string(), direct.to_string(), "keep the core's reason and smaller fit");
+            let fits = crate::named_fit(&refused.to_string()).unwrap_or_else(|| panic!("no radius named: {refused}"));
+            assert!(fits > 0.0 && fits < radius, "named {fits}: {refused}");
+            // The neighbor that already builds: the contact never leaves either plane.
+            let found = solidcore_ops::carried_faces_ordered(&form.0, &form.1, *edge, small).unwrap();
+            for c in &found {
+                assert!(!solidcore_ops::raised_ordered(&form.0, &form.1, c, *edge).unwrap().crosses_smooth_boundary);
+            }
+            let (neighbor, _) = fillet_removing(&part, &foot, small, FilletTurn::Auto).unwrap();
+            assert!(neighbor.validity().is_empty(), "{:?}", neighbor.validity());
+            assert!((crate::measure(&neighbor).unwrap().volume - small_volume).abs() < 1e-4);
+            assert!((crate::measure(&part).unwrap().volume - top_volume).abs() < 1e-4, "refusal leaves the input whole");
+        }
+    }
+
+    /// #42288: a step whose top rises by 0.012 mm only, from 7.717 mm. Its wall ends 1.776 to 1.788 mm up,
+    /// where it turns smoothly into the top's round, so a 1.8 mm foot runs past the end all along, by
+    /// 0.024 mm at most, where it stands `0.024² / (2*1.8) = 1.6e-4` mm off the wall: less than the 0.0001 of
+    /// the radius under which a ledge counts as none. So it builds and adds `30*1.8²*(1-π/4)`; what it
+    /// lacks of touching the round is under `30*0.024*1.6e-4 = 1.2e-4` mm³. 1.85 mm stands 1.5e-3 mm off the
+    /// wall and is refused.
+    #[test]
+    fn a_foot_round_that_passes_a_smooth_top_by_less_than_a_ledge_builds() {
+        let radius = 5.941_f64;
+        let base = crate::box_solid(Vec3::new(-6.099, 0.0, 0.0), Vec3::new(20.0, 30.0, 10.0)).unwrap();
+        let outline = [Vec2::new(0.0, 10.0), Vec2::new(30.0, 10.0), Vec2::new(30.0, 17.729), Vec2::new(0.0, 17.717)];
+        let step = crate::extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let raw = crate::boolean(&base, &step, crate::BoolOp::Union).unwrap().unwrap();
+        let (part, _) = fillet_removing(&raw, &[Vec3::new(0.0, 5.0, 17.719)], radius, FilletTurn::Auto).unwrap();
+        let before = crate::measure(&part).unwrap().volume;
+        let foot = [Vec3::new(0.0, 5.0, 10.0)];
+        let (round, _) = fillet_removing(&part, &foot, 1.8, FilletTurn::Auto).unwrap();
+        assert!(round.validity().is_empty(), "{:?}", round.validity());
+        let added = crate::measure(&round).unwrap().volume - before;
+        assert!((added - 30.0 * 1.8 * 1.8 * (1.0 - PI / 4.0)).abs() < 1.2e-4, "{added}");
+        let refused = fillet_removing(&part, &foot, 1.85, FilletTurn::Auto).err().unwrap();
+        assert!(matches!(refused, KernelError::TooLarge(_)), "{refused}");
+    }
+
     /// #39712: how loose an edge has to be before a blend's failure is put down to it. On the parts
     /// measured in a file accurate to 1e-6 mm every blend built at a gap of 3e-5 mm (an edge
     /// tolerance of 9e-5 mm at three times the gap), and chamfers failed from 7e-5 mm on (1.4e-4 mm
@@ -4382,10 +4585,20 @@ mod tests {
 
     /// The rim of a slot whose end arcs come within 1.14 mm of the plate's side (#33563): its
     /// edges close on themselves in one plane as a boss's foot does, but they are convex, so the
-    /// recipe for a foot, which keeps what the round adds, does not apply. A round of 1.5 mm is
-    /// refused for its size; some turned copies of this part came back unchanged as a success.
+    /// recipe for a foot, which keeps what the round adds, does not apply. A round of 1.5 mm
+    /// runs out over the plate's side and is cut off there; it used to be refused for its size,
+    /// and some turned copies of this part came back unchanged as a success.
+    ///
+    /// By hand, with `h` = 1.25 half the slot's straight side, `q` = 2.69 its end arcs' radius,
+    /// `g` = 1.14 from the rim to the plate's side and `r` = 1.5: at `x` from the rim the round
+    /// takes the depth `c(x) = r - sqrt(r^2 - (r - x)^2)`.
+    /// The straight side away from the plate's side loses `2h` times the integral of `c` over
+    /// 0..`r`, the near one over 0..`g`, where the plate ends. The two arcs together lose the
+    /// integral over the full turn `a` of that of `c(x) (q + x)` over `x`, from 0 to `r` or,
+    /// where that is less, to the plate's side at `(q + g) / sin a - q`. Simpson's rule gives
+    /// 11.570716655 for the sum.
     #[test]
-    fn the_rim_of_a_slot_is_not_rounded_as_a_boss_s_foot() {
+    fn the_rim_of_a_slot_is_rounded_but_not_as_a_boss_s_foot() {
         let (half, r, y, top) = (1.25, 2.69, 26.17, 20.0);
         let mut body = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, top)).unwrap();
         let cuts = [
@@ -4406,8 +4619,12 @@ mod tests {
         }
         let as_foot = concave_loop_round(&body, &rim, 1.5, |b| crate::blend_smlib::fillet(b, &rim, 1.5, FilletTurn::Mitre));
         assert!(matches!(as_foot, Ok(None)), "{:?}", as_foot.map(|b| b.is_some()));
-        let refused = fillet_removing(&body, &rim, 1.5, FilletTurn::Mitre).map(|_| ());
-        assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{refused:?}");
+        let (rounded, gone) = fillet_removing(&body, &rim, 1.5, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        let valid = crate::validity(&rounded);
+        assert!(valid.ok(), "{valid:?}");
+        let taken = crate::measure(&body).unwrap().volume - crate::measure(&rounded).unwrap().volume;
+        assert!((taken - 11.570_716_655).abs() < 1e-6, "took off {taken}");
     }
 
     /// solidcraft#39492: the foot of a wall that leans over the floor by 112.714 degrees, rounded by
@@ -5331,6 +5548,113 @@ mod tests {
         let on_arc = corner - (corner * corner - reach * reach).sqrt();
         for v in [Vec3::new(8.0, -14.0, 0.0), Vec3::new(8.0, -14.0, 40.0), Vec3::new(-14.0, 8.0, on_arc), Vec3::new(-14.0, 8.0, 40.0 - on_arc)] {
             assert!(has_vertex(&rounded, v, 1e-6), "no vertex at {v:?}");
+        }
+    }
+
+    /// solidcraft#41797: a 20 x 40 x 30 plate whose top edge at y = 0 is rounded 2, and a 2 mm tab
+    /// from its side at x = 20, the top 2 mm of it, that starts `off` past where the round ends.
+    /// With a point of the inside corner between the two.
+    fn tab_past_a_rounds_end(off: f64) -> (Body, Vec3) {
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 40.0, 30.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(10.0, 0.0, 30.0)], 2.0).unwrap();
+        let tab = crate::box_solid(Vec3::new(20.0, 2.0 + off, 28.0), Vec3::new(25.0, 14.0, 30.0)).unwrap();
+        (crate::ops::boolean(&plate, &tab, crate::BoolOp::Union).unwrap().unwrap(), Vec3::new(20.0, 2.0 + off, 29.0))
+    }
+
+    /// The volume of [`tab_past_a_rounds_end`] with its corner rounded `r` (2 at most): `u` past its
+    /// contact line on the plate the round stands r - sqrt(r^2 - u^2) off the side, and it is as
+    /// high there as the side, sqrt(4 - (2 - y)^2) under the older round (y under 2) and 2 past it.
+    /// By Simpson's rule in the angle round the new round, on each side of y = 2.
+    fn tab_past_a_rounds_end_volume(off: f64, r: f64) -> f64 {
+        let at = |t: f64| {
+            let u = r * t.det_sin();
+            let y = 2.0 + off - r + u;
+            let high = if y < 2.0 { (4.0 - (2.0 - y).det_powi(2)).max(0.0).sqrt() } else { 2.0 };
+            r * (1.0 - t.det_cos()) * high * r * t.det_cos()
+        };
+        let n = 20_000;
+        let h = std::f64::consts::FRAC_PI_2 / f64::from(n);
+        let round = h / 3.0
+            * (at(0.0) + at(h * f64::from(n)) + (1..n).map(|i| f64::from(if i % 2 == 1 { 4 } else { 2 }) * at(h * f64::from(i))).sum::<f64>());
+        24_000.0 - (4.0 - std::f64::consts::PI) * 20.0 + 5.0 * (12.0 - off) * 2.0 + round
+    }
+
+    /// [`tab_past_a_rounds_end`] with a round of 3.35 and a tab as thick, whose side leans back `lean`
+    /// degrees from square to the plate, so that the corner is that much wider (less than 0: it hangs
+    /// over).
+    fn leaning_tab_past_a_rounds_end(off: f64, lean: f64) -> (Body, Vec3) {
+        let (high, start) = (3.35, 3.35 + off);
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 40.0, 30.0)).unwrap();
+        let plate = fillet(&plate, &[Vec3::new(10.0, 0.0, 30.0)], high).unwrap();
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let slope = lean.to_radians().det_tan();
+        let outline = [(20.0, start), (25.0, start + 5.0 * slope), (25.0, 30.0), (20.0, 30.0)].map(|(x, y)| Vec2::new(x, y));
+        let tab = crate::build::extrude(&plane, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 30.0 - high, 30.0).unwrap();
+        let tab = tab.into_iter().next().unwrap();
+        (crate::ops::boolean(&plate, &tab, crate::BoolOp::Union).unwrap().unwrap(), Vec3::new(20.0, start, 28.5))
+    }
+
+    /// What a round of `r` adds in the corner of [`leaning_tab_past_a_rounds_end`]. Seen from above
+    /// it touches the plate `l = r / tan((90 + lean) / 2)` before the corner and the tab `l` along
+    /// its side. At `y` it reaches from the plate or the tab's side to its arc, and is as high as
+    /// the older round leaves the plate there: `sqrt(3.35^2 - (3.35 - y)^2)`, and 3.35 past it. By the
+    /// midpoint rule in an angle on each side of the corner, of the older round's end, of the
+    /// tab's contact line and of the arc's top, so that the arcs' steep ends don't matter.
+    fn leaning_tab_round(off: f64, lean: f64, r: f64) -> f64 {
+        let (high, corner) = (3.35, 3.35 + off);
+        let slope = lean.to_radians().det_tan();
+        let l = r / ((90.0 + lean) / 2.0).to_radians().det_tan();
+        let (centre, contact) = (corner - l, corner + l * lean.to_radians().det_sin());
+        let at = |y: f64| {
+            let half = (r * r - (y - centre).det_powi(2)).max(0.0).sqrt();
+            let arc = r - half;
+            // the tab's side at `y`; where it hangs over, the arc turns back down to it
+            let side = (y - corner) / slope;
+            let wide = match (y < corner, side > 0.0 && y > contact) {
+                (true, true) => side - 2.0 * half,
+                (true, false) => arc,
+                (false, _) => arc - side,
+            };
+            let up = if y < high { (high * high - (high - y).det_powi(2)).max(0.0).sqrt() } else { high };
+            wide * up
+        };
+        let mut cuts = [centre, high, corner, contact, (centre + r).min(corner.max(contact))];
+        cuts.sort_by(f64::total_cmp);
+        let n = 20_000;
+        let step = std::f64::consts::PI / f64::from(n);
+        let part = |from: f64, to: f64| {
+            let half = (to - from) / 2.0;
+            (0..n).map(|i| (f64::from(i) + 0.5) * step).map(|a| at(from + half * (1.0 - a.det_cos())) * half * a.det_sin() * step).sum::<f64>()
+        };
+        cuts.windows(2).map(|w| part(w[0], w[1])).sum()
+    }
+
+    /// The corner's round rolls on past the plate's side, over the older round. It builds wherever the
+    /// tab starts, also where that is some millionths of a millimetre from the older round's
+    /// end, whose corner and the tab's are then one within the kernel's tolerance: those starts were
+    /// refused, at one or another of the steps with the side carried on.
+    #[test]
+    fn a_round_beside_a_tab_a_hair_past_an_older_rounds_end_builds() {
+        for off in [0.0, 1e-6, 1.5e-6, 3e-6, 5e-6, 7e-6, 1e-5, 2e-5, 7e-5, 1e-3, -1e-6, -5e-6, -5e-5, -1e-4] {
+            let (body, pick) = tab_past_a_rounds_end(off);
+            let sizes: &[f64] = if off.abs() == 5e-6 { &[2.0, 1.9] } else { &[2.0] };
+            for &r in sizes {
+                let out = fillet(&body, &[pick], r).or_else(|_| fillet_removing(&body, &[pick], r, FilletTurn::Mitre).map(|x| x.0));
+                let out = out.unwrap_or_else(|e| panic!("{off} past, radius {r}: {e}"));
+                crate::validation::check_kept(&out).unwrap_or_else(|e| panic!("{off} past, radius {r}: {e}"));
+                let (m, want) = (crate::measure(&out).unwrap(), tab_past_a_rounds_end_volume(off, r));
+                // the kernel's length tolerance of 1e-5 on the corner's place, over the tab's side
+                assert!(m.shells == 1 && (m.volume - want).abs() < 2e-4, "{off} past, radius {r}: {} not {want}", m.volume);
+            }
+        }
+        // the tab's side leaning back 5.1 degrees, and hanging over by as much
+        for (off, lean) in [(3.794e-5, 5.1), (2e-5, 5.1), (3.794e-5, -5.1)] {
+            let (body, pick) = leaning_tab_past_a_rounds_end(off, lean);
+            let before = crate::measure(&body).unwrap().volume;
+            let out = fillet_removing(&body, &[pick], 3.042, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{off} past, leaning {lean}: {e}")).0;
+            crate::validation::check_kept(&out).unwrap_or_else(|e| panic!("{off} past, leaning {lean}: {e}"));
+            let (m, want) = (crate::measure(&out).unwrap(), leaning_tab_round(off, lean, 3.042));
+            assert!(m.shells == 1 && (m.volume - before - want).abs() < 2e-4, "{off} past, leaning {lean}: {} not {want}", m.volume - before);
         }
     }
 
@@ -7332,6 +7656,18 @@ mod tests {
                 assert_eq!(chain.len(), expected, "{name}: {chain:?}");
             }
         }
+        // several groups at once: each gives the points its own chain gives, with their edges
+        let groups =
+            vec![vec![Vec3::new(20.0, 30.0, 20.0)], vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 30.0, 0.0)], vec![corners[0], corners[1]]];
+        let chains = tangent_chains(&one_round, &groups).unwrap();
+        assert_eq!(chains.len(), groups.len());
+        for (group, chain) in groups.iter().zip(&chains) {
+            let points: Vec<Vec3> = chain.iter().map(|(_, p)| *p).collect();
+            assert_eq!(points, tangent_chain(&one_round, group).unwrap(), "{group:?}");
+            let edges: Vec<usize> = chain.iter().map(|(e, _)| *e).collect();
+            assert_eq!(edges, blend_edges(&one_round, &points).unwrap(), "{group:?}");
+        }
+        assert!(tangent_chains(&one_round, &[vec![], groups[0].clone()]).is_err(), "a group with no pick");
         // A very flat pyramid over 8 base corners in near-opposite pairs: at the apex every
         // lateral edge runs on into two others (each within 2°), so the chain's order there
         // depends on the order the walk takes them in. From every lateral edge and every ordered
@@ -8150,21 +8486,30 @@ mod tests {
         );
     }
 
-    /// A distance on the sphere with a shallow angle to it (0.3 at 5 degrees, 1 at 5
-    /// and at 15 degrees): measured on the faces' curves, its offsets make no chamfer the edge's
-    /// definition can hold (the setbacks they stand for fold at this wedge). So its sizes are
-    /// read on the straight section, as they were before the curves were measured, and it
-    /// builds one valid solid, as it did then, rather than being refused.
+    /// A distance on the sphere with a shallow angle to it (0.3 at 5 degrees, 1 at 5 and at 15
+    /// degrees) that the kernel can't build is refused with one that it can, which then has its
+    /// size. These used to build by the straight section, at another size without a word: 0.3 at 5
+    /// degrees took 0.0994 off the pin where 0.0298 is right, 1 at 15 degrees 6.67 where 0.82 is.
+    ///
+    /// From the foot on the sphere, `a` about its centre, the chamfer's line leaves the sphere's
+    /// tangent by the angle into the material and runs to the cylinder (r = 2).
     #[test]
-    fn a_shallow_angle_on_the_sphere_that_folds_on_its_curve_keeps_the_straight_section() {
+    fn a_shallow_angle_on_the_sphere_that_folds_on_its_curve_names_a_distance_that_builds() {
         let pin = sphere_ended_pin();
-        let before = crate::measure(&pin).unwrap().volume;
+        let start = 2.0_f64.det_atan2(5.0_f64.sqrt());
         for (d, angle) in [(0.3, 5.0_f64), (1.0, 5.0), (1.0, 15.0)] {
-            let out = chamfer_sides(&pin, &[PIN_EDGE], d, ChamferSide::Angle(angle.to_radians()), true)
-                .unwrap_or_else(|e| panic!("{d} at {angle} degrees: {e}"));
-            let m = crate::measure(&out).unwrap();
-            assert!(m.shells == 1 && m.volume < before, "{d} at {angle} degrees");
-            assert!(out.validity().is_empty(), "{d} at {angle} degrees: {:?}", out.validity());
+            let side = ChamferSide::Angle(angle.to_radians());
+            let why = chamfer_sides(&pin, &[PIN_EDGE], d, side, true).unwrap_err();
+            let Some(named) = why.largest_fit() else { panic!("{d} at {angle} degrees: {why}") };
+            assert!(named > 0.25 && named < d, "{d} at {angle} degrees: {why}");
+            let out = chamfer_sides(&pin, &[PIN_EDGE], named, side, true).unwrap_or_else(|e| panic!("{named} at {angle} degrees: {e}"));
+            assert!(out.validity().is_empty(), "{named} at {angle} degrees: {:?}", out.validity());
+            let a = start - 2.0 * (named / 6.0).det_asin();
+            let foot = [2.0 + 3.0 * a.det_cos(), 3.0 * a.det_sin()];
+            let along = a + angle.to_radians();
+            let on_cylinder = [foot[0] - (2.0 - foot[1]) / along.det_cos() * along.det_sin(), 2.0];
+            let (took, want) = (pin_taken(&out), pin_removed(on_cylinder, foot));
+            assert!((took - want).abs() < 1e-6, "{named} at {angle} degrees: {took}, not {want}");
         }
     }
 

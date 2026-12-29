@@ -17,8 +17,10 @@
 //!   on past its ends, each end along the geodesic leaving it along its own direction there:
 //!   the moved edge's end where the line touches it, else where the line crosses the moved
 //!   edge, else where it crosses its continuation (the moved edge then carried on to the corner
-//!   by a new edge). The geodesics are [`REACH`] times the distance long, or as far as the
-//!   surface they run on reaches: a corner farther away is not found. A straight neighbour
+//!   by a new edge). A picked edge that runs all the way round, from the face's seam back to it,
+//!   has no neighbours but the seam itself: moved, it is still one closed curve, cut open where
+//!   the seam carried on crosses it ([`cut_at_seam`]). The geodesics are [`REACH`] times the
+//!   distance long, or as far as the surface they run on reaches: a corner farther away is not found. A straight neighbour
 //!   whose carried piece is straight too (a ruling) is lengthened; any other is kept and its
 //!   carried piece added as an edge of its own. Every other edge and every inner loop is kept.
 //!   A grown trim that crosses the face's own outline is refused.
@@ -1076,12 +1078,150 @@ fn corner(
     })
 }
 
-/// Whether a moved edge is proved on its surface as it is made ([`offset_measured`]) or is only
-/// tried: read at its spans' middles and no more, for a search that proves what it settles on.
+/// `crossing` of `line` and `piece` ([`first_crossing`]: the point, its parameter on the piece and
+/// on the line), its point on both within the tolerance. The search gives a crossing close to an
+/// end of the piece as that end, and an end that stops a little short of the line as one too: the
+/// point is then taken from one curve to the other in turn, onto the nearest point of each, which
+/// settles where the two cross. `None` where they do not, the piece stopping short.
+fn on_both(
+    k: &Kernel,
+    line: &Curve,
+    piece: &Curve,
+    crossing: (Point3, f64, f64),
+    tol: f64,
+) -> Result<Option<(Point3, f64, f64)>> {
+    let within = 0.01 * tol;
+    let (mut point, mut t, mut along) = crossing;
+    let mut apart = (piece.evaluate_point(k, t)? - point).length();
+    let nearest = |c: &Curve, p: Point3| {
+        let ivl = c.natural_interval();
+        c.drop_point(k, &ivl, p, None, within, None, SolverOperation::Minimize)
+    };
+    for _ in 0..SETTLING {
+        if apart <= within {
+            break;
+        }
+        let on_piece = nearest(piece, point)?;
+        if !on_piece.success {
+            break;
+        }
+        t = on_piece.parameter;
+        let there = piece.evaluate_point(k, t)?;
+        let on_line = nearest(line, there)?;
+        if !on_line.success {
+            break;
+        }
+        along = on_line.parameter;
+        point = line.evaluate_point(k, along)?;
+        apart = (there - point).length();
+    }
+    Ok((apart <= tol).then_some((point, t, along)))
+}
+
+/// The most times [`on_both`] takes a point from one curve to the other. Each time leaves the
+/// square of the cosine of the angle they cross at of the way still to go: 64 settle a crossing
+/// at 45 degrees far below any tolerance, and one at 30 degrees from a millimetre to 1e-8.
+const SETTLING: usize = 64;
+
+/// `pieces`, a rim all the way round moved outward ([`offset_pieces`]) across `s` (over `dom`), cut
+/// open where the seam carried on (`line`, from the seam's end `from`) crosses it, instead of at
+/// its own ends (both at `end`): the closed curve started and ended there, each piece proved on
+/// the surface ([`proved_on`]), the point, and the seam's carried piece. A point of a rim that
+/// slants across the seam moves square to the rim, so to one side of the seam: the moved rim's
+/// ends lie off the seam, and the seam crosses it once, a little way along from them. `None`
+/// where the seam carried on passes the ends themselves (a rim square to its seam there, nothing
+/// to cut again) or never meets the moved rim, or where the moved rim does not close.
+#[allow(clippy::too_many_arguments)]
+fn cut_at_seam(
+    k: &Kernel,
+    s: &Surface,
+    dom: &Extent2d,
+    pieces: &[BSplineCurve],
+    end: Point3,
+    line: &Curve,
+    from: Point3,
+    tol: f64,
+) -> Result<Option<(Curve, Point3, Curve)>> {
+    let dropped = line.drop_point(
+        k,
+        &line.natural_interval(),
+        end,
+        None,
+        tol,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    if dropped.success && dropped.distance <= tol && dropped.parameter > tol {
+        return Ok(None);
+    }
+    let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
+        return Ok(None);
+    };
+    let start = first.evaluate_point(first.natural_interval().min())?;
+    if (last.evaluate_point(last.natural_interval().max())? - start).length() > tol {
+        return Ok(None);
+    }
+    // the crossing nearest the seam's end, and the piece it is on
+    let mut crossing: Option<(usize, (Point3, f64, f64))> = None;
+    for (i, piece) in pieces.iter().enumerate() {
+        let piece = Curve::from(piece.clone());
+        let Some(c) = first_crossing(k, line, &piece, from, tol)? else {
+            continue;
+        };
+        let Some(c) = on_both(k, line, &piece, c, tol)? else {
+            continue;
+        };
+        if crossing.is_none_or(|(_, (_, _, along))| c.2 < along) {
+            crossing = Some((i, c));
+        }
+    }
+    let Some((at, (point, t, along))) = crossing else {
+        return Ok(None);
+    };
+    let Some(cut) = pieces.get(at) else {
+        return Ok(None);
+    };
+    let ivl = cut.natural_interval();
+    // the part of the cut piece over `[a, z]`; none where it is no longer than a point (the
+    // crossing at a joint between two pieces, within the tolerance)
+    let part = |a: f64, z: f64| -> Result<Option<BSplineCurve>> {
+        let whole = Curve::from(cut.clone());
+        if (whole.evaluate_point(k, a)? - whole.evaluate_point(k, z)?).length() <= tol {
+            return Ok(None);
+        }
+        let mut c = whole;
+        c.trim(k, &mut Extent1d::from_raw(a, z), TrimMode::Silent)?;
+        match c.kind() {
+            CurveKind::BSpline(c) => Ok(Some(c.clone())),
+            _ => Err(unsupported("a geodesic offset that is not a B-spline")),
+        }
+    };
+    let mut round: Vec<BSplineCurve> = Vec::new();
+    round.extend(part(t, ivl.max())?);
+    round.extend(pieces.iter().skip(at + 1).cloned());
+    round.extend(pieces.iter().take(at).cloned());
+    round.extend(part(ivl.min(), t)?);
+    // cut there, no piece runs across the seam, past the side of the surface's box it lies on
+    for piece in &round {
+        proved_on(k, s, dom, piece, tol)?;
+    }
+    if round.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((joined(round)?, point, piece(k, line, along)?)))
+}
+
+/// Whether a moved edge is proved on its surface as it is made ([`offset_pieces`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Proof {
+    /// It is.
     Now,
+    /// It is only tried: read at its spans' middles and no more, for a search that proves what it
+    /// settles on.
     Later,
+    /// It is read at the quarter points too, and its pieces are proved by the caller
+    /// ([`proved_on`]), once it is known where they are cut.
+    ByCaller,
 }
 
 /// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side` ([`geodesic_offset`]),
@@ -1116,6 +1256,23 @@ pub(super) fn offset_measured(
     tol: f64,
     proof: Proof,
 ) -> Result<(Curve, f64)> {
+    let (pieces, worst) = offset_pieces(k, s, dom, curve, ivl, distance, side, tol, proof)?;
+    Ok((joined(pieces)?, worst))
+}
+
+/// [`offset_measured`]'s pieces, before they are joined, and the farthest it measured them.
+#[allow(clippy::too_many_arguments)]
+fn offset_pieces(
+    k: &Kernel,
+    s: &Surface,
+    dom: &Extent2d,
+    curve: &Curve,
+    ivl: &Extent1d,
+    distance: f64,
+    side: Side,
+    tol: f64,
+    proof: Proof,
+) -> Result<(Vec<BSplineCurve>, f64)> {
     let breaks = breaks_of(k, curve, ivl, tol)?;
     let mut pieces: Vec<BSplineCurve> = Vec::new();
     let mut worst = 0.0_f64;
@@ -1129,11 +1286,11 @@ pub(super) fn offset_measured(
         let off =
             geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol).map_err(overran)?;
         // read at the spans' quarter points too, not only their middles
-        let between = if proof == Proof::Now {
+        let between = if proof == Proof::Later {
+            0.0
+        } else {
             geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)
                 .map_err(overran)?
-        } else {
-            0.0
         };
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(off.worst.max(between) <= 0.1 * tol) {
@@ -1147,18 +1304,13 @@ pub(super) fn offset_measured(
         let CurveKind::BSpline(piece) = off.curve.kind() else {
             return Err(unsupported("a geodesic offset that is not a B-spline"));
         };
-        // the face is built again from this curve: proved within the tolerance of the surface
-        // all along, not only where it was measured (a bump of the surface between the
-        // stations and the points read leaves an interpolant through them off it there);
-        // where the gap cannot be enclosed, taken on the measured gaps as before
-        if proof == Proof::Now && moved_edge_gap(k, s, dom, piece, tol)?.is_some_and(|g| g > tol) {
-            return Err(unsupported(
-                "a moved edge proved farther than the body's tolerance from the surface",
-            ));
+        if proof == Proof::Now {
+            proved_on(k, s, dom, piece, tol)?;
         }
         pieces.push(piece.clone());
     }
-    Ok((end_to_end(pieces, tol)?, worst))
+    meet(&pieces, tol)?;
+    Ok((pieces, worst))
 }
 
 /// [`offset_measured`]'s curve alone, proved as it is made.
@@ -1210,7 +1362,13 @@ pub(super) fn breaks_of(k: &Kernel, curve: &Curve, ivl: &Extent1d, tol: f64) -> 
 ///
 /// `Unsupported` where two that follow one another end more than `tol` apart (the curve turns
 /// between them); that of the join.
-pub(super) fn end_to_end(mut pieces: Vec<BSplineCurve>, tol: f64) -> Result<Curve> {
+pub(super) fn end_to_end(pieces: Vec<BSplineCurve>, tol: f64) -> Result<Curve> {
+    meet(&pieces, tol)?;
+    joined(pieces)
+}
+
+/// Refuses `pieces` where two that follow one another end more than `tol` apart ([`end_to_end`]).
+fn meet(pieces: &[BSplineCurve], tol: f64) -> Result<()> {
     // consecutive pieces meet: each is within a tenth of the tolerance of the offset's own ends,
     // which meet where the curve is smooth
     for w in pieces.windows(2) {
@@ -1226,6 +1384,31 @@ pub(super) fn end_to_end(mut pieces: Vec<BSplineCurve>, tol: f64) -> Result<Curv
             ));
         }
     }
+    Ok(())
+}
+
+/// Refuses `piece` of a moved edge where it is proved farther than `tol` from `s`: the face is
+/// built again from this curve, so it is held within the tolerance of the surface all along, not
+/// only where it was measured (a bump of the surface between the stations and the points read
+/// leaves an interpolant through them off it there). Where the gap cannot be enclosed the piece
+/// is taken on the measured gaps.
+fn proved_on(
+    k: &Kernel,
+    s: &Surface,
+    dom: &Extent2d,
+    piece: &BSplineCurve,
+    tol: f64,
+) -> Result<()> {
+    if moved_edge_gap(k, s, dom, piece, tol)?.is_some_and(|g| g > tol) {
+        return Err(unsupported(
+            "a moved edge proved farther than the body's tolerance from the surface",
+        ));
+    }
+    Ok(())
+}
+
+/// The pieces of a moved edge ([`offset_pieces`]) as one curve, on the edge's own parameters.
+fn joined(mut pieces: Vec<BSplineCurve>) -> Result<Curve> {
     match pieces.len() {
         1 => pieces
             .pop()
@@ -1288,17 +1471,18 @@ fn trimmed(
         Side::Right
     };
     let ivl = picked.interval;
-    let (moved, worst) = offset_measured(
-        k,
-        on,
-        &dom,
-        &picked.curve,
-        &ivl,
-        distance,
-        side,
-        tol,
-        Proof::Now,
-    )?;
+    // a rim all the way round, from the seam and back to it: the seam is no neighbour the moved
+    // rim ends on, only where the closed curve is cut
+    let (v0, v1) = (picked.start(k)?, picked.end(k)?);
+    let round_to_seam = before.edge == after.edge && (v1 - v0).length() <= tol;
+    // (a rim's pieces are proved on the surface once it is known where the seam cuts them)
+    let proof = if round_to_seam {
+        Proof::ByCaller
+    } else {
+        Proof::Now
+    };
+    let c = &picked.curve;
+    let (offset, worst) = offset_pieces(k, on, &dom, c, &ivl, distance, side, tol, proof)?;
     // the moved edge's parameters at the loop's start and end of it, and the loop's sense on it
     let (t_start, t_end, sense) = if picked.same {
         (ivl.min(), ivl.max(), 1.0)
@@ -1311,31 +1495,69 @@ fn trimmed(
         geodesic_end(k, on, &dom, &picked.curve, t, distance, side, 0.1 * tol).map_err(overran)
     };
     let ((m0, d0), (m1, d1)) = (end(t_start)?, end(t_end)?);
-    let (v0, v1) = (picked.start(k)?, picked.end(k)?);
-    let c0 = corner(
-        k,
-        on,
-        &dom,
-        v0,
-        before.direction(k, true)?,
-        &moved,
-        (m0, t_start),
-        d0 * -sense,
-        REACH * distance,
-        tol,
-    )?;
-    let c1 = corner(
-        k,
-        on,
-        &dom,
-        v1,
-        -after.direction(k, false)?,
-        &moved,
-        (m1, t_end),
-        d1 * sense,
-        REACH * distance,
-        tol,
-    )?;
+    let recut = if round_to_seam {
+        let line = geodesic(
+            k,
+            on,
+            &dom,
+            v0,
+            before.direction(k, true)?,
+            REACH * distance,
+            tol,
+        )?;
+        cut_at_seam(k, on, &dom, &offset, m0, &line, v0, tol)?
+    } else {
+        None
+    };
+    let (moved, (t_start, t_end), c0, c1) = if let Some((moved, point, carried)) = recut {
+        let ivl = moved.natural_interval();
+        let ends = if picked.same {
+            (ivl.min(), ivl.max())
+        } else {
+            (ivl.max(), ivl.min())
+        };
+        let at = |t: f64| -> Result<Corner> {
+            Ok(Corner {
+                point,
+                t: Some(t),
+                carried: carried.copy(k)?,
+                added: None,
+            })
+        };
+        (moved, ends, at(ends.0)?, at(ends.1)?)
+    } else {
+        if proof == Proof::ByCaller {
+            for piece in &offset {
+                proved_on(k, on, &dom, piece, tol)?;
+            }
+        }
+        let moved = joined(offset)?;
+        let c0 = corner(
+            k,
+            on,
+            &dom,
+            v0,
+            before.direction(k, true)?,
+            &moved,
+            (m0, t_start),
+            d0 * -sense,
+            REACH * distance,
+            tol,
+        )?;
+        let c1 = corner(
+            k,
+            on,
+            &dom,
+            v1,
+            -after.direction(k, false)?,
+            &moved,
+            (m1, t_end),
+            d1 * sense,
+            REACH * distance,
+            tol,
+        )?;
+        (moved, (t_start, t_end), c0, c1)
+    };
     let (a, z) = (c0.t.unwrap_or(t_start), c1.t.unwrap_or(t_end));
     // each corner found, and the moved edge's own ends, with the corner of the old trim it was
     // and the way it came from there
@@ -3461,6 +3683,77 @@ mod tests {
             let cut = ended_at(&k, &arc, last, q, 0.1).unwrap();
             let long = cut.length(&k, &cut.natural_interval(), 1e-9).unwrap();
             assert!((long - 0.1).abs() < 1e-8, "{last}: {long}");
+        }
+    }
+
+    /// The whole cylinder below the plane z = 15 - 0.3 (x cos a + y sin a), its top one ellipse
+    /// from the seam x = 10 round to it. Moved up 2 across the cylinder, whichever way `a` the
+    /// plane leans: unrolled the top is one period of a wave, and its parallel curve 2 away is
+    /// one of the same turning (none over a period), so the band between them is 2 L, with L the
+    /// top's length, the integral of 10 sqrt(1 + 0.09 sin^2 t) over a turn. Area 300 pi + 2 L.
+    /// Where the plane does not lean along the seam's side the moved top's ends lie beside the
+    /// seam, which crosses it a little farther along: the seam is lengthened to there and stays
+    /// one edge, the top one closed edge.
+    #[test]
+    fn a_whole_cylinder_cut_at_a_slant_grows_its_top_whichever_way_it_leans() {
+        let n = 256;
+        let length = (0..n)
+            .map(|i| {
+                let c = det::cos(2.0 * PI * f64::from(i) / f64::from(n));
+                (1.0 + 0.09 * c * c).sqrt()
+            })
+            .sum::<f64>()
+            * 20.0
+            * PI
+            / f64::from(n);
+        let want = 300.0 * PI + 2.0 * length;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        for lean in [0.0, 37.0, 90.0, 180.0, 215.0, 270.0] {
+            let (sin, cos) = det::sin_cos(PI * lean / 180.0);
+            let z = |x: f64, y: f64| 15.0 - 0.3 * (x * cos + y * sin);
+            // the circle's rational quarters lifted onto the plane, an affine map
+            let net: Vec<CPoint> = [
+                (10.0, 0.0, 1.0),
+                (10.0, 10.0, w),
+                (0.0, 10.0, 1.0),
+                (-10.0, 10.0, w),
+                (-10.0, 0.0, 1.0),
+                (-10.0, -10.0, w),
+                (0.0, -10.0, 1.0),
+                (10.0, -10.0, w),
+                (10.0, 0.0, 1.0),
+            ]
+            .iter()
+            .map(|&(x, y, wt)| CPoint::new(x * wt, y * wt, z(x, y) * wt, wt))
+            .collect();
+            let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+            let top = Curve::from(BSplineCurve::from_data(3, 8, 11, 2, &net, &knots).unwrap());
+            let mut k = Kernel::default();
+            let s = cylinder(&k, 360.0, 20.0);
+            let bottom = Curve::from(create_arc(Point3::ZERO, 10.0, 0.0, 360.0).unwrap());
+            let h = z(10.0, 0.0);
+            let (b, f) = face_on(
+                &mut k,
+                s,
+                vec![
+                    (bottom, OrientType::Same),
+                    (line([10.0, 0.0, 0.0], [10.0, 0.0, h]), OrientType::Same),
+                    (top, OrientType::Opposite),
+                    (line([10.0, 0.0, h], [10.0, 0.0, 0.0]), OrientType::Same),
+                ],
+            );
+            let e = edge_at(&k, &b, [-10.0, 0.0, z(-10.0, 0.0)]);
+            for how in [Continuity::Natural, Continuity::Curvature] {
+                let mut out = extend_trim_on_surface(&mut k, &b, f, e, 2.0, how)
+                    .unwrap_or_else(|err| panic!("leaning {lean}, {how:?}: {err:?}"));
+                let a = area(&k, &mut out);
+                assert!(
+                    (a - want).abs() < 1e-6 * want,
+                    "leaning {lean}, {how:?}: {a} vs {want}"
+                );
+                assert_eq!(out.brep.edge_list().len(), 3, "leaning {lean}, {how:?}");
+                assert!(out.added.is_empty(), "leaning {lean}, {how:?}");
+            }
         }
     }
 
