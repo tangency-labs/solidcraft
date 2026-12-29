@@ -241,6 +241,31 @@ fn cylinder_place(s: &Session, d: &mut Dialog) {
     }
 }
 
+/// A round edge selected before the window opened, with no face or point beside it: the Cylinder
+/// (or Cone) stands on the flat face the edge bounds, at the edge's centre, and keeps the edge as
+/// Reference 1, as picking that face and then the edge does. An edge that bounds no flat face
+/// gives its centre alone, as a click on it with the Face field active does.
+pub(crate) fn stand_on_round_edge(s: &Session, d: &mut Dialog) {
+    if !matches!(d.kind, Kind::Primitive { cmd, .. } if stands(cmd)) {
+        return;
+    }
+    let [face, references @ ..] = d.inputs.as_mut_slice() else { return };
+    let first = references.first().filter(|_| face.items.is_empty()).and_then(|inp| inp.items.first());
+    let Some(Sel::Edge { body, index, .. }) = first else { return };
+    let Some((centre, ..)) = crate::dialogs::edge_circle(s, body, *index) else { return };
+    let faces = crate::open_meshing::session_world(s).body(body).map(|b| b.body.topology().edge_faces(*index)).unwrap_or_default();
+    let flat = faces.into_iter().find(|f| crate::dialogs::planar_face(s, body, *f).is_some());
+    face.items = vec![match flat {
+        Some(index) => Sel::Face { body: body.clone(), index, point: centre },
+        None => Sel::Vertex { body: body.clone(), point: centre },
+    }];
+    if flat.is_none() {
+        // With no face to measure on, a reference edge says nothing.
+        references.iter_mut().filter(|inp| REFERENCES.contains(&inp.label)).for_each(|inp| inp.items.clear());
+    }
+    cylinder_place(s, d);
+}
+
 /// The dialog's reference distances and what they were worked out for.
 fn refs(d: &Dialog) -> Option<&Refs> {
     match &d.kind {

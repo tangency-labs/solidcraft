@@ -1,0 +1,1 @@
+blend: a concave round ending on a curved wall keeps slots in the overlap behind its support faces (#42714)
