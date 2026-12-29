@@ -112,7 +112,7 @@ impl StraightPreview {
         let mut scene = GpuScene::default();
         let mut bounds = cache.bounds;
         let (color, cut_edge) = if operation == "cut" {
-            (colors.removed, [colors.removed[0], colors.removed[1], colors.removed[2], 255])
+            (colors.removed, colors.cut_edge())
         } else if operation == "intersect" {
             ([colors.added[0], colors.added[1], colors.added[2], colors.removed[3]], colors.edge)
         } else {
@@ -156,7 +156,7 @@ impl StraightPreview {
                 }
                 let up = corner.then_some((a + low, a + high));
                 for (a, b) in [(a + low, b + low), (a + high, b + high)].into_iter().chain(up) {
-                    scene.line(a.to_f32(), b.to_f32(), edge_color, 1.3, operation != "join");
+                    scene.line(a.to_f32(), b.to_f32(), edge_color, 1.3, matches!(operation, "cut" | "intersect"));
                 }
             }
         }
@@ -466,6 +466,31 @@ mod tests {
         commands[0].1 = json!({"distance":2,"taper":"3deg"});
         assert!(preview.compute(&harness.app, &commands, colors).is_none());
     }
+    /// #6660: the edges of what a cut removes are drawn on top, so they show inside the body, in
+    /// the colour of a body's edges. A new body's are hidden by its own faces, like any body's.
+    #[test]
+    fn a_cuts_edges_show_inside_the_body() {
+        let mut harness = Harness::new();
+        harness.app.run("solid.box", json!({"length": 4, "width": 3, "height": 5, "body_name": "Stock"})).unwrap();
+        let state = harness.app.session.world_state().unwrap();
+        let faces = state.body("Stock").unwrap().body.faces(0.001).unwrap();
+        let face = faces.into_iter().find(|face| face.plane_normal.is_some_and(|normal| normal.z > 0.99)).unwrap();
+        harness.app.session.selection = vec![Sel::Face { body: "Stock".into(), index: face.index, point: face.centroid }];
+        harness.app.start("solid.extrude");
+        let mut commands = crate::dialogs::apply_commands(&harness.app, harness.app.dialog.as_ref().unwrap()).unwrap();
+        let colors = Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        for (operation, on_top) in [("cut", true), ("intersect", true), ("new", false), ("join", false)] {
+            commands[0].1 = json!({"distance": -2, "operation": operation});
+            let scene = StraightPreview::default().compute(&harness.app, &commands, colors).unwrap().unwrap().scene;
+            let (drawn, empty) = if on_top { (&scene.overlay, &scene.lines) } else { (&scene.lines, &scene.overlay) };
+            // Four edges at each end and four up the corners.
+            assert_eq!((drawn.len() / crate::gpu::LINE_SIZE, empty.len()), (12, 0), "{operation}");
+        }
+        assert_eq!(colors.cut_edge(), colors.edge);
+        let quiet = Colors { cut_tint: false, ..colors };
+        assert_eq!(quiet.cut_edge()[..3], quiet.removed[..3], "without the red volume its outline is red");
+    }
+
     /// Lines the feedback draws straight up the walls (along +z), under or over the model.
     fn upright_lines(scene: &GpuScene) -> usize {
         [&scene.lines, &scene.overlay]

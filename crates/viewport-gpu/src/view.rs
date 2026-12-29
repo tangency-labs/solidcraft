@@ -6748,6 +6748,9 @@ impl Renderer {
         tris(pass, &res.xray, &h.xray);
         pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
         tris(pass, &res.xray, &pv.xray);
+        // The preview's own lines on top: the outline of the material a cut removes, inside the
+        // body (#6660).
+        lines(pass, &res.overlay, &pv.overlays);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         lines(pass, &res.overlay, &m.overlays);
         if let Some(mv) = moving {
@@ -9128,6 +9131,47 @@ mod glass_tests {
             assert_ne!(unpicked, preview_alone, "oit {oit}: the sketch on top shows over the preview: {unpicked:?}");
             assert_eq!(picked, unpicked, "oit {oit}: picking its profile leaves the sketch on top of the preview: {picked:?} vs {unpicked:?}");
             assert!(picked[0] > 200 && picked[2] < 60, "oit {oit}: the middle pixel is the sketch's red: {picked:?}");
+        }
+    }
+
+    /// #6660: a preview's line drawn on top (the outline of the material a cut removes) shows
+    /// through the body it lies in, over the see-through material around it. Skipped without a GPU.
+    #[test]
+    fn a_previews_line_on_top_shows_through_the_body() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], xray: bool| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for p in [at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0), at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)] {
+                if xray {
+                    sc.xray_tri(p, [0.0, 0.0, 1.0], c);
+                } else {
+                    sc.tri(p, [0.0, 0.0, 1.0], c);
+                }
+            }
+        };
+        let Ok(_) = crate::open_headless(crate::test_env::policy()) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        for oit in [false, true] {
+            let pixel = |line: bool| {
+                // The body's face at z 0 (the eye looks down from +z), the cut 5 mm below it.
+                let mut body = GpuScene::default();
+                square(&mut body, 0.0, [128, 128, 128, 255], false);
+                let mut cut = GpuScene::default();
+                square(&mut cut, -5.0, [255, 0, 0, 120], true);
+                if line {
+                    let green = cut.color([0, 255, 0, 255]);
+                    cut.line([-9.0, 0.0, -5.0], [9.0, 0.0, -5.0], green, 6.0, true);
+                }
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, body, GpuScene::default(), [None, Some(cut)], oit, 1, [0.0; 4])
+            };
+            let (Some(without), Some(with)) = (pixel(false), pixel(true)) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert!(without[0] > without[1], "oit {oit}: the red of the cut: {without:?}");
+            assert!(with[1] > 200 && with[0] < 60, "oit {oit}: the line over it: {with:?}");
         }
     }
 
