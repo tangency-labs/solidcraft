@@ -30,6 +30,7 @@ pub use check::CheckReport;
 pub use measure::MEASURE_ACCURACY;
 pub use measure::MassProperties;
 pub use measure::PointClass;
+pub use measure::PointQueries;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferCorner;
@@ -521,6 +522,14 @@ impl Brep {
     pub fn transformed(&self, matrix: &[[f64; 4]; 4]) -> Result<Brep> {
         let r = core::transform::transform(self.core(), matrix).map(Brep::made_core);
         trace::made("transform", &[self], &r, || serde_json::json!({"matrix": matrix}));
+        r
+    }
+
+    /// A copy of this body turned about its centre by `turn`, where it is one whole ball: the same
+    /// body in the same place, its poles and its seam elsewhere (#32271). `None` for any other body.
+    pub fn turned_ball(&self, turn: solidcore_ops::session::BallTurn) -> Result<Option<Brep>> {
+        let r = core::transform::turned_ball(self.core(), turn).map(|b| b.map(Brep::made_core));
+        trace::maybe("turned_ball", &[self], &r, || serde_json::json!({"turn": format!("{turn:?}")}));
         r
     }
 

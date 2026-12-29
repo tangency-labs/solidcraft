@@ -69,6 +69,14 @@
 //! has crossed onto or inside `P'`'s material side while staying off the axis and non-tangent.
 //! The band's sides are then mated arc by arc (`OffsetExecutive::eliminate_closed_bands`).
 //!
+//! **A band that runs on smoothly into a ball or a round** (solidcraft#43217): the straight side
+//! of a tank between its floor and a dome, or a rounded edge. Only the rail on the floor is
+//! convex. At the other one, `q`, the band and the ball have one normal `n`, so their insets
+//! still meet there, in `q - d n`, whatever `d` is, while `P' ∩ N1'` moves along the band towards
+//! that point. Where it has reached or passed it no point of `P'` is left, and `N1'` cuts the
+//! ball's inset beyond ([`smooth_section`]). A flat ring between a bore and a round is not taken
+//! out here: the offset's loops leave it out by themselves.
+//!
 //! **Rounds that run whole round an axis** (solidcraft#38034). A round of such an edge collapses
 //! where its radius is at most `d`, as any round does, and its neighbours' offsets are mated
 //! across it. Its two rails are circles too, each cut where a seam ends on it: with the seam of
@@ -2151,6 +2159,168 @@ fn line_line_meet(a: Plane, b: Plane, d: f64) -> Option<(f64, f64)> {
     (r.is_finite() && z.is_finite()).then_some((r, z))
 }
 
+/// A circle in the half-plane `(r, z)`: a ball's meridian, its centre on the axis, or a ring
+/// round's (a torus), its centre off it. `outward` is `+1` where the material is inside the
+/// circle (an inset shrinks it) and `-1` where it is outside.
+#[derive(Clone, Copy)]
+struct SectionArc {
+    centre: (f64, f64),
+    radius: f64,
+    outward: f64,
+}
+
+/// The [`SectionArc`] of face `f` about `(origin, axis)`: a coaxial ball's ([`meridian_curve`]) or
+/// a torus's ([`is_torus_about`]); `None` for any other face.
+///
+/// # Errors
+///
+/// Those of the topology queries, the surface evaluations and reading a round's section.
+fn section_arc(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    origin: Point3,
+    axis: Vec3,
+    ang_tol: f64,
+) -> Result<Option<SectionArc>> {
+    if let Some(curve) = meridian_curve(k, b, f, origin, axis, ang_tol)? {
+        return Ok(match curve {
+            MeridianCurve::Circle {
+                z_c,
+                radius,
+                outward,
+            } => Some(SectionArc {
+                centre: (0.0, z_c),
+                radius,
+                outward,
+            }),
+            MeridianCurve::Line(_) => None,
+        });
+    }
+    let (Some(surface), Some(fu)) = (face2::surface(b, f)?, face2::outer_faceuse(b, f)?) else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    if !is_torus_about(surface, origin, axis, tolerance, ang_tol)? {
+        return Ok(None);
+    }
+    let (middle, major, radius) = match AnalyticSupport::of(surface).map(|a| a.implicit()) {
+        Some(Implicit::Torus {
+            centre,
+            major,
+            minor,
+            ..
+        }) => (centre, major, minor),
+        _ => match circle_round_torus(surface)? {
+            Some((centre, _, major, minor)) => (centre, major, minor),
+            None => return Ok(None),
+        },
+    };
+    let centre = (major, (middle - origin).dot(axis));
+    let uv = b.face(f)?.uv_domain.evaluate(0.5, 0.5);
+    let from = surface.evaluate_point(k, uv)? - origin;
+    let normal = match surface.evaluate_normal(k, uv, Side::Left, Side::Left) {
+        Ok(n) => n,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let z = from.dot(axis);
+    let radial = from - axis * z;
+    let r = radial.length();
+    let (dr, dz) = (r - centre.0, z - centre.1);
+    let dist = det::hypot(dr, dz);
+    // the point has to lie on the circle read (a torus that crosses its axis has a second one)
+    if dist.is_nan() || dist <= tolerance || r <= tolerance || (dist - radius).abs() > tolerance {
+        return Ok(None);
+    }
+    let sense = if b.faceuse(fu)?.orientation == OrientType::Same {
+        1.0
+    } else {
+        -1.0
+    };
+    let out = (normal.dot(radial) / r * dr + normal.dot(axis) * dz) / dist * sense;
+    if out.is_nan() || out.abs() <= 0.5 {
+        return Ok(None);
+    }
+    Ok(Some(SectionArc {
+        centre,
+        radius,
+        outward: out.signum(),
+    }))
+}
+
+/// Closed-section check of a `strip` with a convex rail `q1` on the line `corner` that runs on
+/// smoothly, at its rail `q2`, into the circle `arc` (the module notes, "A band that runs on
+/// smoothly"): where the inset of `strip` by `d` is empty, the distance from the axis of the point
+/// in which the insets of `corner` and `arc` meet beyond it. `None` where some of the strip's inset
+/// is left, where the two do not meet, or for any other strip.
+#[allow(clippy::too_many_arguments)]
+fn smooth_section(
+    strip: Plane,
+    corner: Plane,
+    arc: SectionArc,
+    q1: (f64, f64),
+    q2: (f64, f64),
+    d: f64,
+    parallel: f64,
+    tolerance: f64,
+) -> Option<f64> {
+    let point = |(r, z): (f64, f64)| Point3::new(r, 0.0, z);
+    let on = |p: Plane, q: (f64, f64)| (point(q) - p.origin).dot(p.normal).abs() <= tolerance;
+    if q1.0 <= tolerance || q2.0 <= tolerance {
+        return None;
+    }
+    if !on(strip, q1) || !on(corner, q1) || !on(strip, q2) {
+        return None;
+    }
+    // one normal at q2: the arc's, out of the material, is the strip's
+    let centre = point(arc.centre);
+    let from_centre = point(q2) - centre;
+    if (from_centre.length() - arc.radius).abs() > tolerance {
+        return None;
+    }
+    let normal = from_centre * (arc.outward / arc.radius);
+    if strip.normal.cross(normal).length() > parallel || strip.normal.dot(normal) <= 0.0 {
+        return None;
+    }
+    // the rail at q1 convex, and not smooth
+    let (_, along) = (point(q2) - point(q1)).length_and_unit()?;
+    if along.dot(corner.normal) >= -parallel {
+        return None;
+    }
+    // the strip's inset runs from its corner with `corner`'s to the point q2 moves to
+    let start = point(line_line_meet(strip, corner, d)?);
+    let end = point(q2) - strip.normal * d;
+    let left = (end - start).dot(along);
+    if left.is_nan() || left > tolerance {
+        return None;
+    }
+    // beyond it `corner`'s inset cuts the arc's: of its two points there the one nearer `end`
+    let radius = arc.radius - arc.outward * d;
+    if radius.is_nan() || radius <= tolerance {
+        return None;
+    }
+    let off = (centre - corner.origin).dot(corner.normal) + d;
+    let half = radius * radius - off * off;
+    if half.is_nan() || half <= 0.0 {
+        return None;
+    }
+    let half = half.sqrt();
+    let foot = centre - corner.normal * off;
+    let line = Vec3::new(-corner.normal.z, 0.0, corner.normal.x);
+    let (a, b) = (foot + line * half, foot - line * half);
+    let ridge = if a.distance(end) <= b.distance(end) {
+        a
+    } else {
+        b
+    };
+    // not where the two only touch
+    if (half / radius).is_nan() || half / radius <= parallel {
+        return None;
+    }
+    Some(ridge.x)
+}
+
 /// Closed-section check when `strip` is a meridian line between two coaxial meridian curves
 /// `n1` and `n2` at least one of which is a coaxial sphere (`MeridianCurve::Circle`).
 ///
@@ -2392,6 +2562,10 @@ fn closed_section(
         return Ok(None);
     };
     let ang_tol = Meridian::axis_tol(b, &faces, origin, b.tolerance())?;
+    let smooth = smooth_band(k, b, faces, (origin, axis), ang_tol, d, tan_tol_deg)?;
+    if smooth.is_some() {
+        return Ok(smooth);
+    }
     let (Some(c1), Some(c2)) = (
         meridian_curve(k, b, f1, origin, axis, ang_tol)?,
         meridian_curve(k, b, f2, origin, axis, ang_tol)?,
@@ -2460,6 +2634,56 @@ fn closed_section(
     // both circles convex, and the neighbours' ridge on the face's inset or inside it
     if rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance {
         return Ok(crossing_radius(n1, n2, d));
+    }
+    Ok(None)
+}
+
+/// [`smooth_section`] of the first of `faces` between the other two, whichever of them it runs on
+/// smoothly into; `None` for any other faces, and where the first is flat (a floor's ring between a
+/// bore and a round): its inset is left out by the way the offset's loops are cut already.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+fn smooth_band(
+    k: &Kernel,
+    b: &Brep,
+    [p, f1, f2]: [FaceId; 3],
+    (origin, axis): (Point3, Vec3),
+    ang_tol: f64,
+    d: f64,
+    tan_tol_deg: f64,
+) -> Result<Option<f64>> {
+    if plane(b, p)?.is_some() {
+        return Ok(None);
+    }
+    let Some(strip) = meridian_plane(k, b, p, origin, axis, ang_tol)? else {
+        return Ok(None);
+    };
+    for (straight, round) in [(f1, f2), (f2, f1)] {
+        let Some(corner) = meridian_plane(k, b, straight, origin, axis, ang_tol)? else {
+            continue;
+        };
+        let Some(arc) = section_arc(k, b, round, origin, axis, ang_tol)? else {
+            continue;
+        };
+        let (Some(q1), Some(q2)) = (
+            rail_meridian_point(k, b, p, straight, origin, axis)?,
+            rail_meridian_point(k, b, p, round, origin, axis)?,
+        ) else {
+            continue;
+        };
+        let parallel = det::sin(tan_tol_deg.to_radians());
+        return Ok(smooth_section(
+            strip,
+            corner,
+            arc,
+            q1,
+            q2,
+            d,
+            parallel,
+            b.tolerance(),
+        ));
     }
     Ok(None)
 }
