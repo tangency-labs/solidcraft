@@ -519,10 +519,10 @@ fn areas_in_place(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, with
             return InPlace::Alone(area);
         };
         taken.insert(m);
-        if matches!(found, InPlace::Same) {
-            if let Some((x, y)) = area_apart((a, i, Some(rim)), (b, m), within) {
-                found = InPlace::Apart(x, y);
-            }
+        if matches!(found, InPlace::Same)
+            && let Some((x, y)) = area_apart((a, i, Some(rim)), (b, m), within)
+        {
+            found = InPlace::Apart(x, y);
         }
     }
     match (0..b.face_count()).find(|m| !taken.contains(m) && !analytic(b, *m)) {
