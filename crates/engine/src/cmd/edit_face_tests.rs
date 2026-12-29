@@ -218,7 +218,7 @@ fn steps_on_ruled_corners_saved_by_0_73_0_find_them_again() {
     let half_turn = 25f64.to_radians();
     let moved = |a: f64| {
         let (sin, cos) = DetMath::det_sin_cos(a.to_radians());
-        half_turn * (cos - 0.1 * sin).powi(2) / cos
+        half_turn * (cos - 0.1 * sin).det_powi(2) / cos
     };
     let carried_on = half_turn * DetMath::det_cos(1f64.to_radians()) * (1.5 * 1.5 - 1.0);
     for (name, want) in [("O1", moved(1.0)), ("O5", moved(5.0)), ("O20", moved(20.0)), ("OT", moved(1.0)), ("OTb", moved(1.0)), ("E", carried_on)] {
