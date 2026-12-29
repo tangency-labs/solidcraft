@@ -288,6 +288,34 @@ fn tangent_rail_crossings(
     Ok(crossings)
 }
 
+/// The curve two fillets' surfaces cross along at their corner, by `crossing` of the first and the
+/// second; where that finds none, by `crossing` of the second and the first, its UV curves handed
+/// back in the order asked for (not upstream, SolidCraft #13930). The intersector starts on one of
+/// the two and follows the other, so with small rounds on large faces it can lose the curve one way
+/// and not the other, and which is first is only the order the edges were picked in. Where both
+/// fail, the first failure; a cancel or an unported call is passed on as it is.
+fn in_either_order(
+    mut crossing: impl FnMut(&Surface, &Surface) -> Result<SrfSrfCurves>,
+    first: &Surface,
+    second: &Surface,
+) -> Result<SrfSrfCurves> {
+    let found = crossing(first, second);
+    match &found {
+        Ok(curves) if curves.curve_3d.is_some() => return found,
+        Err(e) if e.is_unported_or_cancelled() => return found,
+        _ => {}
+    }
+    match crossing(second, first) {
+        Ok(turned) if turned.curve_3d.is_some() => Ok(SrfSrfCurves {
+            curve_3d: turned.curve_3d,
+            uv_curve1: turned.uv_curve2,
+            uv_curve2: turned.uv_curve1,
+        }),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        _ => found,
+    }
+}
+
 /// `first`, the #14073 construction (a rail-limited pair with its ends' crossings on their
 /// faces, or the split Turn's side cut by its rib from the tangent seam); where that is
 /// refused for any reason but a cancel ([`SolidError::is_cancelled`], which takes a spent
@@ -1571,23 +1599,26 @@ impl FilletBrep {
 
             // set sDir = fillet chord (vector connecting intersection endPoints)
             let fv = filleted_vertex.ok_or_else(|| broken_link(OP_INT_FILLET, CORNER_NO_VERTEX))?;
-            let mut dir = target.vertex(fv)?.point - other_pnt;
+            let chord = target.vertex(fv)?.point - other_pnt;
 
             // find the surface/surface intersection curve knowing only 1 end-point
-            let result = srf_srf_intersection(
-                k,
-                self,
-                Some(other_fv),
-                None,
-                Some(&mut dir),
-                None,
-                &surface1,
-                &surface2,
-                approx_tol,
-                ang_tol,
-                true,
-                None,
-            );
+            let crossing = |s1: &Surface, s2: &Surface| {
+                srf_srf_intersection(
+                    k,
+                    self,
+                    Some(other_fv),
+                    None,
+                    Some(&mut chord.clone()),
+                    None,
+                    s1,
+                    s2,
+                    approx_tol,
+                    ang_tol,
+                    true,
+                    None,
+                )
+            };
+            let result = in_either_order(crossing, &surface1, &surface2);
             let curves = match result {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Ok(SrfSrfCurves {

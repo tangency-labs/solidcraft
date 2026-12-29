@@ -7797,6 +7797,30 @@ mod tests {
         assert!((volume - expected).abs() < 0.02, "{volume} vs {expected}");
     }
 
+    /// A ball of radius 25 with a slot 10 wide cut into it, its rim rounded by 0.1 round one end of
+    /// the slot's corner (#13930): the end wall's edge first, or the side wall's, whose arc is in
+    /// two pieces, first. The second was refused, the crossing of the two rounds not found when
+    /// it was looked for from the side wall's. Both take off what the circular round does, to a
+    /// hundredth of it: the section's thumbweight is equal area.
+    #[test]
+    fn g2_fillet_of_a_ball_s_slot_builds_whichever_edge_is_picked_first() {
+        let (x, low, high) = (-5.193511136419147, -5.477161348430457, 4.522838651569543);
+        let ball = crate::sphere(Vec3::ZERO, 25.0).unwrap();
+        let slot = crate::build::box_solid(Vec3::new(x, low, -25.34584819749966), Vec3::new(x + 40.0, high, 34.65415180250034)).unwrap();
+        let body = crate::boolean(&ball, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+        let end = Vec3::new(x, -0.4873472591947815, -24.448104974189718);
+        let side = [-18.983055466645034, 18.983055466645027].map(|z| Vec3::new(15.29085985821563, low, z));
+        let volume = |b: &Body| crate::measure(b).unwrap().volume;
+        let round = volume(&body) - volume(&fillet(&body, &[end, side[0], side[1]], 0.1).unwrap());
+        for picks in [[end, side[0], side[1]], [side[0], end, side[1]]] {
+            let out = fillet_g2(&body, &picks, 0.1).unwrap();
+            assert!(out.validity().is_empty(), "{:?}", out.validity());
+            assert_eq!(out.face_count(), body.face_count() + 3);
+            let off = volume(&body) - volume(&out);
+            assert!((off - round).abs() < 0.01 * round, "{off} vs {round}");
+        }
+    }
+
     #[test]
     fn g2_fillet_handles_concave_edges_and_separate_edges() {
         let lp = Loop2::polygon(&[
