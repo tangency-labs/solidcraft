@@ -719,6 +719,17 @@ not planned either. Tests:
 `a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`
 and its neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
 
+A round that rolls right across a flat strip whose end edge is rounded too leaves nothing of that
+edge between the corner and the strip's smooth far edge, and the corner's trace is refused. Rounds of
+one radius are then built with the strip out of the body: the wedge between it and the cylinder
+beyond, carried on to the wall, lies behind the ball, so it is joined on (or cut off, where the
+cylinder curves away) without changing the result, and the end edge and its neighbour become one
+arc. The plan is the kernel's (`blend/strip_under_round.rs`): a strip of four edges between a plane
+wall and a cylinder along it, with plane ends, those the wedge stops flush with square to it. It
+is asked before anything is built, and a round that leaves any of the strip has no plan. Tests:
+`solidcore-ops/tests/tangent_rollover.rs` `a_corner_s_rounds_past_a_flat_strip_build` and its
+neighbours.
+
 An end that is not planned, whose rail passes the far end of its side edge and rolls over a
 smooth edge there, wholly before the end face, ends on the edge between the face reached and
 the end face; the rollover after the trace finds that point. A straight side edge gives the
@@ -1315,6 +1326,15 @@ hollow within the chamfer (`ends_once_from_the_edge`). A round there is refused.
 `blend_hollow.rs` `a_chamfer_past_a_rims_inner_corner_leaves_two_walls`,
 `a_rim_that_would_fall_in_two_keeps_its_corner`,
 `a_post_behind_the_rims_corner_is_not_cut_away_with_it`.
+
+An equal chamfer of a concave edge between flat faces, one of which goes on past the edge's end (a
+tab under a wall, flush with it), whose contact line reaches the face's far edge or lies beside the
+tab, is filled between the planes square to the edge's ends after the executives refused it
+(`blend::run_out::plan_chamfer_fill_to_square_ends`): the prism between its plane and the edge,
+joined to the part, what goes on past an end left as it was. Its band must lie whole on both faces,
+nothing may stand in the prism, and a wall across an end must hold the whole of the chamfer's end.
+A tab that begins at the edge itself is refused. Test: `blend_chamfer_corner.rs`
+`a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on`.
 
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
