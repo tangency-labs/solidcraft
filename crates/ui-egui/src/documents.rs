@@ -2575,6 +2575,9 @@ pub(crate) struct Beside {
     left: u64,
     /// The design left open, for the reply ([`left_open`]).
     kept: Value,
+    /// The recovery entry (`{dir, id}`) the batch's first step opened with `discard: true`: it goes
+    /// once the design it holds stays open, not when the batch is taken back.
+    pub(crate) recovered: Option<Value>,
 }
 
 impl Beside {
@@ -2583,6 +2586,17 @@ impl Beside {
         if let Some(o) = reply.as_object_mut() {
             o.entry("document_id").or_insert_with(|| json!(document_id));
             o.insert("kept_open".into(), self.kept.clone());
+        }
+    }
+
+    /// [`Beside::tell`] for a batch whose tab stays open: what it recovered needs its entry no more.
+    pub(crate) fn stays(&self, app: &mut SolveApp, document_id: &str, reply: &mut Value) {
+        self.tell(document_id, reply);
+        if let Some(entry) = &self.recovered
+            && let Err(e) = app.session.execute("doc.recovery_discard", entry)
+            && let Some(o) = reply.as_object_mut()
+        {
+            o.insert("note".into(), json!(format!("the recovered design is open, and its recovery copy could not be deleted: {e}")));
         }
     }
 
@@ -2612,17 +2626,30 @@ fn no_tab_to_keep(app: &SolveApp, command: &str) -> Option<String> {
     })
 }
 
+/// Why no other design fits beside the one in front, which has unsaved changes, and what to do.
+fn room_beside(app: &SolveApp) -> Result<(), String> {
+    if app.docs.count() < MAX_OPEN {
+        return Ok(());
+    }
+    Err(format!(
+        "{} at most {MAX_OPEN} designs can be open, and the one in front has unsaved changes; save it, or close a design with document.close \
+         and `discard: true`, then send this again",
+        solidcraft_control::NOT_RUN
+    ))
+}
+
 /// Run `id`, which [`replaces_unsaved`] work, in a tab of its own, so that the design in front stays
 /// open as it is. Nothing asks: the reply names the design left open (`kept_open`).
 pub(crate) fn run_beside(app: &mut SolveApp, id: &str, mut params: Value) -> Result<Value, String> {
     if let Some(why) = no_tab_to_keep(app, id) {
         return Err(why);
     }
+    room_beside(app)?;
     // Asked for the same tab: it goes to one of its own.
     take_new_tab(&mut params);
     // Checked at the level of the design left open: the new tab's design has its own.
     let warnings = crate::control::contract_check_before_run(id, &params, app.session.param_check)?;
-    let beside = Beside { opened: 0, left: 0, kept: left_open(app) };
+    let beside = Beside { opened: 0, left: 0, kept: left_open(app), recovered: None };
     let mut reply = run_in_new_tab(app, id, params)?;
     beside.tell(&app.session.document_id, &mut reply);
     if !warnings.is_empty() {
@@ -2645,13 +2672,14 @@ pub(crate) fn open_beside(app: &mut SolveApp, id: &str) -> Result<Beside, String
             solidcraft_control::NOT_RUN
         ));
     }
+    room_beside(app)?;
     let left = tab_id_mut(app, app.docs.active);
     let kept = left_open(app);
     let level = app.session.param_check;
     open_tab(app, Session::default())?;
     crate::prefs::apply_new_design(app);
     app.session.param_check = level;
-    Ok(Beside { opened: tab_id_mut(app, app.docs.active), left, kept })
+    Ok(Beside { opened: tab_id_mut(app, app.docs.active), left, kept, recovered: None })
 }
 
 /// Why step `id` of a batch or script, or a line of the command search, is not run: it can't change
@@ -3287,6 +3315,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     if from_assistant && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
+        let app_only = app.docs.app_only_caller;
         let result = {
             let SolveApp { docs, personal_materials, preferences, ui, .. } = app;
             let Some(slot) = docs.slots.get_mut(at).and_then(Option::as_mut) else {
@@ -3294,6 +3323,9 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
             };
             crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
             let mut reply = slot.session.execute(id, &params).map_err(|e| e.to_string())?;
+            // Shown later, it reads its links by itself within the folders of the model that opened
+            // it, as a design opened in front does (`SolveApp::run`).
+            slot.link_scope = solidcraft_engine::io::vfs::current_scope().filter(|_| app_only);
             if matches!(id, "doc.open" | "doc.recover") {
                 home_when_shown(slot, ui.up_axis);
             }
@@ -3503,7 +3535,10 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         doc.print_faces.clear();
     }
     let replaced = app.docs.active;
-    let left = (shown_unsaved(app) && !has_no_tabs(app)).then(|| Beside { opened: 0, left: 0, kept: left_open(app) });
+    let left = (shown_unsaved(app) && !has_no_tabs(app)).then(|| Beside { opened: 0, left: 0, kept: left_open(app), recovered: None });
+    if left.is_some() {
+        room_beside(app)?;
+    }
     let session = Session::opened_validating(doc, None, app.session.validation());
     open_tab(app, session)?;
     if left.is_none() {

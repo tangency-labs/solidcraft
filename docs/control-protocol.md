@@ -787,6 +787,11 @@ design, `document.activate` accepts its id, and `new_tab: true` is refused with 
   shows the unsaved design as it was. If someone worked in the new design while the batch's last
   save was being written and that save fails, the tab stays and `note` says so. The reply of a batch
   carries `document_id` and `kept_open`; a script's are in its first result.
+- `doc.recover` with `discard: true` as that first step deletes the recovery copy only when the tab
+  stays open.
+- At most 32 designs can be open. With 32 open, it is not run: save the design in front (a saved one
+  is replaced), or close a design with `document.close` and `discard: true`. The same goes for
+  `document.import`.
 - As a later step, with unsaved changes in front at that point (the batch's own included), the step
   is not run: send it on its own, or as the first step. The same goes for a line run in the command
   search with `ui.intent`.

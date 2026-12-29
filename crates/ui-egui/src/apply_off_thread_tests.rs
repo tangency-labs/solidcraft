@@ -1702,7 +1702,7 @@ fn a_new_design_whose_save_fails_leaves_the_unsaved_one_as_it_was() {
         h.app.preferences.agent_off_thread = true;
         h.app.run("file.new", json!({"new_tab": true})).unwrap();
         h.app.run("solid.box", boxed.clone()).unwrap();
-        let (kept, history) = (h.app.session.document_id.clone(), h.app.session.undo.len());
+        let (kept, history) = (h.app.session.document_id.clone(), crate::control::tests::undo_list(&h.app.session));
         let tabs = h.app.docs.count();
         h.app.apply_off_thread = Some(Duration::ZERO);
         let steps = json!([
@@ -1733,7 +1733,7 @@ fn a_new_design_whose_save_fails_leaves_the_unsaved_one_as_it_was() {
         assert_eq!(h.app.docs.count(), tabs, "{case}: the batch's tab is gone");
         assert_eq!(h.app.session.document_id, kept, "{case}: {reply}");
         assert!(h.app.session.is_dirty() && h.app.session.doc.features.len() == 1, "{case}: {reply}");
-        assert_eq!(h.app.session.undo.len(), history, "{case}: {reply}");
+        assert_eq!(crate::control::tests::undo_list(&h.app.session), history, "{case}: {reply}");
     }
 }
 

@@ -525,12 +525,8 @@ const PULLED_BOX: &str = include_str!("../../examples/acceptance/forms_pulled_bo
 // to make supersession deterministic without depending on the time spent fitting.
 const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     const app = window.solidcraft;
-    // In place of the design shown, by its id: the linked part of the test before is still open in
-    // another tab, so a `file.new` that names no design is not run over unsaved changes.
-    const newDesign = async () => {
-        const {document_id} = await app.request('document.revision');
-        await app.request('engine.execute', {command: 'file.new', document: document_id});
-    };
+    // A design shown with unsaved changes stays open in its own tab, and the new one opens beside it.
+    const newDesign = () => app.execute('file.new');
     const Worker = window.Worker;
     let hold = false;
     let withheld;
