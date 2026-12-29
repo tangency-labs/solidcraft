@@ -667,10 +667,10 @@ fn a_blend_past_the_flat_that_fills_a_hole_in_a_boss_gives_way() {
 }
 
 /// A plate 40 x 30 x 10 with a wall 10 thick and 12 high along it, a tube of radius 0.5 whose axis is
-/// 1.5 from the wall's foot, 0.4 high and going down to `from`, and where `bored` a hole of radius 0.25
-/// in it that ends level with the plate's top; then `slot` cut out. The foot is rounded `first`, before
+/// 1.5 from the wall's foot, 0.4 high and going down to `from`, and a hole of radius 0.25 in it
+/// that ends level with the plate's top; then `slot` cut out. The foot is rounded `first`, before
 /// all but the plate and the wall, or not at all.
-fn tube_and_slot(first: Option<f64>, from: f64, bored: bool, slot: &[Body]) -> Body {
+fn tube_and_slot(first: Option<f64>, from: f64, slot: &[Body]) -> Body {
     let join = |a: Body, b: Body, op| boolean(a, b, op).unwrap().unwrap();
     let plate = make_box([0.0, -30.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
     let wall = make_box([0.0, -10.0, 10.0], [40.0, 10.0, 12.0]).unwrap();
@@ -681,10 +681,8 @@ fn tube_and_slot(first: Option<f64>, from: f64, bored: bool, slot: &[Body]) -> B
     }
     let tube = make_cylinder([10.0, -11.5, from], 0.5, 10.4 - from).unwrap();
     b = join(b, tube, BooleanOp::Union);
-    if bored {
-        let hole = make_cylinder([10.0, -11.5, 10.0], 0.25, 30.0).unwrap();
-        b = join(b, hole, BooleanOp::Subtract);
-    }
+    let hole = make_cylinder([10.0, -11.5, 10.0], 0.25, 30.0).unwrap();
+    b = join(b, hole, BooleanOp::Subtract);
     for part in slot {
         b = join(b, part.copy().unwrap(), BooleanOp::Subtract);
     }
@@ -730,7 +728,7 @@ fn a_blend_across_a_slot_is_the_same_on_the_floor_carried_on_but_for_a_tube_s_ho
             .sum();
         let filled = 16_800.0 + 40.0 * (1.0 - PI / 4.0) * r * r - 30.0 - bite;
 
-        let asked = tube_and_slot(None, from, true, &[slot()]);
+        let asked = tube_and_slot(None, from, &[slot()]);
         let foot = edge_at(&asked, [3.0, -10.0, 10.0]);
         let found = carried_faces(&asked, foot, r).unwrap();
         assert!(!found.is_empty(), "{what}");
@@ -738,7 +736,7 @@ fn a_blend_across_a_slot_is_the_same_on_the_floor_carried_on_but_for_a_tube_s_ho
         let e = edge_at(&whole, [3.0, -10.0, 10.0]);
         with_bores_unread(|| blend(&whole, Blend::Round, &[e], &[r], &[], Corners::Filled))
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        let kept = tube_and_slot(Some(r), from, true, &[slot()]);
+        let kept = tube_and_slot(Some(r), from, &[slot()]);
         let got = kept.volume(1e-9).unwrap();
         assert!((got - (filled - column)).abs() < 1e-4, "{what}: {got}");
         // the hole is filled over the tube's top at least, 0.4 over the floor
@@ -781,14 +779,14 @@ fn a_blend_across_a_slot_with_leaning_walls_is_another_on_the_floor_carried_on()
         extrude_planar_regions(&plane, &[region], 0.0, 5.0).unwrap()
     };
     let straight_up = make_box([22.4, -17.0, 10.0], [6.2, 5.0, 40.0]).unwrap();
-    let asked = tube_and_slot(None, 9.0, true, &[slot()]);
+    let asked = tube_and_slot(None, 9.0, &[slot()]);
     let foot = edge_at(&asked, [3.0, -10.0, 10.0]);
     let found = carried_faces(&asked, foot, r).unwrap();
     assert!(!found.is_empty());
     let whole = asked.copy().unwrap();
     let e = edge_at(&whole, [3.0, -10.0, 10.0]);
     with_bores_unread(|| blend(&whole, Blend::Round, &[e], &[r], &[], Corners::Filled)).unwrap();
-    let kept = tube_and_slot(Some(r), 9.0, true, &[slot(), straight_up]);
+    let kept = tube_and_slot(Some(r), 9.0, &[slot(), straight_up]);
     assert!(kept.check(CheckLevel::All).unwrap().is_valid());
     assert_eq!(
         lost_beside(&asked, &asked.own_order(), foot, r, &kept).unwrap(),
