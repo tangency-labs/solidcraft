@@ -2602,6 +2602,30 @@ pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> 
     refused("closest point")
 }
 
+/// The points of `path` and of `body`'s members `to` closest to each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_closest(_path: &[crate::PathSeg], _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
+    refused("closest point")
+}
+
+/// The points of two paths closest to each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn paths_closest(_a: &[crate::PathSeg], _b: &[crate::PathSeg]) -> Result<BodyDistance> {
+    refused("closest point")
+}
+
+/// The point of `path` closest to `p`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_point_closest(_path: &[crate::PathSeg], _p: Vec3) -> Result<BodyDistance> {
+    refused("closest point")
+}
+
 /// `body`'s faces seen along `plane`'s normal.
 ///
 /// # Errors
