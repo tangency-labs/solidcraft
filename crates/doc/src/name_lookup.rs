@@ -1131,7 +1131,9 @@ pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, 
             return None;
         }
     }
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.verified && h.on_point)?;
+    // The cap can have become part of another face of the same plane since (#2657).
+    let whole = whole.join("|");
+    let hit = locate_edge(b, &whole, near).ok().filter(|h| h.verified && h.on_point).or_else(|| recover_edge_of_merged_face(b, &whole, near))?;
     solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().filter(|d| *d <= pick_reach(b))?;
     Some(hit)
 }
