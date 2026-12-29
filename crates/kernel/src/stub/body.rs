@@ -11,7 +11,9 @@ use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
-use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
+use solidcraft_kernel_api::{
+    FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, TouchingFace, WallLimits,
+};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
@@ -72,6 +74,22 @@ pub struct Body {
     splits: Option<Arc<Vec<Vec<Vec3>>>>,
     /// The physical material a STEP export is to state for it, as the solidcore build keeps it.
     material: Option<Arc<PhysicalMaterial>>,
+}
+
+/// The body behind [`Body::queries`]: the body's own calls, the stub keeping nothing between them.
+#[derive(Debug)]
+struct QueriesOf<'a> {
+    body: &'a Body,
+}
+
+impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<FaceHit>> {
+        self.body.face_hits_by_ray(origin, direction)
+    }
+
+    fn classify_point(&mut self, p: Vec3) -> Result<PointClass> {
+        self.body.classify_point(p)
+    }
 }
 
 /// A kernel form a body let go of, under the solidcore build's name. The stub makes none.
@@ -413,6 +431,20 @@ impl Body {
         refused("the centres of the faces' meshes")
     }
 
+    /// Where the centres of [`Body::mesh_face_centres`] can lie; none (counted) in the stub build.
+    #[must_use]
+    pub fn mesh_face_centre_balls(&self, _faces: &[usize], _tol: f64) -> Option<Vec<(Vec3, f64)>> {
+        unanswered("Body::mesh_face_centre_balls", None)
+    }
+
+    /// Each face's centre on the export mesh at chord `tol`, where older builds had joint origins.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its faces.
+    pub fn saved_joint_face_centres(&self, _tol: f64) -> Result<Vec<Option<Vec3>>> {
+        refused("the centres of the faces' meshes")
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
@@ -496,6 +528,14 @@ impl Body {
         refused("the edges of the body as polylines")
     }
 
+    /// One edge as a polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edge_polyline(&self, _edge: usize, _t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        refused("an edge of the body as a polyline")
+    }
+
     /// Where the line through `through` along `direction` meets face `face_index`.
     ///
     /// # Errors
@@ -534,6 +574,14 @@ impl Body {
     /// Always, in the stub build: it reads no face.
     pub fn faces_flush_with(&self, _face: usize, _among: &[usize]) -> Result<Vec<usize>> {
         refused("the faces flush with a face")
+    }
+
+    /// Each face against the faces of the body's other solids.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn touching_faces(&self) -> Result<Option<Vec<TouchingFace>>> {
+        refused("the faces of touching solids")
     }
 
     /// The surface and trims of face `face`, read once for `measure`.
@@ -668,6 +716,18 @@ impl Body {
     /// Always, in the stub build, in `what`'s words.
     pub fn require_brep(&self, what: &str) -> Result<()> {
         refused(what)
+    }
+
+    /// `query`'s answer: a body here is always one another kernel holds, never a mesh body.
+    ///
+    /// # Errors
+    /// In `what`'s words where its kernel gives no topology, which would answer as an empty body
+    /// does; `query`'s own.
+    pub fn brep_query<T>(&self, what: &str, query: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.numbered().is_none() {
+            return refused(what);
+        }
+        query()
     }
 
     /// What is wrong with the body as a solid: counted, and the stub's words, since the stub
@@ -950,6 +1010,11 @@ impl Body {
         Ok(self)
     }
 
+    /// Many rays and points asked of this body in a row, under the solidcore build's name.
+    pub fn queries(&self) -> Box<dyn solidcraft_kernel_api::BodyQueries + '_> {
+        Box::new(QueriesOf { body: self })
+    }
+
     /// The faces the ray from `origin` along `direction` meets, nearest first.
     ///
     /// # Errors
@@ -964,6 +1029,14 @@ impl Body {
     /// Always, in the stub build.
     pub fn face_normal_at(&self, _face_index: usize, _point: Vec3) -> Result<Option<Vec3>> {
         refused("face normal")
+    }
+
+    /// Outward normals of faces at points, in `queries`'s order.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_normals_at(&self, _queries: &[(usize, Vec3)]) -> Result<Vec<Option<Vec3>>> {
+        refused("face normals")
     }
 
     /// The angles face `face_index`'s normals make with `direction`.
@@ -1355,6 +1428,21 @@ impl Body {
         unanswered("Body::vertex_tolerance", None)
     }
 
+    /// A box on the parameters of face `face`'s surface (canonical index) that holds the whole face,
+    /// as its kernel gives it; `None` past the faces, or (counted) where its kernel gives none.
+    #[must_use]
+    pub fn face_domain(&self, face: usize) -> Option<[[f64; 2]; 2]> {
+        let id = self.numbered()?.1.face_id(face)?;
+        match self.held.face_domain(id) {
+            Some(Ok(domain)) => Some(domain),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no parameter box for face {face} ({e})", self.held.backend());
+                None
+            }
+            None => unanswered("Body::face_domain", None),
+        }
+    }
+
     /// Whether face `face`'s (canonical index) normal out of the material is its surface's own
     /// ([`Body::face_exact`]), as its kernel gives it; `None` past the faces, or (counted) where
     /// its kernel gives none.
@@ -1534,6 +1622,14 @@ impl Body {
         refused("open boundary edges")
     }
 
+    /// The edges that lie whole along an edge two other faces share.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn edges_on_shared_edges(&self, _tol: f64) -> Result<Vec<usize>> {
+        refused("edges on shared edges")
+    }
+
     /// Whether the body reads back in the kernel's own form.
     ///
     /// # Errors
@@ -1697,6 +1793,19 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it plans no face.
     pub fn mesh_plan_and_mesh(&self, _t: &MeshTolerance) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        refused("a tessellation plan")
+    }
+
+    /// [`Body::mesh_plan_and_mesh`], finer within a box.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        _t: &MeshTolerance,
+        _finer: &MeshTolerance,
+        _within: &cad_geom::Aabb3,
+    ) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
         refused("a tessellation plan")
     }
 
@@ -2165,6 +2274,37 @@ pub fn overlap_witness(_a: &DistanceShape, _b: &DistanceShape) -> Result<Option<
     refused("an overlap between bodies")
 }
 
+/// The first two of `bodies` that are solids sharing material.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn first_overlap(_bodies: &[&Body], _tol: f64) -> Result<Option<[usize; 2]>> {
+    refused("an overlap between bodies")
+}
+
+/// Whether two pieces of `body` share material.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn pieces_overlap(_body: &Body, _tol: f64) -> Result<bool> {
+    refused("an overlap between a body's pieces")
+}
+
+/// Why a shared part of this volume and box can't be that of two bodies of these volumes and
+/// boxes: always given in the stub build, which measures no body.
+pub fn overlap_out_of_bounds(_volume: f64, _bbox: &cad_geom::Aabb3, _a: (f64, &cad_geom::Aabb3), _b: (f64, &cad_geom::Aabb3)) -> Option<String> {
+    Some(NO_KERNEL.into())
+}
+
+/// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
+pub const WHOLE_BODY_PROBE_FACES: usize = 64;
+
+/// Why a shared part as big as the smaller of two bodies can't be theirs: always given in the
+/// stub build, which classifies no point.
+pub fn whole_body_overlap_contradicted(_volume: f64, _centroid: Vec3, _volumes: (f64, f64), _a: &Body, _b: &Body) -> Option<String> {
+    Some(NO_KERNEL.into())
+}
+
 /// Every planar face of `body` lying in `plane` within `tolerance`.
 ///
 /// # Errors
@@ -2202,6 +2342,14 @@ pub fn tangent_chain(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// # Errors
 /// Always, in the stub build: it reads no edge.
 pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("a tangent chain")
+}
+
+/// [`tangent_chain`] of each of `groups`, each point with its edge's index.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
     refused("a tangent chain")
 }
 
@@ -2386,6 +2534,14 @@ pub fn offset_surface_with(
     _tolerance: f64,
     _corners: solidcraft_kernel_api::OffsetCorners,
 ) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
+    refused("offset")
+}
+
+/// Two faces of `body` whose offsets in `moved` cross each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offsets_that_cross(_body: &Body, _moved: &Body) -> Result<Option<solidcraft_kernel_api::OffsetsCross>> {
     refused("offset")
 }
 
@@ -2737,6 +2893,7 @@ mod tests {
         assert_eq!(body.planar_edges_tolerance(), 0.0);
         assert_eq!(body.classify_point(Vec3::new(0.5, 0.0, 0.0)), Ok(PointClass::Inside));
         assert_eq!(body.classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
+        assert_eq!(body.queries().classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
         assert!(matches!(body.classify_point(Vec3::new(f64::NAN, 0.0, 0.0)), Err(KernelError::Invalid(_))));
         let words = |r: Result<Body>| r.map(|_| ()).unwrap_err().to_string();
         assert_eq!(words(union_all(&[&body])), "the operation failed: union: this build has no geometry kernel");
@@ -2896,6 +3053,9 @@ mod tests {
         fn face_exact(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::FaceExact, BackendError>> {
             Some(Ok(flat(face as f64)))
         }
+        fn face_domain(&self, face: u64) -> Option<std::result::Result<[[f64; 2]; 2], BackendError>> {
+            Some(Ok([[0.0, face as f64], [0.0, 1.0]]))
+        }
         fn face_sense(&self, _face: u64) -> Option<std::result::Result<bool, BackendError>> {
             Some(Ok(false))
         }
@@ -2918,6 +3078,7 @@ mod tests {
         // Face 0 is the kernel's 70; edge 1 its 11.
         assert_eq!((body.face_exact(0), body.face_sense(0)), (Some(flat(70.0)), Some(false)));
         assert_eq!((body.face_exact(1), body.face_sense(1)), (None, None));
+        assert_eq!((body.face_domain(0), body.face_domain(1)), (Some([[0.0, 70.0], [0.0, 1.0]]), None));
         let edge = body.edge_exact(1).unwrap();
         assert_eq!((edge.curve, edge.interval), (Curve::Line { start: [0.0; 3], end: [11.0, 0.0, 0.0] }, [0.0, 1.0]));
         assert!(body.edge_exact(3).is_none());
