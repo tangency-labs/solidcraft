@@ -7728,10 +7728,25 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<Li
     }
     // A near-straight run is a line, not an arc of huge radius.
     let curved = |sw: f64| !preserve_arcs || exact || sw.abs() >= 20f64.to_radians();
+    let make_arc = |points: &[Vec2], c, r, sweep| {
+        let geom = arc_geom(points, c, r, sweep, tol)?;
+        if mode == ChainFit::Spun
+            && (matches!(geom, LinkGeom::Circle(..))
+                || !points.windows(2).all(|pair| {
+                    let [a, b] = pair else { return false };
+                    plain_distance(&LinkGeom::Line(*a, *b), c).is_some_and(|d| d >= r - tol)
+                }))
+        {
+            // A spun run is open. Keep each fitted arc within the fitting
+            // tolerance of the chords between its section stations.
+            return None;
+        }
+        Some(geom)
+    };
     let fitted_arc = || {
         fits_circle(p, tol, exact, preserve_arcs)
             .filter(|(_, _, sw)| curved(*sw) || (!fits_line(p, tol) && sw.abs() >= 2f64.to_radians()))
-            .and_then(|(c, r, sw)| arc_geom(p, c, r, sw, tol))
+            .and_then(|(c, r, sw)| make_arc(p, c, r, sw))
     };
     if preserve_arcs
         && (exact || p.len() >= 4)
@@ -7791,7 +7806,7 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<Li
             && let Some((c, r, sw)) = arc.filter(|(_, _, sw)| curved(*sw))
             && let Some(run) = p.get(i..=jc)
             && (mode != ChainFit::Scan || scan_bend(run, c, r, sw, tol))
-            && let Some(g) = arc_geom(run, c, r, sw, tol)
+            && let Some(g) = make_arc(run, c, r, sw)
         {
             out.push(g);
             i = jc;

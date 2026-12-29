@@ -375,10 +375,17 @@ pub struct PlanarSection {
     pub faces: Option<Vec<FaceId>>,
 }
 
+struct ProfileSpan {
+    face: FaceId,
+    heights: [f64; 2],
+    stations: [usize; 2],
+}
+
 /// Sample the outer radius of `b` at `intervals` equally spaced heights about `axis`.
-/// Each radius is the greatest distance on the trimmed curves in that section. The axial
-/// ranges of the faces add stations at shoulders. At a shared station only the faces that
-/// continue into the adjoining interval contribute to that interval's endpoint.
+/// Each radius is the greatest distance on the trimmed curves in that section, or on
+/// the trim contacts when a plane only touches the end. Axial face ranges add stations
+/// at shoulders. At a shared station only the faces that continue into the adjoining
+/// interval contribute to that interval's endpoint.
 ///
 /// Returns runs of `[height, radius]` separated by empty sections. A jump in radius at
 /// one height has its own two-point run. The body's frame may change, so the caller
@@ -424,7 +431,7 @@ pub fn radial_profile(
             continue;
         }
         if lo < hi {
-            spans.push((face, lo, hi));
+            spans.push((face, [lo, hi]));
             levels.extend([lo, hi]);
         } else if lo == hi {
             flats.push((face, lo));
@@ -432,10 +439,41 @@ pub fn radial_profile(
         }
     }
     levels.sort_by(f64::total_cmp);
-    levels.dedup();
     let (Some(&first), Some(&last)) = (levels.first(), levels.last()) else {
         return Ok(None);
     };
+    // A cap, the outside wall and the holes can write slightly different heights
+    // for the same rim. Compare with the first height of each group so a chain of
+    // small gaps cannot merge levels more than a modelling tolerance apart.
+    levels.dedup_by(|other, start| *other - *start <= tolerance);
+    if levels.len() == 1 && first < last {
+        levels.push(last);
+    }
+    let station = |z| {
+        levels
+            .partition_point(|&level| level <= z)
+            .saturating_sub(1)
+    };
+    let mut profile_spans = Vec::new();
+    for (face, heights) in spans {
+        let stations = heights.map(station);
+        if stations[0] == stations[1] {
+            flats.push((face, heights[0]));
+            continue;
+        }
+        profile_spans.push(ProfileSpan {
+            face,
+            heights,
+            stations,
+        });
+    }
+    let flats: Vec<_> = flats
+        .into_iter()
+        .map(|(face, z)| (face, station(z)))
+        .collect();
+    if let Some(end) = levels.last_mut() {
+        *end = last;
+    }
     let grid: Vec<f64> = (1..intervals)
         .map(|i| first + (last - first) * (f64::from(i) / f64::from(intervals)))
         .collect();
@@ -443,13 +481,12 @@ pub fn radial_profile(
     let mut runs = Vec::new();
     let mut run: Vec<[f64; 2]> = Vec::new();
     let bi = Binomials::default();
-    for window in levels.windows(2) {
+    for (i, window) in levels.windows(2).enumerate() {
         k.check_cancelled(OP)?;
         let &[lo, hi] = window else { continue };
-        let faces = spans
+        let faces = profile_spans
             .iter()
-            .filter(|(_, start, end)| *start <= lo && hi <= *end)
-            .map(|(face, _, _)| *face)
+            .filter(|span| span.stations[0] <= i && i < span.stations[1])
             .collect::<Vec<_>>();
         if faces.is_empty() {
             if !run.is_empty() {
@@ -457,25 +494,48 @@ pub fn radial_profile(
             }
             continue;
         }
-        let opts = PlanarSectionOptions {
-            subset_faces: Some(faces),
-            shared_for_each_face: true,
-            approx_tol_3d: Some(tolerance),
-            outputs: SectionOutputs {
-                curves_3d: true,
-                faces: true,
-                ..SectionOutputs::default()
-            },
-            ..PlanarSectionOptions::default()
-        };
-        let between = grid.iter().copied().filter(|&z| lo < z && z < hi);
+        let between = grid
+            .iter()
+            .copied()
+            .filter(|&z| z - lo > tolerance && hi - z > tolerance);
         for z in std::iter::once(lo)
             .chain(between)
             .chain(std::iter::once(hi))
         {
             k.check_cancelled(OP)?;
-            let mut radius = radius_of_section(k, b, z, &opts, &bi)?;
+            // At a shared station, cut each ending or starting face at its own rim.
+            // Cutting all at the representative height can miss one by roundoff.
+            let mut cuts: Vec<_> = faces
+                .iter()
+                .map(|span| {
+                    let [start, end] = span.stations;
+                    let cut = if z == lo && start == i {
+                        span.heights[0]
+                    } else if z == hi && end == i + 1 {
+                        span.heights[1]
+                    } else {
+                        z
+                    };
+                    (span.face, cut)
+                })
+                .collect();
+            cuts.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+            let mut radius: Option<f64> = None;
+            for group in cuts.chunk_by(|a, b| a.1 == b.1) {
+                let Some(&(_, cut)) = group.first() else {
+                    continue;
+                };
+                let opts = radial_section_options(
+                    group.iter().map(|&(face, _)| face).collect(),
+                    tolerance,
+                );
+                if let Some(r) = radius_of_section(k, b, cut, &opts, &bi)? {
+                    radius = Some(radius.map_or(r, |previous| previous.max(r)));
+                }
+            }
             if radius.is_none() && (z == first || z == last) {
+                let opts =
+                    radial_section_options(faces.iter().map(|span| span.face).collect(), tolerance);
                 radius = radius_of_end_contact(k, b, z, tolerance, &opts, &bi)?;
             }
             if let Some(radius) = radius {
@@ -498,8 +558,11 @@ pub fn radial_profile(
     }
     // A flat flange can extend beyond the end of the longitudinal profile.
     // Its outer radius is attained on its boundary.
-    for (face, z) in flats {
+    for (face, level) in flats {
         k.check_cancelled(OP)?;
+        let Some(&z) = levels.get(level) else {
+            continue;
+        };
         let Some(from) = runs
             .iter()
             .flatten()
@@ -525,6 +588,20 @@ pub fn radial_profile(
         }
     }
     Ok(Some(runs))
+}
+
+fn radial_section_options(faces: Vec<FaceId>, tolerance: f64) -> PlanarSectionOptions {
+    PlanarSectionOptions {
+        subset_faces: Some(faces),
+        shared_for_each_face: true,
+        approx_tol_3d: Some(tolerance),
+        outputs: SectionOutputs {
+            curves_3d: true,
+            faces: true,
+            ..SectionOutputs::default()
+        },
+        ..PlanarSectionOptions::default()
+    }
 }
 
 /// A supporting plane can touch the trim in one point. There is then no trimmed
