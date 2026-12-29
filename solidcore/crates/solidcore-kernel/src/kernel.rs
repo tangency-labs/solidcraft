@@ -471,6 +471,8 @@ pub struct ContactReadings {
     corners_given: Arc<AtomicU8>,
     /// Whether a face was kept short of a pole ([`Self::kept_short`]).
     kept_short: KeptShort,
+    /// Whether a run on a closed edge goes on through its vertex ([`Self::rim_runs`]).
+    rim_runs: RimRuns,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
     /// Whether a plane and a cylinder coincide only where one of the two faces lies along the
@@ -592,6 +594,52 @@ impl KeptShort {
     #[must_use]
     pub fn any(&self) -> bool {
         self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether a short run of an intersection curve along a closed edge, such as a cylinder's rim, goes
+/// on through the edge's own start vertex, or ends there (not upstream,
+/// tangency-labs/solidcraft#39478), and whether a run came there. Ended there, a cut that grazes the
+/// rim can be left open; kept, other cuts are, that build with the run removed. So an operation
+/// that is refused where a run ended there is done again with such runs going on. A clone notes into
+/// the same record ([`ContactReadings`]).
+#[derive(Clone, Debug, Default)]
+pub struct RimRuns {
+    through: bool,
+    met: Arc<AtomicBool>,
+}
+
+impl RimRuns {
+    /// Such runs go on through the vertex.
+    #[must_use]
+    pub fn through() -> Self {
+        Self {
+            through: true,
+            ..Self::default()
+        }
+    }
+
+    /// Notes that a run came to a closed edge's vertex.
+    pub fn note(&self) {
+        self.met.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a run met now goes on; notes that there was one.
+    pub(crate) fn go_through(&self) -> bool {
+        self.note();
+        self.through
+    }
+
+    /// Whether these are [`Self::through`].
+    #[must_use]
+    pub const fn are_through(&self) -> bool {
+        self.through
+    }
+
+    /// Whether a run came to a closed edge's vertex.
+    #[must_use]
+    pub fn met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
     }
 }
 
@@ -874,6 +922,18 @@ impl ContactReadings {
     #[must_use]
     pub const fn kept_short(&self) -> &KeptShort {
         &self.kept_short
+    }
+
+    /// These readings with the runs at a closed edge's vertex kept, and noted, by `rim_runs`.
+    #[must_use]
+    pub fn with_rim_runs(self, rim_runs: RimRuns) -> Self {
+        Self { rim_runs, ..self }
+    }
+
+    /// Whether a run on a closed edge goes on through its vertex.
+    #[must_use]
+    pub const fn rim_runs(&self) -> &RimRuns {
+        &self.rim_runs
     }
 
     /// How points near poles are read.

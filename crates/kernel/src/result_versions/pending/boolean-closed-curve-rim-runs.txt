@@ -1,0 +1,1 @@
+boolean: a refused cut, join or intersection is done once more with short runs along a closed edge going on through its own vertex (#39478)

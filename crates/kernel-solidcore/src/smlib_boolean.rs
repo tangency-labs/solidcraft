@@ -210,12 +210,19 @@ mod smlib {
                 Err(_) => refused = Some(made),
             }
         }
-        let made = solidcore_ops::session::settling_grazes(
-            || settled(&[a, b], |turn| refused.take().unwrap_or_else(|| attempt(turn)), passes),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
-        );
+        let sound = |r: &Result<Option<Body>>| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r));
+        let holds =
+            |r: &Result<Option<Body>>| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref)));
+        let every_way = || {
+            solidcore_ops::session::settling_grazes(
+                || settled(&[a, b], |turn| refused.take().unwrap_or_else(|| attempt(turn)), passes),
+                sound,
+                |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
+                holds,
+            )
+        };
+        // refused all these ways: once more where a run ended at a closed rim's own vertex (#39478)
+        let made = solidcore_ops::session::settling_rim_runs(every_way, sound, holds);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -638,12 +645,19 @@ mod smlib {
         let attempt = || settled(bodies, |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates), passes);
         // (only the union of two can be held against points of its pieces)
         let made = match bodies {
-            [a, b] => solidcore_ops::session::settling_grazes(
-                attempt,
-                |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
-                |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
-                |r| leaving_no_form(r.as_ref().ok(), || agrees(a, b, BoolOp::Union, r.as_ref().map(Some))),
-            ),
+            [a, b] => {
+                let sound = |r: &Result<Body>| leaving_no_form(r.as_ref().ok(), || passes(r));
+                let holds = |r: &Result<Body>| leaving_no_form(r.as_ref().ok(), || agrees(a, b, BoolOp::Union, r.as_ref().map(Some)));
+                let every_way = || {
+                    solidcore_ops::session::settling_grazes(
+                        attempt,
+                        sound,
+                        |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
+                        holds,
+                    )
+                };
+                solidcore_ops::session::settling_rim_runs(every_way, sound, holds)
+            }
             _ => attempt(),
         };
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }

@@ -1908,6 +1908,44 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
     assert_eq!(trying_again(|| run(true, &[2], false, true)), (1, 1));
 }
 
+/// #39478: an operation that is refused where a run ended at a closed edge's own vertex is done once
+/// more with such runs going on. The first answer is given where no run came there, where it stands,
+/// and where the second does not stand or does not hold.
+#[test]
+fn a_refusal_with_a_run_ended_at_a_closed_rim_is_tried_with_the_run_going_on() {
+    let run = |met: bool, good: &[u8], holds: bool| {
+        let mut ran = 0_u8;
+        let answer = settling_rim_runs(
+            || {
+                ran += 1;
+                // (as an operation inside does, with readings of its own)
+                reading_contacts(ContactReadings::default(), || {
+                    let through = CONTACTS.with(|c| c.borrow().rim_runs().are_through());
+                    assert_eq!(through, ran == 2);
+                    assert!(ran == 1 || later_try());
+                    if met {
+                        CONTACTS.with(|c| c.borrow().rim_runs().note());
+                    }
+                });
+                ran
+            },
+            |r| good.contains(r),
+            |r| {
+                assert_eq!(*r, 2, "only the second answer is asked");
+                holds
+            },
+        );
+        assert!(!CONTACTS.with(|c| c.borrow().rim_runs().are_through()));
+        (answer, ran)
+    };
+    assert_eq!(run(true, &[2], true), (2, 2));
+    assert_eq!(run(true, &[2], false), (1, 2));
+    assert_eq!(run(true, &[], true), (1, 2));
+    assert_eq!(run(true, &[1, 2], true), (1, 1));
+    assert_eq!(run(false, &[2], true), (1, 1));
+    assert_eq!(trying_again(|| run(true, &[2], true)), (1, 1));
+}
+
 /// A ball met again turned about its centre (tangency-labs/solidcraft#32271) is the same ball
 /// with its poles elsewhere: what is left of it on one side of a plane half its radius from its
 /// centre is a cap of 5 pi r^3 / 24, or the ball less that, however it is turned, and its
