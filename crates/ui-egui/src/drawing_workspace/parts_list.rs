@@ -38,6 +38,8 @@ pub(super) struct Draft {
     /// 0: the heading at the top; 1: at the bottom.
     heading: usize,
     row_height: String,
+    padding_horizontal: String,
+    padding_vertical: String,
     /// One per column of the saved list, in its order.
     columns: Vec<ColumnDraft>,
     /// The definition the fields make, or why they make none.
@@ -59,6 +61,8 @@ impl Draft {
             saved: saved.clone(),
             heading: usize::from(saved.heading == Heading::Bottom),
             row_height: saved.row_height_mm.to_string(),
+            padding_horizontal: saved.padding_horizontal_mm.to_string(),
+            padding_vertical: saved.padding_vertical_mm.to_string(),
             columns,
             checked: Ok(saved.clone()),
         }
@@ -70,6 +74,8 @@ impl Draft {
         let mut table = self.saved.clone();
         table.heading = if self.heading == 1 { Heading::Bottom } else { Heading::Top };
         table.row_height_mm = millimetres(&self.row_height)?;
+        table.padding_horizontal_mm = millimetres(&self.padding_horizontal)?;
+        table.padding_vertical_mm = millimetres(&self.padding_vertical)?;
         for (column, field) in table.columns.iter_mut().zip(&self.columns).filter(|(column, _)| column.name != BALLOONED) {
             column.printed = field.shown;
             column.width_mm = if field.width.trim().is_empty() { None } else { Some(millimetres(&field.width)?) };
@@ -79,8 +85,8 @@ impl Draft {
     }
 
     /// What is typed, to tell a change: a few short strings, so a copy each frame costs little.
-    fn typed(&self) -> (usize, String, Vec<ColumnDraft>) {
-        (self.heading, self.row_height.clone(), self.columns.clone())
+    fn typed(&self) -> (usize, [String; 3], Vec<ColumnDraft>) {
+        (self.heading, [&self.row_height, &self.padding_horizontal, &self.padding_vertical].map(String::clone), self.columns.clone())
     }
 
     /// What `drawing.table.edit` is given to make the saved list into `table`: the fields that differ.
@@ -91,6 +97,12 @@ impl Draft {
         }
         if table.row_height_mm != self.saved.row_height_mm {
             set.insert("row_height_mm".into(), json!(table.row_height_mm));
+        }
+        if table.padding_horizontal_mm != self.saved.padding_horizontal_mm {
+            set.insert("padding_horizontal_mm".into(), json!(table.padding_horizontal_mm));
+        }
+        if table.padding_vertical_mm != self.saved.padding_vertical_mm {
+            set.insert("padding_vertical_mm".into(), json!(table.padding_vertical_mm));
         }
         if table.columns != self.saved.columns {
             set.insert("columns".into(), json!(table.columns));
@@ -149,6 +161,8 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         model: &model,
         heading: &mut draft.heading,
         row_height: &mut draft.row_height,
+        padding_horizontal: &mut draft.padding_horizontal,
+        padding_vertical: &mut draft.padding_vertical,
         columns,
         hardware: &mut ticked,
         renumber: &mut renumber,

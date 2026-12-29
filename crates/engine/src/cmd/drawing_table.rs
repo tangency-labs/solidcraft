@@ -82,7 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<TableResult>)
         .params(
             "table: its id; set: {sheet?, list?: {component?, levels?, group_by?, group_children?, show_purchased_contents?, press_in_hardware?: a row for each kind of press-in hardware, true on a new list, mass?: \
-             {unit: g|kg|lb, decimals}}, columns?, heading?: top|bottom, row_height_mm?, cap_mm?, filter?, overrides?, place?: \
+             {unit: g|kg|lb, decimals}}, columns?, heading?: top|bottom, row_height_mm?, padding_horizontal_mm? and padding_vertical_mm?: from a cell's text to its lines, 1 on a new table, cap_mm?, filter?, overrides?, place?: \
              {anchor: {corner, offset_mm?}} or {at: [x, y]}}, columns, filter ({only?, ballooned?: sheet|drawing: only the rows \
              a balloon there reads, text?}) and overrides ([{row, column, text}]: row, a row's key or its part number, saved \
              as the key) as a drawing saves them → as drawing.table.add, warnings naming any override that names no row. \
@@ -406,6 +406,8 @@ fn apply(s: &Session, d: &Drawing, table: &mut SheetTable, set: TableSet, cmd: &
             ("columns", set.columns),
             ("heading", set.heading),
             ("row_height_mm", set.row_height_mm),
+            ("padding_horizontal_mm", set.padding_horizontal_mm),
+            ("padding_vertical_mm", set.padding_vertical_mm),
             ("cap_mm", set.cap_mm),
             ("filter", set.filter),
             ("overrides", set.overrides),

@@ -1127,6 +1127,34 @@ fn a_table_edits_moves_and_goes_with_its_sheet() {
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
 }
 
+/// A list's cells take the paddings it is given (#34899): its rows and columns grow by them, a new table and
+/// one of an older drawing have the 1 mm there always was, and a save and reopen keeps them.
+#[test]
+fn a_table_takes_its_cells_paddings() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let added = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let table = ids::encode(id_of(&added));
+    assert!(added["record"]["table"].get("padding_horizontal_mm").is_none(), "nothing new is saved: {added}");
+    let size = |s: &mut Session| {
+        let outline: Vec<f64> = serde_json::from_value(s.execute(INSPECT, &json!({"table": table})).unwrap()["outline_mm"].clone()).unwrap();
+        (outline[2] - outline[0], outline[3] - outline[1])
+    };
+    let printed = added["record"]["table"]["columns"].as_array().unwrap().iter().filter(|c| c.get("printed").is_none()).count() as f64;
+    let (width, height) = size(&mut s);
+    let steps = s.undo.len();
+    run(&mut s, EDIT, json!({"table": table, "set": {"padding_horizontal_mm": 1.0, "padding_vertical_mm": 1.0}}));
+    assert_eq!(s.undo.len(), steps, "the padding it has: no step");
+    let edited = run(&mut s, EDIT, json!({"table": table, "set": {"padding_horizontal_mm": 2.5, "padding_vertical_mm": 3.0}}));
+    assert_eq!(edited["record"]["table"]["padding_horizontal_mm"], json!(2.5), "{edited}");
+    let (wider, higher) = size(&mut s);
+    assert!((wider - width - 3.0 * printed).abs() < 1e-6, "{width} to {wider}, {printed} columns");
+    assert!(higher > height + 3.0, "{height} to {higher}");
+    let drawing = s.drawing("test").unwrap();
+    let back: Drawing = serde_json::from_value(serde_json::to_value(drawing).unwrap()).unwrap();
+    assert_eq!(back.tables, drawing.tables);
+}
+
 /// A table's id is drawn from the ids the drawing shares, and a damaged file's table is refused.
 #[test]
 fn hostile_tables_are_refused_with_nothing_changed() {
@@ -1155,6 +1183,9 @@ fn hostile_tables_are_refused_with_nothing_changed() {
         json!({"row_height_mm": 0.0}),
         json!({"row_height_mm": -7.0}),
         json!({"row_height_mm": 1e300}),
+        json!({"padding_horizontal_mm": -1.0}),
+        json!({"padding_vertical_mm": 1e300}),
+        json!({"padding_vertical_mm": null}),
         json!({"cap_mm": 8.0}),
         json!({"filter": {"text": [{"column": "nope", "contains": "x"}]}}),
         json!({"overrides": [{"row": "a", "column": "nope", "text": "x"}]}),

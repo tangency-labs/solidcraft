@@ -14,7 +14,7 @@
 //! listed by id.
 
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::cell::{CellAlign, Content, Format, PaperText, Part, Source};
+use solidcraft_geom::cell::{CellAlign, Content, Format, PADDING_MM, PaperText, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::table::{self, BALLOONED, Column, Filter, Heading, Table};
@@ -278,6 +278,8 @@ impl Kind {
             columns,
             heading: Heading::Top,
             row_height_mm: 7.0,
+            padding_horizontal_mm: PADDING_MM,
+            padding_vertical_mm: PADDING_MM,
             cap_mm: 3.5,
             outline_line_mm: 0.7,
             cell_line_mm: 0.35,

@@ -21,7 +21,7 @@
 //!   cell and keeps the value it replaces; an empty one is a blank cell.
 //! - The outline is drawn `outline_line_mm` wide and the lines between cells `cell_line_mm`, each
 //!   centred on its edge, and a cell's text is padded from the inner edge of its lines, as in a
-//!   title block.
+//!   title block, by the table's own two paddings.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -47,6 +47,7 @@ const MAX_KEY_BYTES: usize = 256;
 /// The longest row key: room for a parts list's deepest row, which names 65 members.
 const MAX_ROW_KEY_BYTES: usize = 2048;
 const MAX_ROW_HEIGHT_MM: f64 = 1000.0;
+const MAX_PADDING_MM: f64 = 100.0;
 /// The row field that says how many balloons point at a parts list's row: for its editor alone, so
 /// no printed column reads it.
 pub const BALLOONED: &str = "ballooned";
@@ -61,6 +62,14 @@ pub struct Table {
     /// The least height of a row, the heading's too: a row with more lines grows.
     #[serde(default = "default_row_height")]
     pub row_height_mm: f64,
+    /// Between a cell's text and the lines at its left and right. Saved only when it isn't
+    /// [`PADDING_MM`].
+    #[serde(default = "default_padding", skip_serializing_if = "is_default_padding")]
+    pub padding_horizontal_mm: f64,
+    /// Between a cell's text and the lines above and below it, saved as the horizontal one: a row its
+    /// height leaves less for grows.
+    #[serde(default = "default_padding", skip_serializing_if = "is_default_padding")]
+    pub padding_vertical_mm: f64,
     /// The cap height of its text.
     pub cap_mm: f64,
     pub outline_line_mm: f64,
@@ -73,6 +82,14 @@ pub struct Table {
 
 fn default_row_height() -> f64 {
     7.0
+}
+
+fn default_padding() -> f64 {
+    PADDING_MM
+}
+
+fn is_default_padding(mm: &f64) -> bool {
+    *mm == PADDING_MM
 }
 
 /// One column: its heading and what each of its cells shows.
@@ -268,6 +285,8 @@ impl Table {
         let height = self.row_height_mm;
         require(height > 0.0 && height <= MAX_ROW_HEIGHT_MM, "a row's height is above 0 and at most 1000 mm")?;
         require(self.cap_mm > 0.0 && self.cap_mm <= height, "the text's cap height is above 0 and at most a row's height")?;
+        let paddings = [self.padding_horizontal_mm, self.padding_vertical_mm];
+        require(paddings.into_iter().all(|mm| (0.0..=MAX_PADDING_MM).contains(&mm)), "a cell's padding is at least 0 and at most 100 mm")?;
         let lines = [self.outline_line_mm, self.cell_line_mm];
         require(lines.into_iter().all(|line| line > 0.0 && line <= MAX_LINE_MM), "a table's lines are above 0 and at most 10 mm wide")?;
         let mut budget = Budget(0);
@@ -290,7 +309,7 @@ impl Table {
             budget.count(column.heading.saved_bytes())?;
             if let Some(width) = column.width_mm {
                 // Wider than its padding and the widest line on its sides, so its text has room.
-                let room = width > 2.0 * PADDING_MM + self.outline_line_mm.max(self.cell_line_mm);
+                let room = width > 2.0 * self.padding_horizontal_mm + self.outline_line_mm.max(self.cell_line_mm);
                 require(room && width <= MAX_SIDE_MM, "a column's width leaves room for its text and is at most 5000 mm")?;
             }
         }
@@ -375,7 +394,7 @@ impl Table {
                     for line in texts.flat_map(|t| t.split('\n')) {
                         widest = widest.max(width(line)?);
                     }
-                    widest + 2.0 * PADDING_MM + left + right
+                    widest + 2.0 * self.padding_horizontal_mm + left + right
                 }
             };
             edges.push((x, x + w));
@@ -391,7 +410,7 @@ impl Table {
             for (i, text) in texts.into_iter().enumerate() {
                 let ((x0, x1), (left, right)) = (edges.get(i).copied().unwrap_or_default(), insets.get(i).copied().unwrap_or_default());
                 let fitted = columns.get(i).is_some_and(|c| c.width_mm.is_none());
-                let room = x1 - x0 - left - right - 2.0 * PADDING_MM;
+                let room = x1 - x0 - left - right - 2.0 * self.padding_horizontal_mm;
                 cells.push(if fitted { (lines_of(text), false) } else { wrap(text, room, &width)? });
             }
             wrapped.push(cells);
@@ -406,7 +425,7 @@ impl Table {
         let mut heights = vec![0.0; wrapped.len()];
         for (place, &r) in order.iter().enumerate() {
             let lines = wrapped.get(r).map_or(1, |cells| cells.iter().map(|(l, _)| l.len()).max().unwrap_or(1).max(1));
-            let needed = self.cap_mm + (lines - 1) as f64 * pitch + 2.0 * PADDING_MM + half(place == 0) + half(place == last);
+            let needed = self.cap_mm + (lines - 1) as f64 * pitch + 2.0 * self.padding_vertical_mm + half(place == 0) + half(place == last);
             if let Some(h) = heights.get_mut(r) {
                 *h = self.row_height_mm.max(needed);
             }
@@ -428,8 +447,10 @@ impl Table {
                 let cell_rect = Aabb2 { min: Vec2::new(outline.min.x + x0, rect.min.y), max: Vec2::new(outline.min.x + x1, rect.max.y) };
                 let inside = Aabb2 { min: cell_rect.min + Vec2::new(left, below), max: cell_rect.max - Vec2::new(right, above) };
                 let (texts, too_wide) = wrapped.get_mut(r).and_then(|cells| cells.get_mut(i)).map(std::mem::take).unwrap_or_default();
+                let padding = Vec2::new(self.padding_horizontal_mm, self.padding_vertical_mm);
+                let value_box = Aabb2 { min: inside.min + padding, max: inside.max - padding };
                 let (at, height) =
-                    cell::place_lines(cell::value_box(inside, None), texts.len(), self.cap_mm, pitch, align, false).map_err(cell_rule)?;
+                    cell::place_lines_over(value_box, texts.len(), self.cap_mm, pitch, align, false, self.padding_vertical_mm).map_err(cell_rule)?;
                 let lines = texts.into_iter().enumerate().map(|(k, text)| Line { at: at - Vec2::new(0.0, k as f64 * pitch), text }).collect();
                 let replaced = r.checked_sub(1).and_then(|s| shown.get(s)).and_then(|(_, cells)| cells.get(i)).and_then(|c| c.replaced.clone());
                 cells.push(CellLayout { rect: cell_rect, lines, align, replaced, warning: if too_wide { Some(Warning::Width) } else { height } });
@@ -467,7 +488,7 @@ impl Table {
                 let column = self.columns.get(i).filter(|column| as_made(column) && column.heading.typed_text().is_none())?;
                 let heading = words(&column.heading);
                 let widest = words_of(&heading).map(|word| measure(word, self.cap_mm)).filter(|w| w.is_finite()).fold(0.0, f64::max);
-                Some((i, column.width_mm?, widest + 2.0 * PADDING_MM + left + right + 1e-9))
+                Some((i, column.width_mm?, widest + 2.0 * self.padding_horizontal_mm + left + right + 1e-9))
             })
             .collect();
         let more: f64 = own.iter().map(|(_, width, need)| (need - width).max(0.0)).sum();
