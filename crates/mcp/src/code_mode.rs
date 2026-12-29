@@ -150,6 +150,8 @@ struct Steps {
     /// One row per command that can change geometry: `{step, line, command, delta?, expectation?}`.
     rows: Vec<Value>,
     reads: usize,
+    /// How many of them a rollback takes back, for the reply's `undone` ([`counts_as_undone`]).
+    undoes: usize,
     /// Whether a non-read command reached execution, even if it failed after mutating session state.
     attempted_write: bool,
     /// The step that stopped the run, with why.
@@ -242,6 +244,7 @@ fn command(
         }
     };
     steps.ran.push(id.to_owned());
+    steps.undoes += usize::from(counts_as_undone(id, &params));
     // A command error the script caught is not what stopped it.
     steps.failed = None;
     steps.failed_is_pure_read = false;
@@ -436,6 +439,15 @@ pub(crate) fn is_pure_read(id: &str) -> bool {
     solidcraft_engine::find_command(id).is_some_and(|spec| !spec.undoable && spec.effect == solidcraft_engine::plugin::Effect::Read)
 }
 
+/// Whether a rollback takes back what `id` with `params` did: any step with an undo step, and one
+/// without that changes the design or what is being edited (`edit.undo`, `sketch.edit`). Not a
+/// check that only reads: most have no [`is_pure_read`] declaration, so a rollback still follows
+/// them, but there is nothing of theirs to undo.
+fn counts_as_undone(id: &str, params: &Value) -> bool {
+    use solidcraft_engine::control_pending::command_effect;
+    crate::step_delta::applies_to(id) || (!is_pure_read(id) && command_effect(id, params) != solidcraft_control::Effect::ReadsOnly)
+}
+
 /// `run_script {source, dry_run?, rollback?, rollback_on_read_error?, deltas?, report?, allow_invalid?, timeout_ms?}`.
 pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(source) = a.get("source").and_then(Value::as_str) else {
@@ -517,8 +529,8 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         && matches!(&result, Err(ScriptError::Command { command, .. }) if is_pure_read(command));
     let go_back = dry_run || (result.is_err() && rollback && !skip_read_rollback);
     if go_back && needs_rollback {
-        let (went_back, undone, refused) =
-            if rollback_steps == 0 && matches!(start, Undo::None) { (false, 0, None) } else { start.rollback(b, rollback_steps, &steps.own) };
+        // With nothing that remembers the design, a write that ran or failed halfway stays.
+        let (went_back, undone, refused) = if matches!(start, Undo::None) { (false, 0, None) } else { start.rollback(b, steps.undoes, &steps.own) };
         reply["rolled_back"] = json!(went_back);
         reply["undone"] = json!(undone);
         if let Some(why) = refused {
@@ -530,7 +542,7 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
             is_error = true;
         }
     } else {
-        start.finish(b);
+        start.finish(b, &mut reply);
         if go_back || skip_read_rollback {
             reply["rolled_back"] = json!(false);
             reply["undone"] = json!(0);
