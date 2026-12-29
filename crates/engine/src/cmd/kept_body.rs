@@ -510,6 +510,15 @@ impl Session {
         self.kept_watch.pieces.retain(|base, _| kept.iter().any(|k| k.base == *base));
         self.kept_watch.ignored.retain(|body| kept.iter().any(|k| k.body == *body));
         self.kept_watch.noted().retain(|base, _| kept.iter().any(|k| k.base == *base));
+        // One that any of them hides does not stand on its own behind another.
+        let hidden: BTreeSet<&str> = kept
+            .iter()
+            .filter_map(|k| match &self.doc.feature(k.remove?)?.kind {
+                FeatureKind::Remove { bodies, .. } => Some(bodies.iter().map(|b| b.0.as_str())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
         let mut changed = Vec::new();
         for k in &kept {
             // With no rebuilt body to use, there is nothing to switch to, until an edit builds one.
@@ -529,9 +538,9 @@ impl Session {
             let pieces = self.kept_watch.pieces.entry(k.base).or_insert_with(|| Pieces { own: BTreeSet::new(), off: off() });
             pieces.off.retain(|id| earlier.iter().any(|r| r.id == *id && r.skipped));
             let own = &mut pieces.own;
-            own.retain(|(name, _)| !listed.contains(&name.as_str()));
+            own.retain(|(name, _)| !hidden.contains(name.as_str()));
             let state = self.model.state_before(remove);
-            let standing = state.bodies.iter().filter(|b| b.split_from.is_some() && !listed.contains(&b.name.as_str()));
+            let standing = state.bodies.iter().filter(|b| b.split_from.is_some() && !hidden.contains(b.name.as_str()));
             own.extend(standing.map(|b| (b.name.clone(), b.feature)));
             if self.kept_watch.hidden.get(&k.base).is_some_and(|seen| seen.inputs == inputs && seen.known) {
                 continue;

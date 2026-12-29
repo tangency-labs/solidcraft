@@ -1197,6 +1197,28 @@ fn a_piece_beside_a_kept_body_comes_back_with_its_cut() {
     crate::wait_for_kept_designs();
 }
 
+/// Two bodies are kept as saved, and a piece is hidden behind the second. A size changed and set
+/// back takes it away and brings it back: it is not taken for one that stood alone beside the first.
+#[test]
+fn a_piece_hidden_behind_one_kept_body_does_not_stand_beside_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notch.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/notch-tip-parted-and-renumbered-0.70.0.sc")).unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert_eq!(s.kept_as_saved().len(), 2);
+    let opened = volumes(&s);
+    let solidcraft_doc::FeatureKind::Box { length, .. } = &s.doc.features[0].kind else { panic!("Box1") };
+    let length = length.to_string();
+    for set in [format!("({length}) * 1.1"), length] {
+        s.execute("timeline.edit", &json!({"feature": "Box1", "set": {"length": set}})).unwrap();
+    }
+    let now = volumes(&s);
+    let same = |(a, b): (&(String, f64), &(String, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6 * b.1;
+    assert!(now.len() == opened.len() && now.iter().zip(&opened).all(same), "{now:?}, opened {opened:?}");
+    crate::wait_for_kept_designs();
+}
+
 /// A design saved and opened again with the cut, or the body it cuts, suppressed: the piece beside
 /// the kept body comes back with it, and one that lies in the kept body stays hidden.
 #[test]
