@@ -1161,7 +1161,7 @@ pub(crate) fn handle_moves_axis(handle: crate::gizmo::Handle, axis: usize) -> bo
 }
 
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
-fn sketch_move_drag(
+pub(crate) fn sketch_move_drag(
     app: &SolveApp,
     d: &mut Dialog,
     t: &crate::gizmo::Triad,
@@ -1182,7 +1182,7 @@ fn sketch_move_drag(
         if crate::tool_modifiers::manipulator_free() {
             format_len(&app.session.doc, mm)
         } else {
-            format_len_triad_drag(&app.session.doc, mm, snap_step(app.cam.half_height(), grid_ctx), app.preferences.length_decimals)
+            format_len_triad_drag(&app.session.doc, mm, crate::sketch_move_ui::arrow_step(app, grid_ctx), app.preferences.length_decimals)
         }
     };
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &mut d.kind else { return };

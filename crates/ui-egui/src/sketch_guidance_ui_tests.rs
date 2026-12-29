@@ -827,6 +827,10 @@ fn a_fixed_snap_step_holds_at_every_zoom_2604() {
     }
     h.call("ui.prefs", json!({"sketch_snap_step_mm": 0}));
     assert_eq!(crate::prefs::sketch_snap_step(&h.app.preferences), None);
+    // A saved step out of range refuses no other setting, and goes back to the grid.
+    h.app.preferences.sketch_snap_step_mm = 5000.0;
+    h.call("ui.prefs", json!({"length_decimals": 4}));
+    assert_eq!((h.app.preferences.length_decimals, h.app.preferences.sketch_snap_step_mm), (4, 0.0));
 }
 
 /// A box with a Ø6 hole at (15, 20), seen from the top, and a sketch on XY under it.

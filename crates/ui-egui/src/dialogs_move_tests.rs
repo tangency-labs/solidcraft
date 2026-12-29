@@ -665,6 +665,35 @@ fn sketch_move_box_follows_the_dragged_arrow_and_tab() {
     assert!((p.x - 10.0).abs() < 1e-6 && (p.y - 12.0).abs() < 1e-6, "moved along Y: {p:?}");
 }
 
+/// #2604: a sketch move's arrow writes the fixed snap step whole, though it has more decimals
+/// than Length decimals and the lines on screen are far wider apart.
+#[test]
+fn a_sketch_moves_arrow_writes_a_fine_snap_step_whole() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [10, 5]})).unwrap();
+    h.step(&json!({"start": "sketch.move"})).unwrap();
+    h.app.cam.distance = 200.0;
+    h.app.preferences.length_decimals = 2;
+    let moved = |app: &SolveApp, by: f64| {
+        let mut d = app.dialog.clone().unwrap();
+        let arrow = crate::gizmo::Drag {
+            handle: crate::gizmo::Handle::Axis(1),
+            change: Change::Translate(Vec3::new(0.0, by, 0.0)),
+            started: true,
+            done: true,
+        };
+        let triad = crate::gizmo::Triad::world(Vec3::ZERO, true, true);
+        crate::canvas::sketch_move_drag(app, &mut d, &triad, arrow, solidcraft_engine::view::GridDrawContext::default());
+        let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { y, .. }) = &d.kind else { panic!("not a sketch move") };
+        y.clone()
+    };
+    h.app.preferences.sketch_snap_step_mm = 0.025;
+    assert_eq!(moved(&h.app, 0.025), "0.025 mm");
+    h.app.preferences.sketch_snap_step_mm = 0.0;
+    assert_eq!(moved(&h.app, 20.0), "20 mm");
+}
+
 /// Dragging a sketch move's ring shows its Angle in the box, the field Tab then steps from.
 #[test]
 fn sketch_move_ring_drag_shows_the_angle() {

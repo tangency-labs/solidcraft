@@ -5266,6 +5266,10 @@ fn prepare_preferences(
     if let Some(rows) = asked_places {
         new.library_places = rows;
     }
+    // A saved step out of range (a hand edit) is the drawn grid's: it refuses no other setting.
+    if p.get("sketch_snap_step_mm").is_none() && sketch_snap_step(&new).is_none() {
+        new.sketch_snap_step_mm = 0.0;
+    }
     if !solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&new.weld_symbol_standard.as_str()) {
         return Err("unknown weld_symbol_standard".into());
     }

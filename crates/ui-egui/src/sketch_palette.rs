@@ -679,7 +679,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let snap_step = crate::prefs::sketch_snap_step(&app.preferences);
     let mut chosen_snap_step = None;
     let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, 0.0);
-    let drawn_step = solidcraft_engine::view::sketch_grid_step_with(app.cam.half_height(), grid_ctx).0;
+    let steps = crate::prefs::SKETCH_SNAP_STEP_MM;
+    let drawn_step = solidcraft_engine::view::sketch_grid_step_with(app.cam.half_height(), grid_ctx).0.clamp(*steps.start(), *steps.end());
     let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
@@ -1349,6 +1350,16 @@ mod tests {
             h.settle();
             assert_eq!(h.app.preferences.sketch_snap_step_mm, if on { drawn } else { 0.0 });
             assert_eq!(crate::scenario::rect_of("sketch_palette:snap_step").is_some(), on);
+        }
+        // Zoomed far out, or far in, the lines are wider apart, or closer, than a step may be.
+        for (distance, step) in [(1e6, 1000.0), (1e-4, 0.001)] {
+            h.app.preferences.sketch_snap_step_mm = 0.0;
+            h.app.cam.distance = distance;
+            let at = scroll_into_options(&mut h, "sketch_palette:toggle:fixed_snap_step");
+            h.call("ui.click", json!({"x": at.x, "y": at.y}));
+            h.settle();
+            assert_eq!(h.app.preferences.sketch_snap_step_mm, step, "from {distance} mm away");
+            assert!(crate::scenario::rect_of("sketch_palette:snap_step").is_some());
         }
     }
 
