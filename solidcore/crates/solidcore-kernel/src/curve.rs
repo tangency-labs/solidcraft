@@ -30,6 +30,7 @@ pub mod crv_on_surf;
 pub mod curve;
 pub mod curve_cache;
 pub mod ellipse;
+pub mod fit_point_spline;
 pub mod fit_projection;
 pub mod from_parameters;
 pub mod geodesic_offset;

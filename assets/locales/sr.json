@@ -1887,7 +1887,7 @@
   "cmd.sketch_spline_control_point_5": "Сплајн контролних тачака (степен 5)",
   "cmd.sketch_spline_fit_point": "Сплајн кроз тачке",
   "cmd.sketch_spline_handles": "Додај тангентне ручице",
-  "cmd.sketch_spline_insert_point": "Додај тачку сплајна",
+  "cmd.sketch_spline_insert_point": "Уметни тачку интерполације",
   "cmd.sketch_spline_remove_point": "Уклони тачку сплајна",
   "cmd.sketch_spline_reset_handles": "Ресетуј тангентне ручице",
   "cmd.sketch_spline_reverse": "Обрни смер сплајна",

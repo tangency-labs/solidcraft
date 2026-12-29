@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "Thêm đa giác điều khiển",
   "cmd.sketch_spline_fit_point": "Đường cong Spline qua các điểm",
   "cmd.sketch_spline_handles": "Thêm tay nắm tiếp tuyến",
-  "cmd.sketch_spline_insert_point": "Thêm điểm vào đường cong Spline",
+  "cmd.sketch_spline_insert_point": "Chèn điểm nội suy",
   "cmd.sketch_spline_remove_point": "Xóa điểm khỏi đường cong Spline",
   "cmd.sketch_spline_reset_handles": "Đặt lại tay nắm tiếp tuyến",
   "cmd.sketch_spline_reverse": "Đảo ngược hướng đường cong Spline",

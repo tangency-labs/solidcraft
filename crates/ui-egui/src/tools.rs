@@ -45,7 +45,97 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.change_degree",
+            reason: "applies the supplied degree to the selected splines",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.change_differentiability",
+            reason: "applies the requested continuity to the selected splines",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.convert_to_fit_point",
+            reason: "converts the supplied curve directly",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.convert_to_polynomial",
+            reason: "converts the supplied fit spline directly",
+        })
+    },
+    fit_point_registration,
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.parameter_interval",
+            reason: "updates one span from the viewport drag or supplied interval",
+        })
+    },
 ];
+
+/// The viewport collects one ordered pick sequence. Each click can include a snap,
+/// and dragging before release sets that point's tangent in the preview.
+fn fit_point_registration() -> Result<solidcraft_ui_intent::form::registration::Registration, String> {
+    use solidcraft_ui_intent::NodeId;
+    use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickOutcome};
+
+    let id = |key: &str| NodeId::new(key).map_err(|e| e.to_string());
+    let boundary = id("tool")?;
+    let pick = GeometryPick {
+        label: "points",
+        prompt: "",
+        help: "",
+        active: true,
+        filled: false,
+        available: true,
+        clearable: false,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    let mut outcome = PickOutcome::default();
+    let fields = [Field::accessory("points", Accessory::GeometryPick(&pick, &mut outcome))];
+    let inputs = [
+        Input {
+            parameter: None,
+            route: Route::PickGroup {
+                field: id("tool/points")?,
+                role: id("fit_points")?,
+                parameters: &[
+                    "points[]",
+                    "points[][]",
+                    "points[].x",
+                    "points[].y",
+                    "points[].ref",
+                    "points[].at[]",
+                    "points[].at.x",
+                    "points[].at.y",
+                    "points[].vertex[]",
+                    "points[].vertex.x",
+                    "points[].vertex.y",
+                    "points[].vertex.z",
+                    "points[].on_edge[]",
+                    "points[].on_edge.x",
+                    "points[].on_edge.y",
+                    "points[].on_edge.z",
+                    "derivative_handles[][][]",
+                ],
+            },
+        },
+        Input { parameter: Some("sketch"), route: Route::System { reason: "uses the active sketch" } },
+        Input { parameter: Some("construction"), route: Route::System { reason: "uses the sketch construction setting" } },
+        Input { parameter: Some("differentiability"), route: Route::System { reason: "creation uses the command default of C2" } },
+    ];
+    let mode = Mode::bind(id("points")?, &boundary, &fields, &inputs, None)?;
+    Ok(Registration::Interactive { command: "sketch.spline.fit_point_5", boundary, modes: vec![mode], inventory: None })
+}
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
@@ -136,6 +226,9 @@ pub struct Tool {
     pub kind: Kind,
     /// Clicked points (sketch coordinates) and the sketch point they snapped to.
     pub pts: Vec<(Vec2, Option<String>)>,
+    /// Tangent tips specified by click and drag while drawing a fit-point spline.
+    pub spline_tips: Vec<Option<Vec2>>,
+    pub spline_drag: bool,
     pub hover: Option<(Vec2, Option<String>)>,
     /// Picked entity ids.
     pub picks: Vec<String>,
@@ -248,6 +341,8 @@ impl Tool {
             cmd,
             kind,
             pts: Vec::new(),
+            spline_tips: Vec::new(),
+            spline_drag: false,
             hover: None,
             picks: Vec::new(),
             picks_dropped: false,
@@ -1879,10 +1974,11 @@ pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<H
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
 pub fn undo_spline_point(app: &mut SolveApp) -> bool {
     if let Some(t) = app.tool.as_mut()
-        && matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.fit_point_5" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
         && !t.pts.is_empty()
     {
         t.pts.pop();
+        t.spline_tips.truncate(t.pts.len());
         crate::sketch_dims::reset(t);
         return true;
     }
@@ -2145,30 +2241,62 @@ pub(crate) fn preview_curve(
             let apex = sk.add_point(hover, None).ok()?;
             sk.add_curve(CurveKind::Conic { a, b, apex, rho }, None).ok()?;
         }
-        ("sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5", points) if !points.is_empty() => {
+        ("sketch.spline.fit_point" | "sketch.spline.fit_point_5" | "sketch.spline.control_point" | "sketch.spline.control_point_5", points)
+            if !points.is_empty() =>
+        {
+            // A drag from the last fit point sets its visible tangent tip, not another point.
+            // The stored handle point at an open spline endpoint lies opposite that tip; when
+            // the cursor previews another fit point, the clicked point becomes interior and the
+            // visible tip is stored directly.
+            let quintic_tangent_tip = t.cmd == "sketch.spline.fit_point_5"
+                && (t.spline_drag
+                    || (t.spline_tips.len() == points.len()
+                        && t.spline_tips.last().is_some_and(|tip| tip.is_some_and(|tip| tip.dist(hover) <= 1e-9))));
             let periodic = t.cmd == "sketch.spline.fit_point" && points.len() >= 3 && points.first() == Some(&hover);
             let mut indices = points.iter().map(|p| sk.add_point(*p, None).ok()).collect::<Option<Vec<_>>>()?;
             if periodic {
                 indices.push(*indices.first()?);
-            } else if points.last() != Some(&hover) {
+            } else if points.last() != Some(&hover) && !quintic_tangent_tip {
                 indices.push(sk.add_point(hover, None).ok()?);
             }
-            sk.add_curve(
-                CurveKind::Spline {
-                    pts: indices,
-                    control: t.cmd != "sketch.spline.fit_point",
-                    degree: match t.cmd {
-                        "sketch.spline.control_point_5" => 5,
-                        "sketch.spline.control_point" => t.spline_degree,
-                        _ => 3,
+            let final_handle_is_endpoint = !periodic && indices.len() == points.len();
+            let curve = sk
+                .add_curve(
+                    CurveKind::Spline {
+                        pts: indices,
+                        control: !matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.fit_point_5"),
+                        degree: match t.cmd {
+                            "sketch.spline.control_point" => t.spline_degree,
+                            "sketch.spline.control_point_5" => 5,
+                            _ => 3,
+                        },
+                        periodic,
+                        nurbs: None,
+                        handles: Vec::new(),
                     },
-                    periodic,
-                    nurbs: None,
-                    handles: Vec::new(),
-                },
-                None,
-            )
-            .ok()?;
+                    None,
+                )
+                .ok()?;
+            if t.cmd == "sketch.spline.fit_point_5" {
+                // The committed command starts from the existing cubic fit and converts it to a
+                // polynomial quintic. Preview that same degree increase so its natural handles
+                // and the curve they define match the command's result.
+                sk.convert_cubic_fit_point_spline_to_polynomial(curve).ok()?;
+                sk.change_fit_point_spline_degree(&[curve], 5).ok()?;
+            }
+            if t.cmd == "sketch.spline.fit_point_5" && t.spline_tips.iter().any(Option::is_some) {
+                let handles = match &sk.curves.get(curve)?.kind {
+                    CurveKind::Spline { handles, .. } => handles.clone(),
+                    _ => Vec::new(),
+                };
+                for (index, (handle, tip)) in handles.iter().filter_map(|row| row.first()).zip(&t.spline_tips).enumerate() {
+                    if let Some(tip) = tip
+                        && let Some(point) = sk.points.get_mut(*handle)
+                    {
+                        point.pos = if final_handle_is_endpoint && index + 1 == points.len() { points[index] * 2.0 - *tip } else { *tip };
+                    }
+                }
+            }
         }
         // The 3-Point Rectangle's second step previews the whole rectangle about to be made:
         // the corners a click at the shown point would commit (#29733).

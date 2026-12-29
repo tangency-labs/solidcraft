@@ -3332,6 +3332,127 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     {
         v.push(cmd(app, "sketch.spline.reverse", "Reverse Spline Direction").with(json!({ "curve": curve })));
     }
+    // Any unlinked open spline with exact polynomial spans can be materialized as independent
+    // degree-five fit spans without changing its shape.
+    if let [curve] = curves.as_slice()
+        && let Some(index) = ss.sketch.curve_index(curve)
+        && let Some(source) = ss.sketch.curves.get(index)
+        && source.link.is_none()
+        && ss.sketch.offset_distance(curve).is_none()
+        && matches!(&source.kind, CurveKind::Spline { periodic: false, .. })
+        && !matches!(&source.kind, CurveKind::Spline { control: false, .. })
+        && ss.sketch.exact_segs(index).is_some_and(|segments| {
+            !segments.is_empty()
+                && segments.iter().all(|segment| match segment {
+                    solidcraft_kernel::api::Seg2::Line { .. } => true,
+                    solidcraft_kernel::api::Seg2::Cubic { .. } => true,
+                    solidcraft_kernel::api::Seg2::Bezier { n, .. } => *n <= solidcraft_kernel::api::MAX_BEZIER_DEGREE as u8,
+                    _ => false,
+                })
+        })
+    {
+        v.push(cmd(app, "sketch.spline.convert_to_fit_point", tr!(app, "cmd.sketch.spline.convert_to_fit_point")).with(json!({ "curve": curve })));
+    }
+    if let [curve] = curves.as_slice()
+        && let Some(index) = ss.sketch.curve_index(curve)
+        && let Some(source) = ss.sketch.curves.get(index)
+        && source.is_chord_scaled_cubic_fit_point_spline()
+        && source.link.is_none()
+        && !source.fixed
+        && ss.sketch.offset_distance(curve).is_none()
+        && !ss.sketch.freeform_offsets.iter().any(|offset| offset.source == curve.as_str() || offset.output == curve.as_str())
+        && !ss.sketch.offsets.iter().any(|offset| offset.owns_output(curve))
+        && !ss.sketch.patterns.iter().any(|pattern| pattern.contains(curve))
+        && matches!(&source.kind, CurveKind::Spline { periodic: false, .. })
+    {
+        v.push(cmd(app, "sketch.spline.convert_to_polynomial", tr!(app, "cmd.sketch.spline.convert_to_polynomial")).with(json!({ "curve": curve })));
+    }
+    let degree_change_selection: Option<Vec<(String, u8)>> = (!curves.is_empty())
+        .then(|| {
+            curves
+                .iter()
+                .map(|id| {
+                    let curve = ss.sketch.curve_index(id).and_then(|index| ss.sketch.curves.get(index))?;
+                    if curve.link.is_some()
+                        || ss.sketch.offset_distance(id).is_some()
+                        || ss.sketch.patterns.iter().any(|pattern| pattern.contains(id))
+                    {
+                        return None;
+                    }
+                    match &curve.kind {
+                        CurveKind::Spline { control: false, periodic: false, degree, .. }
+                            if matches!(*degree, 3 | 5 | 7 | 9) && curve.is_polynomial_fit_point_spline() =>
+                        {
+                            Some((id.clone(), *degree))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    if let Some(selected) = degree_change_selection.clone() {
+        let mut options = Vec::new();
+        for (degree, lossy_key) in [
+            (3u8, "ui.sketch_spline_degree_3_lossy"),
+            (5, "ui.sketch_spline_degree_5_lossy"),
+            (7, "ui.sketch_spline_degree_7_lossy"),
+            (9, "ui.sketch_spline_degree_9_lossy"),
+        ] {
+            if selected.iter().all(|(_, current)| *current == degree) {
+                continue;
+            }
+            let label = app.tr_by_id(lossy_key);
+            options.push(
+                cmd(app, "sketch.spline.change_degree", label)
+                    .with(json!({ "curves": selected.iter().map(|(id, _)| id).collect::<Vec<_>>(), "degree": degree })),
+            );
+        }
+        v.push(group(tr!(app, "ui.sketch_spline_change_degree"), "spline", options));
+    }
+    let differentiability_selection: Option<Vec<(String, u8, u8)>> = (!curves.is_empty())
+        .then(|| {
+            curves
+                .iter()
+                .map(|id| {
+                    let curve = ss.sketch.curve_index(id).and_then(|index| ss.sketch.curves.get(index))?;
+                    if curve.link.is_some()
+                        || ss.sketch.offset_distance(id).is_some()
+                        || ss.sketch.patterns.iter().any(|pattern| pattern.contains(id))
+                    {
+                        return None;
+                    }
+                    match &curve.kind {
+                        CurveKind::Spline { control: false, periodic: false, degree, .. }
+                            if matches!(*degree, 3 | 5 | 7 | 9) && curve.is_polynomial_fit_point_spline() =>
+                        {
+                            Some((id.clone(), *degree, curve.spline_differentiability()))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    if let Some(selected) = differentiability_selection {
+        let mut options = Vec::new();
+        for differentiability in 1u8..=8 {
+            let valid_for_all =
+                selected.iter().all(|(_, degree, _)| differentiability >= degree.saturating_sub(1) / 2 && differentiability < *degree);
+            if !valid_for_all || selected.iter().all(|(_, _, current)| *current == differentiability) {
+                continue;
+            }
+            let key = format!("ui.sketch_spline_differentiability_{differentiability}");
+            let label = app.tr_by_id(&key);
+            options.push(cmd(app, "sketch.spline.change_differentiability", label).with(json!({
+                "curves": selected.iter().map(|(id, _, _)| id).collect::<Vec<_>>(),
+                "differentiability": differentiability
+            })));
+        }
+        if !options.is_empty() {
+            v.push(group(tr!(app, "ui.sketch_spline_change_differentiability"), "spline", options));
+        }
+    }
     if let [curve] = curves.as_slice()
         && ss
             .sketch
@@ -3347,7 +3468,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if let [curve] = curves.as_slice()
         && let Some(c) = ss.sketch.curve_index(curve).and_then(|i| ss.sketch.curves.get(i))
         && let Some(spline) = match &c.kind {
-            CurveKind::Spline { handles, .. } if !handles.is_empty() => Some(c.id.clone()),
+            CurveKind::Spline { .. } if ss.sketch.curves.iter().any(|guide| guide.spline_handle_of.as_deref() == Some(c.id.as_str())) => {
+                Some(c.id.clone())
+            }
             _ => c.spline_handle_of.clone(),
         }
     {

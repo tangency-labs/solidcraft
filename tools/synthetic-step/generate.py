@@ -197,14 +197,14 @@ def generate(out: Path, count: int | None = None, only: set[str] | None = None, 
             continue
         text, t = build(c)
         p = out / "step" / f"{c['name']}.step"
-        # LF on every platform: the manifest pins the hash of this exact text.
-        p.write_text(text, newline="\n")
+        # The manifest hashes UTF-8 text with LF newlines. Write bytes to preserve both on every platform.
+        p.write_bytes(text.encode("utf-8"))
         total += len(text)
         truth[c["name"]] = {"case": {k: v for k, v in c.items() if k != "name"}, **t}
         lines += ["[[file]]", f'name = "{c["name"]}"', 'source = "synthetic"', f'path = "{p.name}"',
                   f'sha256 = "{hashlib.sha256(text.encode()).hexdigest()}"', ""]
-    (out / "manifest.toml").write_text("\n".join(lines), newline="\n")
-    (out / "truth.json").write_text(json.dumps(truth, indent=1, sort_keys=True) + "\n", newline="\n")
+    (out / "manifest.toml").write_bytes("\n".join(lines).encode("utf-8"))
+    (out / "truth.json").write_bytes((json.dumps(truth, indent=1, sort_keys=True) + "\n").encode("utf-8"))
     return {"cases": len(truth), "bytes": total}
 
 

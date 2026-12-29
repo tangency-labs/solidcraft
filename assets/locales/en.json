@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "Add Control Polygon",
   "cmd.sketch_spline_fit_point": "Fit Point Spline",
   "cmd.sketch_spline_handles": "Add Tangent Handles",
-  "cmd.sketch_spline_insert_point": "Add Spline Point",
+  "cmd.sketch_spline_insert_point": "Insert Fit Point",
   "cmd.sketch_spline_remove_point": "Remove Spline Point",
   "cmd.sketch_spline_reset_handles": "Reset Tangent Handles",
   "cmd.sketch_spline_reverse": "Reverse Spline Direction",

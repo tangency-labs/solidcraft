@@ -1039,7 +1039,7 @@
   "cmd.sketch_spline_control_point": "Сплайн по контролни точки",
   "cmd.sketch_spline_control_point_5": "Сплайн по контролни точки (степен 5)",
   "cmd.sketch_spline_fit_point": "Сплайн по точки на напасване",
-  "cmd.sketch_spline_insert_point": "Добавяне на точка от сплайн",
+  "cmd.sketch_spline_insert_point": "Вмъкване на точка на напасване",
   "cmd.sketch_spun_profile": "Ротиран профил",
   "cmd.sketch_toggle_diameter": "Превключване на радиус / диаметър",
   "cmd.sketch_toggle_driven": "Превключване на управляван размер",

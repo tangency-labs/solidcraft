@@ -2078,7 +2078,7 @@
   "cmd.sketch_spline_control_polygon": "제어 다각형 추가",
   "cmd.sketch_spline_fit_point": "맞춤점 스플라인",
   "cmd.sketch_spline_handles": "접선 핸들 추가",
-  "cmd.sketch_spline_insert_point": "스플라인 점 추가",
+  "cmd.sketch_spline_insert_point": "통과점 삽입",
   "cmd.sketch_spline_remove_point": "스플라인 점 제거",
   "cmd.sketch_spline_reset_handles": "접선 핸들 초기화",
   "cmd.sketch_spline_reverse": "스플라인 방향 반전",

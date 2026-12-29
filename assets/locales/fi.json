@@ -1952,7 +1952,7 @@
   "cmd.sketch_spline_control_point_5": "Ohjauspistesplini (aste 5)",
   "cmd.sketch_spline_fit_point": "Sovituspistesplini",
   "cmd.sketch_spline_handles": "Lisää tangenttikahvat",
-  "cmd.sketch_spline_insert_point": "Lisää splinipiste",
+  "cmd.sketch_spline_insert_point": "Lisää sovituspiste",
   "cmd.sketch_spline_remove_point": "Poista splinipiste",
   "cmd.sketch_spline_reset_handles": "Palauta tangenttikahvat",
   "cmd.sketch_spline_reverse": "Käännä splinin suunta",

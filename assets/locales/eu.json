@@ -202,7 +202,7 @@
   "cmd.sketch_spline_control_point_5": "Kontrol-puntuko spline-a (5. maila)",
   "cmd.sketch_spline_fit_point": "Doitze-puntuko spline-a",
   "cmd.sketch_spline_handles": "Gehitu helduleku tangenteak",
-  "cmd.sketch_spline_insert_point": "Gehitu spline-puntua",
+  "cmd.sketch_spline_insert_point": "Txertatu doikuntza-puntua",
   "cmd.sketch_spline_remove_point": "Kendu spline-puntua",
   "cmd.sketch_spline_reset_handles": "Berrezarri helduleku tangenteak",
   "cmd.sketch_spline_reverse": "Alderantzikatu spline-aren norabidea",

@@ -2,6 +2,11 @@
 # scripts/ci/check_panic_sites.py --update; may only shrink. Fix a site with a typed
 # SolidError (checked arithmetic, .get(), a length check) and drop its row. `proven` marks
 # a site that cannot panic, with the reason; it is exempt from the ratchet.
+crates/solidcore-kernel/src/curve/fit_point_spline.rs	solve_small	swap	1	proven	swap(pivot_row, column)	column <= pivot_row < size <= MAX_BLOCK by the dimension guard and pivot search. Matrix, rhs and row_scales each have MAX_BLOCK rows.
+crates/solidcore-kernel/src/curve/fit_point_spline.rs	solve_small	swap	2	proven	swap(pivot_row, column)	column <= pivot_row < size <= MAX_BLOCK by the dimension guard and pivot search. Matrix, rhs and row_scales each have MAX_BLOCK rows.
+crates/solidcore-kernel/src/curve/fit_point_spline.rs	solve_small	swap	3	proven	swap(pivot_row, column)	column <= pivot_row < size <= MAX_BLOCK by the dimension guard and pivot search. Matrix, rhs and row_scales each have MAX_BLOCK rows.
+crates/solidcore-kernel/src/curve/fit_spline_hits.rs	reduce	swap	1	proven	swap(pivot, col)	The pivot comes from enumerating coefficients after skipping col, so col <= pivot < MAX_BLOCK. Both coefficients and out have MAX_BLOCK rows.
+crates/solidcore-kernel/src/curve/fit_spline_hits.rs	reduce	swap	2	proven	swap(pivot, col)	The pivot comes from enumerating coefficients after skipping col, so col <= pivot < MAX_BLOCK. Both coefficients and out have MAX_BLOCK rows.
 file	fn	pattern	n	status	code	reason
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
@@ -1362,4 +1367,5 @@ crates/solidcore-step-export/src/map.rs	check_knots	windows	1	proven	windows(2)	
 crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) / dd	dd == 0 returns Err just above
 crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1
+crates/solidcore-kernel/src/curve/fit_point_spline.rs	cursor_refinement_step	f64::clamp	1	proven	clamp(bounds[0], bounds[1])	The guard rejects non-finite bounds, a nonpositive lower bound, and an upper bound not strictly greater than the lower bound.
 crates/solidcore-kernel/src/eval/agreement.rs	walk	with_capacity	1	proven	Vec::with_capacity(brep.edges.len())	the length of a collection already in memory

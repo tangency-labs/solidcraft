@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "Pievienot kontroldaudzstūri",
   "cmd.sketch_spline_fit_point": "Splains caur punktiem",
   "cmd.sketch_spline_handles": "Pievienot pieskares turus",
-  "cmd.sketch_spline_insert_point": "Pievienot splaina punktu",
+  "cmd.sketch_spline_insert_point": "Ievietot pielāgošanas punktu",
   "cmd.sketch_spline_remove_point": "Noņemt splaina punktu",
   "cmd.sketch_spline_reset_handles": "Atiestatīt pieskares turus",
   "cmd.sketch_spline_reverse": "Apvērst splaina virzienu",

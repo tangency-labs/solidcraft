@@ -1427,7 +1427,11 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             && (mods.alt || (app.tool.is_none() && crate::sketch_view::active_sketch(app).is_none()))
             && !hover.is_some_and(|p| crate::joint_handles::owns_pointer(app, &projection(app, rect), p));
         let custom_left = crate::prefs::nav_choice(&app.preferences, crate::prefs::NavButton::Left).is_some();
-        let preset = if (custom_left || !gesture || gesture_orbit) && (app.preferences.navigation.nav != crate::prefs::OPENSCAD_NAV || openscad_orbit)
+        let spline_drag = crate::prefs::spline_gesture_modifier(&app.preferences).is_held(mods)
+            && hover.is_some_and(|p| crate::viewport::alt_spline_drag_at(app, &projection(app, rect), p));
+        let preset = if !spline_drag
+            && (custom_left || !gesture || gesture_orbit)
+            && (app.preferences.navigation.nav != crate::prefs::OPENSCAD_NAV || openscad_orbit)
         {
             crate::prefs::nav_mode(app, crate::prefs::NavButton::Left, mods)
         } else {

@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "הוספת מצולע בקרה",
   "cmd.sketch_spline_fit_point": "ספליין נקודות התאמה",
   "cmd.sketch_spline_handles": "הוסף ידיות משיק",
-  "cmd.sketch_spline_insert_point": "הוספת נקודה לספליין",
+  "cmd.sketch_spline_insert_point": "הוספת נקודת התאמה",
   "cmd.sketch_spline_remove_point": "הסרת נקודה מהספליין",
   "cmd.sketch_spline_reset_handles": "אפס ידיות משיק",
   "cmd.sketch_spline_reverse": "היפוך כיוון הספליין",

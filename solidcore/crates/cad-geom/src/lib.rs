@@ -40,6 +40,7 @@ pub mod carried;
 pub mod chain;
 pub mod chord_step;
 pub mod circle_points;
+pub mod clipped_dashes;
 pub mod close_points;
 pub mod conic_segment;
 pub mod constraint;

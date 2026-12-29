@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "Kontrol Poligonu Ekle",
   "cmd.sketch_spline_fit_point": "Uydurma noktalı spline",
   "cmd.sketch_spline_handles": "Teğet tutamaçları ekle",
-  "cmd.sketch_spline_insert_point": "Spline Noktası Ekle",
+  "cmd.sketch_spline_insert_point": "Uyum Noktası Ekle",
   "cmd.sketch_spline_remove_point": "Spline Noktasını Kaldır",
   "cmd.sketch_spline_reset_handles": "Teğet tutamaçlarını sıfırla",
   "cmd.sketch_spline_reverse": "Spline yönünü ters çevir",
