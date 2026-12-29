@@ -53,6 +53,7 @@ use super::cover::{Short, exact_round, inner, round, solved};
 use super::define::{EQUAL_AREA, SAME_END, Stated, class_name, kind_name, net_kind_name, run};
 use super::prove::{edges_on_ball, off_ball, off_wall, turned_by};
 use super::read::{frame, rigid};
+use super::starts::{Rails, no_foot};
 use super::{P3, along, unit};
 use crate::Result;
 use crate::placement::{Rigid, take_in_rounding};
@@ -203,7 +204,7 @@ impl<'m> Recipes<'m> {
         let label = match &d.definition {
             SurfaceDefinition::Blend(b) => blend(match &b.exact {
                 Some(class) if class.inputs.is_some() => self.exact(inner, b, class, depth)?,
-                _ => BlendDefinition::Procedural(Box::new(self.blend(inner, b, d.map, bound, depth)?)),
+                _ => BlendDefinition::Procedural(Box::new(self.blend((scope, inner), b, d, bound, depth)?)),
             }),
             SurfaceDefinition::Offset(o) => blend(match inner.surface(&o.base)? {
                 model::SurfaceCarrier::Defined(base) => {
@@ -346,7 +347,6 @@ impl<'m> Recipes<'m> {
 
     /// A support: a net, a round by its definition, or an analytic surface on the form solidcore
     /// gives it about the foot.
-    /// `foot` is the support's as [`splined`] has it.
     fn support(&self, scope: &Scope<'m>, s: &'m Support, foot: Option<&model::Pcurve>, depth: u32) -> Stated<OnSupport> {
         let (carrier, placed) = unplaced(scope, scope.surface(&s.surface)?)?;
         let named = s.stated_kind.as_deref();
@@ -417,7 +417,8 @@ impl<'m> Recipes<'m> {
         Ok(SupportRecord::Nurbs { kind, form: self.net(&d.net, d.weighted, scope.mm)?, revolution: None, plane: None })
     }
 
-    fn blend(&self, scope: &Scope<'m>, b: &'m Blend, map: Option<UvMap>, bound: f64, depth: u32) -> Stated<BlendDefinitionRecord> {
+    /// `d`, which stands in `outer`, as the round `b` in `scope`.
+    fn blend(&self, (outer, scope): (&Scope<'m>, &Scope<'m>), b: &'m Blend, d: &'m Defined, bound: f64, depth: u32) -> Stated<BlendDefinitionRecord> {
         let mm = scope.mm;
         let spine = b.spine.as_ref().ok_or_else(|| "it has no spine".to_owned())?;
         let leader = self.space_curve(scope, spine)?;
@@ -467,20 +468,13 @@ impl<'m> Recipes<'m> {
         if order == 0 && chamfer.is_none() {
             return Err("it is a chamfer without the sizes it was asked by, which solidcore keeps with one".into());
         }
-        let ends = [leader.knots.first().copied().unwrap_or(0.0), leader.knots.last().copied().unwrap_or(1.0)];
         for s in &b.supports {
             if let Some(model::Pcurve::Nurbs(n) | model::Pcurve::NurbsWeighted(n)) = &s.foot {
                 self.take(n.knots.len().saturating_add(n.points.len()))?;
             }
         }
-        let feet = b.supports.each_ref().map(|s| s.foot.as_ref().map(|f| splined(f, ends)));
-        let on = |s: &'m Support, foot: &Option<model::Pcurve>| -> Stated<(SupportRecord, NurbsCurveRecord)> {
-            let foot = foot.as_ref().ok_or_else(no_foot)?;
-            let (record, analytic) = self.support(scope, s, Some(foot), depth)?;
-            let seed = seed(foot, &record, analytic.as_ref())?;
-            Ok((record, seed))
-        };
-        let [(s0, seed0), (s1, seed1)] = [on(&b.supports[0], &feet[0])?, on(&b.supports[1], &feet[1])?];
+        let map = d.map.ok_or_else(no_map)?;
+        let [(s0, seed0), (s1, seed1)] = self.met((outer, scope), b, (d, map), (&leader, &radius), depth)?;
         let seeds = [seed0, seed1];
         let side = |s: &Support| match s.side {
             Some(model::Sense::Forward) => Ok(1.0),
@@ -496,9 +490,73 @@ impl<'m> Recipes<'m> {
             leader,
             seeds,
             bound,
-            map: map_of(map)?,
+            map: map_of(Some(map))?,
             chamfer,
         })
+    }
+
+    /// The supports of the round `b` and where the kernel starts to solve on each: the stated feet
+    /// where they are on the net's own stations, else as [`Rails::foot`] has them.
+    fn met(
+        &self,
+        (outer, scope): (&Scope<'m>, &Scope<'m>),
+        b: &'m Blend,
+        (d, map): (&'m Defined, UvMap),
+        (leader, radius): (&NurbsCurveRecord, &RadiusRecord),
+        depth: u32,
+    ) -> Stated<[(SupportRecord, NurbsCurveRecord); 2]> {
+        let net = self.net(&d.net, d.weighted, outer.mm)?;
+        let placed = d.placement.as_ref().map(|p| rigid(p, outer.mm).ok_or_else(not_moved)).transpose()?;
+        let rails = Rails { net: &net, map, placed };
+        let own = match [&b.supports[0].foot, &b.supports[1].foot] {
+            [Some(a), Some(b)] => rails.hold([a, b]),
+            _ => false,
+        };
+        let law = if let RadiusRecord::Law(law) = radius { Some(law) } else { None };
+        let stations = if own { Vec::new() } else { rails.stations(&[Some(leader), law].into_iter().flatten().collect::<Vec<_>>())? };
+        let mm = scope.mm;
+        let size = match &b.size {
+            Size::Constant(r) => r * mm,
+            Size::Offsets(d) | Size::Setbacks(d) => d[0].abs().max(d[1].abs()) * mm,
+            _ => law.map_or(0.0, |l| {
+                l.points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| p[0] / l.weights.as_ref().and_then(|w| w.get(i)).unwrap_or(&1.0))
+                    .fold(f64::INFINITY, f64::min)
+            }),
+        };
+        let on = |i: usize| -> Stated<(SupportRecord, NurbsCurveRecord)> {
+            let s = &b.supports[i];
+            let foot = if own { s.foot.clone() } else { None };
+            if let Some(foot) = foot {
+                let (record, analytic) = self.support(scope, s, Some(&foot), depth)?;
+                let seed = seed(&foot, &record, analytic.as_ref())?;
+                return Ok((record, seed));
+            }
+            let (carrier, placed) = unplaced(scope, scope.surface(&s.surface)?)?;
+            let net =
+                matches!(carrier, model::SurfaceCarrier::Nurbs(_) | model::SurfaceCarrier::NurbsWeighted(_) | model::SurfaceCarrier::Defined(_));
+            if net {
+                let (record, _) = self.support(scope, s, None, depth)?;
+                let form = match &record {
+                    SupportRecord::Nurbs { form, .. } => spline(form),
+                    SupportRecord::Blend(b) => spline(&b.net),
+                };
+                let foot = rails.foot(i, &form, s.foot.as_ref(), &stations, size)?;
+                let seed = seed(&foot, &record, None)?;
+                return Ok((record, seed));
+            }
+            let mut surface = analytic(carrier, mm)?.1;
+            for p in placed {
+                surface = rigid(p, mm).and_then(|m| m.surface(&surface)).ok_or_else(not_moved)?;
+            }
+            let foot = rails.foot(i, &surface, s.foot.as_ref(), &stations, size)?;
+            let (record, analytic) = self.support(scope, s, Some(&foot), depth)?;
+            let seed = seed(&foot, &record, analytic.as_ref())?;
+            Ok((record, seed))
+        };
+        Ok([on(0)?, on(1)?])
     }
 
     /// A round of a class whose net is its definition. The kernel reads the class again from the
@@ -548,8 +606,8 @@ fn not_moved() -> String {
     "it is placed by a motion that scales, mirrors or is not exactly rigid, which solidcore does not carry its definition through".into()
 }
 
-fn no_foot() -> String {
-    "it does not say where its section meets a support, where solidcore starts from".into()
+fn no_map() -> String {
+    "it does not say how its net's parameters run on it".into()
 }
 
 /// A carrier out from under its placements, those nearest it first.
@@ -576,7 +634,7 @@ fn stored(points: Vec<P3>, weights: Option<&[f64]>, weighted: bool, mm: f64) -> 
 }
 
 fn map_of(map: Option<UvMap>) -> Stated<ParameterMapRecord> {
-    let m = map.ok_or_else(|| "it does not say how its net's parameters run on it".to_owned())?;
+    let m = map.ok_or_else(no_map)?;
     Ok(ParameterMapRecord { a: m.offset, b: m.scale, swapped: m.swapped })
 }
 
@@ -649,7 +707,7 @@ fn analytic(carrier: &model::SurfaceCarrier, mm: f64) -> Stated<(SupportKindReco
 }
 
 /// The control points of a foot, plain, with its knots.
-fn foot_points(foot: &model::Pcurve) -> Stated<(&model::NurbsPcurve, bool)> {
+pub(super) fn foot_points(foot: &model::Pcurve) -> Stated<(&model::NurbsPcurve, bool)> {
     let (n, weighted) = match foot {
         model::Pcurve::Nurbs(n) => (n, false),
         model::Pcurve::NurbsWeighted(n) => (n, true),
@@ -756,11 +814,13 @@ pub(super) fn spline(n: &NurbsSurfaceRecord) -> Surface {
     }
 }
 
-/// A foot as a spline: a straight one over the spine's parameters, `ends`.
-fn splined(foot: &model::Pcurve, ends: [f64; 2]) -> model::Pcurve {
-    let model::Pcurve::Line { origin, direction } = foot else { return foot.clone() };
-    let points = ends.map(|t| [origin[0] + t * direction[0], origin[1] + t * direction[1]]).to_vec();
-    model::Pcurve::Nurbs(model::NurbsPcurve { degree: 1, knots: vec![ends[0], ends[0], ends[1], ends[1]], points, weights: None })
+/// A foot of points `n` as a curve to be evaluated.
+pub(super) fn flat(n: &model::NurbsPcurve, weighted: bool) -> Stated<Curve> {
+    let points = stored(n.points.iter().map(|p| [p[0], p[1], 0.0]).collect(), n.weights.as_deref(), weighted, 1.0)?;
+    Ok(match &n.weights {
+        None => Curve::Spline { knots: n.knots.clone(), points },
+        Some(w) => Curve::RationalSpline { knots: n.knots.clone(), homogeneous: points.iter().zip(w).map(|(p, w)| [p[0], p[1], 0.0, *w]).collect() },
+    })
 }
 
 /// Where the kernel's stations start on a support: the foot as stated where it is on the

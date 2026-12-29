@@ -800,6 +800,16 @@ a definition made from other surfaces and curves of the model.
   place of the range off or less, on the station, writes the law so, and has the kernel prove the
   net against that law. The reader moves none. An exact round says nothing of
   its feet and is not asked.
+- **A foot says only where a reader starts to solve.** It may be missing, a line, or on knots of its
+  own. solidcore's record wants both feet on one row of knots, its stations, so the reader takes the
+  stations from the net's knots along the spine, through the map. Each foot starts on the net's own
+  rail at each station, on the support's knot where it is within a rounding of one, or where it is
+  stated if the net has no rail. The rail is the net's line where the map has 0 or 1 across the
+  section, not its edge: a net may run past a foot. One that stops short of a foot that is not
+  stated has no rail there, and the definition is lost by name. A foot stated farther from that rail
+  than the ball is large is on another branch, and costs the definition by name. The kernel then
+  solves from there and proves the net against what it finds, or the definition is lost. Feet that
+  are on the net's stations already are used as they stand, which is how solidcore's own cross.
 - **A chamfer whose offsets' rounding is over a thousandth of them is refused.** That is a policy
   for chamfers in very narrow wedges, not a proof of the offsets' signs. The kernel still checks
   the sides and distances of those let through.

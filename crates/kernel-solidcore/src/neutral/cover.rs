@@ -242,6 +242,13 @@ fn onto_stations(knots: &[f64], stations: &[f64], near: f64) -> Option<Vec<f64>>
     placed.filter(|p| p.windows(2).all(|w| w[0] < w[1]))
 }
 
+/// The one of `row`, rising, nearest to `t`, where that is within `near`: `t` itself where it is one.
+pub(super) fn nearest(row: &[f64], t: f64, near: f64) -> Option<f64> {
+    let after = row.partition_point(|x| *x < t);
+    let beside = [after.checked_sub(1), Some(after)].into_iter().flatten().filter_map(|i| row.get(i).copied());
+    beside.filter(|x| (x - t).abs() <= near).min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+}
+
 /// The first inner knot of `knots` between `lo` and `hi` that is none of `stations`, to the bit.
 fn no_station(knots: &[f64], [lo, hi]: [f64; 2], stations: &[f64]) -> Option<f64> {
     let inner = knots.iter().filter(|t| knots.first() < Some(*t) && Some(*t) < knots.last() && lo < **t && **t < hi);

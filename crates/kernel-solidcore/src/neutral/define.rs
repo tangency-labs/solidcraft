@@ -485,8 +485,7 @@ fn screw(id: &str, d: &SweepDefinition, net: &model::NurbsSurface, made: &mut Ma
         return Err("its numbers are not a wall's as the model has one".into());
     }
     if d.normal_offset.is_some() {
-        made.lost =
-            Some("the line its profile was offset from has no place in the model, and it crossed with the profile fitted to that offset".into());
+        made.lost = Some("the line its profile was offset from is not written, and it crossed with the profile fitted to that offset".into());
     }
     Ok((wall, UvMap { offset: [map.a[1], map.a[0]], scale: [map.b[1], map.b[0]], swapped: !map.swapped }))
 }

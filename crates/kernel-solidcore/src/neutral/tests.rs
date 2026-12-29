@@ -1877,7 +1877,6 @@ fn a_definition_that_is_not_its_nets_costs_the_definition_alone() {
     check("another radius", &arched, &|d| blend(d).size = Size::Constant(0.51), "not proved");
     check("the other side", &arched, &|d| blend(d).supports[0].side = Some(model::Sense::Forward), "not proved");
     check("no spine", &arched, &|d| blend(d).spine = None, "no spine");
-    check("no feet", &arched, &|d| blend(d).supports[1].foot = None, "where its section meets");
     check("no map", &arched, &|d| d.map = None, "parameters run");
     check("a spine that is not there", &arched, &|d| blend(d).spine = Some("nowhere".into()), "not there");
     check("a support that is not there", &arched, &|d| blend(d).supports[0].surface = "nowhere".into(), "not there");
@@ -2757,6 +2756,191 @@ fn a_foot_off_its_support_costs_the_definition() {
         true
     });
     falls_to_its_net("a foot off its support", &off, "the support is there for");
+}
+
+/// `given` with each foot of its one round as `to` makes it of its support's place and itself.
+fn with_feet(given: &NeutralBody, to: impl Fn(usize, &model::Pcurve) -> Option<model::Pcurve>) -> NeutralBody {
+    with_one(given, |d| {
+        let SurfaceDefinition::Blend(b) = &mut d.definition else { return false };
+        for (i, s) in b.supports.iter_mut().enumerate() {
+            let foot = s.foot.take().expect("a foot");
+            s.foot = to(i, &foot);
+        }
+        true
+    })
+}
+
+/// `foot` through `n` places even over its own knots, straight from each to the next, moved by `by`.
+fn even(foot: &model::Pcurve, n: usize, by: [f64; 2]) -> model::Pcurve {
+    let model::Pcurve::Nurbs(own) = foot else { panic!("{foot:?}") };
+    let [a, b] = ends_of(&own.knots);
+    let at: Vec<f64> = (0..n).map(|i| if i + 1 == n { b } else { a + (b - a) * i as f64 / (n - 1) as f64 }).collect();
+    let points = at.iter().map(|t| pcurve_at(foot, *t)).map(|p| [p[0] + by[0], p[1] + by[1]]).collect();
+    model::Pcurve::Nurbs(model::NurbsPcurve { degree: 1, knots: [&[a], at.as_slice(), &[b]].concat(), points, weights: None })
+}
+
+#[test]
+fn a_round_is_read_by_its_feet_whatever_they_are_stated_by() {
+    // Feet on rows of knots of their own, one a line, one or both not stated: the net and its supports
+    // say the rest, and the round is the one its own feet give.
+    let bore = crate::fillet(&bored(), &[v(24.0_f64.sqrt(), 1.0, 2.0)], 0.25).unwrap();
+    let bore = to_neutral(&bore).unwrap();
+    for (what, given, straight) in [
+        ("an arch's round", to_neutral(&crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap()).unwrap(), false),
+        ("a varying round", to_neutral(&varied()).unwrap(), true),
+        ("a G2 round", to_neutral(&crate::fillet_g2(&block(), &[v(10.0, 5.0, 4.0)], 1.0).unwrap()).unwrap(), true),
+        ("a round on a bore", on_analytic_supports(&bore, &[]).0, false),
+        ("a round on a bore's net", bore, false),
+    ] {
+        let of = |given: &NeutralBody, how: &str| {
+            let back = from_neutral(given).unwrap_or_else(|e| panic!("{what}, {how}: {e}"));
+            assert!(back.not_kept.is_empty(), "{what}, {how}: {:?}", back.not_kept);
+            let (d, net) = procedural(&back.body);
+            (d, net, measure_mass(&back.body).unwrap())
+        };
+        let (own, own_net, was) = of(&given, "its own feet");
+        let line = |f: &model::Pcurve| {
+            let model::Pcurve::Nurbs(n) = f else { panic!("{f:?}") };
+            let [a, b] = ends_of(&n.knots);
+            let (p, q) = (pcurve_at(f, a), pcurve_at(f, b));
+            let direction = [0, 1].map(|i| (q[i] - p[i]) / (b - a));
+            model::Pcurve::Line { origin: [0, 1].map(|i| p[i] - a * direction[i]), direction }
+        };
+        let mut ways = vec![
+            ("feet on other knots", with_feet(&given, |i, f| Some(even(f, [38, 53][i], [0.0; 2])))),
+            ("feet a little off", with_feet(&given, |i, f| Some(even(f, [38, 53][i], [1e-3, -1e-3])))),
+            ("the second foot alone", with_feet(&given, |i, f| (i == 1).then(|| f.clone()))),
+            ("no feet", with_feet(&given, |_, _| None)),
+        ];
+        if straight {
+            ways.push(("a line", with_feet(&given, |i, f| Some(if i == 0 { line(f) } else { f.clone() }))));
+        }
+        for (how, stated) in ways {
+            let (d, net, is) = of(&stated, how);
+            assert_eq!(net, own_net, "{what}, {how}");
+            // An analytic support's form reaches about its foot: as far, but for where it is.
+            if what != "a round on a bore" {
+                assert_eq!(BlendDefinitionRecord { seeds: own.seeds.clone(), ..d }, own, "{what}, {how}: the same but for where a solve starts");
+            } else {
+                assert_eq!(
+                    (&d.radius, &d.leader, d.sides, d.map, d.order),
+                    (&own.radius, &own.leader, own.sides, own.map, own.order),
+                    "{what}, {how}"
+                );
+            }
+            close(what, is.volume, was.volume, 1.0 + was.area);
+        }
+    }
+}
+
+/// `given` with the net of its one round over `to` of the section, 0 at the first foot and 1 at the
+/// second: the same polynomials.
+fn over_the_section(given: &NeutralBody, to: [f64; 2]) -> NeutralBody {
+    with_one(given, |d| {
+        let map = d.map.expect("a map");
+        let [a, b] = to.map(|v| (v - map.offset[1]) / map.scale[1]);
+        let to = [a.min(b), a.max(b)];
+        let net = &mut d.net;
+        let at = |net: &model::NurbsSurface, i: usize, j: usize| {
+            let (p, w) = (net.points[i][j], net.weights.as_ref().map_or(1.0, |w| w[i][j]));
+            let by = if d.weighted { 1.0 } else { w };
+            [p[0] * by, p[1] * by, p[2] * by, w]
+        };
+        let (nu, nv) = (net.points.len(), net.points[0].len());
+        let rows: Vec<Vec<[f64; 4]>> = if map.swapped {
+            (0..nv).map(|j| (0..nu).map(|i| at(net, i, j)).collect()).collect()
+        } else {
+            (0..nu).map(|i| (0..nv).map(|j| at(net, i, j)).collect()).collect()
+        };
+        let (knots, degree) = if map.swapped { (&mut net.u_knots, net.u_degree) } else { (&mut net.v_knots, net.v_degree) };
+        let cut: Vec<_> = rows.iter().map(|row| cut_to(knots, degree, row, to)).collect();
+        *knots = cut[0].0.clone();
+        for (along, (_, row)) in cut.iter().enumerate() {
+            for (across, h) in row.iter().enumerate() {
+                let (i, j) = if map.swapped { (across, along) } else { (along, across) };
+                let by = if d.weighted { 1.0 } else { h[3] };
+                net.points[i][j] = [h[0] / by, h[1] / by, h[2] / by];
+                if let Some(w) = &mut net.weights {
+                    w[i][j] = h[3];
+                }
+            }
+        }
+        true
+    })
+}
+
+/// Where the round `d` starts to solve on support `i` at `t` of its spine.
+fn starts_at(d: &BlendDefinitionRecord, i: usize, t: f64) -> Vec3 {
+    let SupportRecord::Nurbs { form, .. } = &d.supports[i] else { panic!("a net") };
+    let seed = &d.seeds[i];
+    assert!(seed.weights.is_none());
+    let foot = model::NurbsPcurve {
+        degree: seed.degree,
+        knots: seed.knots.clone(),
+        points: seed.points.iter().map(|p| [p[0], p[1]]).collect(),
+        weights: None,
+    };
+    SurfaceEval::new(&super::rebuild::spline(form)).unwrap().point(pcurve_at(&model::Pcurve::Nurbs(foot), t)).unwrap()
+}
+
+#[test]
+fn a_foot_not_stated_is_taken_where_the_map_has_it_not_at_the_nets_edge() {
+    let given = to_neutral(&varied()).unwrap();
+    let (own, _) = procedural(&from_neutral(&given).unwrap().body);
+    let ends = ends_of(&own.seeds[0].knots);
+    let footless = |to: [f64; 2]| with_feet(&over_the_section(&given, to), |_, _| None);
+
+    // A net a tenth of the section longer at each foot. Its edges are 0.15 mm and more off them.
+    let past = from_neutral(&footless([-0.1, 1.1])).unwrap();
+    assert!(past.not_kept.is_empty(), "{:?}", past.not_kept);
+    let (read, _) = procedural(&past.body);
+    for i in 0..2 {
+        for t in ends {
+            let (is, was) = (starts_at(&read, i, t), starts_at(&own, i, t));
+            assert!(is.dist(was) < 1e-2, "support {i} at {t}: {is:?} for {was:?}");
+        }
+    }
+
+    // One that ends a tenth of the section short of either foot, or of both, says nothing of where
+    // that foot is. Only the definition is read: the round's edges are not on such a net.
+    let label = |given: &NeutralBody| {
+        let recipes = super::rebuild::Recipes::new(&given.model, 1.0);
+        let mut held = given.model.surfaces.iter().enumerate().filter_map(|(i, s)| match &s.carrier {
+            model::SurfaceCarrier::Defined(d) => Some(recipes.read(i, d).label),
+            _ => None,
+        });
+        held.next().expect("a definition")
+    };
+    for to in [[0.1, 1.0], [0.0, 0.9], [0.1, 0.9]] {
+        let why = label(&footless(to)).err().unwrap_or_else(|| panic!("read over {to:?}"));
+        assert!(why.contains("where its section meets a support") && why.contains("its net does not either"), "{to:?}: {why}");
+        // With its feet stated, what is read does not hang on the net's edges.
+        assert!(label(&over_the_section(&given, to)).is_ok(), "{to:?}");
+    }
+}
+
+#[test]
+fn a_foot_on_another_branch_of_the_round_costs_the_definition() {
+    // The plane square to the rim's edge meets the bore twice. The foot is stated half a turn round it,
+    // as near the bore as its own: on its own row of knots, where the kernel starts from it, and on
+    // another, where the net says that it is not there.
+    let body = crate::fillet(&bored(), &[v(24.0_f64.sqrt(), 1.0, 2.0)], 0.25).unwrap();
+    let (given, [_, curved]) = on_analytic_supports(&to_neutral(&body).unwrap(), &[]);
+    assert!(curved > 0, "the bore as a cylinder");
+    let on_bore = |b: &model::definition::Blend, i: usize| {
+        let s = given.model.surfaces.iter().find(|s| s.id == b.supports[i].surface).unwrap();
+        matches!(s.carrier, model::SurfaceCarrier::Cylinder { .. })
+    };
+    let (b, _) = over_the_net(&given);
+    let bore = (0..2).find(|i| on_bore(b, *i)).expect("a bore");
+    let half = |f: &model::Pcurve| {
+        let model::Pcurve::Nurbs(n) = f else { panic!("{f:?}") };
+        model::Pcurve::Nurbs(model::NurbsPcurve { points: n.points.iter().map(|p| [p[0] + PI, p[1]]).collect(), ..n.clone() })
+    };
+    let own = with_feet(&given, |i, f| Some(if i == bore { half(f) } else { f.clone() }));
+    falls_to_its_net("the foot half a turn on", &own, "");
+    let other = with_feet(&given, |i, f| Some(if i == bore { even(&half(f), 41, [0.0; 2]) } else { f.clone() }));
+    falls_to_its_net("the foot half a turn on, on other knots", &other, "on another branch");
 }
 
 #[test]
