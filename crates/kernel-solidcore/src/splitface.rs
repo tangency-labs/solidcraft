@@ -685,11 +685,17 @@ fn not_past_definition(sheet: &Body, face: usize, reached: solidcore_ops::split:
         return reached;
     }
     let Some(f) = sheet.record().faces.get(face) else { return reached };
+    if left_as_reached(f) || held_by_definition(f.modelled()) { Reached::Refused(NotContinued::HeldByDefinition) } else { reached }
+}
+
+/// Whether the tool face `f`, which a cut would take past its own edges or off its place, is left as it
+/// is within [`offset_tools_as_reached_scope`]: one that keeps its offset is, and is counted.
+fn left_as_reached(f: &solidcore_record::brep::Face) -> bool {
     let left = OFFSET_TOOLS_AS_REACHED.with(Cell::get) && f.keeps_offset();
     if left {
         OFFSET_TOOLS_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    if left || held_by_definition(f.modelled()) { Reached::Refused(NotContinued::HeldByDefinition) } else { reached }
+    left
 }
 
 thread_local! {
@@ -1674,11 +1680,14 @@ fn have_volume(parts: &[Body]) -> Result<bool> {
 }
 
 /// The parts [`split_fitted`] asks for, closed or not; `None` where nothing of the tool moves, and
-/// for a face held by its definition ([`held_by_definition`]), whose net is not its own to move.
+/// for a face held by its definition ([`held_by_definition`]), whose net is not its own to move. One
+/// that keeps its offset is moved on its net like any spline face, but not within
+/// [`offset_tools_as_reached_scope`].
 fn fitted_parts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
     let r = sheet.record();
     let own = face_patch(sheet, face)?;
-    if r.faces.get(face).is_none_or(|f| held_by_definition(&f.surface)) || own.domain.iter().flatten().any(|x| !x.is_finite()) {
+    let Some(f) = r.faces.get(face) else { return Ok(None) };
+    if held_by_definition(f.modelled()) || own.domain.iter().flatten().any(|x| !x.is_finite()) {
         return Ok(None);
     }
     let stated = r.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == face)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
@@ -1686,7 +1695,7 @@ fn fitted_parts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Bod
     let tool = solidcore_ops::split::Tool { surface: own.surface, domain: own.domain };
     let fitted =
         solidcore_ops::split::fitted_tool(&tool, &form.0, stated.min(FITTED_AT_MOST)).map_err(|e| crate::body::ops_failure(SPLIT_BODY, e))?;
-    let Some(fitted) = fitted else { return Ok(None) };
+    let Some(fitted) = fitted.filter(|_| !left_as_reached(f)) else { return Ok(None) };
     let tool = Patch { surface: fitted.surface, domain: fitted.domain, flip: own.flip };
     let Some(surface) = smlib_tools(&[vec![tool]], &reach_of(body))?.pop() else { return Ok(None) };
     sliced(body, own.flip, |sb| sb.split_body(&surface)).map(Some)
@@ -3076,6 +3085,31 @@ mod tests {
         // faces asked to cut exactly as they are never move: this one is refused, a hair off
         let (plate, skin) = skin_over_a_pocket(POCKETS[0], false, false, 0.0);
         assert!(split_body_by_faces(&plate, &skin, 0, &[0]).is_err());
+    }
+
+    /// A tool that keeps its offset (#32919) is put onto the body where it lies a hair off it, as the
+    /// same offset held as a net alone is. The wall over the cubic (0,0) (10,4) (20,8) (30,10), 10
+    /// high, is offset by 2, and the block has an upright edge less than the sheet's tolerance above the
+    /// sheet's upright side. Where a feature saved before that is built, the kept offset stays where it
+    /// is, and the scope says so.
+    #[test]
+    fn a_kept_offset_a_hair_off_an_edge_is_put_on_it_as_its_net_is() {
+        use crate::{OffsetCorners, OffsetRecord, offset_surface_with};
+        let profile = [(0.0, 0.0), (10.0, 4.0), (20.0, 8.0), (30.0, 10.0)];
+        let points: Vec<Vec3> = [0.0, 10.0].iter().flat_map(|&z| profile.iter().map(move |&(x, y)| Vec3::new(x, y, z))).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let wall = crate::surfaces::tensor_sheet(&solidcraft_geom::bspline::NurbsSurface::new([3, 1], knots, &points, &[1.0; 8]).unwrap()).unwrap();
+        for (record, keeps) in [(OffsetRecord::Definition, true), (OffsetRecord::Net, false)] {
+            let (sheet, _) = offset_surface_with(&wall, &[0], 2.0, 0.01, OffsetCorners::Apart, record).unwrap();
+            assert_eq!(sheet.record().faces[0].keeps_offset(), keeps);
+            let corner = sheet.record().vertices.iter().map(|v| v.point).min_by(|a, b| a[0].total_cmp(&b[0])).unwrap();
+            let (x, y) = (corner[0], corner[1] + 0.4 * sheet.tolerance().min(FITTED_AT_MOST));
+            let block = box_solid(Vec3::new(x, y, 0.0), Vec3::new(x + 15.0, y + 30.0, 10.0)).unwrap();
+            let moved = || !matches!(fitted_parts(&block, &sheet, 0), Ok(None));
+            assert!(moved(), "{record:?}");
+            let scope = offset_tools_as_reached_scope(true);
+            assert_eq!((moved(), scope.left_one()), (!keeps, keeps), "{record:?}: as saved before");
+        }
     }
 
     /// A fitted cut whose volume check is cancelled is passed on as stopped, not taken
