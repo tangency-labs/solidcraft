@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_doc::ids::ObjectId;
 
 use super::check::{located, whole};
+use super::parameters::WarnedFeature;
 use super::types::{not_blank_pattern, present};
 use crate::PickMode;
 
@@ -177,6 +178,13 @@ pub struct CheckpointResult {
     /// True when restoring reattaches or removes a transient Form editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_restored: Option<bool>,
+    /// The id of the design gone back to, when another one had taken its place since the checkpoint
+    /// (a new design, a revert).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    /// With `forget`: the recovery copies the steps since discarded that are still there, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_kept: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -631,6 +639,11 @@ pub struct TimelineDeleteResult {
     /// Later features that worked before and fail now. Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<Vec<FailingFeature>>,
+    /// The features whose warning the delete gave, changed or ended, such as a joined wall left
+    /// floating. The entries that are a text are about the design: a body kept as it was saved, or the
+    /// pieces of a body to check. Absent when there is nothing to say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ReplyWarning>,
     /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
     /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
     /// are none.
@@ -811,6 +824,10 @@ pub struct TimelineDependentsResult {
     pub deleted_with_it: Vec<String>,
     /// The names of the features that work now and would fail without it.
     pub would_fail: Vec<String>,
+    /// The names of the canvases that take their size and place from a sketch that would go. They
+    /// stay in the design, at the size and place set by hand. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_canvases: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -857,9 +874,25 @@ pub struct TimelineSuppressResult {
     /// Features that worked before the change and now fail. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<FailingFeature>,
+    /// The features whose warning the change gave, changed or ended, such as a joined wall left
+    /// floating. The entries that are a text are about the design: a body kept as it was saved, or the
+    /// pieces of a body to check. Absent when there is nothing to say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ReplyWarning>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// An entry of a reply's `warnings`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ReplyWarning {
+    /// A feature whose warning is another one now, or ended. One that is not built now
+    /// (suppressed, or after the history marker) is not listed.
+    Feature(WarnedFeature),
+    /// A text about the design.
+    Text(String),
 }
 
 /// What a suppress changed.
@@ -1768,6 +1801,11 @@ pub struct TimelineMoved {
     /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<Vec<BrokenFeature>>,
+    /// The features whose warning the move gave, changed or ended, such as a joined wall left
+    /// floating. The entries that are a text are about the design: a body kept as it was saved, or the
+    /// pieces of a body to check. Absent when there is nothing to say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ReplyWarning>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1846,6 +1884,11 @@ pub struct TimelineReordered {
     /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<Vec<BrokenFeature>>,
+    /// The features whose warning the move gave, changed or ended, such as a joined wall left
+    /// floating. The entries that are a text are about the design: a body kept as it was saved, or the
+    /// pieces of a body to check. Absent when there is nothing to say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ReplyWarning>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1902,6 +1945,11 @@ pub struct TimelineReorderedMany {
     /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<Vec<BrokenFeature>>,
+    /// The features whose warning the move gave, changed or ended, such as a joined wall left
+    /// floating. The entries that are a text are about the design: a body kept as it was saved, or the
+    /// pieces of a body to check. Absent when there is nothing to say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ReplyWarning>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1947,6 +1995,9 @@ pub struct TimelineRedefined {
     pub restored: usize,
     /// Whether the feature is after the history marker, so the edit is not built yet.
     pub rolled_back: bool,
+    /// Later features that worked before the edit and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// What the feature's command noticed building it. Also, where a value in `params` reads
     /// differently in the world and in the component's coordinates: that it was kept as saved, or
     /// that it was within 1e-9 of the saved one and read in the world. Absent when there is nothing.
@@ -2502,6 +2553,48 @@ mod tests {
         let r = run("timeline.delete", json!({"feature": "A"}));
         assert!(r["failing"].as_array().is_some_and(|f| f.len() == 1 && f[0]["feature"] == "C" && f[0]["error"].is_string()), "{r}");
         matches(output_schema_for::<TimelineDeleteResult>(), "timeline.delete", &r);
+    }
+
+    /// A command that leaves a later joined wall floating names the wall and its warning (#36378),
+    /// with `null` when it ends it, in the form of the reply's schema.
+    #[test]
+    fn timeline_commands_list_the_warning_of_a_wall_they_leave_floating() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        s.execute("solid.box", &json!({"name": "Base", "body_name": "Plate", "length": 40, "width": 20, "height": 10})).unwrap();
+        // The wall stands on the riser, 5 mm above the base.
+        let riser = json!({"name": "Riser", "corner": [0, 0, 10], "length": 40, "width": 20, "height": 5, "operation": "join", "targets": "Plate"});
+        s.execute("solid.box", &riser).unwrap();
+        let wall = json!({"name": "Wall", "corner": [10, 5, 15], "length": 4, "width": 10, "height": 10, "operation": "join", "targets": "Plate"});
+        let wall = s.execute("solid.box", &wall).unwrap()["feature"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"name": "Other", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5})).unwrap();
+        let suppress = output_schema_for::<TimelineSuppressResult>;
+        let delete = output_schema_for::<TimelineDeleteResult>;
+        for (command, params, schema, floats, listed) in [
+            ("timeline.suppress", json!({"feature": "Riser", "suppressed": true}), suppress(), true, true),
+            // Not built, the wall has no warning, but it has not ended; it comes back with it.
+            ("timeline.suppress", json!({"feature": "Wall", "suppressed": true}), suppress(), false, false),
+            ("timeline.suppress", json!({"feature": "Wall", "suppressed": false}), suppress(), true, true),
+            ("timeline.suppress", json!({"feature": "Riser", "suppressed": false}), suppress(), false, true),
+            ("timeline.reorder", json!({"feature": "Wall", "position": 1}), output_schema_for::<TimelineReordered>(), true, true),
+            ("timeline.reorder", json!({"feature": "Wall", "position": 2}), output_schema_for::<TimelineReordered>(), false, true),
+            ("timeline.reorder_many", json!({"features": ["Wall"], "before": "Riser"}), output_schema_for::<TimelineReorderedMany>(), true, true),
+            ("timeline.move_many", json!({"features": ["Wall"], "after": "Riser"}), output_schema_for::<TimelineMoved>(), false, true),
+            ("timeline.delete", json!({"feature": "Riser"}), delete(), true, true),
+            // The same warning as before.
+            ("timeline.delete", json!({"feature": "Other"}), delete(), true, false),
+        ] {
+            let reply = s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+            let warning = s.model.result(wall).unwrap().warning.clone();
+            assert_eq!(warning.is_some(), floats, "{command} {params}: {warning:?}");
+            assert!(warning.as_ref().is_none_or(|w| w.contains("`Plate` is now in 2 separate pieces")), "{command} {params}: {warning:?}");
+            let expected = if listed { json!([{"feature": "Wall", "warning": warning}]) } else { Value::Null };
+            assert_eq!(reply["warnings"], expected, "{command} {params}: {reply}");
+            matches(schema, command, &reply);
+        }
+        // The list also holds texts, as for a body kept as it was saved.
+        let both = json!({"feature": 1, "suppressed": true, "warnings": [{"feature": "Wall", "warning": null}, "Plate is kept as it was saved"]});
+        matches(suppress(), "timeline.suppress", &both);
+        assert!(!conforms(suppress().as_value(), suppress().as_value(), &json!({"feature": 1, "suppressed": true, "warnings": [5]})));
     }
 
     #[test]
