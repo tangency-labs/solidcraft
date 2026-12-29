@@ -225,6 +225,7 @@ fn refusal(e: StripError) -> KernelError {
             KernelError::Invalid(format!("ruled surface: the corners cut a strip away entirely: try a shorter distance ({r})"))
         }
         // The law extension shortens these two as well ([`crate::surface_extend`]'s `strip_folds`).
+        // PF11819: scx doesn't say yet where the edge bends tightest nor how wide a strip fits there.
         StripError::Refused(StripRefusal::Folds { .. }) => KernelError::Invalid(
             "ruled surface: the strip would fold over itself (its rulings cross before they end): use a shorter distance or a smaller angle".into(),
         ),
