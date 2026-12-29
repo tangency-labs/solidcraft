@@ -1044,6 +1044,10 @@ pub struct ThinWall {
     /// the wall's sides. False for a wall along picked curves, and for walls saved before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outline: bool,
+    /// Which ends of the space inside a closed wall are closed by a plate as thick as the wall
+    /// (#8649). None, as walls saved before, leaves both open.
+    #[serde(default, skip_serializing_if = "ThinEnds::is_none")]
+    pub close_ends: ThinEnds,
 }
 
 /// One curve of a sweep's path: a curve of the feature's `path_sketch`, saved as its id alone,
@@ -1200,6 +1204,40 @@ impl ThinSide {
             "inside" | "side1" | "side_1" => Some(ThinSide::Inside),
             "outside" | "side2" | "side_2" => Some(ThinSide::Outside),
             "two_sides" | "both" => Some(ThinSide::TwoSides),
+            _ => None,
+        }
+    }
+}
+
+/// Which ends of a thin extrude are closed (#8649): the start is the end at the sketch (or where
+/// the extrude starts; with a second side, that side's end; the low end of a symmetric one), the
+/// far end the one the distance runs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinEnds {
+    #[default]
+    None,
+    Start,
+    End,
+    Both,
+}
+
+impl ThinEnds {
+    pub fn is_none(&self) -> bool {
+        *self == ThinEnds::None
+    }
+    pub fn start(self) -> bool {
+        matches!(self, ThinEnds::Start | ThinEnds::Both)
+    }
+    pub fn end(self) -> bool {
+        matches!(self, ThinEnds::End | ThinEnds::Both)
+    }
+    pub fn parse(s: &str) -> Option<ThinEnds> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(ThinEnds::None),
+            "start" => Some(ThinEnds::Start),
+            "end" => Some(ThinEnds::End),
+            "both" => Some(ThinEnds::Both),
             _ => None,
         }
     }

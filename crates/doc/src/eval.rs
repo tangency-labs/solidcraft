@@ -17206,6 +17206,66 @@ fn drafted_closed_wall(
 /// out ([`drafted_closed_wall`]), as a share of the extrude's length (of 1 mm for a shorter one).
 const CLOSED_WALL_PAST: f64 = 1e-3;
 
+/// The thin wall of `regions` extruded over `span` (levels along the sketch's normal, the low one
+/// first), with a plate as thick as the wall across the space it goes round at its low end and at
+/// its high end where `closed` says so (#8649). Each wall is its filled outline extruded, less the
+/// space inside it from plate to plate, so wall and plates are one solid with no seam between them.
+#[allow(clippy::too_many_arguments)]
+fn closed_thin_walls(
+    ss: &SolvedSketch,
+    regions: &[Region2],
+    (lo, hi): (f64, f64),
+    thickness: f64,
+    closed: [bool; 2],
+    thin: Option<&crate::lineage::ThinWallRoles>,
+    cap_roles: CapRoles,
+    one_sided: Option<crate::Direction>,
+    certified: Option<(u64, u64, &[String])>,
+) -> Result<Vec<Traced>> {
+    let walls = solidcraft_sketch::closable_walls(regions);
+    if walls.iter().all(|w| w.rooms.is_empty()) {
+        return Err(DocError::Invalid(
+            "the wall goes round no closed area, so it has no ends to close; close its curves or leave the ends open".into(),
+        ));
+    }
+    // An open end is cut through: the space runs past it.
+    let past = thickness + 1.0;
+    let from = if closed[0] { lo + thickness } else { lo - past };
+    let to = if closed[1] { hi - thickness } else { hi + past };
+    if to.min(hi) - from.max(lo) <= 1e-6 {
+        let plates = if closed == [true, true] { "its two closed ends" } else { "its closed end" };
+        return Err(DocError::Invalid(format!("the extrude is {} mm long, no longer than {plates}: no space is left inside", show_mm(hi - lo))));
+    }
+    let mut tools = Vec::new();
+    for wall in &walls {
+        let filled = centered_extrude(&ss.plane, &wall.filled, lo, hi, Some(ss), thin, cap_roles, one_sided)?;
+        if wall.rooms.is_empty() {
+            tools.extend(filled);
+            continue;
+        }
+        let mut rooms = Vec::new();
+        for room in &wall.rooms {
+            rooms.extend(centered_extrude(&ss.plane, room, from, to, Some(ss), thin, CapRoles::Named(["inside:low", "inside:high"]), None)?);
+        }
+        for mut tool in filled {
+            // Certified before the cut, which keeps the certificates of the ends it leaves.
+            if let Some((feature, sketch, curves)) = certified {
+                let caps = crate::config::thin_extrude_cap_bindings(curves, regions.len(), std::slice::from_ref(&tool.body));
+                if let Some(caps) = caps.first() {
+                    tool.body = tool.body.with_extrude_cap_certificates(feature, sketch, caps)?;
+                }
+            }
+            for room in &rooms {
+                let made = kernel::boolean(&tool.body, &room.body, BoolOp::Cut)?
+                    .ok_or_else(|| DocError::Invalid("no solid is left of the closed thin wall".into()))?;
+                tool = Traced::step(made, &[&tool, room]);
+            }
+            tools.push(tool);
+        }
+    }
+    Ok(tools)
+}
+
 /// The corner rule a taper takes for profile `r` of `ss` when the user chose none: preserve
 /// curvature, unless a corner of the profile cannot keep it exactly (a curve that is neither a
 /// line nor an arc), then the tangent rule, with a note in `notes` saying where and why.
@@ -26970,6 +27030,15 @@ fn feature_tools_with_constructor(
                 Some(tp) => val(vals, tp, Kind::Angle)? != 0.0,
                 None => false,
             };
+            // Which ends of a thin wall are closed (#8649).
+            let close_ends = thin.as_ref().map(|t| t.close_ends).unwrap_or_default();
+            let ends_open = |why: &str| DocError::Invalid(format!("not supported yet: closing the ends of a thin extrude {why}"));
+            if !close_ends.is_none() && extent.to_next {
+                return Err(ends_open("To Next"));
+            }
+            if !close_ends.is_none() && tapered {
+                return Err(ends_open("with a taper"));
+            }
             // To Next: each profile region runs on until it first meets a solid body's material,
             // or, where it starts inside it, until it leaves it.
             if extent.to_next {
@@ -27217,6 +27286,11 @@ fn feature_tools_with_constructor(
                 (Some(_), Some(e)) => val(vals, e, Kind::Length)?,
                 _ => 0.0,
             };
+            if !close_ends.is_none()
+                && (curved.is_some() || from_to.is_some() || from_slope.is_some() || (curved_from.is_some() && curved_level_because.is_none()))
+            {
+                return Err(ends_open("that starts or ends on a slanted or curved face"));
+            }
             // Set when the tools ended at the To face's body instead of on the face (`cut_stops_short`).
             let mut at_body = false;
             // Reuse To Object's exact on-face section test at both translated ends.
@@ -27706,6 +27780,9 @@ fn feature_tools_with_constructor(
             if is_symmetric_offset && extent.from.is_some() {
                 return Err(DocError::Invalid("not supported yet: symmetric offset with From Object".into()));
             }
+            if is_symmetric_offset && !close_ends.is_none() {
+                return Err(ends_open("with symmetric offset"));
+            }
             let symmetric_intervals = is_symmetric_offset.then(|| cad_geom::extrude::symmetric_offset_intervals(off, hi));
             // Through all, the tool is the same straight prism, run past the bodies: its interval is
             // where its caps are, so a cut through a sheet made from surfaces goes into the panel's
@@ -27760,18 +27837,31 @@ fn feature_tools_with_constructor(
                     (None, None) => (lo, hi),
                 };
                 extrude_within_reach([run_lo + off, run_hi + off])?;
-                for r in &regions {
-                    let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
-                    tools.extend(centered_extrude(
-                        &ss.plane,
-                        r,
-                        run_lo + off,
-                        run_hi + off,
-                        Some(&ss),
-                        thin_roles.as_ref(),
-                        cap_roles,
-                        extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none()),
-                    )?);
+                let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
+                let one_sided = extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none());
+                if let (Some(thin), false) = (thin, close_ends.is_none()) {
+                    // `a` is where the extrude starts, but for a negative direction with no second side,
+                    // whose far end `extent_sides` gives first.
+                    let starts_high = if direction == crate::Direction::Negative && extent.distance2.is_none() { b > a } else { a > b };
+                    let (inside, outside) = thin_distances(vals, thin)?;
+                    let closed = if starts_high { [close_ends.end(), close_ends.start()] } else { [close_ends.start(), close_ends.end()] };
+                    let span = (run_lo + off, run_hi + off);
+                    let certified = (matches!(operation, Operation::NewBody | Operation::Join) && crate::config::untapered(extent))
+                        .then_some((f.id, sketch.0, thin.curves.as_slice()));
+                    tools = closed_thin_walls(&ss, &regions, span, inside + outside, closed, thin_roles.as_ref(), cap_roles, one_sided, certified)?;
+                } else {
+                    for r in &regions {
+                        tools.extend(centered_extrude(
+                            &ss.plane,
+                            r,
+                            run_lo + off,
+                            run_hi + off,
+                            Some(&ss),
+                            thin_roles.as_ref(),
+                            cap_roles,
+                            one_sided,
+                        )?);
+                    }
                 }
                 if let Some((fp, tp, d)) = &from_to {
                     tools = trim_between_planes(tools, fp, tp, n, d.signum())?;

@@ -1103,3 +1103,39 @@ fn only_a_closed_chain_alone_is_told_as_a_closed_wall() {
         close(a.area(), b.area());
     }
 }
+
+/// #8649: the boxes a wall's regions close to. A ring in a ring closes the space between them and
+/// leaves its own open; a third ring in there is a box of its own; an open wall inside stands in
+/// the room, one beside goes round nothing.
+#[test]
+fn walls_close_to_boxes_by_what_stands_in_what() {
+    let ring = |r: f64| [0.0, PI].map(|start| vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start, sweep: PI }]);
+    let disk = |r: f64| PI * r * r;
+    let boxes = |curves: &[Vec<Seg2>]| crate::closable_walls(&thin_wall_regions(curves, 1.0, 1.0).unwrap());
+    let areas = |curves: &[Vec<Seg2>]| {
+        let mut all: Vec<(f64, Vec<f64>)> = boxes(curves).iter().map(|w| (w.filled.area(), w.rooms.iter().map(|r| r.area()).collect())).collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all
+    };
+    let mut curves = ring(30.0).to_vec();
+    curves.extend(ring(20.0));
+    let two = areas(&curves);
+    assert_eq!(two.len(), 1);
+    close(two[0].0, disk(31.0) - disk(19.0));
+    assert_eq!(two[0].1.len(), 1);
+    close(two[0].1[0], disk(29.0) - disk(21.0));
+    curves.extend(ring(10.0));
+    let three = areas(&curves);
+    assert_eq!(three.len(), 2);
+    close(three[1].0, disk(11.0));
+    close(three[1].1[0], disk(9.0));
+    // Two rooms, a wall in one of them and a wall beside.
+    let mut rooms = rectangle();
+    rooms.extend([line([20.0, 0.0], [20.0, 20.0]), line([5.0, 10.0], [15.0, 10.0]), line([60.0, 0.0], [60.0, 20.0])]);
+    let walls = areas(&rooms);
+    assert_eq!(walls.len(), 2);
+    close(walls[0].0, 42.0 * 22.0);
+    close(walls[0].1.iter().sum(), 2.0 * 18.0 * 18.0 - 20.0);
+    close(walls[1].0, 40.0);
+    assert!(walls[1].1.is_empty());
+}

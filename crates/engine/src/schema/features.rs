@@ -21,7 +21,8 @@ use super::types::{
     DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
-    SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    SketchRef, StringList, ThinEndsParam, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common,
+    present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -318,6 +319,10 @@ pub struct ExtrudeParams {
     /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// With `thin`: the ends at which the space inside a closed wall is closed by a plate as
+    /// thick as the wall. Default: none.
+    #[serde(default)]
+    pub close_ends: Option<ThinEndsParam>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.

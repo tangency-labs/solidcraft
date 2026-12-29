@@ -893,3 +893,231 @@ fn a_pattern_quantity_a_parameter_lowers_leaves_the_thin_extrude_building() {
     assert_eq!(errors(&s), Vec::<String>::new());
     close(volume(&mut s), 4.0 * 20.0 * 2.0 * 10.0);
 }
+
+/// The heights of the flat faces that lie level, lowest first, over all bodies.
+fn levels(s: &Session) -> Vec<f64> {
+    let world = s.world_state().unwrap();
+    let mut out: Vec<f64> = Vec::new();
+    for body in &world.bodies {
+        let faces = body.mesh().tri_face.iter().map(|f| *f as usize + 1).max().unwrap_or(0);
+        for plane in (0..faces).filter_map(|f| body.body.planar_face(f)) {
+            if plane.normal().z.abs() > 1.0 - 1e-9 && !out.iter().any(|z| (z - plane.origin.z).abs() < 1e-6) {
+                out.push(plane.origin.z);
+            }
+        }
+    }
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+fn assert_levels(s: &Session, want: &[f64], context: &str) {
+    let got = levels(s);
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{context}: {got:?} != {want:?}");
+}
+
+/// #8649: the space inside a closed wall is closed by a plate as thick as the wall, at the end by
+/// the sketch, at the far one or at both, whichever way the extrude runs.
+#[test]
+fn a_closed_wall_is_closed_at_the_ends_asked_for() {
+    // A 2 mm wall centred on 40 × 20: 42 × 22 outside, 38 × 18 inside.
+    let (outer, inner) = (42.0 * 22.0, 38.0 * 18.0);
+    let one = json!({"distance": 10});
+    let negative = json!({"distance": 10, "direction": "negative"});
+    let symmetric = json!({"distance": 10, "direction": "symmetric"});
+    let two = json!({"distance": 6, "distance2": 4});
+    let two_negative = json!({"distance": 6, "distance2": 4, "direction": "negative"});
+    let below = json!({"distance": -10});
+    let offset = json!({"distance": 10, "start_offset": 3});
+    for (extent, low, start_is_low) in [
+        (&one, 0.0, true),
+        (&negative, -10.0, false),
+        (&symmetric, -5.0, true),
+        (&two, -4.0, true),
+        (&two_negative, -6.0, false),
+        (&below, -10.0, false),
+        (&offset, 3.0, true),
+    ] {
+        for ends in ["none", "start", "end", "both"] {
+            let context = format!("{extent} {ends}");
+            let mut s = Session::default();
+            rectangle(&mut s);
+            let mut p = json!({"sketch": "Outline", "thin": true, "thickness": 2, "close_ends": ends});
+            if let (Some(p), Some(extent)) = (p.as_object_mut(), extent.as_object()) {
+                p.extend(extent.clone());
+            }
+            run(&mut s, "solid.extrude", p);
+            let plates = match ends {
+                "none" => 0.0,
+                "both" => 2.0,
+                _ => 1.0,
+            };
+            close(volume(&mut s), outer * 10.0 - inner * (10.0 - 2.0 * plates));
+            assert_eq!(body_count(&mut s), 1, "{context}");
+            let at_low = ends == "both" || (ends == "start") == start_is_low && ends != "none";
+            let at_high = ends == "both" || (ends == "end") == start_is_low && ends != "none";
+            let mut want = vec![low];
+            want.extend(at_low.then_some(low + 2.0));
+            want.extend(at_high.then_some(low + 8.0));
+            want.push(low + 10.0);
+            assert_levels(&s, &want, &context);
+        }
+    }
+}
+
+/// #8649: the plate is as thick as the whole wall on two sides, and the option is saved, kept by
+/// an edit that leaves it out, and turned off again.
+#[test]
+fn closed_ends_are_saved_and_kept_by_an_edit() {
+    let mut s = Session::default();
+    rectangle(&mut s);
+    let wall = json!({"sketch": "Outline", "thin": true, "thickness": 1, "side": "two_sides", "thickness2": 2, "distance": 10});
+    let mut p = wall.clone();
+    p["close_ends"] = json!("start");
+    p["name"] = json!("Wall");
+    run(&mut s, "solid.extrude", p);
+    // 1 inside and 2 outside the 40 × 20 outline: 3 thick.
+    let (outer, inner) = (44.0 * 24.0, 38.0 * 18.0);
+    let floor = outer * 10.0 - inner * 7.0;
+    close(volume(&mut s), floor);
+    assert_levels(&s, &[0.0, 3.0, 10.0], "two sides");
+    let saved = s.doc.to_json();
+    assert!(saved.contains("close_ends"), "{saved}");
+    let mut reopened = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&saved).unwrap().into());
+    reopened.refresh();
+    no_errors(&reopened, "reopened");
+    close(volume(&mut reopened), floor);
+    let edit = |s: &mut Session, more: Value| {
+        let mut p = wall.clone();
+        if let (Some(p), Some(more)) = (p.as_object_mut(), more.as_object()) {
+            p.extend(more.clone());
+        }
+        run(s, "timeline.redefine", json!({"feature": "Wall", "command": "solid.extrude", "params": p}));
+        no_errors(s, "edited");
+    };
+    edit(&mut s, json!({"distance": 20}));
+    close(volume(&mut s), outer * 20.0 - inner * 17.0);
+    edit(&mut s, json!({"distance": 20, "close_ends": "none"}));
+    close(volume(&mut s), (outer - inner) * 20.0);
+    assert!(!s.doc.to_json().contains("close_ends"), "a wall with open ends saves nothing");
+}
+
+/// #8649: round walls, walls that meet, a wall inside another, and a wall beside them.
+#[test]
+fn closed_ends_of_walls_that_meet_and_stand_in_each_other() {
+    let pi = std::f64::consts::PI;
+    let sketch = |draw: &[(&str, Value)]| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        for (command, p) in draw {
+            run(&mut s, command, p.clone());
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let circle = |radius: f64| ("sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+    let near = |s: &mut Session, want: f64, context: &str| {
+        let v = volume(s);
+        assert!((v - want).abs() < 1e-4 * want, "{context}: {v} != {want}");
+        no_errors(s, context);
+    };
+    // Two rings: the space between them is closed, the inner ring's own stays open.
+    let mut s = sketch(&[circle(20.0), circle(10.0)]);
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "close_ends": "both"}));
+    let disk = |r: f64| pi * r * r;
+    near(&mut s, (disk(21.0) - disk(9.0)) * 10.0 - (disk(19.0) - disk(11.0)) * 6.0, "rings");
+    assert_eq!(body_count(&mut s), 1);
+    // A third ring inside the second is a box of its own.
+    let mut s = sketch(&[circle(30.0), circle(20.0), circle(10.0)]);
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "close_ends": "start"}));
+    near(&mut s, (disk(31.0) - disk(19.0)) * 10.0 - (disk(29.0) - disk(21.0)) * 8.0 + disk(11.0) * 10.0 - disk(9.0) * 8.0, "three rings");
+    assert_eq!(body_count(&mut s), 2);
+    // A rectangle with a wall across it has two rooms, and an open wall inside one of them stands
+    // on the floor.
+    let mut s = sketch(&[
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})),
+        ("sketch.line", json!({"points": [[20, 0], [20, 20]]})),
+        ("sketch.line", json!({"points": [[5, 10], [15, 10]]})),
+        ("sketch.line", json!({"points": [[60, 0], [60, 20]]})),
+    ]);
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "close_ends": "start"}));
+    // The floor, 42 × 22, the rooms 18 × 18 above it, the wall in the first, and the one beside.
+    near(&mut s, 42.0 * 22.0 * 10.0 - 2.0 * 18.0 * 18.0 * 8.0 + 10.0 * 2.0 * 8.0 + 20.0 * 2.0 * 10.0, "rooms");
+    assert_eq!(body_count(&mut s), 2);
+    assert_levels(&s, &[0.0, 2.0, 10.0], "rooms");
+}
+
+/// #8649: a closed wall cuts and joins as any extrude, on a tilted plane too.
+#[test]
+fn a_closed_wall_joins_and_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 20]}, "name": "Top"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let v = volume(&mut s);
+    let p = json!({"sketch": "Top", "thin": true, "thickness": 2, "side": "inside", "distance": 8, "close_ends": "end", "operation": "join"});
+    run(&mut s, "solid.extrude", p);
+    let pi = std::f64::consts::PI;
+    let cup = pi * (100.0 * 8.0 - 64.0 * 6.0);
+    let joined = volume(&mut s);
+    assert!((joined - v - cup).abs() < 1e-4 * v, "{joined} {v} {cup}");
+    assert_eq!(body_count(&mut s), 1);
+    // A thin wall round the box cut into it with a closed far end leaves the core, cut loose.
+    let p = json!({"sketch": "Top", "thin": true, "thickness": 2, "side": "outside", "distance": 5, "direction": "negative", "close_ends": "end", "operation": "cut"});
+    run(&mut s, "solid.extrude", p);
+    let cut = pi * (144.0 * 5.0 - 100.0 * 3.0);
+    let after = volume(&mut s);
+    assert!((joined - after - cut).abs() < 1e-4 * v, "{joined} {after} {cut}");
+    no_errors(&s, "cut");
+}
+
+/// #8649: what closed ends can't do yet is refused with the reason, and changes nothing.
+#[test]
+fn closed_ends_that_cannot_be_built_are_refused() {
+    let mut s = Session::default();
+    let sides = rectangle(&mut s);
+    let before = s.doc.to_json();
+    for (p, says) in [
+        (json!({"distance": 5, "close_ends": "top"}), "none, start, end or both"),
+        (json!({"distance": 5, "close_ends": true}), "none, start, end or both"),
+        (json!({"distance": 5, "close_ends": "start", "curves": [&sides[0], &sides[1]]}), "goes round no closed area"),
+        (json!({"distance": 2, "close_ends": "start"}), "no space is left inside"),
+        (json!({"distance": 4, "close_ends": "both"}), "no space is left inside"),
+        (json!({"distance": 10, "close_ends": "start", "taper": "5 deg"}), "with a taper"),
+        (json!({"distance": 10, "close_ends": "both", "direction": "symmetric", "start_offset": 5, "symmetric_offset": true}), "symmetric offset"),
+    ] {
+        let mut p = p;
+        p["sketch"] = json!("Outline");
+        p["thin"] = json!(true);
+        p["thickness"] = json!(2);
+        let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(says), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    for v in crate::tests::hostile_values() {
+        let p = json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 9, "close_ends": v});
+        if let Err(crate::EngineError::Internal(id, msg)) = s.execute("solid.extrude", &p) {
+            panic!("{id} {p}: {msg}");
+        }
+    }
+}
+
+/// #8649: sketches on a thin wall's two ends keep their faces when the ends are closed and opened.
+#[test]
+fn sketches_on_a_walls_ends_stay_when_the_ends_are_closed() {
+    let mut s = Session::default();
+    rectangle(&mut s);
+    let wall = json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "name": "Wall"});
+    run(&mut s, "solid.extrude", wall.clone());
+    sketch_on(&mut s, [5.0, 6.0, 10.0], "Top");
+    sketch_on(&mut s, [5.0, 6.0, 0.0], "Bottom");
+    let (top, bottom) = (attached(&s, "Top").0, attached(&s, "Bottom").0);
+    for ends in ["start", "both", "end", "none"] {
+        let mut p = wall.clone();
+        p["close_ends"] = json!(ends);
+        run(&mut s, "timeline.redefine", json!({"feature": "Wall", "command": "solid.extrude", "params": p}));
+        no_errors(&s, ends);
+        same_plane(&attached(&s, "Top").0, &top);
+        same_plane(&attached(&s, "Bottom").0, &bottom);
+    }
+}

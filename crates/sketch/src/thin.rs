@@ -189,6 +189,57 @@ pub fn thin_wall_regions_closed(curves: &[Vec<Seg2>], inside: f64, outside: f64)
     Ok(regions.into_iter().map(|(_, region, closed)| (region, closed)).collect())
 }
 
+/// A thin wall with the space it goes round, for closing that space at an end of an extrude.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClosableWall {
+    /// The wall's outline with that space filled in: what a plate across an end covers.
+    pub filled: Region2,
+    /// The space itself, one region for each room of it, without the walls that stand in it.
+    /// Empty for a wall that goes round nothing (an open chain's).
+    pub rooms: Vec<Region2>,
+}
+
+/// The walls of `regions` (a thin wall's, [`thin_wall_regions`]) as closed boxes: each region
+/// with holes is a wall round the space of its holes. A region that stands in that space is part
+/// of the same box, and what it goes round itself stays open, as the hole of a ring-shaped area
+/// does; a wall in there again starts a box of its own.
+pub fn closable_walls(regions: &[Region2]) -> Vec<ClosableWall> {
+    let rooms: Vec<Vec<Region2>> = regions.iter().map(|r| r.holes.iter().map(|h| Region2 { outer: h.ccw(), holes: Vec::new() }).collect()).collect();
+    let prepared: Vec<Vec<_>> = rooms.iter().map(|rooms| rooms.iter().map(|room| room.prepared()).collect()).collect();
+    // For each region, the rooms of the others it stands in: (the other, its room).
+    let within: Vec<Vec<(usize, usize)>> = regions
+        .iter()
+        .enumerate()
+        .map(|(k, r)| {
+            let at = r.interior_point();
+            let others = prepared.iter().enumerate().filter(|(q, _)| *q != k);
+            others.filter_map(|(q, rooms)| rooms.iter().position(|room| room.contains(at)).map(|room| (q, room))).collect()
+        })
+        .collect();
+    regions
+        .iter()
+        .enumerate()
+        .zip(&rooms)
+        .filter(|((k, _), _)| within.get(*k).is_some_and(|w| w.len() % 2 == 0))
+        .map(|((k, r), rooms)| {
+            let depth = within.get(k).map_or(0, Vec::len);
+            let mut filled = Region2 { outer: r.outer.clone(), holes: Vec::new() };
+            let mut rooms = rooms.clone();
+            for (inner, stands) in regions.iter().zip(&within) {
+                // One room deeper than this wall, and in one of its rooms: directly inside it.
+                if stands.len() != depth + 1 {
+                    continue;
+                }
+                if let Some(room) = stands.iter().find(|(q, _)| *q == k).and_then(|(_, room)| rooms.get_mut(*room)) {
+                    room.holes.push(inner.outer.reversed());
+                    filled.holes.extend(inner.holes.iter().cloned());
+                }
+            }
+            ClosableWall { filled, rooms }
+        })
+        .collect()
+}
+
 /// The wall as the union alone builds it, no chain from its own sides: what the order of
 /// [`thin_wall_regions`]' regions is tested against.
 #[cfg(test)]

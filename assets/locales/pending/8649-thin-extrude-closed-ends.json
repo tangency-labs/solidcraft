@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "ui.extrude_close_ends": "إغلاق الطرفين",
+    "ui.extrude_close_ends_tip": "يغلق الفراغ داخل جدار مغلق بصفيحة بسُمك الجدار: عند البداية (جهة الرسم) أو الطرف البعيد أو كليهما",
+    "ui.extrude_ends_both": "كلاهما",
+    "ui.extrude_ends_far": "الطرف البعيد",
+    "ui.extrude_ends_none": "بلا",
+    "ui.extrude_ends_start": "البداية"
+  },
+  "de": {
+    "ui.extrude_close_ends": "Enden schließen",
+    "ui.extrude_close_ends_tip": "Schließt den Raum in einer geschlossenen Wand mit einer Platte in Wanddicke: am Anfang (bei der Skizze), am fernen Ende oder an beiden",
+    "ui.extrude_ends_both": "Beide",
+    "ui.extrude_ends_far": "Fernes Ende",
+    "ui.extrude_ends_none": "Keine",
+    "ui.extrude_ends_start": "Anfang"
+  },
+  "en": {
+    "ui.extrude_close_ends": "Close Ends",
+    "ui.extrude_close_ends_tip": "Closes the space inside a closed wall with a plate as thick as the wall: at the start (by the sketch), at the far end or at both",
+    "ui.extrude_ends_both": "Both",
+    "ui.extrude_ends_far": "Far End",
+    "ui.extrude_ends_none": "None",
+    "ui.extrude_ends_start": "Start"
+  },
+  "fr": {
+    "ui.extrude_close_ends": "Fermer les extrémités",
+    "ui.extrude_close_ends_tip": "Ferme l’espace à l’intérieur d’une paroi fermée par une plaque de l’épaisseur de la paroi : au début (côté esquisse), à l’autre extrémité ou aux deux",
+    "ui.extrude_ends_both": "Les deux",
+    "ui.extrude_ends_far": "Autre extrémité",
+    "ui.extrude_ends_none": "Aucune",
+    "ui.extrude_ends_start": "Début"
+  },
+  "he": {
+    "ui.extrude_close_ends": "סגירת קצוות",
+    "ui.extrude_close_ends_tip": "סוגר את החלל שבתוך דופן סגורה בלוח בעובי הדופן: בהתחלה (ליד הסקיצה), בקצה הרחוק או בשניהם",
+    "ui.extrude_ends_both": "שניהם",
+    "ui.extrude_ends_far": "הקצה הרחוק",
+    "ui.extrude_ends_none": "ללא",
+    "ui.extrude_ends_start": "התחלה"
+  },
+  "ja": {
+    "ui.extrude_close_ends": "端を閉じる",
+    "ui.extrude_close_ends_tip": "閉じた壁の内側の空間を、壁と同じ厚さの板で閉じます: 始点側 (スケッチ側)、遠い側、または両方",
+    "ui.extrude_ends_both": "両方",
+    "ui.extrude_ends_far": "遠い側",
+    "ui.extrude_ends_none": "なし",
+    "ui.extrude_ends_start": "始点側"
+  },
+  "ko": {
+    "ui.extrude_close_ends": "끝 닫기",
+    "ui.extrude_close_ends_tip": "닫힌 벽 안쪽 공간을 벽과 같은 두께의 판으로 닫습니다: 시작 쪽(스케치 쪽), 먼 쪽 또는 양쪽",
+    "ui.extrude_ends_both": "양쪽",
+    "ui.extrude_ends_far": "먼 쪽",
+    "ui.extrude_ends_none": "없음",
+    "ui.extrude_ends_start": "시작 쪽"
+  },
+  "vi": {
+    "ui.extrude_close_ends": "Đóng các đầu",
+    "ui.extrude_close_ends_tip": "Đóng khoảng trống bên trong thành khép kín bằng một tấm dày bằng thành: ở đầu bắt đầu (phía bản phác), ở đầu xa hoặc cả hai",
+    "ui.extrude_ends_both": "Cả hai",
+    "ui.extrude_ends_far": "Đầu xa",
+    "ui.extrude_ends_none": "Không",
+    "ui.extrude_ends_start": "Đầu bắt đầu"
+  },
+  "zh": {
+    "ui.extrude_close_ends": "封闭端部",
+    "ui.extrude_close_ends_tip": "用与壁厚相同的板封闭闭合壁内的空间：起始端（草图一侧）、远端或两端",
+    "ui.extrude_ends_both": "两端",
+    "ui.extrude_ends_far": "远端",
+    "ui.extrude_ends_none": "无",
+    "ui.extrude_ends_start": "起始端"
+  }
+}

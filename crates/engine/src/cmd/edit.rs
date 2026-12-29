@@ -6415,6 +6415,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(thin.whole_curves));
+        parameters.entry("close_ends").or_insert_with(|| json!(thin.close_ends));
     }
     if let FeatureKind::Sweep { whole_curves, .. } = &old.kind
         && cid == "solid.sweep"
