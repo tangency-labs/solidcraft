@@ -4,7 +4,9 @@
 //! keeping its picked side, extended to meet first when one stops short of the other.
 
 use cad_geom::plane_geom::{WallFace, WallPlanes};
+use solidcore_ops::beside::points_beside;
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -237,7 +239,66 @@ fn side_kept(body: &Body, split: &Body, tool: &SplitTool, p: Vec3) -> Result<Vec
     if !want.is_finite() {
         return Err(KernelError::Invalid("the side of the tool the point is on can't be told".into()));
     }
+    // A bounded tool can cut one part of a sheet and end there: the rest then lies on both sides
+    // of its surface, and a point on a piece means that piece (#42620).
+    if matches!(tool, SplitTool::Face { .. })
+        && let Some(kept) = piece_kept(split, tool, &side, p)?
+    {
+        return Ok(kept);
+    }
     Ok(face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect())
+}
+
+/// For `p` on a piece of `split`, whether each face lies in a region on the same side of the cut
+/// as that piece's, each region's side read on its faces beside the cut's edges. `None` for a
+/// point off the sheet, or where a region's side can't be told: the side of the point says then.
+fn piece_kept(split: &Body, tool: &SplitTool, side: &ToolSide, p: Vec3) -> Result<Option<Vec<bool>>> {
+    let (region, count) = crate::splitface::regions(split, tool)?;
+    if count < 2 {
+        return Ok(None);
+    }
+    let on = touch_of(split);
+    let Some(at) = exact_nearest_faces(split, &[p])?.first().copied().flatten() else { return Ok(None) };
+    if !split.face_distances_near(p, on)?.iter().any(|(_, d)| *d <= on) {
+        return Ok(None);
+    }
+    // A step off a cut's edge, and how near its face a point there must be to be on it.
+    let step = split.size() * 1e-3;
+    let near = step * 0.1;
+    let record = split.record();
+    let mut vote = vec![0_i32; count];
+    for e in &record.edges {
+        let faces: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
+        let Some(first) = faces.first().and_then(|f| region.get(*f)) else { continue };
+        // The cut runs along the edges between faces of different regions.
+        if faces.iter().all(|f| region.get(*f) == Some(first)) {
+            continue;
+        }
+        let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
+        let [t0, t1] = e.interval;
+        for f in faces {
+            let Some(face) = record.faces.get(f) else { continue };
+            let surface = ExactSurface::new(face.parameters()).map_err(|err| KernelError::Failed(format!("trim: face {f}'s surface: {err}")))?;
+            let Some(beside) = points_beside(&surface, &curve, t0 + (t1 - t0) * 0.5, step) else { continue };
+            for q in beside {
+                if !split.face_distances_near(q, near)?.iter().any(|(g, d)| *g == f && *d <= near) {
+                    continue;
+                }
+                let x = side.at(q);
+                if let Some(v) = region.get(f).and_then(|r| vote.get_mut(*r))
+                    && x.is_finite()
+                    && x != 0.0
+                {
+                    *v += if x > 0.0 { 1 } else { -1 };
+                }
+            }
+        }
+    }
+    let Some(want) = region.get(at).and_then(|r| vote.get(*r)).copied() else { return Ok(None) };
+    if vote.contains(&0) {
+        return Ok(None);
+    }
+    Ok(Some(region.iter().map(|r| vote.get(*r).is_some_and(|v| (*v > 0) == (want > 0))).collect()))
 }
 
 /// For each face, whether its region (`region`, each face's, of `count`) holds a face of
