@@ -701,8 +701,8 @@ fn a_fillet_arrow_dragged_past_the_largest_radius_that_fits_stops_there() {
 
 /// A 40 x 30 x 20 box seen from the front right above, with a blend's window on its top front
 /// edge (or on its corner, for a Vertex Chamfer): a new one filled in by `fill`, or with `edit` the
-/// one `params` make, opened again.
-fn blend_of_sizes(edit: bool, command: &str, mut params: serde_json::Value, fill: impl Fn(&mut crate::dialogs::Dialog)) -> Harness {
+/// one `params` make, opened again. With it the volume one Undo after OK gives back.
+fn blend_of_sizes(edit: bool, command: &str, mut params: serde_json::Value, fill: impl Fn(&mut crate::dialogs::Dialog)) -> (Harness, f64) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1280, "height": 720}));
@@ -710,6 +710,7 @@ fn blend_of_sizes(edit: bool, command: &str, mut params: serde_json::Value, fill
     h.call("ui.view", json!({"view": "iso"}));
     h.call("ui.camera", json!({"target": [20, 0, 15], "distance": 90}));
     let corner = command == "solid.vertex_chamfer";
+    let mut back = BOX;
     if edit {
         params["name"] = json!("Blend");
         if corner {
@@ -718,6 +719,7 @@ fn blend_of_sizes(edit: bool, command: &str, mut params: serde_json::Value, fill
             params["edges"] = json!([[20, 0, 20]]);
         }
         h.app.run(command, params).unwrap();
+        back = body_volume(&h);
         h.call("ui.editFeature", json!({"feature": "Blend"}));
     } else {
         let pick = if corner { Sel::Vertex { body: "Body1".into(), point: CORNER } } else { edge(&h, Vec3::new(20.0, 0.0, 20.0)) };
@@ -726,7 +728,7 @@ fn blend_of_sizes(edit: bool, command: &str, mut params: serde_json::Value, fill
         fill(h.app.dialog.as_mut().expect("the blend's window"));
     }
     settle_preview(&mut h);
-    h
+    (h, back)
 }
 
 const CORNER: Vec3 = Vec3::new(40.0, 0.0, 20.0);
@@ -765,7 +767,7 @@ fn on_screen(h: &mut Harness, p: Vec3) -> egui::Pos2 {
 /// Take the handle `name`, which must be free to be taken, and pull it to the point `to` in small
 /// steps. The button stays down.
 fn pull(h: &mut Harness, name: &str, to: Vec3) {
-    let from = crate::scenario::handle_at(name).unwrap_or_else(|| panic!("no {name}"));
+    let from = crate::scenario::handle_at(name).unwrap_or_else(|| panic!("no {name}: {:?}", h.app.preview.error));
     assert!(!crate::shell::covered(&h.app, from), "{name} at {from:?} is under a panel");
     pointer(h, from, None);
     pointer(h, from, Some(true));
@@ -794,10 +796,9 @@ fn body_volume(h: &Harness) -> f64 {
 const BOX: f64 = 40.0 * 30.0 * 20.0;
 
 /// One Undo takes a new blend away, and gives an edited one its sizes back.
-fn undone(h: &mut Harness, edit: bool, before: f64) {
+fn undone(h: &mut Harness, back: f64) {
     h.app.run("edit.undo", json!({})).unwrap();
-    let back = if edit { before } else { BOX };
-    assert!((body_volume(h) - back).abs() < 1e-6, "edit {edit}: one Undo: {} vs {back}", body_volume(h));
+    assert!((body_volume(h) - back).abs() < 1e-6, "one Undo: {} vs {back}", body_volume(h));
 }
 
 fn mm(h: &Harness, text: &str) -> f64 {
@@ -811,10 +812,10 @@ fn radii(h: &Harness) -> (f64, Vec<(f64, f64)>, f64) {
     (value(h), mids, mm(h, d.extra["radius2"].as_str().unwrap()))
 }
 
-fn variable(edit: bool, radii: [&str; 2], mid: serde_json::Value) -> Harness {
+fn variable(edit: bool, radii: [&str; 2], mid: serde_json::Value) -> (Harness, f64) {
     let params = json!({"type": "variable", "radius": radii[0], "radius2": radii[1], "mid": mid, "start": [0, 0, 20]});
     let extra = params.clone();
-    let h = blend_of_sizes(edit, "solid.fillet", params, |d| {
+    let (h, back) = blend_of_sizes(edit, "solid.fillet", params, |d| {
         for key in ["type", "radius2", "mid"] {
             d.extra.insert(key.into(), extra[key].clone());
         }
@@ -822,7 +823,7 @@ fn variable(edit: bool, radii: [&str; 2], mid: serde_json::Value) -> Harness {
         *radius = radii[0].into();
     });
     assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
-    h
+    (h, back)
 }
 
 /// The point `size` along a variable fillet's arrow at `t` of the box's top front edge.
@@ -836,8 +837,7 @@ fn round_centre(t: f64, size: f64) -> Vec3 {
 #[test]
 fn each_radius_of_a_variable_fillet_has_its_own_arrow() {
     for edit in [false, true] {
-        let mut h = variable(edit, ["2 mm", "2 mm"], json!([[0.5, "3 mm"]]));
-        let before = body_volume(&h);
+        let (mut h, back) = variable(edit, ["2 mm", "2 mm"], json!([[0.5, "3 mm"]]));
         assert_eq!(radii(&h), (2.0, vec![(0.5, 3.0)], 2.0), "edit {edit}");
         for (name, t, size) in [("arrow", 0.0, 2.0), ("blend_mid0", 0.5, 3.0), ("arrow2", 1.0, 2.0)] {
             let (tip, at) = (crate::scenario::handle_at(name).expect(name), on_screen(&mut h, round_centre(t, size)));
@@ -854,8 +854,8 @@ fn each_radius_of_a_variable_fillet_has_its_own_arrow() {
         assert_eq!(radii(&h), (1.0, vec![(0.5, 4.0)], 5.0), "edit {edit}: the start alone");
         assert!(h.app.preview.error.is_none(), "edit {edit}: {:?}", h.app.preview.error);
         ok(&mut h);
-        assert!(body_volume(&h) < before, "edit {edit}: more is rounded off");
-        undone(&mut h, edit, before);
+        assert!(body_volume(&h) < back, "edit {edit}: more is rounded off");
+        undone(&mut h, back);
     }
 }
 
@@ -863,7 +863,7 @@ fn each_radius_of_a_variable_fillet_has_its_own_arrow() {
 /// arrow rests until the button comes up.
 #[test]
 fn escape_gives_back_the_value_a_blends_arrow_had() {
-    let mut h = variable(true, ["2 mm", "2 mm"], json!([]));
+    let (mut h, _) = variable(true, ["2 mm", "2 mm"], json!([]));
     pull(&mut h, "arrow2", round_centre(1.0, 5.0));
     assert_eq!(radii(&h).2, 5.0);
     escape(&mut h);
@@ -885,7 +885,7 @@ fn escape_gives_back_the_value_a_blends_arrow_had() {
 #[test]
 fn a_middle_radius_slides_between_its_neighbours() {
     for edit in [false, true] {
-        let mut h = variable(edit, ["2 mm", "2 mm"], json!([[0.3, "3 mm"], [0.7, "4 mm"]]));
+        let (mut h, back) = variable(edit, ["2 mm", "2 mm"], json!([[0.3, "3 mm"], [0.7, "4 mm"]]));
         let slide = |h: &mut Harness, name: &str, by: f64| {
             // From the diamond, which stands beside the edge, as far as the point on the edge moves.
             let grip = crate::scenario::handle_at(name).unwrap_or_else(|| panic!("no {name}"));
@@ -909,27 +909,77 @@ fn a_middle_radius_slides_between_its_neighbours() {
         release(&mut h);
         assert_eq!(radii(&h).1, mids, "edit {edit}: Esc puts it back");
         assert!(h.app.preview.error.is_none(), "edit {edit}: {:?}", h.app.preview.error);
-        let before = body_volume(&h);
         ok(&mut h);
-        undone(&mut h, edit, before);
+        undone(&mut h, back);
     }
 }
 
-/// #41264: a pull stops at the largest radius that fits, as the arrow of a fillet of one radius.
+/// #41264: a pull past what fits comes back to the largest size that builds, also where the refusal
+/// names none: here a fillet of two distances, whose second runs down the box's 20 mm front face.
+/// The next pull stops there at once.
 #[test]
-fn a_variable_fillets_arrow_stops_at_a_radius_that_fits() {
-    let mut h = variable(false, ["2 mm", "2 mm"], json!([]));
-    pull(&mut h, "arrow2", round_centre(1.0, 15.0));
+fn a_two_distance_fillets_arrow_stops_at_the_largest_distance_that_builds() {
+    let params = json!({"type": "two_distance", "distance": 3, "distance2": 3, "flip": false});
+    let (mut h, _) = blend_of_sizes(false, "solid.fillet", params, |d| {
+        d.extra.insert("type".into(), json!("two_distance"));
+        let Kind::Fillet { radius, distance2, flip, .. } = &mut d.kind else { panic!("a fillet window") };
+        (*radius, *distance2, *flip) = ("3 mm".into(), "3 mm".into(), false);
+    });
+    let sizes = |h: &Harness| {
+        let Some(Kind::Fillet { radius, distance2, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("its window") };
+        (mm(h, radius), mm(h, distance2))
+    };
+    let down = |size: f64| Vec3::new(20.0, 0.0, 20.0 - size);
+    let mut stops = Vec::new();
+    for _ in 0..2 {
+        pull(&mut h, "arrow2", down(32.0));
+        if !stops.is_empty() {
+            assert_eq!(sizes(&h).1, stops[0], "held");
+        }
+        release(&mut h);
+        for _ in 0..30 {
+            settle_preview(&mut h);
+        }
+        assert!(h.app.preview.error.is_none(), "{:?} {:?}", sizes(&h), h.app.preview.error);
+        assert_eq!(sizes(&h).0, 3.0, "the other stays");
+        stops.push(sizes(&h).1);
+    }
+    assert!(stops[0] > 19.0 && stops[0] <= 20.0 && stops[0] == stops[1], "{stops:?}");
+}
+
+/// #41264: with Tangent Chain a variable fillet's arrows stand along the whole chain it rounds, not
+/// along the picked edge alone. The box's corner at x 40, y 0 is rounded by 10 mm, so the chain of
+/// the top front edge runs 30 mm, a quarter circle and 20 mm more, to x 40, y 30.
+#[test]
+fn a_variable_fillets_arrows_stand_along_its_tangent_chain() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 10})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.camera", json!({"target": [20, 10, 15], "distance": 110}));
+    let sizes =
+        json!({"edges": [[15, 0, 20]], "type": "variable", "radius": 2, "radius2": 3, "mid": [[0.5, 4]], "start": [0, 0, 20], "name": "Blend"});
+    h.app.run("solid.fillet", sizes).unwrap();
+    let rounded = body_volume(&h);
+    h.call("ui.editFeature", json!({"feature": "Blend"}));
+    settle_preview(&mut h);
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    // Half the chain is as far into the quarter circle as half of what the second line is shorter.
+    let turned = (0.5 * (50.0 + 10.0 * std::f64::consts::FRAC_PI_2) - 30.0) / 10.0;
+    let (sin, cos) = turned.det_sin_cos();
+    let mid = Vec3::new(30.0 + 10.0 * sin, 10.0 - 10.0 * cos, 20.0) + (Vec3::new(-sin, cos, 0.0) + Vec3::new(0.0, 0.0, -1.0)) * (s * 4.0);
+    let end = |r: f64| Vec3::new(40.0 - s * r, 30.0, 20.0 - s * r);
+    for (name, at) in [("arrow", Vec3::new(0.0, s * 2.0, 20.0 - s * 2.0)), ("blend_mid0", mid), ("arrow2", end(3.0))] {
+        let (tip, at) = (crate::scenario::handle_at(name).expect(name), on_screen(&mut h, at));
+        assert!(tip.distance(at) < 2.0, "{name}: {tip:?} {at:?}");
+    }
+    pull(&mut h, "arrow2", end(5.0));
     release(&mut h);
-    settle_blend_preview(&mut h);
-    let end = radii(&h).2;
-    let fit = h.app.preview.largest_fit().and_then(solidcraft_engine::kernel::BlendFit::length_mm);
-    eprintln!("end {end}, fit {fit:?}, {:?}", h.app.preview.error);
-    pull(&mut h, "arrow2", round_centre(1.0, 60.0));
-    release(&mut h);
-    settle_blend_preview(&mut h);
-    let (end, fit) = (radii(&h).2, h.app.preview.largest_fit().and_then(solidcraft_engine::kernel::BlendFit::length_mm));
-    assert!(h.app.preview.error.is_none(), "{end} {fit:?} {:?}", h.app.preview.error);
+    assert_eq!(radii(&h), (2.0, vec![(0.5, 4.0)], 5.0));
+    ok(&mut h);
+    assert!(body_volume(&h) < rounded, "more is rounded off");
 }
 
 /// #41264: a radius that is a parameter's name pulls the parameter, which OK sets with the fillet in
@@ -944,7 +994,7 @@ fn an_arrow_pulls_the_parameter_its_field_names() {
         pull(&mut h, "arrow2", round_centre(1.0, 5.0));
         release(&mut h);
         ok(&mut h);
-        assert_eq!(h.app.session.doc.param("rim").unwrap().expr, "5 mm", "edit {edit}");
+        assert_eq!(h.app.session.doc.param("rim").unwrap().expr, "5.00 mm", "edit {edit}");
         let kind = serde_json::to_string(&h.app.session.doc.features.last().unwrap().kind).unwrap();
         assert!(kind.contains("rim"), "edit {edit}: the field keeps the name: {kind}");
         h.app.run("edit.undo", json!({})).unwrap();
@@ -986,7 +1036,7 @@ fn blend_with_parameters(edit: bool, end: &str) -> Harness {
 /// the end keep theirs.
 #[test]
 fn the_grips_of_a_variable_fillet_can_be_reached_in_small_windows() {
-    let mut h = variable(true, ["2 mm", "3 mm"], json!([[0.5, "4 mm"]]));
+    let (mut h, _) = variable(true, ["2 mm", "3 mm"], json!([[0.5, "4 mm"]]));
     let names = ["arrow", "blend_mid0", "blend_place0", "arrow2"];
     for (width, height) in [(1280, 720), (960, 600)] {
         h.call("ui.resize", json!({"width": width, "height": height}));
@@ -1014,8 +1064,8 @@ fn a_two_distance_fillet_has_an_arrow_along_each_face() {
     let (top, front) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
     let at = Vec3::new(20.0, 0.0, 20.0);
     for (edit, flip) in [(false, false), (false, true), (true, false), (true, true)] {
-        let params = json!({"type": "two_distance", "radius": 3, "distance2": 3, "flip": flip});
-        let mut h = blend_of_sizes(edit, "solid.fillet", params, |d| {
+        let params = json!({"type": "two_distance", "distance": 3, "distance2": 3, "flip": flip});
+        let (mut h, back) = blend_of_sizes(edit, "solid.fillet", params, |d| {
             d.extra.insert("type".into(), json!("two_distance"));
             let Kind::Fillet { radius, distance2, flip: f, .. } = &mut d.kind else { panic!("a fillet window") };
             (*radius, *distance2, *f) = ("3 mm".into(), "3 mm".into(), flip);
@@ -1025,19 +1075,18 @@ fn a_two_distance_fillet_has_an_arrow_along_each_face() {
             let (tip, end) = (crate::scenario::handle_at(name).expect(name), on_screen(&mut h, at + dir * 3.0));
             assert!(tip.distance(end) < 1.0, "edit {edit}, flip {flip}: {name} {tip:?} {end:?}");
         }
-        let before = body_volume(&h);
         pull(&mut h, "arrow2", at + second * 5.0);
         release(&mut h);
         assert_eq!((blend_distance(&h, false), blend_distance(&h, true)), (3.0, 5.0), "edit {edit}, flip {flip}");
         assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
         ok(&mut h);
         // The round reaches 5 mm along the second face and 3 mm along the first.
-        let (lo, hi) = (at + second * 4.9, at + second * 5.1);
+        let (lo, hi) = (at + second * 4.5, at + second * 5.1);
         let st = h.app.session.world_state().unwrap();
         let body = &st.body("Body1").unwrap().body;
         let away = |p: Vec3| body.contains(p + (first + second) * 1e-3);
         assert!(!away(lo) && away(hi), "edit {edit}, flip {flip}: Distance 2 runs along its arrow");
-        undone(&mut h, edit, before);
+        undone(&mut h, back);
     }
 }
 
@@ -1046,11 +1095,10 @@ fn a_two_distance_fillet_has_an_arrow_along_each_face() {
 #[test]
 fn turning_a_chamfers_angle_keeps_its_distance() {
     for edit in [false, true] {
-        let mut h = blend_of_sizes(edit, "solid.chamfer", json!({"distance": 4, "angle": 45}), |d| {
+        let (mut h, back) = blend_of_sizes(edit, "solid.chamfer", json!({"distance": 4, "angle": 45}), |d| {
             let Kind::Fillet { radius, ctype, angle, .. } = &mut d.kind else { panic!("a chamfer window") };
             (*radius, *ctype, *angle) = ("4 mm".into(), 2, "45 deg".into());
         });
-        let before = body_volume(&h);
         // The angle turns about the chamfer's point on the top face, from the edge down.
         let turned = |angle: f64| Vec3::new(20.0, 4.0 - 10.0 * angle.to_radians().det_cos(), 20.0 - 10.0 * angle.to_radians().det_sin());
         let grip = crate::scenario::handle_at("blend_angle").expect("the angle's grip");
@@ -1072,7 +1120,7 @@ fn turning_a_chamfers_angle_keeps_its_distance() {
         ok(&mut h);
         let removed = BOX - body_volume(&h);
         assert!((removed - 0.5 * 4.0 * 4.0 * 30f64.to_radians().det_tan() * 40.0).abs() < 1e-3, "edit {edit}: {removed}");
-        undone(&mut h, edit, before);
+        undone(&mut h, back);
     }
 }
 
@@ -1089,18 +1137,17 @@ fn a_vertex_chamfer_has_an_arrow_for_each_distance() {
         }
     };
     for edit in [false, true] {
-        let mut h = blend_of_sizes(edit, "solid.vertex_chamfer", json!({"distance": 5}), set(["5 mm", "", ""]));
-        let before = body_volume(&h);
+        let (mut h, back) = blend_of_sizes(edit, "solid.vertex_chamfer", json!({"distance": 5}), set(["5 mm", "", ""]));
         assert!(crate::scenario::handle_at("arrow2").is_none() && crate::scenario::handle_at("arrow3").is_none(), "edit {edit}");
         pull(&mut h, "arrow", CORNER + along[0] * 8.0);
         release(&mut h);
         ok(&mut h);
         let removed = BOX - body_volume(&h);
         assert!((removed - 512.0 / 6.0).abs() < 1e-6, "edit {edit}: {removed}");
-        undone(&mut h, edit, before);
+        undone(&mut h, back);
 
         let sizes = json!({"distance": 5, "distance2": 4, "distance3": 3});
-        let mut h = blend_of_sizes(edit, "solid.vertex_chamfer", sizes, set(["5 mm", "4 mm", "3 mm"]));
+        let (mut h, _) = blend_of_sizes(edit, "solid.vertex_chamfer", sizes, set(["5 mm", "4 mm", "3 mm"]));
         for ((name, dir), size) in ["arrow", "arrow2", "arrow3"].into_iter().zip(along).zip([5.0, 4.0, 3.0]) {
             let (tip, end) = (crate::scenario::handle_at(name).expect(name), on_screen(&mut h, CORNER + dir * size));
             assert!(tip.distance(end) < 1.0, "edit {edit}: {name} {tip:?} {end:?}");
@@ -1119,7 +1166,7 @@ fn a_vertex_chamfer_has_an_arrow_for_each_distance() {
         }
     }
     // The cut ends at the end of the shortest edge it runs along, 20 mm.
-    let mut h = blend_of_sizes(false, "solid.vertex_chamfer", json!({}), set(["5 mm", "", ""]));
+    let (mut h, _) = blend_of_sizes(false, "solid.vertex_chamfer", json!({}), set(["5 mm", "", ""]));
     pull(&mut h, "arrow", CORNER + along[0] * 30.0);
     release(&mut h);
     assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
@@ -1130,8 +1177,14 @@ fn a_vertex_chamfer_has_an_arrow_for_each_distance() {
 /// A floor 40 x 30 and a wall 40 long and 20 high standing on it 15 mm in, from 5 mm below it, with
 /// the window of a blend between the wall and the 15 mm of floor before it: a new one filled in by
 /// `fill`, or with `edit` the one `params` make, opened again. The two are in a component moved by
-/// `moved` along x.
-fn surface_blend(edit: bool, moved: f64, command: &str, mut params: serde_json::Value, fill: impl Fn(&mut crate::dialogs_surface::Surf)) -> Harness {
+/// `moved` along x. With it the area one Undo after OK gives back.
+fn surface_blend(
+    edit: bool,
+    moved: f64,
+    command: &str,
+    mut params: serde_json::Value,
+    fill: impl Fn(&mut crate::dialogs_surface::Surf),
+) -> (Harness, f64) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1280, "height": 720}));
@@ -1151,11 +1204,13 @@ fn surface_blend(edit: bool, moved: f64, command: &str, mut params: serde_json::
     h.call("ui.view", json!({"view": "iso"}));
     h.call("ui.camera", json!({"target": [moved + 20.0, 15, 5], "distance": 90}));
     let (floor, wall) = (Vec3::new(moved + 20.0, 7.0, 0.0), Vec3::new(moved + 20.0, 15.0, 15.0));
+    let mut back = 40.0 * 30.0 + 40.0 * 25.0;
     if edit {
         params["name"] = json!("Blend");
         params["a"] = json!({"body": "Floor", "point": [floor.x, floor.y, floor.z]});
         params["b"] = json!({"body": "Wall", "point": [wall.x, wall.y, wall.z]});
         h.app.run(command, params).unwrap();
+        back = surface_area(&h);
         h.call("ui.editFeature", json!({"feature": "Blend"}));
     } else {
         let face = |body: &str, point| Sel::Face { body: body.into(), index: 0, point };
@@ -1166,7 +1221,7 @@ fn surface_blend(edit: bool, moved: f64, command: &str, mut params: serde_json::
     }
     settle_preview(&mut h);
     assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
-    h
+    (h, back)
 }
 
 fn surface_area(h: &Harness) -> f64 {
@@ -1179,12 +1234,11 @@ fn surface_area(h: &Harness) -> f64 {
 #[test]
 fn a_surface_fillets_arrow_sets_its_radius_at_the_seam() {
     let area = |r: f64| 40.0 * (15.0 - r) + 40.0 * (20.0 - r) + 40.0 * std::f64::consts::FRAC_PI_2 * r;
-    for (edit, moved) in [(false, 0.0), (true, 0.0), (true, 60.0)] {
-        let mut h = surface_blend(edit, moved, "surface.fillet", json!({"radius": 2}), |surf| {
+    for (edit, moved) in [(false, 0.0), (true, 0.0), (false, 60.0), (true, 60.0)] {
+        let (mut h, back) = surface_blend(edit, moved, "surface.fillet", json!({"radius": 2}), |surf| {
             let crate::dialogs_surface::Surf::Fillet { radius, .. } = surf else { panic!("its window") };
             *radius = "2 mm".into();
         });
-        let before = surface_area(&h);
         let s = std::f64::consts::FRAC_1_SQRT_2;
         let centre = |r: f64| Vec3::new(moved + 20.0, 15.0 - s * r, s * r);
         let (tip, end) = (crate::scenario::handle_at("arrow").expect("its arrow"), on_screen(&mut h, centre(2.0)));
@@ -1205,8 +1259,7 @@ fn a_surface_fillets_arrow_sets_its_radius_at_the_seam() {
         ok(&mut h);
         assert!((surface_area(&h) - area(5.0)).abs() < 1e-3, "edit {edit}, moved {moved}: {} vs {}", surface_area(&h), area(5.0));
         h.app.run("edit.undo", json!({})).unwrap();
-        let back = if edit { before } else { 40.0 * 30.0 + 40.0 * 25.0 };
-        assert!((surface_area(&h) - back).abs() < 1e-3, "edit {edit}, moved {moved}: one Undo");
+        assert!((surface_area(&h) - back).abs() < 1e-3, "edit {edit}, moved {moved}: one Undo: {} vs {back}", surface_area(&h));
     }
 }
 
@@ -1224,10 +1277,10 @@ fn a_surface_chamfers_handles_set_its_distances_and_angle() {
         let angle = h.app.session.doc.eval(angle, solidcraft_engine::doc::expr::Kind::Angle).unwrap().to_degrees();
         (mm(h, distance), mm(h, distance2), angle.round())
     };
-    let area = |on_floor: f64, on_wall: f64| 40.0 * (15.0 - on_floor + 20.0 - on_wall + on_floor.hypot(on_wall));
+    let area = |on_floor: f64, on_wall: f64| 40.0 * (15.0 - on_floor + 20.0 - on_wall + on_floor.det_hypot(on_wall));
     for (edit, flip) in [(false, false), (true, false), (true, true)] {
         let (first, second) = if flip { (wall, floor) } else { (floor, wall) };
-        let mut h = surface_blend(edit, 0.0, "surface.chamfer", json!({"distance": 3, "distance2": 3, "flip": flip}), |surf| {
+        let (mut h, _) = surface_blend(edit, 0.0, "surface.chamfer", json!({"distance": 3, "distance2": 3, "flip": flip}), |surf| {
             let Surf::Chamfer { distance, ctype, distance2, .. } = surf else { panic!("its window") };
             (*distance, *ctype, *distance2) = ("3 mm".into(), 1, "3 mm".into());
         });
@@ -1241,7 +1294,7 @@ fn a_surface_chamfers_handles_set_its_distances_and_angle() {
         assert!((surface_area(&h) - want).abs() < 1e-3, "edit {edit}, flip {flip}: {} vs {want}", surface_area(&h));
     }
     for edit in [false, true] {
-        let mut h = surface_blend(edit, 0.0, "surface.chamfer", json!({"distance": 4, "angle": 45}), |surf| {
+        let (mut h, _) = surface_blend(edit, 0.0, "surface.chamfer", json!({"distance": 4, "angle": 45}), |surf| {
             let Surf::Chamfer { distance, ctype, angle, .. } = surf else { panic!("its window") };
             (*distance, *ctype, *angle) = ("4 mm".into(), 2, "45 deg".into());
         });

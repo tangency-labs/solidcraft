@@ -605,6 +605,11 @@ impl PreviewState {
         Some(self.error.as_deref().map_or(Ok(()), Err))
     }
 
+    /// The setup of the inputs last polled ([`stream_key`]): the same while only their sizes change.
+    pub(crate) fn setup(&self) -> Option<u64> {
+        self.stream_now
+    }
+
     /// The boxes the ground shadow lies under in place of the replaced bodies ([`Built::casts`]);
     /// `None` where the design's bodies keep their shadows, as before a rolled-back feature.
     pub(crate) fn shadow_casts(&self) -> Option<&[Aabb3]> {
@@ -1968,10 +1973,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
-    b.blended_seam = features().find_map(|id| {
-        let seam = result(id)?.blended_seam(id)?;
-        Some(feature_frame(&shown, &p.doc, id).map_or(seam, |m| seam.placed(&m)))
-    });
+    b.blended_seam = blended_seam(&p, &shown);
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2967,6 +2969,15 @@ pub(crate) fn world_frame(doc: &solidcraft_engine::doc::Document, st: &ModelStat
         return None;
     }
     doc.body_frames(st).into_iter().find(|(name, ..)| name == body).map(|(.., frame)| frame)
+}
+
+/// Where the Surface Fillet or Surface Chamfer that `p` previews blends its surfaces, in the world
+/// as `shown` places its component.
+pub(crate) fn blended_seam(p: &solidcraft_engine::Preview, shown: &solidcraft_engine::doc::Document) -> Option<solidcraft_engine::doc::BlendedSeam> {
+    p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)).find_map(|id| {
+        let seam = p.model.result(id)?.state.blended_seam(id)?;
+        Some(feature_frame(shown, &p.doc, id).map_or(seam, |m| seam.placed(&m)))
+    })
 }
 
 /// Where feature `id` of `evaluated` is drawn in the world as `shown` places its component.

@@ -400,7 +400,7 @@ fn radius_line(st: &ModelState, d: &Dialog, (body, edge, at): &(String, usize, V
 
 /// The most a fillet's or chamfer's size may be pulled to: the largest that fits, once a preview of
 /// the same picks and options was refused with it, as [`super::blend_drag_cap`].
-fn fit(app: &SolveApp) -> Option<f64> {
+fn largest_fit(app: &SolveApp) -> Option<f64> {
     app.preview.largest_fit().and_then(solidcraft_engine::kernel::BlendFit::length_mm)
 }
 
@@ -411,7 +411,7 @@ fn set(app: &SolveApp, d: &Dialog) -> Option<Set> {
     if blend == Blend::Vertex {
         return Some(Set { handles: vertex_handles(&st, d)?, line: None });
     }
-    let most = fit(app);
+    let most = largest_fit(app);
     if let Blend::SurfaceFillet | Blend::SurfaceChamfer { .. } = blend {
         return Some(Set { handles: surface_handles(app, d, most)?, line: None });
     }
@@ -460,7 +460,7 @@ fn across_handles(app: &SolveApp, d: &Dialog, base: Vec3, (first, second): (Vec3
 }
 
 /// A Surface Fillet's or Surface Chamfer's handles, at the middle of the seam its two surfaces are
-/// blended along, which is known once a preview of the two built.
+/// blended along. It is known once a preview built.
 fn surface_handles(app: &SolveApp, d: &Dialog, most: Option<f64>) -> Option<Vec<Handle>> {
     let seam = app.preview.blended_seam()?;
     let [first, second] = seam.into;
@@ -493,7 +493,12 @@ fn vertex_handles(st: &ModelState, d: &Dialog) -> Option<Vec<Handle>> {
         .iter()
         .filter_map(|s| {
             let Sel::Vertex { body, point } = s else { return None };
-            solidcraft_engine::doc::kernel::vertex_edges(&st.body(body)?.body, *point).ok()
+            // Edit Feature leaves a corner kept without its body's name to the body that has it.
+            st.bodies
+                .iter()
+                .filter(|b| body.is_empty() || b.name == *body || b.definition_name() == body)
+                .filter_map(|b| solidcraft_engine::doc::kernel::vertex_edges(&b.body, *point).ok())
+                .min_by(|(a, _), (b, _)| a.dist(*point).total_cmp(&b.dist(*point)))
         })
         .collect();
     let (base, ends) = *corners.first()?;
@@ -529,6 +534,10 @@ struct Drawn {
 /// Draw the window's handles, and its value box. False for a window without any: its values are
 /// drawn as every other command's.
 pub(super) fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, focus: bool) -> bool {
+    if blend(d).is_none() {
+        return false;
+    }
+    let stop = stop_at_fit(app, ui.ctx(), d);
     let Some(set) = set(app, d) else { return false };
     let doc = &app.session.doc;
     let mut obstacles = crate::place_gizmo::value_box_obstacles(app, d);
@@ -557,8 +566,9 @@ pub(super) fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             Shape::Arrow { base, dir, most } => {
                 let Some(foot) = proj.to_screen(*base) else { continue };
                 super::measure_end(painter, foot);
+                let most = most.or(stop.filter(|(stopped, _)| *stopped == field).map(|(_, most)| most));
                 if rule.is_some() {
-                    arrow(app, ui, painter, proj, d, (*base, foot, *dir), (field, now, *most, look), &mut written, &mut obstacles)
+                    arrow(app, ui, painter, proj, d, (*base, foot, *dir), (field, now, most, look), &mut written, &mut obstacles)
                 } else {
                     proj.to_screen(*base + *dir * now)
                 }
@@ -586,12 +596,124 @@ pub(super) fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     if let Some(editing) = editing {
         ui.ctx().data_mut(|m| m.insert_temp(editing_id(d.opened), editing));
     }
+    note_pull(app, ui.ctx(), d);
     values(app, ui, painter, proj, d, &drawn, editing, &obstacles, focus || pulled);
     if pulled && super::boxes_shown(ui.ctx()) && super::TOOL_WINDOW.get() {
         // The press queued giving the keyboard back to the form's field; the box has it now.
         d.restore_value_focus = false;
     }
     true
+}
+
+/// How near the largest size that builds is looked for, as a part of it.
+const FIT_WITHIN: f64 = 0.01;
+
+/// The largest size a pull may leave a field at, where the preview's refusals name none (a variable
+/// fillet, one of two distances): between the largest that built and the least refused.
+#[derive(Clone, Debug)]
+struct Fit {
+    field: Field,
+    /// What else the blend is made from: with another pick, option or size another size fits.
+    around: Around,
+    /// The value the pull, or the search after it, left in the field.
+    left: f64,
+    built: Option<f64>,
+    refused: Option<f64>,
+}
+
+/// The preview's setup, and the other sizes and the middle radii's places.
+type Around = (u64, Vec<Option<String>>, Vec<f64>);
+
+impl Fit {
+    /// Note what the preview of `size` came to.
+    fn note(&mut self, size: f64, builds: bool) {
+        if builds {
+            self.built = Some(self.built.map_or(size, |built| built.max(size)));
+            self.refused = self.refused.filter(|refused| *refused >= size);
+        } else if self.built.is_none_or(|built| built < size) {
+            self.refused = Some(self.refused.map_or(size, |refused| refused.min(size)));
+        }
+    }
+
+    /// The largest size that builds, once it is known near enough.
+    fn found(&self) -> Option<f64> {
+        let (built, refused) = self.built.zip(self.refused)?;
+        (refused - built <= FIT_WITHIN * built).then_some(built)
+    }
+}
+
+fn fit_id(opened: u64) -> Id {
+    Id::unique("sc_blend_fit").with(opened)
+}
+
+fn around(app: &SolveApp, d: &Dialog, field: Field) -> Option<Around> {
+    let others = fields(d).into_iter().filter(|other| *other != field).map(|other| text(d, other)).collect();
+    Some((app.preview.setup()?, others, mid_points(&d.extra).into_iter().map(|(place, _)| place).collect()))
+}
+
+/// The arrow being pulled.
+fn pulled_arrow(ctx: &egui::Context, d: &Dialog) -> Option<Field> {
+    fields(d).into_iter().find(|field| *field != Field::Angle && crate::motion::primary_dragging(ctx, field.id())).filter(|_| !d.drag_undo.rests())
+}
+
+/// A pull that ended at a size the preview refuses comes back to the largest that builds. Where the
+/// refusal names that size, [`super::settle_dragged_blend`] writes it. Where it names none, previews
+/// of sizes between the largest that built and the least refused find it. The field and its stop once
+/// that is known, for the next pull. A value typed since is left alone.
+fn stop_at_fit(app: &SolveApp, ctx: &egui::Context, d: &mut Dialog) -> Option<(Field, f64)> {
+    let doc = &app.session.doc;
+    let id = fit_id(d.opened);
+    let held = pulled_arrow(ctx, d);
+    let kept: Option<Fit> = ctx.data(|m| m.get_temp(id));
+    let kept = kept.filter(|kept| held.is_none_or(|field| field == kept.field) && around(app, d, kept.field).as_ref() == Some(&kept.around));
+    let fit = kept.or_else(|| {
+        let field = held?;
+        Some(Fit { field, around: around(app, d, field)?, left: f64::NAN, built: None, refused: None })
+    });
+    let Some(mut fit) = fit else {
+        ctx.data_mut(|m| m.remove::<Fit>(id));
+        return None;
+    };
+    let read = text(d, fit.field)?;
+    let now = value(doc, &read, ValueKind::Length)?;
+    let answer = app.preview.answer().map(|built| built.is_ok());
+    if let Some(builds) = answer {
+        fit.note(now, builds);
+    }
+    let stop = fit.found().map(|most| (fit.field, most));
+    if held.is_none()
+        && now == fit.left
+        && answer.is_some()
+        && stop.is_none_or(|(_, most)| most != now)
+        && largest_fit(app).is_none()
+        && let Some((built, refused)) = fit.built.zip(fit.refused)
+        && let Some(rule) = Rule::of(doc, &read, ValueKind::Length, d.pulled_parameter.as_deref())
+    {
+        let read_back = |d: &Dialog| text(d, fit.field).and_then(|text| value(doc, &text, ValueKind::Length));
+        let next = stop.map_or(0.5 * (built + refused), |(_, most)| most);
+        rule.write(doc, d, fit.field, super::format_len(doc, next));
+        let mut left = read_back(d)?;
+        if left == refused || left == built {
+            // The field's own digits have no size left between the two.
+            rule.write(doc, d, fit.field, super::format_len(doc, built));
+            left = read_back(d)?;
+            fit.refused = Some(built);
+        }
+        fit.left = left;
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|m| m.insert_temp(id, fit));
+    stop
+}
+
+/// Note where the pull of this frame left its field.
+fn note_pull(app: &SolveApp, ctx: &egui::Context, d: &Dialog) {
+    let Some(field) = pulled_arrow(ctx, d) else { return };
+    let Some(left) = text(d, field).and_then(|text| value(&app.session.doc, &text, ValueKind::Length)) else { return };
+    let id = fit_id(d.opened);
+    if let Some(fit) = ctx.data(|m| m.get_temp::<Fit>(id)).filter(|fit| fit.field == field) {
+        ctx.data_mut(|m| m.insert_temp(id, Fit { left, ..fit }));
+    }
 }
 
 /// Where a handle without a value to stand at is.
