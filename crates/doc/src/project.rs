@@ -4327,10 +4327,10 @@ pub(crate) fn refresh_sketch_links_with(
         // for it: the sketch fails.
         let mut on_face = None;
         if let Some(name) = l.kept_face()
-            && let Some((body, at)) = source.on_one_face()
+            && let Some((body, _)) = source.on_one_face()
             && st.body(body).is_none_or(|b| !b.body.is_mesh())
         {
-            let found = named_curve_face(st, body, name, at).or_else(|| {
+            let found = named_curve_face(st, &source, name).or_else(|| {
                 let (index, p) = unchanged_curve_face_at_saved_point(doc, vals, st, plane, sk, l, &source, name)?;
                 warn.push(format!("the face `{name}` a curve lies on has a new name; it was found again at its saved point, with the same curve"));
                 Some((body.to_string(), index, p))
@@ -4730,17 +4730,25 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
     same.next().is_none().then_some(found)
 }
 
-/// The face a curve was made on, by its stored `name`: the body it is on, its index there and the
-/// point of it that stands for the pick `at`, clear of the face's edges where the face moved off the
-/// pick ([`crate::naming::face_pick_on_body`]). On the body the link names; on any other only when
-/// that body is gone (joined into another).
-fn named_curve_face(st: &ModelState, body: &str, name: &str, at: Vec3) -> Option<(String, usize, Vec3)> {
-    if st.body(body).is_some() {
-        return crate::naming::face_pick_on_body(st, body, name, at).map(|(face, p)| (body.to_string(), face, p));
-    }
-    let hit = crate::name_lookup::locate_face(st, name, at)?;
+/// The face the curve of `source` was made on, by its stored `name`: the body it is on, its index
+/// there and the point of it that stands for the pick. On the body the link names; on any other only
+/// when that body is gone (joined into another).
+///
+/// The point also says where on the face the curve lies, so it is the pick itself while that is on
+/// the face, else the face's nearest point ([`crate::name_lookup::place_on`]), clear of its edges
+/// where that is on one ([`crate::name_lookup::FaceHit::pick_point`]), never just any point inside
+/// the face. For Project to Surface it says only the face and the side of it, and the kernel finds
+/// the face by it: a pick on an edge of the face moves clear of it too.
+fn named_curve_face(st: &ModelState, source: &LinkSource, name: &str) -> Option<(String, usize, Vec3)> {
+    let (body, at) = source.on_one_face()?;
+    let hit = if st.body(body).is_some() {
+        crate::name_lookup::locate_owned_face(st, body, name, at)?
+    } else {
+        crate::name_lookup::locate_face(st, name, at)?
+    };
     let on = st.bodies.get(hit.body).filter(|b| !b.body.is_mesh())?;
-    Some((on.name.clone(), hit.face, hit.exact_pick(st, at).unwrap_or(hit.point)))
+    let place = if matches!(source, LinkSource::OnSurface { .. }) { None } else { crate::name_lookup::place_on(on, hit.face, at).flatten() };
+    Some((on.name.clone(), hit.face, place.unwrap_or_else(|| hit.pick_point(st, at))))
 }
 
 /// [`unchanged_face_at_saved_point`] for a curve made on a face: the one face its saved point lies

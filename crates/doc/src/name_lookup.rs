@@ -2536,17 +2536,24 @@ impl FaceHit {
 
 /// [`FaceHit::exact_pick`] for face `face` of body `b`.
 pub(crate) fn exact_pick_on(b: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
+    place_on(b, face, p)?.or_else(|| b.body.point_inside_face(face).ok())
+}
+
+/// The place of pick `p` on the exact trimmed face `face` of body `b`: `p` itself while it lies on
+/// the face, else the face's point nearest `p`; `Some(None)` where that is on an edge of the face,
+/// `None` when the exact query refuses.
+pub(crate) fn place_on(b: &ModelBody, face: usize, p: Vec3) -> Option<Option<Vec3>> {
     use solidcraft_kernel::{Members, point_closest};
     let topology = b.body.topology();
     let tolerance = on_tolerance(b);
     let nearest = point_closest(p, &b.body, Members::Faces(&[face])).ok()??;
     if nearest.distance <= tolerance {
-        return Some(p);
+        return Some(Some(p));
     }
     let edges: Vec<usize> =
         (0..topology.edge_count()).filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == face))).collect();
     let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
-    if clear { Some(nearest.to) } else { b.body.point_inside_face(face).ok() }
+    Some(clear.then_some(nearest.to))
 }
 
 /// How near an exact face or edge of body `b` a pick lies for it to be on it: the body's own tolerance
