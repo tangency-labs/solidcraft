@@ -1336,6 +1336,17 @@ pub(crate) fn split_apart_if_crossed(
     split_or_none(body, faces, tool, Continued::Where(Some(apart)))
 }
 
+/// [`split_counted_if_crossed`] with a face tool just as [`split_apart_if_crossed`] takes it to cut
+/// the faces `cut` of another body: for what that cut takes of `body`, a part of the other.
+pub(crate) fn split_as_cut_if_crossed(
+    body: &Body,
+    faces: &[usize],
+    tool: &SplitTool,
+    (other, cut, apart): (&Body, &[usize], &FarPoints),
+) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+    split_or_none(body, faces, tool, Continued::AsInto { other, cut, apart })
+}
+
 /// How a split takes a face tool ([`split_or_none`]).
 #[derive(Clone, Copy)]
 enum Continued<'a> {
@@ -1343,6 +1354,8 @@ enum Continued<'a> {
     AsItIs,
     /// Continued where it has to be ([`Against::Faces`], with what it has to part).
     Where(Option<&'a FarPoints>),
+    /// Continued as to cut the faces `cut` of the body `other`, with what it has to part there.
+    AsInto { other: &'a Body, cut: &'a [usize], apart: &'a FarPoints },
 }
 
 /// The split, the body face each result face came from, and for each listed face how many faces
@@ -1429,6 +1442,7 @@ fn meet(body: &Body, faces: &[usize], tool: &SplitTool, continued: Continued) ->
     let against = match continued {
         Continued::AsItIs => Against::AsItIs,
         Continued::Where(apart) => Against::Faces { body, faces, solid: false, apart },
+        Continued::AsInto { other, cut, apart } => Against::Faces { body: other, faces: cut, solid: false, apart: Some(apart) },
     };
     let (groups, continued) = cutters_reaching(tool, &reach, against)?;
     let tools = smlib_tools(&groups, &reach)?;
