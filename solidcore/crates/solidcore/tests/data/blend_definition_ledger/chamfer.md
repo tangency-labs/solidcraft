@@ -1,0 +1,1 @@
+#20162 (solidcraft): a chamfer of a distance and an angle held at every station beside a curved face stores its certified net alone: the definition's record has no form for a held angle (`procedural_blend::convert::to_record`), so a stored definition could not be saved.
