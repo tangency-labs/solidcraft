@@ -178,6 +178,13 @@ pub struct CheckpointResult {
     /// True when restoring reattaches or removes a transient Form editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_restored: Option<bool>,
+    /// The id of the design gone back to, when another one had taken its place since the checkpoint
+    /// (a new design, a revert).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    /// With `forget`: the recovery copies the steps since discarded that are still there, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_kept: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1984,6 +1991,9 @@ pub struct TimelineRedefined {
     pub restored: usize,
     /// Whether the feature is after the history marker, so the edit is not built yet.
     pub rolled_back: bool,
+    /// Later features that worked before the edit and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// What the feature's command noticed building it. Also, where a value in `params` reads
     /// differently in the world and in the component's coordinates: that it was kept as saved, or
     /// that it was within 1e-9 of the saved one and read in the world. Absent when there is nothing.

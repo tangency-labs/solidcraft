@@ -1151,7 +1151,16 @@ pub struct ThickWall {
 /// hollow of `base` there. "Farther" is by the larger of [`RESOLUTION`] tolerances and a
 /// thousandth of the wall, as in [`feature_wall_room`]. The points are samples of the caps,
 /// each moved along its cap away from the nearest of those faces, and the thickest place met
-/// is the one given. A search, not a proof: `None` is no claim, and the wall can be thicker
+/// is the one given.
+///
+/// The faces `open` of a shell are no outside of its walls: the hollow goes on through them, so
+/// neither distance is measured to one (solidcraft#43217: a tank's floor was left as high above its
+/// straight side as the wall is thick, with no message, where the opening was near). Where one is
+/// nearer to the cap than the wall, the point under the cap can lie past it, outside the body. The
+/// opening's nearest point is asked instead: `base` leaves it solid, as it is nearer to the cap than
+/// the wall.
+///
+/// A search, not a proof: `None` is no claim, and the wall can be thicker
 /// still elsewhere.
 ///
 /// # Errors
@@ -1163,14 +1172,17 @@ pub(crate) fn thicker_under_a_cap(
     feature: &[FaceId],
     base: &Brep,
     caps: &[FaceId],
+    open: &[FaceId],
     wall: f64,
 ) -> Result<Option<ThickWall>> {
     let tol = b.tolerance();
     let past = Margin::wall_fraction(wall, tol).found;
-    let (mut own, mut rest) = (FaceSet::new(), FaceSet::new());
+    let (mut own, mut rest, mut openings) = (FaceSet::new(), FaceSet::new(), FaceSet::new());
     for f in brep_p1::faces(b, None)? {
         let set = if feature.contains(&f) {
             &mut own
+        } else if open.contains(&f) {
+            &mut openings
         } else {
             &mut rest
         };
@@ -1210,7 +1222,10 @@ pub(crate) fn thicker_under_a_cap(
         let mut stride = 0.9;
         for _ in 0..STEPS {
             if d >= past {
-                let under = at + inward * wall;
+                let under = match openings.nearest(k, &objects, at)? {
+                    (away, Some(on_opening)) if away < wall => on_opening,
+                    _ => at + inward * wall,
+                };
                 let (up, outside) = own.nearest(k, &objects, under)?;
                 let thickness = up.min(rest.nearest(k, &objects, under)?.0);
                 let thickest = found.map_or(past, |w| w.thickness);

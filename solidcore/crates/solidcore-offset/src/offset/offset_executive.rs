@@ -13,7 +13,7 @@ pub(in crate::offset) mod attributes;
 mod breakthrough;
 mod brick;
 pub mod by_shell;
-mod cancel;
+pub(in crate::offset) mod cancel;
 pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
 pub mod closed_thicken;
@@ -27,6 +27,7 @@ mod empty;
 mod empty_lens;
 mod extinct_branches;
 mod face;
+mod foot_corner;
 mod isolated;
 mod left_recess;
 mod lost_bores;
@@ -54,6 +55,7 @@ mod spurs;
 mod step_gaps;
 pub mod tube_pinch;
 mod vertex;
+pub mod written_net;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p2::{

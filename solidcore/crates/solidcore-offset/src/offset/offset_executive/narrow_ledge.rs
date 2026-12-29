@@ -397,6 +397,7 @@ impl OffsetExecutive {
             kernel,
             present(b.face(like)?.surface.as_ref(), FACE_NO_SURFACE)?,
             2.0 * wall,
+            &[],
         )?;
         let base = b.face(like)?.uv_domain.min();
         let normal = surface
