@@ -327,6 +327,11 @@ impl CjkFontLoader {
     pub fn persisted_language<'a>(&'a self, live: &'a str) -> &'a str {
         self.saved_language.as_deref().unwrap_or(live)
     }
+
+    /// Whether the live language is currently a temporary English fallback after a font failure.
+    pub fn has_language_fallback(&self) -> bool {
+        self.saved_language.is_some()
+    }
 }
 
 /// The fallback entries in the order they join each family for a UI language.

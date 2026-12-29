@@ -14,6 +14,7 @@ mod breakthrough;
 mod brick;
 pub mod by_shell;
 pub(in crate::offset) mod cancel;
+mod cap_trims;
 pub(in crate::offset) mod cavity;
 pub(in crate::offset) mod clip;
 pub mod closed_thicken;
@@ -42,8 +43,8 @@ pub mod p1;
 pub mod p2;
 mod parted_edges;
 pub mod past_axis;
-mod past_opening;
-mod patch_solid;
+pub(in crate::offset) mod past_opening;
+pub(in crate::offset) mod patch_solid;
 mod patch_walls;
 mod periodic_boundary;
 pub mod reach;
@@ -54,6 +55,7 @@ mod spurs;
 mod step_gaps;
 pub mod tube_pinch;
 mod vertex;
+pub mod written_net;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p2::{
