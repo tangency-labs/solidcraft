@@ -1040,8 +1040,8 @@ pub fn differs_between_design_units(e: &str, lookup: &dyn Fn(&str) -> Result<Val
 }
 
 /// `s` with `unit` written after each bare number that is added to or taken from something
-/// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
-/// number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
+/// (`w + 1` as `w + 1 mm`, and a fraction as one, `w + 1/8 mm`), so that it
+/// keeps the length it has when a design's units read a bare number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
 /// a bare number would stay that neither scales nor got the unit (`max(w, 1)`), and unless the
 /// result reads the same in every unit a design can be in, as `s` does with a bare number read
 /// as `scale` millimetres.
@@ -1072,6 +1072,20 @@ pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn 
             k = j.checked_sub(1);
         }
         let prev = k.and_then(token);
+        // `1/8` is one number before a unit, as sizes are written.
+        let fraction = matches!((token(i + 1), token(i + 2)), (Some(Tok::Op('/')), Some(Tok::Num(_))));
+        let after = if fraction { i + 3 } else { i + 1 };
+        if let (true, Some((.., end))) = (fraction, spans.get(i + 2))
+            && (additive(prev) || additive(token(after)))
+            && edge(prev, false)
+            && edge(token(after), true)
+        {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+            continue;
+        }
         let next = token(i + 1);
         if (additive(prev) || additive(next)) && edge(prev, false) && edge(next, true) {
             out.push_str(s.get(last..*end)?);

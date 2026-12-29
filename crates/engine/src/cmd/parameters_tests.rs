@@ -2983,7 +2983,12 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
     assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
     assert_eq!(rewritten("max(w, 1) + 2"), None);
     assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w + 1/8*3"), None);
     assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    // A fraction is one number (#43694), where it is added and not where it scales.
+    assert_eq!(rewritten("w + 1/8").as_deref(), Some("w + 1/8 mm"));
+    assert_eq!(rewritten("1/8 + w * 1/2 - 3 / 4").as_deref(), Some("1/8 mm + w * 1/2 - 3 / 4 mm"));
+    assert_eq!(rewritten("(w + 2 1/8) * 2").as_deref(), Some("(w + 2 1/8 mm) * 2"));
     assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
 
     let mut s = Session::default();
@@ -2995,6 +3000,16 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
         run(&mut s, "document.units", json!({"units": unit}));
         assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
     }
+
+    // From an inch design, where `w + 1/8` is 0.44 in: it was 8.125 mm after the change.
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 1/8", "width": 1, "height": 1}));
+    let before = volume(&mut s);
+    assert!(rel(before, 11.175 * 25.4 * 25.4) < 1e-9, "{before}");
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "{}", volume(&mut s));
 }
 
 /// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
