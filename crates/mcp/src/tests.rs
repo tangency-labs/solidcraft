@@ -3490,7 +3490,7 @@ fn list_commands_projects_ribbon_placements() {
     let sketch = entries.iter().find(|entry| entry["id"] == "sketch.create").unwrap();
     assert!(
         sketch["ribbon"].as_array().unwrap().contains(&json!({
-            "tab": "Model", "group": "Sketch", "label": "New Sketch", "in_menu": false
+            "tab": "Model", "group": "Sketch", "label": "2D Sketch", "in_menu": false
         })),
         "{sketch}"
     );

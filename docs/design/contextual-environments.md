@@ -9,7 +9,7 @@ adds its own tools to the header, and that you leave with Finish or Cancel.
 | | Sketch | Assemble | Forms (before this work) |
 |---|---|---|---|
 | Entry | `sketch.create`, `sketch.create3d`, `sketch.edit`; a double-click on a sketch feature (`edit_feature_at` → `edit_sketch`) | `assemble.begin` (ASSEMBLE › ASSEMBLE MODE); New Assembly | `form.prototype.create` (MODEL › CREATE, SURFACE › FORMS), `form.pipe`, `form.surface` (SURFACE › FORMS); a double-click on a Form feature (`form.edit`) |
-| Header | Contextual tab SKETCH (accent Sketch), selected on entry; the tab it was started from comes back on exit (#3250) | Contextual tab ASSEMBLE MODE, same rules | No ribbon at all: `cad_ui` hands the whole window below the app bar to `forms_prototype::show` |
+| Header | Contextual tab SKETCH (accent Sketch), or 3D SKETCH for a 3D sketch, selected on entry; the tab it was started from comes back on exit (#3250) | Contextual tab ASSEMBLE MODE, same rules | No ribbon at all: `cad_ui` hands the whole window below the app bar to `forms_prototype::show` |
 | Finish / Cancel | FINISH SKETCH group pinned at the tab's right, captioned Exit (`toolbar::exit_panel`) | FINISH ASSEMBLE group, same | Finish and Cancel buttons at the top of the Form panel |
 | Tools | SKETCH sections in `workspace::SECTIONS` | ASSEMBLE MODE sections | The Form panel's own rows (primitive, pick filter, transform, tools) |
 | Undo | Steps are separate while open; Finish folds them into one (`finish_model_edit`, `fold`) | Same, through the mode table's `Entry` and `mode::fold` | The Form keeps its own undo (`form.prototype.undo`); Finish adds one design step |

@@ -652,7 +652,15 @@ or `center` fields.
 
 ### Drawing in 3D
 
-Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
+**3D Sketch**, beside **2D Sketch** on the Model and Surface tabs, starts a sketch that needs no
+plane. It opens the **3D Sketch** tab, which holds the 3D tools and the constraints that work on 3D
+curves. Tools that draw only on a plane, such as Rectangle and Circle, are not on that tab and do not
+start in such a sketch.
+
+In a sketch on a plane you picked, turn on **3D Sketch** in the Sketch Palette to draw lines, arcs,
+splines and points off the plane. The 3D Sketch tab then opens beside the Sketch tab, and the flat
+tools still work on the plane. Turn it off to go back to the Sketch tab alone.
+
 An [equation curve](equation-curves.md) takes a third rule, **z(t)**, there too.
 
 A 3D sketch has two kinds of spline. **3D Spline** passes through every point you click.
@@ -663,9 +671,8 @@ point: the curve stays smooth along its whole length. The Control Point Spline t
 tab draws the same curve when a click leaves the sketch plane. Pipe, Sweep and Loft follow either
 kind of spline as a path or a rail.
 
-**3D Sketch**, in the menu of the Model tab's Sketch panel, starts such a sketch in one step: it
-asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. In that
-sketch **Line**, on the Sketch tab, in a menu or on its key, starts 3D Line again. The sketch
+The **3D Sketch** button asks for no plane, starts 3D Line, and leaves the view as it is. In that
+sketch **Line**, in a menu or on its key, starts 3D Line again. The sketch
 rests on the XY origin plane of the active component. With a 3D tool, a click in empty space lands
 on the XY, YZ or ZX plane that faces the view, through the last point placed: turn the view to a
 side to draw on that side. The label beside the cursor names the plane. (A sketch on a plane you
@@ -692,7 +699,7 @@ it, a third curve joined there) holds a 3D point that stays at the corner on bot
 takes no other 3D curve, and Chamfer takes none. Scripts call `sketch.fillet` with the two lines
 as `a` and `b`.
 
-**3D Blend Curve**, in the same menu, joins an end of one 3D curve to an end of another with a
+**3D Blend Curve**, in the menu of the 3D Sketch tab's Create panel, joins an end of one 3D curve to an end of another with a
 smooth curve that is tangent to both. Click near an end of the first curve, then near an end of
 the second; the curve the second click would make shows before you click. The ends can belong
 to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the

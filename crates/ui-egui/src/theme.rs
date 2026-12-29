@@ -118,6 +118,9 @@ impl TabThemeState {
                 self.resolutions += 1;
             }
             let window = if let Some(prepared) = &self.prepared {
+                // A theme that colours SKETCH and says nothing of 3D SKETCH colours both the same.
+                let own = tab != crate::workspace::SKETCH_3D_TAB || prepared.file.tabs.contains_key(tab);
+                let tab = if own { tab } else { "SKETCH" };
                 environment.window(crate::theme_files::resolve_for_tab(&prepared.file, &prepared.values, Some(tab)))
             } else {
                 Tokens::themed(environment.dark, environment.vision)

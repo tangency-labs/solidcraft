@@ -1,0 +1,42 @@
+{
+  "en": {
+    "2D Sketch": "2D Sketch",
+    "Include 3D": "Include 3D",
+    "sketch.needs_plane_in_3d": "{tool} draws on a sketch plane, and this 3D sketch has none. To use it, start a 2D sketch."
+  },
+  "ar": {
+    "2D Sketch": "رسم ثنائي الأبعاد",
+    "Include 3D": "تضمين 3D",
+    "sketch.needs_plane_in_3d": "ترسم أداة {tool} على مستوى رسم، وهذا الرسم ثلاثي الأبعاد ليس له مستوى. لاستخدامها، ابدأ رسمًا ثنائي الأبعاد."
+  },
+  "de": {
+    "2D Sketch": "2D-Skizze",
+    "Include 3D": "3D einbeziehen",
+    "sketch.needs_plane_in_3d": "{tool} zeichnet auf einer Skizzenebene, und diese 3D-Skizze hat keine. Starten Sie dafür eine 2D-Skizze."
+  },
+  "he": {
+    "2D Sketch": "סקיצה דו־ממדית",
+    "Include 3D": "הכללת 3D",
+    "sketch.needs_plane_in_3d": "{tool} משרטט על מישור סקיצה, ולסקיצה התלת־ממדית הזו אין מישור. כדי להשתמש בו, יש להתחיל סקיצה דו־ממדית."
+  },
+  "ja": {
+    "2D Sketch": "2D スケッチ",
+    "Include 3D": "3D を含める",
+    "sketch.needs_plane_in_3d": "{tool} はスケッチ平面上に作図しますが、この 3D スケッチには平面がありません。使うには 2D スケッチを開始してください。"
+  },
+  "ko": {
+    "2D Sketch": "2D 스케치",
+    "Include 3D": "3D 포함",
+    "sketch.needs_plane_in_3d": "{tool}은(는) 스케치 평면에 그리지만 이 3D 스케치에는 평면이 없습니다. 사용하려면 2D 스케치를 시작하세요."
+  },
+  "vi": {
+    "2D Sketch": "2D Phác thảo",
+    "Include 3D": "Bao gồm 3D",
+    "sketch.needs_plane_in_3d": "{tool} vẽ trên một mặt phẳng phác thảo, còn phác thảo 3D này không có mặt phẳng nào. Để dùng, hãy bắt đầu một phác thảo 2D."
+  },
+  "zh": {
+    "2D Sketch": "2D 草图",
+    "Include 3D": "包含 3D",
+    "sketch.needs_plane_in_3d": "“{tool}”在草图平面上绘制，而此 3D 草图没有草图平面。要使用它，请新建 2D 草图。"
+  }
+}

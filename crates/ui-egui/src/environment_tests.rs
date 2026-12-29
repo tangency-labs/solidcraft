@@ -27,6 +27,66 @@ fn every_environment_has_its_row_tab_and_finish_group() {
     assert!(of_context("sheet:Body1").is_none() && of_context("sheet_sketch:1:2").is_none() && of_context("frame:Body1").is_none());
 }
 
+/// 3D Sketch opens the 3D SKETCH tab with 3D Line running, and Finish goes back to the tab it was
+/// started from (#44209). The sketch has no plane that was picked: SKETCH is closed, also when it
+/// is set to show always, and a tool that draws only on a plane does not start and says why.
+#[test]
+fn a_3d_sketch_opens_its_own_tab_without_the_flat_tools() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.sketch_tab_always = true;
+    for start in ["MODEL", "SURFACE"] {
+        h.app.ui.tab = start.into();
+        h.frames(2);
+        h.app.start("sketch.create3d");
+        h.frames(3);
+        assert_eq!(open(&h.app).map(|env| env.tab()), Some(crate::workspace::SKETCH_3D_TAB), "{start}");
+        assert_eq!(h.app.ui.tab, crate::workspace::SKETCH_3D_TAB, "{start}");
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.line3d"), "{start}");
+        assert!(!crate::workspace::visible_tabs(&h.app).contains(&"SKETCH"), "{start}");
+        for flat in ["sketch.circle.center", "sketch.rectangle.two_point", "sketch.ellipse", "sketch.slot.center_point", "sketch.circle.two_tangent"]
+        {
+            h.app.tool = None;
+            h.app.status = None;
+            h.app.start(flat);
+            h.frames(1);
+            assert!(h.app.tool.is_none(), "{flat} needs a sketch plane");
+            let label = solidcraft_engine_app::find_command(flat).unwrap().label;
+            let why = tr!(h.app, "sketch.needs_plane_in_3d", tool = h.app.tr_command(flat, label)).to_string();
+            assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(why.as_str()), "{flat}");
+            assert_eq!(h.app.ui.tab, crate::workspace::SKETCH_3D_TAB, "{flat}");
+        }
+        h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+        h.app.start("sketch.finish");
+        h.frames(2);
+        assert_eq!(h.app.ui.tab, start);
+        assert!(!crate::workspace::visible_tabs(&h.app).contains(&crate::workspace::SKETCH_3D_TAB), "{start}");
+    }
+}
+
+/// On a plane that was picked, the palette's 3D Sketch opens the 3D SKETCH tab beside SKETCH, whose
+/// flat tools still work, and turning it off goes back to SKETCH (#44209).
+#[test]
+fn turning_3d_on_and_off_moves_between_the_two_sketch_tabs() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.ui.tab, "SKETCH");
+    assert!(!crate::workspace::visible_tabs(&h.app).contains(&crate::workspace::SKETCH_3D_TAB));
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.ui.tab, crate::workspace::SKETCH_3D_TAB);
+    assert!(crate::workspace::visible_tabs(&h.app).contains(&"SKETCH"));
+    h.app.start("sketch.circle.center");
+    h.frames(1);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("sketch.circle.center"));
+    h.app.run("sketch.options", json!({"sketch_3d": false})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.ui.tab, "SKETCH");
+    assert!(!crate::workspace::visible_tabs(&h.app).contains(&crate::workspace::SKETCH_3D_TAB));
+}
+
 /// Assemble mode opens its tab, styled as a contextual tab, and Finish and Cancel go back to the
 /// tab it was started from.
 #[test]

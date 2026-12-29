@@ -15,10 +15,14 @@ pub fn render_tab(tab: &str) -> bool {
     RENDER_TABS.contains(&tab)
 }
 
-/// A tab's registry name in normal word casing: "SHEET METAL" → "Sheet Metal".
+/// A tab's registry name in normal word casing: "SHEET METAL" → "Sheet Metal". A word that starts
+/// with a digit stays as it is: "3D SKETCH" → "3D Sketch".
 pub fn word_cased(name: &str) -> String {
     name.split_whitespace()
         .map(|word| {
+            if word.starts_with(|c: char| c.is_ascii_digit()) {
+                return word.to_owned();
+            }
             let lower = word.to_lowercase();
             let mut chars = lower.chars();
             chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
@@ -40,6 +44,14 @@ pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT",
 /// ([`crate::environment::Assemble`]).
 pub const ASSEMBLE_MODE_TAB: &str = solidcraft_engine::ribbon::ASSEMBLE_MODE_TAB;
 
+/// The contextual tab a 3D sketch opens ([`crate::environment::Sketch3d`]).
+pub const SKETCH_3D_TAB: &str = solidcraft_engine::ribbon::SKETCH_3D_TAB;
+
+/// Whether `tab` is a tab a sketch opens: SKETCH, or the 3D sketch's own.
+pub(crate) fn sketch_tab(tab: &str) -> bool {
+    matches!(tab, "SKETCH" | SKETCH_3D_TAB)
+}
+
 pub const DRAWING_TABS: &[&str] = &["DRAWING LAYOUT", "DRAWING ANNOTATE", "DRAWING PARTS", "DRAWING REVIEW"];
 
 pub fn drawing_tab(tab: &str) -> bool {
@@ -53,6 +65,8 @@ pub fn tab_label(tab: &str) -> &str {
         "DRAWING ANNOTATE" => "Annotate",
         "DRAWING PARTS" => "Parts & Tables",
         "DRAWING REVIEW" => "Review",
+        // The catalogs have it in this casing.
+        SKETCH_3D_TAB => "3D Sketch",
         _ => tab.strip_prefix("RENDER ").unwrap_or(tab),
     }
 }
@@ -91,8 +105,8 @@ pub fn current_workspace(app: &crate::SolveApp) -> &str {
 }
 
 /// Where the user is now, most specific first, for a device that shows a screen for each place
-/// (a device app on the navigation bridge): `SKETCH` while a sketch is being edited, then the
-/// ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a contextual
+/// (a device app on the navigation bridge): `3D SKETCH` while a 3D sketch is being edited, then
+/// `SKETCH` while any sketch is, then the ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a contextual
 /// tab such as SKETCH goes back to, then the workspace ([`current_workspace`]). Each name once,
 /// as the app keeps it: ribbon tabs by their registry names ("SHEET METAL"). A sketch suspended
 /// because another view has the focus (the workspace follows the view) is not where the user is:
@@ -100,7 +114,9 @@ pub fn current_workspace(app: &crate::SolveApp) -> &str {
 pub fn where_now(app: &crate::SolveApp) -> Vec<&str> {
     let sketching = (app.session.active_sketch.is_some() || app.session.sheet_sketching()) && focused_sketch(app).is_some();
     let tab = crate::plugin_workspaces::ribbon_tab(app).unwrap_or(&app.ui.tab);
-    let places = [sketching.then_some("SKETCH"), Some(tab), app.ui.mode_return_tab.as_deref(), Some(current_workspace(app))];
+    let in_3d = sketching && crate::sketch3d::active(app);
+    let places =
+        [in_3d.then_some(SKETCH_3D_TAB), sketching.then_some("SKETCH"), Some(tab), app.ui.mode_return_tab.as_deref(), Some(current_workspace(app))];
     let mut names: Vec<&str> = Vec::new();
     for name in places.into_iter().flatten() {
         if !name.is_empty() && !names.contains(&name) {
@@ -412,6 +428,7 @@ fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), Str
 pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("MODEL", AccentRamp::Main, None),
     tab_style("SKETCH", AccentRamp::Sketch, Some("sketch")),
+    tab_style(SKETCH_3D_TAB, AccentRamp::Sketch, Some("sketch")),
     tab_style("SURFACE", AccentRamp::Surface, Some("surface")),
     tab_style("MESH", AccentRamp::Mesh, Some("mesh")),
     tab_style("FORM", AccentRamp::Form, Some("form")),
@@ -503,6 +520,16 @@ pub const CONSTRAINT_GALLERY: &[&str] = &[
     "sketch.constraint.perpendicular",
 ];
 
+/// The same gallery on the 3D SKETCH tab: the constraints 3D curves take.
+pub const CONSTRAINT_GALLERY_3D: &[&str] = &[
+    "sketch.constraint.coincident",
+    "sketch.constraint.parallel",
+    "sketch.constraint.perpendicular",
+    "sketch.constraint.tangent",
+    "sketch.constraint.equal",
+    "sketch.constraint.collinear",
+];
+
 /// Whether a Constrain-panel command is drawn as a small grid cell: the default gallery and any
 /// other constraint the user pins, since every constraint has a small `c_` icon in the same style.
 pub fn constraint_cell(id: &str) -> bool {
@@ -577,6 +604,21 @@ pub const GRIDS: &[Grid] = &[
         ],
     },
     Grid {
+        tab: SKETCH_3D_TAB,
+        panel: "CONSTRAIN",
+        ids: &[
+            "sketch.constraint.coincident",
+            "sketch.constraint.parallel",
+            "sketch.constraint.perpendicular",
+            "sketch.constraint.tangent",
+            "sketch.constraint.equal",
+            "sketch.constraint.collinear",
+            "sketch.constraint.midpoint",
+            "sketch.constraint.symmetry",
+            "sketch.constraint.fix",
+        ],
+    },
+    Grid {
         tab: "SKETCH",
         panel: "REFERENCE",
         ids: &[
@@ -600,7 +642,11 @@ pub fn grid(tab: &str, panel: &str, small_icons: bool) -> &'static [&'static str
     if small_icons {
         return GRIDS.iter().find(|g| g.tab == tab && g.panel == panel).map_or(&[], |g| g.ids);
     }
-    if (tab, panel) == ("SKETCH", "CONSTRAIN") { CONSTRAINT_GALLERY } else { &[] }
+    match (tab, panel) {
+        ("SKETCH", "CONSTRAIN") => CONSTRAINT_GALLERY,
+        (SKETCH_3D_TAB, "CONSTRAIN") => CONSTRAINT_GALLERY_3D,
+        _ => &[],
+    }
 }
 
 /// Where a command sits in its panel's default grid.
@@ -1000,10 +1046,13 @@ pub fn select_command_tab(app: &mut crate::SolveApp, id: &str) {
 pub fn command_tab(app: &crate::SolveApp, id: &str) -> Option<&'static str> {
     let c = solidcraft_engine::find_command(id)?;
     // Keep the tab a toolbar click came from when it already lists this shared command.
-    if crate::toolbar_custom::panel_lists_for(app, &app.ui.tab).iter().any(|(_, cmds, _)| cmds.iter().any(|c| c.id == id)) {
+    let lists = |tab: &str| crate::toolbar_custom::panel_lists_for(app, tab).iter().any(|(_, cmds, _)| cmds.iter().any(|c| c.id == id));
+    if lists(&app.ui.tab) {
         return None;
     }
     let (tab, _) = destination(c)?;
+    // A tool both sketch tabs have opens the 3D one in a 3D sketch.
+    let tab = if tab == "SKETCH" && visible_tabs(app).contains(&SKETCH_3D_TAB) && lists(SKETCH_3D_TAB) { SKETCH_3D_TAB } else { tab };
     // The Render workspace owns its entry/exit lifecycle.
     let render_closed = render_tab(tab) && !crate::render_workspace::active(app);
     (!render_closed && visible_tabs(app).contains(&tab)).then_some(tab)
@@ -1878,9 +1927,10 @@ mod tests {
         type Slots = fn(&Tokens) -> [egui::Color32; 3];
         let main: Slots = |t| [t.accent, t.selected_ink, t.accent_soft];
         let render: Slots = |t| [t.render_fill, t.render_ink, t.render_soft];
-        let tabs: [(&str, Slots, Option<&str>); 18] = [
+        let tabs: [(&str, Slots, Option<&str>); 19] = [
             ("MODEL", main, None),
             ("SKETCH", |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
+            (SKETCH_3D_TAB, |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
             ("SURFACE", |t| [t.surface_fill, t.surface_ink, t.surface_soft], Some("surface")),
             ("MESH", |t| [t.mesh_fill, t.mesh_ink, t.mesh_soft], Some("mesh")),
             ("FORM", |t| [t.form_fill, t.form_tab_ink, t.form_soft], Some("form")),
@@ -2177,7 +2227,7 @@ mod tests {
             let (commands, count) = layout(section.tab, section.panel, &specs).unwrap();
             for command in commands.iter().take(count) {
                 // Gallery cells are icon-only; they retain full names in their tooltips.
-                if section.tab == "SKETCH" && section.panel == "CONSTRAIN" && CONSTRAINT_GALLERY.contains(&command.id) {
+                if grid(section.tab, section.panel, false).contains(&command.id) {
                     continue;
                 }
                 if command.label.chars().count() > 12 || command.label.split_whitespace().any(|word| word.chars().count() > 9) {
@@ -2190,7 +2240,7 @@ mod tests {
             assert!(label.chars().count() <= 13, "{id}: {label}");
             assert!(english.values().any(|value| value == label), "untranslated ribbon label {label}");
         }
-        assert_eq!(ribbon_button_label(solidcraft_engine_app::find_command("sketch.create").unwrap()), "New Sketch");
+        assert_eq!(ribbon_button_label(solidcraft_engine_app::find_command("sketch.create").unwrap()), "2D Sketch");
         assert_eq!(solidcraft_engine_app::find_command("sketch.create").unwrap().label, "Create Sketch");
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
         assert_eq!(ribbon_family_label(construction), "X-Lines");
@@ -2228,6 +2278,7 @@ mod tests {
         }
         // The small-icon grid keeps the gallery's commands first, in its order.
         assert!(grid("SKETCH", "CONSTRAIN", true).starts_with(CONSTRAINT_GALLERY));
+        assert!(grid(SKETCH_3D_TAB, "CONSTRAIN", true).starts_with(CONSTRAINT_GALLERY_3D));
     }
 
     #[test]
@@ -2240,7 +2291,7 @@ mod tests {
         }
         for (s, (cmds, n)) in lists {
             assert!(
-                n <= 4 || (s.tab == "SKETCH" && ((s.panel == "CONSTRAIN" && n == 7) || (s.panel == "CREATE" && n == 5))),
+                n <= 4 || (sketch_tab(s.tab) && s.panel == "CONSTRAIN" && n == 7) || (s.tab == "SKETCH" && s.panel == "CREATE" && n == 5),
                 "{}/{} promotes {n} commands",
                 s.tab,
                 s.panel
@@ -2257,7 +2308,7 @@ mod tests {
     fn model_defaults_and_shared_commands_follow_the_map() {
         let specs = solidcraft_engine_app::command_specs();
         for (panel, expected) in [
-            ("SKETCH", vec!["sketch.create"]),
+            ("SKETCH", vec!["sketch.create", "sketch.create3d"]),
             ("CREATE", vec!["solid.extrude", "solid.revolve", "solid.hole"]),
             ("MODIFY", vec!["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull"]),
             ("ARRANGE", vec!["solid.move", "solid.mirror", "solid.pattern.rectangular"]),

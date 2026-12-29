@@ -691,10 +691,10 @@ fn point3d_tool_places_points_and_stays() {
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.point3d"), "the tool stays for the next point");
 }
 
-/// 3D Sketch (#19426), in the menu of the Model tab's Sketch panel, asks for no plane. A 3D sketch
+/// 3D Sketch (#19426), a button of the Model tab's Sketch panel (#44209), asks for no plane. A 3D sketch
 /// opens with 3D Line running in it, as one undo step, and the view stays where it was.
 #[test]
-fn create3d_in_the_sketch_panel_menu_opens_a_3d_sketch_with_3d_line_and_no_plane_to_pick() {
+fn create3d_in_the_sketch_panel_opens_a_3d_sketch_with_3d_line_and_no_plane_to_pick() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"corner":[10,0,5],"length":10,"width":10,"height":5,"body_name":"Create3d"})).unwrap();
     h.app.session.visibility.origin_hidden = Some(true);
@@ -703,13 +703,13 @@ fn create3d_in_the_sketch_panel_menu_opens_a_3d_sketch_with_3d_line_and_no_plane
     h.frames(3);
     let before = h.app.settled_cam();
     let undo = h.app.session.undo.len();
-    // New Sketch stays the panel's only button: 3D Sketch is in the panel's menu.
+    // The panel starts a 2D or a 3D sketch; the 3D tools are on the tab the sketch opens.
     assert!(crate::scenario::handle_at("button:sketch.create").is_some());
-    assert!(crate::scenario::handle_at("button:sketch.create3d").is_none(), "the default buttons are unchanged");
-    h.step(&json!({"click": {"handle": "panel:MODEL:SKETCH"}})).unwrap();
-    h.frames(4);
-    h.step(&json!({"click": {"handle": "dropdown:sketch.create3d"}})).unwrap();
+    assert!(crate::scenario::handle_at("button:sketch.line3d").is_none());
+    h.step(&json!({"click": {"handle": "button:sketch.create3d"}})).unwrap();
     h.frames(3);
+    assert_eq!(h.app.ui.tab, crate::workspace::SKETCH_3D_TAB);
+    assert!(crate::scenario::handle_at("button:sketch.line3d").is_some());
     assert!(h.app.dialog.is_none(), "3D Sketch asks for no plane");
     let sketch = h.app.session.active_sketch.expect("3D Sketch opens a sketch");
     assert!(crate::sketch3d::active(&h.app), "with 3D Sketch already on");
@@ -2161,7 +2161,7 @@ fn tab_overrides_the_plane_facing_the_view_until_the_tool_starts_again() {
     assert_eq!(plane_name(&h), Some("XY"));
 }
 
-/// #37399: Line, started again from the Sketch tab or with its key in a sketch started by 3D
+/// #37399: Line, started again from the 3D Sketch tab or with its key in a sketch started by 3D
 /// Sketch, is the 3D Line tool the sketch opened with: it names its plane, and Tab steps it.
 #[test]
 fn line_restarted_in_a_3d_sketch_is_3d_line_with_its_plane_and_tab() {
@@ -2173,12 +2173,11 @@ fn line_restarted_in_a_3d_sketch_is_3d_line_with_its_plane_and_tab() {
     h.settle();
     let running = |h: &crate::scenario::Harness| h.app.tool.as_ref().map(|t| t.cmd);
     let named = |h: &crate::scenario::Harness, plane: &str| Some(tr!(h.app, "sketch.hint.line3d_plane", plane = plane).to_string());
-    for restart in [json!({"click": {"handle": "button:sketch.line"}}), json!({"key": "L"})] {
+    for restart in [json!({"click": {"handle": "button:sketch.line3d"}}), json!({"key": "L"})] {
         h.step(&json!({"key": "Escape"})).unwrap();
         assert_eq!(running(&h), None, "Escape leaves the tool");
-        h.app.ui.tab = "SKETCH".into();
         h.frames(4);
-        let shown = crate::scenario::handle_at("button:sketch.line").is_some();
+        let shown = crate::scenario::handle_at("button:sketch.line3d").is_some();
         assert!(shown, "tab {}, context {:?}, tabs {:?}", h.app.ui.tab, h.app.ui.ribbon_context, crate::workspace::visible_tabs(&h.app));
         h.step(&restart).unwrap();
         h.frames(2);

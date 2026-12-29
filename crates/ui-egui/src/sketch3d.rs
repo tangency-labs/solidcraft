@@ -139,10 +139,24 @@ pub(crate) fn tool_command<'a>(app: &SolveApp, id: &'a str) -> &'a str {
     if id != "sketch.line" {
         return id;
     }
-    let Some(sketch) = app.session.active_sketch else { return id };
+    if planeless(app) { LINE3D } else { id }
+}
+
+/// Is the sketch being edited one started by 3D Sketch, so on a plane nobody picked?
+pub(crate) fn planeless(app: &SolveApp) -> bool {
+    let Some(sketch) = app.session.active_sketch else { return false };
     let st = crate::open_meshing::session_world(&app.session);
-    let no_plane = st.sketch(sketch).is_some_and(|ss| ss.sketch.view.three_d && ss.sketch.view.no_plane_chosen);
-    if no_plane { LINE3D } else { id }
+    st.sketch(sketch).is_some_and(|ss| ss.sketch.view.three_d && ss.sketch.view.no_plane_chosen)
+}
+
+/// Whether `tool` draws only on a sketch plane (Rectangle, Circle, Slot, ...) and the sketch being
+/// edited has none that was picked: the tool then does not start (#44209). The planar tools whose
+/// points may leave the plane do.
+pub(crate) fn needs_a_plane(app: &SolveApp, tool: &Tool) -> bool {
+    let draws = matches!(tool.kind, crate::tools::Kind::Draw(_))
+        || crate::sketch_tools::is_drawing_tool(tool.cmd)
+        || matches!(tool.cmd, "sketch.circle.two_tangent" | "sketch.circle.three_tangent");
+    draws && !takes(tool.cmd) && !lifts(tool.cmd) && tool.cmd != BLEND && planeless(app)
 }
 
 /// The drawing plane of `cmd`'s tool in a sketch whose plane has the unit normal `normal`: Tab's

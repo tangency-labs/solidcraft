@@ -10,13 +10,13 @@ SKETCH appears during sketch editing; with Preferences › Interface › **Keep 
 
 | Tab | Section | Command ids, in menu order |
 |---|---|---|
-| MODEL | SKETCH | **`sketch.create`**, `sketch.create3d`, `sketch.edit`, `sketch.line3d`, `sketch.arc3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.blend_curve3d`, `sketch.point3d` |
+| MODEL | SKETCH | **`sketch.create`**, **`sketch.create3d`** |
 | MODEL | CREATE | **`solid.extrude`**, **`solid.revolve`**, **`solid.hole`**, `solid.sweep`, `solid.loft`, `solid.box`, `solid.cylinder`, `solid.sphere`, `solid.torus`, `solid.cone`, `solid.pipe`, `solid.bounding_solid`, `solid.thread`, `solid.boundary_fill`, `solid.coil`, `solid.rib`, `solid.web`, `solid.emboss`, `plastic.boss`, `plastic.lip`, `plastic.snap_fit`, `plastic.rest` |
 | MODEL | MODIFY | **`solid.fillet`**, **`solid.chamfer`**, `solid.vertex_chamfer`, **`solid.shell`**, **`solid.press_pull`**, `sheet.convert`, `solid.combine`, `solid.scale`, `solid.offset_face`, `solid.draft`, `solid.split_face`, `solid.split_body`, `solid.replace_face`, `solid.remove`, `timeline.delete`, `face.delete` |
 | MODEL | ARRANGE | **`solid.move`**, **`solid.mirror`**, **`solid.pattern.rectangular`**, `solid.align`, `solid.pattern.circular`, `solid.pattern.path` |
 | MODEL | CONFIGURE | **`parameters.change`**, **`config.table`**, `config.configure` |
 | MODEL | CONSTRUCT | **`construct.plane.offset`**, `construct.plane.at_angle`, `construct.axis.through_cylinder`, `construct.axis.normal_to_face`, `construct.axis.two_planes`, `construct.axis.two_points`, `construct.axis.edge`, `construct.point.vertex`, `construct.point.two_edges`, `construct.point.three_planes`, `construct.point.center`, `construct.point.edge_plane`, `construct.point.along_path`, `construct.plane.midplane`, `construct.plane.two_edges`, `construct.plane.three_points`, `construct.plane.tangent`, `construct.plane.along_path`, `construct.plane.perpendicular` |
-| SURFACE | SKETCH | **`sketch.create`** |
+| SURFACE | SKETCH | **`sketch.create`**, **`sketch.create3d`** |
 | SURFACE | CREATE | **`surface.extrude`**, **`surface.revolve`**, **`surface.sweep`**, **`surface.loft`**, `surface.boundary`, `surface.patch`, `surface.offset`, `surface.midsurface`, `surface.ruled`, `surface.blend`, `surface.offset_curve`, `surface.tspline` |
 | SURFACE | EDIT | **`surface.trim`**, **`surface.untrim`**, **`surface.extend`**, **`surface.stitch`**, `surface.unstitch`, `surface.reverse_normal`, `surface.fair`, `surface.fillet`, `surface.chamfer`, `surface.match` |
 | SURFACE | CONVERT | **`surface.thicken`**, **`mesh.convert`** |
@@ -48,6 +48,13 @@ SKETCH appears during sketch editing; with Preferences › Interface › **Keep 
 | SKETCH | CONSTRAIN | **`sketch.dimension`**, **`sketch.constraint.horizontal_vertical`**, **`sketch.constraint.coincident`**, **`sketch.constraint.tangent`**, **`sketch.constraint.equal`**, **`sketch.constraint.parallel`**, **`sketch.constraint.perpendicular`**, `sketch.constraint.horizontal`, `sketch.constraint.vertical`, `sketch.construction`, `sketch.constrainer`, `sketch.constraint.fix`, `sketch.constraint.midpoint`, `sketch.constraint.concentric`, `sketch.constraint.collinear`, `sketch.constraint.symmetry`, `sketch.constraint.curvature`, `sketch.constraint.polygon`, `sketch.auto_constrain`, `sketch.auto_constrain_from_datum` |
 | SKETCH | REFERENCE | **`sketch.project`**, `sketch.intersect`, `sketch.include_3d`, `sketch.project_to_surface`, `sketch.intersection_curve`, `sketch.spun_profile`, `sketch.isoparametric_curve`, `sketch.fit_curves_to_section`, `sketch.insert_dxf`, `sketch.insert_svg`, `canvas.insert` |
 | SKETCH | FINISH SKETCH | **`sketch.finish`**, `sketch.finish_auto_constrain` |
+| 3D SKETCH | CREATE | **`sketch.line3d`**, **`sketch.arc3d`**, **`sketch.spline3d`**, **`sketch.point3d`**, `sketch.spline3d.control_point`, `sketch.blend_curve3d`, `sketch.equation_curve` |
+| 3D SKETCH | MODIFY | **`sketch.trim`**, **`sketch.extend`**, **`sketch.fillet`**, `sketch.break`, `sketch.move` |
+| 3D SKETCH | CONSTRAIN | **`sketch.dimension`**, **`sketch.constraint.coincident`**, **`sketch.constraint.parallel`**, **`sketch.constraint.perpendicular`**, **`sketch.constraint.tangent`**, **`sketch.constraint.equal`**, **`sketch.constraint.collinear`**, `sketch.constraint.midpoint`, `sketch.constraint.symmetry`, `sketch.constraint.fix` |
+| 3D SKETCH | REFERENCE | **`sketch.include_3d`**, `sketch.project_to_surface`, `sketch.intersection_curve`, `sketch.isoparametric_curve` |
+| 3D SKETCH | INSPECT | **`sketch.inspect`** |
+| 3D SKETCH | CONFIGURE | **`parameters.change`**, **`config.table`**, `config.configure` |
+| 3D SKETCH | FINISH SKETCH | **`sketch.finish`**, **`sketch.cancel`** |
 | SHEET METAL | SKETCH | **`sketch.create`** |
 | SHEET METAL | CREATE | **`sheet.flange`**, **`sheet.hem`**, **`sheet.fold`**, **`sheet.perforate`**, `sheet.hardware`, `sheet.convert`, `sheet.recognize` |
 | SHEET METAL | MODIFY | **`solid.fillet`**, **`solid.chamfer`** |
@@ -125,7 +132,8 @@ Explicit command-id lists override the default placement mapping. Shared command
 - Save As Mesh (`file.save_mesh`), previously MESH / MODIFY, is in INSERT / FILES. The existing File menu continues to offer it.
 - The selection filter, previously in SELECT on multiple tabs including UTILITIES, is in VIEW / SELECT. This is a populated control group, although it has no command ids.
 - MODEL’s Pattern button uses the existing `solid.pattern.rectangular` command; Circular and Path stay in its menu. No generic pattern command is registered.
-- 3D Sketch (`sketch.create3d`, #19426) starts a 3D sketch with no plane to choose and opens 3D Line in it. MODEL / SKETCH also lists the 3D line, arc, spline, control point spline and point commands, which need a 3D sketch open. Infinite Line (`sketch.infinite`) is in SKETCH / CREATE.
+- MODEL / SKETCH and SURFACE / SKETCH hold only the two commands that start a sketch, 2D Sketch (`sketch.create`) and 3D Sketch (`sketch.create3d`, #19426). 3D Sketch starts a 3D sketch with no plane to choose and opens 3D Line in it. Edit Sketch (`sketch.edit`) is on no panel: double-click the sketch, use its right-click menu, or search. Infinite Line (`sketch.infinite`) is in SKETCH / CREATE.
+- 3D SKETCH (#44209) is the contextual tab of a 3D sketch: the 3D drawing tools, and of the tools SKETCH has, those that take 3D curves. SKETCH stays the home of the shared tools. In a sketch started with 3D Sketch it shows in place of SKETCH, and the tools that draw only on a sketch plane do not start; on a plane that was picked, with 3D Sketch turned on in the Sketch Palette, both tabs show and 3D SKETCH is selected.
 - Extending a surface by a law (a strip leaving the edges at an angle, #22415) is the Law type of the existing Extend window (`surface.extend`, SURFACE / EDIT), not a command of its own; a law extension's History row shows its own icon, `surface_extend_law`.
 - Physical Properties maps to the existing `component.properties` command. Material data checks map to `material.properties.validate`. Calibrate maps to the existing canvas editor (`canvas.edit`).
 - VIEW / VIEWS lists the existing named-view and navigation commands. Display, Show, Agent and Window are omitted: their requested settings have no engine commands. No Fit or Orientation commands were invented.
@@ -144,7 +152,7 @@ Additional old panels used for shared layouts migrate as follows: SELECT on any 
 
 ## Automation handles
 
-The tab handle form stays `tab:<UPPERCASE NAME>`. Added: `tab:MODEL`, `tab:ASSEMBLE`, `tab:INSERT`, `tab:INSPECT`, `tab:MANAGE`, `tab:VIEW`. SURFACE and RENDER retain their names; SKETCH is available in context or with `sketch_tab_always`; SHEET METAL and WELDMENTS show unless hidden, or when the design has their features; the other design tabs show unless hidden. The **+** after the last tab is `ribbon:add_tab`; it opens the toolbar menu. In that menu (`ui.menu` with target `{"type": "toolbar"}`), pick a tab's row by its label, as the tab row shows it (`ui.menuPick {"item": "Sheet Metal"}`). With every tab hidden, the ribbon's hint is `ribbon:tabs_hidden`. The Settings check boxes are `prefs:toolbar_tab:<UPPERCASE NAME>`. Legacy aliases remain: `tab:SOLID` and `tab:PLASTIC` → MODEL; `tab:MESH` → SURFACE; `tab:UTILITIES` → MANAGE. The Home and document-tab handles are unchanged.
+The tab handle form stays `tab:<UPPERCASE NAME>`. Added: `tab:MODEL`, `tab:ASSEMBLE`, `tab:INSERT`, `tab:INSPECT`, `tab:MANAGE`, `tab:VIEW`. SURFACE and RENDER retain their names; SKETCH is available in context or with `sketch_tab_always`; `tab:3D SKETCH` shows while a 3D sketch is edited; SHEET METAL and WELDMENTS show unless hidden, or when the design has their features; the other design tabs show unless hidden. The **+** after the last tab is `ribbon:add_tab`; it opens the toolbar menu. In that menu (`ui.menu` with target `{"type": "toolbar"}`), pick a tab's row by its label, as the tab row shows it (`ui.menuPick {"item": "Sheet Metal"}`). With every tab hidden, the ribbon's hint is `ribbon:tabs_hidden`. The Settings check boxes are `prefs:toolbar_tab:<UPPERCASE NAME>`. Legacy aliases remain: `tab:SOLID` and `tab:PLASTIC` → MODEL; `tab:MESH` → SURFACE; `tab:UTILITIES` → MANAGE. The Home and document-tab handles are unchanged.
 
 Section labels retain `panel:<tab>:<section>` and collapsed sections retain `collapsed:<tab>:<section>`, with destinations from the tables above. In particular, `panel:SOLID:CREATE` becomes `panel:MODEL:CREATE`, selection-filter panels become `panel:VIEW:SELECT`, and `panel:SKETCH:CONSTRAINTS` becomes `panel:SKETCH:CONSTRAIN`. Command button and menu handles keep their command ids.
 

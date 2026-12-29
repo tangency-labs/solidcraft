@@ -551,9 +551,11 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     } else {
         solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&sketch.name)
     };
+    let three_d = sketch.sketch.view.three_d;
     Some(crate::panel_runtime::PanelPresentation {
-        title,
-        icon: "sketch".into(),
+        // A 3D sketch says so beside its name: "Sketch1 · 3D Sketch".
+        title: if three_d { format!("{title} · {}", tr!(app, "ui.3d_sketch")) } else { title },
+        icon: if three_d { "sketch3d" } else { "sketch" }.into(),
         status: Some(constraint_status(sketch.report.shown_dof(), solved, has_geometry(&sketch.sketch))),
         attention: !solved,
         actions: Vec::new(),

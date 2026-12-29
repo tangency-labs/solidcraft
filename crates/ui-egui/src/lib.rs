@@ -3664,7 +3664,7 @@ impl SolveApp {
                 }
             }
         }
-        if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
+        if self.session.active_sketch.is_none() && workspace::sketch_tab(&self.ui.tab) {
             self.tool = None;
         }
         workspace::sync_context(self);
@@ -4782,6 +4782,13 @@ impl SolveApp {
         }
         let id = sketch3d::tool_command(self, id);
         if let Some(mut t) = tools::Tool::for_command(id) {
+            if sketch3d::needs_a_plane(self, &t) {
+                let label = solidcraft_engine_app::find_command(id).map_or("", |c| c.label);
+                let why = tr!(self, "sketch.needs_plane_in_3d", tool = self.tr_command(id, label)).to_string();
+                self.set_status(why, true);
+                self.restore_command_tab();
+                return;
+            }
             if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
                 let name = self.session.doc.unique_name("Brush");
                 if let Err(error) = self.run("sketch.create3d", json!({"name": name})) {
@@ -4795,7 +4802,7 @@ impl SolveApp {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
                 // Started from the Annotate tab, it stays there: its panel has Done.
-                if self.ui.tab == "SKETCH" && self.ui.mode_return_tab.as_deref() == Some("ANNOTATE") {
+                if workspace::sketch_tab(&self.ui.tab) && self.ui.mode_return_tab.as_deref() == Some("ANNOTATE") {
                     self.ui.tab = "ANNOTATE".into();
                 }
             }

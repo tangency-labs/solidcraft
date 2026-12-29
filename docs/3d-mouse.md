@@ -252,14 +252,14 @@ on its keys:
 
 | SolidCraft sends | Meaning |
 |---|---|
-| `{"t":"context","ids":["sketch","sheetmetal","design"]}` | Where the user is, most specific first: `sketch` while a sketch is being edited; then the ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a sketch or Assemble mode goes back to; then the workspace. Show the screen of the first id you have one for. |
+| `{"t":"context","ids":["sketch","sheetmetal","design"]}` | Where the user is, most specific first: `sketch3d` and then `sketch` while a 3D sketch is being edited, `sketch` alone while a 2D sketch is; then the ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a sketch or Assemble mode goes back to; then the workspace. Show the screen of the first id you have one for. |
 | `{"t":"unavailable","commands":["sketch.line"]}` | Of the commands in the last `watch`, the ones that would not start now, as the toolbar greys them (for example the sketch tools while no sketch is open). A command SolidCraft does not know, or one that is planned but not there yet, never starts, so it is listed too. It replaces the list sent before; an empty list means all of them can start. It goes after each `watch` whose answer differs from the last, and whenever the answer changes; never before the first `watch`. |
 
 The place ids are part of the protocol and stay when a tab is renamed or translated:
 
 | Place | Id |
 |---|---|
-| Editing a sketch | `sketch` |
+| Editing a sketch | `sketch`, with `sketch3d` before it in a 3D sketch |
 | Ribbon tabs | `model`, `surface`, `assemble`, `insert`, `inspect`, `annotate`, `manage`, `view`, `sheetmetal`, `weldments` |
 | Tabs a mode opens | `assemblemode` (Assemble mode), `form` (a form) |
 | Drawing tabs | `drawinglayout`, `drawingannotate`, `drawingparts`, `drawingreview` |

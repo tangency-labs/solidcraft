@@ -6,6 +6,8 @@ use crate::CommandSpec;
 pub const FORM_TAB: &str = "FORM";
 /// The tab Assemble opens while an assembly is edited.
 pub const ASSEMBLE_MODE_TAB: &str = "ASSEMBLE MODE";
+/// The tab a 3D sketch opens while it is edited, in place of SKETCH (#44209).
+pub const SKETCH_3D_TAB: &str = "3D SKETCH";
 
 pub struct Section {
     pub tab: &'static str,
@@ -18,6 +20,10 @@ pub struct Section {
 /// redesign (MODEL and SHEET METAL), on SKETCH while editing a sketch, on WELDMENTS, and in
 /// MANAGE, their canonical home.
 const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.configure"];
+
+/// What MODEL and SURFACE offer for sketches: starting a 2D or a 3D one. The drawing tools are on
+/// the tab the sketch opens, SKETCH or [`SKETCH_3D_TAB`].
+const START_SKETCH: &[&str] = &["sketch.create", "sketch.create3d"];
 
 /// Commands that stay for agents, MCP and scripts but are not offered to people: the sketch solves
 /// itself after every edit, so a Solve button (and the search hit for it) only confuses; drawn 3D
@@ -98,22 +104,7 @@ pub const SECTIONS: &[Section] = &[
         ids: &["drawing.revision", "drawing.revise.planned", "drawing.revision.tag.add.planned"],
     },
     Section { tab: "DRAWING REVIEW", panel: "OUTPUT", promoted: 2, ids: &["drawing.export", "drawing.print"] },
-    Section {
-        tab: "MODEL",
-        panel: "SKETCH",
-        promoted: 1,
-        ids: &[
-            "sketch.create",
-            "sketch.create3d",
-            "sketch.edit",
-            "sketch.line3d",
-            "sketch.arc3d",
-            "sketch.spline3d",
-            "sketch.spline3d.control_point",
-            "sketch.blend_curve3d",
-            "sketch.point3d",
-        ],
-    },
+    Section { tab: "MODEL", panel: "SKETCH", promoted: 2, ids: START_SKETCH },
     // Cell Grid cuts a sketch's area into a part, as Hole and Emboss do: it follows Hole in the menu.
     Section {
         tab: "MODEL",
@@ -154,8 +145,8 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "MODEL", panel: "ACTIVE COMPONENT", promoted: 1, ids: &["component.activate.parent"] },
     // Only while a linked design is edited in place, pinned at the right as FINISH SKETCH is.
     Section { tab: "MODEL", panel: "FINISH EDITING", promoted: 1, ids: &["component.finish_edit"] },
-    // Sketches drive surfaces too: New Sketch leads the tab, as on MODEL and SHEET METAL.
-    Section { tab: "SURFACE", panel: "SKETCH", promoted: 1, ids: &["sketch.create"] },
+    // Sketches drive surfaces too: the two sketch buttons lead the tab, as on MODEL.
+    Section { tab: "SURFACE", panel: "SKETCH", promoted: 2, ids: START_SKETCH },
     Section {
         tab: "SURFACE",
         panel: "FORMS",
@@ -443,6 +434,54 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "SKETCH", panel: "INSPECT", promoted: 1, ids: &["sketch.inspect"] },
     Section { tab: "SKETCH", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
     Section { tab: "SKETCH", panel: "FINISH SKETCH", promoted: 2, ids: &["sketch.finish", "sketch.cancel"] },
+    // A 3D sketch: the 3D tools, and of the tools SKETCH has, those that take 3D curves. SKETCH stays
+    // the home of the shared ones (`legacy_render_destination`).
+    Section {
+        tab: SKETCH_3D_TAB,
+        panel: "CREATE",
+        promoted: 4,
+        ids: &[
+            "sketch.line3d",
+            "sketch.arc3d",
+            "sketch.spline3d",
+            "sketch.point3d",
+            "sketch.spline3d.control_point",
+            "sketch.blend_curve3d",
+            "sketch.equation_curve",
+        ],
+    },
+    Section {
+        tab: SKETCH_3D_TAB,
+        panel: "MODIFY",
+        promoted: 3,
+        ids: &["sketch.trim", "sketch.extend", "sketch.fillet", "sketch.break", "sketch.move"],
+    },
+    Section {
+        tab: SKETCH_3D_TAB,
+        panel: "CONSTRAIN",
+        promoted: 7,
+        ids: &[
+            "sketch.dimension",
+            "sketch.constraint.coincident",
+            "sketch.constraint.parallel",
+            "sketch.constraint.perpendicular",
+            "sketch.constraint.tangent",
+            "sketch.constraint.equal",
+            "sketch.constraint.collinear",
+            "sketch.constraint.midpoint",
+            "sketch.constraint.symmetry",
+            "sketch.constraint.fix",
+        ],
+    },
+    Section {
+        tab: SKETCH_3D_TAB,
+        panel: "REFERENCE",
+        promoted: 1,
+        ids: &["sketch.include_3d", "sketch.project_to_surface", "sketch.intersection_curve", "sketch.isoparametric_curve"],
+    },
+    Section { tab: SKETCH_3D_TAB, panel: "INSPECT", promoted: 1, ids: &["sketch.inspect"] },
+    Section { tab: SKETCH_3D_TAB, panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
+    Section { tab: SKETCH_3D_TAB, panel: "FINISH SKETCH", promoted: 2, ids: &["sketch.finish", "sketch.cancel"] },
     // New Sketch leads the tab, as on MODEL: a sheet part starts from a sketch (#3250).
     Section { tab: "SHEET METAL", panel: "SKETCH", promoted: 1, ids: &["sketch.create"] },
     Section {
@@ -652,10 +691,11 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("sketch.constraint.coincident", "Coincident"),
     ("sketch.constraint.horizontal_vertical", "Horiz./Vert."),
     ("sketch.construction_line", "X-Lines"),
-    ("sketch.create", "New Sketch"),
+    ("sketch.create", "2D Sketch"),
     ("sketch.dimension", "Dimension"),
     ("sketch.finish", "Finish Sketch"),
     ("sketch.brush_3d", "3D Brush"),
+    ("sketch.include_3d", "Include 3D"),
     ("sketch.inspect", "Sketch Report"),
     ("sketch.pattern.circular", "Circular"),
     ("sketch.pattern.rectangular", "Rectangular"),
@@ -750,7 +790,12 @@ pub fn legacy_render_destination(c: &CommandSpec) -> Option<(&'static str, &'sta
         "config.table" | "config.configure" => Some(("MANAGE", "CONFIGURATIONS")),
         _ => None,
     };
-    primary.or_else(|| first_section(c.id)).or_else(|| PLACEMENTS.iter().find(|(t, p, ..)| *t == c.tab && *p == c.panel).map(|(_, _, t, p)| (*t, *p)))
+    let placed = || PLACEMENTS.iter().find(|(t, p, ..)| *t == c.tab && *p == c.panel).map(|(_, _, t, p)| (*t, *p));
+    let listed = first_section(c.id);
+    // The 3D SKETCH tab borrows tools from SKETCH: one that SKETCH has by its registry placement
+    // alone keeps that home, and stays on SKETCH.
+    let borrowed = if listed.is_some_and(|(tab, _)| tab == SKETCH_3D_TAB) { placed() } else { None };
+    primary.or(borrowed).or(listed).or_else(placed)
 }
 
 /// Ordered menu commands, with the promoted commands first. Empty sections are omitted by
@@ -819,6 +864,10 @@ pub struct Placement {
 fn word_cased(name: &str) -> String {
     name.split_whitespace()
         .map(|word| {
+            // "2D" and "3D" stay as they are.
+            if word.starts_with(|c: char| c.is_ascii_digit()) {
+                return word.to_owned();
+            }
             let lower = word.to_lowercase();
             let mut chars = lower.chars();
             chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()

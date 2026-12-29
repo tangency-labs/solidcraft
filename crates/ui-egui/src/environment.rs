@@ -110,7 +110,41 @@ pub(crate) trait ContextualEnvironment: Sync {
     fn finish(&self, _app: &mut SolveApp, _ctx: &egui::Context) {}
 }
 
-/// Sketch: a 2D or 3D sketch, on the model or on a drawing sheet.
+/// A 3D sketch: its own tab, with the 3D tools and those of SKETCH that take 3D curves (#44209).
+/// The engine half is the 2D sketch's row; turning 3D Sketch on or off in the palette moves
+/// between the two.
+pub(crate) struct Sketch3d;
+
+impl ContextualEnvironment for Sketch3d {
+    fn mode(&self) -> Mode {
+        Mode::Sketch
+    }
+
+    fn tab(&self) -> &'static str {
+        crate::workspace::SKETCH_3D_TAB
+    }
+
+    fn finish_panel(&self) -> &'static str {
+        "FINISH SKETCH"
+    }
+
+    fn context_key(&self) -> &'static str {
+        "sketch3d"
+    }
+
+    fn context(&self, app: &SolveApp) -> Option<String> {
+        crate::workspace::focused_sketch(app).filter(|_| crate::sketch3d::active(app)).map(|id| format!("{}:{id}", self.context_key()))
+    }
+
+    /// The 3D Brush keeps the Annotate tab, as in [`Sketch`].
+    fn entry_tab(&self, app: &SolveApp) -> &'static str {
+        if crate::workspace::brush_on_annotate(app) { "ANNOTATE" } else { self.tab() }
+    }
+}
+
+/// Sketch: a sketch on a plane, of the model or of a drawing sheet. With 3D Sketch turned on it
+/// stays open beside [`Sketch3d`], whose tab is selected: the flat tools still have the plane that
+/// was picked. A sketch started by 3D Sketch has none, so there it is closed.
 pub(crate) struct Sketch;
 
 impl ContextualEnvironment for Sketch {
@@ -131,7 +165,7 @@ impl ContextualEnvironment for Sketch {
     }
 
     fn context(&self, app: &SolveApp) -> Option<String> {
-        crate::workspace::focused_sketch(app).map(|id| format!("sketch:{id}"))
+        crate::workspace::focused_sketch(app).filter(|_| !crate::sketch3d::planeless(app)).map(|id| format!("sketch:{id}"))
     }
 
     /// The 3D Brush's own ink sketch keeps the Annotate tab it is on (owner 2026-12-07: the brush
@@ -141,7 +175,7 @@ impl ContextualEnvironment for Sketch {
     }
 
     fn tab_kept(&self, app: &SolveApp) -> bool {
-        app.preferences.sketch_tab_always
+        app.preferences.sketch_tab_always && !(crate::workspace::focused_sketch(app).is_some() && crate::sketch3d::planeless(app))
     }
 
     fn edits(&self, kind: &FeatureKind) -> bool {
@@ -285,8 +319,8 @@ impl ContextualEnvironment for Form {
 }
 
 /// Every environment, in the order the open one is looked for: a sketch opened inside Assemble
-/// mode shows SKETCH.
-pub(crate) static ENVIRONMENTS: &[&dyn ContextualEnvironment] = &[&Sketch, &Assemble, &Form];
+/// mode shows SKETCH, and a 3D sketch 3D SKETCH.
+pub(crate) static ENVIRONMENTS: &[&dyn ContextualEnvironment] = &[&Sketch3d, &Sketch, &Assemble, &Form];
 
 /// The environment open in the design and view shown, if any.
 pub(crate) fn open(app: &SolveApp) -> Option<&'static dyn ContextualEnvironment> {
@@ -342,7 +376,7 @@ pub(crate) fn show_card(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     true
 }
 
-/// Whether `tab` is an environment's contextual tab (SKETCH, ASSEMBLE MODE).
+/// Whether `tab` is an environment's contextual tab (SKETCH, 3D SKETCH, ASSEMBLE MODE).
 pub(crate) fn is_tab(tab: &str) -> bool {
     ENVIRONMENTS.iter().any(|env| env.tab() == tab)
 }

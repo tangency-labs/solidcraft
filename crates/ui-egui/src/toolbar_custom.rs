@@ -349,7 +349,7 @@ fn key(tab: &str, panel: &str) -> String {
 /// (`pinned`: the `pinned_constraints_in_grid` preference).
 pub fn small_by_default(tab: &str, panel: &str, id: &str, small_icons: bool, pinned: bool) -> bool {
     crate::workspace::grid_index(tab, panel, id, small_icons).is_some()
-        || ((tab, panel) == ("SKETCH", "CONSTRAIN") && pinned && crate::workspace::constraint_cell(id))
+        || (crate::workspace::sketch_tab(tab) && panel == "CONSTRAIN" && pinned && crate::workspace::constraint_cell(id))
 }
 
 /// The buttons a panel shows: the user's list, or the first `promoted` commands of the panel
@@ -506,7 +506,7 @@ pub fn pin(app: &mut SolveApp, tab: &str, id: &str) -> Result<(), String> {
     }
     let panel = home_panel(app, tab, id).ok_or_else(|| format!("the {tab} tab has no panels"))?;
     // A fresh pin uses the compact constraint grid, even if an earlier drag made it full-size.
-    if tab == "SKETCH" && crate::workspace::constraint_cell(id) {
+    if crate::workspace::sketch_tab(tab) && crate::workspace::constraint_cell(id) {
         app.toolbar_custom.small.remove(&format!("{WORKSPACE}/{tab}/{id}"));
     }
     let mut ids = own(app, tab, panel);
