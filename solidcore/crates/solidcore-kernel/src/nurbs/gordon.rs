@@ -537,6 +537,34 @@ const REFIT_MOST: usize = 64;
 /// The points a span between two crossings is first refitted through.
 const REFIT_FIRST: usize = 8;
 
+/// The slope at point `j` of the monotone cubic through `(xs[i], ys[i])` (`xs` increasing): the
+/// secant at the ends; inside, zero where the secants on the two sides differ in sign, else
+/// Fritsch and Butland's weighted harmonic mean of them (as [`monotone`] cites it).
+pub(crate) fn monotone_slope(xs: &[f64], ys: &[f64], j: usize) -> Result<f64> {
+    let n = xs.len();
+    let at = |j: usize| -> Result<(f64, f64)> {
+        match (xs.get(j), ys.get(j)) {
+            (Some(&x), Some(&y)) => Ok((x, y)),
+            _ => Err(bad("a reparameterisation's point")),
+        }
+    };
+    let secant = |j: usize| -> Result<(f64, f64)> {
+        let ((x0, y0), (x1, y1)) = (at(j)?, at(j + 1)?);
+        Ok((x1 - x0, (y1 - y0) / (x1 - x0)))
+    };
+    if j == 0 {
+        return Ok(secant(0)?.1);
+    }
+    if j + 1 == n {
+        return Ok(secant(j - 1)?.1);
+    }
+    let ((h0, d0), (h1, d1)) = (secant(j - 1)?, secant(j)?);
+    if d0 * d1 <= 0.0 {
+        return Ok(0.0);
+    }
+    Ok(3.0 * (h0 + h1) / ((2.0 * h1 + h0) / d0 + (h1 + 2.0 * h0) / d1))
+}
+
 /// The monotone cubic through `(xs[i], ys[i])` (both increasing) at `t`: Hermite pieces with
 /// the Fritsch-Butland slopes (F. N. Fritsch and J. Butland, "A method for constructing local
 /// monotone piecewise cubic interpolants", SIAM J. Sci. Stat. Comput. 5 (1984)), which keep
@@ -557,29 +585,10 @@ fn monotone(xs: &[f64], ys: &[f64], t: f64) -> Result<f64> {
             _ => Err(bad("a reparameterisation's point")),
         }
     };
-    let secant = |j: usize| -> Result<(f64, f64)> {
-        let ((x0, y0), (x1, y1)) = (at(j)?, at(j + 1)?);
-        Ok((x1 - x0, (y1 - y0) / (x1 - x0)))
-    };
-    // the slope at point j: the secant at the ends; inside, zero where the secants differ in
-    // sign, else Fritsch-Butland's weighted harmonic mean
-    let slope = |j: usize| -> Result<f64> {
-        if j == 0 {
-            return Ok(secant(0)?.1);
-        }
-        if j + 1 == n {
-            return Ok(secant(j - 1)?.1);
-        }
-        let ((h0, d0), (h1, d1)) = (secant(j - 1)?, secant(j)?);
-        if d0 * d1 <= 0.0 {
-            return Ok(0.0);
-        }
-        Ok(3.0 * (h0 + h1) / ((2.0 * h1 + h0) / d0 + (h1 + 2.0 * h0) / d1))
-    };
     let ((x0, y0), (x1, y1)) = (at(i)?, at(i + 1)?);
     let h = x1 - x0;
     let s = (t - x0) / h;
-    let (m0, m1) = (slope(i)?, slope(i + 1)?);
+    let (m0, m1) = (monotone_slope(xs, ys, i)?, monotone_slope(xs, ys, i + 1)?);
     let (s2, s3) = (s * s, s * s * s);
     Ok((2.0 * s3 - 3.0 * s2 + 1.0) * y0
         + (s3 - 2.0 * s2 + s) * h * m0

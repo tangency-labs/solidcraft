@@ -90,7 +90,7 @@ use solidcore::offset::draft::drafted_through;
 use solidcore::offset::flat_ends::rest_of_flat_ends;
 
 /// The largest offset distance or wall the operations take.
-const MAX_DISTANCE: f64 = 1e6;
+pub(crate) const MAX_DISTANCE: f64 = 1e6;
 
 /// What a ring move that failed once built leaves to its call (#27064, review of #28584): `Some`
 /// the error that stops the call, a cancellation or spent fuel; `None` for any other failure,
@@ -595,7 +595,7 @@ fn in_order(order: &Order) -> impl Fn(EntityRef) -> Option<RecordEntity> + '_ {
 
 /// A face's index among the faces of `b`, for a call that takes no [`Order`]; an edge or vertex
 /// is unnamed (without the record, its index is not one the caller knows).
-fn in_list(b: &Brep) -> impl Fn(EntityRef) -> Option<RecordEntity> + '_ {
+pub(crate) fn in_list(b: &Brep) -> impl Fn(EntityRef) -> Option<RecordEntity> + '_ {
     move |e| match e {
         EntityRef::Face(f) => position(b.face_list(), f).map(RecordEntity::Face),
         _ => None,
@@ -805,7 +805,7 @@ fn replace_wall(
 /// ([`finish_closed`]: the topology test alone): the proof's volume sign cannot be taken over
 /// an offset surface with no NURBS form (it errors), so a valid result with one is not refused
 /// for it.
-fn replace_closed(
+pub(crate) fn replace_closed(
     k: &mut Kernel,
     b: &mut Brep,
     made: Brep,
@@ -2559,7 +2559,10 @@ fn in_lists(b: &Brep) -> impl Fn(EntityRef) -> Option<RecordEntity> + '_ {
 /// error itself is no offset refusal, the first one in its chain of causes is the answer
 /// (solidcraft#32051: a face offset past its radius of curvature said "status 1001", not that it
 /// folds and the largest distance that works).
-fn sheet_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
+pub(crate) fn sheet_status(
+    e: SolidError,
+    index: &dyn Fn(EntityRef) -> Option<RecordEntity>,
+) -> Error {
     if typed(&e, index).is_some() {
         return status(e, index);
     }

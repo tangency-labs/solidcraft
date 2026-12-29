@@ -54,6 +54,7 @@ mod spline_seams;
 mod spurs;
 mod step_gaps;
 pub mod tube_pinch;
+pub mod varying;
 mod vertex;
 pub mod written_net;
 

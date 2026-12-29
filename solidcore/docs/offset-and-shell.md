@@ -211,6 +211,45 @@ where it is refused, leaving the face would keep the refused trim, so the face g
 before the body is changed, and nothing is tried and taken back. A face left so is written as
 before this construction, its seam edge smooth and beside the written net's seam.
 
+### 3.3 The offset by a distance that changes
+
+`offset_face_along` (`offset_executive/varying.rs`, solidcraft#40206) moves one face by
+O = S + d(τ(S)) n, where τ is the position along one direction, 0 where the picked faces begin and
+1 where they end (`DistanceAlong`, `offset/construction/distance_along.rs`). The distances are given
+at 2 to 64 positions (`Stations`) and run straight between them, or smoothly as one C1 piecewise
+cubic that stays between neighbouring values. A caller cuts the faces at the planes τ = const where
+the course changes (`DistanceAlong::cuts`), so each piece has one polynomial law of degree at most
+`LAW_DEGREE` (3) in the height along the direction (`Law`).
+
+| base and law | what the code builds | class |
+|---|---|---|
+| one distance | the constant offset's own path (§3, §3.1) | as there |
+| plane, d linear | x + d(x) n is affine in x: each control point moved, a tilted plane | exact |
+| cylinder or cone, d linear along its axis | height z + d n_z and radius r + d n_r are both linear in z: a cone or a cylinder (`exact_offset_along`) | exact |
+| anything else | a B-spline in the base's parametrisation, certified (`certified_offset_along`, `offset/construction/sheets/varying.rs`) | certified |
+
+The bound of §3.1 divides by |d|, which a changing distance can pass through 0. `AlongForms`
+bounds the error D − d n (D = G − S) by its tangential part, §3.1's |τ|, and its normal part
+ν = D · n − d instead, |G − O| ≤ √(|τ|² + ν²). |S_u × S_v| in ν is no polynomial; over a patch it is
+replaced by the middle of the band between a chord and the parallel tangent of the square root, and
+the band's half width is added to the bound. No step divides by d.
+
+**Regularity.** With d a function on S, O_u = S_u + d n_u + d_u n, and O_v alike. The terms in d_u and
+d_v lie along n, so (O_u × O_v) · n = det(I − d W) |S_u × S_v| with the distance at that point: the
+offset turns over exactly where the constant offset by the distance *there* does. The test is
+§4.2's with the local distance, and a fold is refused with its point (`Folds { at }`) and the radius
+of curvature there.
+
+**Across an edge.** Two faces tangent along an edge have one normal and one distance at each of its
+points, so their moved edges coincide and a stitch joins them. Their normals part where the distance
+changes: with s the rate of d across the edge and k the face's normal curvature across it, a side
+leans by atan(s / (1 − d k)), so a flat and a round meet at the difference of the two angles.
+
+**Passing through itself.** A regular offset can still cross itself far from any fold, as the two
+sides of a neck do. `find_face_self_crossing` (`query/self_intersection.rs`) cuts the moved face where
+its normals have turned by 30°, and intersects the pieces that are not side by side and whose boxes
+meet. It is a search, not a proof: a crossing it does not find is not refused.
+
 ## 4. Folds, collapses and the largest wall
 
 ![Left: a parabolic face whose least radius of curvature is 10 at its apex, its offset by 10 towards the centre of curvature with a cusp on the focal curve, and the wall between them. Right: the same face offset by 14, a curve that crosses itself between two cusps.](offset-and-shell/fold.svg)
@@ -1794,6 +1833,7 @@ local operation.
 | part | tests |
 |---|---|
 | S1: certified offset, regularity, collapse | `offset/construction/sheets.rs` tests (`parabola_folds_past_its_apex_radius`, `rational_cylinder_folds_inside_its_radius`, `a_round_offset_by_its_radius_is_proved_to_collapse`) |
+| the distance that changes (§3.3) | `offset/construction/sheets/varying.rs` and `offset/construction/distance_along.rs` tests; `crates/solidcore-ops/src/offset_along.rs` tests (`a_flat_tilts_and_a_cylinder_becomes_a_cone`, `a_neck_narrower_than_twice_the_distance_passes_through_itself`) |
 | S1 in the shell | `tests/issue_2350_shell_offset_construction.rs` (`parabola_thickens_to_its_certified_offset`, `parabola_fold_is_refused_naming_its_apex_radius`, `analytic_shells_keep_their_closed_forms`) |
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr669_exact_conic_rounds.rs` (`the_offset_of_a_conic_round_is_the_round_of_the_moved_radius`, `the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |

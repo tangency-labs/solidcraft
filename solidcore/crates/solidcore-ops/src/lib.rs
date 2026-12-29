@@ -122,6 +122,7 @@ pub mod narrow_sides;
 pub mod net_sheet;
 pub mod network;
 pub mod offset;
+pub mod offset_along;
 pub mod offset_wall;
 pub mod order;
 pub mod ordered_solve;

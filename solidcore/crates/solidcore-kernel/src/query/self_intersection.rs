@@ -422,6 +422,185 @@ fn search_non_adjacent_crossing(
     Ok(None)
 }
 
+/// Stations a direction of a face's domain is read at for [`stretches`].
+const TURN_STATIONS: usize = 65;
+/// Cosine of the turn of the normals (30 degrees) over which a stretch of a face ends. Two
+/// stretches side by side then turn by 60 degrees at most in either direction, too little for
+/// them to come round to each other, so only stretches further apart are intersected.
+const STRETCH_TURN_COS: f64 = 0.866_025_403_784_438_6;
+
+/// A point where `face` passes through itself inside its own trims: two places of its surface,
+/// apart in its parameters, at one point and with their normals apart (solidcraft#40206). `None`
+/// where the search gives no such point: a pair of stretches whose intersection fails gives none,
+/// as in [`find_non_adjacent_crossing`]. The face is cut into stretches over which its normals
+/// turn little ([`stretches`]), and those not side by side whose boxes meet are intersected, at
+/// most [`DEFAULT_MAX_PAIR_TESTS`] pairs. Two places whose normals agree are not told from one
+/// place, so a face that only touches itself, or meets itself along its seam, does not cross.
+/// Only a B-spline is asked: no analytic surface crosses itself in its natural domain but a
+/// torus wider than its ring, which this does not look at.
+///
+/// # Errors
+///
+/// [`crate::SolidError::Cancelled`] or [`crate::SolidError::OutOfFuel`] when stopped; those of
+/// reading the face.
+pub fn find_face_self_crossing(
+    k: &Kernel,
+    brep: &mut Brep,
+    face: FaceId,
+) -> Result<Option<Point3>> {
+    k.check_cancelled(OP)?;
+    let Some(surface) = face::surface(brep, face)? else {
+        return Ok(None);
+    };
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+        return Ok(None);
+    }
+    let mut surface = surface.clone_for_evaluation_keeping_definition()?;
+    // The solves below are of the surface alone: one that still names its face asks for that
+    // face's trims, which they are not given.
+    surface.set_owner(None);
+    let domain = face::uv_domain(brep, face)?;
+    if !is_finite_extent2(&domain) {
+        return Ok(None);
+    }
+    let body_tol = brep_zone_tol_3d(k, brep, SmallTopoType::NormalSize);
+    let approx_tol = face::tolerance(brep, face)?.max(body_tol);
+    if !(approx_tol.is_finite() && approx_tol > 0.0) {
+        return Ok(None);
+    }
+    let mut edges = face::p4::edges(brep, face, None, false, None)?;
+    edges.sort_unstable();
+    edges.dedup();
+    let entry = FaceEntry {
+        face,
+        bbox: Extent3d::new(),
+        edges,
+        marks: Vec::new(),
+    };
+    let [us, vs] = stretches(k, &surface, &domain)?;
+    let mut cells = Vec::new();
+    for (iu, u) in us.windows(2).enumerate() {
+        for (iv, v) in vs.windows(2).enumerate() {
+            let (&[u0, u1], &[v0, v1]) = (u, v) else {
+                continue;
+            };
+            let cell = Extent2d::from_points(Point2::new(u0, v0), Point2::new(u1, v1));
+            if let Some(bbox) = surface.certified_bounding_box(k, &cell)? {
+                cells.push(([iu, iv], cell, bbox));
+            }
+        }
+    }
+    let mut asked = 0;
+    for (n, (at_a, cell_a, box_a)) in cells.iter().enumerate() {
+        for (at_b, cell_b, box_b) in cells.iter().skip(n + 1) {
+            let beside = at_a.iter().zip(at_b).all(|(a, b)| a.abs_diff(*b) <= 1);
+            if beside || box_a.are_disjoint(box_b, 0.0) {
+                continue;
+            }
+            if asked == DEFAULT_MAX_PAIR_TESTS {
+                return Ok(None);
+            }
+            asked += 1;
+            let places = [cell_a, cell_b];
+            if let Some(at) = cells_crossing(k, brep, &entry, &surface, places, approx_tol)? {
+                return Ok(Some(at));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Where `domain` is cut in either direction, its ends among them, so that the normals of
+/// `surface` turn by less than [`STRETCH_TURN_COS`] says along each stretch, read on a grid of
+/// [`TURN_STATIONS`] by as many.
+fn stretches(k: &Kernel, surface: &Surface, domain: &Extent2d) -> Result<[Vec<f64>; 2]> {
+    let [u, v] = [domain.u_interval(), domain.v_interval()];
+    let station = |ivl: &crate::geom::extent1d::Extent1d, i: usize| {
+        let share = i as f64 / (TURN_STATIONS - 1) as f64;
+        (1.0 - share) * ivl.min() + share * ivl.max()
+    };
+    // The normals by rows along v, unit; none where the surface has none.
+    let mut normals = Vec::with_capacity(TURN_STATIONS);
+    for i in 0..TURN_STATIONS {
+        k.check_cancelled(OP)?;
+        let mut row = Vec::with_capacity(TURN_STATIONS);
+        for j in 0..TURN_STATIONS {
+            let at = Point2::new(station(&u, i), station(&v, j));
+            row.push(
+                match surface.evaluate_normal(k, at, Side::Left, Side::Left) {
+                    Ok(n) => n.unitize().ok(),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => None,
+                },
+            );
+        }
+        normals.push(row);
+    }
+    let normal = |i: usize, j: usize| normals.get(i).and_then(|row| *row.get(j)?);
+    let cut = |ivl: &crate::geom::extent1d::Extent1d, along_u: bool| {
+        let last = TURN_STATIONS - 1;
+        let mut cuts = vec![ivl.min()];
+        let mut from = 0;
+        for to in 1..last {
+            let turned = (0..TURN_STATIONS).any(|across| {
+                let of = |i: usize| {
+                    let (iu, iv) = if along_u { (i, across) } else { (across, i) };
+                    normal(iu, iv)
+                };
+                matches!((of(from), of(to + 1)), (Some(a), Some(b)) if a.dot(b) < STRETCH_TURN_COS)
+            });
+            if turned {
+                cuts.push(station(ivl, to));
+                from = to;
+            }
+        }
+        cuts.push(ivl.max());
+        cuts
+    };
+    Ok([cut(&u, true), cut(&v, false)])
+}
+
+/// A point where the two places `cells` of the domain of `entry`'s `surface` cross inside the face.
+fn cells_crossing(
+    k: &Kernel,
+    brep: &mut Brep,
+    entry: &FaceEntry,
+    surface: &Surface,
+    [a, b]: [&Extent2d; 2],
+    approx_tol: f64,
+) -> Result<Option<Point3>> {
+    k.check_cancelled(OP)?;
+    let edges = [false, false];
+    let found =
+        match surface.global_surface_intersect(k, a, surface, b, edges, Some(approx_tol), None) {
+            Ok(found) => found,
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+    for (idx, curve) in found.curves_3d.iter().enumerate() {
+        let uv1 = found.surface1_uv_curves.get(idx).and_then(Option::as_ref);
+        let uv2 = found.surface2_uv_curves.get(idx).and_then(Option::as_ref);
+        if let Some(at) = verify_curve_crossing(
+            k,
+            brep,
+            entry,
+            entry,
+            surface,
+            a,
+            surface,
+            b,
+            curve,
+            uv1,
+            uv2,
+            approx_tol,
+            &SAMPLE_FRACTIONS,
+        )? {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
 /// Broad-phase sweep-and-prune over `entries`, returning at most `options.max_pair_tests`
 /// non-edge-adjacent overlapping pairs `(idx_a, idx_b)` with `entries[idx_a].face <
 /// entries[idx_b].face`.

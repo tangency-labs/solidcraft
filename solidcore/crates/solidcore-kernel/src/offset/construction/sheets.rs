@@ -96,6 +96,12 @@ use super::bernstein::{
 const OP: &str = "offset::construction::sheets";
 
 mod revolution;
+mod varying;
+
+pub use varying::{
+    certified_offset_along, certify_regular_along, exact_offset_along, Law, LAW_DEGREE,
+};
+use varying::{wall_at, Distance};
 
 /// The most rounds of knot insertion [`certified_offset`] makes.
 pub const MAX_ROUNDS: usize = 14;
@@ -3656,7 +3662,8 @@ pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<Certif
     if let Some(made) = revolution::revolution_offset(k, s, d, tol)? {
         return Ok(made);
     }
-    offset_net(k, s, d, tol, Judge::Proved, false)?.ok_or_else(|| invalid("an unbudgeted net"))
+    offset_net(k, s, Distance::Constant(d), tol, Judge::Proved, false)?
+        .ok_or_else(|| invalid("an unbudgeted net"))
 }
 
 /// The most knots [`offset_net`] inserts in a direction of the base, at `tol`, before
@@ -3701,10 +3708,11 @@ fn general_offset_within(
     coarsest: f64,
 ) -> Result<CertifiedOffset> {
     let unbudgeted = |tol| {
-        offset_net(k, s, d, tol, Judge::Proved, false)?.ok_or_else(|| invalid("an unbudgeted net"))
+        offset_net(k, s, Distance::Constant(d), tol, Judge::Proved, false)?
+            .ok_or_else(|| invalid("an unbudgeted net"))
     };
     if coarsest > tol {
-        if let Some(made) = offset_net(k, s, d, tol, Judge::Proved, true)? {
+        if let Some(made) = offset_net(k, s, Distance::Constant(d), tol, Judge::Proved, true)? {
             return Ok(made);
         }
         return unbudgeted(coarsest);
@@ -3881,7 +3889,7 @@ fn remembered_sampled_net(
     if let Some(hit) = key.and_then(|key| remembered(k, key)) {
         return Ok(hit.net());
     }
-    let made = offset_net(k, s, d, tol, Judge::Sampled, true)?;
+    let made = offset_net(k, s, Distance::Constant(d), tol, Judge::Sampled, true)?;
     if let Some(key) = key {
         let kept = Sampled::of(made.clone());
         with_sampled_nets(k, |memo| {
@@ -3918,11 +3926,11 @@ pub fn sampled_offset_within(
     let first = match sampled_net_key(k, s, d, tol).and_then(|key| remembered(k, key)) {
         Some(Sampled::Net(made)) => Ok(Some(made)),
         Some(Sampled::RanAway) if budgeted => Ok(None),
-        _ => offset_net(k, s, d, tol, Judge::Sampled, budgeted),
+        _ => offset_net(k, s, Distance::Constant(d), tol, Judge::Sampled, budgeted),
     };
     let sampled = match first {
         Ok(Some(made)) => Ok(made),
-        Ok(None) => offset_net(k, s, d, coarsest, Judge::Sampled, false)
+        Ok(None) => offset_net(k, s, Distance::Constant(d), coarsest, Judge::Sampled, false)
             .and_then(|made| made.ok_or_else(|| invalid("an unbudgeted net"))),
         Err(e) => Err(e),
     };
@@ -4100,11 +4108,13 @@ type Judged = (f64, [Option<f64>; 2], Option<PatchProof>);
 fn offset_net(
     k: &Kernel,
     s: &Nurb,
-    d: f64,
+    distance: Distance<'_>,
     tol: f64,
     judge: Judge,
     budgeted: bool,
 ) -> Result<Option<CertifiedOffset>> {
+    // how far the net's points go at most: what a turn of the normal is weighed with
+    let d = distance.reach();
     if !positive(d.abs()) || !positive(tol) {
         return Err(invalid("a zero offset distance or tolerance"));
     }
@@ -4140,7 +4150,7 @@ fn offset_net(
     let mut pole_clamps: Vec<(PoleSide, Vec3)> = Vec::new();
     for side in [PoleSide::U0, PoleSide::U1, PoleSide::V0, PoleSide::V1] {
         if let Some((pole, n_apex)) = smooth_pole_boundary(k, &ps, side, d, tol)? {
-            pole_clamps.push((side, pole + n_apex * d));
+            pole_clamps.push((side, pole + n_apex * distance.at(pole)));
         }
     }
     let mut extra_u: Vec<f64> = Vec::new();
@@ -4185,7 +4195,7 @@ fn offset_net(
                     q
                 } else {
                     let (point, n) = point_and_normal_in(&ub, &vb, &evals, u, v)?;
-                    point + n * d
+                    point + n * distance.at(point)
                 };
                 row.push(pt);
             }
@@ -4240,8 +4250,14 @@ fn offset_net(
                     .ok_or_else(|| invalid("no base patch under an offset patch"))?;
                 out.push(match judge {
                     Judge::Proved => {
-                        let proof =
-                            patch_proof(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
+                        let proof = distance.patch_proof(
+                            spatch,
+                            [a, bb, c, e],
+                            gpatch,
+                            tol,
+                            &b,
+                            (um, vm),
+                        )?;
                         (proof.bound, proof.splits, Some(proof))
                     }
                     Judge::Sampled => {
@@ -4280,9 +4296,12 @@ fn offset_net(
         if worst <= tol {
             // the bound the sheet's record states, from this round's certificates (a sampled
             // net has none: its record states the sampled bound)
-            let record_bound = match judge {
-                Judge::Proved => record_bound(k, &ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b)?,
-                Judge::Sampled => None,
+            // (nor has a changing distance: no record states its base and one distance)
+            let record_bound = match (judge, distance) {
+                (Judge::Proved, Distance::Constant(d)) => {
+                    record_bound(k, &ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b)?
+                }
+                _ => None,
             };
             return Ok(Some(CertifiedOffset {
                 surface: g,
@@ -5642,7 +5661,16 @@ pub fn certify_regular_in_full(
     face: Option<&dyn FaceRegion>,
 ) -> Result<Regularity> {
     let face = face.unwrap_or(&WholeBox);
-    certify_regular_giving_up(k, s, d, uv_box, face, None, &mut 0, usize::MAX)
+    certify_regular_giving_up(
+        k,
+        s,
+        Distance::Constant(d),
+        uv_box,
+        face,
+        None,
+        &mut 0,
+        usize::MAX,
+    )
 }
 
 /// [`certify_regular_on`], adding to `examined` each box it searches: the tests bound with it
@@ -5656,7 +5684,16 @@ fn certify_regular_counted(
     least: Option<LeastWall>,
     examined: &mut usize,
 ) -> Result<Regularity> {
-    certify_regular_giving_up(k, s, d, uv_box, face, least, examined, MAX_FEW_STEP_BOXES)
+    certify_regular_giving_up(
+        k,
+        s,
+        Distance::Constant(d),
+        uv_box,
+        face,
+        least,
+        examined,
+        MAX_FEW_STEP_BOXES,
+    )
 }
 
 /// [`certify_regular_counted`], giving up after `few_step_boxes` boxes a few steps of the
@@ -5668,7 +5705,7 @@ fn certify_regular_counted(
 fn certify_regular_giving_up(
     k: &Kernel,
     s: &Nurb,
-    d: f64,
+    distance: Distance<'_>,
     uv_box: Option<[f64; 4]>,
     face: &dyn FaceRegion,
     least: Option<LeastWall>,
@@ -5703,12 +5740,15 @@ fn certify_regular_giving_up(
             .map(|piece| {
                 wk.check_cancelled(OP)?;
                 let span = &piece.span;
-                let mut forms = RegularityForms::new(span, d, &b)?;
-                let mut local_net = if forms.pole_factored {
-                    None
-                } else {
-                    Some(own_frame(span)?)
-                };
+                let mut forms = distance.regularity_forms(span, &b)?;
+                // (a changing distance's forms are not made again from a net moved to its own
+                // middle, which no longer holds its place along the direction)
+                let mut local_net =
+                    if forms.pole_factored || matches!(distance, Distance::Along(..)) {
+                        None
+                    } else {
+                        Some(own_frame(span)?)
+                    };
                 let mut geometry = if keep {
                     Some(Geometry::of(span, &b)?)
                 } else {
@@ -5797,7 +5837,7 @@ fn certify_regular_giving_up(
         let [u0, u1, v0, v1] = range;
         let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
         if middle < 0.0
-            && net.as_ref().is_some_and(|n| proved_fold(n, d, um, vm))
+            && net.as_ref().is_some_and(|n| distance.folds_at(n, um, vm))
             && (inside || face.contains(um, vm))
         {
             // a point of the face where the offset folds, proved
@@ -5900,7 +5940,7 @@ fn certify_regular_giving_up(
         {
             let mut child_scale = scale;
             if !q.pole_factored && q.rounding_drowns_patch() {
-                if let Some((ref p_loc, ref w_loc)) = ln {
+                if let (Some((ref p_loc, ref w_loc)), Distance::Constant(d)) = (&ln, distance) {
                     if let Ok(rebuilt) = RegularityForms::from_bounded(p_loc, w_loc.as_ref(), d, &b)
                     {
                         if rebuilt.q0.is_finite()
@@ -5953,6 +5993,23 @@ fn certify_regular_giving_up(
         } else {
             Regularity::Regular
         });
+    };
+    let d = match distance {
+        Distance::Constant(d) => d,
+        // the distance changes from point to point, so the least radius of the face says nothing
+        // of where it is too large: the fold's own point and its radius are named
+        Distance::Along(law, _) => {
+            let at = net
+                .as_ref()
+                .and_then(|n| surface_point(n, fold[0], fold[1]));
+            let side = at.map_or(0.0, |[x, y, z]| law.at(Vec3::new(x, y, z)).signum());
+            let largest = wall_at(&region, side, fold);
+            return Ok(if largest.is_finite() {
+                Regularity::Folds { largest, at }
+            } else {
+                Regularity::NotCertified
+            });
+        }
     };
     let found = match least {
         Some(least) => least,
@@ -7097,7 +7154,7 @@ mod tests {
 
     /// The rational quarter cylinder r10 about z, 20 high, normal outward (u around,
     /// v up: `S_u x S_v` points away from the axis).
-    fn quarter_cylinder() -> Nurb {
+    pub(crate) fn quarter_cylinder() -> Nurb {
         quarter_cylinder_at(0.0, 0.0)
     }
 
