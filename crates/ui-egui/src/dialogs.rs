@@ -4009,7 +4009,13 @@ impl Dialog {
             && inp.items.len() > 2
         {
             let lengths = (add || inp.items.len() < previous_count) && crate::quick_measure::length_selection(&inp.items);
-            if inp.items.len() > MEASURE_SEVERAL_ITEMS || !(*spacing || *enclosed || lengths) {
+            if lengths && inp.items.len() > MEASURE_SEVERAL_ITEMS && inp.items.len() > previous_count {
+                // A toggle appends new picks. Reject just that addition, keeping the previous total.
+                inp.items.truncate(previous_count);
+                self.error = Some(tr!("measure.length_limit", limit = &MEASURE_SEVERAL_ITEMS.to_string()));
+                return;
+            }
+            if !lengths && (inp.items.len() > MEASURE_SEVERAL_ITEMS || !(*spacing || *enclosed)) {
                 inp.items = inp.items.split_off(inp.items.len() - 1);
             }
         }
@@ -8473,6 +8479,37 @@ fn fill_cells_between(
 /// The most picks Measure keeps for a length total, spacing or area: what `inspect.measure` takes.
 const MEASURE_SEVERAL_ITEMS: usize = 64;
 
+/// The centres of an open chain of arcs may also form a row or bolt circle.
+/// Only prefer length when the picked arcs themselves join end to end.
+fn open_arc_total(s: &Session, items: &[Sel], measured: &Value) -> Option<f64> {
+    let lengths: Vec<_> = measured["items"].as_array()?.iter().map(|it| it["arc_length"].as_f64()).collect::<Option<_>>()?;
+    let st = crate::open_meshing::session_world(s);
+    let sketch_ends = |sketch: u64, id: &str| {
+        let ss = st.sketch(sketch)?;
+        let sk = &ss.sketch;
+        let (a, b) = sk.curves.get(sk.curve_index(id)?)?.kind.ends()?;
+        Some([ss.plane.to_world(sk.point(a)?), ss.plane.to_world(sk.point(b)?)])
+    };
+    let mut ends = Vec::with_capacity(items.len());
+    for item in items {
+        let pair = match item {
+            Sel::Edge { body, index, .. } => {
+                let body = &st.body(body)?.body;
+                let [a, b] = body.topology().edge_vertices(*index)?;
+                [body.vertex_point(a as usize)?, body.vertex_point(b as usize)?]
+            }
+            Sel::SketchCurve { id, sketch: None } => sketch_ends(curves_sketch_in(s, std::slice::from_ref(id), None)?, id)?,
+            Sel::SketchCurve { id, sketch: Some(sketch) } | Sel::ExternalSketchCurve { id, sketch } => sketch_ends(*sketch, id)?,
+            _ => return None,
+        };
+        ends.push(pair.map(|p| [p.x, p.y, p.z]));
+    }
+    const JOIN_MM: f64 = 1e-6;
+    let path = cad_geom::chain::chain(&ends, &lengths, JOIN_MM)?;
+    let [a, b] = path.ends.map(Vec3::from);
+    (a.dist(b) > JOIN_MM && path.length.is_finite()).then_some(path.length)
+}
+
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
 /// or an agent) or the section a picked cut face is part of, as the quick readout does: the panel
 /// never shows the design as it was.
@@ -8490,15 +8527,23 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
         let ready = !crate::cut_face::awaited(app, &items);
         *result = (ready && !items.is_empty()).then(|| {
             let measured = app.session.measure_items(&items);
-            // Keep recognized loops and hole patterns. An open chain can still have a
-            // length, but an explicit area or spacing request must show its own refusal.
-            if !*spacing
-                && !*enclosed
-                && (3..=MEASURE_SEVERAL_ITEMS).contains(&items.len())
-                && measured.get("error").is_some()
-                && crate::quick_measure::length_selection(&items)
+            // An explicit request keeps its own result or refusal. A closed loop can
+            // also have spacing, so leave both answers available to the panel.
+            if *spacing
+                || *enclosed
+                || !(3..=MEASURE_SEVERAL_ITEMS).contains(&items.len())
+                || measured.get("enclosed").is_some()
+                || !crate::quick_measure::length_selection(&items)
             {
+                return measured;
+            }
+            if measured.get("error").is_some() {
                 return crate::quick_measure::length_total(&app.session, &items).unwrap_or(measured);
+            }
+            if measured["spacing"].is_object()
+                && let Some(total) = open_arc_total(&app.session, &items, &measured)
+            {
+                return json!({"count": items.len(), "total_length_mm": total});
             }
             measured
         });

@@ -10768,12 +10768,13 @@ pub(crate) fn component_selection(app: &SolveApp, body: &str) -> Sel {
     Sel::Body { name: body.to_string() }
 }
 
-/// A pick for the open dialog's active input (a click, or a Select Other row).
+#[cfg(test)]
 pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
     dialog_pick_with_add(app, hit, sel, false);
 }
 
-fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add: bool) {
+/// A pick for the open dialog's active input (a click, or a Select Other row).
+pub(crate) fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add: bool) {
     // While OK computes, the dialog's inputs hold.
     if app.applying.is_some() {
         return;
