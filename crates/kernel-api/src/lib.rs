@@ -117,7 +117,7 @@ pub use axes::{AxialPiece, AxisSpread, CommonAxis, SurfaceAxes};
 pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
 pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 pub use datum::{DatumRefused, Datums};
-pub use developables::{DevelopRefused, Developables, FlatEdge};
+pub use developables::{DevelopRefused, Developables, FlatEdge, FlatFace, FlattenOnto, FlattenRefused};
 pub use dxf::Dxf;
 pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};

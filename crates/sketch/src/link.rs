@@ -214,6 +214,19 @@ pub enum LinkSource {
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
     /// `v` (along it) or an explicit direction `[x, y, z]` (as text).
     Iso { body: String, at: Vec3, dir: String },
+    /// The body face through `at` laid flat into the sketch plane without stretch (#29493): the
+    /// image of `at` is its foot on the plane, and `along`, a direction on the face there, takes the
+    /// sketch's x direction (none: the sketch's own x direction keeps its place, as if the face were
+    /// rolled off onto the plane). A full round of a cylinder or a cone is cut open at its seam.
+    /// Seen from outside the body, or with `inside` from inside it.
+    Flattened {
+        body: String,
+        at: Vec3,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along: Option<Vec3>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inside: bool,
+    },
     /// A helix wound on the cylinder or cone face through `at`, about its axis: where it starts
     /// and ends, its turns or pitch and which way it winds are `helix`'s. A 3D curve.
     Helix { body: String, at: Vec3, helix: Box<HelixSpec> },
@@ -348,6 +361,7 @@ impl LinkSource {
             LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
+            LinkSource::Flattened { body, .. } => of_body("flattened face", body),
             LinkSource::Helix { body, .. } => of_body("helix", body),
             LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
             LinkSource::Text { text, .. } => format!("text \"{}\"", text.chars().take(20).collect::<String>()),
@@ -363,6 +377,7 @@ impl LinkSource {
             | LinkSource::Vertex { body, .. }
             | LinkSource::OnSurface { body, .. }
             | LinkSource::Iso { body, .. }
+            | LinkSource::Flattened { body, .. }
             | LinkSource::Helix { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],

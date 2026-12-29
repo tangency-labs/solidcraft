@@ -432,6 +432,7 @@ pub const SECTIONS: &[Section] = &[
             "sketch.intersection_curve",
             "sketch.spun_profile",
             "sketch.isoparametric_curve",
+            "sketch.flatten_surface",
             "sketch.fit_curves_to_section",
             "sketch.insert_dxf",
             "sketch.insert_svg",

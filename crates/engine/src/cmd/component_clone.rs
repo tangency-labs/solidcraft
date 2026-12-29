@@ -2230,6 +2230,7 @@ fn build_to(
                     | L::Body { body }
                     | L::Vertex { body, .. }
                     | L::Iso { body, .. }
+                    | L::Flattened { body, .. }
                     | L::Helix { body, .. }
                     | L::Spun { body, .. } => {
                         if !bodies.contains_key(body) {

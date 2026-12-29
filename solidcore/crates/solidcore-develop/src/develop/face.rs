@@ -387,6 +387,23 @@ pub fn develop_face(
     loops: &[Vec<Curve2>],
     target: f64,
 ) -> Result<FlatFace> {
+    develop_face_within(k, chart, loops, target, 0.0)
+}
+
+/// [`develop_face`] of loops whose edges may miss each other by `reach` where they meet, beyond the
+/// proved rounding of their ends: as far as the edges of a modelled face do, each within its own
+/// tolerance of the true corner.
+///
+/// # Errors
+///
+/// As [`develop_face`].
+pub fn develop_face_within(
+    k: &Kernel,
+    chart: &Chart,
+    loops: &[Vec<Curve2>],
+    target: f64,
+    reach: f64,
+) -> Result<FlatFace> {
     if loops.is_empty() || loops.iter().any(Vec::is_empty) {
         return Err(SolidError::develop(OP, DevelopFailure::NoLoops));
     }
@@ -399,7 +416,7 @@ pub fn develop_face(
         })
         .collect::<Result<Vec<_>>>()?;
     for (index, lp) in loops.iter().enumerate() {
-        closed(index, lp)?;
+        closed(index, lp, reach)?;
     }
     Ok(FlatFace { loops })
 }
@@ -853,11 +870,11 @@ pub fn same_image(
 /// its first), to within the two ends' proved bounds: each end's own rounding for a line, arc or
 /// curve, and the spans' bounds for developed spans. The gap refuses it `LoopOpen`; the turn is not
 /// measured here, so it is 0.
-fn closed(index: usize, lp: &[FlatEdge]) -> Result<()> {
+fn closed(index: usize, lp: &[FlatEdge], reach: f64) -> Result<()> {
     let ends = lp.iter().map(flat_ends).collect::<Result<Vec<_>>>()?;
     for (edge, next) in ends.iter().zip(ends.iter().cycle().skip(1)) {
         let gap = (edge.end - next.start).length();
-        if gap > edge.end_bound + next.start_bound {
+        if gap > edge.end_bound + next.start_bound + reach {
             return Err(SolidError::develop(
                 OP,
                 DevelopFailure::LoopOpen {

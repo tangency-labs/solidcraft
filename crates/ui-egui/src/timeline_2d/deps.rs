@@ -778,6 +778,7 @@ fn collect_link_source_prereqs(
         | LinkSource::Body { body }
         | LinkSource::Vertex { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Flattened { body, .. }
         | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(&id) = body_producers.get(body.as_str()) {

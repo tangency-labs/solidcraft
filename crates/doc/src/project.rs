@@ -1396,6 +1396,11 @@ fn resolve_uncached(
             }
             Vec::new()
         }
+        LinkSource::Flattened { .. } => {
+            let (found, flat) = face_laid_flat(st, plane, src)?;
+            source = found;
+            flat
+        }
         LinkSource::Helix { .. } => {
             let (found, size, _, made) = helix_on_face(st, src)?;
             source = found;
@@ -2171,6 +2176,77 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
             };
         }
     }
+}
+
+/// The accuracy, in parts of the body's size, of a flattened edge its kind does not keep exactly
+/// ([`face_laid_flat`]).
+const FLAT_ACCURACY: f64 = 1e-6;
+
+/// How far apart (mm) the ends of two flattened edges that meet may lie at least: more than twice
+/// the tolerance a body's edges are made within.
+const FLAT_JOIN: f64 = 5e-5;
+
+/// The curves a [`LinkSource::Flattened`] gives on `plane` in `st`, with the source as found again
+/// (the point moved onto its face, the body named). The face is picked exactly (the B-rep face
+/// nearest the point) and laid flat by the kernel ([`solidcraft_kernel::developables::flatten_face`]);
+/// a plane face's edges are projected onto the plane it lies in, so a round hole stays a circle.
+///
+/// # Errors
+/// [`DocError::Invalid`] for a face that is gone, a mesh body, a face that does not lie flat without
+/// stretch, and the kernel's refusals.
+pub fn face_laid_flat(st: &ModelState, plane: &Plane, src: &LinkSource) -> Result<(LinkSource, Vec<LinkGeom>)> {
+    use solidcraft_kernel::developables::{FlatFace, FlattenOnto, FlattenRefused, flatten_face};
+    let LinkSource::Flattened { body, at, along, inside } = src else {
+        return Err(DocError::Invalid("not a flattened face".into()));
+    };
+    let lost = || DocError::Invalid("the face no longer exists".into());
+    let mut best: Option<(f64, &crate::ModelBody, usize)> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (body.is_empty() || b.name == *body)) {
+        if let Some((d, f)) = b.body.nearest_face(*at)
+            && best.is_none_or(|(bd, _, _)| d < bd)
+        {
+            best = Some((d, b, f));
+        }
+    }
+    let (d, target, face) = best.ok_or_else(|| {
+        if st.bodies.iter().any(|b| b.name == *body && b.body.is_mesh()) {
+            DocError::Invalid("a mesh body has no faces to flatten: pick a face of a solid or surface body".into())
+        } else {
+            lost()
+        }
+    })?;
+    let size = target.body.size().max(1e-9);
+    if d > size * 0.25 {
+        return Err(lost());
+    }
+    let q = target.body.point_lies_on_face(face, *at, size * 0.25)?.unwrap_or(*at);
+    let onto = FlattenOnto { plane: *plane, at: q, along: *along, inside: *inside };
+    let flat = flatten_face(&target.body, face, &onto, size * FLAT_ACCURACY).map_err(|why| {
+        DocError::Invalid(match why {
+            FlattenRefused::Stretches => {
+                "the face curves both ways, so it cannot be laid flat without stretching it: pick a flat, cylindrical or conical face, or another face that is straight one way".into()
+            }
+            FlattenRefused::Direction => "the direction stands square to the face: give one that runs along it".into(),
+            FlattenRefused::Tip => "the point is the cone's tip, where the face has no direction: pick another point of the face".into(),
+            FlattenRefused::NoSeam => "the face runs all the way round with no edge to cut it open at: split it first".into(),
+            FlattenRefused::Other(why) => format!("the face cannot be laid flat: {why}"),
+            FlattenRefused::NoKernel => "this build has no kernel to lay a face flat".into(),
+        })
+    })?;
+    let geom = match flat {
+        FlatFace::Plane(own) => {
+            let mut nets = solidcraft_kernel::projection::NET_WORK;
+            let edges = solidcraft_kernel::picks::face_edge_indices(&target.body, face);
+            exact_edges_within(target, &own, &edges, &mut nets)?.into_iter().flatten().flatten().collect()
+        }
+        FlatFace::Loops(loops) => {
+            let mut drawn = projection_links(loops.into_iter().flatten().collect())?;
+            // The body's edges meet within their own tolerance, and so do their images.
+            meet_at_shared_ends(&mut drawn, (size * FLAT_ACCURACY).max(FLAT_JOIN));
+            drawn
+        }
+    };
+    Ok((LinkSource::Flattened { body: target.name.clone(), at: q, along: *along, inside: *inside }, geom))
 }
 
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point

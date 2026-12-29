@@ -9024,6 +9024,7 @@ impl PlacementReads {
             | L::Body { body }
             | L::Vertex { body, .. }
             | L::Iso { body, .. }
+            | L::Flattened { body, .. }
             | L::Helix { body, .. }
             | L::Spun { body, .. } => self.body(doc, st, body),
             L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {
@@ -9646,6 +9647,7 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         | L::Body { body: b }
         | L::Vertex { body: b, .. }
         | L::Iso { body: b, .. }
+        | L::Flattened { body: b, .. }
         | L::Helix { body: b, .. }
         | L::Spun { body: b, .. } => body(b, read),
         L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {

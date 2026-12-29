@@ -2220,6 +2220,7 @@ fn a_source_without_a_body_name_names_its_kind_alone() {
         (LinkSource::Vertex { body: String::new(), at }, "vertex"),
         (LinkSource::Iso { body: String::new(), at, dir: "u".into() }, "isoparametric curve"),
         (LinkSource::Spun { body: String::new(), origin: at, dir: Vec3::X }, "spun profile"),
+        (LinkSource::Flattened { body: String::new(), at, along: None, inside: false }, "flattened face"),
     ] {
         assert_eq!(source.describe(), expected, "{source:?}");
     }

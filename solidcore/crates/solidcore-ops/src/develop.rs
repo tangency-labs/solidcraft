@@ -15,9 +15,11 @@ use solidcore::develop::face as kf;
 use solidcore::develop::flat as kflat;
 use solidcore::develop::fold as kfold;
 use solidcore::develop::hermite as kh;
+use solidcore::develop::onto as konto;
 use solidcore::develop::rigid::{Rigid2, Uncertainty};
 use solidcore::develop::tangent as ktan;
 pub use solidcore::develop::tangent::AxisSide;
+use solidcore::develop::trace as ktrace;
 pub use solidcore::develop::DevelopFailure;
 use solidcore::eval::form;
 use solidcore::math::Vec2;
@@ -265,8 +267,211 @@ pub fn flatten(record: &Brep, face: usize, depth: f64, target: f64) -> Result<Fl
     ))
 }
 
+/// The plane a face is laid flat onto, and how it lies there ([`flatten_onto`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Onto {
+    /// The plane's point at (0, 0) of the flat.
+    pub origin: [f64; 3],
+    /// The unit axis of the flat's x.
+    pub x: [f64; 3],
+    /// The unit axis of the flat's y, square to `x`.
+    pub y: [f64; 3],
+    /// The point of the face that is followed: its image is the plane's point nearest it.
+    pub at: [f64; 3],
+    /// The direction at that point whose image takes the flat's +x; `None` keeps the plane's own
+    /// x axis where it is (its y axis, where x stands within 30° of the surface's normal).
+    pub along: Option<[f64; 3]>,
+    /// Lay the face seen from inside the body instead of from outside.
+    pub inside: bool,
+}
+
+/// Face `face` of `record` laid flat ([`flatten`], at its own depth) in the plane `onto`, seen from
+/// the side its sheet faces (a solid's outside), or from the other where [`Onto::inside`].
+///
+/// # Errors
+/// As [`flatten`]; [`Error::Unsupported`] for a face whose form's turn is not certified;
+/// [`Error::Develop`] for a direction square to the face (`NoUnitDirection`), a cone's apex
+/// (`AtApex`), or a point the certified surface is not proved flat on the way to.
+pub fn flatten_onto(record: &Brep, face: usize, onto: &Onto, target: f64) -> Result<Flat> {
+    let (laid, development) = laid_onto(record, face, onto, target)?;
+    Ok(flat(&laid, development))
+}
+
+/// [`flatten_onto`] as the kernel's flat face, with its development.
+fn laid_onto(
+    record: &Brep,
+    face: usize,
+    onto: &Onto,
+    target: f64,
+) -> Result<(kf::FlatFace, Development)> {
+    let numbers = [onto.origin, onto.x, onto.y, onto.at];
+    if !numbers
+        .iter()
+        .chain(onto.along.iter())
+        .flatten()
+        .all(|n| n.is_finite())
+    {
+        return Err(Error::Argument);
+    }
+    let mirrored = side(record, face)? == onto.inside;
+    let read = read_face(record, face, 0.0, target, true)?;
+    let made = read.developed(face)?;
+    let vec = |v: [f64; 3]| solidcore::math::Vec3::from_array(v);
+    let board = konto::Board {
+        origin: vec(onto.origin),
+        x: vec(onto.x),
+        y: vec(onto.y),
+    };
+    let placement = run("develop::flatten_onto", |k| {
+        let chart;
+        let by = if let Some(flat) = &read.certified {
+            konto::By::Walk(flat, read.depth, target)
+        } else {
+            chart = Chart::of(&read.surface, read.depth)?;
+            konto::By::Chart(&chart)
+        };
+        let (stand, (to, heading)) = konto::stand(
+            k,
+            &read.surface,
+            by,
+            &read.loops,
+            vec(onto.at),
+            |p, normal| {
+                let (along, heading) = board.heading(normal, onto.along.map(vec))?;
+                Ok((along, (board.foot(p), heading)))
+            },
+        )?;
+        Ok(Some(stand.laid_at(mirrored, to, heading)))
+    })
+    .map_err(|e| at_face(e, face))?
+    .ok_or(Error::Exception)?;
+    let made = if mirrored { made.mirrored() } else { made };
+    let laid = run("develop::flatten_onto", |_| {
+        made.moved(&placement).map(Some)
+    })
+    .map_err(|e| at_face(e, face))?
+    .ok_or(Error::Exception)?;
+    let f = record.faces.get(face).ok_or(Error::Argument)?;
+    Ok((
+        laid,
+        Development {
+            surface: f.surface.clone(),
+            depth: read.depth,
+            placement: Placement(placement),
+            mirrored,
+        },
+    ))
+}
+
+/// An edge of a face laid flat, as one curve.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrawnEdge {
+    /// A line or an arc.
+    Seg(Seg2),
+    /// A spline.
+    Curve(Curve2),
+}
+
+/// A face laid flat as it is drawn ([`flatten_drawn`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Drawn {
+    /// A plane face: the plane (a point, its x and its y axis) in which it already lies as its flat, so
+    /// its edges are read there as they are.
+    Plane([[f64; 3]; 3]),
+    /// The loops' edges of any other face, in the face's order.
+    Loops(Vec<Vec<DrawnEdge>>),
+}
+
+impl Answer for Drawn {}
+
+/// [`flatten_onto`], each edge as one curve: a certified edge the line it is within its bound, or
+/// one spline of its spans; and a plane face as the plane it is read in.
+///
+/// # Errors
+/// As [`flatten_onto`].
+pub fn flatten_drawn(record: &Brep, face: usize, onto: &Onto, target: f64) -> Result<Drawn> {
+    let (laid, of) = laid_onto(record, face, onto, target)?;
+    if matches!(
+        of.surface,
+        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+    ) {
+        let surface = chart_of(&of)?;
+        return run("develop::flatten_drawn", |_| {
+            let chart = Chart::of(&surface, of.depth)?;
+            let b = konto::plane_of(&chart, of.placement.kernel(), of.mirrored)?;
+            Ok(Some(Drawn::Plane(
+                [b.origin, b.x, b.y].map(solidcore::math::Vec3::to_array),
+            )))
+        })
+        .map_err(|e| at_face(e, face))?
+        .ok_or(Error::Exception);
+    }
+    laid.loops
+        .iter()
+        .map(|l| l.iter().map(drawn_edge).collect::<Result<Vec<_>>>())
+        .collect::<Result<Vec<_>>>()
+        .map(Drawn::Loops)
+}
+
+/// A kernel's flat edge as one curve.
+fn drawn_edge(e: &kf::FlatEdge) -> Result<DrawnEdge> {
+    Ok(match e {
+        kf::FlatEdge::Seg { seg, .. } => DrawnEdge::Seg(solidcore_convert::record_seg2(seg)),
+        kf::FlatEdge::Curve { curve, .. } => {
+            DrawnEdge::Curve(solidcore_convert::record_curve2(curve.clone()))
+        }
+        kf::FlatEdge::Spans { spans, bound } => {
+            match konto::joined(spans, *bound).ok_or(Error::Exception)? {
+                konto::Joined::Line(seg) => DrawnEdge::Seg(solidcore_convert::record_seg2(&seg)),
+                konto::Joined::Spline(c) => DrawnEdge::Curve(solidcore_convert::record_curve2(c)),
+            }
+        }
+    })
+}
+
 /// Face `face` of `record` developed at `depth` in its chart's frame.
 fn flat_face(record: &Brep, face: usize, depth: f64, target: f64) -> Result<kf::FlatFace> {
+    read_face(record, face, depth, target, false)?.developed(face)
+}
+
+/// A face read for development: its surface, the certificate that a B-spline one lies flat, and its
+/// loops' pcurves, each in its loop's direction.
+struct ReadFace {
+    surface: solidcore::eval::Surface,
+    certified: Option<kflat::Flat>,
+    loops: Vec<Vec<solidcore::eval::Curve2>>,
+    depth: f64,
+    target: f64,
+    /// How far apart two edges' ends may lie where they meet.
+    reach: f64,
+}
+
+impl ReadFace {
+    /// The face developed, in its chart's (or its walk's) own frame.
+    fn developed(&self, face: usize) -> Result<kf::FlatFace> {
+        run("develop::flatten", |k| {
+            if let Some(flat) = &self.certified {
+                kf::develop_certified_face(k, flat, self.depth, &self.loops, self.target).map(Some)
+            } else {
+                let chart = Chart::of(&self.surface, self.depth)?;
+                kf::develop_face_within(k, &chart, &self.loops, self.target, self.reach).map(Some)
+            }
+        })
+        .map_err(|e| at_face(e, face))?
+        .ok_or(Error::Exception)
+    }
+}
+
+/// Face `face` of `record` read for its development at `depth` within `target`. With `traced`, an
+/// edge with no closed form on the face is taken as made for it ([`made_pcurves`]), and a cylinder's
+/// or a cone's holes on the turn of its outline; without, such an edge is refused.
+fn read_face(
+    record: &Brep,
+    face: usize,
+    depth: f64,
+    target: f64,
+    traced: bool,
+) -> Result<ReadFace> {
     if !(depth.is_finite() && target.is_finite() && target > 0.0) {
         return Err(Error::Argument);
     }
@@ -296,6 +501,8 @@ fn flat_face(record: &Brep, face: usize, depth: f64, target: f64) -> Result<kf::
         f.surface,
         Surface::Plane { .. } | Surface::PlaneThrough { .. }
     );
+    // Outlives the uses that read them.
+    let made: Vec<Vec<(Option<Curve2>, [f64; 2])>>;
     let mut uses = Vec::new();
     for l in &f.loops {
         let edges = match l {
@@ -331,15 +538,28 @@ fn flat_face(record: &Brep, face: usize, depth: f64, target: f64) -> Result<kf::
         uses.push(row);
     }
 
-    let pcs =
-        pcurve::pcurves_within(&f.surface, &uses, record.tolerance, None).map_err(|e| match e {
-            pcurve::Error::Failed(_) => Error::Develop(DevelopRefusal {
-                face: Some(face),
-                why: DevelopFailure::NoExactImage,
-            }),
-            pcurve::Error::Invalid(w) | pcurve::Error::TooLarge(w) => Error::Record(w),
-        })?;
-    let loops: Vec<Vec<solidcore::eval::Curve2>> = pcs
+    let failed = |e| match e {
+        pcurve::Error::Failed(_) => Error::Develop(DevelopRefusal {
+            face: Some(face),
+            why: DevelopFailure::NoExactImage,
+        }),
+        pcurve::Error::Invalid(w) | pcurve::Error::TooLarge(w) => Error::Record(w),
+    };
+    let pcs = match pcurve::pcurves_within(&f.surface, &uses, record.tolerance, None) {
+        Err(pcurve::Error::Failed(_)) if traced => {
+            made = made_pcurves(record, f, &uses, target).map_err(failed)?;
+            for (row, made) in uses.iter_mut().zip(&made) {
+                for (u, (c, interval)) in row.iter_mut().zip(made) {
+                    u.given = c.as_ref();
+                    u.interval = *interval;
+                }
+            }
+            pcurve::pcurves_within(&f.surface, &uses, record.tolerance, None)
+        }
+        found => found,
+    }
+    .map_err(failed)?;
+    let mut loops: Vec<Vec<solidcore::eval::Curve2>> = pcs
         .iter()
         .zip(uses.iter())
         .map(|(row, uses)| {
@@ -349,17 +569,85 @@ fn flat_face(record: &Brep, face: usize, depth: f64, target: f64) -> Result<kf::
                 .collect()
         })
         .collect();
+    // Each loop comes on a turn of its own round a cylinder or a cone.
+    if traced && matches!(f.surface, Surface::Cylinder { .. } | Surface::Cone { .. }) {
+        loops = ktrace::on_one_turn(&loops, std::f64::consts::TAU).ok_or(Error::Unsupported(
+            "a hole in a face that runs round more than once",
+        ))?;
+    }
 
-    run("develop::flatten", |k| {
-        if let Some(flat) = &certified {
-            kf::develop_certified_face(k, flat, depth, &loops, target).map(Some)
-        } else {
-            let chart = Chart::of(&surface, depth)?;
-            kf::develop_face(k, &chart, &loops, target).map(Some)
-        }
+    // Each edge ends within its tolerance of the corner.
+    let reach = if traced {
+        uses.iter()
+            .flatten()
+            .fold(target, |most, u| most.max(u.tolerance))
+    } else {
+        0.0
+    };
+
+    Ok(ReadFace {
+        surface,
+        certified,
+        loops,
+        depth,
+        target,
+        reach,
     })
-    .map_err(|e| at_face(e, face))?
-    .ok_or(Error::Exception)
+}
+
+/// A coedge's pcurve where one is had, and the parameters it is read between.
+type MadePcurve = (Option<Curve2>, [f64; 2]);
+
+/// The pcurves of face `f`'s `uses` where some have no closed form, each with the interval it is on:
+/// the exact ones as they are; on a cylinder or a cone the others traced within `target`
+/// ([`ktrace::trace`]); on a spline face the record's own, which are on the same surface.
+fn made_pcurves(
+    record: &Brep,
+    f: &Face,
+    uses: &[Vec<EdgeUse<'_>>],
+    target: f64,
+) -> std::result::Result<Vec<Vec<MadePcurve>>, pcurve::Error> {
+    let mut made: Vec<Vec<(Option<Curve2>, [f64; 2])>> =
+        pcurve::exact_pcurves(&f.surface, uses, record.tolerance, None)?
+            .into_iter()
+            .zip(uses)
+            .map(|(row, uses)| {
+                row.into_iter()
+                    .zip(uses)
+                    .map(|(c, u)| (c, u.interval))
+                    .collect()
+            })
+            .collect();
+    let surface = solidcore_convert::surface(&f.surface)
+        .map_err(|e| pcurve::Error::Invalid(e.to_string()))?;
+    let own = f.nurbs.is_none()
+        && matches!(
+            f.surface,
+            Surface::Spline { .. } | Surface::RationalSpline { .. }
+        );
+    for ((row, uses), l) in made.iter_mut().zip(uses).zip(&f.loops) {
+        let Loop::Edges { edges } = l else { continue };
+        for (((c, interval), u), edge) in row.iter_mut().zip(uses).zip(edges) {
+            if c.is_some() {
+                continue;
+            }
+            if own {
+                *c = Some((*edge.pcurve).clone());
+                if let Some(e) = usize::try_from(u.edge)
+                    .ok()
+                    .and_then(|i| record.edges.get(i))
+                {
+                    *interval = e.interval;
+                }
+            } else {
+                let curve = solidcore_convert::curve(u.curve)
+                    .map_err(|e| pcurve::Error::Invalid(e.to_string()))?;
+                *c = ktrace::trace(&surface, &curve, u.interval, target)
+                    .map(solidcore_convert::record_curve2);
+            }
+        }
+    }
+    Ok(made)
 }
 
 /// Whether the sheet uses `face` on its label's natural-normal side: the first shell entry naming
