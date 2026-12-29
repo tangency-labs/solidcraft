@@ -714,7 +714,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         // Only a design with modeled threads (or a view that draws them as symbols) has a choice to make.
         if !flat && (has_threads || thread_symbols) {
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.thread_symbols"), &mut edit.thread_symbols)
-                .on_hover_text(tr!("ui.drawing_panel.thread_symbols_tip"));
+                .backing_on_hover_text(tr!("ui.drawing_panel.thread_symbols_tip"));
         }
         if let Some(hatch) = &mut edit.hatch_thin_faces {
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.hatch_thin_faces"), hatch);

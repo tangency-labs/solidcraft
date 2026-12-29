@@ -7588,7 +7588,8 @@ fn drawn_threads(s: &Session, view: u64) -> (Vec<(String, Visibility, Vec2, Vec2
 /// #30710: a view set to thread symbols draws an M8 cut into a shaft as it draws a cosmetic one,
 /// though the thread has a clearance and a runout, which only a cut one takes. The 20 mm shaft is
 /// 10 mm on paper at 1:2 and its thread covers the upper half: two root lines from y = 5 down to 0
-/// at half the cut minor radius (4 - 5H/8 for H = 1.25 √3 / 2), a limit line 4 long at y = 0, and
+/// at half the cut minor radius (4 - 5H/8 for H = 1.25 √3 / 2), a limit line at y = 0 as wide as the
+/// shaft, which the clearance made 7.8 mm, and
 /// its outline from the exact shape. Its projected view follows it; the front view and the design
 /// keep the groove.
 #[test]
@@ -7607,10 +7608,10 @@ fn a_view_draws_a_modelled_shaft_thread_as_a_symbol() {
     for view in [front, right] {
         let (threads, exact) = drawn_threads(&s, view);
         assert_eq!(exact, 1, "no groove for the mesh to draw");
-        let want = [("Limit", [-2.0, 0.0], [2.0, 0.0]), ("Root", [-minor, 5.0], [-minor, 0.0]), ("Root", [minor, 5.0], [minor, 0.0])];
+        let want = [("Limit", [-1.95, 0.0], [1.95, 0.0]), ("Root", [-minor, 5.0], [-minor, 0.0]), ("Root", [minor, 5.0], [minor, 0.0])];
         assert_eq!(threads.len(), want.len(), "{threads:?}");
         for ((stroke, visibility, a, b), (name, from, to)) in threads.iter().zip(want) {
-            let near = |p: Vec2, q: [f64; 2]| p.dist(Vec2::new(q[0], q[1])) < 1e-6;
+            let near = |p: Vec2, q: [f64; 2]| (p.x - q[0]).abs() < 1e-6 && (p.y - q[1]).abs() < 1e-6;
             let along = (near(*a, from) && near(*b, to)) || (near(*a, to) && near(*b, from));
             assert!(stroke == name && *visibility == Visibility::Visible && along, "{threads:?}");
         }
@@ -7635,11 +7636,110 @@ fn a_view_draws_a_modelled_tapped_hole_as_a_symbol() {
     let (threads, exact) = drawn_threads(&s, front);
     assert_eq!((threads.len(), exact), (3, 1), "{threads:?}");
     assert!(threads.iter().all(|t| t.1 == Visibility::Hidden), "{threads:?}");
-    let length = |i: usize| threads[i].2.dist(threads[i].3);
-    assert!((length(0) - 4.0).abs() < 1e-6 && (threads[0].2.y + 1.0).abs() < 1e-6, "the limit line, 12 down: {threads:?}");
+    // Each line's two ends' spread along x and y: level, 4 long, and upright, 6 long.
+    let spread = |i: usize| ((threads[i].2.x - threads[i].3.x).abs(), (threads[i].2.y - threads[i].3.y).abs());
+    let is = |(x, y): (f64, f64), want: (f64, f64)| (x - want.0).abs() < 1e-6 && (y - want.1).abs() < 1e-6;
+    assert!(is(spread(0), (4.0, 0.0)) && (threads[0].2.y + 1.0).abs() < 1e-6, "the limit line, 12 down: {threads:?}");
     for (i, x) in [(1, -2.0), (2, 2.0)] {
-        assert!(threads[i].0 == "Root" && (threads[i].2.x - x).abs() < 1e-6 && (length(i) - 6.0).abs() < 1e-6, "{threads:?}");
+        assert!(threads[i].0 == "Root" && (threads[i].2.x - x).abs() < 1e-6 && is(spread(i), (0.0, 6.0)), "{threads:?}");
     }
+}
+
+/// #30710: a cut thread first sets its face to its own size, and the symbol keeps that: a 12 mm hole
+/// threaded M12 is drawn at the thread's minor diameter, 12 - 5H/4 with H = 1.75 √3 / 2, its root
+/// lines 12 apart, and a 6.2 mm shaft threaded M6 is 6 mm across. The volumes say what the views draw.
+#[test]
+fn a_thread_drawn_as_a_symbol_keeps_the_size_it_gave_its_face() {
+    let drawn = |make: &dyn Fn(&mut Session)| {
+        let mut s = Session::default();
+        make(&mut s);
+        let (mut s, [front, ..]) = three_views_of(s);
+        edit_view(&mut s, front, json!({"thread_symbols": true}));
+        let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+        let mut sessions = ViewSessions::new(&s);
+        let volume = sessions.of(&resolved).unwrap().model.state().bodies[0].body.volume_at(1e-3).unwrap();
+        let mut roots: Vec<f64> = drawn_threads(&s, front).0.iter().filter(|t| t.0 == "Root").map(|t| t.2.x).collect();
+        roots.sort_by(f64::total_cmp);
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        (volume, roots[1] - roots[0], width(&mut s, front))
+    };
+    let pi = std::f64::consts::PI;
+    let minor = |d: f64, pitch: f64| d - 5.0 * (pitch * 3f64.sqrt() / 2.0) / 4.0;
+
+    let (volume, roots, _) = drawn(&|s| {
+        run(s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+        run(s, "solid.hole", json!({"position": [20, 20, 20], "direction": [0, 0, -1], "diameter": 12, "depth": 20}));
+        run(s, "solid.thread", json!({"face": [26, 20, 10], "designation": "M12", "modeled": true}));
+    });
+    let bored = 32_000.0 - pi * (minor(12.0, 1.75) / 2.0) * (minor(12.0, 1.75) / 2.0) * 20.0;
+    assert!((volume - bored).abs() < 1e-3 && (roots - 6.0).abs() < 1e-6, "{volume} for {bored}, roots {roots} apart");
+
+    let (volume, roots, across) = drawn(&|s| {
+        run(s, "solid.cylinder", json!({"radius": 3.1, "height": 20, "body_name": "Shaft"}));
+        run(s, "solid.thread", json!({"face": [3.1, 0, 10], "designation": "M6", "modeled": true}));
+    });
+    // A view's width is read off its bodies' display mesh, a hair inside the round.
+    assert!((volume - pi * 9.0 * 20.0).abs() < 1e-3 && (across - 3.0).abs() < 5e-3, "{volume}, {across} across");
+    assert!((roots - minor(6.0, 1.0) / 2.0).abs() < 1e-6, "roots {roots} apart");
+}
+
+/// #30710: a configuration row that sets a cut thread's clearance and its length still draws as
+/// symbols, and a value elsewhere that reads the clearance keeps it. The
+/// row's thread is 6 long, so its root lines are 3 long on paper, at 1:2.
+#[test]
+fn a_view_of_a_row_that_sets_a_threads_clearance_draws_symbols() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread =
+        json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true, "clearance": 0.1, "ease_out": 1.5});
+    run(&mut s, "solid.thread", thread);
+    let listed = run(&mut s, "parameters.list", json!({}));
+    let name = |input: &str| {
+        let rows = listed["parameters"].as_array().unwrap();
+        rows.iter().find(|r| r["input"] == input).unwrap_or_else(|| panic!("{input}: {listed}"))["name"].as_str().unwrap().to_string()
+    };
+    let (clearance, length) = (name("Clearance"), name("Length"));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 2, "width": 2, "height": format!("{clearance} * 50"), "corner": [10, 0, 0], "operation": "new_body", "body_name": "Key"}),
+    );
+    run(&mut s, "config.configure", json!({"params": [clearance, length]}));
+    let mut values = serde_json::Map::new();
+    values.insert(clearance, json!("0.2 mm"));
+    values.insert(length, json!("6 mm"));
+    run(&mut s, "config.row", json!({"name": "Loose", "values": values}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": "Loose", "thread_symbols": true}));
+    assert_eq!(scene_entry(&mut s, front), (json!("drawn"), Value::Null));
+    let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+    let mut sessions = ViewSessions::new(&s);
+    let drawn = sessions.of(&resolved).unwrap();
+    let key = drawn.model.state().bodies.iter().find(|b| b.name == "Key").unwrap().body.volume_at(1e-3).unwrap();
+    assert!((key - 40.0).abs() < 1e-9, "2 x 2 x 50 times the row's clearance of 0.2: {key}");
+    let (threads, _) = drawn_threads(&s, front);
+    let limits: Vec<f64> = threads.iter().filter(|t| t.0 == "Limit").map(|t| t.2.y).collect();
+    let roots: Vec<f64> = threads.iter().filter(|t| t.0 == "Root").map(|t| t.2.y - t.3.y).collect();
+    assert!(limits.len() == 1 && roots.len() == 2 && roots.iter().all(|l| (l - 3.0).abs() < 1e-6), "{threads:?}");
+}
+
+/// A view's list of failing features is that of the copy it draws: the sphere that fails in its
+/// row, and that its motion study's step puts right, is not listed (#30710).
+#[test]
+fn a_view_does_not_list_a_failure_its_motion_study_puts_right() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "R", "expression": "5 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.sphere", json!({"radius": "R"}));
+    run(&mut s, "config.configure", json!({"params": ["R"]}));
+    run(&mut s, "config.row", json!({"name": "Broken", "values": {"R": "-1 mm"}}));
+    run(&mut s, "motion.study", json!({"name": "Grow", "steps": 10, "params": [{"step": 5, "name": "R", "value": "4 mm"}]}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": "Broken", "pose": {"study": "Grow", "step": 0}}));
+    let says = json!("its configuration `Broken` rebuilds with 1 failing feature");
+    assert_eq!(scene_entry(&mut s, front), (json!("drawn"), says), "nothing is keyed yet at the first step");
+    edit_view(&mut s, front, json!({"pose": {"study": "Grow", "step": 5}}));
+    assert_eq!(scene_entry(&mut s, front), (json!("drawn"), Value::Null), "the step's radius builds");
 }
 
 /// #30710: thread symbols are refused where the view can't draw them, make no copy of a design with

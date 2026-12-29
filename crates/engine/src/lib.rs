@@ -10164,6 +10164,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
+        threads_as_symbols,
         joins_saved_as_one: _,
         weld_touches: _,
         copied_bodies: _,
@@ -10259,6 +10260,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *threads_as_symbols == b.threads_as_symbols
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params

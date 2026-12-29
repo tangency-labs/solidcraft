@@ -293,7 +293,7 @@ pub struct ViewOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configuration: Option<ViewConfiguration>,
     /// Whether it draws the design's modelled threads as thread symbols, as a cosmetic thread is
-    /// drawn ([`crate::Document::modelled_threads_to_symbols`]), instead of the grooves cut into
+    /// drawn ([`crate::Document::threads_as_symbols`]), instead of the grooves cut into
     /// its bodies: the grooves when no view of its chain sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_symbols: Option<bool>,
@@ -307,24 +307,10 @@ impl ViewOverrides {
 }
 
 impl crate::Document {
-    /// Whether a feature of the design cuts its thread into its body.
+    /// Whether a feature of the design, as far as its history is played, cuts its thread into its body.
     pub fn has_modelled_threads(&self) -> bool {
-        self.features.iter().any(|f| matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }))
-    }
-
-    /// Makes every thread the design's features cut into a body cosmetic, for a view that draws them
-    /// as symbols (#30710), with what only a cut thread takes (a clearance, a runout, a run to the
-    /// bottom) left out. A thread a body was imported with isn't one of its features, so it stays.
-    pub fn modelled_threads_to_symbols(&mut self) {
-        for f in &mut self.features {
-            match &mut f.kind {
-                FeatureKind::Thread { modeled, ease_out, to_bottom, clearance, .. } if *modeled => {
-                    (*modeled, *ease_out, *to_bottom, *clearance) = (false, None, false, None);
-                }
-                FeatureKind::Hole { modeled, ease_out, .. } if *modeled => (*modeled, *ease_out) = (false, None),
-                _ => {}
-            }
-        }
+        let mut played = self.features.iter().take(self.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
+        played.any(|f| matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }))
     }
 }
 

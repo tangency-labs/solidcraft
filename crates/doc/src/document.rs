@@ -8801,6 +8801,11 @@ pub struct Document {
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub tangents_estimated: bool,
+    /// Its modelled threads are drawn as symbols, in a drawing view's copy of the design (#30710): each sets
+    /// its face to the thread's size and cuts its chamfered ends as ever, but no groove, and is listed as a
+    /// cosmetic thread. Never saved; part of equality and of what a thread is evaluated from.
+    #[serde(skip)]
+    pub threads_as_symbols: bool,
     /// The joins that keep pieces which only touch in one body because an older build saved them so
     /// (#37253), by feature id: set with their [`Feature::touching`] as the design opens, and
     /// taken out when that is changed. One the user asked for one body is not among them. It changes no
@@ -9697,6 +9702,7 @@ impl Document {
             rounds_named_before: false,
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
+            threads_as_symbols: false,
             tangents_estimated: false,
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
@@ -10202,6 +10208,7 @@ impl Document {
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
+            threads_as_symbols,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
@@ -10326,6 +10333,7 @@ impl Document {
             && *format == other.format
             && *format_pending == other.format_pending
             && *certify_geometry == other.certify_geometry
+            && *threads_as_symbols == other.threads_as_symbols
             && *kernel == other.kernel
             && *reserved_body_names == other.reserved_body_names
             && *first_box_picks == other.first_box_picks

@@ -577,7 +577,7 @@ impl Choice {
     /// thread ([`crate::drawing_scene::Job::run`]). A row of the configuration table or a motion
     /// study with configuration/parameter keyframes does: on a key ([`ViewSessions::choice`]) it
     /// changes configuration or parameter values and rebuilds the design. So do thread symbols, whose
-    /// copy has its threads uncut. A plain position,
+    /// copy is built without the threads' grooves. A plain position,
     /// joint-only study, or exploded view doesn't: it only moves parts already built (0.02-0.38 ms
     /// a copy on the test assemblies), so any reader makes it, the window's frame paths included.
     pub fn evaluates(&self) -> bool {
@@ -712,7 +712,7 @@ impl<'a> ViewSessions<'a> {
 }
 
 /// A copy of `placed` as a view drawing `choice` draws it: with thread symbols, its modelled threads
-/// made cosmetic ([`solidcraft_doc::Document::modelled_threads_to_symbols`]); its configuration row put on it as
+/// only listed, not cut ([`solidcraft_doc::Document::threads_as_symbols`]); its configuration row put on it as
 /// `config.activate` puts one ([`crate::cmd::put_row`]: the row's values and rules, the design
 /// evaluated), then its position's joints driven to their values as `joint.drive` drives them (the
 /// limits, closed loops, motion links and contact sets alike), or to a study step's as `motion.play`
@@ -728,19 +728,16 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     let mut copy = placed.scratch();
     copy.clear_pending_moves();
     // The configuration first: the position and the explode start from the geometry it builds.
-    let mut failing = Vec::new();
     if choice.thread_symbols {
-        copy.doc_mut().modelled_threads_to_symbols();
+        copy.doc_mut().threads_as_symbols = true;
     }
     if let Some(row) = choice.configuration {
         copy.doc.configs.row(RowKey::Id(row)).ok_or(Unmeasured::NoConfiguration)?;
         // Whatever keeps it off is said as `NotConfigured`: the message, and the command it names, are dropped.
-        let put = crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD, crate::cmd::Failures::Refuse)
+        crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD, crate::cmd::Failures::Refuse)
             .map_err(|_| Unmeasured::NotConfigured)?;
-        failing = put.new_errors;
     } else if choice.thread_symbols {
         copy.refresh();
-        failing = new_failures(&placed.model.results, &copy.model.results);
     }
     // A study sets the values it keys, and the joints' other values follow the solve; joint values
     // set every value they give.
@@ -779,6 +776,10 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
             }
         }
     }
+    // Read off the copy as it is handed out: a study's step may have set right what the row or the
+    // symbols broke.
+    let rebuilt = choice.thread_symbols || choice.configuration.is_some();
+    let failing = if rebuilt { new_failures(&placed.model.results, &copy.model.results) } else { Vec::new() };
     Ok(ViewCopy { session: copy, failing })
 }
 
@@ -828,7 +829,8 @@ pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Opt
     let configuration = match view.configuration.value {
         ViewConfiguration::Row(id) if !failing.is_empty() => {
             let row = s.doc.configs.row(RowKey::Id(id)).map_or("", |row| row.name.as_str());
-            Some(format!("its configuration `{row}` rebuilds with {} failing feature{}", failing.len(), plural(failing.len())))
+            let symbols = if view.thread_symbols.value { ", with its threads as symbols," } else { "" };
+            Some(format!("its configuration `{row}`{symbols} rebuilds with {} failing feature{}", failing.len(), plural(failing.len())))
         }
         _ if view.thread_symbols.value && !failing.is_empty() => {
             Some(format!("with its threads as symbols it rebuilds with {} failing feature{}", failing.len(), plural(failing.len())))
