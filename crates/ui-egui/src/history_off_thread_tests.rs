@@ -4323,10 +4323,12 @@ fn a_copy_taken_out_during_the_paste_does_not_keep_the_others_unselected() {
 }
 
 /// A sheet that took the focus while a paste computed keeps its own picks when the copies are in
-/// (#42177 review).
+/// (#42177 review). One copy: here the view of the model is the active one, and a second copy that
+/// starts would take the focus back to it, as any command run there does.
 #[test]
 fn a_paste_that_ends_leaves_the_picks_of_a_focused_sheet() {
     let mut h = two_copied_parts();
+    h.app.copied_placements.truncate(1);
     let before = component_names(&h).len();
     let release = hold_work(&mut h);
     assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
@@ -4338,7 +4340,7 @@ fn a_paste_that_ends_leaves_the_picks_of_a_focused_sheet() {
         h.app.poll_deferred(&ctx);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(component_names(&h).len(), before + 2, "{:?}", status(&h));
+    assert_eq!(component_names(&h).len(), before + 1, "{:?}", status(&h));
     assert_eq!(h.app.session.selection, of_the_sheet);
     crate::drawing_workspace::select_receiver(&mut h.app, false);
     assert_eq!(h.app.session.selection.len(), 2, "the model's own picks, the two parts copied, come back");
