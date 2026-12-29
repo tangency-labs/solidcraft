@@ -806,6 +806,7 @@ pub use step_in::records::records_text;
 pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
 pub use step_in::step_import;
+pub use step_in::step_import_for_placements;
 pub use step_in::step_import_of_design;
 pub use step_in::step_import_selection_shared;
 pub use step_in::step_import_selection_shared_mode;

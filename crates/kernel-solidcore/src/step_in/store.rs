@@ -9,7 +9,7 @@
 //! body it selects, the tolerance heal preference, the rigor it is read under, and that identity:
 //! other bytes, settings, kernel or source are another entry, so the file is read again. An
 //! import is kept once SMLib's check of its parts has ended, unless a token stopped it: the
-//! import as read, with what the check found, the parts it healed, and each body's exact mass
+//! import as read, with what the check found, the parts it healed, and the available exact mass
 //! properties and tight bounding box. It comes back as the read did with that check run ended,
 //! so the design takes what the check found and healed as it does when a check ends after a read
 //! ([`crate::ImportChecks`]), without running it again, and every subsequent bounds or mass
@@ -149,7 +149,20 @@ impl crate::watch::Watch for UntilTheEnd {
 /// the caller waits. What is kept is a copy of the import as read, without its check, held until
 /// the check ends: the design may let go of the read before then (it keeps the bodies, not the
 /// import), and the check still stops when nobody holds the import any more.
-pub(super) fn keep_when_checked(store: Arc<dyn ImportStore>, key: String, imp: &StepImport) {
+pub(super) fn keep_when_checked(store: Arc<dyn ImportStore>, key: String, imp: &StepImport, skip_measures: &[u64]) {
+    // An index can be repeated, out of order or from an older import. Keep at most one
+    // flag per body and never index by an unchecked number from a design.
+    let mut omitted = Vec::new();
+    if !skip_measures.is_empty() {
+        omitted.resize(imp.bodies.len(), false);
+        for &i in skip_measures {
+            if let Ok(i) = usize::try_from(i)
+                && let Some(slot) = omitted.get_mut(i)
+            {
+                *slot = true;
+            }
+        }
+    }
     let checked = !imp.report.checks.is_empty();
     let mut read = imp.clone();
     read.report.checks = ImportChecks::default();
@@ -159,7 +172,7 @@ pub(super) fn keep_when_checked(store: Arc<dyn ImportStore>, key: String, imp: &
         let write = move || {
             let _pending = pending;
             let healed = heals.as_deref().map_or(&[][..], super::ImportHeals::bodies);
-            match encode_with(&read, checked.then_some((&issues[..], healed)), Arc::new(UntilTheEnd)) {
+            match encode_with(&read, checked.then_some((&issues[..], healed)), Arc::new(UntilTheEnd), &omitted) {
                 Ok(bytes) => store.write(&key, &bytes),
                 Err(e) => log::info!("a STEP import was not kept: {e}"),
             }
@@ -385,7 +398,7 @@ pub(super) fn encode_until(imp: &StepImport, until: Arc<dyn crate::watch::Watch>
     let healed = heals.as_deref().map_or(&[][..], super::ImportHeals::bodies);
     let mut read = imp.clone();
     read.report.checks = ImportChecks::default();
-    encode_with(&read, (!imp.report.checks.is_empty()).then_some((&found[..], healed)), until)
+    encode_with(&read, (!imp.report.checks.is_empty()).then_some((&found[..], healed)), until, &[])
 }
 
 /// Shared displays, numbered as first seen.
@@ -434,13 +447,21 @@ fn warm_measures(bodies: &[&crate::Body], until: Arc<dyn crate::watch::Watch>) {
 /// the native encoding of each body, of each healed part, and of each shared display's part (the
 /// model cache keeps placed copies the same way). The bodies are measured first, until `until` is
 /// cancelled ([`warm_measures`]).
-fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>, until: Arc<dyn crate::watch::Watch>) -> Result<Vec<u8>> {
+fn encode_with(
+    read: &StepImport,
+    check: Option<(&[ImportIssue], &[HealedBody])>,
+    until: Arc<dyn crate::watch::Watch>,
+    omitted: &[bool],
+) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("import", "step.keep");
-    let mut all_bodies: Vec<&crate::Body> = read.bodies.iter().map(|b| &b.body).collect();
+    // Keep every body and any measurement it already has. A later reader that uses
+    // a different set of placements can measure another body on demand.
+    let needed = |i| !omitted.get(i).copied().unwrap_or(false);
+    let mut warm: Vec<_> = read.bodies.iter().enumerate().filter(|(i, _)| needed(*i)).map(|(_, b)| &b.body).collect();
     if let Some((_, healed)) = check {
-        all_bodies.extend(healed.iter().map(|h| &h.body));
+        warm.extend(healed.iter().filter(|h| needed(h.index)).map(|h| &h.body));
     }
-    warm_measures(&all_bodies, until.clone());
+    warm_measures(&warm, until.clone());
     // Not asked of a body once `until` is cancelled: one being measured elsewhere is waited for.
     let measure = |body: &crate::Body| if until.cancelled() { KeptMeasure::default() } else { KeptMeasure::of(body) };
     let mut breps = Vec::new();

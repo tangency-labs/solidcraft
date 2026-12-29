@@ -2724,8 +2724,22 @@ pub fn step_import_of_design(
     closed_surface_models: bool,
     saved: &[StepNode],
 ) -> Result<std::sync::Arc<StepImport>> {
+    step_import_for_placements(text, workers, body_index, closed_surface_models, saved, &[])
+}
+
+/// As [`step_import_of_design`], without precomputing masses for copies that the design
+/// places as occurrences of another body. The indices are only a hint for the store.
+/// The import, its validation and its cache key still describe every body.
+pub fn step_import_for_placements(
+    text: &str,
+    workers: Option<usize>,
+    body_index: Option<usize>,
+    closed_surface_models: bool,
+    saved: &[StepNode],
+    skip_measures: &[u64],
+) -> Result<std::sync::Arc<StepImport>> {
     let workers = workers.unwrap_or_else(parallel::workers);
-    let mode = ReadMode { closed_surface_models, saved: None };
+    let mode = ReadMode { closed_surface_models, saved: None, skip_measures };
     let imp = step_import_selection_with_workers(text, workers, body_index, mode)?;
     // A body the design selected is read whichever shape it is of.
     if body_index.is_some() || !imp.chose_other_shapes_than(saved) {
@@ -2742,11 +2756,13 @@ struct ReadMode<'a> {
     /// The product tree of a design that holds other shapes of the file's parts than a new import
     /// reads ([`Reader::keep_shapes`]).
     saved: Option<&'a [StepNode]>,
+    // Does not affect the read, even on a miss. Only for warming the store.
+    skip_measures: &'a [u64],
 }
 
 impl Default for ReadMode<'_> {
     fn default() -> Self {
-        Self { closed_surface_models: true, saved: None }
+        Self { closed_surface_models: true, saved: None, skip_measures: &[] }
     }
 }
 
@@ -2822,7 +2838,7 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
     }
     crate::validation::reading(|| {
         LiveReading::with_selection_mode_options(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored, mode)?
-            .finish_shared()
+            .finish_shared(mode.skip_measures)
     })
 }
 
@@ -2926,6 +2942,9 @@ pub(crate) mod recent_for_tests {
 /// does not find it there: for tests of what a read finds elsewhere.
 #[doc(hidden)]
 pub fn forget_recent_step_imports() {
+    // A test holding the recent imports must be protected from clears as well as insertions.
+    #[cfg(test)]
+    let _others = recent_for_tests::wait();
     if let Ok(mut cache) = RECENT.lock() {
         cache.clear();
     }
@@ -3082,7 +3101,7 @@ impl StepReading {
     pub fn finish_shared(self) -> Result<Arc<StepImport>> {
         match self.state {
             ReadingState::Cached(imp) => Ok(imp),
-            ReadingState::Live(live) => live.finish_shared(),
+            ReadingState::Live(live) => live.finish_shared(&[]),
         }
     }
 }
@@ -3279,7 +3298,7 @@ impl LiveReading {
         let over = solidcraft_smlib::stop::current();
         let imp = self.finish_checking(over)?;
         if let Some((store, stored_key)) = stored {
-            store::keep_when_checked(store, stored_key, &imp);
+            store::keep_when_checked(store, stored_key, &imp, &[]);
         }
         settled(imp)
     }
@@ -3409,14 +3428,14 @@ impl LiveReading {
 
     /// The import, cached for the next read of the same text, with SMLib's check of its parts
     /// still running (`ImportReport::checks`; in the steps before, with no worker threads).
-    fn finish_shared(mut self) -> Result<Arc<StepImport>> {
+    fn finish_shared(mut self, skip_measures: &[u64]) -> Result<Arc<StepImport>> {
         let (key, small, heal, stored) = (self.key, self.small, self.heal, self.stored.take());
         let imp = Arc::new(self.finish_checking(None)?);
         if let Some(key) = key {
             remember(key, heal, &imp, small);
         }
         if let Some((store, stored_key)) = stored {
-            store::keep_when_checked(store, stored_key, &imp);
+            store::keep_when_checked(store, stored_key, &imp, skip_measures);
         }
         Ok(imp)
     }
