@@ -522,13 +522,13 @@ pub(crate) fn refresh(app: &mut SolveApp, now: f64) {
     m.shown_at = now;
 }
 
-/// The parts placed more than once in `world` (by [`ModelBody::placed_definition`]).
+/// The parts whose placements in `world` are drawn from one shared mesh, by
+/// [`ModelBody::placed_definition`]: every placed part, also one placed once. A part drawn from a
+/// plan of its own is planned and sent to the GPU again at every new place it is given, so picking
+/// up or letting go an assembly of hundreds of different parts held the window (#35177); from its
+/// shared mesh only the row with its place is new.
 pub(crate) fn repeated_parts(world: &ModelState) -> std::collections::HashSet<usize> {
-    let mut placements: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for id in world.bodies.iter().filter_map(ModelBody::placed_definition) {
-        *placements.entry(id).or_default() += 1;
-    }
-    placements.into_iter().filter(|(_, n)| *n > 1).map(|(id, _)| id).collect()
+    world.bodies.iter().filter_map(ModelBody::placed_definition).collect()
 }
 
 /// Make what the viewport draws `b` from, so its first frames do not make it on the window's
