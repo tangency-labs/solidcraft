@@ -2094,9 +2094,9 @@ crates/ui-egui/src/agent_chat/panel.rs:quote_selection_overlay components=2
 crates/ui-egui/src/agent_chat/panel.rs:scroll_while_selecting components=2
 crates/ui-egui/src/agent_chat/panel.rs:top_controls components=1
 crates/ui-egui/src/app_bar_custom.rs:bar components=2
-crates/ui-egui/src/body_gizmo.rs:View::project dot=3
+crates/ui-egui/src/body_gizmo.rs:View::project dot=2
 crates/ui-egui/src/body_gizmo.rs:drag_origin distance=1
-crates/ui-egui/src/body_gizmo.rs:raster cross=1,dot=3,normalized=1,triangles=1
+crates/ui-egui/src/body_gizmo.rs:raster cross=1,dot=1,normalized=1,triangles=1
 crates/ui-egui/src/bom_panel.rs:body components=1
 crates/ui-egui/src/broken_view_preview.rs:BreakPreview::place dot=1
 crates/ui-egui/src/broken_view_preview.rs:BreakPreview::show components=7,dot=8

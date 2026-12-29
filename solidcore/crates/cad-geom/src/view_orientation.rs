@@ -1,6 +1,7 @@
 //! A drawing view's line of sight and its turn in the paper plane, from the view's paper basis.
 //! The basis is paper x and paper y; the view looks along `y × x`. Also the orbit angles of a
-//! camera given by the point it looks from ([`eye_angles`]).
+//! camera given by the point it looks from ([`eye_angles`]), and which side of a body a picture
+//! shows ([`ViewSide`]).
 
 use cad_values::{Vec2, Vec3};
 
@@ -176,6 +177,39 @@ pub fn aligned_rotation(
     Ok((rotation.rem_euclid(360.0) + by).rem_euclid(360.0))
 }
 
+/// The side of a closed body that a picture without perspective shows: the one turned to the eye,
+/// or the far one, seen through the body from the same place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewSide {
+    /// The way the faces shown look.
+    toward: Vec3,
+}
+
+impl ViewSide {
+    /// The near side seen from the direction `eye` (a unit vector from the body), or with `far`
+    /// the side behind it.
+    #[must_use]
+    pub fn new(eye: Vec3, far: bool) -> ViewSide {
+        ViewSide {
+            toward: if far { -eye } else { eye },
+        }
+    }
+
+    /// How far `offset`, from any fixed point, lies toward the outside of this side: of two points
+    /// at one place in the picture, the one with more is the one shown.
+    #[must_use]
+    pub fn depth(&self, offset: Vec3) -> f64 {
+        offset.dot(self.toward)
+    }
+
+    /// How squarely a face with the outward unit normal `normal` is seen: 1 straight on, 0 edge-on
+    /// or when it is on the other side.
+    #[must_use]
+    pub fn squareness(&self, normal: Vec3) -> f64 {
+        normal.dot(self.toward).clamp(0.0, 1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use cad_values::{Vec2, Vec3};
@@ -286,5 +320,22 @@ mod tests {
         assert!(aligned_rotation([Vec2::ZERO; 2], false, 0.0, 0.0).is_err());
         assert!(aligned_rotation(first, false, f64::NAN, 0.0).is_err());
         assert!(aligned_rotation(first, false, 0.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn a_picture_shows_the_near_side_or_the_far_one() {
+        use super::ViewSide;
+        let eye = Vec3::new(0.6, 0.0, 0.8);
+        let (near, far) = (ViewSide::new(eye, false), ViewSide::new(eye, true));
+        for (normal, square) in [(eye, 1.0), (Vec3::Z, 0.8), (Vec3::Y, 0.0), (Vec3::X, 0.6)] {
+            assert_eq!(near.squareness(normal), square);
+            assert_eq!(far.squareness(-normal), square);
+            // A face shows on one side at most.
+            assert_eq!(far.squareness(normal), 0.0);
+        }
+        // Of two points in line with the eye the near side shows the nearer, the far side the other.
+        let (front, behind) = (eye * 2.0, eye * -3.0);
+        assert!(near.depth(front) > near.depth(behind));
+        assert!(far.depth(front) < far.depth(behind));
     }
 }

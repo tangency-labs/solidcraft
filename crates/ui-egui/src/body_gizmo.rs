@@ -17,6 +17,7 @@ use super::*;
 use crate::prefs::NavigatorTexture;
 use crate::view_gizmo::Shape;
 use cad_geom::det::DetMath;
+use cad_geom::view_orientation::ViewSide;
 use solidcraft_engine::geom::Mesh;
 use std::sync::{Arc, Mutex};
 
@@ -48,9 +49,10 @@ struct View {
     radius: f64,
     half: f64,
     k: f64,
-    basis: (Vec3, Vec3, Vec3),
-    /// The way the faces drawn look: toward the eye, or away from it for the far side.
-    toward: Vec3,
+    /// The picture's x and y (up).
+    across: (Vec3, Vec3),
+    /// Which side of the body is drawn.
+    shown: ViewSide,
 }
 
 impl View {
@@ -61,15 +63,14 @@ impl View {
         }
         let radius = (bounds.diagonal() * 0.5).max(1e-9);
         let half = side as f64 * 0.5;
-        let basis = cam.basis();
-        let toward = if far { -basis.2 } else { basis.2 };
-        Some(View { centre: bounds.center(), radius, half, k: (half - 1.0).max(0.5) / radius, basis, toward })
+        let (right, up, back) = cam.basis();
+        Some(View { centre: bounds.center(), radius, half, k: (half - 1.0).max(0.5) / radius, across: (right, up), shown: ViewSide::new(back, far) })
     }
-    /// Sample x and y (y down) and depth the way the faces drawn look: the greater hides the less.
+    /// Sample x and y (y down) and depth toward the side drawn: the greater hides the less.
     fn project(&self, v: Vec3) -> (f64, f64, f64) {
-        let (r, u, _) = self.basis;
+        let (r, u) = self.across;
         let d = v - self.centre;
-        (self.half + d.dot(r) * self.k, self.half - d.dot(u) * self.k, d.dot(self.toward))
+        (self.half + d.dot(r) * self.k, self.half - d.dot(u) * self.k, self.shown.depth(d))
     }
 }
 
@@ -112,15 +113,14 @@ fn raster(mesh: &Mesh, cam: &Camera, side: usize, far: bool) -> Raster {
     let n = side * side;
     let mut out = Raster { side, depth: vec![f64::NEG_INFINITY; n], tri: vec![NONE; n], shade: vec![0.0; n], edges: Vec::new() };
     let Some(view) = View::new(mesh, cam, side, far) else { return out };
-    let toward = view.toward;
     // The face shading: a face square to the eye is the full face colour, an edge-on one 72 %.
-    let shade = |n: Vec3| 0.72 + 0.28 * n.dot(toward).clamp(0.0, 1.0) as f32;
+    let shade = |n: Vec3| 0.72 + 0.28 * view.shown.squareness(n) as f32;
     let limit = (side - 1) as f64;
     for (i, t) in mesh.triangles.iter().enumerate() {
         let Some(p) = mesh.tri(t) else { continue };
         let Some(normal) = (p[1] - p[0]).cross(p[2] - p[0]).normalized() else { continue };
         // A closed body shows only the triangles facing the eye (its far side only the others).
-        if normal.dot(toward) <= 0.0 {
+        if view.shown.squareness(normal) <= 0.0 {
             continue;
         }
         let lit: [f32; 3] = std::array::from_fn(|j| {
