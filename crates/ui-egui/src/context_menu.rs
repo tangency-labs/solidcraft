@@ -5136,8 +5136,21 @@ mod tests {
         // A second press closes it, and so does Esc; neither picks anything.
         press(&mut h, device);
         assert!(h.app.viewport.context_menu.is_some());
-        press(&mut h, device);
+        // A right-click that the mouse's driver sends for that press is held back, also long after the last one.
+        let click = |pressed| egui::Event::PointerButton {
+            pos: pos2(700.0, 400.0),
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        buttons_hook(&mut h.app, &h.ctx, Buttons { device: Some(device.into()), ..Default::default() }, &mut egui::RawInput::default());
+        let seen = Buttons { device: Some(device.into()), down: ButtonSet::from_mask(0b10), ..Default::default() };
+        let time = Some(h.ctx.input(|i| i.time) + 1.0);
+        let mut raw = egui::RawInput { focused: true, time, events: vec![click(true), click(false)], ..Default::default() };
+        buttons_hook(&mut h.app, &h.ctx, seen, &mut raw);
+        assert_eq!(raw.events, [], "the closing press sends no click on");
         assert!(h.app.viewport.context_menu.is_none(), "the next press closes it");
+        h.frames(2);
         press(&mut h, device);
         h.step(&json!({"key":"Escape"})).unwrap();
         assert!(h.app.viewport.context_menu.is_none());

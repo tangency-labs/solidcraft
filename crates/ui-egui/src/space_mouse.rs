@@ -428,7 +428,8 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
     // Each button with a job for either kind of press: its short job, and its long job (the short
     // one when it has none of its own).
     let numbers: std::collections::BTreeSet<u8> = jobs.keys().chain(long_jobs.keys()).copied().collect();
-    let mut non_modifier_active = false;
+    // A press that closes a ring does no job, but a click the driver sends for it is held back too.
+    let mut non_modifier_active = closed_ring;
     for number in numbers {
         let short = jobs.get(&number);
         let long = long_jobs.get(&number).or(short);
