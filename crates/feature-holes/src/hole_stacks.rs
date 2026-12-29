@@ -38,7 +38,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use cad_geom::det::DetMath;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
@@ -264,10 +264,13 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
 }
 
 /// [`bores`] of `body`: its record's where solidcore holds it, else read from what the kernel
-/// holding it gives, with no record made. A face or an edge that kernel does not give is no wall.
+/// holding it gives, with no record made. Where that kernel does not give how far a wall or a cone
+/// whose material lies outside it reaches, the whole answer is its record's: a hole left out would
+/// look like no hole. (A record that cannot be made stands in as an empty one, which a caller finds
+/// with [`Body::brep_query`].)
 ///
 /// # Errors
-/// As [`bores`].
+/// As [`bores`], and where such a body has no record in this build.
 pub fn body_bores(body: &Body) -> Result<Vec<Bore>> {
     if body.held_body().is_none()
         && let Ok(record) = body.try_record()
@@ -292,7 +295,7 @@ pub fn body_bores(body: &Body) -> Result<Vec<Bore>> {
             }
         }
     }
-    let query = OnceCell::new();
+    let (query, unread) = (OnceCell::new(), Cell::new(false));
     let mut found = Rounds::default();
     for (face, used) in used.into_iter().enumerate() {
         let Some([first, last]) = used else { continue };
@@ -306,7 +309,15 @@ pub fn body_bores(body: &Body) -> Result<Vec<Bore>> {
         let Some(loops) = topology.face_loops(face) else { continue };
         let uses =
             count_uses(loops.iter().filter_map(|l| if let TopoLoop::Edges(edges) = l { Some(edges) } else { None }).flatten().map(|&(e, _)| e));
-        found.read(face, &surface, &uses, &edges, |point, axis| boundary_extent(body, &query, &loops, point, axis));
+        found.read(face, &surface, &uses, &edges, |point, axis| {
+            let extent = boundary_extent(body, &query, &loops, point, axis);
+            unread.set(unread.get() || extent.is_none());
+            extent
+        });
+        if unread.get() {
+            let record = body.try_record().map_err(|_| Refused { operation: OP, reason: "a hole whose depth the body's kernel does not give" })?;
+            return bores(record);
+        }
     }
     Ok(found.bores())
 }

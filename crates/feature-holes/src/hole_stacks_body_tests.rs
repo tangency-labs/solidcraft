@@ -57,10 +57,20 @@ fn a_mirrored_hole_is_still_a_bore() {
     }
 }
 
-/// A body whose kernel gives its topology, its exact faces and edges and points along its edges, and
-/// never its record: the answers of the body within.
+/// A body whose kernel gives its topology and its exact faces and edges, the answers of the body
+/// within, and points along its edges and its record only where it says so.
 #[derive(Debug)]
-struct NoRecord(solidcraft_kernel::Body);
+struct Given {
+    body: solidcraft_kernel::Body,
+    points: bool,
+    record: bool,
+}
+
+impl Given {
+    fn held(self) -> solidcraft_kernel::Body {
+        solidcraft_kernel::Body::held(std::sync::Arc::new(self))
+    }
+}
 
 #[derive(Debug)]
 struct ExactCurve(solidcraft_kernel::EdgeExact);
@@ -80,41 +90,48 @@ impl api::HeldCurve for ExactCurve {
     }
 }
 
-impl api::HeldBody for NoRecord {
+impl api::HeldBody for Given {
     fn backend(&self) -> api::BackendId {
         api::BackendId("no record")
     }
     fn export(&self) -> Result<api::Exported, api::BackendError> {
-        Err(api::BackendError::Unsupported("no record".into()))
+        if self.record {
+            Ok(api::Exported { record: self.body.record().clone(), history: None })
+        } else {
+            Err(api::BackendError::Unsupported("no record".into()))
+        }
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
     fn topology(&self) -> Option<Result<api::HeldTopology, api::BackendError>> {
-        Some(Ok(api::topology::of_record(self.0.record())))
+        Some(Ok(api::topology::of_record(self.body.record())))
     }
     fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], api::BackendError>> {
-        self.0.vertex_point(vertex as usize).map(|p| Ok([p.x, p.y, p.z]))
+        self.body.vertex_point(vertex as usize).map(|p| Ok([p.x, p.y, p.z]))
     }
     fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn api::HeldCurve>, api::BackendError>> {
-        self.0.edge_exact(edge as usize).map(|e| Ok(Box::new(ExactCurve(e)) as Box<dyn api::HeldCurve>))
+        self.body.edge_exact(edge as usize).map(|e| Ok(Box::new(ExactCurve(e)) as Box<dyn api::HeldCurve>))
     }
     fn face_exact(&self, face: u64) -> Option<Result<solidcraft_kernel::FaceExact, api::BackendError>> {
-        self.0.face_exact(face as usize).map(Ok)
+        self.body.face_exact(face as usize).map(Ok)
     }
     fn face_sense(&self, face: u64) -> Option<Result<bool, api::BackendError>> {
-        self.0.face_sense(face as usize).map(Ok)
+        self.body.face_sense(face as usize).map(Ok)
     }
     fn queries(&self) -> Option<Result<Box<dyn api::HeldQueries + '_>, api::BackendError>> {
-        Some(Ok(Box::new(EdgePoints(solidcraft_kernel::query::Query::of(&self.0)))))
+        Some(Ok(Box::new(EdgePoints(solidcraft_kernel::query::Query::of(&self.body), self.points))))
     }
 }
 
-/// Points along edges, and nothing else.
-struct EdgePoints<'a>(solidcraft_kernel::query::Query<'a>);
+/// Points along edges, where the second part says so, and nothing else.
+struct EdgePoints<'a>(solidcraft_kernel::query::Query<'a>, bool);
 
 impl api::HeldQueries for EdgePoints<'_> {
     fn edge_points(&self, edge: u64, sag: f64) -> Option<Vec<(f64, [f64; 3])>> {
+        if !self.1 {
+            return None;
+        }
         Some(self.0.edge_points(edge as usize, sag)?.into_iter().map(|(t, p)| (t, [p.x, p.y, p.z])).collect())
     }
     fn edge_at(&self, _: u64, _: f64) -> Option<([f64; 3], [f64; 3])> {
@@ -211,7 +228,7 @@ fn the_bores_of_a_held_body_are_read_with_no_record() {
         ("two", two, &[20.0, 20.0]),
         ("plain", plate(), &[]),
     ] {
-        let held = solidcraft_kernel::Body::held(std::sync::Arc::new(NoRecord(body.clone())));
+        let held = Given { body: body.clone(), points: true, record: false }.held();
         let (own, found) = (super::hole_bores(&body).unwrap(), super::hole_bores(&held).unwrap());
         assert_eq!(own.len(), depths.len(), "{what}: {own:?}");
         assert_eq!(found.len(), depths.len(), "{what}: {found:?}");
@@ -223,6 +240,42 @@ fn the_bores_of_a_held_body_are_read_with_no_record() {
         }
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}: no record is made");
     }
+}
+
+/// Where a kernel gives no points along a wall's edges, a wall whose edges need them (a bore leaning
+/// by the angle whose tangent is 3/4, 31 mm deep as above) is read from the record, and refused where
+/// there is none; it is not left out. A straight bore's circles need no points, nor a record.
+#[test]
+fn a_wall_whose_edges_a_kernel_does_not_place_is_read_from_the_record_or_refused() {
+    let bored = |axis: Vec3| {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60., 40., 20.)).unwrap();
+        boolean(&plate, &cylinder(Vec3::new(30., 20., 10.) - axis * 40., axis, 4.0, 80.0).unwrap(), BoolOp::Cut).unwrap().unwrap()
+    };
+    let o = crate::hole_stacks_data::Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
+    let (straight, leaning) = (bored(Vec3::Z), bored(Vec3::new(0.6, 0., 0.8)));
+    let depth = |bores: &[crate::hole_stacks::Bore]| bores.iter().map(|b| b.t[1] - b.t[0]).collect::<Vec<_>>();
+    for (body, record, want) in [(&straight, false, 20.0), (&leaning, true, 31.0)] {
+        let held = Given { body: body.clone(), points: false, record }.held();
+        let found = depth(&super::hole_bores(&held).unwrap());
+        assert!(found.len() == 1 && (found[0] - want).abs() < 2e-5, "{want}: {found:?}");
+        assert_eq!(hole_stacks(&[&held], &o).unwrap().lone.len(), 1, "{want}");
+    }
+    let held = Given { body: leaning, points: false, record: false }.held();
+    assert!(super::hole_bores(&held).is_err());
+    assert!(hole_stacks(&[&held], &o).is_err());
+}
+
+/// A mesh body has no faces to read: it is a body without holes, alone and beside a plate.
+#[test]
+fn a_mesh_body_is_one_without_holes() {
+    let corners = [Vec3::new(100., 0., 0.), Vec3::new(101., 0., 0.), Vec3::new(100., 1., 0.), Vec3::new(100., 0., 1.)];
+    let mesh = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+    assert!(mesh.is_mesh() && super::hole_bores(&mesh).unwrap().is_empty());
+    let plate = box_solid(Vec3::ZERO, Vec3::new(30., 40., 20.)).unwrap();
+    let holed = boolean(&plate, &cylinder(Vec3::new(20., 20., -5.), Vec3::Z, 5.0, 30.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let o = crate::hole_stacks_data::Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
+    let read = hole_stacks(&[&mesh, &holed], &o).unwrap();
+    assert!(read.stacks.is_empty() && read.lone.len() == 1 && read.lone[0].body == 1, "{read:?}");
 }
 
 /// A body of a kernel that gives neither its topology nor a record is refused, not taken for one

@@ -37,10 +37,10 @@ pub fn hole_bores(body: &Body) -> Result<Vec<Bore>, HoleStacksRefused> {
 
 /// `read`'s answer from `bodies`, refused where one of them cannot be read
 /// ([`Body::brep_query`]): its kernel gives neither what is asked nor a record, which would answer
-/// as a body without holes.
+/// as a body without holes. A mesh body has no faces to read: it is one without holes.
 fn readable<T>(bodies: &[&Body], read: impl FnOnce() -> Result<T, HoleStacksRefused>) -> Result<T, HoleStacksRefused> {
     let answer = read()?;
-    for b in bodies {
+    for b in bodies.iter().filter(|b| !b.is_mesh()) {
         b.brep_query("hole stacks", || Ok(())).map_err(|e| HoleStacksRefused(e.to_string()))?;
     }
     Ok(answer)
