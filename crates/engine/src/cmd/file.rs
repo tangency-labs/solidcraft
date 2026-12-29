@@ -13238,8 +13238,9 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        let (mut opened, _) = open("one-more.sc", &now, &saved);
+        let (mut opened, said) = open("one-more.sc", &now, &saved);
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
+        assert!(said.contains("also builds a body (100.000 mm³) from"), "the new one is named: {said}");
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
         }
@@ -13255,6 +13256,101 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(said.contains("This version also builds Body3") && said.contains("left out with Body1"), "{said}");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
+    }
+
+    /// A bar `long` by 10 by `high`, "A", with two slots across it from its top down to z = `floor`,
+    /// at 45 to 50 and 70 to 75, and its edge at x = 0, y = 0 rounded by `round`.
+    fn slotted_bar(long: f64, high: f64, floor: f64, round: f64) -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": long, "width": 10, "height": high})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[0, 0, high / 2.0]], "radius": round})).unwrap();
+        let plane = json!({"origin": [0, 0, floor], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        s.execute("sketch.create", &json!({"plane": plane, "name": "S"})).unwrap();
+        for x in [45, 70] {
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [x, -1], "p1": [x + 5, 11]})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let cut = json!({"sketch": "S", "profiles": "all", "distance": 20, "operation": "cut", "targets": ["A"]});
+        s.execute("solid.extrude", &cut).unwrap();
+        s
+    }
+
+    /// What `now`'s design shows once opened from a file with the model of `saved`, sorted by volume,
+    /// what the open says, and how many bodies one Undo shows.
+    fn opened_with(now: &Document, saved: &Session, unsure: bool) -> (Vec<(String, f64)>, String, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = with_stale_model(dir.path(), "bar.sc", now, &saved.model.saved(&saved.doc).unwrap());
+        if unsure {
+            crate::cmd::open_saved_model::SHORT_OF_WORK.with(|names| names.borrow_mut().push("A".into()));
+        }
+        let mut opened = Session::default();
+        let said = opened.execute("doc.open", &json!({"path": path})).unwrap()["warnings"].to_string();
+        crate::cmd::open_saved_model::SHORT_OF_WORK.with(|names| names.borrow_mut().clear());
+        let mut shown = volumes(&opened);
+        shown.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let _ = opened.execute("edit.undo", &json!({}));
+        (shown, said, volumes(&opened).len())
+    }
+
+    /// APP-182, decision 247: pieces only the rebuild has are shown and named, however the saved body
+    /// they were split from compares with its rebuild: the same, not verified, different, and beside a
+    /// step that no longer builds. The bar of 100 comes in pieces of 45, 20 and 25; the one saved was
+    /// only 47 long, so its slots left it one.
+    #[test]
+    fn pieces_only_the_rebuild_has_are_shown_and_named_beside_a_kept_body() {
+        let now = slotted_bar(100.0, 10.0, -1.0, 1.0);
+        let first = 45.0 * 10.0 * 10.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
+        let fails = {
+            let mut doc = (*now.doc).clone();
+            let fillet = doc.features.iter_mut().find_map(|f| match &mut f.kind {
+                solidcraft_doc::FeatureKind::Fillet { radius, .. } => Some(radius),
+                _ => None,
+            });
+            *fillet.unwrap() = "5000".into();
+            doc
+        };
+        let cases: [(&str, &Document, f64, bool, &str); 4] = [
+            ("the same", &now.doc, 10.0, false, ""),
+            ("not verified", &now.doc, 10.0, true, "could not be verified"),
+            ("different", &now.doc, 9.0, false, "A came out differently"),
+            ("a step fails", &fails, 10.0, false, "can't be rebuilt in this version"),
+        ];
+        for (case, doc, high, unsure, words) in cases {
+            let (shown, said, undone) = opened_with(doc, &slotted_bar(47.0, high, -1.0, 1.0), unsure);
+            let want = [2000.0, 2500.0, first * high / 10.0];
+            assert!(shown.len() == 3 && shown.iter().zip(want).all(|((_, v), want)| (v - want).abs() < 1e-6), "{case}: {shown:?}, {said}");
+            for (name, size) in [(&shown[0].0, "2000.000"), (&shown[1].0, "2500.000")] {
+                assert!(said.contains(&format!("{name} ({size} mm³) was not in the design when it was saved")), "{case}: {said}");
+            }
+            assert!(said.contains(words) && !said.contains("also builds"), "{case}: {said}");
+            assert_eq!(undone, 3, "{case}");
+        }
+    }
+
+    /// Of a bar saved in one piece that the rebuild parts, the pieces go with the saved bar, whose
+    /// material they are, and nothing is said of them. Where they stick out of it (it was saved 8 high,
+    /// they are 10), they can't be shown beside it, so each is named. The other way round, the pieces
+    /// that only the saved design has are kept, and said to be no longer built.
+    #[test]
+    fn pieces_of_a_body_saved_whole_are_not_shown_beside_it_and_saved_pieces_are_kept() {
+        let parted = slotted_bar(100.0, 10.0, -1.0, 1.0);
+        let whole = slotted_bar(100.0, 10.0, 5.0, 1.0);
+        let (shown, said, undone) = opened_with(&parted.doc, &whole, false);
+        assert!(shown.len() == 1 && said.contains("A came out differently"), "{shown:?}, {said}");
+        assert!(!said.contains("also builds") && !said.contains("was not in the design"), "{said}");
+        assert_eq!(undone, 3);
+
+        let (shown, said, _) = opened_with(&parted.doc, &slotted_bar(100.0, 8.0, 5.0, 1.0), false);
+        assert_eq!(shown.len(), 1, "{shown:?}, {said}");
+        let overlaps =
+            "as a body of its own. It may overlap a body that is kept as it was saved, so it is left out; Undo or Use Rebuilt Body shows it";
+        assert_eq!(said.matches(overlaps).count(), 2, "{said}");
+        assert!(said.contains("(2000.000 mm³)") && said.contains("(2500.000 mm³)"), "{said}");
+
+        let (shown, said, undone) = opened_with(&whole.doc, &parted, false);
+        assert_eq!(shown.len(), 3, "{shown:?}, {said}");
+        assert_eq!(said.matches("it is no longer built").count(), 2, "{said}");
+        assert_eq!(undone, 1);
     }
 
     /// A design opened from a model another build saved, whose rebuild here gives a body another

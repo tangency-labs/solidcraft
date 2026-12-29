@@ -18,7 +18,9 @@
 //! A body the rebuild has and the saved model has not is left out by a Remove feature where the step
 //! that makes it built when the design was saved too, and said: the design opens as saved. One of a
 //! step refused then, of an import or of a link is shown, and said. One that a body kept as it was
-//! saved already contains goes with the rebuilt one.
+//! saved already contains goes with the rebuilt one. A piece split off a body that is kept as saved is
+//! shown and said too where it shares no material with any saved body; where that can't be told it is
+//! left out and said.
 //! A sketch whose curves the rebuild put somewhere else, or no longer solves, is shown as rebuilt, and said
 //! ([`sketches_differing`]): there is no saved copy of a sketch to keep, and a body made from it is kept as above.
 //! A step that built when the design was saved and fails now is named. The bodies it works on that
@@ -1838,6 +1840,64 @@ fn made_of_saved(
     found
 }
 
+/// Whether the solids `a` and `b` are proved to share no material. Where the kernel can't tell from
+/// their distance (a saved body with a small fault of its own, #39067), their intersection is worked
+/// out: it must be empty either way round, and no point found inside both.
+fn proved_apart(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+    use solidcraft_kernel::{BoolOp, DistanceShape, MeshTolerance, Validation, boolean, interiors_disjoint, overlap_witness, validating};
+    interiors_disjoint(a, b).unwrap_or_else(|| {
+        if [a, b].iter().any(|body| body.is_mesh() || body.is_surface()) {
+            return false;
+        }
+        let empty = |a, b| matches!(validating(Validation::EachStep, || boolean(a, b, BoolOp::Intersect)).0, Ok(None));
+        let chord = 0.05;
+        let mesh = |body: &solidcraft_kernel::Body| body.mesh(&MeshTolerance::chord(chord));
+        empty(a, b)
+            && empty(b, a)
+            && mesh(a).is_ok_and(|ma| {
+                mesh(b).is_ok_and(|mb| matches!(overlap_witness(&DistanceShape::new(a, &ma, chord), &DistanceShape::new(b, &mb, chord)), Ok(None)))
+            })
+    })
+}
+
+/// Whether the rebuilt solid `piece` is proved to share no material with any body of `saved`, nor to
+/// be a part of the body it was split off that a later Move left behind ([`moved_with`]). Then it can
+/// be shown beside the bodies kept as saved. Never so for a sheet or a mesh, or where it can't be told.
+fn beside_all_saved(piece: &ModelBody, saved: &ModelState, rebuilt: &ModelState) -> bool {
+    let left_behind = came_from(piece, saved, rebuilt)
+        .is_some_and(|whole| moved_with(piece, rebuilt.body(&whole.name).unwrap_or(whole)).is_none_or(|there| !proved_apart(&there, &whole.body)));
+    !piece.body.is_mesh()
+        && !piece.body.is_surface()
+        && !left_behind
+        && saved.bodies.iter().all(|whole| whole.body.is_surface() || proved_apart(&piece.body, &whole.body))
+}
+
+/// The saved body that `piece` of the rebuild was split off, through the pieces between them.
+fn came_from<'a>(piece: &ModelBody, saved: &'a ModelState, rebuilt: &ModelState) -> Option<&'a ModelBody> {
+    let mut from = piece.split_from.as_deref();
+    for _ in 0..rebuilt.bodies.len() {
+        let Some(name) = from.filter(|name| saved.body(name).is_none()) else { break };
+        from = rebuilt.body(name).and_then(|parent| parent.split_from.as_deref());
+    }
+    from.and_then(|name| saved.body(name))
+}
+
+/// Whether a saved body holds all of `piece`: where it is, or where the Moves made of the body it was
+/// split off would have put it. The second is said only where it is proved: the two share the whole
+/// volume of the piece.
+fn held_by_a_saved(piece: &ModelBody, saved: &ModelState, rebuilt: &ModelState) -> bool {
+    use solidcraft_kernel::{BoolOp, Validation, boolean, measure, validating};
+    if saved.bodies.iter().any(|whole| lies_in(&piece.body, &whole.body)) {
+        return true;
+    }
+    let Some(whole) = came_from(piece, saved, rebuilt) else { return false };
+    let Some(there) = moved_with(piece, rebuilt.body(&whole.name).unwrap_or(whole)) else { return false };
+    let volume_of = |body: &solidcraft_kernel::Body| measure(body).ok().map(|m| m.volume);
+    let shared = || validating(Validation::EachStep, || boolean(&there, &whole.body, BoolOp::Intersect)).0.ok().flatten();
+    lies_in(&there, &whole.body)
+        && volume_of(&there).zip(shared().as_ref().and_then(volume_of)).is_some_and(|(all, held)| all > 0.0 && (all - held).abs() <= 1e-6 * all)
+}
+
 /// `piece` where it would be had each Move made of `whole` since moved it too: a Move names the
 /// bodies it moves, and the one that moved the saved whole leaves a piece the rebuild parts from it
 /// where it was. `None` where it can't be moved.
@@ -2169,10 +2229,21 @@ fn keep_bodies(
     let to_keep: Vec<&ModelBody> = candidates.iter().map(|(body, ..)| *body).collect();
     let mut of_saved = made_of_saved(&opened, &steps, saved_state, &rebuilt, &to_keep, unread);
     of_saved.retain(|name, _| !used.iter().any(|(_, bodies)| bodies.contains(name)));
+    // A piece whose material no saved body has is in the way of none: it stays, and is said ([`shown_new`]).
+    // One of the same step as a kept body is left out with it, and that is said below.
+    let of_its_step = |name: &String| to_keep.iter().any(|body| more_bodies(saved_state, &rebuilt, body, &spent, unread).contains(name));
+    let of_another_name = |name: &String| renamed.values().flatten().any(|other| other == name);
+    let new_pieces: BTreeSet<String> = rebuilt
+        .bodies
+        .iter()
+        .filter(|b| b.split_from.is_some() && new_here(&b.name) && !apart.contains(&b.name) && !of_another_name(&b.name) && !of_its_step(&b.name))
+        .filter(|b| beside_all_saved(b, saved_state, &rebuilt))
+        .map(|b| b.name.clone())
+        .collect();
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
     // stays (its features, its face references).
-    let (kept, new_left_out) = loop {
+    let (kept, new_left_out, taken) = loop {
         let mut doc: Document = (*opened).clone();
         let mut kept: Vec<Kept> = Vec::new();
         let mut failed: Vec<usize> = Vec::new();
@@ -2194,7 +2265,7 @@ fn keep_bodies(
             removed.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
             let made = of_saved.iter().filter(|(name, holder)| **holder == body.name && !apart.contains(*name));
             removed.extend(made.map(|(name, _)| name.clone()));
-            removed.retain(|name| !gone.contains(name) && !shown(name));
+            removed.retain(|name| !gone.contains(name) && !shown(name) && !new_pieces.contains(name));
             if !*still_built {
                 removed.remove(&body.name);
             }
@@ -2259,7 +2330,7 @@ fn keep_bodies(
             }
         }
         if failed.is_empty() {
-            break (kept, new_left_out);
+            break (kept, new_left_out, gone);
         }
         let mut index = 0;
         candidates.retain(|_| {
@@ -2375,7 +2446,8 @@ fn keep_bodies(
     }
     // A new piece of the step of a body kept as saved went with it: said, unless it is a saved body
     // under another name or made of one.
-    let with_kept: Vec<String> = kept
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    let mut with_kept: Vec<String> = kept
         .iter()
         .filter_map(|k| saved_state.body(&k.body))
         .flat_map(|body| more_bodies(saved_state, &rebuilt, body, &spent, unread).into_iter().map(move |name| (name, body)))
@@ -2383,6 +2455,7 @@ fn keep_bodies(
         .filter_map(|(name, body)| Some((rebuilt.body(&name)?, body)))
         .filter(|(new, body)| !lies_in(&new.body, &body.body))
         .map(|(new, body)| {
+            named.insert(new.name.clone());
             format!(
                 "This version also builds {}{}, which the saved design didn't have. It is left out with {}, which is kept as it was saved; Undo shows it",
                 new.name,
@@ -2391,6 +2464,33 @@ fn keep_bodies(
             )
         })
         .collect();
+    // Whatever else went with a kept body and has material that no saved body holds: never silently.
+    let from = |b: &ModelBody| opened.feature(b.feature).map_or_else(String::new, |f| format!(" from {}", f.name));
+    for new in rebuilt.bodies.iter().filter(|b| taken.contains(&b.name) && !named.contains(&b.name) && !spent.contains(&b.name)) {
+        if new_here(&new.name) {
+            if !of_another_name(&new.name) && !held_by_a_saved(new, saved_state, &rebuilt) {
+                let why = if beside_all_saved(new, saved_state, &rebuilt) {
+                    "It is made from a part of a body that is kept as it was saved"
+                } else {
+                    "It may overlap a body that is kept as it was saved"
+                };
+                with_kept.push(format!(
+                    "This version also builds {}{}{}, which the saved design didn't have as a body of its own. {why}, so it is left out; Undo or Use Rebuilt Body shows it",
+                    new.name,
+                    said_size(&new.name, &rebuilt),
+                    from(new)
+                ));
+            }
+        } else if !renamed.is_empty() && beside_all_saved(new, saved_state, &rebuilt) {
+            // The rebuild gave a new body the name of a saved one, and that one the next name.
+            with_kept.push(format!(
+                "This version also builds a body{}{} that the saved design didn't have, under the name {}. It is left out, because the body saved under that name is kept; Undo or Use Rebuilt Body shows it",
+                said_size(&new.name, &rebuilt),
+                from(new),
+                new.name
+            ));
+        }
+    }
     for k in &kept {
         warnings.push(kept_line(k, &said_of(design, saved_state, &k.body)));
         if let Some((_, component)) = linked_kept.iter().find(|(body, _)| *body == k.body) {

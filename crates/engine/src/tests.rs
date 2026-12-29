@@ -2691,6 +2691,8 @@ fn a_design_saved_before_a_notch_tip_parted_its_block_opens_without_a_piece_besi
         assert!(said.contains("came out differently"), "{file}: {said}");
         let kept = volumes(&s);
         assert!(same(&kept, &saved), "{file}: saved with {saved:?}, opens with {kept:?}");
+        // The piece is material the kept block has, also where a Move left it behind: no word of it.
+        assert!(!said.contains("also builds"), "{file}: {said}");
         run(&mut s, "edit.undo", json!({}));
         let rebuilt = volumes(&s);
         let total = |v: &[(String, f64)]| v.iter().map(|(_, v)| v).sum::<f64>();

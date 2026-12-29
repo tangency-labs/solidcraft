@@ -104,3 +104,24 @@ fn a_design_with_a_refused_split_and_later_steps_opens_as_it_was_saved() {
         assert!(volumes(&mut s).len() > saved, "{fixture}");
     }
 }
+
+/// APP-182, decision 247: the copies a mirror and a pattern make of the pieces of a board kept whole
+/// lie clear of it, and are left out by name with that reason. Where no such copy is made, nothing is
+/// said of the pieces, whose material the board has.
+#[test]
+fn copies_of_the_pieces_of_a_board_kept_whole_are_left_out_by_name() {
+    for (fixture, copies) in [
+        ("split-refused-then-split-0.70.0.sc", 0),
+        ("split-refused-then-mirrored-0.70.0.sc", 2),
+        ("split-refused-then-joined-0.70.0.sc", 0),
+        ("split-refused-then-whole-mirrored-0.70.0.sc", 0),
+        ("split-refused-between-patterns-0.70.0.sc", 2),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        let named = said.matches("It is made from a part of a body that is kept as it was saved, so it is left out").count();
+        assert!(named == copies && said.matches("also builds").count() == copies, "{fixture}: {said}");
+    }
+}
