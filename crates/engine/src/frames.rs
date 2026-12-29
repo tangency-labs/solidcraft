@@ -2417,6 +2417,13 @@ fn map_local_with_input(
                 for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
                     out[key] = serde_json::to_value(reference).ok()?;
                 }
+                // A crossing given back as saved lies in the world with the picks. One given by its
+                // number is found by the command.
+                if let solidcraft_doc::construct::PointDef::TwoEdges { crossing: Some(kept), .. }
+                | solidcraft_doc::construct::PointDef::EdgeAndPlane { crossing: Some(kept), .. } = def
+                {
+                    out["crossing"] = serde_json::to_value(kept).ok()?;
+                }
             }
         }
         return Some(out);

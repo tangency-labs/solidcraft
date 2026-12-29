@@ -984,5 +984,39 @@ impl Walk for PointDef {
             other => plane_exprs_mut(other.refs_mut(), f),
         }
     }
-    construct_geometry!();
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        for r in self.refs() {
+            r.walk_feature_refs(f, 0);
+        }
+    }
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        for r in self.refs_mut() {
+            r.walk_feature_refs_mut(f, 0);
+        }
+    }
+    /// A chosen crossing is where the picks were and how they ran there: it moves with them.
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        match self {
+            PointDef::TwoEdges { a, b, crossing: Some(c) } | PointDef::EdgeAndPlane { edge: a, plane: b, crossing: Some(c), .. } => {
+                f(Geo::Construct(a));
+                f(Geo::Construct(b));
+                f(Geo::Pos(&c.at));
+                f(Geo::Dir(&c.along));
+                f(Geo::Dir(&c.across));
+            }
+            other => other.refs().into_iter().for_each(|r| f(Geo::Construct(r))),
+        }
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        match self {
+            PointDef::TwoEdges { a, b, crossing: Some(c) } | PointDef::EdgeAndPlane { edge: a, plane: b, crossing: Some(c), .. } => {
+                f(Geo::Construct(a));
+                f(Geo::Construct(b));
+                f(Geo::Pos(&mut c.at));
+                f(Geo::Dir(&mut c.along));
+                f(Geo::Dir(&mut c.across));
+            }
+            other => other.refs_mut().into_iter().for_each(|r| f(Geo::Construct(r))),
+        }
+    }
 }

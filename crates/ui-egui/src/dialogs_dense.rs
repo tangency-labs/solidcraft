@@ -2308,16 +2308,51 @@ fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
     render(host, [Field::options("construct_options", vec![Field::toggle("construct_reverse", label, &mut d.reverse)])]);
 }
 
+/// The Crossing row of a point through two edges, or at an edge and a face (#36620): which of the
+/// places where the picks cross, or for two lines where those come closest.
+fn crossing_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    let Some(found) = super::crossing_choices(app, d) else { return false };
+    let mut labels = Vec::with_capacity(found.count + 1);
+    let gone = d.extra.contains_key(super::CROSSING) && found.chosen.is_none();
+    if gone {
+        labels.push(tr!("ui.construct_crossing.gone").to_owned());
+    }
+    if found.lines {
+        labels.push(tr!("ui.construct_crossing.lines").to_owned());
+    }
+    let first = labels.len();
+    labels.extend((1..=found.count).map(|place| tr!("ui.construct_crossing.place", place = &place.to_string(), count = &found.count.to_string())));
+    if labels.len() < 2 {
+        return false;
+    }
+    let shown = found.chosen.map_or(0, |place| first + place);
+    let mut picked = shown;
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let enter = render(host, [Field::choice("construct_crossing", tr!("ui.construct_crossing"), &mut picked, &labels)]);
+    if picked != shown {
+        match (picked + 1).checked_sub(first).filter(|place| *place > 0) {
+            Some(place) => {
+                d.extra.insert(super::CROSSING.into(), json!(place));
+            }
+            None => {
+                d.extra.remove(super::CROSSING);
+            }
+        }
+    }
+    enter
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
         return false;
     }
     let mut enter = false;
+    enter |= crossing_row(app, d, host);
     if super::shows_other_side(app, d)
         && let Kind::Construct { other_side: Some(other_side), .. } = &mut d.kind
     {
-        return render(host, [Field::toggle("other_side", "Other side", other_side)]);
+        return enter | render(host, [Field::toggle("other_side", "Other side", other_side)]);
     }
     if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { .. } | crate::dialogs_surface::Surf::Boundary { .. })) {
         d.mode_drafts.kept_shape = crate::dialogs_surface::KeptShape::of(&d.extra, selection::items(&d.inputs, 0).len());

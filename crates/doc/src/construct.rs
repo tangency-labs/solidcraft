@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::api::record::brep::Curve;
+use solidcraft_kernel::curves::{KeptMeet, Meet, Meets};
 use solidcraft_kernel::datum::DatumRefusal;
 use solidcraft_kernel::{self as kernel, FaceSurface};
 
@@ -125,19 +126,30 @@ pub enum AxisDef {
 pub enum PointDef {
     /// At a vertex, sketch point or fixed point.
     At { point: GeoRef },
-    /// Where two edges (lines) meet, or come closest.
-    TwoEdges { a: GeoRef, b: GeoRef },
+    /// Where two edges (lines) meet, or come closest. Where one of them is no line, or a
+    /// `crossing` is chosen, where the two curves themselves cross or touch, within their ends
+    /// (#36620).
+    TwoEdges {
+        a: GeoRef,
+        b: GeoRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crossing: Option<KeptMeet>,
+    },
     /// Where three planes meet.
     ThreePlanes { a: GeoRef, b: GeoRef, c: GeoRef },
     /// The centre of a circular edge, a sphere or a torus.
     Center { of: GeoRef },
     /// Where an edge or curve crosses a plane. Where it crosses at two points, as a round edge
     /// does, `other_side` takes the second (`edge_plane_points` puts them in order, #33741).
+    /// `plane` can be a curved face, which the curve itself has to cross or touch; `crossing` is
+    /// then the place chosen, as it can be on a plane (#36620).
     EdgeAndPlane {
         edge: GeoRef,
         plane: GeoRef,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         other_side: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crossing: Option<KeptMeet>,
     },
     /// At a fraction `t` (0…1) of the way along an edge or sketch curve. With `chain`, an edge
     /// brings the edges that continue it tangentially and `t` runs along all of them (#26900).
@@ -2377,16 +2389,20 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             GeoRef::Face { .. } => picked_centre(ctx, of),
             _ => centre(ctx, of),
         },
-        PointDef::TwoEdges { a, b } => kernel::datum::lines_closest(line(ctx, a)?, line(ctx, b)?).map_err(|e| worded(Asked::TwoEdges, e)),
+        PointDef::TwoEdges { a, b, .. } => match two_lines(ctx, d) {
+            Some([a, b]) => kernel::datum::lines_closest(a, b).map_err(|e| worded(Asked::TwoEdges, e)),
+            None => crossing_point(ctx, d).map_err(|e| no_curve(ctx, a, b, e)),
+        },
         PointDef::ThreePlanes { a, b, c } => {
             let (pa, pb, pc) = (plane(ctx, a)?, plane(ctx, b)?, plane(ctx, c)?);
             kernel::datum::three_planes(&pa, &pb, &pc).map_err(|e| worded(Asked::ThreePlanes, e))
         }
-        PointDef::EdgeAndPlane { edge, plane: p, other_side } => match edge_plane_points(ctx, edge, p)?.as_slice() {
+        PointDef::EdgeAndPlane { plane: p, crossing, .. } if crossing.is_some() || curved_face(ctx, p).is_some() => crossing_point(ctx, d),
+        PointDef::EdgeAndPlane { edge, plane: p, other_side, .. } => match edge_plane_points(ctx, edge, p)?.as_slice() {
             [] => Err(bad("the curve does not cross the plane")),
             [q] => Ok(*q),
             [first, second] => Ok(if *other_side { *second } else { *first }),
-            _ => Err(bad("the curve crosses the plane more than twice")),
+            _ => Err(bad("the curve crosses the plane more than twice: choose a crossing")),
         },
         PointDef::AlongPath { path, t, chain } => {
             let t = Document::eval_in(ctx.vals, t, Kind::Unitless)?;
@@ -2423,6 +2439,211 @@ fn curve_pieces(ctx: &Ctx, g: &GeoRef) -> Result<Vec<solidcraft_sketch::WireCurv
         }
         _ => Vec::new(),
     })
+}
+
+/// The two lines a point through two edges takes, where it takes lines: both picks have one (a
+/// round edge its axis) and no crossing of the curves themselves is chosen.
+fn two_lines(ctx: &Ctx, def: &PointDef) -> Option<[(Vec3, Vec3); 2]> {
+    match def {
+        PointDef::TwoEdges { a, b, crossing: None } => Some([line(ctx, a).ok()?, line(ctx, b).ok()?]),
+        _ => None,
+    }
+}
+
+/// The picked face, where it is not flat; `None` for a plane and for a face that is not found.
+fn curved_face<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Option<(&'a ModelBody, usize)> {
+    let (b, face) = face_pick(ctx.st, g).ok()?;
+    (!matches!(kernel::face_surface(&b.body, face), Some(FaceSurface::Plane { .. }))).then_some((b, face))
+}
+
+/// A picked curve itself, as exact pieces: a sketch curve or a model edge between its ends, or the
+/// whole of an axis. An edge or an axis that is a line runs the way of `before`, where it is given:
+/// its own direction is not the design's.
+fn whole_curve(ctx: &Ctx, g: &GeoRef, before: Option<Vec3>) -> Result<Vec<(Curve, [f64; 2])>> {
+    let (curve, interval) = match g {
+        GeoRef::SketchCurve { sketch, curve } => {
+            let ss = ctx.st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+            return exact_sketch_curve(ss, curve)?.map_err(|why| match why {
+                NotExact::Missing => DocError::Unknown(format!("curve `{curve}`")),
+                _ => bad("the sketch curve is held as points and has no exact curve to cross: pick another"),
+            });
+        }
+        GeoRef::Edge { at, name } => {
+            let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+            let edge = b.body.edge_exact(i).ok_or_else(|| bad("the edge has no exact curve to cross"))?;
+            (edge.form.unwrap_or(edge.curve), edge.interval)
+        }
+        _ => {
+            let (from, along) = line(ctx, g)?;
+            (Curve::Line { start: from.into(), end: (from + along).into() }, [f64::NEG_INFINITY, f64::INFINITY])
+        }
+    };
+    Ok(vec![match (curve, before) {
+        (Curve::Line { start, end }, Some(before)) => {
+            let ([start, end], interval) = cad_geom::curve_meet::run_along([start.into(), end.into()], interval, before);
+            (Curve::Line { start: start.into(), end: end.into() }, interval)
+        }
+        (curve, _) => (curve, interval),
+    }])
+}
+
+/// Every place where the picks of a point through two edges, or at an edge and a plane or face,
+/// cross or touch, on their exact curves and surfaces and inside their bounds.
+fn meets(ctx: &Ctx, def: &PointDef) -> Result<Meets> {
+    let (first, second, crossing) = match def {
+        PointDef::TwoEdges { a, b, crossing } => (a, b, crossing),
+        PointDef::EdgeAndPlane { edge, plane, crossing, .. } => (edge, plane, crossing),
+        _ => return Err(bad("the point is not where two things cross")),
+    };
+    let failed = |e: kernel::curves::CurveRefused| bad(e.to_string());
+    let a = whole_curve(ctx, first, crossing.map(|c| c.along))?;
+    let a: Vec<_> = a.iter().map(|(curve, interval)| (curve, *interval)).collect();
+    if matches!(def, PointDef::TwoEdges { .. }) {
+        let b = whole_curve(ctx, second, crossing.map(|c| c.across))?;
+        let b: Vec<_> = b.iter().map(|(curve, interval)| (curve, *interval)).collect();
+        return match (a.as_slice(), b.as_slice()) {
+            ([(_, [f64::NEG_INFINITY, _])], [(_, [f64::NEG_INFINITY, _])]) => {
+                Err(bad("two axes have no ends to cross between: pick an edge or a curve"))
+            }
+            _ => kernel::curves::curves_meet(&a, &b).map_err(failed),
+        };
+    }
+    match curved_face(ctx, second) {
+        Some((b, face)) => Ok(b.body.curve_meets_face(face, &a)?),
+        None => {
+            let p = plane(ctx, second)?;
+            if let ([(_, [f64::NEG_INFINITY, _])], Ok((from, along))) = (a.as_slice(), line(ctx, first)) {
+                let at = kernel::datum::line_meets_plane((from, along), &p).map_err(|e| worded(Asked::EdgeAndPlane, e))?;
+                let across = p.normal();
+                let touch = cad_geom::curve_meet::touches(along, across, true);
+                return Ok(Meets { points: vec![Meet { at, along, across, touch }], on_surface: true, ..Meets::default() });
+            }
+            kernel::curves::curve_meets_plane(&a, &p).map_err(failed)
+        }
+    }
+}
+
+/// [`meets`], where there is a place to take: refused where the two run along each other, which is
+/// no single point, and where they do not meet.
+fn places(ctx: &Ctx, def: &PointDef) -> Result<Meets> {
+    let meets = meets(ctx, def)?;
+    let surface = matches!(def, PointDef::EdgeAndPlane { .. });
+    if !meets.shared.is_empty() {
+        return Err(bad(if surface {
+            "the curve overlaps the face or plane along a stretch: there is no single point"
+        } else {
+            "the curves overlap along a stretch: there is no single point"
+        }));
+    }
+    if meets.points.is_empty() {
+        return Err(bad(if surface { "the curve does not cross or touch the face or plane" } else { "the curves do not cross or touch" }));
+    }
+    Ok(meets)
+}
+
+/// The place chosen among those where the picks cross, or the first one where none is.
+fn crossing_point(ctx: &Ctx, def: &PointDef) -> Result<Vec3> {
+    let meets = places(ctx, def)?;
+    let at = match crossing_of(def) {
+        Some(kept) => cad_geom::curve_meet::follow(&meets, kept).ok_or_else(|| bad("the chosen crossing is gone: choose another"))?,
+        None => 0,
+    };
+    meets.points.get(at).map(|m| m.at).ok_or_else(|| bad("the chosen crossing is gone: choose another"))
+}
+
+/// Why two picks that are not both lines have no curves to cross: a pick that is no curve at all
+/// keeps the words it had.
+fn no_curve(ctx: &Ctx, a: &GeoRef, b: &GeoRef, e: DocError) -> DocError {
+    let curve = |g: &GeoRef| matches!(g, GeoRef::Edge { .. } | GeoRef::SketchCurve { .. });
+    [a, b].into_iter().filter(|g| !curve(g)).find_map(|g| line(ctx, g).err()).unwrap_or(e)
+}
+
+/// The crossing a point keeps.
+fn crossing_of(def: &PointDef) -> Option<&KeptMeet> {
+    match def {
+        PointDef::TwoEdges { crossing, .. } | PointDef::EdgeAndPlane { crossing, .. } => crossing.as_ref(),
+        _ => None,
+    }
+}
+
+/// The crossings a point can be chosen at ([`crossings`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crossings {
+    /// How many there are, in order along the first pick.
+    pub count: usize,
+    /// The one the point is at, from 0; `None` where the kept one is gone, and where the point is
+    /// where the picks' lines meet or come closest.
+    pub chosen: Option<usize>,
+    /// Whether the picks have lines as well, which the point takes while no crossing is chosen.
+    pub lines: bool,
+}
+
+/// The crossings to choose from for a point through two edges, or at an edge and a plane or face;
+/// `None` for another point, for one whose picks do not cross, and for one on a plane that needs no
+/// choice or has Other side ([`has_other_side`]). `def` and `st` are in the frame of `component`,
+/// the point's own.
+pub fn crossings(doc: &Document, st: &ModelState, component: u64, def: &PointDef) -> Option<Crossings> {
+    let (vals, _) = doc.param_values();
+    let ctx = Ctx { doc, vals: &vals, st, depth: 0, component };
+    let meets = places(&ctx, def).ok()?;
+    let count = meets.points.len();
+    let kept = crossing_of(def);
+    let lines = match def {
+        PointDef::TwoEdges { a, b, .. } => match (line(&ctx, a), line(&ctx, b)) {
+            (Ok(a), Ok(b)) => {
+                // Two straight edges that cross do so where their lines meet: nothing to choose.
+                let same = |m: &Meet| kernel::datum::lines_closest(a, b).is_ok_and(|p| p.dist(m.at) <= 1e-6);
+                if kept.is_none() && count == 1 && meets.points.iter().all(same) {
+                    return None;
+                }
+                true
+            }
+            _ => false,
+        },
+        PointDef::EdgeAndPlane { plane, .. } => {
+            if kept.is_none() && count <= 2 && curved_face(&ctx, plane).is_none() {
+                return None;
+            }
+            false
+        }
+        _ => false,
+    };
+    let chosen = match kept {
+        Some(kept) => cad_geom::curve_meet::follow(&meets, kept),
+        None => (!lines).then_some(0),
+    };
+    Some(Crossings { count, chosen, lines })
+}
+
+/// Has a point through two edges, or at an edge and a plane or face, keep the crossing `choice`
+/// (from 0, in order along the first pick). Without a choice it keeps the first where it is made of
+/// a crossing, and nothing where it takes the picks' lines or a plane, as it always did. `def` and
+/// `st` as for [`crossings`].
+///
+/// # Errors
+/// Picks that do not cross or that overlap, and a `choice` past the crossings.
+pub fn keep_crossing(doc: &Document, st: &ModelState, component: u64, def: &mut PointDef, choice: Option<usize>) -> Result<()> {
+    let (vals, _) = doc.param_values();
+    let ctx = Ctx { doc, vals: &vals, st, depth: 0, component };
+    let by_default = match &*def {
+        PointDef::TwoEdges { .. } => two_lines(&ctx, def).is_none(),
+        PointDef::EdgeAndPlane { plane, .. } => curved_face(&ctx, plane).is_some(),
+        _ => return Ok(()),
+    };
+    if choice.is_none() && !by_default {
+        return Ok(());
+    }
+    let meets = match (&*def, places(&ctx, def)) {
+        (_, Ok(meets)) => meets,
+        (PointDef::TwoEdges { a, b, .. }, Err(e)) => return Err(no_curve(&ctx, a, b, e)),
+        (_, Err(e)) => return Err(e),
+    };
+    let kept = cad_geom::curve_meet::keep(&meets, choice.unwrap_or(0));
+    let kept = kept.ok_or_else(|| bad(format!("there is no such crossing: the picks cross or touch at {} place(s)", meets.points.len())))?;
+    if let PointDef::TwoEdges { crossing, .. } | PointDef::EdgeAndPlane { crossing, .. } = def {
+        *crossing = Some(kept);
+    }
+    Ok(())
 }
 
 /// Where a picked edge or curve crosses or touches a plane. A line, or a round edge whose axis
@@ -2805,7 +3026,7 @@ impl PointDef {
         match self {
             PointDef::At { point } => vec![point],
             PointDef::Center { of } => vec![of],
-            PointDef::TwoEdges { a, b } => vec![a, b],
+            PointDef::TwoEdges { a, b, .. } => vec![a, b],
             PointDef::Average { points } => points.iter().collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
@@ -2817,7 +3038,7 @@ impl PointDef {
         match self {
             PointDef::At { point } => vec![point],
             PointDef::Center { of } => vec![of],
-            PointDef::TwoEdges { a, b } => vec![a, b],
+            PointDef::TwoEdges { a, b, .. } => vec![a, b],
             PointDef::Average { points } => points.iter_mut().collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],

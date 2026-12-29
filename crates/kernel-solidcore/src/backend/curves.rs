@@ -2,10 +2,10 @@
 //! made before the interface existed, its refusal's words kept whole.
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
+use solidcore_ops::{curve, curve_fit, curve_knots, curve_meet, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{
-    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, Meets, PlanarBsplineClosest, PlaneSection,
 };
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -68,6 +68,14 @@ impl Curves for Solidcore {
 
     fn plane_section(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<PlaneSection, CurveRefused> {
         curve::plane_section(curve, interval, plane).map_err(refused)
+    }
+
+    fn curves_meet(&self, a: &[(&Curve, [f64; 2])], b: &[(&Curve, [f64; 2])]) -> Result<Meets, CurveRefused> {
+        curve_meet::curves_meet(a, b).map_err(refused)
+    }
+
+    fn curve_meets_plane(&self, pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Meets, CurveRefused> {
+        curve_meet::curve_meets_plane(pieces, plane).map_err(refused)
     }
 
     fn closest_point(&self, curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Option<CurvePoint>, CurveRefused> {

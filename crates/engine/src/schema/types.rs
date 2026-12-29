@@ -2128,6 +2128,47 @@ impl JsonSchema for GeoRefParam {
     }
 }
 
+/// Which of the places where two picks cross a construction point is at: its number, or the
+/// crossing as saved. Kept as given, for the handler; whether there are that many is its check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrossingParam(pub Value);
+
+impl<'de> Deserialize<'de> for CrossingParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let saved = v.is_object() && serde_json::from_value::<cad_values::curve_query::KeptMeet>(v.clone()).is_ok();
+        if saved || v.as_u64().is_some_and(|n| n >= 1) {
+            Ok(CrossingParam(v))
+        } else {
+            Err(D::Error::custom("must be a whole number from 1, or a crossing as saved"))
+        }
+    }
+}
+
+impl JsonSchema for CrossingParam {
+    fn schema_name() -> Cow<'static, str> {
+        "Crossing".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let c = coordinate();
+        let vector = json!({"type": "array", "items": c, "minItems": 3, "maxItems": 3});
+        json_schema!({
+            "description": "Which crossing: its number, from 1, or the crossing as saved ({\"at\", \"along\", \"across\", \"place\", \"of\"}, as timeline.inspect gives it back).",
+            "anyOf": [
+                {"type": "integer", "minimum": 1},
+                {
+                    "type": "object",
+                    "properties": {
+                        "at": vector, "along": vector, "across": vector,
+                        "place": {"type": "integer", "minimum": 0}, "of": {"type": "integer", "minimum": 0}
+                    },
+                    "required": ["at", "along", "across", "place", "of"]
+                }
+            ]
+        })
+    }
+}
+
 /// A construction plane's `base`, as `construct.plane.offset` and `construct.plane.at_angle`
 /// read it: a planar face of a body when it has `face` (as `sketch::face::capture` reads it),
 /// otherwise a [`PlaneParam`]. Kept as given, for the handler.

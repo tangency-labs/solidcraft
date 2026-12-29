@@ -1161,6 +1161,9 @@ pub struct Dialog {
     path_chain: std::cell::RefCell<Option<PathChain>>,
     /// Whether the picks of Point At Edge And Plane cross at two points, read once per pick.
     two_crossings: Option<TwoCrossings>,
+    /// The crossings a point through two edges, or at an edge and a face, can be chosen at, read
+    /// once per pick (#36620). The choice itself is `extra`'s [`CROSSING`], sent with the rest.
+    crossing_choice: Option<CrossingChoice>,
     /// Parting Draft's Split check ([`parting_draft_flat_back`]) for the picks it was worked out
     /// for: the row reads it on every repaint, and editing a placed feature it maps the plane
     /// through the placed world before the feature, too slow for each frame.
@@ -1249,11 +1252,67 @@ struct TwoCrossings {
     found: bool,
 }
 
+/// The parameter of a point's chosen crossing: its number from 1, or the crossing as saved.
+const CROSSING: &str = "crossing";
+
+/// The commands that take a [`CROSSING`].
+const CROSSING_POINTS: [&str; 2] = ["construct.point.two_edges", "construct.point.edge_plane"];
+
+/// [`Dialog::crossing_choice`] for the picks of one model.
+#[derive(Clone, Debug)]
+struct CrossingChoice {
+    revision: u64,
+    /// The point's component and where it is shown.
+    component: (u64, solidcraft_engine::doc::Mat),
+    picks: Value,
+    chosen: Option<Value>,
+    found: Option<solidcraft_engine::doc::construct::Crossings>,
+}
+
+/// The crossings a point through two edges, or at an edge and a plane or face, can be chosen at,
+/// for its Crossing row (#36620). New picks let the choice go; a reopened point keeps its saved one
+/// while its picks stay.
+pub(crate) fn crossing_choices(app: &SolveApp, d: &mut Dialog) -> Option<solidcraft_engine::doc::construct::Crossings> {
+    if !matches!(d.kind, Kind::Construct { command, .. } if CROSSING_POINTS.contains(&command)) {
+        return None;
+    }
+    let Some((command, mut picks)) = feature_commands(app, d, false).ok().and_then(|commands| commands.into_iter().next()) else {
+        // A pick is missing. A choice made for the picks there were is not one for the next.
+        if d.crossing_choice.take().is_some() {
+            d.extra.remove(CROSSING);
+        }
+        return None;
+    };
+    let mut chosen = picks.as_object_mut().and_then(|p| p.remove(CROSSING));
+    let s = &app.session;
+    let own = d.editing.and_then(|(id, _)| s.doc.feature(id)).map_or(s.active_component, |f| f.component);
+    let (revision, component) = (s.revision, (own, feature_frame(s, own)));
+    if d.crossing_choice.as_ref().is_some_and(|kept| kept.picks != picks) {
+        d.extra.remove(CROSSING);
+        chosen = None;
+    }
+    if let Some(kept) = &d.crossing_choice
+        && kept.revision == revision
+        && kept.component == component
+        && kept.picks == picks
+        && kept.chosen == chosen
+    {
+        return kept.found;
+    }
+    let mut params = picks.clone();
+    if let Some(chosen) = &chosen {
+        params[CROSSING] = chosen.clone();
+    }
+    let found = solidcraft_engine::cmd::point_crossings(s, &command, &params, own);
+    d.crossing_choice = Some(CrossingChoice { revision, component, picks, chosen, found });
+    found
+}
+
 /// Whether Point At Edge And Plane shows Other side: its edge crosses its plane at two points
 /// (#33741). New picks with one crossing or none untick it; a reopened point keeps its saved
 /// choice while its saved picks stay.
 pub(crate) fn shows_other_side(app: &SolveApp, d: &mut Dialog) -> bool {
-    if !matches!(d.kind, Kind::Construct { other_side: Some(_), .. }) {
+    if !matches!(d.kind, Kind::Construct { other_side: Some(_), .. }) || d.extra.contains_key(CROSSING) {
         return false;
     }
     let Some((_, mut picks)) = feature_commands(app, d, false).ok().and_then(|commands| commands.into_iter().next()) else { return false };
@@ -1686,6 +1745,7 @@ impl Dialog {
             shell_chain: Default::default(),
             path_chain: Default::default(),
             two_crossings: None,
+            crossing_choice: None,
             parting_flat_back: Default::default(),
             pick_listing: Default::default(),
             press_pull: false,
@@ -15469,7 +15529,13 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
         ),
         "construct.point.center" => ("construct.point.center", "POINT AT CENTER", &[("Circle or sphere", FACES | CURVE, "of", false)]),
         "construct.point.edge_plane" => {
-            ("construct.point.edge_plane", "POINT AT EDGE AND PLANE", &[("Edge", CURVE | AXES, "edge", false), ("Plane", PLANE, "plane", false)])
+            // A curved face is crossed itself (#36620).
+            const SURFACE: Accept = PLANE | FACES;
+            (
+                "construct.point.edge_plane",
+                "POINT AT EDGE AND PLANE",
+                &[("Edge", CURVE | AXES, "edge", false), ("Face or plane", SURFACE, "plane", false)],
+            )
         }
         "construct.point.along_path" => ("construct.point.along_path", "POINT ALONG PATH", &[("Path", CURVE, "path", false)]),
         "construct.point.average" => ("construct.point.average", "POINT AT AVERAGE OF POINTS", &[("Points", POINT, "points", true)]),
@@ -17912,6 +17978,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 (&mut d.kind, def)
             {
                 *other_side = Some(*saved);
+            }
+            // The crossing as saved, in the world like the picks, until another is chosen.
+            if let solidcraft_engine::doc::construct::PointDef::TwoEdges { crossing: Some(kept), .. }
+            | solidcraft_engine::doc::construct::PointDef::EdgeAndPlane { crossing: Some(kept), .. } = def
+            {
+                d.extra.insert(CROSSING.into(), serde_json::to_value(kept).ok()?);
             }
             for input in &mut d.inputs {
                 input.items.clear();

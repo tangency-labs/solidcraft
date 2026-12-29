@@ -149,6 +149,8 @@ construction_axis
   moves: def.a.plane.axis_dir[0], def.a.plane.axis_dir[1], def.a.plane.axis_origin[0], def.a.plane.axis_origin[1], def.a.plane.axis_origin[2], def.b.plane.axis_dir[0], def.b.plane.axis_dir[1], def.b.plane.axis_origin[0], def.b.plane.axis_origin[1], def.b.plane.axis_origin[2]
 construction_point_planes
   moves: def.a.plane.axis_dir[0], def.a.plane.axis_dir[1], def.a.plane.axis_origin[0], def.a.plane.axis_origin[1], def.a.plane.axis_origin[2], def.b.plane.axis_dir[0], def.b.plane.axis_dir[1], def.b.plane.axis_origin[0], def.b.plane.axis_origin[1], def.b.plane.axis_origin[2], def.c.plane.axis_dir[0], def.c.plane.axis_dir[1], def.c.plane.axis_origin[0], def.c.plane.axis_origin[1], def.c.plane.axis_origin[2]
+construction_point_crossing
+  moves: def.crossing.across[0], def.crossing.across[2], def.crossing.along[0], def.crossing.along[1], def.crossing.at[0], def.crossing.at[1], def.crossing.at[2], def.edge.at[0], def.edge.at[1], def.edge.at[2], def.plane.at[0], def.plane.at[1], def.plane.at[2]
 construction_point_along
   moves: def.path.at[0], def.path.at[1], def.path.at[2]
 split_face
