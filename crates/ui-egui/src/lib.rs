@@ -2967,6 +2967,14 @@ impl SolveApp {
                         self.set_status(language.diagnostic(w).to_string(), false);
                     }
                 }
+                // A joint that can't move its parts (both in one import that is still locked), or that
+                // moved one to a limit, says so (#40329). One that doesn't hold says why below, as an
+                // error (`joint_conflict_status`), so its reason isn't given twice.
+                "joint.create" | "joint.as_built" if joint_conflict(v).is_none() => {
+                    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(w.to_string(), false);
+                    }
+                }
                 // A linked design that couldn't be read keeps its bodies without history, the joints
                 // a flexible occurrence had go, and the kept parts move on their own: say each, so
                 // every one is in Messages and the last is on the status line (#34020). Its notices,
@@ -5519,6 +5527,7 @@ impl SolveApp {
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
+        v.extend(sketch_tools::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
         // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).
         v.extend(sketch_attachment_ui::highlighted(self));
@@ -6870,6 +6879,9 @@ impl SolveApp {
             self.drop_paths(&dropped);
         }
         let watch = self.design_watch;
+        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            tool_form::adapter::expire_pending(ctx);
+        }
         control::publish_design(self, watch);
         // The end of the logic (requests followed, updates, the design published) is a step of
         // its own: a pass of logic alone ends here, and a frame held there is placed.
@@ -7281,6 +7293,7 @@ impl SolveApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         let watch = self.design_watch;
+        tool_form::adapter::finish_paint(ui.ctx());
         control::publish_design(self, watch);
         // Last, over everything drawn: a plugin's tint over the panels, then its pass for the frame.
         #[cfg(not(target_arch = "wasm32"))]
@@ -8182,18 +8195,20 @@ fn unground_joint_status(app: &mut SolveApp, language: solidcraft_ui_text::Local
     }
 }
 
+/// The joint a command's reply `v` is about, with its conflict, when it doesn't hold.
+fn joint_conflict(v: &Value) -> Option<(u64, &Value)> {
+    let id = v.get("joint").and_then(Value::as_u64)?;
+    let conflicts = v.get("conflicts").and_then(Value::as_array)?;
+    conflicts.iter().find(|c| c.get("joint").and_then(Value::as_u64) == Some(id)).map(|c| (id, c))
+}
+
 /// A joint just made or changed that doesn't hold says why in Messages, as an error: the joint
 /// is kept, but nothing moved (#12867). Between two grounded parts, or a grounded part and the
 /// root, it says so, and how to let it place one; any other conflict gives the solver's reason.
 fn joint_conflict_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
     use i18n::LocaleNames;
 
-    let Some(id) = v.get("joint").and_then(Value::as_u64) else { return };
-    let Some(conflict) =
-        v.get("conflicts").and_then(Value::as_array).into_iter().flatten().find(|c| c.get("joint").and_then(Value::as_u64) == Some(id))
-    else {
-        return;
-    };
+    let Some((id, conflict)) = joint_conflict(v) else { return };
     let doc = &app.session.doc;
     let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == id) else { return };
     let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded).map(|x| language.given_name(&x.name));
