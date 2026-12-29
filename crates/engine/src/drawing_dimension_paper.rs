@@ -105,6 +105,9 @@ const TOL_HORIZ_GAP_MM: f64 = 0.7;
 const LIMIT_PREFIX_GAP_MM: f64 = 0.4;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
+/// How near an end of what it measures a line between the ends is put, when a drag's text would carry it past
+/// that end to where no offset draws it.
+const NEAREST_END_MM: f64 = 0.01;
 /// How far apart a baseline set's dimension lines stand on paper: room for a 3.5 mm text and its
 /// gaps. Until the drafting profile (#4896, W09d) gives it a rule of its own, a set's spacing
 /// follows its dimension's text height ([`stack_mm_for`]).
@@ -897,10 +900,14 @@ fn pieces(
         }
         // The tube's circle on the view, as an arc's radius.
         (DimensionKind::Torus { .. }, &[centre, start, mid, end]) => Some(vec![radial(centre, [start, mid, end], false, offset, place, text())?]),
-        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => across([a0, a1], [b0, b1], LinearDirection::Aligned, offset, place, text()),
-        (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1]) => {
-            across([a0, a1], [b0, b1], *direction, offset, place, text())
-        }
+        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => dimension
+            .between_mm
+            .and_then(|at| between([a0, a1], [b0, b1], LinearDirection::Aligned, at, place, text()))
+            .or_else(|| across([a0, a1], [b0, b1], LinearDirection::Aligned, offset, place, text())),
+        (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1]) => dimension
+            .between_mm
+            .and_then(|at| between([a0, a1], [b0, b1], *direction, at, place, text()))
+            .or_else(|| across([a0, a1], [b0, b1], *direction, offset, place, text())),
         _ => None,
     }
 }
@@ -948,7 +955,7 @@ pub(crate) enum NotDragged {
     TextWaits,
 }
 
-/// [`dragged_with`], its text set in the drawing's `lettering` when the drag needs its size: the form
+/// [`placed_with`], its text set in the drawing's `lettering` when the drag needs its size: the form
 /// the layout tests drag by.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -963,10 +970,136 @@ pub(crate) fn dragged(
     shape: ViewShape<'_>,
     drag: Drag,
     text_height_mm: f64,
-) -> Result<(f64, TextPlace), NotDragged> {
+) -> Result<Placed, NotDragged> {
     // The text's half size, which a linear one's lift above its line depends on: set only when asked.
     let half = || half_of(&set_dimension_text(resolved, dimension.role, lettering, text_height_mm));
-    dragged_with(dimension, resolved, frame, rotation, breaks, text_direction, shape, drag, &half)
+    placed_with(dimension, resolved, frame, rotation, breaks, text_direction, shape, drag, &half)
+}
+
+/// Where a drag puts a dimension: its offset and text place, and for a cylinder's line between its
+/// ends its `between_mm` (none otherwise, which clears one it had).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Placed {
+    pub offset: f64,
+    pub text: TextPlace,
+    pub between: Option<f64>,
+}
+
+/// A line across a cylinder, silhouettes or faces dragged between their ends: its `between_mm` and text place; none
+/// when the drag falls past an end, or the view shows the cylinder end-on, so [`dragged_with`]
+/// places it. Its text's centre dragged puts the line as far across as it is less the lift above the line; the
+/// line dragged puts a text that doesn't fit between the ends past one of them ([`beside_ends`]).
+#[allow(clippy::too_many_arguments)]
+fn between_dragged(
+    dimension: &Dimension,
+    resolved: &Resolved,
+    frame: &ViewFrame,
+    rotation: f64,
+    breaks: Option<&BreakMap>,
+    text_direction: TextDirection,
+    drag: Drag,
+    half: &dyn Fn() -> Result<Vec2, NotDragged>,
+) -> Result<Option<(f64, TextPlace)>, NotDragged> {
+    let turn = Turn::of(rotation);
+    let on = anchor_points(resolved, frame, turn, breaks).ok_or(NotDragged::NoPlace)?;
+    let &[a0, a1, b0, b1] = on.as_slice() else { return Ok(None) };
+    let (a, b) = ([a0, a1], [b0, b1]);
+    let direction = match &dimension.kind {
+        DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. } => *direction,
+        _ => LinearDirection::Aligned,
+    };
+    let Some((_, _, coords)) = across_ends(a, b, direction, 1.0) else { return Ok(None) };
+    let Some((lo, hi)) = shared_span(a, b, coords) else { return Ok(None) };
+    let drag = match drag {
+        Drag::Text(p) => Drag::Text(turn.back(p)),
+        Drag::Line(p) => Drag::Line(turn.back(p)),
+    };
+    let first = match drag {
+        Drag::Text(p) | Drag::Line(p) => coords.across(p),
+    };
+    // A text's lift lies across the line, so a line through the first guess shows how far to move it.
+    let Some((p, q)) = at_across(a, first, coords).zip(at_across(b, first, coords)) else { return Ok(None) };
+    let (moved, place) = linear_dragged(p, q, coords, dimension.text, &text_direction.sizes(), drag, half)?;
+    let line = first + moved;
+    let inside = |at: f64| at > lo + SAME_POINT_MM && at < hi - SAME_POINT_MM;
+    if !inside(first) && !inside(line) {
+        return Ok(None);
+    }
+    // A text whose lift carries its line past an end, from a point inside: the line stands past that end, as
+    // an offset puts it, with the text where it was dragged. Where no offset does (the two run out at
+    // different places), the line stays at the nearest place inside, so the drag isn't refused.
+    if !inside(line) && across_dragged(a, b, direction, dimension.text, &text_direction.sizes(), drag, half).is_ok() {
+        return Ok(None);
+    }
+    let line = line.max(lo + NEAREST_END_MM).min(hi - NEAREST_END_MM);
+    let place = match (drag, place) {
+        (Drag::Line(to), TextPlace::Centred) => at_across(a, line, coords)
+            .zip(at_across(b, line, coords))
+            .map_or(place, |ends| beside_ends(ends, coords, &text_direction.sizes(), turn, to, half)),
+        _ => place,
+    };
+    Ok(inside(line).then_some((line - lo, place)))
+}
+
+/// The place of a text too long to stand between the `ends` its line runs between, for a drag of the
+/// line to `to`: past the end `to` is nearer, as far along as `to` is, but clear of the arrow's tail
+/// there. Such a line lies across the model, so the text needs a way out of what is drawn beside the
+/// ends. Centred when the text fits between them, and where the layout puts a centred one that
+/// doesn't ([`DimText::Across`]), so that it still follows the model there. A level text is laid out on
+/// paper, the view turned by `turn`, as [`laid_out`] does: how long it is along the line depends on that.
+fn beside_ends(
+    (p, q): (Vec2, Vec2),
+    coords: LineCoords,
+    sizes: &DimSizes,
+    turn: Turn,
+    to: Vec2,
+    half: &dyn Fn() -> Result<Vec2, NotDragged>,
+) -> TextPlace {
+    let Ok(half) = half() else { return TextPlace::Centred };
+    let middle = (p + q) * 0.5;
+    let turn = if sizes.above { Turn::default() } else { turn };
+    let on_paper = DimFrame::Linear { p0: turn.on(p), p1: turn.on(q), dir: turn.on(coords.unit) };
+    let usual = turn.back(dim_layout_sized(&on_paper, DimText::Across(0.0), sizes, half, [None, None]).text);
+    // Its lift above the line lies across it.
+    let nearest = coords.along(usual - middle);
+    if nearest.abs() <= SAME_POINT_MM {
+        return TextPlace::Centred;
+    }
+    let wanted = coords.along(to - middle);
+    let along = wanted.abs().max(nearest.abs()).copysign(wanted);
+    // From the very middle it goes the usual way, whatever the rounding.
+    if wanted.abs() <= SAME_POINT_MM || (along - nearest).abs() <= SAME_POINT_MM {
+        return TextPlace::Centred;
+    }
+    let at = usual + coords.unit * (along - nearest);
+    TextPlace::At([at.x, at.y])
+}
+
+/// [`dragged_with`] as a [`Placed`]: a cylinder's, silhouettes' or faces' line dragged between their
+/// ends is put there ([`between_dragged`]); anywhere else it is placed by its offset, with no `between_mm`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn placed_with(
+    dimension: &Dimension,
+    resolved: &Resolved,
+    frame: &ViewFrame,
+    rotation: f64,
+    breaks: Option<&BreakMap>,
+    text_direction: TextDirection,
+    shape: ViewShape<'_>,
+    drag: Drag,
+    half: &dyn Fn() -> Result<Vec2, NotDragged>,
+) -> Result<Placed, NotDragged> {
+    if matches!(dimension.kind, DimensionKind::Cylinder { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. }) {
+        let across = between_dragged(dimension, resolved, frame, rotation, breaks, text_direction, drag, half)?;
+        if let Some((between_mm, text)) = across {
+            return Ok(Placed { offset: dimension.offset_mm, text, between: Some(between_mm) });
+        }
+    }
+    dragged_with(dimension, resolved, frame, rotation, breaks, text_direction, shape, drag, half).map(|(offset, text)| Placed {
+        offset,
+        text,
+        between: None,
+    })
 }
 
 /// `text`'s half size for a drag, or why a drag can't have it yet.
@@ -1094,6 +1227,37 @@ fn linear_dragged(
             (encode_text(&frame, p - lift).y, TextPlace::At([p.x, p.y]))
         }
     })
+}
+
+/// The span across the line `coords` runs along that two silhouettes share: from the lower of their
+/// ends to the higher of theirs, both inside both. None when they share none.
+fn shared_span(a: [Vec2; 2], b: [Vec2; 2], coords: LineCoords) -> Option<(f64, f64)> {
+    let range = |[p, q]: [Vec2; 2]| (coords.across(p).min(coords.across(q)), coords.across(p).max(coords.across(q)));
+    let ((a_lo, a_hi), (b_lo, b_hi)) = (range(a), range(b));
+    let (lo, hi) = (a_lo.max(b_lo), a_hi.min(b_hi));
+    (lo < hi).then_some((lo, hi))
+}
+
+/// The point of the silhouette `a` (the line through its two ends) that is `across` the line `coords`
+/// runs along. None for one that runs along that line.
+fn at_across(a: [Vec2; 2], across: f64, coords: LineCoords) -> Option<Vec2> {
+    let [p, q] = a;
+    let (from, to) = (coords.across(p), coords.across(q));
+    ((to - from).abs() > 1e-9).then(|| p + (q - p) * ((across - from) / (to - from)))
+}
+
+/// A line across two silhouettes or faces, `at` millimetres from the lower end of what they share
+/// ([`shared_span`]), between them, drawn with no extension lines. None when `at` has left that
+/// span (the model changed): the dimension is then laid out past an end as it is by its offset.
+fn between(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, at: f64, place: &TextPlace, text: Text) -> Option<Vec<Piece>> {
+    let (_, _, coords) = across_ends(a, b, direction, 1.0)?;
+    let (lo, hi) = shared_span(a, b, coords)?;
+    let line = lo + at;
+    if !(line > lo + SAME_POINT_MM && line < hi - SAME_POINT_MM) {
+        return None;
+    }
+    let (p, q) = at_across(a, line, coords).zip(at_across(b, line, coords))?;
+    Some(vec![linear(p, q, coords, 0.0, place, text)])
 }
 
 /// A line across two silhouettes or faces ([`across`]) dragged: on the side whose ends give an offset of

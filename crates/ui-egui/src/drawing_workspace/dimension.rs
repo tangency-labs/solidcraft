@@ -1049,7 +1049,9 @@ impl Draft {
         };
         if self.snap.as_ref().is_none_or(stale) {
             let snaps = solidcraft_engine::cmd::drawing_dimension_preview_snaps(&app.session, &params).ok();
-            self.snap = Some((params["kind"].clone(), snaps.and_then(|read| TextSnap::of_reply(&read, point))));
+            let before = self.snap.take().filter(|(kind, _)| *kind == params["kind"]).and_then(|(_, snap)| snap);
+            let snap = snaps.and_then(|read| TextSnap::of_reply(&read, point)).map(|snap| snap.after(before.as_ref()));
+            self.snap = Some((params["kind"].clone(), snap));
         }
         self.snap.as_mut().and_then(|(_, snap)| snap.as_mut()).map_or(point, |snap| snap.pointer(point, at, free))
     }
