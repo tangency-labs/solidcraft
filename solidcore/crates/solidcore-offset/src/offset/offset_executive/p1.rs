@@ -1409,15 +1409,25 @@ impl OffsetExecutive {
             }
         }
         let (held, bands) = (&self.edge_bounds, &self.eliminated_bands);
-        let (tangency, round, tori) = (
+        let (tangency, round, tori, not_followed) = (
             self.tangency_tol_radians,
             &self.carries_round,
             self.reads_tori,
+            &self.not_followed,
         );
         let made = solidcore_kernel::work_out_beside(kernel, edges.len(), |k, i| {
             edges.get(i).map(|&edge| {
                 held.of_edge(
-                    k, original, edge, &moved, &kept, bands, tangency, round, tori,
+                    k,
+                    original,
+                    edge,
+                    &moved,
+                    &kept,
+                    bands,
+                    tangency,
+                    round,
+                    tori,
+                    not_followed,
                 )
             })
         });

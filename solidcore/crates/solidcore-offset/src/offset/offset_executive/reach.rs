@@ -5464,7 +5464,8 @@ impl EdgeBounds {
     /// The bounds the reach of `faceuse`'s face asks of its edge `e` alone, found ahead of
     /// that reach, as [`local_extension_reach_across`] finds and records them there. A refusal
     /// is left to the reach itself, which meets it again; what was bounded before it is
-    /// recorded.
+    /// recorded. `not_followed` is that reach's own set: a bound says nothing of the set it was
+    /// found with.
     #[allow(clippy::too_many_arguments)] // those of `local_extension_reach_across`
     pub(super) fn of_edge(
         &self,
@@ -5477,6 +5478,7 @@ impl EdgeBounds {
         tangency_tol_radians: f64,
         round: &Rounds,
         tori: bool,
+        not_followed: &BTreeSet<crate::topology::EdgeId>,
     ) -> Self {
         let mut bounds = Self {
             held: BTreeMap::new(),
@@ -5495,6 +5497,7 @@ impl EdgeBounds {
             &mut bounds,
             round,
             tori,
+            not_followed,
         );
         bounds
     }
@@ -12473,7 +12476,18 @@ mod tests {
             for e in crate::topology::topology_traverser::face_edges(&b, f).unwrap() {
                 let edge = (faceuse_of(&b, f), e);
                 let round = &Rounds::ALL;
-                let found = ahead.of_edge(&k, &b, edge, &moved, &kept, &[], 1e-3, round, false);
+                let found = ahead.of_edge(
+                    &k,
+                    &b,
+                    edge,
+                    &moved,
+                    &kept,
+                    &[],
+                    1e-3,
+                    round,
+                    false,
+                    &BTreeSet::new(),
+                );
                 ahead.take(found);
             }
         }
