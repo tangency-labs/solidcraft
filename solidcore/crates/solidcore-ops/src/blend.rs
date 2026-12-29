@@ -3512,10 +3512,11 @@ fn overflow_first(
             }
             // too large alone, but one that overflows runs on into it: its round there ends on
             // that one's, not on the faces it does not fit beside alone
-            Err(Refused::Error(Error::NoRoom | Error::TooLarge { .. }))
-                if stopped.overflow.is_none()
-                    && !overflowing.contains(&e)
-                    && chained_to_one_of(k, b, edges, e, overflowing)? => {}
+            Err(Refused::Error(
+                Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. },
+            )) if stopped.overflow.is_none()
+                && !overflowing.contains(&e)
+                && chained_to_one_of(k, b, edges, e, overflowing)? => {}
             Err(Refused::Error(why)) if stopped.overflow.is_none() => return Ok(Err(why)),
             Err(Refused::Corner(_)) => {
                 return Ok(Err(Error::Unsupported(
@@ -3618,9 +3619,9 @@ fn overflow_first(
         Ok(made) => made.faces,
         // carried on straight past its end, the round going first can miss the face it is to end
         // on, where the pick it runs on into turns away: the ball rolled along both does not
-        Err(Error::NoRoom) => {
+        Err(no_room @ (Error::NoRoom | Error::NoRoomBecause { .. })) => {
             let Some((whole, log)) = whole else {
-                return Ok(Err(Error::NoRoom));
+                return Ok(Err(no_room));
             };
             let all = (edges, sizes, edge_turns);
             let mut ended = None;
@@ -3636,7 +3637,7 @@ fn overflow_first(
                     }
                 })
             })?;
-            return Ok(kept.ok_or_else(|| ended.unwrap_or(Error::NoRoom)));
+            return Ok(kept.ok_or_else(|| ended.unwrap_or(no_room)));
         }
         Err(e) => return Ok(Err(e)),
     };
