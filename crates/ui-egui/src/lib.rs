@@ -6616,6 +6616,11 @@ impl SolveApp {
             }
         }
         self.follow_view_request(true);
+        // A second pick sets the top of the view (#38905). Turning to the other side, the view keeps
+        // it up all the way: from straight above to straight below it would tip over on the way.
+        if self.session.selection.len() > 1 {
+            self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
+        }
         self.home.open = false;
     }
 

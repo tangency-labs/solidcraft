@@ -1174,19 +1174,11 @@ mod tests {
         assert_eq!(s.undo.len(), undo);
     }
 
-    /// The world direction from the target to a mark 5 mm along `along`, as the screen shows it:
-    /// how far right and how far up.
-    fn on_screen(cam: &Camera, along: Vec3) -> [f64; 2] {
-        let mark = cam.target + along * 5.0;
-        let (x, y, _) = cam.to_screen(mark, 800.0, 600.0, 100.0).unwrap();
-        let (x0, y0, _) = cam.to_screen(cam.target, 800.0, 600.0, 100.0).unwrap();
-        let length = cad_geom::det::hypot(x - x0, y - y0);
-        [(x - x0) / length, (y0 - y) / length]
-    }
-
+    /// A mark 5 mm along `along` from the target is straight above the target on the screen.
     fn points_up(cam: &Camera, along: Vec3) {
-        let [right, up] = on_screen(cam, along);
-        assert!(right.abs() < 1e-6 && (up - 1.0).abs() < 1e-6, "{along:?} is at {right}, {up}: {cam:?}");
+        let (x, y, _) = cam.to_screen(cam.target + along * 5.0, 800.0, 600.0, 100.0).unwrap();
+        let (x0, y0, _) = cam.to_screen(cam.target, 800.0, 600.0, 100.0).unwrap();
+        assert!((x - x0).abs() < 1e-5 && y < y0 - 1.0, "{along:?} is at {x}, {y}, the target at {x0}, {y0}: {cam:?}");
     }
 
     /// #38905: the block and the picks of the issue. The second face's outward normal points up
