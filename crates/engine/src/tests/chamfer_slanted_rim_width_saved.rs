@@ -172,6 +172,40 @@ fn a_chamfer_on_a_notched_square_rim_keeps_its_size() {
     assert!((got - 574.8557).abs() < 0.02, "{got}");
 }
 
+/// #37481: `chamfer-two-pin-rims-0.70.0.sc`, saved by SolidCraft 0.70.0, is a bar of radius
+/// R = 12.224774050643182 and length 90 along X, two pins of radius r = 4.972966415941464
+/// through its top (from the bar's axis to h = R + 12 above it, 40 apart), and both rims chamfered
+/// 0.827 in one step. 0.70.0 used one offset for each whole rim, so both came out too small.
+///
+/// Before the chamfers the part is the bar and the pins outside it, pi R^2 90 + 2 (pi r^2 h - I),
+/// where I, the part of a pin inside the bar, is the integral of sqrt(R^2 - y^2) over the pin's
+/// disk, 929.70187: 44159.38534.
+///
+/// The chamfer's size held all round a rim: at the angle `t` about the pin, its section is the chord
+/// between the feet, on the bar and on the pin, of the point `rho` outside both, where
+/// `rho = 0.827 sqrt((1 + q) / (1 - q))` and `q` is the dot of the two walls' normals at the feet.
+/// From the pin's axis that point is `((r + rho) cos t, (r + rho) sin t,
+/// sqrt((R + rho)^2 - (r + rho)^2 sin^2 t))`, and its feet are straight towards each axis. The
+/// volume between those chords, the bar and the pin, integrated round the rim, is 11.03872, so the
+/// rebuilt part is 44159.38534 + 2 x 11.03872 = 44181.46278. As saved, the two rims add 14.5929
+/// instead of 22.0774.
+///
+/// The design opens as saved, the note says P came out differently, and Undo shows the new chamfers.
+#[test]
+fn chamfers_0_70_0_made_too_small_on_two_pin_rims_get_their_size() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-two-pin-rims-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [("P", 44173.97819792422, 9)];
+    holds(&mut s, "shown as saved", &saved);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("P", 44181.46278, 9)]);
+}
+
 /// #37799: [`notched_post`] with a slope of 0.4, chamfered here: 2.7828 comes off 581.882213.
 #[test]
 fn a_chamfer_on_a_notched_slanted_rim_has_its_size() {
