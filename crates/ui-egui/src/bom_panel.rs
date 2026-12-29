@@ -147,12 +147,12 @@ const COLUMN_KEYS: [&str; 7] = ["part_number", "description", "count", "revision
 
 /// The keys a picked row edits, in the order of [`BomPanel::fields`]: [`BOM_KEYS`], then the static
 /// material and the finish.
-fn edit_keys() -> impl Iterator<Item = &'static str> {
+pub(crate) fn edit_keys() -> impl Iterator<Item = &'static str> {
     BOM_KEYS.iter().copied().chain([MATERIAL, FINISH])
 }
 
 /// The label of one of [`edit_keys`].
-fn field_label(key: &str) -> &str {
+pub(crate) fn field_label(key: &str) -> &str {
     metadata::key(key).map_or(key, |k| solidcraft_ui_text::tr_by_id(k.label))
 }
 
