@@ -16080,11 +16080,15 @@ fn fillet_variable_impl(
         Err(e) => {
             crate::session::note_back(note);
             crate::session::failure_back(failure);
-            // the corner's cause is the turned round's failure where the kernel states one
+            // the corner's cause is the turned round's failure where the kernel states one; on a
+            // rim turned for its start point the round as it closes is tried second, and its
+            // refusal of the round's size is the answer
             Err(match (&refused, e) {
                 (
                     Error::LawCornerWhereItCloses { .. },
-                    e @ Error::LawCornerWhereItCloses { .. },
+                    e @ (Error::LawCornerWhereItCloses { .. }
+                    | Error::NoRoom
+                    | Error::TooLarge { .. }),
                 ) => e,
                 _ => refused,
             })
@@ -16684,7 +16688,9 @@ fn fillet_variable_once(
                     // (#29647) the round built with the rim's vertex moved off the corner, which then lies
                     // inside the edge as any other; the seams are put back after it
                     let left = (k.blend_face_log.clone(), trim.noted());
-                    let mut own = None;
+                    // (and the turned round's refusal of its size, which names no entity of the
+                    // turned body)
+                    let (mut own, mut room) = (None, None);
                     let built = kept_or_put_back(k, &mut Stopped::default(), trim, |k, _| {
                         let made = crate::attempts::run_nested(
                             "ops.fillet_variable.turning_the_rim",
@@ -16720,6 +16726,9 @@ fn fillet_variable_once(
                         if let Err(Some(e @ Error::BlendFailed { .. })) = &made {
                             own = Some(e.clone());
                         }
+                        if let Err(Some(e @ (Error::NoRoom | Error::TooLarge { .. }))) = &made {
+                            room = Some(e.clone());
+                        }
                         Ok(made)
                     })?;
                     if built.is_some() {
@@ -16733,12 +16742,16 @@ fn fillet_variable_once(
                     let cause = own
                         .or_else(|| closing.failed.borrow().clone())
                         .unwrap_or(Error::NotSolid);
-                    // (a rim turned for its start point is tried as it closes next)
+                    // a rim turned for its start point is tried as it closes next; a refusal of the
+                    // round's size is passed on as it is, as the round as it closes passes it on
                     if turned_for_its_start {
                         closing
                             .failed
                             .borrow_mut()
                             .get_or_insert_with(|| cause.clone());
+                        if let Some(room) = room {
+                            return Ok(Err(room));
+                        }
                     }
                     Ok(Err(Error::LawCornerWhereItCloses {
                         edge: corner,

@@ -6877,6 +6877,25 @@ fn a_closed_rim_s_round_whose_law_jumps_starts_half_a_turn_from_the_seam() {
     }
 }
 
+/// A round of a cylinder's top rim (r 20, 60 high, its seam at (20, 0)) with 2 at the start and 30
+/// halfway round, a ball wider than the rim, started a quarter round from the seam, is refused as too
+/// large, as it is from the seam, not as one whose law turns where the rim closes, and the body is
+/// left as it was.
+#[test]
+fn a_closed_rim_s_round_too_large_and_started_off_the_seam_is_refused_by_its_size() {
+    all_fixes();
+    let b = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let e = edge_at(&b, [0.0, -20.0, 60.0]);
+    let before = b.to_record().unwrap().0;
+    let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
+    let refused = fillet_variable_from(&b, e, [0.0, 20.0, 60.0], 1, &middle, &[2.0, 30.0, 2.0]);
+    assert!(
+        matches!(refused, Err(Error::NoRoom | Error::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(b.to_record().unwrap().0, before);
+}
+
 /// A radius law smooth inside a rim that turns only where the rim closes is refused, as before, and
 /// the body left as it was: the parabola 2 + 2 u (1 - u) (control radii 2, 3, 2), 2 at the vertex
 /// and 2.5 opposite, on a cylinder's rim. It runs along the rim's length. Read on from another
