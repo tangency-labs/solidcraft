@@ -8342,6 +8342,24 @@ fn a_rod_joins_a_half_ring_it_starts_a_little_inside_however_it_is_turned() {
             let report = joined.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{deep} turned {turn}: {}", report.text);
             assert_eq!(joined.solid_count().unwrap(), 1, "{deep} turned {turn}");
+            // the rod's wall and two ends, the ring's wall and its other end; the rod's near end
+            // is what stands out of the ring
+            assert_eq!(joined.counts().unwrap(), [5, 11, 8], "{deep} turned {turn}");
+            let (_, order) = joined.to_record().unwrap();
+            let edges: Vec<usize> = (0..joined.counts().unwrap()[1]).collect();
+            // the walls cross where (R - r c)^2 + y^2 = (R + r c)^2, `c` the cosine about the
+            // rod's axis from the ring's middle: r c = y^2 / 4R
+            for y in [0.25 * deep, 0.5 * deep, 0.75 * deep, deep] {
+                let across = y * y / (4.0 * major);
+                let up = (tube * tube - across * across).sqrt();
+                for z in [-up, up] {
+                    let at = [across - major, y, z];
+                    let closest = joined.closest_to_point(&order, &[], &edges, at);
+                    let off = closest.unwrap().unwrap().distance;
+                    // written to accept: a NaN distance fails
+                    assert!(off <= 1e-6, "{deep} turned {turn}: {off:e} off at {at:?}");
+                }
+            }
             let v = volume(&joined);
             assert!(
                 (v - want).abs() <= 1e-7 * want,

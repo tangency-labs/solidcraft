@@ -1115,20 +1115,8 @@ impl Surface {
         // shallow crossing a good one along the curve moves them apart by its bend first (the
         // Maratos effect). The height over the surface has no such term.
         if dist >= distance_tolerance {
-            let crossing = match self.crossing_by_height(
-                k,
-                uv_domain,
-                curve,
-                interval,
-                uv,
-                t,
-                distance_tolerance,
-            ) {
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                // a place without a normal or a foot leaves the answer as it was
-                Err(_) => None,
-                Ok(crossing) => crossing,
-            };
+            let crossing =
+                self.crossing_by_height(k, uv_domain, curve, interval, uv, t, distance_tolerance)?;
             if let Some([crossing, u, v]) = crossing {
                 t = crossing;
                 uv = Point2::new(u, v);
@@ -1170,7 +1158,7 @@ impl Surface {
     /// height over the surface, `h(t) = (C(t) - S(foot of C(t))) . n`, from `t` with the foot
     /// sought from `uv`. As the foot is the closest point, `h' = C' . n`. `[t, u, v]` of a
     /// crossing inside `interval` and `uv_domain` that [`stands_clear`], `None` when the steps
-    /// lead out of `interval`, off the surface or to no zero.
+    /// lead out of `interval`, off the surface, to a place of it without a normal or to no zero.
     #[allow(clippy::too_many_arguments)]
     fn crossing_by_height(
         &self,
@@ -1195,7 +1183,12 @@ impl Surface {
             }
             uv = Point2::new(drop.solution.start.param(0)?, drop.solution.start.param(1)?);
             let foot = self.evaluate_point(k, uv)?;
-            let normal = self.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+            let normal = match self.evaluate_normal(k, uv, Side::Left, Side::Left) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // a singular point of the surface has none
+                Err(_) => return Ok(None),
+                Ok(normal) => normal,
+            };
             let gap = point - foot;
             let height = gap.dot(normal);
             if (gap - normal * height).length() > distance_tolerance {
