@@ -589,6 +589,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | the point where its two contacts merge, on the faces' continuations past the edge's ends | closed up | the trace ends there: the continuations only carry the blend to the faces that end it, and past that point there is no blend (the faces are tangent to each other there, and the offsets' intersection branches; `FilletIntersector::closed_up`). Within the edge it is the fading end of §3.1 |
 | another blend's rail on a face both roll on, where their bands only meet | touch | where the rails' intersection proves a point: a vertex on each rail there, placed before the faces are made, so the face between them keeps one loop through the touch ([validity-and-tolerances.md](validity-and-tolerances.md) §4; `fillet_executive/session/touching_rails.rs`). A contact the intersection keeps as a range is not split yet, and bands overlapping by close to the tolerance can still fail where the rails are imprinted on the face (a R6 rail against a straight one, tolerance 4e-5: an overlap of 1e-5 builds, one of 3e-5 can fail) |
 | an edge its face already has, all along it and nearer than the two tolerances together (a hole's rim, or an earlier blend's rail) | beside an edge | one place or two by the coincidence rule ([booleans.md](booleans.md) §5): within the larger tolerance the rail meets the edge's vertices as it passes them and the narrow face between closes up; past it the rail does not run along the edge and the face is kept (`curve_class/refused_vertex_run.rs`). An edge looser than the rail, or one the rail starts at a vertex of, is read by the sum of the two tolerances |
+| a corner of the face it rolls on, passed by little more than the body's tolerance (the end of an earlier chamfer's flat the round is a hair wider than) | past a corner | a short edge past the corner, as for a longer piece. Where the blend is refused or built with the two vertices as one, it is worked once more at the tolerance that tells them apart, never finer than the body's own edges and vertices fit ([short_piece.rs](../crates/solidcore-blend/src/blend/short_piece.rs)) |
 
 **A consumed straight riser.** For opposite concavity rounds on a straight step, overlapping bands do not imply
 intersecting blend surfaces: keeping both original rounds can leave disjoint cylinders.
@@ -1157,7 +1158,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   certifies no setback, or only one that does not fit on its edges, or no setback keeps the
   springs on, the refusal carries the corner's vertex and the test that failed, and names no
   size (`BlendRefusal::SetbackUncertified`); where a far corner's cut of a rail held the
-  growth, it names that reach instead (`BlendRefusal::SetbackUncertifiedWithinRails`). No uncertified fill is ever returned.
+  growth, it names that reach instead (`BlendRefusal::SetbackUncertifiedWithinRails`). Where
+  a rail's reach held the growth and a spring curve or a corner's piece did too, the refusal is
+  the one that the spring or the piece gives (the fill's cause where no spring curve can be
+  made), and names no size. No uncertified fill is ever returned.
 
   **Mixed convexity** (convex and concave edges at one vertex, every edge rounded with the
   curvature section between planes): the same 2n-sided hole and the same order-2 fill, with a
@@ -1253,6 +1257,10 @@ bounding planes (at a crossing it lies in one: the ball touches the face too); a
 not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`
 `a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
+A face may have several sharp edges the ball can lie on: beside a slot, the slot's near side, its end and
+its far side. The first in the face's edge order is taken whose contact no other of them lies before, in
+the round's own sections (`reaches_over_an_edge`); where one does for every edge, the first. Test: `blend.rs`
+`a_foot_round_beside_a_slot_ends_on_the_slots_near_side`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
 straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along
@@ -1268,6 +1276,10 @@ was, but on a flat ledge about a coaxial wall: a post's foot round too large for
 the ledge's sharp rim and is refused naming the size the post's top allows. Tests:
 `a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim`,
 `a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_allows`.
+Nor does it hold where the sharp edge has a vertex of the round's own edge: the face between the two
+runs out to nothing there, as a plate's slope does where its top meets a bar's round top. There too
+the margin is the tangency tolerance (#43614). Test:
+`a_foot_round_on_a_slope_that_thins_out_stays_on_the_slope`.
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
@@ -1343,6 +1355,17 @@ joined to the part, what goes on past an end left as it was. Its band must lie w
 nothing may stand in the prism, and a wall across an end must hold the whole of the chamfer's end.
 A tab that begins at the edge itself is refused. Test: `blend_chamfer_corner.rs`
 `a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on`.
+
+Equal chamfers that meet at a corner between flat faces, one of them wider than a face beside its
+edge, are cut as their flats too, the narrow face swallowed: the line `d` from the edge lies on that
+face's plane past its far edge, and the chamfer's plane crosses the next face instead, the same one
+all along the edge (`blend::run_out::plan_chamfer_cut_past_sides`). Every edge its prism touches
+must be convex. Where the next face turns by less than the tangency tolerance (10 degrees) this is
+built before the executives, which take such an edge for smooth and roll the chamfer over it as a
+round, to another flat than the one asked for; past a sharper turn, short of a right angle, it is
+built after they refused (past a square one, a plate chamfered by more than its thickness, it stays
+refused). A chamfer alone is not built this way. Test: `blend_chamfer_corner.rs`
+`a_chamfer_wider_than_the_side_beside_it_is_mitred_with_a_top_edge_s`.
 
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its

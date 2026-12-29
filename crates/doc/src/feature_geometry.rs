@@ -150,6 +150,7 @@ impl FeatureKind {
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
             | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceMatch { body, .. }
             | FeatureKind::SurfaceRebuild { body, .. }
             | FeatureKind::SurfaceConvertToNurbs { body, .. }
             | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
