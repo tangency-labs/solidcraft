@@ -963,6 +963,21 @@ fn straight_edged(q: &Query, f: usize) -> bool {
     face_edges(q, f).into_iter().all(|e| q.edge_is_line(e))
 }
 
+/// Whether edge `e` is straight: the record names its curve a line, or the two faces it joins are
+/// planes that cross. Their edge lies on the line they meet in, whatever curve a build stored for
+/// it (a tapered extrude's corners are not stored as lines).
+fn straight_edge(body: &Body, q: &Query, e: usize) -> bool {
+    if q.edge_is_line(e) {
+        return true;
+    }
+    let plane = |f: usize| match face_surface(body, f) {
+        Some(FaceSurface::Plane { normal, point }) => Some(OutwardPlane { point: array(point), outward: array(normal.vec()) }),
+        _ => None,
+    };
+    let [f, g] = q.edge_faces(e)[..] else { return false };
+    plane(f).zip(plane(g)).is_some_and(|(a, b)| matches!(planes_meeting(&a, &b), Ok(Some(_))))
+}
+
 /// The exact points of face `f`'s edges: each edge's ends and seven points between (an arc's
 /// bulge shows). `None` when an edge cannot be read.
 fn edge_points(q: &Query, f: usize) -> Option<Vec<[f64; 3]>> {
@@ -3464,7 +3479,7 @@ fn closing_walls(
     rims: [Vec<RimOn>; 2],
     slack: f64,
 ) -> ClosingFaces {
-    let Look { body, q, .. } = *look;
+    let Look { body, q, tol, .. } = *look;
     let mut closing = spanning.to_vec();
     closing.sort_unstable();
     closing.dedup();
@@ -3473,7 +3488,7 @@ fn closing_walls(
     let across = |e: usize| q.edge_faces(e).iter().filter_map(wall_of).collect::<Vec<_>>();
     let sides: Vec<(RimOn, bool)> = {
         let mut lines: HashMap<usize, bool> = HashMap::new();
-        rims.into_iter().flatten().map(|s| (s, *lines.entry(s.0).or_insert_with(|| q.edge_is_line(s.0)))).collect()
+        rims.into_iter().flatten().map(|s| (s, *lines.entry(s.0).or_insert_with(|| straight_edge(body, q, s.0)))).collect()
     };
     // A cylinder or a cone the faces run along (a wall's end rounded over, whose edges are
     // straight) shows no round edge: the bisector cuts it along its axis.
@@ -3507,7 +3522,7 @@ fn closing_walls(
         .collect();
     let edges = spanning_edges
         .iter()
-        .filter(|e| q.edge_is_line(**e))
+        .filter(|e| straight_edge(body, q, **e))
         .filter_map(|e| {
             let both = across(*e);
             let [i, j] = both.as_slice() else { return None };
@@ -3515,8 +3530,9 @@ fn closing_walls(
             if i == j {
                 return None;
             }
-            let [t0, t1] = q.edge_interval(*e)?;
-            Some(ms::SharedEdge { walls: [*i, *j], ends: [array(q.edge_at(*e, t0)?.0), array(q.edge_at(*e, t1)?.0)] })
+            // Its points, not its curve at the ends of its interval: a traced edge has no curve to ask.
+            let points = q.edge_points(*e, tol)?;
+            Some(ms::SharedEdge { walls: [*i, *j], ends: [array(points.first()?.1), array(points.last()?.1)] })
         })
         .collect();
     ClosingFaces { walls, edges, rims: on_walls, curved, slack, polygons: Vec::new() }
