@@ -1452,8 +1452,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *marker == b.marker
         && *reserved_body_names == b.reserved_body_names
         && *first_box_picks == b.first_box_picks
-        && components.len() == b.components.len()
-        && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
+        && (components.shared_with(&b.components)
+            || (components.len() == b.components.len() && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))))
         && *sheet == b.sheet
         && *plastic == b.plastic
         && *parts == b.parts

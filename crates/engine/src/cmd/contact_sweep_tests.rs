@@ -2538,3 +2538,40 @@ fn the_steps_of_a_drag_share_the_features_of_the_design() {
         assert!(s.doc.features == first, "{command}");
     }
 }
+
+/// Drives of a design that shares its components with the ones it was copied from go as those of a design that has
+/// its own, copied and compared one by one.
+#[test]
+fn drives_of_designs_that_share_their_components_are_as_without() {
+    same_drives_through_changes(|s| {
+        let apart = s.doc.components.to_vec();
+        s.doc_mut().components = apart.into();
+    });
+}
+
+/// The steps of a drag hold one list of components between them, the design's as before the first: none copies
+/// it, nor does undoing one. A component renamed, and one more, make a list of their own, and what is undone has
+/// the one it had.
+#[test]
+fn the_steps_of_a_drag_share_the_components_of_the_design() {
+    let mut s = a_slider_past_a_row_of_posts(4);
+    let first = s.doc.components.clone();
+    let from = s.undo.len();
+    for value in [12, 30, 5, 41] {
+        drive(&mut s, json!(value));
+        run(&mut s, "joint.reach", json!({"occurrence": "Slider", "point": [value, 0, 0], "quiet": true}));
+        assert!(s.doc.components.shared_with(&first), "{value}");
+    }
+    assert!(s.undo.len() > from);
+    assert!(s.undo[from..].iter().all(|step| step.doc.components.shared_with(&first)));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.components.shared_with(&first));
+    let id = first[0].id;
+    for (command, params) in [("component.rename", json!({"component": id, "name": "Other"})), ("component.create", json!({"name": "One more"}))] {
+        run(&mut s, command, params);
+        assert!(!s.doc.components.shared_with(&first), "{command}");
+        assert!(s.doc.components != first, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.components == first, "{command}");
+    }
+}

@@ -8882,7 +8882,7 @@ pub struct Document {
     pub deleted_feature_names: std::collections::BTreeMap<u64, String>,
     /// Components below the root, as a tree (by parent).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub components: Vec<Component>,
+    pub components: crate::Components,
     /// Next automatic colour sequence number; deletions never rewind it.
     #[serde(default)]
     pub next_component_color_index: u64,
@@ -9709,7 +9709,7 @@ impl Document {
             reserved_body_names: Default::default(),
             first_box_picks: Default::default(),
             deleted_feature_names: Default::default(),
-            components: Vec::new(),
+            components: crate::Components::default(),
             next_component_color_index: 0,
             occurrences: Vec::new(),
             assembly: Default::default(),

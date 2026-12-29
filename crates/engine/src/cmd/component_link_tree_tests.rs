@@ -4853,7 +4853,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
     };
 
     let mut source_doc = Document {
-        components: vec![comp(1, "unit", 0), comp(2, "base", 1), comp(3, "arm", 1), comp(4, "carrier", 1), comp(5, "pin", 4)],
+        components: vec![comp(1, "unit", 0), comp(2, "base", 1), comp(3, "arm", 1), comp(4, "carrier", 1), comp(5, "pin", 4)].into(),
         occurrences: vec![
             occ(10, 1, 0, 100.0, true),
             occ(11, 1, 0, 200.0, true),
@@ -4902,8 +4902,12 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
     assert_eq!(source.joints.len(), 3, "{:?}", source.joints);
     assert_eq!(source.uncarried.len(), 3, "{:?}", source.uncarried);
 
-    let mut host_doc =
-        Document { components: vec![comp(100, "Rig", 0)], occurrences: vec![occ(300, 100, 0, 0.0, false)], next_id: 400, ..Document::default() };
+    let mut host_doc = Document {
+        components: vec![comp(100, "Rig", 0)].into(),
+        occurrences: vec![occ(300, 100, 0, 0.0, false)],
+        next_id: 400,
+        ..Document::default()
+    };
     host_doc.links.insert(
         100,
         DesignLink {
