@@ -1858,6 +1858,18 @@ impl SavedModel {
         Ok(features.iter().map(|f| state(f).filter(|_| ran(f))).collect())
     }
 
+    /// The features whose saved result the kernel's making of bodies (`make`) has changed since: their
+    /// record's tag has a lower number for that family than this build. A feature without a tag, or
+    /// that made nothing, is not among them.
+    #[must_use]
+    pub fn made_by_older_kernel(&self) -> std::collections::BTreeSet<u64> {
+        use kernel::result_versions::{Family, version};
+        let own = u64::from(version(Family::Make));
+        let made = |f: &Json| f.get("results").and_then(|tag| tag.get(Family::Make.name())).and_then(Json::as_u64);
+        let features = self.records.get("features").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+        features.iter().filter(|f| made(f).is_some_and(|n| n < own)).filter_map(|f| f.get("id").and_then(Json::as_u64)).collect()
+    }
+
     /// The features of `doc` that this model has built and that fail in `model`, the same design
     /// evaluated by this build (#36318), in history order, each with the state this model has just
     /// before it (`None` when that state was not kept).

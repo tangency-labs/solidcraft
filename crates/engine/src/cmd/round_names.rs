@@ -2,6 +2,7 @@
 //! on such faces get the names the faces have today ([`solidcraft_doc::round_names`]). The names in the
 //! saved bodies say which faces they were.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use solidcraft_doc::{Document, ModelState, SavedModel};
@@ -18,12 +19,13 @@ pub(super) fn settle(s: &mut Session, saved: Option<&SavedModel>) {
     let clean = !s.document_differs();
     if s.doc.names_round_pieces() {
         let states = saved.and_then(|m| m.states_after().ok()).unwrap_or_default();
+        let older = saved.map(SavedModel::made_by_older_kernel).unwrap_or_default();
         let steps: Vec<(u64, bool)> = s.doc.features.iter().map(|f| (f.id, f.suppressed)).collect();
         // The state before the step, as it was saved: unknown after a step the file has no state of.
         let mut was = saved.map(|_| Arc::new(ModelState::default()));
         let mut now = Arc::new(ModelState::default());
         for (at, (id, suppressed)) in steps.iter().enumerate() {
-            rename(s, *id, was.as_deref(), &now);
+            rename(s, *id, was.as_deref(), &now, &older);
             if !suppressed {
                 was = states.get(at).cloned().flatten();
             }
@@ -33,7 +35,7 @@ pub(super) fn settle(s: &mut Session, saved: Option<&SavedModel>) {
         }
         // The joints and the colours are on the finished bodies.
         let shown = s.model.state();
-        rename(s, 0, was.as_deref(), &shown);
+        rename(s, 0, was.as_deref(), &shown, &older);
     }
     s.doc_mut().rounds_named_before = false;
     if clean {
@@ -43,8 +45,8 @@ pub(super) fn settle(s: &mut Session, saved: Option<&SavedModel>) {
 }
 
 /// Rename the faces of step `id`, and build it and the steps after it again where that changes any.
-fn rename(s: &mut Session, id: u64, was: Option<&ModelState>, now: &ModelState) {
-    let renamed = s.doc.renamed_round_pieces(id, was, now);
+fn rename(s: &mut Session, id: u64, was: Option<&ModelState>, now: &ModelState, older: &BTreeSet<u64>) {
+    let renamed = s.doc.renamed_round_pieces(id, was, now, older);
     if renamed.is_empty() {
         return;
     }
