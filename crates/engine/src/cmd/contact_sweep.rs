@@ -901,7 +901,10 @@ impl ContactGeometry {
         // Only what moves bounds how far a turn carries anything: a part that stands still far away
         // asks for no more samples (#42845).
         let mut jointed: BTreeSet<u64> = start_doc.assembly.rigid_groups.iter().flat_map(|g| g.members.iter().copied()).collect();
-        for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        // A welded part goes with the part it is welded to, through a full turn too.
+        let state = start.model.state();
+        let welded = start_doc.weld_joints(&state, &[]);
+        for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed).chain(&welded) {
             for origin in [&joint.a, &joint.b] {
                 jointed.insert(origin.occurrence);
                 jointed.extend(origin.inside.iter().copied());
@@ -923,7 +926,6 @@ impl ContactGeometry {
                 bounds = bounds.union(&body);
             }
         }
-        let state = start.model.state();
         let (mut linear, mut angular, mut radius) = (0.0, 0.0, 0.0_f64);
         for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
             for (index, _) in joint.kind.dofs().iter().enumerate() {
