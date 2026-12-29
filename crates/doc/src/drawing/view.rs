@@ -685,6 +685,8 @@ pub struct ResolvedView {
     pub overlays: Setting<Arc<[Pose]>>,
     /// The configuration of the design it draws: the active one, or a row of its table.
     pub configuration: Setting<ViewConfiguration>,
+    /// Whether it draws the design's modelled threads as thread symbols (#30710).
+    pub thread_symbols: Setting<bool>,
     /// A flat pattern view's body and turn; none for a view of the model.
     pub flat: Option<FlatOf>,
     /// A detail view's region of its parent, on the parent's plane: none for any other view.
@@ -1042,6 +1044,7 @@ impl Drawing {
             ("exploded", own.exploded.is_some()),
             ("pose", own.pose.is_some()),
             ("configuration", own.configuration.is_some()),
+            ("thread_symbols", own.thread_symbols.is_some()),
         ];
         match set.into_iter().find(|(_, set)| *set) {
             Some((name, _)) => Err(DocError::Invalid(format!("a revolved section is drawn in its parent view, so it takes `{name}` from it"))),
@@ -1370,6 +1373,7 @@ impl Drawing {
             pose: or_default(&chain, |s| s.pose.clone(), Pose::Designed),
             overlays: or_default(&chain, |s| s.overlays.clone(), Arc::from([])),
             configuration: or_default(&chain, |s| s.configuration, ViewConfiguration::Active),
+            thread_symbols: or_default(&chain, |s| s.thread_symbols, false),
             flat,
             detail,
             border: matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Detail { border: true, .. })),

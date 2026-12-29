@@ -2729,6 +2729,33 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
     }
 
+    /// Edit View offers Modeled threads as symbols only when the design has a modeled thread, unticked
+    /// as before (#30710): the tick and OK set it, and nothing else.
+    #[test]
+    fn a_views_panel_draws_modeled_threads_as_symbols() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front"})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let own = |h: &Harness| h.app.session.drawing("test").unwrap().view(base).unwrap().settings.clone();
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(h.step(&json!({"widget": "Modeled threads as symbols"})).is_err(), "no modeled thread");
+        h.app.run("solid.thread", json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true})).unwrap();
+        h.frames(4);
+        assert_eq!(own(&h).thread_symbols, None, "off as before");
+        h.step(&json!({"widget": "Modeled threads as symbols"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!((own(&h).thread_symbols, own(&h).tangent_edges), (Some(true), None));
+    }
+
     /// Edit View turns a view's automatic centre marks on (#32487): the tick shows the kinds and
     /// limits, a kind unticked makes the kinds the view's own, and OK with Tangent edges ticked too
     /// saves both as one undo step. Follow parent view or drawing drops the view's own kinds again.

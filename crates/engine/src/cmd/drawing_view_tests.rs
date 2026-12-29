@@ -7567,6 +7567,102 @@ fn an_offset_shaft_thread_has_a_limit_line_at_each_end() {
     }
 }
 
+/// The threads saved view `view` draws, as pieces' strokes with their visibility and their straight
+/// lines' ends on the view (its middle at the origin), and how many bodies its lines are exact for,
+/// from the session it draws from.
+fn drawn_threads(s: &Session, view: u64) -> (Vec<(String, Visibility, Vec2, Vec2)>, usize) {
+    let resolved = s.drawing("test").unwrap().resolve_view(view).unwrap();
+    let mut sessions = ViewSessions::new(s);
+    let (_, _, lines) = drawn_lines(sessions.of(&resolved).unwrap(), view);
+    let mut out = Vec::new();
+    for piece in lines.threads.iter().flat_map(|t| &t.pieces) {
+        if let cad_values::Seg2::Line { a, b } = piece.seg {
+            let (a, b) = if a.y >= b.y { (a, b) } else { (b, a) };
+            out.push((format!("{:?}", piece.stroke), piece.visibility, a, b));
+        }
+    }
+    out.sort_by(|p, q| (&p.0, p.2.x).partial_cmp(&(&q.0, q.2.x)).unwrap());
+    (out, lines.made.exact)
+}
+
+/// #30710: a view set to thread symbols draws an M8 cut into a shaft as it draws a cosmetic one,
+/// though the thread has a clearance and a runout, which only a cut one takes. The 20 mm shaft is
+/// 10 mm on paper at 1:2 and its thread covers the upper half: two root lines from y = 5 down to 0
+/// at half the cut minor radius (4 - 5H/8 for H = 1.25 √3 / 2), a limit line 4 long at y = 0, and
+/// its outline from the exact shape. Its projected view follows it; the front view and the design
+/// keep the groove.
+#[test]
+fn a_view_draws_a_modelled_shaft_thread_as_a_symbol() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread =
+        json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true, "clearance": 0.1, "ease_out": 1.5});
+    run(&mut s, "solid.thread", thread);
+    let (mut s, [front, right, _]) = three_views_of(s);
+    let volume = |s: &Session| s.model.state().bodies[0].body.volume_at(1e-3).unwrap();
+    let cut = volume(&s);
+    assert!(drawn_threads(&s, front).0.is_empty(), "the groove, as before");
+    assert_eq!(edit_view(&mut s, front, json!({"thread_symbols": true}))["changed"], json!(["thread_symbols"]));
+    let minor = (4.0 - 5.0 * (1.25 * 3f64.sqrt() / 2.0) / 8.0) / 2.0;
+    for view in [front, right] {
+        let (threads, exact) = drawn_threads(&s, view);
+        assert_eq!(exact, 1, "no groove for the mesh to draw");
+        let want = [("Limit", [-2.0, 0.0], [2.0, 0.0]), ("Root", [-minor, 5.0], [-minor, 0.0]), ("Root", [minor, 5.0], [minor, 0.0])];
+        assert_eq!(threads.len(), want.len(), "{threads:?}");
+        for ((stroke, visibility, a, b), (name, from, to)) in threads.iter().zip(want) {
+            let near = |p: Vec2, q: [f64; 2]| p.dist(Vec2::new(q[0], q[1])) < 1e-6;
+            let along = (near(*a, from) && near(*b, to)) || (near(*a, to) && near(*b, from));
+            assert!(stroke == name && *visibility == Visibility::Visible && along, "{threads:?}");
+        }
+    }
+    let settings = &inspect_view(&mut s, right)["settings"]["thread_symbols"];
+    assert_eq!((&settings["value"], &settings["from"]), (&json!(true), &json!("parent")), "{settings}");
+    assert!(s.doc.has_modelled_threads() && volume(&s) == cut, "the design keeps its thread");
+}
+
+/// #30710: so does a view of a tapped hole whose thread is cut, with a runout: hidden, as the hole is.
+/// The hole of [`tapped_block`] at 1:2: two root lines 4 apart, 6 long, and a limit line 4 long.
+#[test]
+fn a_view_draws_a_modelled_tapped_hole_as_a_symbol() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    let hole =
+        json!({"position": [20, 20, 20], "direction": [0, 0, -1], "thread": "M8", "depth": 16, "thread_depth": 12, "modeled": true, "ease_out": 1.5});
+    run(&mut s, "solid.hole", hole);
+    let (mut s, [front, ..]) = three_views_of(s);
+    assert!(drawn_threads(&s, front).0.is_empty(), "the groove, as before");
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    let (threads, exact) = drawn_threads(&s, front);
+    assert_eq!((threads.len(), exact), (3, 1), "{threads:?}");
+    assert!(threads.iter().all(|t| t.1 == Visibility::Hidden), "{threads:?}");
+    let length = |i: usize| threads[i].2.dist(threads[i].3);
+    assert!((length(0) - 4.0).abs() < 1e-6 && (threads[0].2.y + 1.0).abs() < 1e-6, "the limit line, 12 down: {threads:?}");
+    for (i, x) in [(1, -2.0), (2, 2.0)] {
+        assert!(threads[i].0 == "Root" && (threads[i].2.x - x).abs() < 1e-6 && (length(i) - 6.0).abs() < 1e-6, "{threads:?}");
+    }
+}
+
+/// #30710: thread symbols are refused where the view can't draw them, make no copy of a design with
+/// no modelled thread, and the sheet says when the design's features don't all build without the
+/// grooves.
+#[test]
+fn thread_symbols_say_what_they_cannot_draw() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20]}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+    assert!(ViewSessions::new(&s).choice(&resolved).is_placed(), "a cosmetic thread draws from the design itself");
+    let shaded = s.execute(EDIT, &json!({"view": ids::encode(front), "set": {"visual_style": "shaded"}})).unwrap_err().to_string();
+    assert!(shaded.contains("not supported yet: a shaded view with its threads as symbols"), "{shaded}");
+    edit_view(&mut s, front, json!({"thread_symbols": null}));
+    assert_eq!(saved(&s, front).settings.thread_symbols, None);
+
+    let failed = crate::drawing_view::state_reason(&s, &resolved, &["Fillet1: gone".to_string()]);
+    assert_eq!(failed.as_deref(), Some("with its threads as symbols it rebuilds with 1 failing feature"));
+}
+
 /// `s`'s front view at 1:2 ([`three_views_of`]) and a full section of it along the line through
 /// `points` on its plane (x along the model's x, y up its z), its arrows to the right.
 fn front_section(s: Session, points: &[[f64; 2]]) -> (Session, u64) {
