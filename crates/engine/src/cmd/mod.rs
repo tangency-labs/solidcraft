@@ -642,7 +642,7 @@ pub(crate) fn newly_failing_joints(s: &Session, before: &BTreeSet<u64>) -> Vec<c
 /// Put in a command's `reply` the joints the solve cannot apply now that it could `before` the
 /// command, as `failing_joints`, the field and the words of [`newly_failing_joints`]; nothing when
 /// there are none. Read from what the session's own solve after the command found, so it costs no
-/// solve of its own.
+/// solve of its own; `before` costs one, for the first such command after a design is opened.
 pub(crate) fn add_failing_joints(reply: &mut Value, s: &Session, before: &crate::JointIssues) {
     let broken = s.joint_issues().errors.iter().filter(|(id, _)| !before.errors.contains_key(id));
     let failing: Vec<_> = broken

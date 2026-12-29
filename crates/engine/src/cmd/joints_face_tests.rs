@@ -2226,6 +2226,10 @@ fn a_change_that_takes_away_what_a_joint_holds_names_the_joint() {
         assert!(s.joint_issues().is_empty(), "{command} undone: {:?}", s.joint_issues());
     }
 
+    let mut sound = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let r = run(&mut sound, "timeline.suppress", json!({"feature": row, "suppressed": true}));
+    assert_eq!(r["failing_joints"][0]["name"], "PinInHole", "the first change after the design is opened: {r}");
+
     run(&mut s, "timeline.edit", json!({"feature": row, "set": {"pattern.count1": "3"}}));
     let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     for s in [&mut s, &mut opened] {
