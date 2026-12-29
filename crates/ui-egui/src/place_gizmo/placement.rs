@@ -112,7 +112,7 @@ pub(crate) struct State {
     queue: IntentQueue,
     pub(super) edit: EditSession<Dialog>,
     last: Dialog,
-    turn_editor: Option<Editor>,
+    reading_editor: Option<Editor>,
     overlay: Overlay,
 }
 
@@ -134,8 +134,8 @@ impl State {
             queue: IntentQueue::new(),
             edit,
             last,
-            turn_editor: None,
-            overlay: Overlay::default(),
+            reading_editor: None,
+            overlay: Overlay::inline(Id::unique("sc_canvas_value")),
         })
     }
 
@@ -221,7 +221,7 @@ pub(crate) fn can_apply(app: &SolveApp, d: &Dialog) -> bool {
 
 pub(crate) fn cancel(app: &mut SolveApp) -> bool {
     let Some(mut state) = app.viewport.surface_placement.take() else { return false };
-    let active = state.active() || state.router.has_next_press() || state.turn_editor.is_some();
+    let active = state.active() || state.router.has_next_press() || state.reading_editor.is_some();
     state.discard(app);
     active
 }
@@ -370,7 +370,7 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, response: &Response, proj: &Pro
             true
         }
         Ok(Route::Live(_) | Route::Commit(_)) => {
-            state.turn_editor = None;
+            state.reading_editor = None;
             crate::tool_modifiers::set_manipulator_dragging(true);
             true
         }
@@ -390,7 +390,7 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, response: &Response, proj: &Pro
     if !state.active()
         && !state.router.has_next_press()
         && used
-        && state.turn_editor.is_none()
+        && state.reading_editor.is_none()
         && let Some(settled) = State::new(app, proj, response.id, design, state.edit.revision())
     {
         state = settled;
@@ -403,9 +403,9 @@ fn focus(app: &mut SolveApp, state: &mut State, key: &Key) {
     let controls = state.tool.controls();
     let operation = key.operation.as_str();
     if let Some(span) = controls.span.as_ref().filter(|s| s.replaces_primary && s.operation == operation) {
-        open_reading(app, controls, span.field, &mut state.turn_editor);
+        open_reading(app, controls, span.field, &mut state.reading_editor);
     } else if let Some(turn) = controls.turn.as_ref().filter(|t| t.operation == operation) {
-        open_reading(app, controls, turn.field, &mut state.turn_editor);
+        open_reading(app, controls, turn.field, &mut state.reading_editor);
     }
 }
 
@@ -414,8 +414,18 @@ fn open_reading(app: &mut SolveApp, controls: &Controls, field: &str, editor: &m
     // A viewport press normally restores the previous dialog field after
     // release. Here the press explicitly picked a different keyboard owner.
     dialog.restore_value_focus = false;
-    dialog.focus = controls.span.as_ref().is_some_and(|span| span.replaces_primary && span.field == field);
-    *editor = if dialog.focus { None } else { controls.field(field).and_then(|node| Editor::open(&controls.instance, node)) };
+    dialog.focus = false;
+    *editor = controls.field(field).and_then(|node| Editor::open(&controls.instance, node));
+    if controls.span.as_ref().is_some_and(|span| span.replaces_primary && span.field == field)
+        && let Some(edit) = editor
+        && let Some((_, _, source)) = dialog.primary()
+    {
+        let unit = crate::length_input::unit(&app.session.doc);
+        // Keep expressions intact. A plain number already has its design
+        // unit in the fixed suffix, outside the editable text.
+        let number = source.trim().strip_suffix(unit).map(str::trim_end).filter(|s| s.parse::<f64>().is_ok());
+        edit.text = number.unwrap_or(source).to_owned();
+    }
 }
 
 fn available(app: &SolveApp, press: Press, revision: u64, key: &Key) -> bool {
@@ -504,34 +514,62 @@ pub(crate) fn readings(app: &mut SolveApp, ui: &mut Ui, proj: &Proj, primary: Op
             layout.reserve(crate::panel_runtime::egui_rect(*obstacle));
         }
     }
-    let response = state.overlay.show_with_layout(ui, &controls.instance, None, &labels, state.turn_editor.as_mut(), &mut layout);
+    let response = state.overlay.show_with_layout(ui, &controls.instance, None, &labels, state.reading_editor.as_mut(), &mut layout);
     for (field, value) in &response.values {
         crate::scenario::publish_handle(&field.as_str().replace('/', ":"), value.rect.center());
     }
     if drag.is_none() {
-        if let Some(editor) = state.turn_editor.as_ref() {
+        let clicked = response.values.iter().find(|(_, response)| response.clicked()).map(|(id, _)| id.clone());
+        if let Some(editor) = state.reading_editor.take() {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                state.turn_editor = None;
                 app.esc_handled = true;
-            } else if response.editor.is_some_and(|r| r.lost_focus()) {
-                let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                if enter
-                    && let Some(intent) = editor.intent(ui.ctx(), Phase::Commit)
-                    && state.dispatch(app, HostInstance::default(), intent, true, 1.0).is_ok()
-                {
-                    state.publish(app);
-                    state.turn_editor = None;
-                    if let Some(settled) = State::new(app, proj, view, state.design, state.edit.revision()) {
-                        state = settled;
+            } else if let Some(input) = response.editor {
+                if input.lost_focus() || clicked.is_some() {
+                    let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    if commit_reading(app, &mut state, ui.ctx(), &editor) {
+                        if let Some(settled) = State::new(app, proj, view, state.design, state.edit.revision()) {
+                            state = settled;
+                        }
+                    } else if enter {
+                        input.request_focus();
+                        state.reading_editor = Some(editor);
                     }
                 } else {
-                    state.turn_editor = None;
+                    state.reading_editor = Some(editor);
                 }
             }
-        } else if let Some((id, _)) = response.values.iter().find(|(_, response)| response.clicked()) {
-            open_reading(app, controls, id.as_str(), &mut state.turn_editor);
+        }
+        if let Some(id) = clicked {
+            open_reading(app, state.tool.controls(), id.as_str(), &mut state.reading_editor);
             ui.ctx().request_repaint();
         }
     }
     app.viewport.surface_placement = Some(state);
+}
+
+fn commit_reading(app: &mut SolveApp, state: &mut State, ctx: &egui::Context, editor: &Editor) -> bool {
+    let controls = state.controls();
+    let primary = controls.span.as_ref().is_some_and(|span| span.replaces_primary && span.field == editor.field().as_str());
+    let Some(mut intent) = editor.intent(ctx, Phase::Commit) else { return false };
+    let mut expression = None;
+    if primary {
+        let kind = solidcraft_engine::doc::expr::Kind::Length;
+        let doc = &app.session.doc;
+        let Ok(mm) = crate::length_input::eval(doc, &editor.text, kind) else { return false };
+        if let Act::SetAt { value, .. } = &mut intent.act {
+            *value = ValueData::Length(mm);
+        }
+        expression = Some(crate::length_input::expression(doc, &editor.text, kind));
+    }
+    if state.dispatch(app, HostInstance::default(), intent, true, 1.0).is_err() {
+        return false;
+    }
+    state.publish(app);
+    // Keep the formula that drove the validated length, just as the dialog does.
+    if let Some(expression) = expression
+        && let Some((_, _, source)) = app.dialog.as_mut().and_then(Dialog::primary)
+    {
+        *source = expression;
+    }
+    true
 }

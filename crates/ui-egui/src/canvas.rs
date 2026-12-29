@@ -994,14 +994,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         && let Some(bs) = proj.to_screen(base)
     {
         let shared = crate::place_gizmo::placement::replaces_primary(app, &d);
-        // Keep the native expression editor and all of its keyboard, stepping
-        // and docking behavior. Unfocused values join the shared readings.
-        if !shared
-            || d.focus
-            || dropped(ui.ctx()).is_some()
-            || box_dock(ui.ctx()).is_some()
-            || ui.memory(|m| m.has_focus(egui::Id::unique("sc_canvas_value")))
-        {
+        // Floating values edit in their own footprints. Explicit pins and
+        // docked fields retain their existing placement and keyboard owner.
+        if shared && dropped(ui.ctx()).is_none() && box_dock(ui.ctx()).is_none() {
+            let _ = take_focus(ui.ctx(), &mut d);
+        } else {
             draw(app, ui, painter, proj, &mut d, base, bs, if shared { None } else { dir });
             primary = ui.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area")));
         }

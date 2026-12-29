@@ -1377,6 +1377,43 @@ fn viewport_manipulation_labels_clamp_in_their_own_pane() {
 }
 
 #[test]
+fn viewport_manipulation_inline_reading_expands_away_from_its_value() {
+    use egui::{Event, Rect, pos2, vec2};
+    use manipulations::{Editor, Label, Overlay};
+    let ctx = context();
+    let module = description(
+        json!({"value":{"label":{"user":"Angle"},"ty":"angle","value":{"angle":0.5},"revision":0,"availability":"enabled","commit":"on_submit"}}),
+    );
+    let pane = Rect::from_min_size(pos2(0., 0.), vec2(600., 300.));
+    let label = Label { field: &module.root, pivot: pane.left_center(), anchor: pane.center(), text: "28.6°" };
+    let mut overlay = Overlay::inline(egui::Id::unique("height"));
+    let mut bounds = Rect::NOTHING;
+    let mut idle = Rect::NOTHING;
+    for frame in 0..15 {
+        let events = if frame == 0 { Vec::new() } else { vec![Event::PointerMoved(idle.center())] };
+        let input = egui::RawInput { screen_rect: Some(pane), focused: true, time: Some(frame as f64 / 60.), events, ..Default::default() };
+        raw_frame(&ctx, input, |ui| {
+            let response = overlay.show(ui, &module.instance, None, std::slice::from_ref(&label), None);
+            bounds = response.values[0].1.rect;
+            if frame == 0 {
+                idle = bounds;
+            }
+            assert_eq!(bounds.right_center(), idle.right_center());
+            assert!(bounds.width() >= idle.width());
+        });
+    }
+    assert!(bounds.width() > idle.width() + 10.);
+    let mut editor = Editor::open(&module.instance, &module.root).unwrap();
+    raw_frame(&ctx, egui::RawInput { screen_rect: Some(pane), focused: true, ..Default::default() }, |ui| {
+        let response = overlay.show(ui, &module.instance, None, std::slice::from_ref(&label), Some(&mut editor));
+        let input = response.editor.unwrap();
+        assert!(input.has_focus());
+        assert!(bounds.expand(1.).contains_rect(input.rect));
+        assert!(input.rect.right() < idle.right(), "unit has its own trailing space");
+    });
+}
+
+#[test]
 fn viewport_manipulation_readings_share_space_with_a_pinned_editor() {
     use egui::{Rect, pos2, vec2};
     use manipulations::{Label, LabelLayout, Overlay};

@@ -208,6 +208,13 @@ fn rest_angle_reading_takes_the_keyboard_from_height_and_leaves_width_alone() {
     h.step(&json!({"click":{"handle":"rest:height_mm"}})).unwrap();
     h.settle();
     assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("sc_canvas_value"))));
+    h.step(&json!({"text":"4"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    let (width, height) = sizes(&h);
+    assert_eq!(width, original.0);
+    assert_eq!(crate::length_input::eval(&h.app.session.doc, &height, solidcraft_engine::doc::expr::Kind::Length).unwrap(), 4.);
+    assert!((super::angle(h.app.dialog.as_ref().unwrap(), Vec3::Z).to_degrees() - 37.).abs() < 1e-6);
 }
 
 #[test]

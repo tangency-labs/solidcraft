@@ -2,6 +2,7 @@
 //! Hosts own input routing, capture and the outer viewport surface.
 mod coverage;
 mod layout;
+mod reading;
 pub use layout::{LabelBox, LabelLayout, Priority};
 
 use super::{present::semantics, text::resolve, values, widget_id};
@@ -877,6 +878,10 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn field(&self) -> &NodeId {
+        &self.field
+    }
+
     pub fn open(instance: &InstanceEpoch, field: &Node) -> Option<Self> {
         let NodeKind::Value(v) = &field.kind else { return None };
         if !editable(v) {
@@ -964,10 +969,17 @@ pub struct OverlayResponse {
 /// The host retains input arbitration and finish/cancel routing.
 #[derive(Default)]
 pub struct Overlay {
+    inline: Option<egui::Id>,
     placements: BTreeMap<NodeId, Placement>,
 }
 
 impl Overlay {
+    /// Inline labels reserve their expanded footprint before hover. The
+    /// primary length field keeps the host's keyboard identity.
+    pub fn inline(primary: egui::Id) -> Self {
+        Self { inline: Some(primary), ..Self::default() }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -1025,7 +1037,10 @@ impl Overlay {
         let occupied = &mut layout.occupied;
         let mut result = OverlayResponse::default();
         let mut previous = std::mem::take(&mut self.placements);
-        if let Some(edit) = editor {
+        let mut editor = editor;
+        if self.inline.is_none()
+            && let Some(edit) = editor.take()
+        {
             let mut placement = previous.remove(&edit.field).unwrap_or_default();
             if let Some(label) = labels.iter().find(|label| edit.matches(instance, label.field)) {
                 result.editor = edit.show_at(ui, label, &mut placement, occupied);
@@ -1043,8 +1058,10 @@ impl Overlay {
             let std::collections::btree_map::Entry::Vacant(slot) = self.placements.entry(field.id.clone()) else { continue };
             let placement = slot.insert(previous.remove(&field.id).unwrap_or_default());
             let text = ui.painter().layout_no_wrap(label.text.into(), egui::FontId::proportional(t.font_body), t.text);
-            let options = layout::readings(ui.clip_rect(), label, text.size() + pad * 2.0, occupied, placement.side);
-            rows.push((label, text, options));
+            let inline = self.inline.and_then(|id| reading::Reading::new(ui, instance, label, id));
+            let size = inline.as_ref().map_or_else(|| text.size() + pad * 2.0, |reading| reading.size);
+            let options = layout::readings(ui.clip_rect(), label, size, occupied, placement.side);
+            rows.push((label, text, options, inline));
         }
         // Give constrained readings first choice. Keep the semantic order for
         // interaction and accessibility, independent of the order of placement.
@@ -1053,7 +1070,7 @@ impl Overlay {
         let mut placed = vec![None; rows.len()];
         let fixed = occupied.len();
         for i in order {
-            let (label, _, options) = &rows[i];
+            let (label, _, options, _) = &rows[i];
             if let Some(&(rect, side)) = options.iter().find(|(rect, _)| !occupied[fixed..].iter().any(|b| b.expand(t.space_2).intersects(*rect))) {
                 if let Some(placement) = self.placements.get_mut(&label.field.id) {
                     placement.side = Some(side);
@@ -1062,12 +1079,23 @@ impl Overlay {
                 placed[i] = Some(rect);
             }
         }
-        for ((label, text, _), rect) in rows.into_iter().zip(placed) {
+        for ((label, text, _, inline), rect) in rows.into_iter().zip(placed) {
             let field = label.field;
             let Some(rect) = rect else {
                 result.panel.push(field.id.clone());
                 continue;
             };
+            if let Some(reading) = inline {
+                let edit = editor.as_deref_mut().filter(|e| e.matches(instance, field));
+                let editing = edit.is_some();
+                let response = reading.show(ui, rect, edit);
+                if editing {
+                    result.editor = Some(response);
+                } else {
+                    result.values.push((field.id.clone(), response));
+                }
+                continue;
+            }
             let painter = ui.painter();
             leader(painter, rect, label.anchor, &occupied[..fixed]);
             painter.rect_filled(rect, t.radius_sm, t.input_fill());
