@@ -126,7 +126,6 @@ toml = { workspace = true }
 craft-script = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
-serde_path_to_error = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 web-time = { workspace = true }
@@ -164,6 +163,8 @@ quick-xml = { workspace = true }
 zip = { workspace = true }
 # A temporary folder per test, removed when the test ends, a failure included.
 tempfile = { workspace = true }
+# Test-only parity reference for `schema::path_de` and `tests/unit/schema/save_tests.rs`.
+serde_path_to_error = { workspace = true }
 
 [[example]]
 name = "render_resource_workflow"

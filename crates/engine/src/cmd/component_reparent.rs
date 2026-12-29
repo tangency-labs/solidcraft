@@ -70,6 +70,121 @@ fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) ->
     true
 }
 
+/// `m`, a captured move of the old parent's frame that holds parameters, as a move of the new
+/// parent's: `delta` is what it does today and `turned` the same along the new parent. Typed values
+/// stay typed, so this answers only where the frames (`to_new`) leave each of them alone whatever
+/// the parameters come to hold: a typed distance's axis is not turned, and a turn with a typed
+/// angle or point keeps its axis line. `None` where one would have to change.
+fn keep_typed(
+    m: &solidcraft_doc::CapturedOccurrenceMove,
+    vals: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>,
+    delta: &solidcraft_doc::Mat,
+    turned: &solidcraft_doc::Mat,
+    to_new: &solidcraft_doc::Mat,
+) -> Option<solidcraft_doc::CapturedOccurrenceMove> {
+    let typed = |e: &solidcraft_doc::Expr| !solidcraft_doc::expr::references(e).is_empty();
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let keeps = |v: [f64; 3]| {
+        let at = |row: usize| to_new[0][row] * v[0] + to_new[1][row] * v[1] + to_new[2][row] * v[2];
+        (0..3).all(|row| same(at(row), v[row]))
+    };
+    let unit = |i: usize| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 });
+    // A move given as a matrix reads no angle or point.
+    let pivot = m.rotation.is_none() && (m.angle.iter().any(typed) || m.origin.iter().flatten().any(typed));
+    if pivot {
+        let axis = m.rotate_axis.unwrap_or([0.0, 0.0, 1.0]);
+        // Half a turn takes the origin twice as far as the axis line lies from it: the point of the line.
+        let probe = solidcraft_doc::CapturedOccurrenceMove {
+            translate: std::array::from_fn(|_| solidcraft_doc::Expr::from("0")),
+            angle: Some(solidcraft_doc::Expr::from("180 deg")),
+            ..m.clone()
+        };
+        let half = probe.eval_delta(vals).ok()?;
+        let on_line = [half[3][0] / 2.0, half[3][1] / 2.0, half[3][2] / 2.0];
+        let there: [f64; 3] = std::array::from_fn(|row| {
+            to_new[0][row] * on_line[0] + to_new[1][row] * on_line[1] + to_new[2][row] * on_line[2] + to_new[3][row] - on_line[row]
+        });
+        let off = [there[1] * axis[2] - there[2] * axis[1], there[2] * axis[0] - there[0] * axis[2], there[0] * axis[1] - there[1] * axis[0]];
+        let fixed_origin = m.origin.iter().flatten().enumerate().all(|(i, e)| !typed(e) || keeps(unit(i)));
+        if !keeps(axis) || !off.iter().all(|c| same(*c, 0.0)) || !fixed_origin {
+            return None;
+        }
+    } else if !(0..3).all(|column| (0..3).all(|row| same(turned[column][row], delta[column][row]))) {
+        return None;
+    }
+    let translate =
+        solidcraft_doc::CapturedOccurrenceMove { origin: None, rotate_axis: None, angle: None, rotation: None, ..m.clone() }.eval_delta(vals).ok()?;
+    let mut out = m.clone();
+    for (i, e) in out.translate.iter_mut().enumerate() {
+        let shift = turned[3][i] - delta[3][i];
+        if typed(e) {
+            if !keeps(unit(i)) || !same(shift, 0.0) {
+                return None;
+            }
+        } else if !same(shift, 0.0) {
+            *e = crate::occurrences::format_mm_expr(translate[3][i] + shift);
+        }
+    }
+    Some(out)
+}
+
+/// Captured positions of occurrence `id` are moves along its parent's axes, so they are worked
+/// out again for the new parent's: `to_new` takes the old parent's frame into the new one. A move
+/// that reads the same along both is left as typed, and one holding parameters is kept where
+/// [`keep_typed`] can and refused otherwise.
+///
+/// A World move of a part at the design's root (`from_root`) reads as a Local one. It is replayed
+/// against the parent's frame of its own moment, so where a later capture moves the new parent or
+/// a component above it (`above`), it is saved as a Local move of the parent's frame now.
+fn reframe_captured_moves(
+    s: &mut Session,
+    id: u64,
+    to_new: solidcraft_doc::Mat,
+    from_root: bool,
+    above: &[u64],
+) -> std::result::Result<(), &'static str> {
+    use solidcraft_doc::MoveSpace;
+    let from_new = solidcraft_doc::mat_inverse(&to_new).ok_or("has a captured position, and the new parent's frame is not invertible")?;
+    let captured = |f: &solidcraft_doc::Feature| match &f.kind {
+        FeatureKind::CapturePosition { moves, .. } => moves.clone(),
+        _ => Vec::new(),
+    };
+    let all: Vec<_> = s.doc.features.iter().flat_map(captured).collect();
+    if !all.iter().any(|m| m.occurrence == id) {
+        return Ok(());
+    }
+    // Where the last captured move of the new parents comes, counted over every move in order.
+    let last_above = all.iter().rposition(|m| above.contains(&m.occurrence));
+    let (vals, _) = s.doc.param_values();
+    let mut at = 0;
+    for f in &mut s.doc_mut().features {
+        let FeatureKind::CapturePosition { moves, .. } = &mut f.kind else { continue };
+        for m in moves.iter_mut() {
+            let order = at;
+            at += 1;
+            let world = m.space == MoveSpace::World && from_root && last_above.is_some_and(|last| order < last);
+            if m.occurrence != id || (m.space != MoveSpace::Local && !world) {
+                continue;
+            }
+            let delta = m.eval_delta(&vals).map_err(|_| "has a captured position that can't be read")?;
+            let turned = solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&to_new, &delta), &from_new);
+            let turned = solidcraft_doc::exact_placement(&turned).ok_or("has a captured position out of range along the new parent")?;
+            let typed = m.translate.iter().chain(m.origin.iter().flatten()).chain(&m.angle);
+            if typed.into_iter().any(|e| !solidcraft_doc::expr::references(e).is_empty()) {
+                *m = keep_typed(m, &vals, &delta, &turned, &to_new)
+                    .ok_or("has a captured position typed with parameters, which would have to turn with it: replace them with numbers first")?;
+            } else if !turned.iter().flatten().zip(delta.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9) {
+                *m = crate::occurrences::captured_move_from_delta(id, MoveSpace::Local, &turned, None);
+            }
+            if world {
+                m.space = MoveSpace::Local;
+                m.path = None;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `occurrence.reparent`, as the module comment describes it. The move is made on a scratch copy
 /// of the session and taken over only when no feature that worked before fails after it, so a
 /// refusal changes nothing.
@@ -151,6 +266,8 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    reframe_captured_moves(&mut scratch, id, solidcraft_doc::mat_mul(&inverse, &from_frame), o.parent == 0, &to_path)
+        .map_err(|why| bad(cmd, format!("{} {why}", o.name)))?;
     let old_placed = s.placed_document();
     // Once all its placements sit in the new parent, the component belongs there too, so what
     // follows the component tree (the parent's eye, its bodies) takes it along.

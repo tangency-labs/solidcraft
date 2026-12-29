@@ -29,7 +29,7 @@ const MAX_SEED: f64 = 9_007_199_254_740_992.0;
 const DEFAULT_CLEARANCE: &str = "0.1 mm";
 
 const HELP: &str = concat!(
-    "tab_plates: [plate] (the plates that get tabs; a plate is a body name or {body, near: [x,y,z], key?}, near choosing between several contact planes, key a whole number from 1 that names the plate's tabs or slots and is kept on an edit; plates without one get the next free key); slot_plates: [plate] (the plates that get slots); count?: expr (tabs per stretch, a whole number 1 to 100; default: as many as fit); spacing?: expr (center to center between tabs, instead of count); tab_width?: expr (default 3 x the tab plate's thickness); end_distance?: expr (from a stretch's end to the nearest tab; default the tab width); clearance?: expr (the room at each end of a tab in its slot, along the edge; default 0.1 mm); thickness_clearance?: expr (the room each side of a tab's faces in its slot, across the tab plate's thickness; default the clearance); protrusion?: expr (how far a tab stands out past the slot plate's far face; default 0); seed?: expr (whole number, default 1000; the same seed gives the same tab widths); width_jitter?: expr (vary each tab's width by up to this much either way, default 0 = off; not under a tenth of the tab width, never past the end distances, same layout on both plates); tip_chamfer?: expr (chamfers the two outer corners of each tab's free end so tabs enter the slots easily, default 0 = off; the slot is not chamfered; refused at half the tab width or more, or at the tab's length or more); relief?: none|dogbone|tbone (router reliefs at the joint's inside corners, so a router bit's round leaves room for the square tab: dogbone, a round across each corner; tbone, a round into one wall of each corner; default none, a laser joint; needs bit_diameter); bit_diameter?: expr (the router bit's diameter, more than 0; only with a relief; a slot the bit is wider than is left out as bit_too_wide, one whose corner reliefs meet along a wall as reliefs_meet); relief_side?: longer|shorter (tbone only: which wall each relief bites, as Dogbone's side; default longer); relief_tab_roots?: bool (also relieve each tab's two roots on the tab plate; only with a relief; default true); next_plate_key?: integer (the lowest key a new plate may get; stored by the feature so an edit never reuses a removed plate's key). Every tab plate is tried against every slot plate; a pair that cannot be cut is skipped and named. A pair with a sheet metal plate waits for the sheet metal route, not built yet (sheet_route_not_built). Not for mesh bodies",
+    "tab_plates?: [plate] (the plates that get tabs; a plate is a body name or {body, near: [x,y,z], key?}, near choosing between several contact planes, key a whole number from 1 that names the plate's tabs or slots and is kept on an edit; plates without one get the next free key; optional when tab_plate_features is given); tab_plate_features?: [feature id|name] (upstream features whose live bodies are resolved as tab plates alongside tab_plates, tracked across rebuilds); slot_plates?: [plate] (the plates that get slots; optional when slot_plate_features is given); slot_plate_features?: [feature id|name] (upstream features whose live bodies are resolved as slot plates alongside slot_plates, tracked across rebuilds); count?: expr (tabs per stretch, a whole number 1 to 100; default: as many as fit); spacing?: expr (center to center between tabs, instead of count); tab_width?: expr (default 3 x the tab plate's thickness); end_distance?: expr (from a stretch's end to the nearest tab; default the tab width); clearance?: expr (the room at each end of a tab in its slot, along the edge; default 0.1 mm); thickness_clearance?: expr (the room each side of a tab's faces in its slot, across the tab plate's thickness; default the clearance); protrusion?: expr (how far a tab stands out past the slot plate's far face; default 0); seed?: expr (whole number, default 1000; the same seed gives the same tab widths); width_jitter?: expr (vary each tab's width by up to this much either way, default 0 = off; not under a tenth of the tab width, never past the end distances, same layout on both plates); tip_chamfer?: expr (chamfers the two outer corners of each tab's free end so tabs enter the slots easily, default 0 = off; the slot is not chamfered; refused at half the tab width or more, or at the tab's length or more); relief?: none|dogbone|tbone (router reliefs at the joint's inside corners, so a router bit's round leaves room for the square tab: dogbone, a round across each corner; tbone, a round into one wall of each corner; default none, a laser joint; needs bit_diameter); bit_diameter?: expr (the router bit's diameter, more than 0; only with a relief; a slot the bit is wider than is left out as bit_too_wide, one whose corner reliefs meet along a wall as reliefs_meet); relief_side?: longer|shorter (tbone only: which wall each relief bites, as Dogbone's side; default longer); relief_tab_roots?: bool (also relieve each tab's two roots on the tab plate; only with a relief; default true); next_plate_key?: integer (the lowest key a new plate may get; stored by the feature so an edit never reuses a removed plate's key). Every tab plate is tried against every slot plate; a pair that cannot be cut is skipped and named. A pair with a sheet metal plate waits for the sheet metal route, not built yet (sheet_route_not_built). Not for mesh bodies",
     feature_common_doc!()
 );
 
@@ -97,8 +97,9 @@ fn plate(cmd: &str, list: &str, v: &Value) -> Result<Value> {
 }
 
 /// The plates of `list`, with the keys they were given (none for a new plate).
-fn plates(cmd: &str, p: &Value, list: &str) -> Result<Vec<Value>> {
+fn plates(cmd: &str, p: &Value, list: &str, has_features: bool) -> Result<Vec<Value>> {
     let a = match p.get(list) {
+        None | Some(Value::Null) if has_features => return Ok(Vec::new()),
         None | Some(Value::Null) => return Err(bad(cmd, "Pick the plates that get tabs and the plates that get slots")),
         Some(Value::Array(a)) => a,
         Some(_) => return Err(bad(cmd, format!("`{list}` must be a list of plates"))),
@@ -129,14 +130,22 @@ fn key_plates(cmd: &str, p: &Value, lists: [&mut Vec<Value>; 2]) -> Result<u32> 
 
 /// The feature the parameters `p` ask for. Lengths are stored as given (a bare number is the
 /// design's unit); the clearance is written out when none is given.
-fn feature_kind(cmd: &str, p: &Value) -> Result<FeatureKind> {
-    let mut tab_plates = plates(cmd, p, "tab_plates")?;
-    let mut slot_plates = plates(cmd, p, "slot_plates")?;
+fn feature_kind(s: &Session, cmd: &str, p: &Value) -> Result<FeatureKind> {
+    let tab_plate_features = super::features::feature_body_refs(s, p, "tab_plate_features", cmd)?;
+    let slot_plate_features = super::features::feature_body_refs(s, p, "slot_plate_features", cmd)?;
+    let mut tab_plates = plates(cmd, p, "tab_plates", !tab_plate_features.is_empty())?;
+    let mut slot_plates = plates(cmd, p, "slot_plates", !slot_plate_features.is_empty())?;
     let next = key_plates(cmd, p, [&mut tab_plates, &mut slot_plates])?;
     let mut o = Map::new();
     o.insert("type".into(), "tab_slot".into());
     o.insert("tab_plates".into(), tab_plates.into());
+    if !tab_plate_features.is_empty() {
+        o.insert("tab_plate_features".into(), json!(tab_plate_features));
+    }
     o.insert("slot_plates".into(), slot_plates.into());
+    if !slot_plate_features.is_empty() {
+        o.insert("slot_plate_features".into(), json!(slot_plate_features));
+    }
     o.insert("next_plate_key".into(), next.into());
     for &key in EXPR_KEYS {
         match expr(p, key) {
@@ -208,7 +217,9 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
     let cmd = "solid.tab_slot";
     let FeatureKind::TabSlot {
         tab_plates,
+        tab_plate_features,
         slot_plates,
+        slot_plate_features,
         count,
         spacing,
         tab_width,
@@ -228,28 +239,43 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
     else {
         return Ok(());
     };
-    if tab_plates.is_empty() || slot_plates.is_empty() {
+    let resolve_names = |explicit: &[solidcraft_doc::PlatePick], features: &[solidcraft_doc::FeatureId]| -> Vec<String> {
+        let mut names: Vec<String> = explicit.iter().map(|p| p.body.to_string()).collect();
+        for id in features {
+            if s.doc.feature(id.0).is_some_and(|f| f.suppressed) {
+                continue;
+            }
+            for n in st.feature_body_names(id.0) {
+                if !names.iter().any(|m| m == n) {
+                    names.push(n.to_string());
+                }
+            }
+        }
+        names
+    };
+    let resolved_tabs = resolve_names(tab_plates, tab_plate_features);
+    let resolved_slots = resolve_names(slot_plates, slot_plate_features);
+    if resolved_tabs.is_empty() || resolved_slots.is_empty() {
         return Err(bad(cmd, "Pick the plates that get tabs and the plates that get slots"));
     }
-    for (list, what) in [(tab_plates, "tab plate"), (slot_plates, "slot plate")] {
+    for (list, what) in [(&resolved_tabs, "tab plate"), (&resolved_slots, "slot plate")] {
         if list.len() > MAX_PLATES {
             return Err(bad(cmd, format!("at most {MAX_PLATES} {what}s")));
         }
-        for (i, pick) in list.iter().enumerate() {
-            let name = pick.body.to_string();
-            if list[..i].iter().any(|q| q.body == pick.body) {
+        for (i, name) in list.iter().enumerate() {
+            if list[..i].iter().any(|q| q == name) {
                 return Err(bad(cmd, format!("{name} is picked twice as a {what}")));
             }
-            let Some(body) = st.body(&name) else {
+            let Some(body) = st.body(name) else {
                 return Err(bad(cmd, format!("no body named {name}")));
             };
-            if s.doc.body_offsets.contains_key(&name) {
-                return Err(bad(cmd, solidcraft_doc::tab_slot_offset_plate_text(&name)));
+            if s.doc.body_offsets.contains_key(name) {
+                return Err(bad(cmd, solidcraft_doc::tab_slot_offset_plate_text(name)));
             }
             if body.body.is_mesh() {
                 return Err(bad(cmd, format!("{name} is a mesh body: tab and slot needs a solid")));
             }
-            if st.surface_sheets.iter().any(|sh| sh.body == name) {
+            if st.surface_sheets.iter().any(|sh| sh.body == *name) {
                 return Err(bad(
                     cmd,
                     format!("{name} is a sheet metal body: Tab and Slot works on solid plates (sheet metal tab and slot is #11398)"),
@@ -257,8 +283,8 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
             }
         }
     }
-    if let Some(both) = tab_plates.iter().find(|t| slot_plates.iter().any(|q| q.body == t.body)) {
-        return Err(bad(cmd, format!("{} is both a tab plate and a slot plate: pick it in one box", both.body)));
+    if let Some(both) = resolved_tabs.iter().find(|t| resolved_slots.iter().any(|q| q == *t)) {
+        return Err(bad(cmd, format!("{both} is both a tab plate and a slot plate: pick it in one box")));
     }
     if count.is_some() && spacing.is_some() {
         return Err(bad(cmd, "give `count` or `spacing`, not both"));
@@ -310,7 +336,7 @@ pub(crate) fn check(s: &Session, st: &ModelState, kind: &FeatureKind) -> Result<
 
 fn tab_slot(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.tab_slot";
-    let kind = feature_kind(cmd, p)?;
+    let kind = feature_kind(s, cmd, p)?;
     let st = s.model.state();
     check(s, &st, &kind)?;
     drop(st);
