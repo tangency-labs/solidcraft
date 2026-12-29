@@ -344,7 +344,7 @@ fn a_chain_on_a_wall_shares_its_joints() {
     let made = fold_chain(&Kernel::default(), &anchor, &sides, true, TARGET).unwrap();
     for i in 0..4 {
         let next = &made[(i + 1) % 4];
-        assert_eq!(ends(&made[i])[1], ends(next)[0]);
+        assert_eq!(made[i].end(true), next.end(false));
         assert!(made[i].bound <= TARGET);
         furthest(&made[i], &sides[i].0, [0.0, 1.0], &on_parabola, 1e-11);
     }

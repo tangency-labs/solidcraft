@@ -119,7 +119,7 @@ const HALVINGS: usize = 64;
 /// carried stand has where halving gets it there, as shares of the target. Whatever is left is counted.
 const NEAR: f64 = 1e-5;
 const SNAP: f64 = 1e-3;
-const ROOM: f64 = 1e-5;
+const ROOM: f64 = 1e-7;
 /// Places tried on each knot span for the point nearest the anchor.
 const PLACES: u32 = 24;
 /// How near two distances are to be one, and how near a place is brought, as shares of the lengths.
