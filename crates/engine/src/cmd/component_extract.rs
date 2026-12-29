@@ -3723,6 +3723,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A design that mirrors the box of a component in it together with a box of its own, across the
+    /// first box's side, comes in with its history (#44259): the mirror names both by where they stood
+    /// in the linked design. 10 x 20 x 5 and 10 x 10 x 5, each twice, are 3,000 mm3; the first made 30
+    /// wide, 4,000.
+    #[test]
+    fn break_link_brings_a_mirror_of_a_component_inside_in_with_its_history() {
+        let dir = folder("break-mirror-inside");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut part, "solid.box", json!({"corner": [0, 0, -20], "length": 10, "width": 10, "height": 5, "body_name": "Base"}));
+        run(&mut part, "component.create", json!({"name": "Inner"}));
+        run(&mut part, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
+        run(&mut part, "component.activate", json!({"component": 0}));
+        run(&mut part, "solid.mirror", json!({"bodies": ["Plate", "Base"], "plane": {"face": [5, 20, 2.5]}}));
+        run(&mut part, "file.save", json!({"path": file}));
+
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        assert!((total_volume(&s) - 3000.0).abs() < 1e-6, "{}", total_volume(&s));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], true, "{out}");
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        assert!((total_volume(&s) - 3000.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!((total_volume(&s) - 4000.0).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A part whose `w` drives the width of its 10 x w x 5 box, with rows Default 20, Small (its
     /// cell reads `narrow`, 10 mm, a parameter nothing but the table names) and Large 40 mm.
     fn save_configured_part(path: &Path) {

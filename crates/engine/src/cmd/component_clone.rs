@@ -1705,6 +1705,7 @@ fn build_to(
             pending_anchor_rebinds.push((f.id, feat_index));
         }
         transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        picked_placements_into_copy(&mut f.kind, &old.kind, &bodies, |path| cloned_path(source, path, component, &clone_path, &occurrences).ok());
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -2756,6 +2757,39 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         }
     }
     Ok(())
+}
+
+/// A Mirror or Pattern copies each body where the placement it was picked at shows it: the copied
+/// feature names the same placement inside the copy (`copied`), and so do a pattern's left-out
+/// copies, which name their body by it. A body that isn't copied (not in `bodies`) stays at its
+/// placement, and so does a body picked at a placement outside the copy: evaluation refuses it by name.
+fn picked_placements_into_copy(
+    kind: &mut FeatureKind,
+    old: &FeatureKind,
+    bodies: &BTreeMap<String, String>,
+    copied: impl Fn(&[u64]) -> Option<Vec<u64>>,
+) {
+    let (FeatureKind::Mirror { bodies: picked, .. } | FeatureKind::Pattern { bodies: picked, .. }) = old else { return };
+    let (FeatureKind::Mirror { placements, .. } | FeatureKind::Pattern { placements, .. }) = &mut *kind else { return };
+    let mut carried: Vec<(&String, Vec<u64>, Vec<u64>)> = Vec::new();
+    for (body, path) in picked.iter().zip(placements.iter_mut()) {
+        if let Some(body) = bodies.get(body.as_ref())
+            && let Some(new) = copied(path)
+        {
+            carried.push((body, std::mem::replace(path, new.clone()), new));
+        }
+    }
+    let FeatureKind::Pattern { pattern, .. } = kind else { return };
+    let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+    | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+    | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+    for member in skip_members {
+        if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, path }) = &mut member.2
+            && let Some((_, _, new)) = carried.iter().find(|(name, old, _)| **name == body.0 && old == path)
+        {
+            path.clone_from(new);
+        }
+    }
 }
 
 /// What copied features point at outside the copy, in words: the external references Paste New

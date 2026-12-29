@@ -1562,6 +1562,71 @@ fn paste_new_copies_a_mirror_across_a_face_of_its_own_component() {
     }
 }
 
+/// A Mirror (across the block's own x = 40 side) or a Pattern of three (one copy left out), made in a
+/// component, of the 40 x 30 x 10 block of a component inside it (#44259). Each names the block by its
+/// placement: Paste New refused the copy, which still named the original's. The copy names its own
+/// block's, holds two blocks as the original does, and alone follows its block, made 50 long.
+#[test]
+fn paste_new_copies_a_mirror_or_pattern_of_a_body_of_a_component_inside() {
+    use solidcraft_doc::{FeatureKind, PatternKind, PatternMemberIdentity, PatternMemberKey};
+    for pattern in [false, true] {
+        let mut s = Session::default();
+        let sub = component(&mut s, "Sub");
+        let part = run(&mut s, "component.create", json!({"name":"Part","parent":"Sub"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":30,"height":10,"body_name":"Block"}));
+        run(&mut s, "component.activate", json!({"component":sub}));
+        if pattern {
+            let mut p = json!({"bodies":["Block"],"dir1":[1,0,0],"count1":3,"spacing1":60});
+            let markers = s.pattern_markers("solid.pattern.rectangular", &p).unwrap();
+            let left_out =
+                markers.iter().find(|m| matches!(m.member.2, PatternMemberKey::Stable(PatternMemberIdentity::Body { .. }))).unwrap().member.clone();
+            p["skip_members"] = json!([left_out]);
+            run(&mut s, "solid.pattern.rectangular", p);
+        } else {
+            run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":{"face":[40,15,5]}}));
+        }
+        // The placements a component's Mirror or Pattern names, a left-out copy's among them.
+        let named = |s: &Session, component: u64| -> Vec<Vec<u64>> {
+            let kinds = s.doc.features.iter().filter(|f| f.component == component).map(|f| &f.kind);
+            kinds
+                .flat_map(|kind| match kind {
+                    FeatureKind::Mirror { placements, .. } => placements.clone(),
+                    FeatureKind::Pattern { placements, pattern: PatternKind::Rectangular { skip_members, .. }, .. } => {
+                        let left_out = skip_members.iter().map(|m| match &m.2 {
+                            PatternMemberKey::Stable(PatternMemberIdentity::Body { path, .. }) => path.clone(),
+                            other => panic!("{other:?}"),
+                        });
+                        placements.iter().cloned().chain(left_out).collect()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        let count = if pattern { 2 } else { 1 };
+        let own = vec![s.doc.occurrence_of(sub).unwrap().id, s.doc.occurrence_of(part).unwrap().id];
+        assert_eq!(named(&s, sub), vec![own.clone(); count]);
+        near(volume(&mut s, sub), 24000.0);
+
+        run(&mut s, "component.activate", json!({"component":0}));
+        let new = copy(&mut s, sub)["component"].as_u64().unwrap();
+        let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(failing.is_empty(), "{failing:?}");
+        let inside = s.doc.occurrences.iter().find(|o| o.parent == new).unwrap();
+        let (inside, new_part) = (inside.id, inside.component);
+        assert_ne!(new_part, part);
+        let copied = vec![s.doc.occurrence_of(new).unwrap().id, inside];
+        assert_eq!(named(&s, new), vec![copied; count]);
+        assert_eq!(named(&s, sub), vec![own; count]);
+        near(volume(&mut s, new), 24000.0);
+
+        let block = s.doc.features.iter().find(|f| f.component == new_part && matches!(f.kind, FeatureKind::Box { .. })).unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 50}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        near(volume(&mut s, new), 30000.0);
+        near(volume(&mut s, sub), 24000.0);
+    }
+}
+
 /// A Form Revolve of a cube's upright edge about another of its upright edges, in the cube's
 /// component: Paste New builds the copy with no failing feature, and its profile edge and its
 /// axis name the copy's cube's edges.
