@@ -455,7 +455,7 @@ pub(super) fn resolve(s: &Session, o: &Opts, family: &str, size: &str, sh: &Shap
         // The head sits at the end of the wall the pick is nearest, the shank runs to the other.
         let (near, far) = if along(e0, axis, wall.at).abs() <= along(e1, axis, wall.at).abs() { (e0, e1) } else { (e1, e0) };
         let shank = if along(near, axis, far) >= 0.0 { axis } else { axis * -1.0 };
-        let Some(fit) = scene.fit(near, shank, d, WASHER_SLACK) else {
+        let Some(fit) = scene.fit(wall.flat_support.unwrap_or(near), shank, d, WASHER_SLACK) else {
             warnings.push(format!("auto_length: no hole stack found at pick {n}"));
             continue;
         };
