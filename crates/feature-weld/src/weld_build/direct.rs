@@ -612,11 +612,19 @@ pub(super) fn told(
                 && edges_along
                     .iter()
                     .any(|e| (past[0] && e[0] < lo - TOUCH && e[1] >= hi - TOUCH) || (past[1] && e[1] > hi + TOUCH && e[0] <= lo + TOUCH));
+            // (or past which no stretch had room for the leg: told alike, the path going on over them)
+            let path = longer.filter(|_| laid.is_none()).and_then(|&ends| {
+                let ways = [up, vunit(vsub(n, vscale(m, dot(n, m))))?];
+                let runs = straight_runs([parts[on[0].0].1, parts[on[1].0].1], root, along, ways, ends)?;
+                let left_out = runs.iter().any(|run| run[0] >= hi || run[1] <= lo);
+                left_out.then_some(runs.last()?[1] - runs.first()?[0])
+            });
+            let cut_short = cut_short || path.is_some();
             if cut_short {
                 stops = None;
             }
             let (at, stopped) = laid.unwrap_or((middle, cut_short.then_some((1, hi - lo))));
-            (-dot(n, m), at, hi - lo, stopped)
+            (-dot(n, m), at, path.unwrap_or(hi - lo), stopped)
         }
         (flat, round) => {
             let (i, origin, axis, radius) = match (flat, round) {

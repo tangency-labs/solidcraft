@@ -2505,7 +2505,7 @@ fn a_fillet_stops_at_every_opening_of_its_joint_wherever_it_lies_w301() {
 /// - the same hole 5 nearer the web's end: no room for the leg is left after it, 25.23 before it.
 #[test]
 fn a_fillet_beside_a_hole_that_reaches_a_little_under_the_web_is_built() {
-    use crate::weld_fillet::FilletNotice::{StopsAtGap, StopsAtPartEnd};
+    use crate::weld_fillet::FilletNotice::StopsAtGap;
     let cases = [
         (2.15, 200.0, 4.3, 10.56, [40.0, 40.34, 102.68], 357.78, 2),
         (4.255, 20.0, 6.08, 9.71, [7.88, 11.553, 7.96], 24.47, 2),
@@ -2527,8 +2527,9 @@ fn a_fillet_beside_a_hole_that_reaches_a_little_under_the_web_is_built() {
         assert_eq!((got.bodies.len(), got.bodies[0].lumps().unwrap().len()), (1, stretches), "{what}");
         let over = [x + 0.5, cy, 0.5];
         assert!(!got.bodies[0].contains(over.into()), "{what}: over the hole");
-        let told = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { length, .. } | StopsAtPartEnd { length, .. }) if (length - laid).abs() < 0.4);
+        let told = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { stretches: n, length, .. }) if *n == stretches && (length - laid).abs() < 0.4);
         assert!(got.notices.iter().any(told), "{what}: {:?}", got.notices);
+        assert!(path_length(&got.notices).is_some_and(|l| (l - 2.0 * half).abs() < 1e-3), "{what}: {:?}", got.notices);
     }
 }
 
