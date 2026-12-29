@@ -1691,6 +1691,10 @@ pub struct TrimResult {
     pub result: TrimOutcome,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the cut released: their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1710,6 +1714,10 @@ pub struct TrimPathResult {
     pub skipped: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the trims released (in a `dry_run`, would release): their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// `true` for a `dry_run`, which changed nothing; left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
@@ -1728,6 +1736,10 @@ pub struct BreakResult {
     pub curves: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The ids of the sketch patterns the cut released: their copies are ordinary geometry now, and
+    /// no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
