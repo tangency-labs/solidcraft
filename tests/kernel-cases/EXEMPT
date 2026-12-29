@@ -29,6 +29,7 @@ annotation.plane.edit             model annotations: no geometry, tested in crat
 annotation.plane.list             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.zone.check             model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
@@ -46,6 +47,9 @@ assemble.finish                   Assemble mode: no geometry, tested in crates/e
 assembly.bom                      a bill of materials report
 assembly.bom.item.set             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 assembly.bom.renumber             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
+assembly.clash_review.list        saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
+assembly.clash_review.save_check  saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
+assembly.clash_review.set         saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
 assembly.drag_scope               the window's choice of what a drag moves: no geometry, tested in crates/engine/src/cmd/drag_scope.rs and crates/ui-egui/src/joint_drag.rs
@@ -333,6 +337,7 @@ form.prototype.close              Forms editing and history in crates/engine/src
 form.prototype.commit             Forms finishing: matched_open_tools_cap_for_join_and_cut_and_reopen_without_changing_the_source_cage in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.create             Forms primitives and editing in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.detach_surface    Forms independent surface: independent_form_keeps_the_sculpt_and_unlocks_topology_without_replacing_the_support in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.edit_curve        Forms shaping: a_moved_handle_moves_the_chain_by_its_weights_in_one_undo_step in crates/engine/src/cmd/forms_prototype/edit_curve_tests.rs
 form.prototype.extrude_drag       Forms extrusion: surface_extrusion_targets_evaluated_caps_absolutely_and_preserves_one_history_action in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.finish_options    Forms finishing and validation in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.freeze            Forms freezing: frozen_points_hold_through_drags_and_a_drag_of_frozen_points_only_is_refused in crates/engine/src/cmd/forms_prototype/freeze_tests.rs
@@ -368,6 +373,7 @@ form.prototype.weld              Forms topology: unweld_and_draft_weld_stage_obj
 form.refined_weld                 Saved Forms topology: refined_weld_retains_both_finished_sources_through_save_edit_remove_and_undo in crates/engine/src/cmd/forms_prototype.rs
 form.refined_weld.remove          Saved Forms topology: refined_weld_retains_both_finished_sources_through_save_edit_remove_and_undo in crates/engine/src/cmd/forms_prototype.rs
 form.repair                       Forms repair: retained_support_repair_is_explicit_cancelable_and_recoverable_without_document_mutation in crates/engine/src/cmd/forms_prototype.rs
+form.revolve                      Forms construction: form_revolve_of_a_sketch_half_disc_about_its_diameter_finishes_to_a_sphere_follows_the_sketch_and_reopens in crates/engine/src/cmd/forms_prototype/revolve.rs
 form.surface                      Forms construction: form_surface_guides_keep_the_rim_preview_cancel_and_saved_editing in crates/engine/src/cmd/forms_prototype.rs
 frame.cope                        a retained round-tube cope: geometry in closed form in crates/engine/src/cmd/frame_tests.rs
 frame.end_cap                     plates on member ends; tested in crates/engine/src/cmd/frame_tests.rs
@@ -382,6 +388,7 @@ frame.multi_trim                  sets one corner of a Frame Member; tested in c
 frame.plate                       tested in crates/engine/src/cmd/frame_tests.rs and crates/ui-egui/src/dialogs_frame_tests.rs
 frame.profile.list                a listing of the profile library
 frame.profile.properties          a profile's section properties from the library
+frame.profile_file.inspect        inspects DXF and SolidCraft section files without modifying the design: crates/engine/src/cmd/frame_tests.rs
 frame.remove_member               removes a tube from a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.rotate_member               turns a member about its own axis; tested in crates/engine/src/cmd/frame_tests.rs
 frame.trim                        frame member ends; tested in crates/engine/src/cmd/frame_tests.rs
@@ -743,6 +750,7 @@ sketch.insert_dxf                 2D sketch only (the sketch solver and engine t
 sketch.insert_svg                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.inspect                    2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.line.midpoint              2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.line.segment_kind          2D sketch only (lines or arcs in the window's Line tool); no kernel operation
 sketch.link_visibility            projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.loose_ends                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.loose_ends.tie             2D sketch only (the sketch solver and engine tests); no kernel operation
