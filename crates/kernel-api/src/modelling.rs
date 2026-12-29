@@ -80,6 +80,67 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
+/// Which sides of a surface that stops short of another it is extended at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortSides {
+    /// Every one that comes to the other: along a line the other is cut on, or down on the other
+    /// itself where the surface cuts it only as far as it reaches.
+    Every,
+    /// The one nearest the other alone.
+    Nearest,
+}
+
+/// What of the other surface is at a [`FurtherSide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherThere {
+    /// A line it is cut along: the surface lies on one surface, which cuts with all of itself,
+    /// extended, also where its sides stop short.
+    Cut,
+    /// The other as it was: the surface's faces lie on several surfaces, and it cuts only where it
+    /// reaches.
+    Uncut,
+}
+
+/// A side of a surface besides the one nearest another ([`ShortSides::Nearest`]) that stops short
+/// of the other: what a trim that extends every side made of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FurtherSide {
+    /// Which of the two surfaces it is a side of, as the trim's messages name it (`first`,
+    /// `second`).
+    pub surface: &'static str,
+    /// The middle of the side (of the first, where there are several); `None` where they couldn't
+    /// be told.
+    pub at: Option<Vec3>,
+    /// Why the surface is not extended there; `None` where it is.
+    pub left_short: Option<String>,
+    /// Whether the surface is not extended at its side nearest the other: that side can't be, or
+    /// would come down beside the other and meet nothing, so extended there alone the two don't
+    /// meet.
+    pub nearest_let_go: bool,
+    /// What of the other is there.
+    pub there: OtherThere,
+}
+
+impl FurtherSide {
+    /// What a feature says where the surface is left short at this side: which side and why, and
+    /// where the other is cut there, that the two don't meet. `None` where it is extended.
+    #[must_use]
+    pub fn note(&self) -> Option<String> {
+        let why = self.left_short.as_ref()?;
+        let at = self.at.map_or_else(|| "another side".to_string(), |p| format!("its side at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+        Some(match self.there {
+            OtherThere::Cut => format!(
+                "the {} surface is extended at one side only: {at} stops short of the other too, where the other is cut, but is left short: {why}; \
+                 the other's cut there has no edge to meet",
+                self.surface
+            ),
+            OtherThere::Uncut => {
+                format!("the {} surface is not extended at every side: {at} heads toward the other too, but is left short: {why}", self.surface)
+            }
+        })
+    }
+}
+
 /// Which of an edge's two faces an unequal chamfer's first size is along: the one whose outward
 /// normal, at the middle of the edge, leans most along a direction, or the one sewn from a surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -301,6 +362,18 @@ impl std::fmt::Display for ThickWall {
             place(self.at.z)
         )
     }
+}
+
+/// Two faces Surface Offset moved through each other (tangency-labs/solidcraft#40106): they share no
+/// edge, so nothing trims their offsets where they cross, and the new sheet passes through itself.
+/// Said with the result, which is built as asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffsetsCross {
+    /// The two faces whose offsets cross, by index in the face order of the body they were picked
+    /// on, ascending.
+    pub faces: [usize; 2],
+    /// A point where the offsets cross.
+    pub at: Vec3,
 }
 
 /// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
@@ -582,6 +655,17 @@ pub enum TrimKeep<'a> {
     /// The regions the points pick (a region: the pieces that hang together once the tool has
     /// cut the body, each picked by the piece nearest a point).
     Regions(&'a [Vec3]),
+    /// [`TrimKeep::Regions`] at the points `at`, of a body the tool has to cut whole: its corners
+    /// `off` from what is kept. A bounded tool face that parts less (it cuts one of several walls
+    /// through and ends on that wall's rim) is continued to the others. This asks for the
+    /// continuation and promises no more: where the tool misses a wall altogether, that wall comes
+    /// back whole if a point picks it, so the caller checks how far the result reaches.
+    CutOff {
+        /// The points that pick what is kept, on the body itself.
+        at: &'a [Vec3],
+        /// Corners of the body, on it as well.
+        off: &'a [Vec3],
+    },
 }
 
 impl TrimKeep<'_> {
@@ -589,7 +673,7 @@ impl TrimKeep<'_> {
     pub fn points(&self) -> &[Vec3] {
         match self {
             TrimKeep::Side(p) => std::slice::from_ref(p),
-            TrimKeep::Regions(at) => at,
+            TrimKeep::Regions(at) | TrimKeep::CutOff { at, .. } => at,
         }
     }
 }
