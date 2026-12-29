@@ -9411,7 +9411,7 @@ mod view_key_tests {
         assert_eq!(crate::keymap::keys(&h.app, "view.roll_left"), ["Alt+Left"]);
         assert_eq!(crate::keymap::keys(&h.app, "view.roll_right"), ["Alt+Right"]);
         // How far a key press turns the view, in degrees clockwise.
-        let rolls = |h: &mut Harness, key: Value| {
+        let rolls = |h: &mut Harness, key: serde_json::Value| {
             let before = h.app.cam.roll;
             h.step(&key).unwrap();
             h.frames(2);
