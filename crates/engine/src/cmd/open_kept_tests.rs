@@ -1194,6 +1194,45 @@ fn a_piece_split_off_a_kept_body_goes_by_what_the_saved_body_has_of_it() {
     crate::wait_for_kept_designs();
 }
 
+/// The piece `A (1)` of the block above, x 20 to 30 and y 0 to 10, that the saved `A` has nothing of,
+/// beside a block `B` around where it is, which is then moved 50 along y. Both saved bodies come out
+/// differently and are kept (`B` 13 high, 12 now). `B` never had the piece: only had its Move taken the
+/// piece along would they meet. So the piece is shown, and said. Where `B` stays, its material is in
+/// `B` already, which takes the piece away with nothing said.
+#[test]
+fn a_piece_goes_with_another_kept_body_only_where_that_one_has_it() {
+    let design = |[a, b]: [i32; 2], [wide, from]: [i32; 2], moved: bool| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 30, "width": 10, "height": a, "corner": [0, 0, 0]})).unwrap();
+        let slit = json!({"name": "Slit", "length": wide, "width": 12, "height": 20, "corner": [18, -1, from], "operation": "cut", "targets": ["A"]});
+        s.execute("solid.box", &slit).unwrap();
+        let around = json!({"body_name": "B", "length": 12, "width": 12, "height": b, "corner": [19, -1, -1], "operation": "new"});
+        s.execute("solid.box", &around).unwrap();
+        if moved {
+            s.execute("solid.move", &json!({"bodies": ["B"], "translate": [0, 50, 0]})).unwrap();
+        }
+        s
+    };
+    let rounded = |s: &Session| {
+        let mut bodies: Vec<_> = volumes(s).into_iter().map(|(name, v)| (name, v.round() as i64)).collect();
+        bodies.sort();
+        bodies
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for moved in [true, false] {
+        let (now, older) = (design([10, 12], [2, -1], moved), design([12, 13], [30, -1], moved));
+        let (a, b, piece) = (("A".to_string(), 2160), ("B".to_string(), 1872), ("A (1)".to_string(), 1000));
+        assert_eq!(rounded(&older), [a.clone(), b.clone()], "{moved}");
+        let path = with_stale_model(dir.path(), "beside.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+        let mut s = Session::default();
+        let said = warnings(&s.execute("doc.open", &json!({"path": path})).unwrap());
+        assert_eq!(said.contains("A (1) (1000.000 mm³) was not in the design when it was saved"), moved, "{said}");
+        assert!(!said.contains("It is left out with"), "{said}");
+        assert_eq!(rounded(&s), if moved { vec![a, piece, b] } else { vec![a, b] }, "{moved}: {said}");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// What was put on the faces of a kept body follows to the rebuilt one: a sketch on its top face
 /// with a boss, and that face's colour, though an edit made the face longer since. The fixture is a
 /// 40 x 40 x 10 plate saved by 0.67.0 whose chamfered bore this version rebuilds differently.
