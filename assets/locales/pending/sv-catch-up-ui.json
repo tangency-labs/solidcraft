@@ -2953,7 +2953,7 @@
     "ui.weld.notice.iso": "Uppfyller inte ISO 5817 i någon kvalitetsnivå (B, C, D). ”Färgtona den här svetssträngen” är markerad.",
     "ui.weld.notice.joints_lost": "{count} av svetsens förband saknas och utelämnades ({why}): resten byggs. De återkommer tillsammans med sin del.",
     "ui.weld.notice.lost": "Kant 2 saknas. Svetsen behåller sin senaste form och räknas fortfarande med.",
-    "ui.weld.notice.row_past_joint": "{built} av {saved} längder får plats på förbandet ({length} mm långt): övriga skulle börja bortom dess slut.",
+    "ui.weld.notice.row_past_joint": "{built} av {saved} längder får plats på förband {joint} ({length} mm långt): övriga skulle börja bortom dess slut.",
     "ui.weld.notice.section": "Fogen ändras längs det här förbandet. Dessa sträckor är konstanta:",
     "ui.weld.notice.sheets": "Punkt 3 har en plåt. En punktsvets kräver minst två.",
     "ui.weld.notice.stops_at_gap": "Svetssträngen stannar vid ett avbrott i förbandet (hål, urkapning eller urtag): byggd i {stretches} avsnitt, totalt {length} mm.",
