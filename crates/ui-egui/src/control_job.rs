@@ -3489,6 +3489,18 @@ fn background_discarded_batch(session: &solidcraft_engine::Session, req: &Contro
     discarded_batch(session, req).filter(|q| !names_a_window_command(&q.commands))
 }
 
+/// A copy of a background tab's `session` with the preferences a command there is given: the tab's
+/// own are those of its last command, not the ones changed since.
+fn background_copy(session: &solidcraft_engine::Session, prefs: &crate::prefs::Prefs) -> solidcraft_engine::Session {
+    let mut copy = session.scratch();
+    copy.cut_as(session);
+    copy.set_validation(prefs.validation);
+    crate::print_face_ui::sync(&mut copy, prefs);
+    crate::dialogs_library::sync(&mut copy, prefs);
+    crate::library_picks::sync(&mut copy, prefs);
+    copy
+}
+
 /// Run a dry run's batch ([`discarded_batch`]) sent to a background tab whole on a copy of its
 /// session, off the window thread, as `answer_batch_on_a_copy_into` does for the active design.
 fn answer_batch_on_a_copy_for(
@@ -3501,9 +3513,7 @@ fn answer_batch_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-    let mut copy = slot.session.scratch();
-    copy.cut_as(&slot.session);
-    crate::library_picks::sync(&mut copy, bg.preferences);
+    let mut copy = background_copy(&slot.session, bg.preferences);
     crate::library_places::give(&mut copy, bg.library_places);
     if let Some(level) = level {
         copy.param_check = level;
@@ -3983,6 +3993,25 @@ fn finish_background_break_link_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A background tab's dry run follows the preferences changed since the tab's last command.
+    #[test]
+    fn a_background_copy_takes_the_preferences_of_now() {
+        use solidcraft_engine::kernel::Validation;
+        let mut session = solidcraft_engine::Session::default();
+        let mut prefs = crate::prefs::Prefs::default();
+        session.set_validation(prefs.validation);
+        crate::print_face_ui::sync(&mut session, &prefs);
+        assert_ne!(prefs.validation, Validation::Off);
+        prefs.validation = Validation::Off;
+        prefs.keep_print_faces = !prefs.keep_print_faces;
+        prefs.appearance_library = "looks.json".into();
+        let copy = super::background_copy(&session, &prefs);
+        assert_eq!(copy.validation(), Validation::Off);
+        assert_eq!(copy.keep_print_faces, prefs.keep_print_faces);
+        assert_eq!(copy.appearance_library.as_deref(), Some("looks.json"));
+        assert_ne!(session.validation(), Validation::Off, "the tab's own session is not changed");
+    }
 
     /// A computing batch is one row of the operations panel; its tooltip and `next` list the
     /// steps still to come (at most [`MAX_NEXT_SHOWN`]) and move up as the batch advances.
