@@ -2182,7 +2182,7 @@ fn picks_on_an_extrude_to_object_saved_by_0_76_0_stay_where_they_were() {
     }
 }
 
-/// The lug of such a design keeps naming its faces so through an edit that leaves it To Object. Made a
+/// The lug of such a design (feature 8) keeps naming its faces so through an edit that leaves it To Object. Made a
 /// distance and then To Object again it is as a new one: the body has its history.
 #[test]
 fn an_extrude_to_object_saved_by_0_76_0_has_its_history_once_it_is_picked_anew() {
@@ -2193,10 +2193,10 @@ fn an_extrude_to_object_saved_by_0_76_0_has_its_history_once_it_is_picked_anew()
         run(&mut s, "timeline.delete", json!({"feature": later}));
     }
     let exact = |s: &Session| names(s, "Block").iter().filter(|(_, exact)| *exact).count();
-    run(&mut s, "timeline.edit", json!({"feature": "Lug", "set": {"extent.to": [42.4, -25, 22]}}));
+    run(&mut s, "timeline.edit", json!({"feature": 8, "set": {"extent.to": [42.4, -25, 22]}}));
     assert_eq!((exact(&s), names(&s, "Block").len()), (0, 25), "{:?}", names(&s, "Block"));
-    run(&mut s, "timeline.edit", json!({"feature": "Lug", "set": {"extent.to": null, "extent.distance": "20"}}));
-    run(&mut s, "timeline.edit", json!({"feature": "Lug", "set": {"extent.to": [42, -25, 20]}}));
+    run(&mut s, "timeline.edit", json!({"feature": 8, "set": {"extent.to": null, "extent.distance": "20"}}));
+    run(&mut s, "timeline.edit", json!({"feature": 8, "set": {"extent.to": [42, -25, 20]}}));
     assert_eq!((exact(&s), names(&s, "Block").len()), (25, 25), "{:?}", names(&s, "Block"));
 }
 
