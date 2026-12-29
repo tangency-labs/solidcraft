@@ -37,7 +37,7 @@ const MODIFY: Blocks = &[
     &["ui.editSketch", "ui.editDimensions", "parts.resize", "gear.edit"],
     &["mesh.convert", "mesh.reduce", crate::refused_part::REPAIR],
     &["ui.material", "ui.appearance", "appearance.identification_color", "ui.opacity", "body.print_face"],
-    &["component.from_bodies", "body.collision", "occurrence.enable", "ui.lock"],
+    &["component.from_bodies", "body.collision", "occurrence.enable", "ui.lock", "body.selectable"],
     &["solid.remove", "frame.remove_member", "body.remove_history"],
     &["ui.groupSelected"],
 ];
