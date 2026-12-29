@@ -2328,7 +2328,8 @@ fn a_threads_length_is_pulled_at_an_arrow_from_where_it_starts() {
             h.frames(3);
             let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
             let dir = dir.unwrap_or_else(|| panic!("{case}: a direction"));
-            assert!((at - Vec3::new(radius, 0.0, z)).len() < 1e-6 && (dir.z - way).abs() < 1e-9, "{case}: {at:?} {dir:?}");
+            // The pick lies on the displayed face, a hair inside the exact cylinder.
+            assert!((at.z - z).abs() < 1e-6 && (at - Vec3::new(radius, 0.0, z)).len() < 0.05 && (dir.z - way).abs() < 1e-9, "{case}: {at:?} {dir:?}");
             let to = at + dir * mm;
             h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
             let doc = h.app.session.doc.clone();
