@@ -37,6 +37,32 @@ struct Slots {
     descending: Vec<usize>,
 }
 
+/// Split digits once per label, not once per comparison. The marker sorts between
+/// punctuation on either side of '0'..='9'. For each run, compare the number of
+/// significant digits first, then the digits themselves, even for very long runs.
+fn name_key(label: &str) -> Vec<u8> {
+    let lower = label.to_lowercase();
+    let mut rest = lower.as_bytes();
+    let Some(first) = rest.iter().position(u8::is_ascii_digit) else { return lower.into_bytes() };
+    let mut key = Vec::with_capacity(rest.len() + 1 + size_of::<usize>());
+    key.extend_from_slice(&rest[..first]);
+    rest = &rest[first..];
+    while let Some(&c) = rest.first() {
+        if !c.is_ascii_digit() {
+            key.push(c);
+            rest = &rest[1..];
+            continue;
+        }
+        let end = rest.iter().position(|b| !b.is_ascii_digit()).unwrap_or(rest.len());
+        let start = rest[..end].iter().position(|&b| b != b'0').unwrap_or(end);
+        key.push(b'0');
+        key.extend_from_slice(&(end - start).to_be_bytes());
+        key.extend_from_slice(&rest[start..end]);
+        rest = &rest[end..];
+    }
+    key
+}
+
 impl Indices {
     fn collect(&mut self, rows: &[ComponentRow], holder: Option<ObjectId>, label: &mut impl FnMut(u64) -> Option<String>) -> Option<()> {
         let mut keys = Vec::new();
@@ -48,8 +74,7 @@ impl Indices {
                     }
                 }
                 ComponentRow::Placement(path) => {
-                    let mut name = label(*path.last()?)?;
-                    name.make_ascii_lowercase();
+                    let name = name_key(&label(*path.last()?)?);
                     keys.push((name, slot));
                 }
             }
@@ -69,6 +94,10 @@ impl Indices {
 }
 
 impl View {
+    pub(super) fn by_name(&self) -> bool {
+        self.sorted.is_some()
+    }
+
     pub(super) fn prepare(&mut self, rows: &[ComponentRow], order: Order, mut label: impl FnMut(u64) -> Option<String>) {
         if order == Order::Manual {
             self.sorted = None;

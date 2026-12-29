@@ -2966,6 +2966,64 @@ fn component_rows_inner(
     component_level(app, rows, id, None, root, None, d, false, acts, cache);
 }
 
+/// Placements in one folder, or the loose placements at this level of the assembly.
+#[derive(Clone, Copy)]
+struct PlacementList {
+    comp: u64,
+    group: Option<ObjectId>,
+    by_name: bool,
+}
+
+impl PlacementList {
+    fn contains(self, doc: &solidcraft_engine::doc::Document, key: &str) -> bool {
+        doc.group_of_item(self.comp, "components", key).map(|g| g.id) == self.group
+    }
+
+    /// Called after checking the drag is from this component. The panel tries Into
+    /// if Before is refused. A refused reorder must not reparent the part instead.
+    /// This guard lives for one row hit test, so a direct drop in the middle still works.
+    fn drop_guard(self) -> impl Fn(&solidcraft_engine::doc::Document, &Dragged, Zone) -> bool {
+        let blocked = std::cell::Cell::new(false);
+        move |doc, d, zone| {
+            if self.by_name
+                && zone == Zone::Before
+                && let Some(d) = placement_drag(d)
+                && d.paths.iter().all(|p| p.last().is_some_and(|id| self.contains(doc, &id.to_string())))
+            {
+                blocked.set(true);
+            }
+            !blocked.get()
+        }
+    }
+
+    fn drop_parts(
+        self,
+        doc: &solidcraft_engine::doc::Document,
+        ids: &[u64],
+        top: &[BrowserEntry],
+        before: Option<BrowserEntry>,
+    ) -> Option<DropAction> {
+        let mut keys = displayed_placement_keys(doc, self.comp, ids, top);
+        let before = if self.by_name {
+            // In a mixed selection only move parts that actually change lists.
+            keys.retain(|key| !self.contains(doc, key));
+            if keys.is_empty() {
+                return None;
+            }
+            None
+        } else {
+            before
+        };
+        if self.group.is_none() && before.is_some() {
+            let dragged: Vec<_> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
+            let order = order_before(top, &dragged, before.as_ref());
+            Some(DropAction::Order { comp: self.comp, folder: "components", keys, groups: Vec::new(), order })
+        } else {
+            Some(DropAction::Move { comp: self.comp, folder: "components", keys, groups: Vec::new(), group: self.group, before })
+        }
+    }
+}
+
 /// Draw a component's placed children and `"components"` browser groups at `depth`, recursing
 /// into nested groups (just as `folder_level` does for `bodies`, `sketches` and `construction`).
 #[allow(clippy::too_many_arguments)]
@@ -2987,11 +3045,12 @@ fn component_level(
     let prefix = node.key.as_str();
     let top = node.component_top_order.as_slice();
     let holder = folder.map(|g| g.id);
+    let list = PlacementList { comp: parent_comp, group: holder, by_name: node.view.by_name() };
     let manual = folder.map_or(&node.component_rows, |g| &g.rows);
     for (row, slot) in node.display_rows(folder).zip(manual) {
         let group = match row {
             cache::ComponentRow::Placement(child_path) => {
-                occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, slot, acts, cache);
+                occurrence_rows(app, rows, list, child_path, depth, top, slot, acts, cache);
                 continue;
             }
             cache::ComponentRow::Group(g) => g,
@@ -3014,11 +3073,13 @@ fn component_level(
             let doc = &app.session.doc;
             d.groups.iter().all(|g| !doc.group_within(id, *g) && parent_level + doc.group_height(*g) <= solidcraft_engine::doc::MAX_GROUP_NESTING)
         };
+        let guard = list.drop_guard();
         let accept = |d: &Dragged, zone: Zone| {
             same_document(app, d)
                 && (item_drag(d).is_some_and(|d| {
                     d.comp == parent_comp && d.folder == "components" && fits(d, if zone == Zone::Before { level_of - 1 } else { level_of })
                 }) || placement_drag(d).is_some_and(|d| placements_of_parent(app, d, parent_comp).is_some()))
+                && guard(&app.session.doc, d, zone)
         };
         let branch_lit =
             (acts.lit.any() || !acts.lit.paths.is_empty()) && group.any_placement(&|p| acts.lit.paths.iter().any(|lp| lp.starts_with(p)));
@@ -3123,26 +3184,13 @@ fn component_level(
         } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>()
             && let Some(ids) = placements_of_parent(app, d, parent_comp)
         {
-            let keys = displayed_placement_keys(&app.session.doc, parent_comp, &ids, top);
-            let dragged: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
-            acts.drop_from(
-                source,
-                match (zone, holder) {
-                    (Zone::Into, _) => {
-                        DropAction::Move { comp: parent_comp, folder: "components", keys, groups: Vec::new(), group: Some(id), before: None }
-                    }
-                    (Zone::Before, Some(h)) => {
-                        DropAction::Move { comp: parent_comp, folder: "components", keys, groups: Vec::new(), group: Some(h), before: Some(before) }
-                    }
-                    (Zone::Before, None) => DropAction::Order {
-                        comp: parent_comp,
-                        folder: "components",
-                        order: order_before(top, &dragged, Some(&before)),
-                        keys,
-                        groups: Vec::new(),
-                    },
-                },
-            );
+            let (destination, anchor) = match zone {
+                Zone::Into => (PlacementList { group: Some(id), ..list }, None),
+                Zone::Before => (list, Some(before)),
+            };
+            if let Some(action) = destination.drop_parts(&app.session.doc, &ids, top, anchor) {
+                acts.drop_from(source, action);
+            }
         }
         if gopen && (!searching || has_match_inside) {
             component_level(app, rows, parent_comp, parent_path, node, Some(group), depth + 1, group_faded, acts, cache);
@@ -3174,10 +3222,9 @@ pub(crate) fn close_placement(app: &mut SolveApp, path: &[u64]) {
 fn occurrence_rows(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
-    parent_comp: u64,
+    list: PlacementList,
     path: &[u64],
     depth: usize,
-    holder: Option<ObjectId>,
     top: &[BrowserEntry],
     slot: &cache::ComponentRow,
     acts: &mut Actions,
@@ -3189,7 +3236,7 @@ fn occurrence_rows(
         && app.tree.search.hits().is_none_or(|h| h.lists(&path))
         && (rows.next_visible() || is_open(app, &placement.key, true)))
     .then(|| set_tab_color(rows, component_tab_color(app, cache, placement.component)));
-    occurrence_rows_inner(app, rows, parent_comp, &path, depth, holder, top, slot, acts, cache, &mut placement);
+    occurrence_rows_inner(app, rows, list, &path, depth, top, slot, acts, cache, &mut placement);
     if let Some(prev) = prev {
         set_tab_color(rows, prev);
     }
@@ -3274,10 +3321,9 @@ fn count_placement_row(add: impl FnOnce(&mut PlacementRowWork)) {
 fn occurrence_rows_inner(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
-    parent_comp: u64,
+    list: PlacementList,
     path: &[u64],
     depth: usize,
-    holder: Option<ObjectId>,
     top: &[BrowserEntry],
     slot: &cache::ComponentRow,
     acts: &mut Actions,
@@ -3361,6 +3407,8 @@ fn occurrence_rows_inner(
     // any other row, moves the placement into this row's component. Bodies and sketches dropped on
     // it move into its component.
     let (component, occurrence) = (placement.component, placement.occurrence);
+    let (parent_comp, holder) = (list.comp, list.group);
+    let guard = list.drop_guard();
     let holder_level = holder.map_or(0, |h| app.session.doc.group_level(h));
     let accept = |d: &Dragged, zone: Zone| {
         same_document(app, d)
@@ -3385,6 +3433,7 @@ fn occurrence_rows_inner(
                         .is_some_and(|d| occurrence_can_land(app, d, component) || grouped_children_of(app, d, component).is_some())
                 }
             }
+            && guard(&app.session.doc, d, zone)
     };
     let r = node_row(
         rows,
@@ -3536,26 +3585,10 @@ fn occurrence_rows_inner(
         }
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
-            (Zone::Before, Some((parent, dragged))) => {
-                let keys = displayed_placement_keys(&app.session.doc, parent, &dragged, top);
+            (Zone::Before, Some((_, dragged))) => {
                 let before = BrowserEntry::item(&placement.occurrence.to_string());
-                if let Some(h) = holder {
-                    acts.drop_from(
-                        source,
-                        DropAction::Move { comp: parent, folder: "components", keys, groups: Vec::new(), group: Some(h), before: Some(before) },
-                    );
-                } else {
-                    let entries: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
-                    acts.drop_from(
-                        source,
-                        DropAction::Order {
-                            comp: parent,
-                            folder: "components",
-                            keys,
-                            groups: Vec::new(),
-                            order: order_before(top, &entries, Some(&before)),
-                        },
-                    );
+                if let Some(action) = list.drop_parts(&app.session.doc, &dragged, top, Some(before)) {
+                    acts.drop_from(source, action);
                 }
             }
             (Zone::Into, _) => {

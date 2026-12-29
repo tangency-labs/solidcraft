@@ -674,6 +674,68 @@ fn placement_name_order_keeps_groups_and_equal_names_in_place_without_resorting(
 }
 
 #[test]
+fn placement_name_order_compares_unicode_and_numbers_without_breaking_ties() {
+    use super::cache::ComponentRow;
+    use super::placement_order::View;
+    use solidcraft_engine::doc::placement_order::Order;
+
+    let names = ["ägare", "Bolt:10", "Bolt:2", "Ägare", "bolt:002", "Bolt:1", "Bolt:99999999999999999999", "Bolt:100000000000000000000"];
+    let rows: Vec<_> = (0..names.len()).map(|i| ComponentRow::Placement(vec![i as u64])).collect();
+    let mut view = View::default();
+    for (order, expected) in [(Order::Ascending, [5, 2, 4, 1, 6, 7, 0, 3]), (Order::Descending, [0, 3, 7, 6, 1, 2, 4, 5])] {
+        view.prepare(&rows, order, |id| Some(names[id as usize].to_owned()));
+        let ids: Vec<_> = view
+            .rows(&rows, None)
+            .map(|row| match row {
+                ComponentRow::Placement(path) => path[0],
+                ComponentRow::Group(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(ids, expected);
+    }
+}
+
+#[test]
+fn placement_name_order_blocks_reordering_but_allows_moving_to_a_folder() {
+    use crate::scenario::handle_at;
+    use solidcraft_engine::doc::BrowserEntry;
+
+    let mut h = Harness::new();
+    let mut place = |name: &str| {
+        let id = h.app.run("component.create", json!({"name":name})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        id
+    };
+    let [bolt, washer, nut, pin] = ["Bolt", "Washer", "Nut", "Pin"].map(&mut place);
+    h.app.run("browser.group", json!({"folder":"components","name":"Hardware","items":[pin.to_string(),nut.to_string()]})).unwrap();
+    let group = h.app.session.doc.browser_groups[0].id;
+    h.app.run("browser.name_order", json!({"path":[],"direction":"ascending"})).unwrap();
+    h.frames(3);
+    let drag = |h: &mut Harness, from: u64, to: u64| {
+        let row = |id| handle_at(&format!("row:occurrence:{id}")).unwrap();
+        let (from, to) = (row(from), row(to));
+        assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y - 10.0,"steps":12}))["ok"], true);
+        h.frames(3);
+    };
+    let doc = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    drag(&mut h, washer, bolt);
+    assert_eq!(h.app.session.doc.browser_order, doc.browser_order);
+    assert_eq!(h.app.session.doc.browser_groups, doc.browser_groups);
+    assert_eq!(h.app.session.doc.occurrences, doc.occurrences);
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    // The pointer is over Nut, but a move into its sorted folder appends in manual order.
+    drag(&mut h, washer, nut);
+    let expected = [pin, nut, washer].map(|id| BrowserEntry::item(&id.to_string()));
+    assert_eq!(h.app.session.doc.ordered_entries(0, "components", Some(group)), expected);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    drag(&mut h, washer, pin);
+    assert_eq!(h.app.session.doc.ordered_entries(0, "components", Some(group)), expected);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
 fn placement_name_order_folder_drops_use_the_visible_slot() {
     use super::cache::ComponentRow;
     use super::placement_order::{View, drop_target};
