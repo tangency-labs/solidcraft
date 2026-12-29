@@ -1814,6 +1814,46 @@ fn a_step_that_builds_now_shows_in_a_design_edited_before_the_rebuild_ended() {
     crate::wait_for_kept_designs();
 }
 
+/// Boxes made before that rebuild ended, one of them undone again: the features that keep the saved
+/// bodies, in the design shown and in the one Undo gives, take no number either box was given.
+#[test]
+fn undo_to_a_body_saved_without_a_step_that_builds_now_reuses_no_feature_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_a_failed_round(dir.path(), "2 mm");
+    for stays in [false, true] {
+        let mut s = Session { open_stale: Some(Box::new(|_| ())), ..Session::default() };
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let opened = s.doc.clone();
+        let mut boxed = |name: &str, x: i32| {
+            let made =
+                s.execute("solid.box", &json!({"body_name": name, "corner": [x, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}));
+            made.unwrap()["feature"].as_u64().unwrap()
+        };
+        let mut given = vec![boxed("First", 300)];
+        if stays {
+            given.push(boxed("Second", 400));
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.settle_recheck(true);
+        let keeping = |s: &Session, what: &str| {
+            let own = |id: &u64| opened.feature(*id).is_none() && !(stays && *id == given[0]);
+            let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).filter(own).collect();
+            assert!(!ids.is_empty(), "{what}, {stays}: no body is kept as saved");
+            assert!(
+                ids.iter().all(|id| !given.contains(id) && *id < s.issued_ids),
+                "{what}, {stays}: {ids:?}, given {given:?}, next {}",
+                s.issued_ids
+            );
+            let first = s.model.state().bodies.iter().any(|b| b.name == "First");
+            assert_eq!(first, stays, "{what}");
+        };
+        keeping(&s, "Block rebuilt, Other as saved");
+        s.execute("edit.undo", &json!({})).unwrap();
+        keeping(&s, "Undo: both as saved");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// While a step still fails, every body that came out differently is kept as saved, as before.
 #[test]
 fn a_step_that_still_fails_keeps_every_saved_body() {
