@@ -1510,6 +1510,57 @@ fn non_coplanar_arc_corner_trims_cleanly_along_corner_axis() {
 /// The profile's plane at the origin across a path that leaves along +x: x to the path's left, y up.
 const ACROSS_X: Plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
 
+/// The same loop from each of its corners and from the middle of each of its sides. It has a short
+/// side of 5 between two opposite turns, and the profile lies on the loop's inner side, `w` wide.
+///
+/// The body's area is the loop's less its inner offset's, both by the shoelace formula. Past
+/// w = 5 / (2 - sqrt 2) = 8.54 the short side is gone from the offset, and the bottom, y = w, meets
+/// the slant, x - y = 35 - sqrt(2) w, directly.
+#[test]
+fn a_wide_sweep_round_a_closed_path_is_the_same_wherever_the_path_starts() {
+    let root = 2.0_f64.sqrt();
+    let shoelace = |p: &[[f64; 2]]| -> f64 {
+        let next = p.iter().skip(1).chain(p.first());
+        0.5 * p.iter().zip(next).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>()
+    };
+    let corners = [[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [70.0, 35.0], [70.0, 90.0], [0.0, 90.0]];
+    let height = 10.0;
+    for w in [5.0, 12.0, 20.0] {
+        let mut inner = vec![[w, w]];
+        if w < 5.0 / (2.0 - root) {
+            inner.extend([[40.0 - w, w], [40.0 - w, 5.0 + (root - 1.0) * w]]);
+        } else {
+            inner.push([35.0 + (1.0 - root) * w, w]);
+        }
+        inner.extend([[70.0 - w, 35.0 + (root - 1.0) * w], [70.0 - w, 90.0 - w], [w, 90.0 - w]]);
+        let want = (shoelace(&corners) - shoelace(&inner)) * height;
+        for mirror in [1.0, -1.0] {
+            let at = |[x, y]: [f64; 2]| Vec3::new(x, mirror * y, 0.0);
+            for from in 0..corners.len() {
+                for middle in [false, true] {
+                    let mut points: Vec<Vec3> = corners.iter().cycle().skip(from).take(corners.len()).copied().map(at).collect();
+                    let (first, second) = (points[0], points[1]);
+                    if middle {
+                        points.remove(0);
+                        points.insert(0, (first + second) * 0.5);
+                        points.push(first);
+                    }
+                    points.push(points[0]);
+                    let path: Vec<_> = points.windows(2).map(|p| crate::PathSeg::Line { a: p[0], b: p[1] }).collect();
+                    let row = format!("width {w}, mirror {mirror}, from corner {from}, middle {middle}");
+                    let along = (second - first).normalized().unwrap();
+                    let plane = Plane { origin: points[0], x: Vec3::Z.cross(along) * mirror, y: Vec3::Z };
+                    let profile = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, height), Vec2::new(0.0, height)]));
+                    let b = crate::sweep(&plane, &profile, &path).unwrap_or_else(|e| panic!("{row}: {e}"));
+                    let measured = crate::measure_mass(&b).unwrap_or_else(|e| panic!("{row}: {e}"));
+                    close(measured.volume, want, 1e-8, &row);
+                    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{row}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_wide_sweep_meets_the_surviving_runs_after_a_short_offset_run_disappears() {
     // For (0,0)->(L,0)->(L,s)->(L+t,s+t), at width w the offset

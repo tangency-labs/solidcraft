@@ -2433,6 +2433,30 @@ mod imp {
         } else {
             run_leads(plane, pieces, path, runs, closing, |turn, ahead| mitre_lead(&offsets, reach, turn, ahead))?
         };
+        // The runs as the path's shape has them: round a closed path that starts partway along a
+        // run, the last run and the first are one.
+        let mut whole: Vec<Vec<crate::PathSeg>> = runs.iter().map(|r| path.get(r.clone()).unwrap_or_default().to_vec()).collect();
+        let joined = closed && closing.is_none() && whole.len() > 1;
+        if joined
+            && let Some(end) = whole.pop()
+            && let Some(first) = whole.first_mut()
+        {
+            *first = match (&*end, &**first) {
+                (&[crate::PathSeg::Line { a, .. }], &[crate::PathSeg::Line { b, .. }]) => vec![crate::PathSeg::Line { a, b }],
+                (end, first) => [end, first].concat(),
+            };
+        }
+        // Run `i - n` of the `n` whole ones, going on round a closed path.
+        let whole_at = |i: usize| {
+            let i = if closed { i.checked_rem(whole.len()) } else { i.checked_sub(whole.len()) };
+            i.and_then(|i| whole.get(i)).map(Vec::as_slice)
+        };
+        // The mitre past that run, where the profile outruns it and its neighbours meet.
+        let lost = |i: usize| {
+            let ([a], [b], [c]) = (whole_at(i.checked_sub(1)?)?, whole_at(i)?, whole_at(i + 1)?) else { return None };
+            let outside = [i.checked_sub(2).and_then(whole_at).and_then(<[_]>::last), whole_at(i + 2).and_then(<[_]>::first)];
+            CollapsedMitre::new([a, b, c], outside)
+        };
         // How far the runs `before` and `after` a corner are carried on past their other ends.
         let past = |before: usize, after: usize| [leads.get(before).map_or(0.0, |l| l[0]), leads.get(after).map_or(0.0, |l| l[1])];
         for (ri, run) in runs.iter().enumerate() {
@@ -2450,15 +2474,8 @@ mod imp {
             let before = ri.checked_sub(1).unwrap_or(runs.len().saturating_sub(1));
             let after = if ri + 1 < runs.len() { ri + 1 } else { 0 };
             let run_at = |i: usize| runs.get(i).and_then(|r| path.get(r.clone()));
-            // The mitre past run `m`, where the profile outruns it and its neighbours meet.
-            let lost = |m: usize| {
-                let ([a], [b], [c]) = (run_at(m.checked_sub(1)?)?, run_at(m)?, run_at(m + 1)?) else { return None };
-                // Round a closed path the last run comes before the first.
-                let round = |i: usize| if closing.is_some() { run_at(i) } else { None };
-                let before = m.checked_sub(2).map_or_else(|| round(runs.len().saturating_sub(1)), run_at);
-                let after = run_at(m + 2).or_else(|| round(0));
-                CollapsedMitre::new([a, b, c], [before.and_then(<[_]>::last), after.and_then(<[_]>::first)])
-            };
+            // This run's place for `whole_at`.
+            let place = whole.len() + if joined && ri + 1 == runs.len() { 0 } else { ri };
             // The plane halving the corner at the run's end, its corner axis, and the turn there.
             let exit = next.map(|t2| mitre_of(b1, t1, t2)).transpose()?;
             // Each piece's sweep says where it left the profile: half-way along it each wall lies
@@ -2502,7 +2519,7 @@ mod imp {
                         adjacent_arc: arc_spec(first),
                         runs: run_at(before).map(|b| (b, segs)),
                         side: CornerSide::After,
-                        lost: ri.checked_sub(1).and_then(lost),
+                        lost: place.checked_sub(1).and_then(lost),
                         past: past(before, ri),
                         split: if entry_segs == segs.len() { route.len() } else { lead + entry_segs },
                         corner_seg: lead,
@@ -2515,7 +2532,7 @@ mod imp {
                         adjacent_arc: arc_spec(last),
                         runs: run_at(after).map(|a| (segs, a)),
                         side: CornerSide::Before,
-                        lost: lost(ri + 1),
+                        lost: lost(place + 1),
                         past: past(ri, after),
                         split: if exit_segs == segs.len() { 0 } else { lead + segs.len() - exit_segs },
                         corner_seg: lead + segs.len() - 1,
