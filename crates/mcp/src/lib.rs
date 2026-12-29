@@ -24,6 +24,7 @@ mod plugin_tools;
 mod prompts;
 mod resources;
 mod server;
+mod shared_design;
 mod skill_reference;
 mod step_delta;
 mod step_log;

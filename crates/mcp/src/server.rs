@@ -687,6 +687,8 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// Which clients of one HTTP server have seen the design as it is (#31720).
+    shared: crate::shared_design::SharedDesign,
     /// Where each step that gets a `delta` is logged (`--step-log`).
     step_log: Option<crate::StepLog>,
     /// Per-session named checkpoint bookmarks (`checkpoint` / `restore_checkpoint`).
@@ -914,6 +916,10 @@ impl Tools for Agent {
         tools
     }
 
+    fn set_session(&mut self, session: &str) {
+        self.shared.set_client(session);
+    }
+
     fn call(&mut self, name: &str, args: &Value) -> Value {
         self.call_with_progress(name, args, None)
     }
@@ -942,7 +948,9 @@ impl Tools for Agent {
         let args = file_args.as_ref().unwrap_or(args);
         let own_args = with_own_document(name, args, self.own_document.as_deref().filter(|_| bridged && self.own_tabs));
         let args = own_args.as_ref().unwrap_or(args);
-        let track_changes = self.notifications_active() && tool_may_change_design(name, args);
+        let may_change = tool_may_change_design(name, args);
+        let before = if may_change { self.shared.before(self.backend.as_mut()) } else { None };
+        let track_changes = self.notifications_active() && may_change;
         if track_changes {
             self.ensure_design_baseline();
         }
@@ -1022,6 +1030,15 @@ impl Tools for Agent {
         {
             content.push(json!({"type": "text", "text": note}));
         }
+        if may_change {
+            if self.shared.after(self.backend.as_mut(), before)
+                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type": "text", "text": crate::shared_design::NOTE}));
+            }
+        } else if result["isError"] != true && crate::shared_design::reads_design(name, args) {
+            self.shared.read();
+        }
         // This client's design under the id it has now.
         let own_now = self.own_document.as_ref().filter(|_| on_own).map(|own| json!(own));
         let doc_arg = if on_own { own_now.as_ref() } else { args.get("document").filter(|v| !v.is_null()) };
@@ -1081,7 +1098,13 @@ impl Tools for Agent {
 
     fn read_resource(&mut self, uri: &str) -> Option<Result<Contents, String>> {
         match uri {
-            "solidcraft://design" => Some(self.backend.call("document.inspect", json!({"measure": true})).map(|v| Contents::json(&v))),
+            "solidcraft://design" => {
+                let read = self.backend.call("document.inspect", json!({"measure": true}));
+                if read.is_ok() {
+                    self.shared.read();
+                }
+                Some(read.map(|v| Contents::json(&v)))
+            }
             "solidcraft://selection" => Some(self.backend.call("document.selection", json!({})).map(|v| Contents::json(&v))),
             "solidcraft://commands" => Some(self.backend.call("engine.commands", json!({})).map(|v| Contents::json(&v))),
             _ => crate::resources::read_template(self.backend.as_mut(), uri),
@@ -1333,6 +1356,7 @@ impl Server {
             own_tabs: true,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            shared: crate::shared_design::SharedDesign::default(),
             step_log: None,
             checkpoints: crate::conjure::CheckpointStore::default(),
             defer_remote_baseline: false,

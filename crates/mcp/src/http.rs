@@ -351,6 +351,64 @@ mod tests {
         server_thread.join().unwrap().unwrap();
     }
 
+    /// #31720: an edit on a design another client changed says so, once, and only then.
+    #[test]
+    fn an_edit_after_another_clients_edit_says_so() {
+        solidcraft_engine_app::install();
+        let token = "another-client-token-0123456789";
+        let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = HttpConfig::new(token);
+        let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+        let server_thread = std::thread::spawn(move || {
+            let mut server = Server::new(Box::new(crate::tests::plain_headless()));
+            server.serve_http_listener(listener, config)
+        });
+        let connect = || {
+            let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+            let sid = post_mcp(addr, token, None, &init).header("mcp-session-id").unwrap().to_string();
+            assert_eq!(post_mcp(addr, token, Some(&sid), &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).status, 202);
+            sid
+        };
+        // Whether the reply to a tool call says that another client changed the design.
+        let told = |sid: &str, name: &str, arguments: Value| {
+            let req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+            let rpc = post_mcp(addr, token, Some(sid), &req).json();
+            assert_ne!(rpc["result"]["isError"], true, "{rpc}");
+            rpc["result"]["content"].as_array().unwrap().iter().any(|c| c["text"] == crate::shared_design::NOTE)
+        };
+        let a_box = |x: i32| json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}});
+
+        let (a, b) = (connect(), connect());
+        assert!(!told(&a, "execute", a_box(0)), "nobody else has edited");
+        assert!(!told(&a, "execute", a_box(20)), "its own edit is no news");
+        assert!(told(&b, "execute", a_box(40)), "A's edits came since B connected");
+        assert!(!told(&b, "execute", a_box(60)), "told once");
+        // Reading the design first makes the note needless, and a measure alone does not.
+        assert!(!told(&a, "inspect_design", json!({})));
+        assert!(!told(&a, "execute", a_box(80)), "A read the design after B's edit");
+        assert!(!told(&b, "measure", json!({})), "only an edit carries the note");
+        assert!(told(&b, "execute", a_box(100)));
+        // Reads by one client are no change for the other.
+        assert!(told(&a, "execute", a_box(120)));
+        assert!(!told(&b, "execute", json!({"command": "document.revision", "params": {}})));
+        assert!(!told(&a, "execute", a_box(140)));
+        // Saved to another file: the next save goes there, with the same revision.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!told(&b, "inspect_design", json!({})));
+        assert!(!told(&a, "execute", json!({"command": "file.save", "params": {"path": dir.path().join("a.sc")}})));
+        assert!(told(&b, "execute", json!({"command": "file.save_as", "params": {"path": dir.path().join("b.sc")}})));
+        assert!(told(&a, "execute", json!({"command": "file.save", "params": {}})), "saved to B's file");
+        // Another client's new design: an edit now lands in that one.
+        assert!(!told(&b, "execute", json!({"command": "file.new", "params": {}})));
+        assert!(told(&a, "execute", a_box(0)));
+        // One that connects now has nothing out of date.
+        assert!(!told(&connect(), "execute", a_box(20)));
+
+        stop.stop();
+        server_thread.join().unwrap().unwrap();
+    }
+
     #[test]
     fn token_resolution_and_info_file_permissions() {
         let dir = tempfile::tempdir().unwrap();

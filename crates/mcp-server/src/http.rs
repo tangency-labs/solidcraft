@@ -507,6 +507,9 @@ impl<T: Tools> Server<T> {
     pub fn serve_http_listener(&mut self, listener: TcpListener, config: HttpConfig) -> io::Result<()> {
         serve_listener(listener, config, None, |shared, jobs| {
             for job in jobs {
+                if let Some(id) = &job.session_id {
+                    self.tools().set_session(id);
+                }
                 let value = self.handle_value(job.value);
                 let reply = match job.session_id {
                     None => initialized(shared, value),
