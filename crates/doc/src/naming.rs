@@ -1299,7 +1299,7 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
     }
     let empty = Vec::new();
     let curves = std::cell::OnceCell::new();
-    let names: Vec<String> = names
+    let mut names: Vec<String> = names
         .into_iter()
         .enumerate()
         .map(|(fi, n)| {
@@ -1315,8 +1315,31 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             })
         })
         .collect();
+    if matches!(o.feature.kind, FeatureKind::SurfaceBlend { .. }) {
+        name_blend_strips(&mut names, fid);
+    }
     names
 }
+
+/// The faces Blend Surface `fid` made, named by their place in the blend and how many it has
+/// (`F3:strip:2of4`), where it made several: one for each side of the outlines it runs between (decision
+/// 227). Builds before made one face of any blend and named it by its number (`F3:face:0`), which may not
+/// come to mean one of the sides: no face has that name now, so the saved point decides (see
+/// [`crate::name_lookup::blend_strip_at`]), and so it does once the number of sides changes.
+fn name_blend_strips(names: &mut [String], fid: u64) {
+    let own: Vec<usize> = names.iter().enumerate().filter(|(fi, name)| **name == format!("F{fid}:face:{fi}")).map(|(fi, _)| fi).collect();
+    if own.len() < 2 {
+        return;
+    }
+    for (k, fi) in own.iter().enumerate() {
+        if let Some(name) = names.get_mut(*fi) {
+            *name = format!("F{fid}{BLEND_STRIP}{}of{}", k + 1, own.len());
+        }
+    }
+}
+
+/// What stands between a Blend Surface and the place of one of its several faces in a name.
+pub(crate) const BLEND_STRIP: &str = ":strip:";
 
 /// The input face a face looks back at through the material (along minus its normal): the
 /// face a shell wall's inner side offsets.
