@@ -5653,8 +5653,9 @@ struct GridPlace {
     centre: Vec3,
     axes: [Vec3; 2],
     in_frame: bool,
-    /// Where the plane's lines are counted from.
-    origin: Vec3,
+    /// The centre's place along each axis, from where the plane's lines are counted: the sketch
+    /// plane's origin, or the camera frame's.
+    at: [f64; 2],
     half_height: f64,
     fade: GridFade,
     ctx: solidcraft_engine::view::GridDrawContext,
@@ -5737,7 +5738,8 @@ impl GridPlace {
         let origin = sketch_plane.as_ref().map_or(Vec3::ZERO, |pl| pl.origin);
         let half_height = app.cam.half_height();
         let fade = GridFade::new(half_height, slant, ext, far_reach);
-        Some(GridPlace { centre: c, axes: [u, v], in_frame: sketch_plane.is_none(), origin, half_height, fade, ctx })
+        let at = [(c - origin).dot(u), (c - origin).dot(v)];
+        Some(GridPlace { centre: c, axes: [u, v], in_frame: sketch_plane.is_none(), at, half_height, fade, ctx })
     }
 
     /// A point of the grid's plane in the world.
@@ -5753,7 +5755,7 @@ impl GridPlace {
         for p in [self.centre, self.centre + self.axes[0], self.centre + self.axes[1]].map(|p| self.world(app, p)) {
             [p.x + 0.0, p.y + 0.0, p.z + 0.0].map(f64::to_bits).hash(&mut h);
         }
-        [self.origin.x, self.origin.y, self.origin.z].map(f64::to_bits).hash(&mut h);
+        self.at.map(|v| (v + 0.0).to_bits()).hash(&mut h);
         [self.half_height, self.fade.start, self.fade.end, self.ctx.viewport_height_px, self.ctx.ladder.base_unit].map(f64::to_bits).hash(&mut h);
         self.ctx.ladder.uniform_factor().hash(&mut h);
         picture.vp.0.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
@@ -5786,7 +5788,7 @@ fn refresh_grid_scene(app: &mut SolveApp, proj: &Proj, picture: &Picture) {
 fn build_grid_scene(app: &SolveApp, place: &GridPlace, picture: Option<&Picture>) -> GpuScene {
     let tk = Tokens::get();
     let mut sc = GpuScene::default();
-    let GridPlace { centre: c, axes: [u, v], origin, half_height, fade, ctx, .. } = *place;
+    let GridPlace { centre: c, axes: [u, v], at: [at_u, at_v], half_height, fade, ctx, .. } = *place;
     let margin = picture.map(|p| p.size_px.map(|px| 2.0 * GRID_LINE_REACH_PX / f64::from(px.max(1.0))));
     // The grid fades out with the distance from the middle of the view (#4214): it used to
     // stop at a fixed distance, so its edge showed as a cut across the picture. Each line is
@@ -5794,9 +5796,7 @@ fn build_grid_scene(app: &SolveApp, place: &GridPlace, picture: Option<&Picture>
     // before its own edge, which is therefore never seen.
     let (grid, grid_major) = (c4(tk.grid), c4(tk.grid_major));
     // Near a switch of the spacing the outgoing and incoming levels cross-fade (#9570), each
-    // line on its own place on the plane: the grid's centre on each axis, from the plane's
-    // origin (the sketch plane's, or the camera frame's).
-    let (at_u, at_v) = ((c - origin).dot(u), (c - origin).dot(v));
+    // line on its own place on the plane.
     // Two lines through the point `c + u * t`: one along v, one along u.
     let mut minor_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
     let mut major_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
