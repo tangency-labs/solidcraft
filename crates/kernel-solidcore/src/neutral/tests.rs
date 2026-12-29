@@ -623,6 +623,69 @@ fn units_and_placements_are_read() {
     close("placed carriers", measure_mass(&back.body).unwrap().volume, 20.0 * PI, 1.0 + 28.0 * PI);
 }
 
+/// `m` with each line's direction made `speed` long, given the line's length over its edge, and
+/// all that goes by the line's parameter with it: the same lines at the same places.
+fn at_speed(m: &mut model::Model, speed: impl Fn(f64) -> f64) {
+    let mut lines = 0;
+    for edge in &mut m.edges {
+        let model::EdgeCarrier::Bounded { curve, interval: [a, b] } = &mut edge.carrier else { continue };
+        let on = m.curves.iter_mut().find(|c| c.id == *curve).expect("the edge's curve");
+        let model::CurveCarrier::Line { direction, .. } = &mut on.carrier else { continue };
+        let s = speed(*b - *a);
+        assert!((v(direction[0], direction[1], direction[2]).len() - 1.0).abs() < 1e-12, "written at length 1");
+        *direction = direction.map(|x| x * s);
+        (*a, *b) = (*a / s, *b / s);
+        for coedge in m.coedges.iter_mut().filter(|c| c.edge == edge.id) {
+            match &mut coedge.pcurve {
+                Some(model::Pcurve::Line { direction, .. }) => *direction = direction.map(|x| x * s),
+                Some(model::Pcurve::Nurbs(n)) => n.knots.iter_mut().for_each(|t| *t /= s),
+                None => {}
+                Some(other) => panic!("{other:?} over a line"),
+            }
+        }
+        lines += 1;
+    }
+    assert!(lines > 0, "it has straight edges");
+}
+
+/// A line's direction carries its speed: another writer may run every straight edge from 0 to 1.
+#[test]
+fn a_line_is_read_at_the_speed_its_direction_gives() {
+    let rod = cylinder(v(1.0, 2.0, 3.0), v(1.0, 1.0, 0.5), 2.0, 5.0).unwrap();
+    for (what, body, volume, area) in [("a block", block(), 400.0, 360.0), ("a cylinder", rod, 20.0 * PI, 28.0 * PI)] {
+        let written = to_neutral(&body).unwrap();
+        let speeds: [(&str, fn(f64) -> f64); 3] = [("its edge's length", |length| length), ("a thousandth", |_| 0.001), ("250", |_| 250.0)];
+        for (speed, of) in speeds {
+            for (unit, mm) in [(model::LengthUnit::Millimetre, 1.0), (model::LengthUnit::Centimetre, 10.0)] {
+                let what = format!("{what} in {unit:?}, its lines at {speed}");
+                let mut given = written.clone();
+                given.model.units = unit;
+                at_speed(&mut given.model, of);
+                // Half of the lines behind a placement, which turns the direction and keeps its length.
+                let m = motion();
+                let there = model::Placement { rows: [0, 1, 2].map(|i| [m[0][i], m[1][i], m[2][i], 0.0]) };
+                let mut placed = Vec::new();
+                for c in given.model.curves.iter_mut().step_by(2) {
+                    let model::CurveCarrier::Line { origin, direction } = &mut c.carrier else { continue };
+                    let back = |p: [f64; 3]| [0, 1, 2].map(|j| p[0] * m[j][0] + p[1] * m[j][1] + p[2] * m[j][2]);
+                    (*origin, *direction) = (back(*origin), back(*direction));
+                    let id = c.id.clone();
+                    c.id = format!("{id} turned back");
+                    placed.push(model::Curve { carrier: model::CurveCarrier::Placed { basis: c.id.clone(), placement: there }, id });
+                }
+                given.model.curves.extend(placed);
+                let back = from_neutral(&given).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+                assert_eq!(back.edges.len(), body.record().edges.len(), "{what}: each edge read");
+                let mass = measure_mass(&back.body).unwrap();
+                let (volume, area) = (volume * mm * mm * mm, area * mm * mm);
+                close(&format!("{what}: volume"), mass.volume, volume, 1.0 + area);
+                close(&format!("{what}: area"), mass.area, area, 1.0 + area);
+            }
+        }
+    }
+}
+
 #[test]
 fn an_extrusion_is_read_and_its_spline_named() {
     let ellipse =
