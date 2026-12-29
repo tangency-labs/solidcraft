@@ -15,7 +15,8 @@ use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::appearance::{IdentificationColorParams, IdentificationColorResult};
 use crate::schema::inspect::{
     BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
-    DocumentBodies, GeometryDefect, HistoryStep, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
+    DocumentBodies, GeometryDefect, HistoryStep, MEASURE_BODY_AND_BODIES, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow,
+    measure_body_not_a_name, read_limit, read_offset,
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -117,7 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -222,7 +223,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "bodies?: [names]; faces?: [[x,y,z] on faces] (body?: which body, default the nearest); components?: [names or ids, or occurrence names]; \
              appearance?: library name or stable starter.* ID (appearance.library), or in the app a look's name or entry ID in the kept local library (a name several looks share is refused) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
              entry?: a library appearance entry's id (library.entry.list), in place of the look keys: its look, copied with its receipt (library.entry.status); \
-             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
+             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. emissive?: {color, strength: 0 (off) to 10000} (requires color/appearance): the glow of a lit surface such as an LED, saved with the look and written to GLB; the views do not draw it yet; left out, the look has no glow. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
     ),
     CommandSpec::new("appearance.copy", "Copy Look", crate::checked!("appearance.copy", appearance_gestures::copy)).icon("copy").noundo().key("Ctrl+Alt+C")
         .contract(&COPY_CONTRACT).output(crate::schema::output_schema_for::<AppearanceCopyResult>)
@@ -417,6 +418,17 @@ pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &
     s.doc.features.iter().filter(|f| !f.suppressed && names(f)).find_map(|f| Some((f.name.as_str(), s.model.result(f.id)?.error.as_deref()?)))
 }
 
+/// The bodies `inspect.measure` is asked for: `bodies`, or `body` for one, as the MCP `measure`
+/// tool names it. None named means every body.
+fn measured_names(p: &Value, cmd: &str) -> Result<Vec<String>> {
+    match p.get("body") {
+        None | Some(Value::Null) => string_list(cmd, p, "bodies"),
+        Some(_) if p.get("bodies").is_some_and(|v| !v.is_null()) => Err(bad(cmd, MEASURE_BODY_AND_BODIES)),
+        Some(Value::String(name)) => Ok(vec![name.clone()]),
+        Some(v) => Err(bad(cmd, measure_body_not_a_name(v))),
+    }
+}
+
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     if let Some(items) = p.get("items") {
@@ -431,7 +443,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let region = measure_region(p, cmd)?;
     let limit = read_limit(p.get("limit")).map_err(|e| bad(cmd, e))?;
     let offset = read_offset(p.get("offset")).map_err(|e| bad(cmd, e))?;
-    let want = string_list(cmd, p, "bodies")?;
+    let want = measured_names(p, cmd)?;
     // The world has the bodies of the placements the walk reaches: in a design placing more than
     // it walks (#34440), all of them, or all within a box, are not every body the design has.
     // Said, so that the count and totals are not taken for the whole design's. Bodies named one
@@ -779,19 +791,22 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
         .collect();
     // Planar loops the 3D sketch curves close in planes of their own (#741): the plane is given
     // as an origin and a unit normal, and the centroid is in the same frame as the sketch plane.
+    // Then the closed loops that lie in no plane (#34059), which only a Patch fills: no plane,
+    // area or centroid, `planar: false`.
     let profiles_3d: Vec<Value> = ss
-        .profiles_3d
+        .closed_3d_loops()
         .iter()
         .enumerate()
-        .map(|(i, p)| {
-            json!({
+        .map(|(i, l)| match l {
+            solidcraft_sketch::ClosedLoop3D::Planar(p) => json!({
                 "index": i,
                 "area_mm2": p.area,
                 "plane": { "origin": p.plane.origin, "normal": p.plane.normal() },
                 "centroid": p.centroid,
                 "curves": p.outer_curves,
                 "holes": p.hole_curves,
-            })
+            }),
+            solidcraft_sketch::ClosedLoop3D::Spatial(l) => json!({ "index": i, "planar": false, "curves": l.curves, "holes": [] }),
         })
         .collect();
     let wires = sk
@@ -966,7 +981,11 @@ impl Session {
 /// `doc.info`: in a plugin run, the design the run started on as it was before the run
 /// (`AppState::caller_design`); a design the run opened itself, or any other session, answers for itself.
 fn design_file_info(s: &mut Session, _p: &Value) -> Result<Value> {
-    let info = s.plugin_state.caller_design.clone().filter(|c| c.document_id == s.document_id).unwrap_or_else(|| s.doc_info());
+    let info = s.plugin_state.caller_design.clone().filter(|c| c.document_id == s.document_id).unwrap_or_else(|| {
+        // Read-only only because of its file: say what the file says now (#42728).
+        s.recheck_read_only();
+        s.doc_info()
+    });
     reply("doc.info", info)
 }
 
@@ -1628,16 +1647,13 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && faces.is_empty() && comps.is_empty() {
         return Err(bad(cmd, "give `bodies`, `faces` or `components`"));
     }
-    // Persistent names of the picked faces.
-    let st_names: Vec<(String, cad_values::Vec3, Option<String>)> = faces
-        .iter()
-        .map(|(b, pt)| {
-            let n = st.body(b).and_then(|mb| {
-                solidcraft_doc::appearance::face_index_at(mb, *pt).and_then(|i| solidcraft_doc::naming::face_names(mb).get(i).cloned())
-            });
-            (b.clone(), *pt, n)
-        })
-        .collect();
+    // Persistent names of the picked faces: of a side made from several sketch lines, the line's
+    // under the pick (#35622).
+    let mut st_names: Vec<(String, cad_values::Vec3, Option<String>)> = Vec::with_capacity(faces.len());
+    for (b, pt) in &faces {
+        let face = st.body(b).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, *pt).map(|i| (mb, i)));
+        st_names.push((b.clone(), *pt, face.and_then(|(mb, i)| mb.picked_face_name(i, *pt))));
+    }
     // Faces that already show the look, by an entry of their own at that spot: left as they are,
     // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an
     // earlier one on the same face.
@@ -1841,8 +1857,15 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
             l.name = name.clone();
         }
         attach_pbr(cmd, p, l)?;
-    } else if p.get("pbr").is_some_and(|v| !v.is_null()) {
-        return Err(bad(cmd, "`pbr` requires a color or appearance"));
+        if let Some(value) = p.get("emissive") {
+            l.emissive = if value.is_null() { None } else { emissive_param(value).map_err(|e| bad(cmd, e))? };
+        }
+    } else {
+        for key in ["pbr", "emissive"] {
+            if p.get(key).is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, format!("`{key}` requires a color or appearance")));
+            }
+        }
     }
     Ok(look)
 }
@@ -1915,7 +1938,21 @@ pub(super) fn look_json(l: &solidcraft_doc::appearance::Look) -> Value {
     if let Some(pbr) = l.pbr {
         value["pbr"] = json!(pbr);
     }
+    if let Some(glow) = l.emissive {
+        value["emissive"] = json!({"color": solidcraft_color::hex::format(glow.color()), "strength": glow.strength()});
+    }
     value
+}
+
+/// A glow as the appearance commands take it, exactly `color` and `strength`: `None` for strength 0.
+pub(crate) fn emissive_param(value: &Value) -> std::result::Result<Option<solidcraft_doc::emissive::Emissive>, String> {
+    let object = value
+        .as_object()
+        .filter(|o| o.len() == 2 && o.keys().all(|k| matches!(k.as_str(), "color" | "strength")))
+        .ok_or("`emissive` requires exactly color and strength")?;
+    let color = object.get("color").and_then(color_param).ok_or("`emissive.color` must be \"#rrggbb\" or [r, g, b] with values 0–255")?;
+    let strength = object.get("strength").and_then(Value::as_f64).ok_or("`emissive.strength` must be a finite number")?;
+    solidcraft_doc::emissive::Emissive::new(color, strength)
 }
 
 pub(super) fn attach_pbr(cmd: &str, params: &Value, look: &mut solidcraft_doc::appearance::Look) -> Result<()> {
@@ -1954,7 +1991,8 @@ fn appearance_library(_s: &mut Session, _p: &Value) -> Result<Value> {
     let mut list: Vec<LibraryAppearance> = solidcraft_doc::appearance::LIBRARY
         .iter()
         .map(|(n, c, o)| {
-            let look = LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None };
+            let look =
+                LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None, emissive: None };
             LibraryAppearance::Plain(PlainAppearance { look, category: category(n) })
         })
         .collect();
@@ -2004,7 +2042,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
     let include_body = |name: &str| !active_only || live_bodies.contains(name);
     let include_component = |id: u64| !active_only || live_components.contains(&id);
     // "In this design": each look the design shows, with where and from what (#14856). One entry
-    // per whole look (name, colour, opacity, PBR), found through its colour: the dialog asks
+    // per whole look (name, colour, opacity, PBR, glow), found through its colour: the dialog asks
     // for this list as it draws.
     #[derive(Default)]
     struct Used {

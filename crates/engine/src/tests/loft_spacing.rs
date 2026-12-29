@@ -209,9 +209,9 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
     assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
 }
@@ -286,4 +286,30 @@ fn a_quarter_turn_loft_saved_by_0_75_0_is_said_and_made_again() {
     let expected = 48.0 * 37.0 + 8.0 * PI * 40.0 + 128.0 / 3.0;
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - expected).abs() < 1e-4, "{rebuilt} against {expected}");
+}
+
+/// `loft-rails-pass-each-other-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`):
+/// two squares of 20, 40 apart, one guide rail up a corner and the other from the next corner to
+/// beyond the first. Two thirds of the way up both guide the same point of the section, whose scale
+/// has no value there; the release stepped past that height and made a solid of 306,521.936 mm³, where
+/// the plain loft has 16,000. It opens as saved, the loft says why it is refused, and the
+/// solid stays until Undo shows the rebuild.
+#[test]
+fn a_loft_whose_rails_pass_each_other_saved_by_0_75_0_reopens_to_its_refusal() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-rails-pass-each-other-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let error = |s: &Session| {
+        let id = s.doc.find_feature("Loft1").unwrap().id;
+        s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone())
+    };
+    let refused = |e: Option<String>| e.is_some_and(|e| e.contains("guide rails pass each other round the sections between sections 1 and 2"));
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(error(&s), None, "0.75.0 built it");
+    let saved = volume(&mut s);
+    assert!((saved - 306_521.936).abs() < 1e-2, "shown as 0.75.0 saved it: {saved}");
+    s.settle_recheck(true);
+    assert!(refused(error(&s)), "{:?}", error(&s));
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(error(&s)), "{:?}", error(&s));
 }

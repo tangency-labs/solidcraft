@@ -1817,7 +1817,8 @@ pub struct Frame {
     pub clouds: Vec<GpuCloud>,
     /// Surface analysis: (mode: 0 none, 1 zebra, 2 draft, 3 curvature, 4 environment,
     /// 5 accessibility, 6 values; parameter; scale, the zebra's white share or the values'
-    /// high end; size) and the pull / access / zebra bar direction.
+    /// high end; size, or 1 for a zebra of isophotes) and the pull / access / zebra bar direction,
+    /// or the isophotes' light.
     pub analysis: [f32; 8],
     /// The analysis colours and the stripe flag ([`analysis_colors`]).
     pub analysis_colors: [f32; 44],
@@ -1978,6 +1979,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Zebra { stripes, direction, width }) => {
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
+        Some(A::Isophotes { stripes, light }) => [1.0, stripes as f32, 0.5, 1.0, light.x as f32, light.y as f32, light.z as f32, 0.0],
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
         Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
             let (sine, cosine) = angle.to_radians().sin_cos();
@@ -8156,6 +8158,18 @@ mod tests {
         assert!(saw_fragment > 0);
     }
 
+    /// The zebra's reflection sends what it did before the isophotes, whose switch is the fourth
+    /// value and whose light takes the bars' place.
+    #[test]
+    fn isophotes_are_a_switch_in_the_zebra_uniform() {
+        use super::Vec3;
+        use solidcraft_viewport::AnalysisMode as A;
+        let zebra = A::Zebra { stripes: 12.0, direction: Vec3::new(0.0, 0.0, 1.0), width: 0.5 };
+        assert_eq!(super::analysis_uniform(Some(zebra), None), [1.0, 12.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let isophotes = A::Isophotes { stripes: 12.0, light: Vec3::new(0.0, -0.5, 0.25) };
+        assert_eq!(super::analysis_uniform(Some(isophotes), None), [1.0, 12.0, 0.5, 1.0, 0.0, -0.5, 0.25, 0.0]);
+    }
+
     /// The ambient occlusion sample count rides in the uniform's `ao.y`, beside the radius, kept
     /// within the 1 to 32 samples the shader draws (#7165).
     #[test]
@@ -11185,6 +11199,29 @@ mod glass_tests {
             assert_eq!(both.check_msaa_with(&device, &queue, 1).unwrap(), super::MsaaCheck::FailedAtOne);
         }
         assert!(!windows.is_empty() || !cfg!(target_os = "linux"), "llvmpipe's OpenGL multisamples every window format");
+    }
+
+    /// Ambient occlusion draws its own depth map before the scene. On OpenGL ES (Android's emulator)
+    /// that map stayed attached when the scene's depth texture took its place, and the view came out
+    /// empty (#39089). Drawn as the app draws: offscreen, into a window with one sample and no depth.
+    #[test]
+    fn opengl_draws_the_model_with_ambient_occlusion_on() {
+        let Some((adapter, device, queue)) = opengl_window_device() else { return };
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::with_window_target(&device, GpuTarget { depth, ..window }, window, None);
+        for (key, ao_radius) in [(1, 0.0), (2, 1.0), (3, 1.0)] {
+            let mut scene = GpuScene::default();
+            let blue = scene.color([40, 80, 220, 255]);
+            for [x, y] in [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]] {
+                scene.tri([x, y, 0.0], [0.0, 0.0, 1.0], blue);
+            }
+            let frame = Frame { key, ao_radius, ..test_frame(scene, 1.0) };
+            let picture = render_frame(&mut renderer, &device, &queue, &frame, false);
+            let drawn = picture.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0].saturating_add(40)).count();
+            // The square covers half the 64 x 64 view each way.
+            assert!((900..=1150).contains(&drawn), "{}: radius {ao_radius} draws {drawn} pixels of the square", adapter.get_info().name);
+        }
     }
 
     /// Two see-through squares, one at z = 5 (near) and one at z = -5, in `near` and `far`

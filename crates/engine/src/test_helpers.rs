@@ -34,6 +34,16 @@ impl Drop for Folder {
     }
 }
 
+/// The rebuild of a design saved without a step that failed then and builds now said `said`: that
+/// `body` is shown as rebuilt. Undone here, so the saved body shows; Redo shows the rebuilt one.
+#[track_caller]
+pub(crate) fn rebuilt_then_undone(s: &mut Session, said: &str, body: &str) {
+    assert!(said.contains(" failed when this design was saved") && said.contains(&format!("{body} is shown as rebuilt")), "{said}");
+    assert!(!said.contains("came out differently") && said.contains("Undo shows"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    s.execute("edit.undo", &json!({})).unwrap();
+}
+
 /// Writes `bytes` to an image file for a test and returns its path: an image is given to
 /// `canvas.insert` and `canvas.decal` as a file, never as text. The file is named for its bytes, in
 /// one folder every test process shares: the same picture is one file however many tests use it,
