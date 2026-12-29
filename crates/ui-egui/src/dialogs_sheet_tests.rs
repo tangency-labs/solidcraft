@@ -3723,7 +3723,7 @@ fn a_flange_from_a_profile_sketch_offers_edit_profile_sketch_in_its_menus() {
 fn a_new_flange_window_starts_with_the_last_profile_sketch_choice_across_sessions() {
     let session = || {
         let mut h = crate::scenario::Harness::new();
-        **h.app = plate(crate::ui_kit::LayoutMode::Floating);
+        *h.app = plate(crate::ui_kit::LayoutMode::Floating);
         h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
         h
     };
