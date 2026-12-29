@@ -3193,8 +3193,9 @@ impl Body {
         if !(tolerance.is_finite() && tolerance > 0.0) {
             return Err(Error::Argument);
         }
-        with_body("point_on_face", self, |k, b| {
-            face_p1::point_on_face(k, b, f, p, tolerance).map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
+        with_body_rays("point_on_face", self, |k, b, _| {
+            face_p1::point_on_face_edit(k, b, f, p, tolerance)
+                .map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
         })?
     }
 
@@ -3219,8 +3220,8 @@ impl Body {
         if !(tolerance.is_finite() && tolerance > 0.0) {
             return Err(Error::Argument);
         }
-        with_body("point_within_face_outline", self, |k, b| {
-            face_p1::point_within_face_outline(k, b, f, p, tolerance)
+        with_body_rays("point_within_face_outline", self, |k, b, _| {
+            face_p1::point_within_face_outline_edit(k, b, f, p, tolerance)
                 .map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
         })?
     }

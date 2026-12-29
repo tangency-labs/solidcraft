@@ -65,9 +65,9 @@ pub(crate) struct Held {
     /// its check runs validate-only: the record's tolerances are the ones it states (#19593).
     trusted_record: bool,
     /// The search structure ray fires walk ([`RayCache`]), made by the first ray fire and kept
-    /// for the next while nothing but ray fires has had the B-rep (and used only while the
-    /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
-    /// it drops the proof ([`BodyGuard`]).
+    /// for the next while nothing but ray fires and points asked on a face has had the B-rep
+    /// (and used only while the B-rep is in the [`RayState`] it was made from): any other
+    /// mutable access drops it, as it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
@@ -2495,6 +2495,93 @@ mod tests {
             wrote_some,
             "no ray made a lazy edit: the write path is untested"
         );
+    }
+
+    /// A point asked on a face over the B-rep lent copy on write, as [`Body::point_on_face`] and
+    /// [`Body::point_within_face_outline`] lend it, answers as over the B-rep snapshotted first
+    /// ([`Brep::with_rollback`], before #43728) and leaves it as that does, kept and refused.
+    /// Once every face has been asked, asking again writes nothing, so nothing is copied. The
+    /// body's own two questions go that way: they leave the structure its rays walk, which
+    /// [`crate::session::with_body`] drops.
+    #[test]
+    fn a_point_on_a_face_lent_copy_on_write_answers_as_one_snapshotted_first() {
+        use solidcore::query::face::p1::{point_on_face_edit, point_within_face_outline_edit};
+        use solidcore::topology::BrepEdit;
+        // the B-rep's value, its caches left out (a snapshot's start empty)
+        fn value(b: &Brep) -> String {
+            format!("{:?}", b.snapshot().unwrap())
+        }
+        fn ask(
+            k: &Kernel,
+            mut b: BrepEdit<'_>,
+            f: FaceId,
+            p: Vec3,
+            outline: bool,
+        ) -> solidcore::Result<(Option<Vec3>, bool)> {
+            let found = if outline {
+                point_within_face_outline_edit(k, b.reborrow(), f, p, 1e-6)?
+            } else {
+                point_on_face_edit(k, b.reborrow(), f, p, 1e-6)?
+            };
+            Ok((found, b.wrote()))
+        }
+        // a point of a plate with three blind holes, and how many faces it lies on and how many
+        // have it within their outline
+        let points = [
+            ("on the top", [30.0, 4.0, 8.0], 1, 1),
+            ("over the mouth of a hole", [6.0, 10.0, 8.0], 0, 1),
+            ("on the bottom of a hole", [6.0, 10.0, 3.0], 1, 1),
+            ("at a corner", [0.0, 0.0, 0.0], 3, 3),
+            ("beside the top", [70.0, 4.0, 8.0], 0, 0),
+        ];
+        let mut k = Kernel::default();
+        let plate = holed_plate(&mut k, 3);
+        let faces = plate.face_list().to_vec();
+        let mut wrote_some = false;
+        for (outline, keep) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut cow = plate.clone_standing_for_self().unwrap();
+            let mut snap = plate.clone_standing_for_self().unwrap();
+            let start = value(&cow);
+            for pass in 0..2 {
+                for (place, p, on, within) in points {
+                    let p = Vec3::new(p[0], p[1], p[2]);
+                    let at = format!("{place}, outline {outline}, keep {keep}, pass {pass}");
+                    let mut found = 0;
+                    for &f in &faces {
+                        let (lazy, wrote) = cow
+                            .with_rollback_on_write(|b| ask(&k, b, f, p, outline), |_| keep)
+                            .unwrap();
+                        let (first, _) = snap
+                            .with_rollback(|b| ask(&k, BrepEdit::new(b), f, p, outline), |_| keep)
+                            .unwrap();
+                        assert_eq!(lazy, first, "{at}, {f:?}");
+                        assert!(!(keep && pass == 1 && wrote), "{at}, {f:?}: wrote again");
+                        wrote_some |= wrote;
+                        found += usize::from(lazy.is_some());
+                    }
+                    assert_eq!(found, if outline { within } else { on }, "{at}");
+                    assert_eq!(value(&cow), value(&snap), "{at}: the B-reps differ");
+                    assert!(keep || value(&cow) == start, "{at}: not put back");
+                }
+            }
+        }
+        assert!(
+            wrote_some,
+            "no question made a lazy edit: that way is untested"
+        );
+
+        let body = Body::new(plate);
+        let order = body.own_order();
+        let hit = body.fire_ray(&order, [30.0, 4.0, 20.0], [0.0, 0.0, -1.0]);
+        assert!(hit.unwrap().is_some() && body.keeps_rays());
+        for f in 0..faces.len() {
+            body.point_on_face(&order, f, [6.0, 10.0, 8.0], 1e-6)
+                .unwrap();
+            assert!(body.keeps_rays(), "face {f}: point_on_face");
+            body.point_within_face_outline(&order, f, [6.0, 10.0, 8.0], 1e-6)
+                .unwrap();
+            assert!(body.keeps_rays(), "face {f}: point_within_face_outline");
+        }
     }
 
     /// A ray whose solve makes trims or raises tolerances keeps the face caches of the faces

@@ -1941,6 +1941,22 @@ pub fn point_on_face(
     point: Point3,
     tolerance: f64,
 ) -> Result<Option<Point3>> {
+    point_on_face_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_on_face`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written only where
+/// the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_on_face_edit(
+    k: &Kernel,
+    b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Point3>> {
     point_on_face_within(k, b, f, point, tolerance, Point3dClassifyOptions::default())
 }
 
@@ -1957,6 +1973,22 @@ pub fn point_on_face(
 pub fn point_within_face_outline(
     k: &Kernel,
     b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Point3>> {
+    point_within_face_outline_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_within_face_outline`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written
+/// only where the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_within_face_outline_edit(
+    k: &Kernel,
+    b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     tolerance: f64,
@@ -2018,14 +2050,16 @@ pub fn point_inside_face_edit(
 /// [`point_on_face`] with the classification's loop options `opts`.
 fn point_on_face_within(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     tolerance: f64,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point3>> {
     let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
-    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+    let Some(uv) =
+        point_3d_classify_edit(k, b.reborrow(), f, point, tolerance, true, &mut pc, opts)?
+    else {
         return Ok(None);
     };
     if !matches!(
@@ -2034,7 +2068,7 @@ fn point_on_face_within(
     ) {
         return Ok(None);
     }
-    let surface = fp2::surface(b, f)?
+    let surface = fp2::surface(&b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
     let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
         return Ok(None);
