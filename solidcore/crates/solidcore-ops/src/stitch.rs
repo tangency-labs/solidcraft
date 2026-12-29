@@ -137,7 +137,8 @@ pub fn stitch_sheets_at_requested_tolerance(body: Body, tolerance: f64) -> Resul
 /// then come out facing opposite ways. Such a seam is sewn again with those two joined first and
 /// the wall left beside them, where every other joined edge stays joined, no faces disagree that
 /// agreed, and the check passes the result. A body with no such seam comes out as [`stitch`] makes
-/// it.
+/// it. Separate solids may be picked too: their enclosed faces keep their joins and sides, and
+/// the spaces they enclose stay filled or empty as before.
 ///
 /// # Errors
 /// Those of [`stitch`].
@@ -210,8 +211,15 @@ impl How {
     }
 }
 
-/// A sewn B-rep and its count of lamina edges.
-type Sheets = (Brep, u32);
+/// What [`sewn`] made.
+struct Sheets {
+    /// The sewn B-rep.
+    brep: Brep,
+    /// Its count of lamina edges.
+    lamina: u32,
+    /// Shared-edge closing kept a copy, whose ids no longer name the input's faces.
+    renumbered: bool,
+}
 
 /// `body` sewn as `how` says; with whether it closed into a solid.
 #[allow(clippy::needless_pass_by_value)]
@@ -257,9 +265,8 @@ fn taken_sewn(k: &mut Kernel, body: &Body, how: How) -> solidcore::Result<Out<(B
         sewn = with_smooth_seams_joined(k, sewn, &unsewn, &copies, how)?;
         note_back(noted);
     }
-    let (b, lamina) = sewn;
-    let closed = lamina == 0 && is_manifold_solid(&b)?;
-    Ok(Ok((Body::new(b), closed)))
+    let closed = sewn.lamina == 0 && is_manifold_solid(&sewn.brep)?;
+    Ok(Ok((Body::new(sewn.brep), closed)))
 }
 
 /// `b` glued, closed onto shared edges where that closes a space, and its faces oriented; the
@@ -286,14 +293,19 @@ fn sewn(
     };
     let mut lamina = match outcome {
         Ok(o) => o.lamina_edges,
+        Err(e) if e.is_cancelled() => return Err(e),
         Err(e) => return Ok(Err(status(e))),
     };
+    let mut renumbered = false;
     if lamina != 0 {
-        b = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
-            Ok(b) => b,
+        (b, renumbered) = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
+            Ok(closed) => closed,
             Err(e) => return Ok(Err(e)),
         };
     } else if let Err(e) = fill_closed_shell(k, &mut b) {
+        if e.is_cancelled() {
+            return Err(e);
+        }
         return Ok(Err(status(e)));
     }
     let oriented = with_kernel_callbacks(k, &mut b, |k, b, env| {
@@ -301,6 +313,9 @@ fn sewn(
         orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
     });
     if let Err(e) = oriented {
+        if e.is_cancelled() {
+            return Err(e);
+        }
         return Ok(Err(status(e)));
     }
     if imported {
@@ -308,11 +323,18 @@ fn sewn(
     }
     if cover {
         if let Err(e) = cover_widest_tolerance(k, &mut b) {
+            if e.is_cancelled() {
+                return Err(e);
+            }
             return Ok(Err(status(e)));
         }
     }
     b.refresh_cached_topology();
-    Ok(Ok((b, lamina)))
+    Ok(Ok(Sheets {
+        brep: b,
+        lamina,
+        renumbered,
+    }))
 }
 
 /// Most times [`with_smooth_seams_joined`] sews one body again.
@@ -329,6 +351,22 @@ struct Seams {
     parted: Vec<PartedSeam>,
     /// The edges two faces share.
     shared: Vec<SharedEdge>,
+    /// Enclosed spaces, named by boundary faces rather than transient region ids.
+    enclosures: Enclosures,
+}
+
+/// A region's enclosing faces and whether it is filled. Sorted before comparing sewings.
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Space {
+    faces: Vec<FaceId>,
+    filled: bool,
+}
+
+/// Boundary faces and their grouping into filled or empty spaces, including the outside.
+#[derive(Default, PartialEq, Eq)]
+struct Enclosures {
+    faces: BTreeSet<FaceId>,
+    spaces: Vec<Space>,
 }
 
 /// The result `r`, `None` for a failure the caller does without; the kernel's stop is passed on.
@@ -354,8 +392,9 @@ fn unless_stopped<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
 /// earliest of those, that the check of a stitched body passes; `today` itself, untouched, unless
 /// one has fewer than it.
 ///
-/// Only sheets are sewn again: a body with a closed space, whose faces are turned by its
-/// material, is `today`.
+/// Only sheets are joined anew. Faces round an enclosed space keep their joins and sides, as
+/// do sheets connected to them. A sewing that opens, closes, fills or empties a space is not
+/// taken. A body that closed wholly, or onto edges two faces already shared, is `today`.
 ///
 /// # Errors
 /// The kernel's cancelled status; a copy without a face it copied.
@@ -366,11 +405,15 @@ fn with_smooth_seams_joined(
     copies: &CopyBrepMap<EntityRef>,
     how: How,
 ) -> solidcore::Result<Sheets> {
-    let names: BTreeMap<FaceId, FaceId> = bl::faces(&today.0, None)?
+    // A shared-edge closing's copy has ids of its own: do not look them up in `copies`.
+    if today.renumbered {
+        return Ok(today);
+    }
+    let names: BTreeMap<FaceId, FaceId> = bl::faces(&today.brep, None)?
         .into_iter()
         .filter_map(|f| copy_of(copies, f).map(|named| (f, named)))
         .collect();
-    let Some(Some(mut last)) = unless_stopped(seams_of(k, &today, &names, how))? else {
+    let Some(Some(mut last)) = unless_stopped(seams_of(k, &today, &names, how, false))? else {
         return Ok(today);
     };
     let mut best: Option<Sheets> = None;
@@ -408,7 +451,7 @@ fn with_smooth_seams_joined(
                 continue;
             }
             if now.parted.len() < fewest {
-                if unless_stopped(passes_check(k, &made.0))? != Some(true) {
+                if unless_stopped(passes_check(k, &made.brep))? != Some(true) {
                     continue;
                 }
                 fewest = now.parted.len();
@@ -428,7 +471,8 @@ fn with_smooth_seams_joined(
 /// sheet, or helps nothing. A sheet here is every face reached from one across edges, whatever else
 /// shares them: two of them share none, so turning one over costs no edge and no two faces come to
 /// disagree across one. Of the sheets that run on into each other, the one with the first face in
-/// the order of `unsewn` (the first body picked: [`gather`]) keeps its side.
+/// the order of `unsewn` (the first body picked: [`gather`]) keeps its side, unless one is connected
+/// to faces round an enclosed space: those faces and their whole sheet keep their side.
 ///
 /// A sheet turned over can come to face away from a third it faced the same way as, which is then
 /// turned too: each round adds what the last one's parted seams say of two sheets, and the rounds
@@ -449,7 +493,13 @@ fn turned_one_way(
         .enumerate()
         .map(|(i, f)| (f, i))
         .collect();
-    let sheets = separate_sheets(&today.0, names, &place)?;
+    let sheets = separate_sheets(&today.brep, names, &place)?;
+    let fixed: BTreeSet<usize> = last
+        .enclosures
+        .faces
+        .iter()
+        .filter_map(|f| sheets.get(f).copied())
+        .collect();
     let sorted = |edges: &[SharedEdge]| {
         let mut edges: Vec<_> = edges.iter().map(|e| (e.faces, e.agrees)).collect();
         edges.sort_unstable();
@@ -475,16 +525,20 @@ fn turned_one_way(
         if apart.len() == known {
             break;
         }
-        over = sides(&apart);
+        over = sides(&apart, &fixed);
+        // A whole connected sheet is fixed when any of its faces bounds a space.
+        if fixed.iter().any(|sheet| over.get(sheet) == Some(&true)) {
+            break;
+        }
         let turned = |name: &FaceId| sheets.get(name).and_then(|s| over.get(s)) == Some(&true);
         let Some((made, now)) = with_faces_turned(k, today, names, how, turned)? else {
             break;
         };
-        if sorted(&now.shared) != sorted(&last.shared) {
+        if now.enclosures != last.enclosures || sorted(&now.shared) != sorted(&last.shared) {
             break;
         }
         let fewest = best.as_ref().map_or(last.parted.len(), |(_, left)| *left);
-        if now.parted.len() < fewest && passes_check(k, &made.0)? {
+        if now.parted.len() < fewest && passes_check(k, &made.brep)? {
             best = Some((made, now.parted.len()));
         }
         parted = now.parted;
@@ -494,15 +548,16 @@ fn turned_one_way(
 
 /// Whether each sheet of `apart` is turned over: `apart` says of two whether one of them is to be
 /// and the other not. The first of those it ties together keeps its side; of three that cannot
-/// all be as it says, the nearer to the first goes before.
-fn sides(apart: &BTreeMap<[usize; 2], bool>) -> BTreeMap<usize, bool> {
+/// all be as it says, the nearer to the first goes before. A sheet in `fixed` keeps its side
+/// before any other: its enclosed space decides the side, not the pick order.
+fn sides(apart: &BTreeMap<[usize; 2], bool>, fixed: &BTreeSet<usize>) -> BTreeMap<usize, bool> {
     let mut beside: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
     for (&[x, y], &differ) in apart {
         beside.entry(x).or_default().push((y, differ));
         beside.entry(y).or_default().push((x, differ));
     }
     let mut over: BTreeMap<usize, bool> = BTreeMap::new();
-    for &first in beside.keys() {
+    for &first in fixed.iter().chain(beside.keys()) {
         if over.contains_key(&first) {
             continue;
         }
@@ -531,7 +586,7 @@ fn with_faces_turned(
     turned: impl Fn(&FaceId) -> bool,
 ) -> solidcore::Result<Option<(Sheets, Seams)>> {
     k.check_cancelled("stitch::with_faces_turned")?;
-    let (mut b, copies) = brep_copy_mapped(k, &today.0)?;
+    let (mut b, copies) = brep_copy_mapped(k, &today.brep)?;
     let mut copy_names = BTreeMap::new();
     let mut turn = Vec::new();
     for (&f, &name) in names {
@@ -550,8 +605,12 @@ fn with_faces_turned(
         Ok(())
     })?;
     b.refresh_cached_topology();
-    let made = (b, today.1);
-    let now = seams_of(k, &made, &copy_names, how)?;
+    let made = Sheets {
+        brep: b,
+        lamina: today.lamina,
+        renumbered: false,
+    };
+    let now = seams_of(k, &made, &copy_names, how, true)?;
     Ok(now.map(|now| (made, now)))
 }
 
@@ -604,21 +663,86 @@ fn copy_of(copies: &CopyBrepMap<EntityRef>, f: FaceId) -> Option<FaceId> {
     }
 }
 
-/// [`Seams`] of `sheets`, its faces named through `names`; `None` for a body that is closed,
-/// encloses a space, or has a face with no name.
+/// The enclosed spaces of `b`, with faces named through `names`. Region ids belong to one
+/// sewing only; compare a region by all its boundary faces and its material flag instead.
+fn enclosures_of(
+    b: &Brep,
+    names: &BTreeMap<FaceId, FaceId>,
+) -> solidcore::Result<Option<Enclosures>> {
+    let regions = bl::regions(b, None)?;
+    if regions.len() <= 1 {
+        return Ok(Some(Enclosures::default()));
+    }
+    let mut spaces = BTreeMap::new();
+    for r in regions {
+        spaces.insert(
+            Some(r),
+            Space {
+                faces: Vec::new(),
+                filled: material(b, Some(r))?,
+            },
+        );
+    }
+    let mut enclosing = BTreeSet::new();
+    for f in bl::faces(b, None)? {
+        let [x, y] = face_side_regions(b, f)?;
+        if x == y {
+            continue;
+        }
+        let Some(&name) = names.get(&f) else {
+            return Ok(None);
+        };
+        enclosing.insert(name);
+        for r in [x, y] {
+            spaces.entry(r).or_default().faces.push(name);
+        }
+    }
+    let mut spaces: Vec<Space> = spaces.into_values().collect();
+    for space in &mut spaces {
+        space.faces.sort_unstable();
+    }
+    spaces.sort_unstable();
+    Ok(Some(Enclosures {
+        faces: enclosing,
+        spaces,
+    }))
+}
+
+/// [`Seams`] of `sheets`, its faces named through `names`; `None` for a closed or renumbered
+/// body, a face with no name, or no parted seam when no comparison was requested.
 fn seams_of(
     k: &mut Kernel,
     sheets: &Sheets,
     names: &BTreeMap<FaceId, FaceId>,
     how: How,
+    compare: bool,
 ) -> solidcore::Result<Option<Seams>> {
-    let (b, lamina) = sheets;
-    if *lamina == 0 || bl::regions(b, None)?.len() > 1 {
+    if sheets.lamina == 0 || sheets.renumbered {
         return Ok(None);
     }
+    let b = &sheets.brep;
+    let parted = parted_seams(k, b, how.tolerance)?;
+    // Nothing to repair: do not read the solid's regions or shared edges, or check it.
+    if parted.is_empty() && !compare {
+        return Ok(None);
+    }
+    let Some(enclosures) = enclosures_of(b, names)? else {
+        return Ok(None);
+    };
     let named = |[x, y]: [FaceId; 2]| Some(face_pair(*names.get(&x)?, *names.get(&y)?));
-    let parted = parted_seams(k, b, how.tolerance)?
+    let parted = parted
         .into_iter()
+        .filter(|seam| {
+            seam.join
+                .faces
+                .iter()
+                .chain(seam.given_up.iter().flatten())
+                .all(|f| {
+                    names
+                        .get(f)
+                        .is_some_and(|name| !enclosures.faces.contains(name))
+                })
+        })
         .map(|seam| {
             Some(PartedSeam {
                 join: JoinFirst {
@@ -637,6 +761,9 @@ fn seams_of(
     let Some(parted) = parted else {
         return Ok(None);
     };
+    if parted.is_empty() && !compare {
+        return Ok(None);
+    }
     let shared = shared_edges(b)?
         .into_iter()
         .map(|edge| {
@@ -646,12 +773,17 @@ fn seams_of(
             })
         })
         .collect::<Option<Vec<_>>>();
-    Ok(shared.map(|shared| Seams { parted, shared }))
+    Ok(shared.map(|shared| Seams {
+        parted,
+        shared,
+        enclosures,
+    }))
 }
 
 /// A copy of `unsewn` sewn with the pairs `asked` (its own faces) joined first, and its
-/// [`Seams`]; `None` where the sewing is refused, closes a space, or does not join every pair
-/// asked for facing one way in one tangent plane all along the seam ([`joined_smoothly`]).
+/// [`Seams`]; `None` where the sewing is refused, closes wholly or onto shared edges, or does not
+/// join every pair asked for facing one way in one tangent plane all along the seam
+/// ([`joined_smoothly`]).
 fn sewn_again(
     k: &mut Kernel,
     unsewn: &Brep,
@@ -679,11 +811,11 @@ fn sewn_again(
     let Ok(made) = sewn(k, copy, how, &join_first)? else {
         return Ok(None);
     };
-    let Some(seams) = seams_of(k, &made, &names, how)? else {
+    let Some(seams) = seams_of(k, &made, &names, how, true)? else {
         return Ok(None);
     };
     for join in &join_first {
-        if !joined_smoothly(k, &made.0, join, how.tolerance)? {
+        if !joined_smoothly(k, &made.brep, join, how.tolerance)? {
             return Ok(None);
         }
     }
@@ -693,7 +825,7 @@ fn sewn_again(
 /// Whether `now`, sewn with the parted `seams` of `last` joined first, costs no other edge:
 /// every edge two faces shared and agreed across they still do, but for the ones given up at those
 /// seams; no more edges are left open; and no two faces disagree across an edge that did not
-/// before.
+/// before; and the same enclosed spaces are filled or empty as before.
 fn right(last: &Seams, now: &Seams, seams: &[PartedSeam]) -> bool {
     let agreeing = |edges: &[SharedEdge]| {
         let mut count: BTreeMap<[FaceId; 2], usize> = BTreeMap::new();
@@ -717,7 +849,8 @@ fn right(last: &Seams, now: &Seams, seams: &[PartedSeam]) -> bool {
             }
         }
     }
-    now.shared.len() >= last.shared.len()
+    now.enclosures == last.enclosures
+        && now.shared.len() >= last.shared.len()
         && kept
             .iter()
             .all(|(pair, count)| have.get(pair).copied().unwrap_or(0) >= *count)
@@ -1122,7 +1255,7 @@ fn spine_edges(b: &Brep) -> solidcore::Result<Vec<EdgeId>> {
 /// The faces `inside` of `b` are inside the part and removed (`DeleteFace(f, TRUE, TRUE)` with
 /// the B-rep open for editing): their regions are joined, and their edges and vertices nothing
 /// else uses go with them.
-fn remove_faces(k: &mut Kernel, b: &mut Brep, inside: Vec<FaceId>) -> Out<()> {
+fn remove_faces(k: &mut Kernel, b: &mut Brep, inside: Vec<FaceId>) -> solidcore::Result<()> {
     let editing = b.editing_enabled();
     b.set_editing_enabled(true);
     let mut deleted = Ok(());
@@ -1144,7 +1277,7 @@ fn remove_faces(k: &mut Kernel, b: &mut Brep, inside: Vec<FaceId>) -> Out<()> {
     }
     b.set_editing_enabled(editing);
     b.refresh_cached_topology();
-    deleted.map_err(status)
+    deleted
 }
 
 /// `b`, stitched as a manifold with `lamina` edges left free, those glued at `tolerance` to the
@@ -1164,13 +1297,15 @@ fn remove_faces(k: &mut Kernel, b: &mut Brep, inside: Vec<FaceId>) -> Out<()> {
 ///   more than two faces that the body did not have before (one it came with, where a
 ///   partition meets the boundary, stays) is refused, [`Error::Unsupported`]; else the copy
 ///   is the result, with its count of lamina edges.
+///
+/// The second value says whether that copy was kept, with entity ids of its own.
 fn close_onto_shared_edges(
     k: &mut Kernel,
     b: Brep,
     tolerance: f64,
     lamina: &mut u32,
     requested: bool,
-) -> solidcore::Result<Out<Brep>> {
+) -> solidcore::Result<Out<(Brep, bool)>> {
     let mut c = brep_copy(k, &b)?;
     let sides = material_sides(&c)?;
     let partitions = faces_between_material(&c)?;
@@ -1182,10 +1317,11 @@ fn close_onto_shared_edges(
     };
     let outcome = match stitched {
         Ok(o) => o,
+        Err(e) if e.is_cancelled() => return Err(e),
         Err(e) => return Ok(Err(status(e))),
     };
     if outcome.stitched_edges == 0 {
-        return Ok(Ok(b));
+        return Ok(Ok((b, false)));
     }
     let (opened, closed) = material_change(&sides, &c)?;
     if opened {
@@ -1194,14 +1330,17 @@ fn close_onto_shared_edges(
         )));
     }
     if !closed {
-        return Ok(Ok(b));
+        return Ok(Ok((b, false)));
     }
     let inside = faces_between_material(&c)?
         .into_iter()
         .filter(|f| !partitions.contains(f))
         .collect();
     if let Err(e) = remove_faces(k, &mut c, inside) {
-        return Ok(Err(e));
+        if e.is_cancelled() {
+            return Err(e);
+        }
+        return Ok(Err(status(e)));
     }
     if spine_edges(&c)?.iter().any(|e| !spines.contains(e)) {
         return Ok(Err(Error::Unsupported(
@@ -1209,7 +1348,7 @@ fn close_onto_shared_edges(
         )));
     }
     *lamina = outcome.lamina_edges;
-    Ok(Ok(c))
+    Ok(Ok((c, true)))
 }
 
 /// `body`'s faces merged across their edges (`SmBrep::RemoveTopologicalEdgesAndVertices`),

@@ -16,6 +16,11 @@
 //! 587.5. The same rib standing 0.6 in (past the moved wall) has no such region and
 //! shells to the same volume.
 //!
+//! tangency-labs/solidcraft#41714: that floor lies 0.15 from the block's wall x = 0, not the 0.5
+//! asked for. Where the ledge between that wall and the opening is flat, the cavity ends at the
+//! ledge's own level instead: x 0.15..0.5, y 2.5..17.5, z 4.5..5 (2.625) stays solid, and the shell
+//! is 590.125.
+//!
 //! tangency-labs/solidcore#3329: a region the loops wind round the other way that lies
 //! under no opening is not the cavity's floor. A drafted boss (45°) whose foot stands 0.2
 //! in from the base's outer wall, shelled 0.5 open at the boss's top: the base top's offset
@@ -92,17 +97,17 @@ fn shell(fixes: UpstreamFixes, inset: f64) -> solidcore::Result<(bool, f64)> {
     Ok((manifold, volume(&k, &mut wall)?))
 }
 
-/// The floor under the opening is kept: the shell is the closed form (a759622's touch
-/// refusal does not reach this case).
+/// The cavity is closed under the opening, a full wall from the block's side: the shell is the
+/// closed form (a759622's touch refusal does not reach this case).
 #[test]
-fn floor_under_the_opening_is_kept() {
+fn the_cavity_under_the_opening_keeps_a_full_wall() {
     let (manifold, v) = shell(UpstreamFixes::default(), 0.15).unwrap();
     assert!(manifold);
-    assert!((v - 587.5).abs() <= 1e-9 * 587.5, "{v}");
+    assert!((v - 590.125).abs() <= 1e-9 * 590.125, "{v}");
 }
 
 /// Control: the rib 0.6 in, past the moved wall, has loops that do not cross; the shell
-/// has the same closed form.
+/// is the plain closed form, 587.5.
 #[test]
 fn rib_past_the_moved_wall_is_unchanged() {
     let (manifold, v) = shell(UpstreamFixes::default(), 0.6).unwrap();
