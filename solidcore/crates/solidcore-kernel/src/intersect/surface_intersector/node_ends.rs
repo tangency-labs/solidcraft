@@ -965,7 +965,8 @@ fn side_ahead(
 /// one span to where the trace was heading on that side ([`side_ahead`]), or to the end it turned
 /// onto where that finds none, arriving in the direction the last long span has. The span starts at
 /// the nearest of the [`STATIONS_BACK`] stations before that long span's end from which it holds
-/// ([`span_from`]). `None` where the end is neither, and where no station's span holds.
+/// ([`span_from`]). It is noted, and an operation refused with it is done again without
+/// ([`crate::kernel::StepsPastSides`]). `None` where the end is neither, and where no station's span holds.
 #[allow(clippy::too_many_arguments)] // the intersector's curve arrays
 fn settled_end(
     k: &Kernel,
@@ -1169,7 +1170,7 @@ fn replace_end(
         near,
     ))?
     .flatten();
-    if made.is_none() && near.is_none() {
+    if made.is_none() && near.is_none() && !k.steps_past_sides().moves_are_left_out() {
         let settled = settled_end(
             k,
             srf1,
@@ -1182,6 +1183,9 @@ fn replace_end(
             start,
         );
         made = soft(settled)?.flatten();
+        if made.is_some() {
+            k.steps_past_sides().note_move();
+        }
     }
     let Some((c3n, u1n, u2n, worst)) = made else {
         return Ok(false);

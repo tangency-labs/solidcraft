@@ -258,6 +258,7 @@ mod step;
 mod step_crossing;
 mod step_in;
 mod step_out;
+mod steps_past_sides;
 mod stitch_split;
 mod surface_extend;
 mod surface_extend_beside;

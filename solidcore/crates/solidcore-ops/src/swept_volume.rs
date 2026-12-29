@@ -445,6 +445,11 @@ fn named(e: Error) -> Error {
 /// behind that are swept: a torus with its seam on the one side has none on the other. Last, the
 /// slide as it is with one prism for the faces side by side on one surface ([`fronts_together`]).
 ///
+/// Where the whole sweep is done again with its curves left where they end
+/// ([`crate::session::settling_moved_curves`]), the halves alone are tried, either way: all of this
+/// failed once by then, and the two ways left out take most of its time. Of 88 rings slid, 14 were
+/// joined only the second time, none of them by those two (tangency-labs/solidcraft#39512).
+///
 /// `cut` is `body` cut at its characteristics.
 ///
 /// # Errors
@@ -457,18 +462,21 @@ fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
         Err(e) if !stops(&e) => {}
         swept => return swept,
     }
+    let again = crate::session::curves_are_left();
     let ended = body.copy()?;
     ended.transform(&crate::affine::translation(by)?)?;
     let back = Motion::Slide {
         by: kernel::slide_onto(by, [0.0; 3]),
     };
     let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
-    match swept_from_cut(&ended, &ended_cut, &back, false) {
-        Err(e) if !stops(&e) => {}
-        swept => return swept,
+    if !again {
+        match swept_from_cut(&ended, &ended_cut, &back, false) {
+            Err(e) if !stops(&e) => {}
+            swept => return swept,
+        }
     }
     match in_halves(&ended, &ended_cut, &back) {
-        Err(e) if !stops(&e) => with_fronts_together(cut, motion),
+        Err(e) if !stops(&e) && !again => with_fronts_together(cut, motion),
         swept => swept,
     }
 }

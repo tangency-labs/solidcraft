@@ -430,7 +430,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
     // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
     // certified run too.
-    let attempt = |t: f64, further: bool| {
+    let tried = |t: f64, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
         let mut first = by(t, ShellRules::Usual);
         let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
@@ -459,6 +459,10 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
+    // Refused by all of these after an intersection was moved on past a side or on to a crease, all
+    // of them are tried once more without that (#38881).
+    let attempt =
+        |t: f64, further: bool| crate::steps_past_sides::settled(|| tried(t, further), |done| done.as_ref().err().map(|refusal| &refusal.0));
     let ((r, h), walls) = match attempt(thickness, true) {
         Ok(done) => done,
         Err(refusal) => {
