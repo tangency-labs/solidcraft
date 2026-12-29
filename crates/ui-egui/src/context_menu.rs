@@ -4718,7 +4718,9 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         app.menu.radial = false;
     }
     let target = app.menu.target.clone();
-    let mut list = shown(app, &target);
+    // The pen wheel is learned by direction: its wedges come from the one list, whatever stands in
+    // a submenu.
+    let mut list = if app.menu.wheel.is_some() { items(app, &target) } else { shown(app, &target) };
     show_current_keys(app, &mut list);
     each_item(&mut list, &mut |item: &mut Item| item.submenu_action = item.id == "ui.appearance" && !item.children.is_empty());
     if target == Target::Workspace {
@@ -6172,6 +6174,40 @@ mod tests {
         h.frame_with_input(vec![egui::Event::PointerMoved(at)], input(Source::Mouse, Phase::Move, at, 0));
         h.step(&json!({"click":point,"button":"right"})).unwrap();
         assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a mouse keeps the list");
+    }
+
+    /// The wheel's wedges are the first rows of the one list, not of the list with submenus (#32469):
+    /// a direction learned by hand keeps its command, and a body has no Delete on it.
+    #[test]
+    fn the_pen_wheel_keeps_its_directions_whatever_is_in_a_submenu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Body1"})).unwrap();
+        for (what, picked, delete) in [
+            ("face", json!({"type":"face","body":"Body1","point":[10,5,5]}), false),
+            ("edge", json!({"type":"edge","body":"Body1","point":[10,0,5]}), true),
+            ("body", json!({"type":"body","name":"Body1"}), false),
+        ] {
+            h.app.run("select.set", json!({"items":[picked]})).unwrap();
+            h.settle();
+            let at = h.ctx.content_rect().center();
+            crate::pen_wheel::open(&mut h.app, at, Default::default(), false);
+            h.app.menu.over_geometry = true;
+            h.app.menu.note_at = Some([10.0, 5.0, 5.0]);
+            h.frame();
+            h.frame();
+            let wedges = crate::pen_wheel::wedges(&items(&h.app, &Target::Viewport), "More");
+            assert_eq!(wedges.len(), 8, "{what}");
+            assert_eq!(wedges.iter().any(|wedge| wedge.id == "ui.delete"), delete, "{what}");
+            let center = Menu::marking_center(at, h.ctx.content_rect());
+            for (slot, wedge) in wedges.iter().enumerate() {
+                let on = h.at(&json!({"handle":format!("radial:{}", wedge.id)})).unwrap();
+                let on = pos2(on[0] as f32, on[1] as f32);
+                assert_eq!(Menu::marking_sector(on - center), Some(slot), "{what}: {}", wedge.id);
+            }
+            close(&mut h.app);
+            h.frame();
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! the menu offers; this only says where each row stands, so no row is lost here: one without a
 //! place keeps its own at the top, above the submenus.
 
-use super::{Item, act};
+use super::Item;
 use crate::tr;
 
 /// Row ids in the order they are shown, a separator between the blocks.
@@ -13,6 +13,8 @@ type Blocks = &'static [&'static [&'static str]];
 const TOP: Blocks = &[
     &["ui.repeat"],
     &["ui.selectOther"],
+    // Only while something is isolated.
+    &["ui.unisolate"],
     // Only over a section's cut face.
     &["ui.lookAtSection", "ui.editSectionView", "ui.sectionViewOff"],
     &["sketch.create", "solid.extrude", "solid.press_pull", "solid.fillet", "solid.chamfer", "solid.move", "ui.moveBodies"],
@@ -43,7 +45,7 @@ const MODIFY: Blocks = &[
 const INSPECT: Blocks = &[
     &["ui.properties", "ui.sectionView"],
     &["ui.addNoteHere"],
-    &["ui.isolate", "ui.isolateOccurrence", "ui.unisolate"],
+    &["ui.isolate", "ui.isolateOccurrence"],
     &["body.edge_lines", "body.triangle_edges"],
 ];
 
@@ -86,12 +88,7 @@ pub(super) fn arrange(mut rows: Vec<Item>) -> Vec<Item> {
     .into_iter()
     .filter_map(|(id, label, icon, blocks)| {
         let children = take(&mut rows, blocks);
-        let enabled = children.iter().any(|row| row.enabled);
-        (!children.is_empty()).then(|| {
-            let mut item = act(id, label, icon).on(enabled);
-            item.children = children;
-            item
-        })
+        (!children.is_empty()).then(|| Item::submenu(id, label, icon, children))
     })
     .collect();
     // What has no place above, in the blocks it came in.
@@ -105,7 +102,7 @@ pub(super) fn arrange(mut rows: Vec<Item>) -> Vec<Item> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Target, entries, items, shown};
+    use super::super::{Target, act, entries, items, shown};
     use super::*;
     use crate::scenario::Harness;
     use serde_json::json;
@@ -190,12 +187,11 @@ mod tests {
             h.app.run("select.set", json!({"items": []})).unwrap();
             check(&h, &Target::Body { name: "A".into() }, "a body in the Browser");
         }
-        // While something is isolated, Exit Isolation is beside Isolate.
+        // While something is isolated, the way out of it is in the list itself.
         h.app.run("select.set", json!({"items": [flat]})).unwrap();
         h.app.run("browser.isolate", json!({"bodies": ["A"]})).unwrap();
         let menu = check(&h, &Target::Viewport, "a face while isolated");
-        let inspect = menu.iter().find(|row| row.id == "ui.menu.inspect").unwrap();
-        assert!(inspect.children.iter().any(|row| row.id == "ui.unisolate"));
+        assert!(top(&menu).contains(&"ui.unisolate"));
     }
 
     /// The top of a flat face's menu, in order: Press Pull stands there once.
