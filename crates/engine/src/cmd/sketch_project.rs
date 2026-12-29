@@ -1420,7 +1420,8 @@ fn add_link_unless_present(
     } else {
         None
     };
-    // The link is the edge or vertex that was picked, not whichever is nearest the picked point later.
+    // The link is the face, edge or vertex that was picked, not whichever is nearest the picked point later.
+    let curve_face = solidcraft_doc::project::resolved_curve_face_name(&st, &r);
     let edge_name = solidcraft_doc::project::resolved_edge_name(&st, &r);
     let vertex_name = solidcraft_doc::project::resolved_vertex_name(&st, &r);
     let sketch_placements = match frame {
@@ -1439,6 +1440,7 @@ fn add_link_unless_present(
     sk.set_link_wire_curves(&link, &r.exact)?;
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.face_name = name;
+        l.keep_face(curve_face);
         l.edge_name = edge_name;
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
@@ -1873,8 +1875,11 @@ pub(super) fn relink<T>(
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+        let curve_face = solidcraft_doc::project::resolved_curve_face_name(&st, &r);
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
+            // The face picked now, not the one the curve was on.
+            l.keep_face(curve_face);
             l.sketch_placements = sketch_placements;
         }
         sk.set_link_lost(link, false);

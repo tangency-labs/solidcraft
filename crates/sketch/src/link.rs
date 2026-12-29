@@ -321,6 +321,23 @@ impl TextExprs {
 }
 
 impl LinkSource {
+    /// The body and the picked point of a curve made on one face: Helix, Isoparametric Curve and
+    /// Project to Surface. None for every other source.
+    pub fn on_one_face(&self) -> Option<(&str, Vec3)> {
+        match self {
+            LinkSource::OnSurface { body, at, .. } | LinkSource::Iso { body, at, .. } | LinkSource::Helix { body, at, .. } => Some((body, *at)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::on_one_face`], to change them.
+    pub fn on_one_face_mut(&mut self) -> Option<(&mut String, &mut Vec3)> {
+        match self {
+            LinkSource::OnSurface { body, at, .. } | LinkSource::Iso { body, at, .. } | LinkSource::Helix { body, at, .. } => Some((body, at)),
+            _ => None,
+        }
+    }
+
     /// Short description for messages and the browser. A construction feature is named by its
     /// id; [`Self::describe_with`] names it as the design does.
     pub fn describe(&self) -> String {
@@ -474,6 +491,12 @@ pub struct Link {
     /// Persistent model face identity, resolved by the document before geometry refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_name: Option<String>,
+    /// For a curve made on a face ([`LinkSource::on_one_face`]): the source's point when
+    /// `face_name` was saved. An older version that picks another face moves the point and leaves
+    /// the name as it was, so the name counts only while the source still has this point
+    /// ([`Link::kept_face`]). None on every other link, whose `face_name` counts by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_name_at: Option<Vec3>,
     /// Persistent model edge identity of an `Edge` source, resolved by the document before
     /// geometry refresh. None: the edge is the one nearest the source's point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -598,6 +621,24 @@ impl LinkPlacement {
 }
 
 impl Link {
+    /// The persistent name of the face a curve on a face was made on ([`LinkSource::on_one_face`]).
+    /// None for any other link, for one saved without the name, and where the point is no longer
+    /// the one the name was saved with (see [`Link::face_name_at`]): the face is then the one
+    /// nearest the point.
+    pub fn kept_face(&self) -> Option<&str> {
+        let (_, at) = self.source.on_one_face()?;
+        self.face_name.as_deref().filter(|_| self.face_name_at == Some(at))
+    }
+
+    /// Keep the face named `name` for a curve on a face, with the point its source has now; no name
+    /// leaves the face to the point. Any other link is left as it is.
+    pub fn keep_face(&mut self, name: Option<String>) {
+        if let Some((_, at)) = self.source.on_one_face() {
+            self.face_name_at = name.is_some().then_some(at);
+            self.face_name = name;
+        }
+    }
+
     /// A live link with no stored identity yet.
     pub fn new(id: String, kind: LinkKind, source: LinkSource) -> Self {
         Link {
@@ -606,6 +647,7 @@ impl Link {
             source,
             sketch_placements: Vec::new(),
             face_name: None,
+            face_name_at: None,
             edge_name: None,
             vertex_name: None,
             curve_edges: Vec::new(),
