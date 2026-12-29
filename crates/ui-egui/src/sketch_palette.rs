@@ -561,6 +561,104 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     })
 }
 
+/// Keep the two pick lists on the tool while changing the source filter or direction.
+/// Project to Surface in a 3D sketch: what to project and where to, two fields shown together as in
+/// a dialog, and Apply. A 3D sketch has no plane of its own, so nothing here refers to one.
+fn surface_fields(ui: &mut egui::Ui, app: &SolveApp, tool: &crate::tools::Tool) -> Option<crate::sketch_tools::SurfaceEdit> {
+    use crate::sketch_tools::SurfaceEdit;
+    use solidcraft_ui_intent::form::{GeometryPick, PickList, PickOutcome};
+    let feature = |row: usize| {
+        let pick: serde_json::Value = tool.picks.get(row).and_then(|x| serde_json::from_str(x).ok()).unwrap_or_default();
+        let sketch = pick.get("sketch").and_then(serde_json::Value::as_u64).map(|id| app.session.doc.feature_label(id)).unwrap_or_default();
+        format!("{sketch} / {}", pick.get("curve").and_then(serde_json::Value::as_str).unwrap_or_default())
+    };
+    let target = |row: usize| match tool.surface.targets.get(row) {
+        Some(Sel::Face { body, .. }) => tr!(app, "ui.sketch_link_source.face", body = body),
+        Some(Sel::Plane { name, .. }) => tr!(app, "ui.sketch_link_source.plane", name = name),
+        _ => String::new(),
+    };
+    let features = tool.picks.iter().filter(|x| *x != "|").count();
+    let targets = tool.surface.targets.len();
+    let mut edit = None;
+    let mut field = |id: &str, label: &str, help: &str, to: bool, count: usize, row: &dyn Fn(usize) -> String| {
+        let prompt = match count {
+            0 => tr!(app, "dialog.select").to_string(),
+            1 => row(0),
+            _ => tr!(app, "dialog.selected_count", count = &count.to_string()),
+        };
+        let pick = GeometryPick {
+            label,
+            prompt: prompt.strip_prefix("↖ ").unwrap_or(&prompt),
+            help,
+            active: tool.surface.picking_targets == to,
+            filled: count > 0,
+            available: true,
+            clearable: count > 0,
+            expanded: None,
+            chain: None,
+            listed: (count > 1).then_some(PickList { count, label: row, detail: None, tone: None, missing: 0, lit: None, turn: None, rows: Some(4) }),
+            colour: None,
+        };
+        let mut out = PickOutcome::default();
+        crate::tool_form::geometry_pick(ui, id, &pick, &mut out);
+        if let Some(rect) = crate::scenario::rect_of(&format!("dialog:field:{label}")) {
+            crate::scenario::publish_target(&format!("sketch_palette:{id}"), rect.intersect(ui.clip_rect()));
+        }
+        if let Some(row) = out.removed {
+            edit = Some(SurfaceEdit::Remove(to, row));
+        } else if out.clear {
+            edit = Some(SurfaceEdit::Clear(to));
+        } else if out.activate {
+            edit = Some(SurfaceEdit::Activate(to));
+        }
+    };
+    field("project_surface_features", tr!(app, "sketch.surface.features"), tr!(app, "sketch.surface.features_tip"), false, features, &feature);
+    field("project_surface_target", tr!(app, "sketch.surface.target_3d"), tr!(app, "sketch.surface.target_3d_tip"), true, targets, &target);
+    let ready = features > 0 && targets > 0;
+    let button = crate::ui_kit::button(ui, tr!(app, "ui.apply"), crate::ui_kit::Button::Enabled(ready));
+    crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+    crate::scenario::publish_target("sketch_palette:project_surface:apply", button.rect.intersect(ui.clip_rect()));
+    if button.clicked() { Some(SurfaceEdit::Apply) } else { edit }
+}
+
+fn surface_picks(ui: &mut egui::Ui, tool: &crate::tools::Tool) -> Option<(crate::sketch_tools::SurfaceSource, bool, bool)> {
+    use crate::sketch_tools::SurfaceSource;
+    let picks = &tool.surface;
+    let counts = [crate::sketch_tools::surface_source_count(tool), picks.targets.len()];
+    let mut list = usize::from(picks.picking_targets);
+    let lists = [tr!("sketch.surface.sources"), tr!("sketch.surface.targets")];
+    let switched = crate::ui_kit::PageSwitch::new("project_surface", &lists)
+        .counts(&counts)
+        .targets(&["sketch_palette:project_surface:sources", "sketch_palette:project_surface:targets"])
+        .show(ui, &mut list);
+    let mut source = picks.source;
+    if list == 0 {
+        let options = [
+            (SurfaceSource::Curve, tr!("sketch.surface.curve")),
+            (SurfaceSource::Sketch, tr!("sketch.surface.whole")),
+            (SurfaceSource::Profile, tr!("ui.profile")),
+            (SurfaceSource::Edge, tr!("Edge")),
+            (SurfaceSource::Face, tr!("sketch.surface.boundary")),
+        ];
+        let mut selected = options.iter().position(|(kind, _)| *kind == source).unwrap_or_default();
+        let response =
+            crate::ui_kit::choice_row(ui, tr!("sketch.surface.source"), "project_surface_source", &mut selected, &options.map(|(_, label)| label));
+        crate::scenario::publish_target("sketch_palette:project_surface:source", response.rect.intersect(ui.clip_rect()));
+        if let Some((kind, _)) = options.get(selected) {
+            source = *kind;
+        }
+    }
+    let apply = if list == 1 || !picks.targets.is_empty() {
+        let button = crate::ui_kit::button(ui, tr!("ui.apply"), crate::ui_kit::Button::Enabled(counts.iter().all(|n| *n > 0)));
+        crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+        crate::scenario::publish_target("sketch_palette:project_surface:apply", button.rect.intersect(ui.clip_rect()));
+        button.clicked()
+    } else {
+        false
+    };
+    (switched || source != picks.source || apply).then_some((source, list == 1, apply))
+}
+
 /// Only offer individual geometric constraints. Delete expands a shared midpoint glyph,
 /// and removing a pattern relation breaks the whole pattern. Dimensions own parameters.
 fn redundant_constraints(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<Sel> {
@@ -714,8 +812,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut dim_auto_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
+    // In a 3D sketch nobody chose a plane for, there is only the curves' own sketch to follow.
+    let no_plane = opts.three_d && opts.no_plane_chosen;
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
     let mut chosen_surface_along = None;
+    let mut surface_action = None;
+    let mut surface_edit = None;
     // Project to Surface's Past Edge (#34823): continue a curve that runs past the face's edge
     // on the face's surface. A mode of the tool, kept for the next time it runs.
     let surface_past_edge = crate::sketch_tools::surface_past_edge();
@@ -786,7 +888,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_handle("sketch_palette:select_redundant", button.rect.center());
             select_redundant = button.clicked();
         }
-        if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
+        // A 3D sketch nobody chose a plane for only rests on XY: that plane isn't named here.
+        if !no_plane
+            && let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
             && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
         {
             let value = crate::sketch_attachment_ui::plane_description(&app.session.doc, plane);
@@ -896,32 +1000,54 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
         }
-        if let Some(along_curves) = surface_along {
+        if let Some(along_curves) = surface_along
+            && let Some(tool) = &app.tool
+        {
             crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
-                let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
-                let options: Vec<&str> = options.iter().map(String::as_str).collect();
-                let mut selected = usize::from(along_curves);
-                crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
-                    crate::ui_kit::row(ui, "ui.direction", |ui| {
-                        let segments = crate::ui_kit::Segments {
-                            targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
-                            small: true,
-                            // Each label as wide as its text, so neither is cut short.
-                            proportional: true,
-                            ..Default::default()
-                        };
-                        if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
-                            chosen_surface_along = Some(selected == 1);
-                        }
+                if opts.three_d {
+                    surface_edit = surface_fields(ui, app, tool);
+                } else {
+                    surface_action = surface_picks(ui, tool);
+                }
+                if along_curves && tool.surface.sources.iter().any(|s| matches!(s, Sel::Edge { .. } | Sel::Face { .. })) {
+                    crate::ui_kit::caption(ui, "", tr!("sketch.surface.model_direction"));
+                }
+                // With no plane chosen there is one direction, the curves' own: nothing to choose.
+                if !no_plane {
+                    let options = [tr!(app, "ui.project_surface_along_sketch").to_string(), tr!(app, "ui.project_surface_along_curves").to_string()];
+                    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+                    let mut selected = usize::from(along_curves);
+                    crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.project_surface_direction_tip"), |ui| {
+                        crate::ui_kit::row(ui, "ui.direction", |ui| {
+                            let segments = crate::ui_kit::Segments {
+                                targets: &["sketch_palette:project_surface:along_sketch", "sketch_palette:project_surface:along_curves"],
+                                small: true,
+                                // Each label as wide as its text, so neither is cut short.
+                                proportional: true,
+                                ..Default::default()
+                            };
+                            if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                                chosen_surface_along = Some(selected == 1);
+                            }
+                        });
                     });
-                });
-                surface_past_edge_clicked = crate::ui_kit::checkbox_row_with_help(
-                    ui,
-                    "project_surface_past_edge",
-                    tr!(app, "ui.project_surface_past_edge"),
-                    surface_past_edge,
-                    tr!(app, "ui.project_surface_past_edge_tip"),
-                );
+                }
+                // Off, with the reason under it, for picks the command would refuse with it.
+                let refused = crate::sketch_tools::surface_past_edge_refusal(app, tool);
+                surface_past_edge_clicked = ui
+                    .add_enabled_ui(refused.is_none(), |ui| {
+                        crate::ui_kit::checkbox_row_with_help(
+                            ui,
+                            "project_surface_past_edge",
+                            tr!(app, "ui.project_surface_past_edge"),
+                            surface_past_edge && refused.is_none(),
+                            tr!(app, "ui.project_surface_past_edge_tip"),
+                        )
+                    })
+                    .inner;
+                if let Some(reason) = refused {
+                    crate::ui_kit::caption(ui, "", reason);
+                }
             });
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
@@ -1206,6 +1332,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(along_curves) = chosen_surface_along {
         crate::sketch_tools::set_surface_along_curves(along_curves);
+    }
+    if let Some(edit) = surface_edit {
+        crate::sketch_tools::surface_edit(app, edit);
+    }
+    if let Some((source, picking_targets, apply)) = surface_action {
+        crate::sketch_tools::surface_options(app, source, picking_targets, apply);
     }
     if surface_past_edge_clicked {
         crate::sketch_tools::set_surface_past_edge(!surface_past_edge);

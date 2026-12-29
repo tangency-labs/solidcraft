@@ -3251,7 +3251,7 @@
   "help.sketch.polygon.edge": "Vẽ đa giác đều từ hai đầu mút của một cạnh. Dùng khi biết chiều dài và vị trí của cạnh.",
   "help.sketch.polygon.inscribed": "Vẽ đa giác đều nội tiếp trong một đường tròn, kích thước tính từ tâm đến một đỉnh. Dùng khi biết kích thước giữa hai đỉnh đối diện.",
   "help.sketch.project": "Đưa cạnh, mặt, đỉnh của mô hình và đường cong của các phác thảo khác vào phác thảo này, chiếu lên mặt phẳng của nó. Chúng vẫn được liên kết và thay đổi theo mô hình.",
-  "help.sketch.project_to_surface": "Chiếu đường cong của các phác thảo khác theo pháp tuyến của phác thảo này lên một mặt, thành đường cong 3D liên kết. Dùng để đặt logo, đường tách hoặc đường dẫn lên bề mặt cong.",
+  "help.sketch.project_to_surface": "Chiếu đường cong, cả bản phác thảo, biên dạng, cạnh hoặc đường biên mặt lên một hay nhiều mặt thành các đường cong 3D có liên kết. Dùng Mặt đích để đặt đường dẫn qua nhiều mặt trong một bước.",
   "help.sketch.rectangle.center": "Vẽ hình chữ nhật từ tâm và một góc. Dùng cho đường bao có tâm tại một điểm, như gốc tọa độ.",
   "help.sketch.rectangle.edge_center": "Vẽ hình chữ nhật từ trung điểm của một cạnh, một đầu của cạnh đó và chiều rộng. Dùng cho rãnh, tai hoặc giá đỡ có tâm tại một điểm hoặc tại trung điểm của một đường.",
   "help.sketch.rectangle.rounded": "Vẽ hình chữ nhật có cả bốn góc bo tròn cùng một bán kính. Dùng cho tấm, nắp và lỗ mở có góc bo tròn.",

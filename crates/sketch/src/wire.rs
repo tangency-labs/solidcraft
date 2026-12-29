@@ -38,6 +38,9 @@ impl WireSpace {
             | (
                 _,
                 LinkSource::OnSurface { .. }
+                | LinkSource::ProfileOnSurface { .. }
+                | LinkSource::EdgeOnSurface { .. }
+                | LinkSource::OnPlane { .. }
                 | LinkSource::Intersection { .. }
                 | LinkSource::Iso { .. }
                 | LinkSource::Helix { .. }

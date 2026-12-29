@@ -2146,10 +2146,21 @@ fn build_to(
                             notices.push(format!("{} retains external linked sketch {sketch}", feature.name));
                         }
                     }
-                    L::OnSurface { sketch, body, .. } => {
+                    L::EdgeOnSurface { source_body, body, .. } => {
+                        if !bodies.contains_key(source_body) || !bodies.contains_key(body) {
+                            notices.push(format!("{} retains external surface link", feature.name));
+                        }
+                    }
+                    L::OnSurface { sketch, body, .. } | L::ProfileOnSurface { sketch, body, .. } => {
                         if !features.contains_key(sketch) || !bodies.contains_key(body) {
                             notices.push(format!("{} retains external surface link", feature.name));
                         }
+                    }
+                    L::OnPlane { sketch, plane, .. } => {
+                        if !features.contains_key(sketch) {
+                            notices.push(format!("{} retains external linked sketch {sketch}", feature.name));
+                        }
+                        pending.push(plane);
                     }
                     L::Intersection { a, b } => {
                         pending.push(a);

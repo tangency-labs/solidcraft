@@ -129,6 +129,9 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     /// The sketch to extrude, by id or name. Default: the active sketch, else the last one.
+    /// Naming a sketch with one closed Project To Surface profile on a plane or cylinder
+    /// supplies its original profile and start face for a one-sided distance. Project along
+    /// the original sketch normal and omit `profiles` and `from`.
     /// Must be omitted when `face` is given.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]

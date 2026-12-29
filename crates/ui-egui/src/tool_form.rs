@@ -14,6 +14,7 @@ pub(crate) use accessory::register_model_preview;
 pub(crate) use catalog::fitted;
 pub(crate) use catalog::register_image;
 pub(crate) use geometry_pick::pick_colour;
+pub(crate) use geometry_pick::show as geometry_pick;
 pub(crate) mod motion_controls;
 mod numeric;
 mod palette;

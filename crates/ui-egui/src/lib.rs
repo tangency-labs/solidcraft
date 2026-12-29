@@ -4585,7 +4585,13 @@ impl SolveApp {
                 .session
                 .selection
                 .iter()
-                .filter(|sel| matches!(sel, solidcraft_engine::Sel::Profile { sketch: owner, .. } if *owner == sketch))
+                .filter(|sel| match sel {
+                    solidcraft_engine::Sel::Profile { sketch: owner, .. } => *owner == sketch,
+                    solidcraft_engine::Sel::SketchCurve { sketch: owner, id: wire } if id == "solid.extrude" && owner.is_none_or(|k| k == sketch) => {
+                        self.session.doc.sketch(sketch).is_ok_and(|sk| sk.wire_index(wire).is_some())
+                    }
+                    _ => false,
+                })
                 .cloned()
                 .collect(),
             (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") => self
@@ -4791,7 +4797,8 @@ impl SolveApp {
             sketch_tools::clear_snap();
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
-            self.set_tool_hint(tools::hint(id));
+            let hint = sketch_tools::hint_in_3d(self, id).unwrap_or_else(|| tools::hint(id));
+            self.set_tool_hint(hint);
             sketch3d::tool_started(self);
             return;
         }
@@ -4816,6 +4823,7 @@ impl SolveApp {
                 d.take_sketch_profile(&self.session, sketch);
                 d.name_finished_sketch(&self.session, sketch);
             }
+            d.take_projected_profile(&self.session, finished_sketch);
             d.take_centreline_axis(&self.session, finished_sketch);
             // Not in `for_command`, which also builds the dialog an edit fills in.
             hole_presets::recall_last(self, &mut d);
@@ -5518,6 +5526,9 @@ impl SolveApp {
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
+        if let Some(t) = self.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface") {
+            v.extend(t.surface.sources.iter().chain(&t.surface.targets).cloned());
+        }
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
         // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).
@@ -5596,6 +5607,7 @@ impl SolveApp {
     pub fn picking_plane(&self) -> bool {
         self.picking_sketch_plane()
             || self.tree.redefine.is_some()
+            || self.tool.as_ref().is_some_and(|t| sketch_tools::picking_surface_plane(self, t))
             || self.dialog.as_ref().is_some_and(|d| d.inputs.get(d.active).is_some_and(|i| i.accept & selection::PLANES != 0))
     }
 

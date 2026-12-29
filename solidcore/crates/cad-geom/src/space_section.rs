@@ -397,6 +397,29 @@ pub fn onto_plane(ctrl: &mut [[f64; 4]], plane: &Plane) {
     }
 }
 
+/// Moves the control points `ctrl` of a rational curve (as in [`onto_plane`]) along the direction
+/// `along` onto `plane`. This map is affine too, so the curve they now make is the given one's
+/// own projection, on its own parameter. False, with `ctrl` as it was, where `along` has no length
+/// or runs in the plane to within [`crate::affine::PARALLEL_ANGLE`]: nothing then lands on it.
+#[must_use]
+pub fn onto_plane_along(ctrl: &mut [[f64; 4]], plane: &Plane, along: Vec3) -> bool {
+    let Some(way) = along.normalized() else {
+        return false;
+    };
+    let normal = plane_normal(plane);
+    let facing = way.dot(normal);
+    if facing.is_nan() || facing.abs() <= crate::affine::PARALLEL_ANGLE {
+        return false;
+    }
+    for c in ctrl {
+        let [x, y, z, w] = *c;
+        let p = Vec3::new(x, y, z);
+        let q = p - way * ((p - plane.origin * w).dot(normal) / facing);
+        *c = [q.x, q.y, q.z, w];
+    }
+    true
+}
+
 /// How far `spans` lie from `plane`, decided against `within`: each span as rational Bézier
 /// pieces (an arc's as its conics), each in the hull of its control points. A piece whose hull
 /// is within `within` is within it; one whose end lies past it is not; one between (its hull
