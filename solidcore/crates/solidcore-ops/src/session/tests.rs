@@ -1489,6 +1489,29 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     assert_eq!(run(false, [false, true]), (1, 1));
 }
 
+/// solidcraft#29806: an answer that stands but keeps apart what the short line would join is given
+/// up only for one that stands and joins.
+#[test]
+fn an_answer_that_joins_nothing_is_tried_with_the_short_line_crossing() {
+    let run = |stands: [bool; 2], joins: [bool; 2]| {
+        let mut ran = 0_usize;
+        settling_short_lines_that_join(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| c.borrow().note_short_line());
+                ran
+            },
+            |&r| stands[r - 1],
+            |&r| joins[r - 1],
+        )
+    };
+    assert_eq!(run([true, true], [false, true]), 2);
+    assert_eq!(run([true, true], [false, false]), 1);
+    assert_eq!(run([true, false], [false, true]), 1);
+    assert_eq!(run([true, true], [true, true]), 1);
+    assert_eq!(run([false, true], [false, false]), 2);
+}
+
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
 /// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
 /// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut
@@ -1745,6 +1768,47 @@ fn balls_are_not_read_again_where_that_changes_nothing() {
         assert_eq!(stood, stands_by.is_some());
         assert_eq!(own.any(), !short.is_empty());
     }
+}
+
+/// solidcraft#41868: that a march turned aside where two branches meet is told, from this thread and
+/// from the ones it works on, whatever else is settled inside, and so is the second try's going on
+/// there. Nothing in that is noted for a third.
+#[test]
+fn a_march_turned_aside_at_a_meeting_is_told_and_the_second_try_steps_over_it() {
+    let meetings = || CONTACTS.with(|c| c.borrow().meetings().clone());
+    let seen = || {
+        settling_node_ends(
+            || map_parallel(vec![(); 4], |()| Ok(meetings().are_stepped_over())).unwrap(),
+            |_| true,
+        )
+    };
+    let own = Meetings::default();
+    let outer = ContactReadings::default().with_meetings(own.clone());
+    with_readings(outer, || {
+        assert_eq!(noting_meetings(seen), (vec![false; 4], false));
+        assert!(!own.turned_aside());
+        let noted = || {
+            settling_node_ends(
+                || {
+                    map_parallel(vec![(); 4], |()| {
+                        meetings().note_turned_aside();
+                        Ok(1)
+                    })
+                    .unwrap()
+                    .len()
+                },
+                |_| true,
+            )
+        };
+        assert_eq!(noting_meetings(noted), (4, true));
+        assert!(own.turned_aside(), "the attempt around it is told too");
+        stepping_over_meetings(|| {
+            assert!(later_try(), "no other later try inside the second");
+            assert_eq!(noting_meetings(seen), (vec![true; 4], false));
+            assert_eq!(noting_meetings(noted), (4, false));
+        });
+        assert!(!meetings().are_stepped_over() && !later_try());
+    });
 }
 
 /// A kernel that has already numbered `bodies` B-reps.

@@ -94,4 +94,29 @@ mod tests {
         // Toolbar order is unchanged: Lift Cam still sits between the features and the cell grid.
         assert!(at > 0 && at + 1 < ids.len());
     }
+
+    #[test]
+    fn value_path_deserializer_reports_contract_paths_on_real_commands() {
+        use serde_json::json;
+        use solidcraft_engine::schema::check::issues;
+
+        // End-to-end contract checks on real registered commands (including `located` & `whole`).
+        crate::install();
+        assert_eq!(issues("solid.box", &json!({"length": 10, "width": 10, "height": 10})), Vec::new());
+        let bad_box = issues("solid.box", &json!({"length": 10, "width": true, "height": 10}));
+        assert!(!bad_box.is_empty());
+        assert_eq!(bad_box[0].path, "width");
+
+        let bad_save = issues("file.save_as", &json!({"path": 5}));
+        assert!(!bad_save.is_empty());
+        assert_eq!(bad_save[0].path, "path");
+
+        let bad_extrude = issues("solid.extrude", &json!({"distance": "10", "thin": "yes"}));
+        assert!(!bad_extrude.is_empty());
+        assert_eq!(bad_extrude[0].path, "thin");
+
+        let bad_nested = issues("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, true, 0]}));
+        assert!(!bad_nested.is_empty());
+        assert_eq!(bad_nested[0].path, "corner");
+    }
 }
