@@ -1255,6 +1255,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         FeatureKind::Form { .. }
         | FeatureKind::VertexChamfer { .. }
         | FeatureKind::Dogbone { .. }
+        | FeatureKind::MoveEdge { .. }
         | FeatureKind::FingerJoint { .. }
         | FeatureKind::Dome { .. }
         | FeatureKind::SplitFace { .. }

@@ -2263,9 +2263,9 @@ fn offset_faces_noting(
 
 /// The feature `f` of `doc` that moves faces, and the timeline before it.
 #[derive(Clone, Copy)]
-struct MovedBy<'a> {
-    doc: &'a Document,
-    f: &'a Feature,
+pub(crate) struct MovedBy<'a> {
+    pub(crate) doc: &'a Document,
+    pub(crate) f: &'a Feature,
     history: &'a ReplayHistory<'a>,
 }
 
@@ -9801,6 +9801,7 @@ impl Feature {
                 | FeatureKind::Chamfer { body: None, .. }
                 | FeatureKind::VertexChamfer { body: None, .. }
                 | FeatureKind::Dogbone { body: None, .. }
+                | FeatureKind::MoveEdge { body: None, .. }
                 | FeatureKind::Shell { body: None, .. }
                 | FeatureKind::Dome { body: None, .. }
                 | FeatureKind::Draft { body: None, .. }
@@ -22125,7 +22126,10 @@ pub(crate) fn blend_edges_on(
     let pick = |i: usize| edges.get(i).map(|p| p.0).unwrap_or(Vec3::ZERO);
     let explicit_body = matches!(
         &f.kind,
-        FeatureKind::Fillet { body: Some(_), .. } | FeatureKind::Chamfer { body: Some(_), .. } | FeatureKind::Dogbone { body: Some(_), .. }
+        FeatureKind::Fillet { body: Some(_), .. }
+            | FeatureKind::Chamfer { body: Some(_), .. }
+            | FeatureKind::Dogbone { body: Some(_), .. }
+            | FeatureKind::MoveEdge { body: Some(_), .. }
     );
     let allow_nearest = explicit_body || sole_solid;
     if !f.edge_names.iter().any(|n| !n.is_empty()) {
@@ -35483,6 +35487,20 @@ impl FaceMotion {
     }
 }
 
+/// Turn the flat face of `owner` at `at` by `angle` about `axis` through `hinge`, for the feature
+/// `by`. `before` is [`before_this`] of `owner`.
+pub(crate) fn tilt_face(
+    by: MovedBy<'_>,
+    owner: &mut ModelBody,
+    before: Option<&ModelBody>,
+    at: Vec3,
+    hinge: Vec3,
+    axis: Vec3,
+    angle: f64,
+) -> Result<()> {
+    FaceMotion { at, translate: Vec3::ZERO, origin: hinge, axis, angle }.apply(by, owner, before)
+}
+
 /// New bodies built by replaying `seed`'s creator, grouped by pattern instance, with whether
 /// each copy came only from a live-body copy (`Operand::Copy`) rather than a rebuilt constructor.
 fn replayed_body_copies(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<(usize, usize, bool)> {
@@ -45422,6 +45440,7 @@ fn eval_feature_kind(
         FeatureKind::FrameEndCap { .. } => crate::end_cap::evaluate(doc, vals, f, st),
         FeatureKind::FrameEndPlate { .. } => crate::end_plate::evaluate(doc, vals, f, st, warning),
         FeatureKind::Dogbone { .. } => crate::dogbone::evaluate(doc, vals, f, st, warning),
+        FeatureKind::MoveEdge { .. } => crate::move_edge::evaluate(MovedBy { doc, f, history }, vals, st, warning),
         FeatureKind::VertexChamfer { vertices, distance, distance2, distance3, body } => {
             let d = val(vals, distance, Kind::Length)?;
             let or_first = |e: &Option<crate::Expr>| e.as_ref().map_or(Ok(d), |e| val(vals, e, Kind::Length));

@@ -607,7 +607,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Dome { .. } => "dome",
         FeatureKind::Draft { .. } | FeatureKind::PartingDraft { .. } => "draft",
         FeatureKind::Split { .. } => "split",
-        FeatureKind::Move { .. } | FeatureKind::TransformFace { .. } => "move",
+        FeatureKind::Move { .. } | FeatureKind::TransformFace { .. } | FeatureKind::MoveEdge { .. } => "move",
         FeatureKind::CapturePosition { .. } => "capture",
         FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } | FeatureKind::MeshConvert { .. } => "import",
         FeatureKind::MeshReduce { .. } => "mesh_reduce",

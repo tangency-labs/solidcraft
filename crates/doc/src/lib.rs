@@ -113,6 +113,7 @@ pub mod midsurface;
 pub mod model_ref;
 pub use metadata::Metadata;
 pub mod motion;
+pub mod move_edge;
 pub mod notes;
 pub use notes::Note;
 pub mod bump_note;

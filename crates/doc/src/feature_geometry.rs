@@ -135,6 +135,7 @@ impl FeatureKind {
             | FeatureKind::Draft { body, .. }
             | FeatureKind::PartingDraft { body, .. }
             | FeatureKind::Dogbone { body, .. }
+            | FeatureKind::MoveEdge { body, .. }
             | FeatureKind::OffsetFace { body, .. }
             | FeatureKind::DeleteFace { body, .. }
             | FeatureKind::ReplaceFace { body, .. }

@@ -110,6 +110,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "dogbone", "edges": [o], "faces": [o], "diameter": "dogbone.diameter", "style": "minimal", "gap": "dogbone.gap",
                 "max_angle": "dogbone.max_angle", "along": [0, 0, 1]}),
         ),
+        ("move_edge", json!({"type": "move_edge", "edges": [o], "translate": ["move_edge.x", "move_edge.y", "move_edge.z"]})),
         (
             "frame_gusset",
             json!({"type":"frame_gusset","supports":[{"plane":plane("gusset1"),"member":{"feature":7,"line":"l1"}},{"plane":plane("gusset2"),"member":null}],"leg1":"gusset.leg1","leg2":"gusset.leg2","thickness":"gusset.thickness","relief":"gusset.relief","clip":"gusset.clip","offset":"gusset.offset","placement":"center"}),
@@ -567,6 +568,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
         "emboss" => json!({"face": {"body": "B", "at": o}, "targets": ["B"], "target_features": [7]}),
         "sheet_fold" | "sheet_jog" => json!({"sketch": 7, "body": "B"}),
         "patch" => json!({"sketch": 8, "body": "B"}),
+        "move_edge" => json!({"body": "B"}),
         "dogbone" => json!({"body": "B"}),
         _ => json!({}),
     };

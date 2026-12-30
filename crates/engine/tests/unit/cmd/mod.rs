@@ -39,6 +39,11 @@ pub(crate) mod living_hinge {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod move_edge {
+    #[path = "move_edge_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod solid_sweep {
     #[path = "solid_sweep_tests.rs"]
     mod tests;

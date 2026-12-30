@@ -363,6 +363,7 @@ fn has_edge_picks(kind: &FeatureKind) -> bool {
         FeatureKind::Fillet { edges, .. }
         | FeatureKind::Chamfer { edges, .. }
         | FeatureKind::Dogbone { edges, .. }
+        | FeatureKind::MoveEdge { edges, .. }
         | FeatureKind::SheetHem { edges, .. } => !edges.is_empty(),
         FeatureKind::SheetFlange { edges, .. } => !edges.is_empty(),
         FeatureKind::SheetPath { .. } => true,
@@ -394,7 +395,10 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
     let st = s.model.state();
     if has_edge_picks {
         match &f.kind {
-            FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. } => {
+            FeatureKind::Fillet { edges, body, .. }
+            | FeatureKind::Chamfer { edges, body, .. }
+            | FeatureKind::Dogbone { edges, body, .. }
+            | FeatureKind::MoveEdge { edges, body, .. } => {
                 if need_edge_refs {
                     let refs = solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges));
                     if !refs.is_empty() {

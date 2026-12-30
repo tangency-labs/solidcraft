@@ -1499,6 +1499,13 @@ solid.move .translate<PointExpr3>.x LengthExpr
 solid.move .translate<PointExpr3>.y LengthExpr
 solid.move .translate<PointExpr3>.z LengthExpr
 solid.move .translate<PointExpr3>[] LengthExpr
+solid.move_edge .edges<OneEdge>[]<EdgeRef> Point3
+solid.move_edge .edges<OneEdge>[]<EdgeRef>.point Point3
+solid.move_edge .translate PointExpr3
+solid.move_edge .translate<PointExpr3>.x LengthExpr
+solid.move_edge .translate<PointExpr3>.y LengthExpr
+solid.move_edge .translate<PointExpr3>.z LengthExpr
+solid.move_edge .translate<PointExpr3>[] LengthExpr
 solid.offset_face .distance LengthExpr
 solid.offset_face .faces<FaceRefs>[]<FaceRef> Point3
 solid.offset_face .faces<FaceRefs>[]<FaceRef>.point Point3

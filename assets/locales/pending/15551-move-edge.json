@@ -1,0 +1,56 @@
+{
+  "en": {
+    "cmd.solid_move_edge": "Move Edge",
+    "error.move_edge_distance": "Type how far the edge moves",
+    "error.move_edge_pick": "Pick the edge to move",
+    "help.solid.move_edge": "Moves one straight edge between two flat faces, parallel to itself. Each of the two faces tilts about its far side to follow the edge, and the faces beside them extend or trim. A move along the edge itself changes nothing."
+  },
+  "ar": {
+    "cmd.solid_move_edge": "نقل الحافة",
+    "error.move_edge_distance": "اكتب مسافة تحرك الحافة",
+    "error.move_edge_pick": "اختر الحافة المراد نقلها",
+    "help.solid.move_edge": "ينقل حافة مستقيمة واحدة بين وجهين مستويين موازيةً لنفسها. يميل كل من الوجهين حول جانبه البعيد ليتبع الحافة، وتمتد الأوجه المجاورة أو تُقص. النقل على طول الحافة نفسها لا يغيّر شيئًا."
+  },
+  "de": {
+    "cmd.solid_move_edge": "Kante verschieben",
+    "error.move_edge_distance": "Gib ein, wie weit die Kante verschoben wird",
+    "error.move_edge_pick": "Wähle die Kante, die verschoben werden soll",
+    "help.solid.move_edge": "Verschiebt eine gerade Kante zwischen zwei ebenen Flächen parallel zu sich selbst. Beide Flächen kippen um ihre gegenüberliegende Seite und folgen der Kante, die Flächen daneben werden verlängert oder gekürzt. Eine Verschiebung entlang der Kante selbst ändert nichts."
+  },
+  "fr": {
+    "cmd.solid_move_edge": "Déplacer l'arête",
+    "error.move_edge_distance": "Saisissez la distance de déplacement de l'arête",
+    "error.move_edge_pick": "Choisissez l'arête à déplacer",
+    "help.solid.move_edge": "Déplace une arête droite entre deux faces planes, parallèlement à elle-même. Chacune des deux faces s'incline autour de son côté opposé pour suivre l'arête, et les faces voisines sont prolongées ou coupées. Un déplacement le long de l'arête elle-même ne change rien."
+  },
+  "he": {
+    "cmd.solid_move_edge": "הזזת קצה",
+    "error.move_edge_distance": "הקלד כמה הקצה יזוז",
+    "error.move_edge_pick": "בחר את הקצה להזזה",
+    "help.solid.move_edge": "מזיז קצה ישר אחד בין שתי פאות מישוריות, במקביל לעצמו. כל אחת משתי הפאות נוטה סביב הצד הרחוק שלה בעקבות הקצה, והפאות שלצידן מתארכות או נחתכות. הזזה לאורך הקצה עצמו אינה משנה דבר."
+  },
+  "ja": {
+    "cmd.solid_move_edge": "エッジを移動",
+    "error.move_edge_distance": "エッジを動かす距離を入力してください",
+    "error.move_edge_pick": "移動するエッジを選択してください",
+    "help.solid.move_edge": "2つの平らな面の間にある直線エッジ1本を、平行のまま移動します。2つの面はそれぞれ反対側の辺を軸に傾いてエッジに追従し、隣の面は延長またはトリムされます。エッジに沿った移動では何も変わりません。"
+  },
+  "ko": {
+    "cmd.solid_move_edge": "모서리 이동",
+    "error.move_edge_distance": "모서리를 얼마나 옮길지 입력하세요",
+    "error.move_edge_pick": "이동할 모서리를 선택하세요",
+    "help.solid.move_edge": "두 평면 사이의 직선 모서리 하나를 평행하게 이동합니다. 두 면은 각각 반대쪽 변을 축으로 기울어 모서리를 따라가고, 옆의 면은 연장되거나 잘립니다. 모서리 방향으로의 이동은 아무것도 바꾸지 않습니다."
+  },
+  "vi": {
+    "cmd.solid_move_edge": "Di chuyển cạnh",
+    "error.move_edge_distance": "Nhập khoảng cách di chuyển cạnh",
+    "error.move_edge_pick": "Chọn cạnh cần di chuyển",
+    "help.solid.move_edge": "Di chuyển một cạnh thẳng giữa hai mặt phẳng, song song với chính nó. Mỗi mặt nghiêng quanh cạnh phía xa của nó để đi theo cạnh, và các mặt bên cạnh được kéo dài hoặc cắt bớt. Di chuyển dọc theo chính cạnh đó không thay đổi gì."
+  },
+  "zh": {
+    "cmd.solid_move_edge": "移动边",
+    "error.move_edge_distance": "输入边移动的距离",
+    "error.move_edge_pick": "选择要移动的边",
+    "help.solid.move_edge": "将两个平面之间的一条直边平行移动。两个面各自绕其远侧倾斜以跟随该边,相邻的面随之延伸或修剪。沿边自身方向的移动不会改变任何内容。"
+  }
+}

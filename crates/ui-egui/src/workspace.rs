@@ -660,7 +660,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
             },
         ],
         ("MODEL", "MODIFY") => &[
-            CommandGroup { label: "Edges", ids: &["solid.fillet", "solid.chamfer", "solid.vertex_chamfer"] },
+            CommandGroup { label: "Edges", ids: &["solid.fillet", "solid.chamfer", "solid.vertex_chamfer", "solid.move_edge"] },
             CommandGroup {
                 label: "Faces",
                 ids: &[
@@ -2132,6 +2132,7 @@ mod tests {
                 "solid.fillet",
                 "solid.chamfer",
                 "solid.vertex_chamfer",
+                "solid.move_edge",
                 "solid.press_pull",
                 "solid.draft",
                 "solid.offset_face",

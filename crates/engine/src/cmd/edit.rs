@@ -3252,10 +3252,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // broken references re-picked via #16661): remember where they sit now (in the model before
     // the feature). An edit sending only radius, distance, or options leaves the names alone.
     if let (
-        FeatureKind::Fillet { edges: a, body, .. } | FeatureKind::Chamfer { edges: a, body, .. } | FeatureKind::Dogbone { edges: a, body, .. },
+        FeatureKind::Fillet { edges: a, body, .. }
+        | FeatureKind::Chamfer { edges: a, body, .. }
+        | FeatureKind::Dogbone { edges: a, body, .. }
+        | FeatureKind::MoveEdge { edges: a, body, .. },
         FeatureKind::Fillet { edges: b, body: was, .. }
         | FeatureKind::Chamfer { edges: b, body: was, .. }
-        | FeatureKind::Dogbone { edges: b, body: was, .. },
+        | FeatureKind::Dogbone { edges: b, body: was, .. }
+        | FeatureKind::MoveEdge { edges: b, body: was, .. },
     ) = (&nf.kind, &f.kind)
         && (a != b || body != was || sets_path(set, "edges"))
     {
@@ -6283,6 +6287,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
+        .chain(super::move_edge::COMMANDS)
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)

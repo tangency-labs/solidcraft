@@ -1,0 +1,360 @@
+[
+  {
+    "call": {
+      "command": "solid.move_edge",
+      "params": {
+        "edges": [
+          [
+            50.8,
+            "$V",
+            25.4
+          ]
+        ],
+        "translate": [
+          "0.25 in",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".edges<OneEdge>[]<EdgeRef>",
+    "note": "a pick on the upper edge at x = 2 in; the reading doesn't scale with it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 57.15,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.move_edge): invalid parameters for `solid.move_edge`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move_edge",
+      "params": {
+        "edges": [
+          {
+            "point": [
+              50.8,
+              "$V",
+              25.4
+            ]
+          }
+        ],
+        "translate": [
+          "0.25 in",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".edges<OneEdge>[]<EdgeRef>.point",
+    "note": "a pick on the upper edge at x = 2 in; the reading doesn't scale with it",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 57.15,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.move_edge): invalid parameters for `solid.move_edge`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move_edge",
+      "params": {
+        "edges": [
+          [
+            50.8,
+            25.4,
+            25.4
+          ]
+        ],
+        "translate": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".translate",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move_edge",
+      "params": {
+        "edges": [
+          [
+            50.8,
+            25.4,
+            25.4
+          ]
+        ],
+        "translate": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move_edge",
+      "params": {
+        "edges": [
+          [
+            25.4,
+            50.8,
+            25.4
+          ]
+        ],
+        "translate": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move_edge",
+      "params": {
+        "edges": [
+          [
+            50.8,
+            25.4,
+            25.4
+          ]
+        ],
+        "translate": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 31.75,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move_edge",
+      "params": {
+        "edges": [
+          [
+            50.8,
+            25.4,
+            25.4
+          ]
+        ],
+        "translate": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".translate<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

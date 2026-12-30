@@ -2685,6 +2685,26 @@ fn dogbone_picks_map_into_a_moved_and_turned_part() {
     }
 }
 
+/// An edge moved on a part moved and turned in the assembly: the pick and the distances are read
+/// in the part's frame, with the part or the root active. The part's top rises by 4 mm over its
+/// 40 mm: 40 x 24 x 4 / 2 mm³ more. Along the part's X the end face leans out by 5 mm over 10 mm.
+#[test]
+fn a_moved_edge_follows_a_moved_and_turned_part() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 24, "height": 10, "body_name": "Block"}));
+    };
+    for active in [Active::Part, Active::Root] {
+        for (by, more) in [(Vec3::new(0.0, 0.0, 4.0), 1920.0), (Vec3::new(5.0, 0.0, 0.0), 600.0)] {
+            let (mut s, frame) = turned_part(block, true, (active, true));
+            let v0 = body_volume(&s, "Block");
+            let by = solidcraft_doc::apply_vector(&frame, by);
+            run(&mut s, "solid.move_edge", json!({"edges": [shown(&frame, 40.0, 12.0, 10.0)], "translate": [by.x, by.y, by.z]}));
+            let got = body_volume(&s, "Block") - v0;
+            assert!((got - more).abs() < 1e-6 * v0, "{active:?}: {got} more, not {more}");
+        }
+    }
+}
+
 /// A midsurface of a plate in a part moved and turned in the assembly, with the part active (the
 /// moves captured or not): the pair of faces it finds itself, or the pair picked where the plate
 /// is shown, gives the one sheet half way through the 40 x 30 x 2 plate, as the plate left where
