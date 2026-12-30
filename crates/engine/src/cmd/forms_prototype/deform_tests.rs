@@ -266,6 +266,9 @@ fn the_rim_of_a_form_surface_stays() {
     }
     let refused = refusal(&mut s, json!({"type":"twist","line":line,"from":-5,"to":0,"angle":60,"vertices":[0, 1, 2]}));
     assert!(refused.starts_with("nothing moves: "), "{refused}");
+    // Nothing is solved for on a Form Surface, so the refusal does not advise control points.
+    let refused = refusal(&mut s, json!({"type":"taper","line":line,"from":-5,"to":0,"scale":1e6,"points":"surface"}));
+    assert!(refused.ends_with("within 100000 mm of the Form's origin"), "{refused}");
 }
 
 /// The corner face at x and y from 10 to 20 refined: its points move finer ones along, so the
@@ -671,8 +674,8 @@ fn an_edge_that_turns_too_far_is_told_and_then_refused() {
         ("twist", 2, false, all, 180.0, 90, 12, 179.9),
         ("twist", 2, false, all, -360.0, 180, 24, -179.9),
         ("twist", 3, false, sharp, 120.0, 120, 8, 89.9),
-        // Two thirds of the range lie in one edge, and 90 / (2 / 3) comes out a hair above 135.
-        ("twist", 3, false, half, 180.0, 120, 12, 134.9),
+        // The edge from 100 to 200 takes 0.7 - 0.3 of the change, and 90 / that comes out a hair above 225.
+        ("twist", 4, false, [25, 275], 250.0, 100, 17, 224.9),
         ("bend", 1, false, all, 270.0, 270, 18, 89.9),
         ("bend", 3, false, sharp, 90.0, 90, 6, 89.9),
         ("bend", 1, true, half, -90.0, 180, 6, -44.9),
