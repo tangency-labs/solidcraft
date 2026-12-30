@@ -164,7 +164,8 @@ fn iso_projection_symbol_centre_lines_use_the_sheets_narrow_width() {
 
 /// The SVG and the PDF have the dashes the sheet shows (#40775): a centre line of an ISO drawing on
 /// ANSI B has ISO's long dash of 24 widths of its 0.25 mm line, 6 mm, and the same line set to ASME one
-/// of 20 widths, 5 mm. The PNG changes with them. A DXF gives every centre line one dashed line type.
+/// of 20 widths, 5 mm. The PNG changes with them. A DXF has the line itself, whole, on the layer whose
+/// line type is dashed, at its own weight of 0.25 mm.
 #[test]
 fn a_centre_lines_exported_dashes_follow_the_drawings_standard() {
     let mut s = Session::default();
@@ -187,7 +188,14 @@ fn a_centre_lines_exported_dashes_follow_the_drawings_standard() {
         assert!(!dashes.is_empty() && dashes.iter().all(|line| line.starts_with(&format!("[{long_mm} "))), "{standard}: {dashes:?}");
         pngs.push(exported(&mut s, json!({"sheet": ids::encode(sheet), "format": "png", "dpi": 150})));
         let dxf = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "dxf"}))["dxf"].as_str().unwrap().to_string();
-        assert!(dxf.contains("DASHED"), "{standard}");
+        let (entities, layers) = dxf_entities(&dxf);
+        let dashed: Vec<_> = entities.iter().filter(|(_, layer, _)| layer == "DASHED").cloned().collect();
+        assert_eq!(dashed, [("LWPOLYLINE".to_string(), "DASHED".to_string(), Some(25))], "{standard}: {entities:?}");
+        assert_eq!(
+            layers.iter().find(|(name, ..)| name == "DASHED").map(|(_, linetype, _)| linetype.as_str()),
+            Some("DASHED"),
+            "{standard}: {layers:?}"
+        );
     }
     assert_ne!(pngs[0], pngs[1]);
 }

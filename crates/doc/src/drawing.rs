@@ -473,8 +473,8 @@ pub struct Sheet {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_zones: bool,
     /// It was saved when its paper alone decided how its centre lines and projection symbol were drawn,
-    /// and its drawing's standard says otherwise: they keep going by its paper until a standard is set
-    /// again ([`Drawing::draws_iso_lines`]).
+    /// and its drawing's standard says otherwise, or would with its sheets in another order: they keep
+    /// going by its paper until a standard is set again ([`Drawing::draws_iso_lines`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lines_by_paper: bool,
 }

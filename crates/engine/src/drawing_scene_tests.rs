@@ -7103,7 +7103,8 @@ fn centre_lines_follow_the_drawings_standard_on_every_paper() {
 
 /// A drawing saved by 0.77.0 (drawing format 37) looks the same when opened, on both papers and with
 /// ISO, ASME or no standard chosen: 0.77.0 drew each sheet's centre lines by its own paper, ISO's on A3
-/// and the others' on ANSI B. Saved again it still does. A sheet added to it follows the standard, and
+/// and the others' on ANSI B. Saved again it still does, and in another order of its sheets, whichever
+/// is the first whose paper decides with none chosen. A sheet added to it follows the standard, and
 /// so does every sheet once a standard is set, the same one included. An undo brings the saved look back.
 #[test]
 fn an_older_drawing_keeps_its_centre_lines_until_a_standard_is_set() {
@@ -7133,6 +7134,10 @@ fn an_older_drawing_keeps_its_centre_lines_until_a_standard_is_set() {
         assert_eq!(look(&mut s), by_paper, "{papers:?} {chosen:?}: opened");
         let standard = chosen.unwrap_or(if by_paper[0] { "iso" } else { "asme" });
         let iso = standard == "iso";
+
+        run(&mut s, "drawing.sheet.reorder", json!({"sheets": [ids::encode(sheets[1]), ids::encode(sheets[0])]}));
+        assert_eq!(look(&mut s), by_paper, "{papers:?} {chosen:?}: in the other order");
+        run(&mut s, "edit.undo", json!({}));
 
         // A new sheet's title block, on the paper of the sheet it follows, whose look is the saved one.
         run(&mut s, "drawing.sheet.add", json!({"after": ids::encode(sheets[1]), "title_block": "built-in"}));
