@@ -325,6 +325,19 @@ impl Body {
         stations: usize,
         tolerances: ContinuityTolerances,
     ) -> Result<ContinuityReport> {
+        self.measure_seams(order, edges, stations, tolerances, true)
+    }
+
+    /// An explicit continuity query always asks for the whole-edge verdict. A
+    /// fillet also reports its stations when the caller has opted out of proofs.
+    pub(crate) fn measure_seams(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        stations: usize,
+        tolerances: ContinuityTolerances,
+        prove_g1: bool,
+    ) -> Result<ContinuityReport> {
         let tol = tolerances.by_order();
         if !(MIN_STATIONS..=MAX_STATIONS).contains(&stations)
             || !tol.iter().all(|t| t.is_finite() && *t >= 0.0)
@@ -355,16 +368,22 @@ impl Body {
                     }
                     return Ok(Err(Error::Argument));
                 };
-                let g1 = match tangent_all_along(k, b, e, tolerances.angle_rad) {
-                    Ok(Some(Tangency::Tangent)) => G1AllAlong::Tangent,
-                    Ok(Some(Tangency::NotTangent)) => G1AllAlong::NotTangent,
-                    Ok(Some(Tangency::Undecided { .. })) => G1AllAlong::Undecided,
-                    Ok(None) => G1AllAlong::NotDecided("not an edge between two face uses".into()),
-                    Err(
-                        err @ (solidcore::SolidError::Unsupported { .. }
-                        | solidcore::SolidError::InvalidInput { .. }),
-                    ) => G1AllAlong::NotDecided(err.to_string()),
-                    Err(err) => return Err(err),
+                let g1 = if prove_g1 {
+                    match tangent_all_along(k, b, e, tolerances.angle_rad) {
+                        Ok(Some(Tangency::Tangent)) => G1AllAlong::Tangent,
+                        Ok(Some(Tangency::NotTangent)) => G1AllAlong::NotTangent,
+                        Ok(Some(Tangency::Undecided { .. })) => G1AllAlong::Undecided,
+                        Ok(None) => {
+                            G1AllAlong::NotDecided("not an edge between two face uses".into())
+                        }
+                        Err(
+                            err @ (solidcore::SolidError::Unsupported { .. }
+                            | solidcore::SolidError::InvalidInput { .. }),
+                        ) => G1AllAlong::NotDecided(err.to_string()),
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    G1AllAlong::NotDecided("geometry certification is off".into())
                 };
                 match seam(k, b, (i, e, faces), stations, tol, g1)? {
                     Ok(Some(s)) => seams.push(s),
