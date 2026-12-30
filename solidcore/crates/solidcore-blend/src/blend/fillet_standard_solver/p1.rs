@@ -3799,7 +3799,7 @@ impl CircularCrossSectionFsg {
 
         // a point section takes the nearest circle's arcs, and its weights where the ball
         // vanishes there (WR-711, #24642)
-        let mut sized = Vec::with_capacity(params.len());
+        let mut sized = Vec::new();
         for &t in &params {
             let centre = center_line.evaluate_point(k, t)?;
             let radius = centre.distance(rail1.evaluate_point(t)?);
