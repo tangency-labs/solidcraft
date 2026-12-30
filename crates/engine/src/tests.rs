@@ -1906,6 +1906,7 @@ fn edge_picks_on_bodies_apart_keep_the_body_they_lie_on() {
 }
 
 mod sheet_cut_into_relief;
+mod sheet_extrude_cut_beside_relief;
 mod sketch_face_plane_saved;
 
 /// The halves of a split box share the edges along the cut: a pick on one is refused naming both
@@ -3764,6 +3765,7 @@ mod rim_cut;
 mod ring_lost_saved;
 mod ring_sliver_saved;
 mod robustness;
+mod rod_round_picks_saved;
 mod rods_and_caps_by_a_hair;
 mod round_beside_a_duct_refused_saved;
 mod round_beside_seam_saved;
@@ -3829,6 +3831,7 @@ mod steps_fixed_since_saved;
 mod stitch_face_history_saved;
 mod stitch_mirrored_nose_saved;
 mod stitch_overlapping_solids_saved;
+mod stitch_squeezed_corner_saved;
 mod surface_fillet_arch_saved;
 mod surface_fillet_shelf_saved;
 mod surface_offset_apart_saved;

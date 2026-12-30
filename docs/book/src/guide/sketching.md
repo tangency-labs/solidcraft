@@ -171,6 +171,11 @@ boxes show, until you type a value: then the box takes them as typing. They are 
 you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
 `.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
 
+To keep the snap the tool has taken by itself, hold down `\` (**Hold Snap**). While the key is
+down, the snap doesn't jump to a neighbour, however far you move: on a curve, or on a line level
+with or parallel to something, the point slides along it; anything else stays where it is. Click to
+place the point, or release the key to let go. A click also ends the hold: press the key again to hold the next snap.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
@@ -447,7 +452,10 @@ they bound no profile but stay linked and keep following their source.
 **Constraining to the model.** Projected geometry is fixed where its source puts it, so
 constrain and dimension the sketch's own geometry to it. The constraint tools and Dimension
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
-into the sketch first (the status line says so) and uses the projection. Projected points
+into the sketch first (the status line says so) and uses the projection. An origin or
+construction plane seen edge-on, a line in the view, can be picked by Coincident, Collinear,
+Parallel, Perpendicular, Tangent, Symmetry and Dimension: it stands for the line where it cuts
+the sketch, and what you hold to it follows the plane. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
 projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
@@ -868,6 +876,12 @@ You can still place the text first. Before you type, a click on empty sketch spa
 text there and keeps the value box focused; a click on another point or line makes the
 dimension a distance or angle instead; Tab leaves the picks waiting for a click to place the
 text.
+
+To keep new values in the middle, turn on **Values in the middle** under **More** in the Sketch
+Palette. The value then goes halfway between the ends of its dimension line, or halfway round an
+angle or arc, and the cursor sets only how far out it goes. A radius or diameter still goes where
+the cursor is. The option starts off and is kept for the next time. It moves no dimension you
+already have, and you can still drag a value along its line afterwards.
 
 To change a dimension you already have, double-click it, or, with Sketch Dimension on and
 nothing picked yet, click it once: its value box opens with the value selected, Enter applies,
