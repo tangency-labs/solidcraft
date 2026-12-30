@@ -41554,29 +41554,35 @@ pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize
 }
 
 /// An exact point of face `f` of `b`, of the tangent chain `chain`, that names it: the kernel's point
-/// inside it. That one can lie off a small corner patch, or where another face lies too: then the
-/// place on the face nearest it, or nearest one of the kernel's points over the face
-/// ([`kernel::Body::area_samples`]), the first that lies on no other face. Where none does, the point
-/// inside, if the face it names is of the chain as well.
+/// inside it. That one can lie off a small corner patch, or where another face lies too: then, of the
+/// places on the face nearest it and the kernel's points over the face
+/// ([`kernel::Body::area_samples`]), the one farthest from the face's edges that names it. Where none
+/// does, the point inside, if the face it names is of the chain as well.
 ///
 /// # Errors
 /// The kernel's, for a face it can place no point in; a point that names a face off the chain.
 fn point_naming(b: &ModelBody, f: usize, chain: &[usize]) -> kernel::Result<Vec3> {
-    use crate::appearance::{face_index_at, one_face_at};
+    use crate::appearance::face_index_at;
+    use kernel::{Members, point_closest};
     /// The points over the body for each side of its box, and the most of them.
     const ACROSS: f64 = 64.0;
     const MOST: usize = 4096;
+    // (a Shell takes the nearest exact face, the document's lookup a display triangle's first)
+    let tolerance = b.body.tolerance();
+    let names = |p: &Vec3| b.body.face_within(*p, tolerance).is_ok_and(|g| g == Some(f)) && face_index_at(b, *p) == Some(f);
     let inside = b.body.point_inside_face(f)?;
-    // (the kernel takes the nearest exact face, the document's lookup a display triangle's first)
-    if b.body.face_within(inside, b.body.tolerance())? == Some(f) && face_index_at(b, inside) == Some(f) {
+    if names(&inside) {
         return Ok(inside);
     }
+    let topology = b.body.topology();
+    let edges: Vec<usize> = (0..topology.edge_count()).filter(|&e| topology.edge_faces(e).contains(&f)).collect();
+    let nearest = |p: Vec3, to: Members<'_>| point_closest(p, &b.body, to).ok().flatten();
     let over = b.body.area_samples(b.body.size() / ACROSS, MOST, kernel::api::AreaPart::ALL)?;
     let near = std::iter::once(inside).chain(over.points.iter().filter(|p| p.face == f).map(|p| p.point.into()));
-    let mut on = near.filter_map(|p| Some(kernel::point_closest(p, &b.body, kernel::Members::Faces(&[f])).ok()??.to));
-    let alone = |p: &Vec3| one_face_at(b, *p) == Ok(f) && face_index_at(b, *p) == Some(f);
-    match on.find(alone) {
-        Some(p) => Ok(p),
+    let on = near.filter_map(|p| Some(nearest(p, Members::Faces(&[f]))?.to)).filter(names);
+    let clear = on.filter_map(|p| Some((nearest(p, Members::Edges(&edges))?.distance, p))).filter(|(away, _)| *away > tolerance);
+    match clear.max_by(|a, b| a.0.total_cmp(&b.0)) {
+        Some((_, p)) => Ok(p),
         None if face_index_at(b, inside).is_some_and(|g| chain.contains(&g)) => Ok(inside),
         None => Err(kernel::KernelError::Invalid(format!(
             "Tangent Chain reaches a face at {inside} that a point can't tell from the face beside it; turn it off and pick the faces to take"
@@ -49142,7 +49148,7 @@ mod chain_tests {
         // either side of the bar, and the patch
         assert_eq!(chain.len(), 7, "{chain:?}");
         for (face, p) in chain {
-            assert_eq!(crate::appearance::one_face_at(&arm, p), Ok(face), "{p:?}");
+            assert_eq!(arm.body.face_within(p, arm.body.tolerance()).unwrap(), Some(face), "{p:?}");
             assert_eq!(crate::appearance::face_index_at(&arm, p), Some(face), "{p:?}");
         }
     }
