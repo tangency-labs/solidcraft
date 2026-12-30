@@ -17,12 +17,13 @@ use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::annotate::{ArrowShape, Leader, Terminator};
 use solidcraft_geom::paper::text::Font;
-use solidcraft_geom::paper::{Group, ObjectKind};
+use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_kernel::api::record::Vec2;
 
 use super::marks::Mark;
 use super::symbol_text::{Measuring, SymbolText, text_height_mm};
 use crate::Session;
+use crate::drawing_dimension_paper::text_box;
 
 /// A weld leader's line width: thin (ISO 128 line group 0.5), as a frame's.
 const LEADER_MM: f64 = 0.25;
@@ -38,6 +39,17 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
         .filter(|weld| frames.contains_key(&weld.view))
         .filter_map(|annotation| Some(draw(s, drawing, annotation, frames.get(&annotation.view)?, wait)))
         .collect()
+}
+
+/// The box of each text the weld symbols and edge indications among `marks` draw, where it is drawn,
+/// with its kind, as [`super::gdt::text_boxes`] has the frames'. Their strokes and leaders are left out, and so is a symbol
+/// not drawn: one refused, or one whose font is still looked for.
+pub(super) fn text_boxes(marks: &[Mark]) -> impl Iterator<Item = (ObjectKind, [Vec2; 4])> + '_ {
+    marks.iter().filter(|mark| matches!(mark.kind, ObjectKind::WeldAnnotation | ObjectKind::EdgeIndication)).flat_map(|mark| {
+        let texts = mark.group.iter().flat_map(|group| &group.items).filter(|item| matches!(item, Item::Text(_)));
+        let inked = texts.map(|item| super::item_bounds(item, &mark.fonts)).filter(|bounds| !bounds.is_empty());
+        inked.map(|bounds| (mark.kind, text_box((bounds.min + bounds.max) * 0.5, Vec2::X, (bounds.max - bounds.min) * 0.5)))
+    })
 }
 
 /// Draw a weld symbol with the drawing's lettering height, units and font settings.
