@@ -163,7 +163,7 @@ fn seed_points(
     let pos: Vec<Option<Vec2>> = sk.points.iter().enumerate().map(|(i, p)| (is_given(i) && in_range(p.pos)).then_some(p.pos)).collect();
     let placed_by = pos.iter().map(|p| p.map(|_| Placement::Given)).collect();
     let mut out = Seed { pos, placed_by, radius: radii(sk) };
-    let reading = read_leaving_out(sk, &before, on_curve, &out.radius, left_out);
+    let reading = read_leaving_out(sk, &before, on_curve, &out.radius, left_out, budget.reads_through());
     let mut prop = Propagation {
         reading: &reading,
         free: (0..n).map(|i| !is_given(i)).collect(),

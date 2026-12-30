@@ -328,7 +328,7 @@ fn admit_source_with_limits(
         for edge in &m.edge_faces {
             add_bytes(&mut geometry, edge.capacity(), std::mem::size_of::<u32>(), max_geometry_bytes)?;
         }
-        for count in [m.seams.capacity(), m.smooth_edges.capacity(), m.sharp_edges.capacity()] {
+        for count in [m.seams.capacity(), m.smooth_edges.capacity(), m.tangent_edges.capacity(), m.sharp_edges.capacity()] {
             add_bytes(&mut geometry, count, 1, max_geometry_bytes)?;
         }
         if body.surface.is_some() && body.transmission.is_none() && body.opacity != 1.0 {

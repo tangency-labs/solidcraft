@@ -224,7 +224,6 @@ fn text_on_a_path_follows_the_path_when_a_parameter_moves_it() {
 fn text_style_parameters_are_checked() {
     let (mut s, link, _) = setup();
     for (params, error) in [
-        (json!({"link":link,"bold":true}), "no bold face"),
         (json!({"link":link,"bold":"yes"}), "`bold` must be true or false"),
         (json!({"link":link,"align":"justify"}), "`align` must be left, center or right"),
         (json!({"link":link,"vertical_align":"above"}), "`vertical_align` must be baseline, top, middle or bottom"),

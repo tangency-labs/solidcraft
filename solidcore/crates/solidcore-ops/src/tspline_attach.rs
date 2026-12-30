@@ -14,14 +14,17 @@
 //!    homogeneous spline on its interval (a circle or ellipse with no NURBS form converted
 //!    exactly, `chain::conic_nurbs`). The side's ends are paired with the chain's ends
 //!    (`chain::runs_with_chain`) and the chain's vertices placed on the side by arc length
-//!    (`chain::split_points`), each on the grid's line it lies beside (Places that are one, below).
+//!    (`chain::split_points`), each on the grid's line it lies beside (Places that are one, below);
+//!    the smooth ones move once the exact fields are read (step 3).
 //!    Where two attached sides share a sheet corner, their chains must meet there.
 //! 3. Per edge (G1 and up): the neighbour, one of the edge's uses (a pin's face, else the face
 //!    whose continuation is nearest the free row's direction at the edge's middle: a periodic
 //!    face's seam edge chooses between its two uses), then its case from the record (an iso
 //!    line of the face's NURBS form; else by the surface kind with the kernel's exact on-surface
 //!    and crossing predicates; else sampled) and its field, `+u` into the face from the loop's
-//!    orientation.
+//!    orientation. The exact fields come first: their curves say how fast the chain runs, and so
+//!    where its smooth vertices meet the side (Smooth vertices, below). The others are then sampled
+//!    between the places so found.
 //! 4. Per side, its plan (`side_plan`) over the side's pieces, one per stretch between chain
 //!    vertices and the corner faces' ends, with the free row's vector and one cage span of fade
 //!    at each piece end, and the pull between them following the free row all along the side
@@ -32,12 +35,16 @@
 //!    one corner point, the conditions the two neighbours share, C2 fades of what no surface
 //!    holds. Then each side's rows (`side_rows`), and the pieces' `T_0` end points made one
 //!    point, their mean, at each piece end (`meet_at_vertices`).
-//! 5. The cage's locked rows fitted to the targets at the sides' stations (`fit_sides`; on a
+//! 5. The cage's locked rows fitted to the targets at the sides' stations, each read at the place of
+//!    its edge the kernel gives it (`spacing::cage_places`), where the cage can follow the edge
+//!    without a row turning back on itself however unevenly the edge runs (`fit_sides`; on a
 //!    sheet of one chart, on equal orders the T side wins a point both fit, the attachment's one
 //!    tie rule; on an atlas the runs are fitted in a fixed order, which cannot make the T side
 //!    win at every corner of, say, an n-gon, so there the cage's winner at a corner and
 //!    `corner_block`'s may differ: the faces are exact either way, only the cage's closeness to
-//!    them differs).
+//!    them differs). A fill's and a replacement's cage is fitted at the stations themselves (Smooth
+//!    vertices, below), and to rows without the changes of slope at the joints
+//!    (`side_rows_unturned`); its strips take those.
 //! 6. The sheet's faces: the fitted cage cut into its rectangles (`attached_pieces`), each
 //!    side's strips and corner faces made exact together (`exact_side`), each corner face from
 //!    its two sides' versions (`corner_block`: both edges, the winner's overlap), the core
@@ -80,15 +87,31 @@
 //! - an edge's ends are put on its curve's knots, and on its neighbour's, where they are one point
 //!   within the edge's tolerance (or its body's, the larger; a curve chain's tie tolerance), as its
 //!   curve and field are read (`chain::settled_range`);
-//! - a chain vertex, and then a joint of an edge's field, meets the side on the grid's line it
-//!   lies beside (`chain::settled`). The grid is the one the faces are cut from, a thin band's
-//!   lines among its own. An edge meets the side by the map through its two vertices and its
-//!   joints, affine between them ([`EdgeWork::joints`], [`field_param`]), so the sheet is the same
-//!   whatever fraction of a span the vertex was moved by, and no face or span is cut a sliver
-//!   wide;
+//! - a chain vertex meets the side on the grid's line it lies beside (`chain::settled`), so no face
+//!   is cut a sliver wide. The grid is the one the faces are cut from, a thin band's lines among its
+//!   own. A smooth vertex goes on a line by a smaller measure (Smooth vertices, below);
+//! - a joint inside an edge, of its field or of its curve's speed, meets the side where the edge's
+//!   speed along it is continuous (`chain::joint_places`), and on a line only where the two are one
+//!   point to the kernel's checks: anywhere else the sheet creases behind the joint. It cuts no face,
+//!   and the span it leaves beside a line may be thin. An edge meets the side by the map through its
+//!   two vertices and its joints, affine between them ([`EdgeWork::joints`], [`field_param`]);
 //! - a face's end inside an edge (a line of the grid) is read on the edge's curve by that map, and
 //!   there it is the curve's knot where the two are one point (`chain::onto_knot`). The two pieces
 //!   at a face's end read it alike.
+//!
+//! **Smooth vertices** ([`place_vertices`]). Where two edges of a chain meet with one tangent, at one
+//! order, a jump of the chain's speed makes the normals of the two strips differ along the line where
+//! they meet, everywhere but at the edge and far from it. So such a vertex meets the side where the
+//! speed is continuous (`chain::vertex_places`), as a joint inside an edge does, and the cage reads the
+//! edges on both sides of it as one ([`places_of`]). It goes on a line of the grid only where the two
+//! are one point to the kernel's checks, or, on a line where a face ends anyway ([`face_ends`]), where
+//! the face between would be too thin to thicken. A vertex a stop pins and a kink of the loop stay
+//! where they are, so a jump of the speed at a smooth one of those leaves a crease.
+//! The vertices of a closed chain, of a fill and of a replacement stay by arc length too, and leave
+//! theirs. A fill's sheet is laid out by arc length before it is attached, and round a smooth rim the
+//! speeds' ratios multiply from edge to edge: with the vertices moved, 42 of 75 fills of rims with
+//! very uneven handles were refused or not valid that are valid without. Nor are a fill's and a
+//! replacement's rows shortened where the rim turns towards the sheet (`SidePlan::keep_lengths`).
 //!
 //! Ops computes no geometric quantity (docs/layers.md §4): every point, direction, length and
 //! derivative comes from a kernel call. The parameter bookkeeping that is left (affine maps of
@@ -170,6 +193,21 @@
 //! links share one order takes the paths above with one order, call for call, so its result is
 //! today's bit for bit.
 //!
+//! **Plain or leaning** ([`attached`]). A sheet is built plain first: every row square to the edge beside a free
+//! end, and the joints and smooth vertices on the side by length. That is what sheets were before their rows
+//! could lean, so a sound sheet keeps its shape, bit for bit. Where the plain sheet cannot be built, or has a
+//! fault that shows (the kernel's `Faults`), it is built with leaning rows and with its joints where the speed is
+//! continuous, as described above, and where that has a fault too, so and with square rows. Such a sheet is
+//! taken where it is clearly better. The faults:
+//! - it is folded: the kernel's check of a body refuses one of its faces, or it turns over (as a fill's is read, below);
+//! - it is flat and misses its outline by more than a thousandth, a dent or a bulge at a free end. The
+//!   outline is known: the edges and the cage's own sides, as at Touch;
+//! - it leaves its plane and has a crease of more than 0.3 degrees inside a chart: beside a joint where the
+//!   speed jumps. Between flat faces such a jump leaves none.
+//!
+//! Neither sheet is the better one everywhere: leaning rows follow a sheet at a slant, but where an edge ends
+//! steeply on a coarse grid they may swing the strip out past the sheet's own side, or fold it.
+//!
 //! **Thin bands** ([`attached_sheet_banded`], [`Band`]). A Tangent or Curvature side may keep its
 //! change of tangent and curvature within a
 //! thin band, a fraction of the first cell from the side (`solidcore_nurbs::tspline::attach`, Thin
@@ -234,6 +272,7 @@ use solidcore::nurbs::srf_attach::field::{self, Ruling, Sense};
 use solidcore::nurbs::srf_attach::loops::{
     closed_side_plan, closed_side_plan_orders, meet_at_wrap,
 };
+use solidcore::nurbs::srf_attach::spacing::cage_places;
 use solidcore::nurbs::srf_attach::strip::{
     corner_block, exact_side, exact_side_orders, nurbs_from_surface, share_column,
     share_column_scaled, surface_from_nurbs, surface_from_tensor, version_scale, OrderDrop,
@@ -241,8 +280,8 @@ use solidcore::nurbs::srf_attach::strip::{
 };
 use solidcore::nurbs::srf_attach::targets::{
     curve_knots, jet_across, joints, meet_at_vertices, regrouped, side_plan, side_plan_orders,
-    side_rows, Piece as TargetPiece, SideInput, SidePlan, SideTargets, Vertex, ROW_ALONG, WRAP_END,
-    WRAP_START,
+    side_rows, side_rows_unturned, Piece as TargetPiece, SideInput, SidePlan, SideTargets, Vertex,
+    ROW_ALONG, WRAP_END, WRAP_START,
 };
 use solidcore::nurbs::srf_attach::{CrossField, FieldKind, PieceTargets};
 use solidcore::nurbs::srf_basic::{Direction, Surface as Net};
@@ -251,7 +290,10 @@ use solidcore::nurbs::srf_tool::p3::join;
 use solidcore::query::continuity::{continuity_over_surfaces, gap_over_surface};
 use solidcore::query::edge_turn::{angle_between_deg, directions_aligned};
 use solidcore::query::rim_turn::rounded_corner;
-use solidcore::query::sheet_bend::{least_radius, turned_over};
+use solidcore::query::sheet_bend::{
+    crease_between, crease_inside, flat, least_radius, refused_by_the_check, turned_over, Faults,
+    FlatOutline,
+};
 use solidcore::SolidError;
 use solidcore::Vec3;
 use solidcore_nurbs::tspline::attach::{
@@ -331,6 +373,21 @@ impl Tied<'_> {
         match self {
             Tied::Edges(t) => t.order,
             Tied::Curves(c) => c.order,
+        }
+    }
+
+    /// The tie at G0, its edges unpinned.
+    fn touching(&self) -> Self {
+        match self {
+            Tied::Edges(t) => Tied::Edges(Tie {
+                order: 0,
+                pins: Vec::new(),
+                ..t.clone()
+            }),
+            Tied::Curves(c) => Tied::Curves(CurveTie {
+                order: 0,
+                ..c.clone()
+            }),
         }
     }
 }
@@ -553,6 +610,9 @@ const BAND_STATIONS: [usize; 2] = [MEASURE_STATIONS, 5];
 const CORNER_BEND_STATIONS: [usize; 2] = [17, 65];
 /// The stations each way over a square of the grid that the sheet's normals are compared at.
 const TURNED_STATIONS: [usize; 2] = [17, 17];
+/// The stations a sheet's faults are read at in each square of the grid ([`Built::faults`]): a sheet whose normal
+/// turns by more than a right angle from one to the next is as bad as folded, whether or not it turns back.
+const FAULT_STATIONS: [usize; 2] = [7, 7];
 
 /// `ts` with `ties`, each a side of chart 0: [`attached_sheet_on`] with every chart 0. Runs within
 /// the current cancel token ([`crate::cancel`]).
@@ -696,7 +756,8 @@ pub(crate) enum Told {
     Nothing,
 }
 
-/// The attachment ([`attached_sheet_banded`], [`attached_sheet_of_start`]).
+/// The attachment ([`attached_sheet_banded`], [`attached_sheet_of_start`]): plain where that builds a sound
+/// sheet, and else with its rows leaning where that sheet is clearly better (module notes, Plain or leaning).
 fn attached(
     ts: &TSpline,
     ties: &[(usize, Tied<'_>)],
@@ -705,8 +766,168 @@ fn attached(
     bands: &[Band],
     told: Told,
 ) -> Result<AttachedSheet> {
+    let build = |way: Way| -> Result<Result<Built>> {
+        let made = attached_with(ts, ties, layouts, orders, bands, told, way);
+        cancelled()?;
+        Ok(made)
+    };
+    let plain = match build(Way::Plain)? {
+        Ok(plain) => plain,
+        // the plain sheet's reason is told where none can be built
+        Err(e) => return build(Way::Leaning)?.map(|b| b.sheet).map_err(|_| e),
+    };
+    let outline = if told == Told::Attach && flat(&plain.faces()?) {
+        let touching: Vec<(usize, Tied<'_>)> = ties
+            .iter()
+            .map(|(chart, tie)| (*chart, tie.touching()))
+            .collect();
+        let made = attached_with(ts, &touching, layouts, &[], &[], Told::Nothing, Way::Plain);
+        cancelled()?;
+        // a sheet that cannot be measured is judged by the rest
+        match made {
+            Ok(b) => FlatOutline::of(&b.faces()?, &b.parts()).map_err(status)?,
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let mut faults = plain.faults(outline.as_ref())?;
+    let mut best = plain;
+    for way in [Way::Leaning, Way::Square] {
+        // (no row of a fill or a replacement leans: the first is both)
+        if faults.none() || (told != Told::Attach && way == Way::Square) {
+            break;
+        }
+        // another sheet that cannot be built decides nothing
+        let Ok(other) = build(way)? else { continue };
+        let its = other.faults(outline.as_ref())?;
+        if its.fewer_than(&faults) {
+            (best, faults) = (other, its);
+        }
+    }
+    Ok(best.sheet)
+}
+
+/// How a sheet's sides are made (module notes, Plain or leaning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// Every row square to the edge beside a free end, and the joints and smooth vertices by length.
+    Plain,
+    /// The rows lean with the cage beside a free end, and the joints and smooth vertices lie where the speed
+    /// is continuous.
+    Leaning,
+    /// The joints as [`Way::Leaning`], but the rows square, and the smooth vertices by length.
+    Square,
+}
+
+/// A sheet as [`attached_with`] builds it.
+struct Built {
+    sheet: AttachedSheet,
+    /// The net of each of its faces but the star faces, in its chart's parameters.
+    nets: Vec<Net>,
+    /// The chart of each of its faces but the star faces, which come last.
+    charts: Vec<usize>,
+}
+
+impl Built {
+    /// Every face's net.
+    fn faces(&self) -> Result<Vec<Net>> {
+        self.sheet
+            .faces
+            .iter()
+            .map(|f| surface_from_nurbs(&f.surface).map_err(|e| assembling(e, None)))
+            .collect()
+    }
+
+    /// What is wrong with it, its outline `outline` where it is flat.
+    fn faults(&self, outline: Option<&FlatOutline>) -> Result<Faults> {
+        let faces = self.faces()?;
+        let sheet = &self.sheet;
+        let refused = refused_by_the_check(&faces).map_err(status)?;
+        let folded = refused
+            || sheet_turned_over(
+                &sheet.banded,
+                &sheet.faces,
+                (&self.nets, &self.charts),
+                FAULT_STATIONS,
+            )?
+            .is_some();
+        let missed = match outline {
+            Some(o) => o.missed(&faces, &self.parts()).map_err(status)?,
+            None => None,
+        };
+        let crease = if missed.is_some() {
+            0.0
+        } else {
+            self.crease()?
+        };
+        Ok(Faults {
+            folded,
+            refused,
+            missed,
+            crease,
+        })
+    }
+
+    /// The largest angle between the normals on the two sides of a line inside a chart: between two faces, or
+    /// in one where its slope may jump.
+    fn crease(&self) -> Result<f64> {
+        let mut most = 0.0_f64;
+        let made: Vec<_> = self
+            .sheet
+            .faces
+            .iter()
+            .zip(&self.nets)
+            .zip(&self.charts)
+            .collect();
+        for &((f, net), chart) in &made {
+            cancelled()?;
+            most = most.max(crease_inside(net).map_err(status)?);
+            for &((g, other), of) in &made {
+                if of != chart {
+                    continue;
+                }
+                let ([[_, s1], t], [[s0, _], v]) = (f.rect, g.rect);
+                let ([s, [_, t1]], [u, [t0, _]]) = (f.rect, g.rect);
+                for (across_s, at, meets, a, b) in
+                    [(true, s1, s1 == s0, t, v), (false, t1, t1 == t0, s, u)]
+                {
+                    let along = [a[0].max(b[0]), a[1].min(b[1])];
+                    if meets && along[0] < along[1] {
+                        let angle = crease_between([net, other], across_s, at, along);
+                        most = most.max(angle.map_err(status)?);
+                    }
+                }
+            }
+        }
+        Ok(most)
+    }
+
+    /// The part of the sheet each face belongs to, turned one way: its chart, and each star face by itself.
+    fn parts(&self) -> Vec<usize> {
+        let most = self.charts.iter().max().map_or(0, |&c| c.saturating_add(1));
+        (0..self.sheet.faces.len())
+            .map(|k| {
+                let star = most.saturating_add(k);
+                self.charts.get(k).copied().unwrap_or(star)
+            })
+            .collect()
+    }
+}
+
+/// The attachment, its sides made the way `way`.
+fn attached_with(
+    ts: &TSpline,
+    ties: &[(usize, Tied<'_>)],
+    layouts: &[TieLayout],
+    orders: &[EdgeOrders],
+    bands: &[Band],
+    told: Told,
+    way: Way,
+) -> Result<Built> {
     let token = crate::cancel::current();
     let cancel = token.as_ref();
+    let plain = way == Way::Plain;
     cancelled()?;
     if !layouts.is_empty() && layouts.len() != ties.len() {
         return Err(Error::Argument);
@@ -773,17 +994,20 @@ fn attached(
         work.push(w);
     }
     check_corners(ties, &work)?;
-    for i in 0..work.len() {
-        let breaks = breakpoints(&ruled, &work, i)?;
-        if let Some(w) = work.get_mut(i) {
-            w.breaks = breaks;
-        }
-    }
 
-    // 3. the neighbours and their fields
-    for (w, (_, tie)) in work.iter_mut().zip(ties) {
+    // 3. the neighbours and their fields; with the exact ones' curves, where the chains' smooth
+    // vertices meet their sides, and with that the sampled ones and every joint
+    for (i, (_, tie)) in ties.iter().enumerate() {
+        let ends = face_ends(&ruled, &work, i)?;
+        let Some(w) = work.get_mut(i) else { continue };
         neighbours(&ruled, tie, w, cancel)?;
-        place_joints(w);
+        // a fill's and a replacement's sheet is laid out by arc length (module notes, Smooth vertices)
+        if told == Told::Attach && !w.run.closed && way == Way::Leaning {
+            place_vertices(w, &ends)?;
+        }
+        sampled_fields(tie, w, plain)?;
+        place_joints(w, plain)?;
+        w.breaks = breakpoints(&w.splits, ends);
     }
 
     // 4. the targets: each side planned, each corner of two attached sides solved from both
@@ -792,7 +1016,7 @@ fn attached(
     let mut turned_back = Vec::new();
     for i in 0..work.len() {
         cancelled()?;
-        let made = plan_of(&ruled, &work, i, told, cancel);
+        let made = plan_of(&ruled, &work, i, (told, way), cancel);
         let w = work.get(i).ok_or(Error::Argument)?;
         let (plan, back) = made.map_err(|e| explained_err(w, e))?;
         plans.push(plan);
@@ -800,16 +1024,24 @@ fn attached(
     }
     let corners = solve_corners(&work, &plans, cancel)?;
     let mut targets = Vec::new();
+    // what a fill's and a replacement's cage is fitted to (module notes, step 5)
+    let mut to_fit = Vec::new();
     for ((plan, ends), w) in plans.iter().zip(&corners).zip(work.iter_mut()) {
         cancelled()?;
-        let mut t = side_rows(plan, [ends[0].as_ref(), ends[1].as_ref()], cancel)
-            .map_err(|e| failed(w, e))?;
-        meet_at_vertices(&mut t.pieces).map_err(|e| failed(w, e))?;
-        if let Some(k) = plan.wrap() {
-            meet_at_wrap(&mut t.pieces, k).map_err(|e| failed(w, e))?;
+        let ends = [ends[0].as_ref(), ends[1].as_ref()];
+        let met = |made: solidcore::Result<SideTargets>| -> solidcore::Result<SideTargets> {
+            let mut t = made?;
+            meet_at_vertices(&mut t.pieces)?;
+            if let Some(k) = plan.wrap() {
+                meet_at_wrap(&mut t.pieces, k)?;
+            }
+            Ok(t)
+        };
+        targets.push(met(side_rows(plan, ends, cancel)).map_err(|e| failed(w, e))?);
+        if told != Told::Attach {
+            to_fit.push(met(side_rows_unturned(plan, ends, cancel)).map_err(|e| failed(w, e))?);
         }
         w.wrap = plan.wrap();
-        targets.push(t);
     }
 
     // 5. the cage fit: the saved cage's (a thin side at G0), then, with a thin band, its lines
@@ -819,7 +1051,9 @@ fn attached(
         .iter()
         .map(|t| t.pieces.iter().map(|p| (p.range, piece_order(p))).collect())
         .collect();
-    let saved = fit_cage(&ruled, &work, &targets, true)?;
+    let to_fit = if to_fit.is_empty() { &targets } else { &to_fit };
+    let at_joints = told == Told::Attach && !plain;
+    let saved = fit_cage(&ruled, &work, to_fit, true, at_joints)?;
     let (fitted, targets) = if run_bands.is_empty() {
         (saved.clone(), targets)
     } else {
@@ -827,11 +1061,14 @@ fn attached(
         let mut on_faces = Vec::with_capacity(targets.len());
         for (i, t) in targets.into_iter().enumerate() {
             let w = work.get(i).ok_or(Error::Argument)?;
-            let breaks = breakpoints(&banded, &work, i)?;
+            let breaks = breakpoints(&w.splits, face_ends(&banded, &work, i)?);
             let pieces = regrouped(&t.pieces, &breaks).map_err(|e| failed(w, e))?;
             on_faces.push(SideTargets { pieces, ..t });
         }
-        (fit_cage(&banded, &work, &on_faces, false)?, on_faces)
+        (
+            fit_cage(&banded, &work, &on_faces, false, at_joints)?,
+            on_faces,
+        )
     };
 
     // 6. the faces
@@ -894,11 +1131,11 @@ fn attached(
     };
     let on_edges = on_edges_of(&work, &along)?;
     let turned_over = if smooth && matches!(told, Told::Fill | Told::Replace) {
-        sheet_turned_over(&fitted, &faces, &nets, &charts)?
+        sheet_turned_over(&fitted, &faces, (&nets, &charts), TURNED_STATIONS)?
     } else {
         None
     };
-    Ok(AttachedSheet {
+    let sheet = AttachedSheet {
         locked: locked.map_err(|e| cage(&e))?,
         cage: saved,
         banded: fitted,
@@ -907,6 +1144,11 @@ fn attached(
         flips,
         on_edges,
         turned_over,
+    };
+    Ok(Built {
+        sheet,
+        nets,
+        charts,
     })
 }
 
@@ -918,10 +1160,11 @@ fn fit_cage(
     work: &[SideWork],
     targets: &[SideTargets],
     saved: bool,
+    at_joints: bool,
 ) -> Result<TSpline> {
     let mut jets = Vec::new();
     for (w, t) in work.iter().zip(targets) {
-        jets.push(jets_of(cage_in, w, &t.pieces).map_err(|e| explained_err(w, e))?);
+        jets.push(jets_of(cage_in, w, &t.pieces, at_joints).map_err(|e| explained_err(w, e))?);
     }
     let g0 = |w: &SideWork| saved && w.band.is_some();
     let fit_order = |w: &SideWork, k: usize| if g0(w) { 0 } else { k };
@@ -1083,8 +1326,8 @@ fn tight_corners(
 fn sheet_turned_over(
     sheet: &TSpline,
     faces: &[SheetFace],
-    nets: &[Net],
-    charts: &[usize],
+    (nets, charts): (&[Net], &[usize]),
+    stations: [usize; 2],
 ) -> Result<Option<[f64; 3]>> {
     let within = |lines: &[f64], [lo, hi]: [f64; 2]| -> Vec<f64> {
         let inside = lines.iter().copied().filter(|&x| lo < x && x < hi);
@@ -1110,7 +1353,7 @@ fn sheet_turned_over(
                     continue;
                 };
                 let rect = [[s0, s1], [t0, t1]];
-                if let Some(p) = turned_over(net, rect, TURNED_STATIONS).map_err(status)? {
+                if let Some(p) = turned_over(net, rect, stations).map_err(status)? {
                     return Ok(Some([p.x, p.y, p.z]));
                 }
             }
@@ -1609,6 +1852,14 @@ struct SideWork {
     order: usize,
     /// The edges, in the side's direction.
     edges: Vec<EdgeWork>,
+    /// The chain's vertices by arc length, before they go on lines or, the smooth ones, where the
+    /// chain's speed is continuous ([`place_vertices`]).
+    placed: Vec<f64>,
+    /// Which of the chain's vertices a layout's stop pins.
+    pinned: Vec<usize>,
+    /// Which of the chain's vertices the chain runs on through smoothly, placed by its speed
+    /// ([`place_vertices`]).
+    smooth: Vec<bool>,
     /// The side's parameter at the chain's vertices, its ends included (edges + 1 values).
     splits: Vec<f64>,
     /// The chain's ends and joints at those parameters.
@@ -2248,13 +2499,17 @@ fn read_side(
     pins.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let splines: Vec<&NurbsCurve> = edges.iter().map(|e| &e.curve).collect();
     let placed = chain::split_points_pinned(&splines, [lo, hi], &pins).map_err(status)?;
-    let (splits, cuts) = cut_at(&run, &placed, &lines);
+    let at: Vec<f64> = lines.iter().map(|l| l.at).collect();
+    let (splits, cuts) = cut_at(&run, &chain::settled(&placed, &at), &lines);
     Ok(SideWork {
         side: run.side,
         atlas,
         run,
         order: top_order(tie, orders),
         edges,
+        smooth: vec![false; placed.len()],
+        pinned: pins.iter().map(|p| p.0).collect(),
+        placed,
         splits,
         vertices,
         breaks: Vec::new(),
@@ -2333,20 +2588,18 @@ fn cycle_runs_with_chain(
 /// Split points per part of a run, keyed by `(chart, side)`, in that chart's own values.
 type PartCuts = Vec<((usize, Side), Vec<f64>)>;
 
-/// The chain's vertices `placed` on a run (its ends first and last) as the pieces cut them
-/// (module notes): each interior vertex on the line of `lines` it is one place with
-/// (`chain::settled`), or mapped once to the chart value of the part that holds it. A line at a
+/// The chain's vertices `placed` on a run (its ends first and last, each other one on the line it is
+/// one place with) as the pieces cut them (module notes): each interior vertex on its line of
+/// `lines`, or mapped once to the chart value of the part that holds it. A line at a
 /// part's end is a join, where the run's strips are cut anyway; any other vertex is a cut at its
 /// chart value, and goes back to the run's parameter from that value, so the side's breaks are the
 /// values its faces are cut at. With the cuts per part, in the chart's own values. On a sheet of
 /// one chart every map is the identity.
 fn cut_at(run: &SheetRun, placed: &[f64], lines: &[RunLine]) -> (Vec<f64>, PartCuts) {
-    let at: Vec<f64> = lines.iter().map(|l| l.at).collect();
-    let settled = chain::settled(placed, &at);
-    let last = settled.len().saturating_sub(1);
-    let mut splits = Vec::with_capacity(settled.len());
+    let last = placed.len().saturating_sub(1);
+    let mut splits = Vec::with_capacity(placed.len());
     let mut cuts: PartCuts = Vec::new();
-    for (k, &u) in settled.iter().enumerate() {
+    for (k, &u) in placed.iter().enumerate() {
         let on = lines.iter().find(|l| l.at == u);
         let part = match on {
             Some(l) => run.parts.get(l.part),
@@ -2461,13 +2714,13 @@ fn check_corners(ties: &[(usize, Tied<'_>)], work: &[SideWork]) -> Result<()> {
     Ok(())
 }
 
-/// The ends of a side's pieces: its split points, its run's join points (a strip lies in one
-/// chart), and, where the run ends at a corner with another attached side, the end of that side's
-/// strip across it (where the corner face ends along this side).
-fn breakpoints(ts: &TSpline, work: &[SideWork], i: usize) -> Result<Vec<f64>> {
+/// Where faces along a side end whatever its chain: its run's join points (a strip lies in one chart),
+/// and, where the run ends at a corner with another attached side, the end of that side's strip across
+/// it (where the corner face ends along this side); increasing.
+fn face_ends(ts: &TSpline, work: &[SideWork], i: usize) -> Result<Vec<f64>> {
     let w = work.get(i).ok_or(Error::Argument)?;
     let [lo, hi] = w.run.range();
-    let mut out = w.splits.clone();
+    let mut out = w.run.joins();
     for end in 0..2 {
         if corner_at(work, i, end).is_none() {
             continue;
@@ -2475,15 +2728,21 @@ fn breakpoints(ts: &TSpline, work: &[SideWork], i: usize) -> Result<Vec<f64>> {
         let (Some(&(c, across)), Some(part)) = (w.run.ends.get(end), end_part(&w.run, end)) else {
             continue;
         };
-        let x = part.in_run(ts.first_span(c, across).map_err(|e| cage(&e))?);
-        if lo < x && x < hi {
-            out.push(x);
-        }
+        out.push(part.in_run(ts.first_span(c, across).map_err(|e| cage(&e))?));
     }
-    out.extend(w.run.joins().into_iter().filter(|&x| lo < x && x < hi));
+    out.retain(|&x| lo < x && x < hi);
     out.sort_by(f64::total_cmp);
     out.dedup();
     Ok(out)
+}
+
+/// The ends of a side's pieces: its split points and where its faces end besides ([`face_ends`]).
+fn breakpoints(splits: &[f64], face_ends: Vec<f64>) -> Vec<f64> {
+    let mut out = splits.to_vec();
+    out.extend(face_ends);
+    out.sort_by(f64::total_cmp);
+    out.dedup();
+    out
 }
 
 // ---- step 3: the neighbours and their fields ----------------------------------------------
@@ -2527,6 +2786,7 @@ fn neighbours(
                 n_u: None,
                 n_uu: None,
                 n_us: None,
+                analytic: false,
             });
         }
         return Ok(());
@@ -2540,7 +2800,6 @@ fn neighbours(
         return Err(Error::Argument);
     }
     let (chart, side, band) = (w.run.chart, w.side, w.band);
-    let lines: Vec<f64> = w.lines.iter().map(|l| l.at).collect();
     for (i, ew) in w.edges.iter_mut().enumerate() {
         cancelled()?;
         // each edge at its own order (module notes, Per-edge orders)
@@ -2581,6 +2840,7 @@ fn neighbours(
                 n_u: None,
                 n_uu: None,
                 n_us: None,
+                analytic: false,
             });
             continue;
         }
@@ -2619,37 +2879,93 @@ fn neighbours(
             return Err(Error::Argument);
         };
         let face = target.faces.get(n.face).ok_or(Error::Argument)?;
-        let (f, range, with_side) = field_of(face, ew, &n, order, ([u0, u1], &lines), cancel)?;
-        ew.field_range = range;
-        ew.field_with_side = with_side;
-        ew.field = Some(f);
+        if let Some((f, range, with_side)) = exact_field(face, ew, &n, order, cancel)? {
+            ew.field_range = range;
+            ew.field_with_side = with_side;
+            ew.field = Some(f);
+        }
         ew.neighbour = Some(n);
     }
     Ok(())
 }
 
+/// The vertices the chain of `w` runs on through smoothly, between edges of one order, placed where its
+/// speed along the side is continuous (`chain::vertex_places`; module notes, Smooth vertices), and with
+/// them the side's cuts. `ends` is where faces along the side end besides ([`face_ends`]). A chain with
+/// no such vertex keeps its places. The exact fields are read, whose curves the strips take; any other
+/// edge's strip takes the edge's own.
+fn place_vertices(w: &mut SideWork, ends: &[f64]) -> Result<()> {
+    let along: Vec<chain::Along<'_>> = w
+        .edges
+        .iter()
+        .map(|ew| {
+            let [a, b] = ew.field_range;
+            chain::Along {
+                curve: ew.field.as_ref().map_or(&ew.curve, |f| &f.e),
+                ends: if ew.field_with_side { [a, b] } else { [b, a] },
+            }
+        })
+        .collect();
+    let mut smooth = vec![false; w.splits.len()];
+    for (k, (a, b)) in along.iter().zip(along.iter().skip(1)).enumerate() {
+        let k = k + 1;
+        let one_order = matches!((w.edges.get(k - 1), w.edges.get(k)), (Some(x), Some(y)) if x.order == y.order);
+        let free = w.bisect.get(k).is_some_and(Option::is_none) && !w.pinned.contains(&k);
+        if let Some(slot) = smooth.get_mut(k).filter(|_| one_order && free) {
+            *slot = chain::runs_on(a, b).map_err(status)?;
+        }
+    }
+    if smooth.contains(&true) {
+        let at: Vec<f64> = w.lines.iter().map(|l| l.at).collect();
+        let places =
+            chain::vertex_places(&w.placed, &along, &smooth, (&at, ends)).map_err(status)?;
+        (w.splits, w.cuts) = cut_at(&w.run, &places, &w.lines);
+        w.smooth = smooth;
+    }
+    Ok(())
+}
+
+/// The fields of the edges of `w` whose neighbour allows no exact one ([`exact_field`]), sampled from
+/// the face's exact partials, once the edges meet the side where they will.
+fn sampled_fields(tie: &Tied<'_>, w: &mut SideWork, plain: bool) -> Result<()> {
+    let Tied::Edges(tie) = tie else {
+        return Ok(());
+    };
+    let lines: Vec<f64> = w.lines.iter().map(|l| l.at).collect();
+    for (ew, ends) in w.edges.iter_mut().zip(w.splits.windows(2)) {
+        let (None, Some(n), &[u0, u1]) = (&ew.field, &ew.neighbour, ends) else {
+            continue;
+        };
+        cancelled()?;
+        let face = tie.target.faces.get(n.face).ok_or(Error::Argument)?;
+        let marks = sample_marks(ew, [u0, u1], &lines, plain)?;
+        ew.field = Some(sampled_field(face, ew, n, ew.order, &marks)?);
+    }
+    Ok(())
+}
+
 /// Each edge's joints as they meet the side ([`EdgeWork::joints`]), its field read, at any order.
-fn place_joints(w: &mut SideWork) {
+fn place_joints(w: &mut SideWork, plain: bool) -> Result<()> {
     let lines: Vec<f64> = w.lines.iter().map(|l| l.at).collect();
     for (ew, ends) in w.edges.iter_mut().zip(w.splits.windows(2)) {
         if let (Some(f), &[u0, u1]) = (&ew.field, ends) {
-            ew.joints = joints_on_side(ew, f, [u0, u1], &lines);
+            ew.joints = joints_on_side(ew, f, [u0, u1], &lines, plain)?;
         }
     }
+    Ok(())
 }
 
 /// Where the joints of the field `f` between the ends of `ew` meet the side, `ew`'s vertices at
-/// `ends` ([`EdgeWork::joints`]): each where the affine map of the field's range onto the edge's
-/// side range puts it, and from there on the line of the grid it is one place with. A smooth knot
-/// of the field's curve lying beside a line would leave the faces a span as thin as a joint does, so it goes
-/// on the line too, and is then a joint, since the edge's speed changes there; one that stays
-/// where it is, or is on the line already to the maps' rounding, is none.
+/// `ends` ([`EdgeWork::joints`]): where the kernel places them (`chain::joint_places`), so that the
+/// edge's speed along the side is continuous there. With them the knots of its curve where only the
+/// speed jumps, which are joints at no order of the field.
 fn joints_on_side(
     ew: &EdgeWork,
     f: &CrossField,
-    [u0, u1]: [f64; 2],
+    ends: [f64; 2],
     lines: &[f64],
-) -> Vec<[f64; 2]> {
+    plain: bool,
+) -> Result<Vec<[f64; 2]>> {
     let [f0, f1] = ew.field_range;
     let jumps = joints(f, ew.order);
     let mut at: Vec<f64> = curve_knots(&f.e)
@@ -2659,20 +2975,36 @@ fn joints_on_side(
         .collect();
     at.sort_by(f64::total_cmp);
     at.dedup();
-    let (from, to) = if ew.field_with_side {
-        (f0, f1)
+    let along = if ew.field_with_side {
+        [f0, f1]
     } else {
         at.reverse();
-        (f1, f0)
+        [f1, f0]
     };
-    let mut places = vec![u0];
-    places.extend(at.iter().map(|&s| params::relabel(s, [from, to], [u0, u1])));
-    places.push(u1);
+    let places = if plain {
+        by_length(&at, along, ends, lines)
+    } else {
+        chain::joint_places(&f.e, &at, along, ends, lines).map_err(status)?
+    };
+    Ok(at
+        .into_iter()
+        .zip(places)
+        .filter(|&(s, (_, turns))| turns || jumps.contains(&s))
+        .map(|(s, (u, _))| [s, u])
+        .collect())
+}
+
+/// Where the joints `at` of an edge meet a plain sheet's side, as the kernel's `chain::joint_places` gives it: by
+/// the affine map of the field's range `along` onto the edge's side range `ends`, and from there on the line of
+/// the grid each is one place with. A place moved onto its line is a joint, since the edge's speed changes there.
+fn by_length(at: &[f64], along: [f64; 2], ends: [f64; 2], lines: &[f64]) -> Vec<(f64, bool)> {
+    let mut places = vec![ends[0]];
+    places.extend(at.iter().map(|&s| params::relabel(s, along, ends)));
+    places.push(ends[1]);
     let settled = chain::settled(&places, lines);
-    at.into_iter()
-        .zip(places.into_iter().zip(settled).skip(1))
-        .filter(|&(s, (from, to))| jumps.contains(&s) || !params::rounding(from, to, [u0, u1]))
-        .map(|(s, (_, u))| [s, u])
+    let inner = places.into_iter().zip(settled).skip(1).take(at.len());
+    inner
+        .map(|(from, to)| (to, !params::rounding(from, to, ends)))
         .collect()
 }
 
@@ -2906,6 +3238,20 @@ fn analytic_case(
     })
 }
 
+/// Whether the face lies on one analytic surface, whose bend jumps nowhere (`CrossField::analytic`). A
+/// general revolution does not count: its profile may be a spline whose bend jumps at a knot.
+fn one_analytic_surface(face: &Face) -> bool {
+    matches!(
+        face.surface,
+        Surface::Plane { .. }
+            | Surface::PlaneThrough { .. }
+            | Surface::Cylinder { .. }
+            | Surface::Cone { .. }
+            | Surface::Sphere { .. }
+            | Surface::Torus { .. }
+    )
+}
+
 /// The field of an analytic case along `e` with `+u` running `sense`.
 fn analytic_field(a: Analytic, e: &NurbsCurve, sense: Sense, order: usize) -> Result<CrossField> {
     match a {
@@ -2917,20 +3263,19 @@ fn analytic_field(a: Analytic, e: &NurbsCurve, sense: Sense, order: usize) -> Re
     .map_err(status)
 }
 
-/// The edge's field on its neighbour, with its parameter range over the edge and whether that
-/// parameter runs with the side. The case is decided from the record before anything is built;
+/// The edge's field on its neighbour where the neighbour allows an exact one (else `None`, and it is
+/// sampled, [`sampled_fields`], along the edge's own curve), with its parameter range over the edge and
+/// whether that parameter runs with the side. The case is decided from the record before anything is built;
 /// `+u` points into the face, from the loop's orientation: for an iso line in the face's
 /// parameters (the face lies left of its loop), else by the direction into the face across the
-/// edge, which the natural field's `N_u` at the edge's middle either follows or opposes. `ends` and
-/// `lines` are where the edge's vertices and the grid's lines meet the side ([`sample_marks`]).
-fn field_of(
+/// edge, which the natural field's `N_u` at the edge's middle either follows or opposes.
+fn exact_field(
     face: &Face,
     ew: &EdgeWork,
     n: &Neighbour,
     order: usize,
-    (ends, lines): ([f64; 2], &[f64]),
     cancel: Option<&CancelToken>,
-) -> Result<(CrossField, [f64; 2], bool)> {
+) -> Result<Option<(CrossField, [f64; 2], bool)>> {
     // an iso line of the face's NURBS form
     if let Some(iso) = iso_line(face, &n.record, &n.pcurve, ew.interval)? {
         // the other parameter increases along the loop where it increases along the edge and
@@ -2953,7 +3298,7 @@ fn field_of(
         )
         .map_err(status)?;
         let range = range_of_curve(&f.e);
-        return Ok((f, range, ew.with_side == iso.increasing));
+        return Ok(Some((f, range, ew.with_side == iso.increasing)));
     }
     // the analytic cases
     if let Some(a) = analytic_case(face, &ew.curve, cancel)? {
@@ -2970,18 +3315,13 @@ fn field_of(
         } else {
             Sense::Reversed
         };
-        return Ok((
-            analytic_field(a, &ew.curve, sense, order)?,
-            range_of_curve(&ew.curve),
-            ew.with_side,
-        ));
+        let made = CrossField {
+            analytic: one_analytic_surface(face),
+            ..analytic_field(a, &ew.curve, sense, order)?
+        };
+        return Ok(Some((made, range_of_curve(&ew.curve), ew.with_side)));
     }
-    // F: sampled from the face's exact partials
-    Ok((
-        sampled_field(face, ew, n, order, &sample_marks(ew, ends, lines))?,
-        range_of_curve(&ew.curve),
-        ew.with_side,
-    ))
+    Ok(None)
 }
 
 /// A curve's parameter range.
@@ -3051,8 +3391,9 @@ fn sampled_field(
             .iter()
             .map(|&s| station_at(s))
             .collect::<Result<Vec<_>>>()?;
-        let made =
+        let mut made =
             field::sampled(&ew.curve, &stations, &knots, SAMPLED_DEGREE, order).map_err(status)?;
+        made.analytic = one_analytic_surface(face);
         if halving == SAMPLED_HALVINGS || within_floor(&made, &sites, &station_at)? {
             return Ok(made);
         }
@@ -3066,7 +3407,7 @@ fn sampled_field(
 /// The places on an edge's curve, its ends first and last, that a knot of a field sampled along it
 /// is one with where it lies beside one (module notes, Places that are one): the curve's own knots,
 /// and where the lines `lines` of the side's grid cross the edge, whose vertices are at `ends`.
-fn sample_marks(ew: &EdgeWork, ends: [f64; 2], lines: &[f64]) -> Vec<f64> {
+fn sample_marks(ew: &EdgeWork, ends: [f64; 2], lines: &[f64], plain: bool) -> Result<Vec<f64>> {
     let [a, b] = range_of_curve(&ew.curve);
     let bare = CrossField {
         kind: FieldKind::None,
@@ -3074,9 +3415,10 @@ fn sample_marks(ew: &EdgeWork, ends: [f64; 2], lines: &[f64]) -> Vec<f64> {
         n_u: None,
         n_uu: None,
         n_us: None,
+        analytic: false,
     };
     // the edge as it will meet the side
-    let joints = joints_on_side(ew, &bare, ends, lines);
+    let joints = joints_on_side(ew, &bare, ends, lines, plain)?;
     let mut own = vec![a];
     own.extend(curve_knots(&ew.curve));
     own.push(b);
@@ -3092,7 +3434,7 @@ fn sample_marks(ew: &EdgeWork, ends: [f64; 2], lines: &[f64]) -> Vec<f64> {
     marks.extend(own);
     marks.sort_by(f64::total_cmp);
     marks.dedup();
-    marks
+    Ok(marks)
 }
 
 /// The clamped knots `knots` of degree `degree` with the inner ones on the marks they lie beside
@@ -3167,13 +3509,30 @@ fn param_through(joints: &[[f64; 2]], ew: &EdgeWork, [u0, u1]: [f64; 2], u: f64)
     to
 }
 
+/// The first knot span across the sheet at each part of a run, from the side inwards.
+fn first_spans(ts: &TSpline, run: &SheetRun) -> Result<Vec<[f64; 2]>> {
+    let mut spans = Vec::new();
+    for p in &run.parts {
+        let [[s0, s1], [t0, t1]] = ts.chart_domain(p.chart).ok_or(Error::Argument)?;
+        let from = match p.side {
+            Side::T0 => t0,
+            Side::T1 => t1,
+            Side::S0 => s0,
+            Side::S1 => s1,
+        };
+        let to = ts.first_span(p.chart, p.side).map_err(|e| cage(&e))?;
+        spans.push([from, to]);
+    }
+    Ok(spans)
+}
+
 /// Step 4 for one side: its plan over its pieces (`side_plan`), its corners named where the
 /// adjacent side is attached too.
 fn plan_of(
     ts: &TSpline,
     work: &[SideWork],
     i: usize,
-    told: Told,
+    (told, way): (Told, Way),
     cancel: Option<&CancelToken>,
 ) -> Result<(SidePlan, [usize; 2])> {
     let w = work.get(i).ok_or(Error::Argument)?;
@@ -3262,10 +3621,11 @@ fn plan_of(
         (false, true) => side_plan_orders(&input, &orders, cancel),
     };
     let mut plan = planned.map_err(|e| side_error(w, e))?;
+    plan.set_depth(&first_spans(ts, &w.run)?);
     if w.order == 0 {
         return Ok((plan, [0, 0]));
     }
-    // the order whose free row is read at a place of the side: that of the piece there
+    // the order whose free row lies at a place of the side: that of the piece there
     let order_at = |u: f64| {
         let at = orders
             .iter()
@@ -3290,14 +3650,27 @@ fn plan_of(
     // the free row all along the side, at the lines of the grid the side is planned on (module
     // notes, Thin bands); the cage's own refusal is kept past the kernel's call
     let mut refusal: Option<Error> = None;
-    let mut row = |u: f64| {
-        ts.free_direction_on(w.run.chart, w.side, order_at(u), u)
+    let mut row = |u: f64, order: usize| {
+        let order = if way == Way::Plain {
+            order_at(u)
+        } else {
+            free_order(w.band, order.max(1))
+        };
+        ts.free_direction_on(w.run.chart, w.side, order, u)
             .map(Vec3::from)
             .map_err(|e| {
                 refusal = Some(cage(&e));
                 SolidError::invalid_input(OP, "no free row at a place of the side")
             })
     };
+    if told != Told::Attach {
+        plan.keep_lengths();
+    }
+    match way {
+        Way::Plain => plan.stay_plain(),
+        Way::Square => plan.stand_square(),
+        Way::Leaning => {}
+    }
     let followed = plan.follow(&lines, &mut row);
     if let Some(e) = refusal {
         return Err(e);
@@ -3352,15 +3725,27 @@ fn solve_corners(
     Ok(out)
 }
 
-/// Step 5 for one side: the targets' jets at the run's stations, across in the cross parameter of
-/// the side of its name.
-fn jets_of(ts: &TSpline, w: &SideWork, targets: &[PieceTargets]) -> Result<Vec<[[f64; 3]; 3]>> {
+/// Step 5 for one side: the targets' jets at the run's stations, each read at the place of its edge
+/// the kernel gives it (`spacing::cage_places`), across in the cross parameter of the side of its
+/// name.
+fn jets_of(
+    ts: &TSpline,
+    w: &SideWork,
+    targets: &[PieceTargets],
+    at_joints: bool,
+) -> Result<Vec<[[f64; 3]; 3]>> {
     let mut out = Vec::new();
     let stations = ts
         .side_stations_on(w.run.chart, w.side)
         .map_err(|e| cage(&e))?;
     let [lo, hi] = w.run.range();
-    for u in stations {
+    // a fill's and a replacement's cage is laid out by arc length (module notes, Smooth vertices)
+    let places = if at_joints {
+        places_of(ts, w, targets, stations)?
+    } else {
+        stations
+    };
+    for u in places {
         // the first piece holding the station, or a later one of a higher order (at an order
         // change the higher piece's jet, as the cage's fit reads the station; module notes); a
         // closed run's anchor is held by its first piece and, one period on, by its last
@@ -3378,9 +3763,45 @@ fn jets_of(ts: &TSpline, w: &SideWork, targets: &[PieceTargets]) -> Result<Vec<[
             }
         }
         let (piece, at) = best.ok_or(Error::Degenerate)?;
+        // a piece's range and its rows' may differ by rounding
+        let [a, b] = piece.rows.first().map_or(piece.range, range_of_curve);
+        let at = if at_joints { at.max(a).min(b) } else { at };
         out.push(jet_across(&piece.rows, at, w.side.is_high()).map_err(status)?);
     }
     Ok(out)
+}
+
+/// The places of the side's edges the cage `ts` takes for `stations`: edge by edge, the edges that run
+/// on into one another through a smooth vertex as one, which they are to the sheet.
+fn places_of(
+    ts: &TSpline,
+    w: &SideWork,
+    targets: &[PieceTargets],
+    mut stations: Vec<f64>,
+) -> Result<Vec<f64>> {
+    let lines = ts.run_lines(&w.run);
+    let [s_degree, t_degree] = ts.degree();
+    let degree = if matches!(w.side, Side::S0 | Side::S1) {
+        t_degree
+    } else {
+        s_degree
+    };
+    let ends: Vec<f64> = w
+        .splits
+        .iter()
+        .zip(&w.smooth)
+        .filter_map(|(&u, &smooth)| (!smooth).then_some(u))
+        .collect();
+    for ends in ends.windows(2) {
+        let &[u0, u1] = ends else { continue };
+        let pieces: Vec<&NurbsCurve> = targets
+            .iter()
+            .filter(|t| u0 <= t.range[0] && t.range[1] <= u1)
+            .filter_map(|t| t.rows.first())
+            .collect();
+        stations = cage_places(&pieces, &lines, degree, &stations).map_err(status)?;
+    }
+    Ok(stations)
 }
 
 // ---- step 6: the faces ----------------------------------------------------------------------
@@ -4393,9 +4814,7 @@ mod params {
         }
     }
 
-    /// Whether `x` and `y`, places on the side range `[u0, u1]`, differ by no more than the affine
-    /// maps between a curve and the side round ([`KNOT_REACH`], within which the strip's kernel
-    /// takes a knot of the curve for the face's own).
+    /// Whether `x` and `y` of a side's interval `[u0, u1]` differ by no more than its maps' rounding.
     pub(super) fn rounding(x: f64, y: f64, [u0, u1]: [f64; 2]) -> bool {
         (x - y).abs() <= super::KNOT_REACH * (u0.abs() + u1.abs())
     }

@@ -726,6 +726,42 @@ impl SurfaceSheet {
         Some(SheetPart::Rim { panel: key, edge })
     }
 
+    /// The rim of the panel with key `panel` on edge `edge` of the body it was converted from
+    /// (between `faces`), by where it lies to the bend that makes the panel, as [`rim_edges`] tells
+    /// a bent panel's rims apart: what builds up to 0.51.2 named it by. None on a panel no bend
+    /// makes, and where the edge gives several rims that lie otherwise.
+    pub(crate) fn converted_rim_by_bend(&self, panel: &str, edge: usize, faces: [usize; 2]) -> Option<RimEdge> {
+        let i = self.sheet.panels.iter().position(|p| p.name == panel)?;
+        let (an, (lo, hi)) = bend_making(&self.sheet, i).or_else(|| contour_bend(&self.sheet, &self.recipes, i))?;
+        let origins = self.panel_origins(i);
+        let segs = &self.sheet.panels.get(i)?.region.outer.segs;
+        let lines: Vec<(usize, (Vec2, Vec2))> = segs
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| match *s {
+                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((k, (a, b))),
+                _ => None,
+            })
+            .collect();
+        let outline: Vec<(Vec2, Vec2)> = lines.iter().map(|(_, line)| *line).collect();
+        let mut found = None;
+        for (k, (a, b)) in lines {
+            let Some([source]) = origins.outer.get(k).and_then(|s| s.as_deref()) else { continue };
+            if source.edge != edge || source.faces != faces {
+                continue;
+            }
+            let by_bend = |lo: f64| edge_of_bend(&self.sheet, &outline, an, (lo, hi), a, b);
+            let Some(rim) = by_bend(lo) else { continue };
+            // An edge past both ends of the bend is a rim at each: past its far end also where the
+            // bend is taken to start before every edge.
+            let both = rim == RimEdge::Past { at_origin: true } && by_bend(f64::NEG_INFINITY).is_some();
+            if both || found.replace(rim.clone()).is_some_and(|other| other != rim) {
+                return None;
+            }
+        }
+        found
+    }
+
     /// Keeps what names the walls of a hole the cut `feature` makes in the panel with key `panel`
     /// (see [`HoleRecord`]): `hole` is its loop in the panel's chart, cut along the profiles `drawn`
     /// of the cut's sketch `ss` (in the sketch's coordinates, which `chart` maps into the panel's
@@ -740,14 +776,30 @@ impl SurfaceSheet {
         drawn: &[Region2],
         chart: &dyn Fn(Vec2) -> Vec2,
     ) {
+        let sides = drawn.iter().flat_map(|r| r.loops()).flat_map(|l| &l.segs).map(|s| (*s, *s));
+        self.name_hole_sides(panel, hole, feature, ss, sides, chart);
+    }
+
+    /// [`Self::name_hole`] for a profile whose sides may lie off their curves: each of `sides` is a
+    /// side where the cut has it, which says where the wall is, and as it was drawn, which says
+    /// what curve names it (a Profile Offset moves the first off the second).
+    pub(crate) fn name_hole_sides(
+        &mut self,
+        panel: &str,
+        hole: &Loop2,
+        feature: u64,
+        ss: &crate::SolvedSketch,
+        sides: impl Iterator<Item = (Seg2, Seg2)>,
+        chart: &dyn Fn(Vec2) -> Vec2,
+    ) {
         let small = (self.thickness * 1e-3).max(1e-6);
         let curves = crate::config::ExactSketchCurves::new(ss);
         // A sketch above the naming limit has no candidates. Keep the unnamed walls without
         // mapping and comparing the entire sketch again for each hole.
-        let mapped: Vec<(&Seg2, Seg2)> = if curves.has_analytic_candidates() {
+        let mapped: Vec<(Seg2, Seg2)> = if curves.has_analytic_candidates() {
             // Preserve the drawn segment's direction in a mirrored chart for ordering the walls.
             let in_chart = crate::sheet_surface_convert::rigid_seg(chart);
-            drawn.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|d| (d, in_chart(d))).collect()
+            sides.map(|(side, drawn)| (drawn, in_chart(&side))).collect()
         } else {
             Vec::new()
         };
