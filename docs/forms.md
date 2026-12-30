@@ -618,13 +618,18 @@ range between two rows makes a sharp break, like a wing's dihedral. A bend goes
 up to 360 degrees either way.
 
 **Rows of faces.** Twist and Bend follow better the more rows of faces take
-part in the change. A box keeps 98 % of its volume with 15 degrees per row, 92
-% with 30 and about half with 90. Above 15 degrees in one edge along the axis
-the panel says so and names the rows the change needs, all moving and of even
-length, and from 90 on Deform is refused. Insert Edge adds rows. A sharp break
-inside one row is one edge too, and an edge to a point that stays (frozen or
-not selected) takes the whole difference. Where a mirrored Form has no row at
-its mirror plane, Bend turns the edge across it from both ends.
+part in the change. A box keeps 98 % of its volume with 15 degrees per row,
+92 % with 30 and about half with 90. Above 15 degrees in one edge along the
+axis the panel says so and names the rows it needs between From and To, all
+moving and of even length, and from 90 on Deform is refused. Insert Edge adds
+rows; a Form keeps a little less with them than with rows it has had from the
+start. Each Deform is judged by itself: several small ones add up, and the Form
+gets as thin as with one large one, so add the rows first and make a large turn
+in one step. A sharp break inside one row is one edge too, and an edge to a
+point that stays (frozen or not selected) takes the whole difference. Where a
+mirrored Form has no row at its mirror plane, Bend turns the edge across it
+from both ends, and Twist turns both ends alike, so the middle does not stay:
+add a row there first.
 
 **Taper** scales the points toward the axis by **Scale factor**, reached at To:
 0.5 halves the distance from it, more than 1 widens. It changes both directions

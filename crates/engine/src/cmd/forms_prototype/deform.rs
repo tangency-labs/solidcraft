@@ -95,10 +95,11 @@ fn turn_per_edge(form: &Form, stretch: AxisStretch, ids: &BTreeSet<usize>, (degr
     let edges = stretch.turning_edges(&form.cage.points, edges, ids, side, symmetry);
     let part = largest_turn(&edges);
     let turn = degrees.abs() * part;
-    let rows = (degrees.abs() * part.max(1.0) / EVEN - EPS).ceil() as usize;
+    // Never one: an edge across a mirror plane, which turns from both ends, needs more also below 15.
+    let rows = ((degrees.abs() / EVEN - EPS).ceil() as usize).max(2);
     let folded = |degrees: f64| side.and_then(|side| stretch.folded(&edges, side, degrees.to_radians()));
-    // Down to the next 0.1 degrees below the first angle that does not fit.
-    let fitting = |limit: f64| match ((limit * 10.0).ceil() - 1.0) / 10.0 * degrees.signum() {
+    // Down to the next 0.1 degrees below the first angle that does not fit, which may come out a hair high.
+    let fitting = |limit: f64| match ((limit * 10.0 - EPS).ceil() - 1.0) / 10.0 * degrees.signum() {
         0.0 => String::new(),
         fits => format!(" An angle of {fits} degrees fits."),
     };
@@ -106,7 +107,7 @@ fn turn_per_edge(form: &Form, stretch: AxisStretch, ids: &BTreeSet<usize>, (degr
         let limit = COLLAPSED / part;
         let limit = folded(limit.copysign(degrees)).map_or(limit, |[radius, farthest]| limit * radius / farthest);
         return Err(refused(format!(
-            "one edge would turn by {} degrees, and from {COLLAPSED} on the Form collapses there: spread the change over at least {rows} rows of faces of even length that all move (Insert Edge adds rows).{}",
+            "one edge would turn by {} degrees, and from {COLLAPSED} on the Form collapses there: spread the change over at least {rows} rows of faces between From and To, all moving and of even length (Insert Edge adds rows).{}",
             (turn * 10.0).round() / 10.0,
             fitting(limit)
         )));

@@ -658,7 +658,8 @@ fn an_edge_that_turns_too_far_is_told_and_then_refused() {
         ("bend", 3, false, sharp, 89.0, 89.0, Some(6)),
         ("twist", 3, false, sharp, 89.0, 89.0, Some(6)),
         ("twist", 1, true, half, 30.0, 0.0, None),
-        ("bend", 1, true, half, 40.0, 80.0, Some(6)),
+        ("bend", 1, true, half, 10.0, 20.0, Some(2)),
+        ("bend", 1, true, half, 40.0, 80.0, Some(3)),
         ("bend", 2, true, half, 40.0, 40.0, Some(3)),
     ] {
         let given = given(kind, range, angle);
@@ -670,14 +671,16 @@ fn an_edge_that_turns_too_far_is_told_and_then_refused() {
         ("twist", 2, false, all, 180.0, 90, 12, 179.9),
         ("twist", 2, false, all, -360.0, 180, 24, -179.9),
         ("twist", 3, false, sharp, 120.0, 120, 8, 89.9),
+        // Two thirds of the range lie in one edge, and 90 / (2 / 3) comes out a hair above 135.
+        ("twist", 3, false, half, 180.0, 120, 12, 134.9),
         ("bend", 1, false, all, 270.0, 270, 18, 89.9),
         ("bend", 3, false, sharp, 90.0, 90, 6, 89.9),
-        ("bend", 1, true, half, -90.0, 180, 12, -44.9),
+        ("bend", 1, true, half, -90.0, 180, 6, -44.9),
     ] {
         let mut given = given(kind, range, angle);
         let mut s = boxed(rows, mirrored);
         let why = format!(
-            "one edge would turn by {turn} degrees, and from 90 on the Form collapses there: spread the change over at least {needed} rows of faces of even length that all move (Insert Edge adds rows). An angle of {fits} degrees fits."
+            "one edge would turn by {turn} degrees, and from 90 on the Form collapses there: spread the change over at least {needed} rows of faces between From and To, all moving and of even length (Insert Edge adds rows). An angle of {fits} degrees fits."
         );
         assert_eq!(refusal(&mut s, given.clone()), why);
         given["angle"] = json!(fits);
