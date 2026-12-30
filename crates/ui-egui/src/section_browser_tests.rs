@@ -3056,3 +3056,111 @@ fn section_follow_and_pivot_offer_their_picks_while_they_wait() {
         assert_eq!(offered(&h), (vec![], false), "target {target}: nothing waits any more");
     }
 }
+
+/// Two housings with a cut that stays, and a second cut at X = 20 in the open window with Step Through set to go
+/// on to X = 35 in steps of 5 mm (#36650).
+fn walk_through_two_housings() -> Harness {
+    let mut h = harness();
+    // The button starts another plane; with this on it turns the section off.
+    h.app.preferences.viewport_section_status = false;
+    h.call("ui.resize", json!({"width":1440,"height":1080}));
+    for y in [0, 54] {
+        h.app.run("solid.box", json!({"length":60,"width":36,"height":30,"corner":[0,y,0]})).unwrap();
+    }
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "-20 mm");
+    h.frames(4);
+    click(&mut h, "dialog:section:section.walk");
+    h.frames(3);
+    for (field, text) in [("ui.start", "-20 mm"), ("ui.end", "-35 mm"), ("dialog.step", "5 mm")] {
+        h.step(&json!({"click":{"handle":format!("dialog:{field}")}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":text})).unwrap();
+        h.frames(2);
+    }
+    h
+}
+
+/// Where the cuts of the open window are along their planes' axes: the one that stays, and the one that moves.
+fn cuts_shown(h: &Harness) -> Vec<f64> {
+    let planes = crate::viewport::section_preview(&h.app, h.app.dialog.as_ref().expect("the window is open"));
+    planes.iter().map(|c| (c.normal.dot(c.origin).abs() * 1e6).round() / 1e6).collect()
+}
+
+/// #36650: Step on, Step back and the ends move the cut by its Distance. Nothing else changes: no undo step, no
+/// change to the design, the other cut stays. Cancel leaves the section that was there, Save keeps the position
+/// in one step.
+#[test]
+fn a_cut_is_stepped_through_the_model_and_only_save_keeps_it() {
+    let mut h = walk_through_two_housings();
+    let (doc, undo, before) = (h.app.session.doc.clone(), h.app.session.undo.len(), h.app.session.section_state());
+    let cam = h.app.settled_cam();
+    assert_eq!(cuts_shown(&h), [10.0, 20.0]);
+    for (button, x) in [("Step on", 25.0), ("Step on", 30.0), ("Step back", 25.0), ("To the end", 35.0), ("Step on", 35.0), ("To the start", 20.0)] {
+        click(&mut h, &format!("dialog:button:{button}"));
+        h.frames(3);
+        assert_eq!(cuts_shown(&h), [10.0, x], "{button}");
+    }
+    click(&mut h, "dialog:button:Step on");
+    h.frames(3);
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) && h.app.session.undo.len() == undo, "only the preview");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "Esc closes the window");
+    assert_eq!(h.app.session.section_state(), before);
+    assert_eq!((h.app.settled_cam().yaw, h.app.settled_cam().distance), (cam.yaw, cam.distance));
+
+    let mut h = walk_through_two_housings();
+    let undo = h.app.session.undo.len();
+    click(&mut h, "dialog:button:To the end");
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one step");
+    let cuts: Vec<f64> = h.app.session.section.iter().map(|c| c.normal.dot(c.origin).abs()).collect();
+    assert!(cuts.len() == 2 && (cuts[0] - 10.0).abs() < 1e-9 && (cuts[1] - 35.0).abs() < 1e-9, "{cuts:?}");
+}
+
+/// #36650: playing shows each position once, in order, and stops at the end. A cut the user moves stops it too, and
+/// a new window doesn't go on by itself.
+#[test]
+fn a_cut_plays_through_the_model_once_and_stops() {
+    let mut h = walk_through_two_housings();
+    let undo = h.app.session.undo.len();
+    let playing = |h: &mut Harness| h.at(&json!({"handle":"dialog:button:Stop"})).is_ok();
+    click(&mut h, "dialog:button:Play");
+    let mut seen = vec![];
+    for _ in 0..300 {
+        h.frames(1);
+        let x = cuts_shown(&h)[1];
+        if seen.last() != Some(&x) {
+            seen.push(x);
+        }
+    }
+    assert_eq!(seen, [20.0, 25.0, 30.0, 35.0]);
+    assert!(!playing(&mut h), "it stops at the end");
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    click(&mut h, "dialog:button:Play");
+    h.frames(3);
+    assert!(playing(&mut h) && cuts_shown(&h) == [10.0, 20.0], "from the start again");
+    set_offset(&mut h, "-22 mm");
+    h.frames(120);
+    assert!(!playing(&mut h));
+    assert_eq!(cuts_shown(&h), [10.0, 22.0], "the cut stays where the user put it");
+    click(&mut h, "dialog:button:Step on");
+    h.frames(3);
+    assert_eq!(cuts_shown(&h), [10.0, 25.0], "on to the next position from there");
+
+    h.app.preferences.remember_dialog_values = true;
+    click(&mut h, "dialog:button:Play");
+    h.frames(3);
+    ok(&mut h);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    let first = cuts_shown(&h);
+    h.frames(120);
+    assert_eq!(cuts_shown(&h), first);
+}

@@ -63,7 +63,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
             let toggle = if playing { (Stop, "Stop") } else { (Play, "Play") };
             ui.horizontal_wrapped(|ui| {
                 for (what, label) in [(Start, "To the start"), (Back, "Step back"), toggle, (Forward, "Step on"), (End, "To the end")] {
-                    if super::motion_controls::transport(ui, what, label).clicked() {
+                    let button = super::motion_controls::transport(ui, what, label);
+                    crate::scenario::publish_target(&format!("dialog:button:{label}"), button.rect);
+                    if button.clicked() {
                         *action = Some(what);
                     }
                 }

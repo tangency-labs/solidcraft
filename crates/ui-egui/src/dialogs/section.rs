@@ -2,6 +2,7 @@
 //! The picker, hover ghost and command all ask the same resolver. No construction features
 //! or names are made by an inspection.
 pub(super) mod follow;
+mod walk;
 
 use super::tool_body::{ToolBody, render};
 use super::{Dialog, Hit, Kind, Sel, Session, SolveApp, Vec3, section_cut, section_shown, sels};
@@ -32,6 +33,7 @@ pub struct Placement {
     pub(super) faced: Option<Plane>,
     /// Point labels live only as long as their picks in this inspection.
     point_types: Vec<(Sel, &'static str)>,
+    walk: walk::Walk,
 }
 
 impl Placement {
@@ -46,8 +48,21 @@ impl Placement {
         Ok(Some(Vec2::new(read(x)?, read(y)?)))
     }
 
+    /// What the last cut had and a new one starts without.
+    pub(super) fn for_new_cut(&mut self) {
+        self.faced = None;
+        self.walk = self.walk.step_only();
+    }
+
     pub(super) fn for_edit(&self) -> Box<Self> {
-        Box::new(Self { follow: self.follow.clone(), normal: self.normal, last: self.last, point_types: self.point_types.clone(), ..Self::default() })
+        Box::new(Self {
+            follow: self.follow.clone(),
+            normal: self.normal,
+            last: self.last,
+            point_types: self.point_types.clone(),
+            walk: self.walk.at_rest(),
+            ..Self::default()
+        })
     }
 }
 
@@ -531,6 +546,8 @@ pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     }
     enter
 }
+
+pub(super) use walk::rows as walk_rows;
 
 fn refresh_pivot(s: &Session, d: &mut Dialog) {
     if let Kind::Section { placement, .. } = &d.kind

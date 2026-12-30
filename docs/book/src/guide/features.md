@@ -844,6 +844,12 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Step Through** takes the cut through the model one position at a time. Enter the **Distance** to
+  start at, the one to end at and the **Step** between positions. The buttons go to the start, one
+  position back or on, and to the end, or play all positions once. The last position is always the
+  end, also when the step doesn't divide the way. Only the preview moves: Save keeps the position on
+  show as one undo step, and Cancel leaves the section as it was. Typing a **Distance** or dragging
+  the arrow stops playing.
 - **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
   hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
   still changes the side, and turning the view afterwards doesn't. The choice is remembered.

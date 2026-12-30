@@ -1,0 +1,42 @@
+{
+  "en": {
+    "section.walk": "Step Through",
+    "section.walk_at": "Position {n} of {count}",
+    "section.walk_needs": "Enter the distance to start at, the one to end at and the step between positions."
+  },
+  "de": {
+    "section.walk": "Schrittweise schneiden",
+    "section.walk_at": "Position {n} von {count}",
+    "section.walk_needs": "Abstand am Anfang, Abstand am Ende und Schrittweite eingeben."
+  },
+  "ko": {
+    "section.walk": "단계별 단면",
+    "section.walk_at": "위치 {n}/{count}",
+    "section.walk_needs": "시작 거리, 끝 거리, 위치 사이의 간격을 입력하세요."
+  },
+  "ar": {
+    "section.walk": "المرور خطوة بخطوة",
+    "section.walk_at": "الموضع {n} من {count}",
+    "section.walk_needs": "أدخل مسافة البداية ومسافة النهاية والخطوة بين المواضع."
+  },
+  "he": {
+    "section.walk": "מעבר בצעדים",
+    "section.walk_at": "מיקום {n} מתוך {count}",
+    "section.walk_needs": "הזינו את מרחק ההתחלה, את מרחק הסיום ואת הצעד בין המיקומים."
+  },
+  "ja": {
+    "section.walk": "段階的に移動",
+    "section.walk_at": "位置 {n} / {count}",
+    "section.walk_needs": "開始距離、終了距離、位置の間隔を入力してください。"
+  },
+  "vi": {
+    "section.walk": "Di chuyển từng bước",
+    "section.walk_at": "Vị trí {n} trên {count}",
+    "section.walk_needs": "Nhập khoảng cách bắt đầu, khoảng cách kết thúc và bước giữa các vị trí."
+  },
+  "zh": {
+    "section.walk": "逐步移动",
+    "section.walk_at": "位置 {n}/{count}",
+    "section.walk_needs": "请输入起始距离、结束距离和位置之间的步长。"
+  }
+}

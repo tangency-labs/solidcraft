@@ -10384,8 +10384,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
-        // Which plane was turned to the view belonged to that cut: a new one is turned itself.
-        (Kind::Section { placement, .. }, Kind::Section { .. }) => placement.faced = None,
+        // Which plane was turned to the view belonged to that cut: a new one is turned itself. So did
+        // where Step Through starts and ends.
+        (Kind::Section { placement, .. }, Kind::Section { .. }) => placement.for_new_cut(),
         // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
         (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
