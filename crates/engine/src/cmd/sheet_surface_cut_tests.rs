@@ -1895,6 +1895,47 @@ fn a_notch_cut_across_a_bend_from_the_flats_edge_folds_with_the_sheet() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// A sheet doubled by a mirror combined across a plane square to its flat (two flanges, four
+/// bends in the doubled sheet) takes a square notch cut across a bend of one half as the half
+/// does: the flat keeps both halves and loses the notch from its outline, open at the edge.
+#[test]
+fn a_square_notch_across_a_bend_of_a_mirror_doubled_sheet_folds_with_the_flat() {
+    let f = Flanged::new();
+    let (v0, before) = f.cut(Vec::new());
+    let (vcut, drawn) = f.cut(vec![f.rect([45.0, 55.0], [-1.0, 100.0])]);
+    let lost_volume = v0 - vcut;
+    let area = |sheet: &solidcraft_doc::SurfaceSheet| sheet.regions.iter().map(|r| r.area()).sum::<f64>();
+    let lost = area(&before) - area(&drawn);
+    let mut one = plate();
+    run(&mut one, "sheet.flange", json!({"edges": [[50, 0, T], [50, 60, T]], "height": 20}));
+    let v_half = exact_volume(&one);
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T], [50, 60, T]], "height": 20}));
+    let body = s.model.state().surface_sheets[0].body.clone();
+    run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ", "combine": true}));
+    let v_before = exact_volume(&s);
+    assert!((v_before - 2.0 * v_half).abs() < 1e-6 * v_before, "{v_before} vs twice {v_half}");
+    let (outline0, cutouts0) = flat_outline(&mut s);
+    assert_eq!(flat(&mut s)["bends"].as_array().map(Vec::len), Some(4), "four bends");
+    assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1), "one closed outline");
+    run(&mut s, "solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
+    let want = v_before - lost_volume;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    let (outline, cutouts) = flat_outline(&mut s);
+    assert_eq!(cutouts, cutouts0, "no new cut-out");
+    assert!((outline0 - outline - lost).abs() < 1e-6 * lost, "flat outline lost {} of {lost}", outline0 - outline);
+    assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1), "still one closed outline");
+    assert_eq!(flat(&mut s)["bends"].as_array().map(Vec::len), Some(5), "the cut bend splits in two");
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "after refold: {} vs {want}", exact_volume(&s));
+    // The first feature after the combined mirror keeps the faces of both halves named exactly,
+    // so a sketch can be drawn on a face of either half (original, copy, base and flange).
+    run(&mut s, "sketch.create", json!({"plane": {"face": [25, 30, T]}, "name": "OnOriginal"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [-25, 30, T]}, "name": "OnCopy"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [-25, 0, 12]}, "name": "OnFlangeCopy"}));
+}
+
 /// A fold beside a flange whose bend a notch took away, cut while the sheet was unfolded, is
 /// made: its line, run on, meets the bend's line only where the notch took the bend (#17543).
 /// The sheet weighs what it does with the same notch drawn on its flat.

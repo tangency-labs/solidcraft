@@ -264,6 +264,7 @@ fn labels(record: &Sheet) -> Set {
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
+            show_units: false,
             alternate_unit: None,
             number: Default::default(),
             language: String::new(),
@@ -584,6 +585,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             variable_unit: Default::default(),
             radians_trig: false,
             units: None,
+            coordinates: Default::default(),
         })
     });
     for bad in cases {
@@ -1808,6 +1810,22 @@ fn changing_the_second_unit_draws_the_dimensions_again() {
     run(&mut s, "drawing.set", json!({"alternate_unit": null}));
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&one.scene), "and back");
 }
+
+/// Showing the units (#34893) draws the sheet's dimensions again, as a fresh sheet draws them, and
+/// hiding them draws them as they were.
+#[test]
+fn showing_the_units_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}}));
+    let alone = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"show_units": true}));
+    let shown = settled(&mut s, sheet);
+    assert_ne!(bytes(&shown.scene), bytes(&alone.scene), "the sheet was drawn again");
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    run(&mut s, "drawing.set", json!({"show_units": false}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&alone.scene), "and back");
+}
+
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
 /// font too, as the window's other reads do, so a step never waits for the search. The character is
 /// this test's alone.
@@ -4324,6 +4342,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 second_line: None,
                 warnings: vec![],
                 members: vec![],
+                origin: "0".into(),
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
                 reach: [Vec::new(), Vec::new()],
@@ -4769,6 +4788,39 @@ fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
                 let scan = nearest_indexed_stroke(items.iter().enumerate().filter(|(at, _)| *at != 1024), p, band);
                 assert_eq!(owners.nearest(&items, p, band), scan, "point {p:?}, band {band}");
             }
+        }
+    }
+}
+
+#[test]
+fn hidden_picks_share_the_index_and_preserve_scan_ties_and_gaps() {
+    let stroke = |x, dashed: bool| Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(x, -2.0), b: Vec2::new(x, 2.0) }],
+        closed: false,
+        width_mm: 0.25,
+        pattern: dashed.then(|| Dashes { lengths_mm: vec![1.0, 2.0], phase_mm: 0.0 }),
+    };
+    let mut items: Vec<_> = (0..2048).map(|i| stroke(f64::from(i) + 100., true)).collect();
+    items[0] = stroke(1.0, true);
+    items[3] = stroke(0.0, false);
+    items[137] = stroke(-1.0, true);
+    items[2047] = stroke(0.0, true);
+    let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
+    sources[2047] = None;
+    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    let dashed = |item: &Item| matches!(item, Item::Stroke { pattern: Some(_), .. });
+    let visited = std::cell::Cell::new(0);
+    let hidden = owners.nearest_matching(&items, Vec2::ZERO, 1.0, |item| {
+        visited.set(visited.get() + 1);
+        dashed(item)
+    });
+    assert_eq!(hidden, Some((137, 1.0)));
+    assert!(visited.get() < 64);
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((3, 0.0)));
+    for point in [Vec2::ZERO, Vec2::new(0.25, 0.0), Vec2::new(100.5, 0.0)] {
+        for band in [0.0, 0.5, 1.0_f64.next_down(), 1.0, 5.0] {
+            let scan = items.iter().enumerate().filter(|(i, item)| owners.items[*i].is_some() && dashed(item));
+            assert_eq!(owners.nearest_matching(&items, point, band, dashed), nearest_indexed_stroke(scan, point, band));
         }
     }
 }

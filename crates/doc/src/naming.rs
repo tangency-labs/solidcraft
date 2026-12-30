@@ -41,6 +41,8 @@ pub struct NamingOrigin {
 pub(crate) struct EdgeNameIndex {
     pub(crate) names: Vec<String>,
     pub(crate) by_name: HashMap<String, usize>,
+    /// Additional names for picking sides of a sheet. The original names still resolve.
+    rim: Vec<String>,
     /// Whether any cached edge name uses the older colon-nested form (`:blend:` / `:inner:`).
     has_old_form: bool,
     /// The names the edges had in designs saved while the body's faces were named by their numbers
@@ -49,14 +51,22 @@ pub(crate) struct EdgeNameIndex {
 }
 
 impl EdgeNameIndex {
-    fn from_names(names: Vec<String>) -> Self {
+    fn from_names(names: Vec<String>, rim: Vec<String>) -> Self {
         let mut by_name = HashMap::with_capacity(names.len());
         let mut has_old_form = false;
         for (i, n) in names.iter().enumerate() {
             has_old_form |= crate::persistent_name::in_old_form(n);
             by_name.entry(n.clone()).or_insert(i);
         }
-        Self { names, by_name, has_old_form, by_numbers: Vec::new() }
+        for (i, n) in rim.iter().enumerate() {
+            by_name.insert(n.clone(), i);
+        }
+        Self { names, by_name, rim, has_old_form, by_numbers: Vec::new() }
+    }
+
+    /// The name of an edge by its place around the rim of a sheet, `None` where the sheet has no such rim.
+    pub(crate) fn rim_name(&self, edge: usize) -> Option<&String> {
+        self.rim.get(edge)
     }
 
     /// The first edge whose name matches `name` (in either text form), matching
@@ -78,7 +88,7 @@ impl EdgeNameIndex {
             }
             return None;
         }
-        self.names.iter().position(|n| crate::persistent_name::same_edge(n, name))
+        self.names.iter().position(|n| crate::persistent_name::same_edge(n, name)).or_else(|| self.by_name.get(name).copied())
     }
 }
 
@@ -440,7 +450,7 @@ fn chain_through(before: &ModelState, lineage: &Lineage) -> usize {
             }
             Operand::Historical(body) => body.names.chain,
             Operand::Stage(stage) => chain_through(before, &stage.lineage),
-            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => 0,
+            Operand::Halves { .. } | Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => 0,
         })
         .max()
         .unwrap_or(0)
@@ -735,7 +745,7 @@ pub enum BlendSeamKind {
 /// A seam of a blend face ([`blend_seams`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlendSeam {
-    /// The edge, by mesh edge index (the body's edge order).
+    /// The edge, by its index in the body's edge order.
     pub edge: usize,
     pub kind: BlendSeamKind,
     /// Whether one side is a corner patch: a blend face made from several replaced edges (its
@@ -779,9 +789,9 @@ pub fn blend_seams(b: &ModelBody) -> Vec<BlendSeam> {
         })
     };
     let mut out = Vec::new();
-    for (edge, faces) in b.mesh().edge_faces.iter().enumerate() {
-        let [f, g] = faces.as_slice() else { continue };
-        let (f, g) = (*f as usize, *g as usize);
+    let topology = b.body.topology();
+    for edge in 0..topology.edge_count() {
+        let &[f, g] = topology.edge_faces(edge).as_slice() else { continue };
         let kind = if blend(f) && blend(g) {
             BlendSeamKind::Blend
         } else if (blend(f) && contact(f, g)) || (blend(g) && contact(g, f)) {
@@ -1958,11 +1968,101 @@ fn polyline_dist(pts: &[Vec2], q: Vec2) -> f64 {
         .fold(f64::MAX, f64::min)
 }
 
+/// An input curve or construction role and its edge in this particular build of the sheet.
+/// The edge index is local to the body. Only the source identity goes into a saved pick.
+#[derive(Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RimAnchor {
+    pub source: String,
+    pub edge: usize,
+    /// Whether the sides are counted against the way this body's loop runs, as after a move that
+    /// mirrors it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turned: bool,
+}
+
+/// The anchor of `from` on `to`, its body moved by `m`, so each side keeps its name. A move may number
+/// the edges anew and run the loop the other way, so both are found by the moved middles of the
+/// anchor's edge and of the one after it. `None` where they aren't found.
+pub(crate) fn moved_rim_anchor(from: &ModelBody, to: &solidcraft_kernel::Body, m: &crate::Mat) -> Option<Arc<RimAnchor>> {
+    let anchor = from.rim_anchor.as_ref()?;
+    let (was, now) = (simple_rim(&from.body)?, simple_rim(to)?);
+    let first = was.iter().position(|&(e, _)| e as usize == anchor.edge)?;
+    let after = was.get((first + 1) % was.len())?.0;
+    let place = |edge: usize| {
+        let at = crate::apply_point(m, solidcraft_kernel::edge_middle(&from.body, edge).ok()??);
+        let (distance, edge) = solidcraft_kernel::comb_edge_near(to, at).ok()??;
+        now.iter().position(|&(e, _)| e as usize == edge).filter(|_| distance <= to.tolerance())
+    };
+    let (first, second) = (place(anchor.edge)?, place(after as usize)?);
+    let follows = |a: usize, b: usize| (a + 1) % now.len() == b;
+    let other_way = follows(second, first);
+    if now.len() != was.len() || !(other_way || follows(first, second)) {
+        return None;
+    }
+    let edge = now.get(first)?.0 as usize;
+    Some(Arc::new(RimAnchor { source: anchor.source.clone(), edge, turned: anchor.turned != other_way }))
+}
+
+/// The single cycle of free edges. A seam, pole or hole has no such order.
+fn simple_rim(body: &solidcraft_kernel::Body) -> Option<Vec<(u32, bool)>> {
+    if body.is_mesh() || body.face_count() != 1 {
+        return None;
+    }
+    let topology = body.topology();
+    let [rim] = <[_; 1]>::try_from(topology.face_edge_loops(0)?).ok()?;
+    if rim.len() < 3 || rim.len() != topology.edge_count() || rim.iter().any(|&(e, _)| topology.edge_uses(e as usize).is_none_or(|u| u.len() != 1)) {
+        return None;
+    }
+    Some(rim)
+}
+
+/// Count from the same input edge on each rebuild, independent of the kernel's loop start
+/// and the order of the corners in space. A change of anchor or side count retires the name.
+fn rim_names(b: &ModelBody, faces: &[String]) -> Option<Vec<String>> {
+    let anchor = b.rim_anchor.as_ref()?;
+    let [face] = faces else { return None };
+    if face.is_empty() {
+        return None;
+    }
+    let mut rim = simple_rim(&b.body)?;
+    if anchor.turned {
+        rim.reverse();
+    }
+    let first = rim.iter().position(|&(e, _)| e as usize == anchor.edge)?;
+    let (before, after) = rim.split_at_checked(first)?;
+    let mut names = vec![String::new(); rim.len()];
+    for (k, &(edge, _)) in after.iter().chain(before).enumerate() {
+        *names.get_mut(edge as usize)? = format!("{face}#[rim:{}:{}]~{}", rim.len(), anchor.source, k + 1);
+    }
+    Some(names)
+}
+
+/// Read the first draft's coordinate-ordered rim names only for compatibility. Resolve them
+/// on the original sheet so settlement can replace them before the first edit.
+pub(crate) fn legacy_rim_edge(b: &ModelBody, name: &str) -> Option<usize> {
+    let (base, number) = name.rsplit_once('~')?;
+    let (face, size) = base.rsplit_once("#[rim:")?;
+    let count = size.strip_suffix(']')?.parse::<usize>().ok()?;
+    let k = number.parse::<usize>().ok()?.checked_sub(1)?;
+    let rim = simple_rim(&b.body)?;
+    if count != rim.len() || k >= count || face_names(b).first()? != face {
+        return None;
+    }
+    let mut corners = Vec::with_capacity(count);
+    for (place, &(edge, forward)) in rim.iter().enumerate() {
+        let [from, to] = b.body.topology().edge_vertices(edge as usize)?;
+        let start = if forward { from } else { to };
+        corners.push((place, b.body.vertex_point(start as usize)?));
+    }
+    let first = *along_axis(corners, Axis::X).first()?;
+    Some(rim.get((first + k) % count)?.0 as usize)
+}
+
 /// Cached names and exact-lookup index of a body's edges (by mesh edge index).
 pub(crate) fn edge_name_index(b: &ModelBody) -> Arc<EdgeNameIndex> {
     let build = || {
         let faces = face_names(b);
-        let mut index = EdgeNameIndex::from_names(edge_names_from(b, &faces));
+        let mut index = EdgeNameIndex::from_names(edge_names_from(b, &faces), rim_names(b, &faces).unwrap_or_default());
         if let Some(numbers) = answering_numbers(b) {
             index.by_numbers = edge_names_from(b, &numbers);
         }
@@ -2830,6 +2930,56 @@ mod tests {
             assert!(!seams.is_empty(), "the blend face meets the faces it rounded");
             assert!(seams.iter().all(|s| s.kind == BlendSeamKind::Contact), "a blend face meets the face it rounded: {seams:?}");
         }
+    }
+
+    /// Which faces an edge separates is the body's topology, so the seams are the same on a body
+    /// without display triangles. A box's front face and a cylinder's wall are each named as a
+    /// blend between the bottom and the top: two seams, at height 0 and at the full height. The
+    /// box's two side edges are ends of the blend, and the wall's own seam bounds one face.
+    #[test]
+    fn blend_seams_do_not_need_the_display_mesh() {
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap();
+        let round = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4., 9.).unwrap();
+        let cases = [
+            (block, [6, 12, 8], 1., [Vec3::new(2., 0., 0.5), Vec3::new(2., 1., 0.), Vec3::new(2., 1., 1.)]),
+            (round, [3, 3, 2], 9., [Vec3::new(4., 0., 4.5), Vec3::new(1., 0., 0.), Vec3::new(1., 0., 9.)]),
+        ];
+        for (body, [faces, edges, vertices], height, points) in cases {
+            assert_eq!([body.face_count(), body.edge_count(), body.vertex_count()], [faces, edges, vertices]);
+            let [blend, bottom, top] = points.map(|p| body.face_at_point(p).unwrap().unwrap());
+            let mut names: Vec<String> = (0..faces).map(|f| format!("F2:side:l{f}")).collect();
+            names[blend] = "F5:blend(F2:bottom|F2:top)".into();
+            names[bottom] = "F2:bottom".into();
+            names[top] = "F2:top".into();
+            let mut body = ModelBody::new("Part".into(), body, 1);
+            body.names = NameCell::known(Arc::new(names));
+            let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
+            assert!(!body.mesh().triangles.is_empty() && bare.mesh().triangles.is_empty());
+            assert_eq!(blend_seams(&bare), blend_seams(&body), "the same edges, in the same order");
+            for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
+                let seams = blend_seams(body);
+                assert!(seams.iter().all(|s| s.kind == BlendSeamKind::Contact && !s.corner), "{what}: {seams:?}");
+                let mut heights: Vec<f64> = seams
+                    .iter()
+                    .map(|s| {
+                        let curve = body.body.edge_curve(s.edge).unwrap();
+                        let [t0, t1] = curve.interval();
+                        let middle = curve.point(0.5 * (t0 + t1)).unwrap();
+                        assert!(body.body.point_lies_on_face(blend, middle, 1e-8).unwrap().is_some(), "{what}: {middle:?} is off the blend");
+                        middle.z
+                    })
+                    .collect();
+                heights.sort_by(f64::total_cmp);
+                assert_eq!(heights.len(), 2, "{what}: the blend's seams with the bottom and the top");
+                assert!(heights[0].abs() < 1e-8 && (heights[1] - height).abs() < 1e-8, "{what}: {heights:?}");
+            }
+        }
+        // A mesh body has no edges, whatever its one face is called.
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]).unwrap();
+        let mut mesh = ModelBody::new("Scan".into(), mesh, 1);
+        mesh.names = NameCell::known(Arc::new(vec!["F5:blend(F2:bottom|F2:top)".into()]));
+        assert_eq!(blend_seams(&mesh), []);
     }
 
     /// The `:blend` mark is the outer face's role. A name that holds a blend inside it (an inner
