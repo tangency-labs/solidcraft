@@ -680,6 +680,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
     s.visibility = snap.visibility;
+    s.bodies_hidden_together = snap.bodies_hidden_together;
     s.history_traversals = s.history_traversals.wrapping_add(1);
     s.clear_selection();
     if let Some(kept) = &offered {
@@ -3046,6 +3047,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if coil_record_stale && let FeatureKind::Coil { sizing, .. } = &mut nf.kind {
         *sizing = None;
     }
+    super::features::check_edited_profile_offset(s, &mut nf.kind, cmd)?;
     // A saved recognition keeps its compatibility behaviour until its definition changes.
     nf.require_sheet_faces = f.require_sheet_faces || (matches!(nf.kind, FeatureKind::SheetRecognize { .. }) && nf.kind != f.kind);
     // The default pick stays with the features whose default it is, also across an edit that
@@ -3218,6 +3220,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A value the edit gives is checked as one given to the feature's own command (#37974). One the
     // feature was saved with stays as it is, so its other values can still be edited.
     super::features::check_changed_values(&s.doc, &f.kind, &nf.kind, cmd)?;
+    super::features::refuse_edit_listing_twice(&f.kind, &nf.kind, cmd)?;
     let _saved = super::features::SavedValues::keep(&s.doc, f.kind.values().into_iter().map(|(_, value)| value));
     super::features::normalize_pattern_exclusions(
         s,
@@ -7881,6 +7884,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.materials = s.doc.materials.clone();
         doc.appearances.bodies = s.doc.appearances.bodies.clone();
         doc.identification.bodies = s.doc.identification.bodies.clone();
+        doc.body_visual_styles = s.doc.body_visual_styles.clone();
         doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();

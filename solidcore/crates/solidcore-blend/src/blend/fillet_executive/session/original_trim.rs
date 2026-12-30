@@ -213,6 +213,7 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
             brep_mate: &mate,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &self.objects.not_beyond_an_edge,
         };
         let mut marks = TrimMarks {
             records: &mut self.objects.notification_records,

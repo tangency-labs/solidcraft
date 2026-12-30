@@ -1913,6 +1913,9 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
     if !snaps {
         return sel;
     }
+    if let Some(slot) = woken.slot(&sel) {
+        return placement_of_body(&app.session, &slot.point.body).and_then(|path| slot.sketch_point(&app.session, &path)).unwrap_or(sel);
+    }
     if let (Sel::Edge { body, .. }, Some(Sel::Face { body: face_body, .. })) = (&sel, woken.item.as_ref())
         && body == face_body
         && let Some(own) = picked_snap(app, &sel)
@@ -2008,6 +2011,9 @@ pub(crate) fn face_point_source(
 ) -> Option<(solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)> {
     use solidcraft_engine::snap::SnapKind as Kind;
     let Sel::Vertex { point, .. } = sel else { return None };
+    if snaps && let Some(slot) = app.viewport.woken.slot(sel) {
+        return Some((Kind::Middle, slot.source.clone()));
+    }
     let item = app.viewport.woken.item.as_ref().filter(|i| snaps && matches!(i, Sel::Face { .. }))?;
     let tol = 1e-4 * (1.0 + point.len());
     let scratch = crate::viewport::interaction_session(app);
@@ -2026,6 +2032,14 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     let (face, normal) = (from.face?, from.normal?);
     let (kind, param) = match kind {
         Kind::End => (SnapKind::Vertex, json!({"edge": pt(from.edge?), "corner": pt(*point), "on": pt(face)})),
+        // A slot middle belongs to one opening. Keep the pick when its faces lack exact names.
+        Kind::Middle if from.edge.is_none() => {
+            let mut param = json!({"point": pt(*point), "z": pt(normal)});
+            if let Some(names) = from.slot_names(s, body) {
+                param["slot_faces"] = json!(names);
+            }
+            (SnapKind::Vertex, param)
+        }
         Kind::Middle => (SnapKind::EdgeMid, json!({"edge": pt(from.edge?), "on": pt(face)})),
         Kind::Centre => (SnapKind::CircleCenter, json!({"circle": pt(*point), "z": pt(normal)})),
         _ => return None,

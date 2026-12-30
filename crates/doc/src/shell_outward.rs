@@ -462,6 +462,22 @@ pub(crate) fn stands_open(
     Ok(bare(b, made, &points, &joints, (out, inn))?.is_none())
 }
 
+/// The points to push open the `cavity` of a Both shell by, `b` with its faces but the opened ones
+/// moved in: one well inside each cavity face that a face picked at `picks` became. The cavity's
+/// face is smaller than the body's by the wall inside, so a pick near an edge lies beside it, on no
+/// face or on the next wall's (#42154), and a neck can part it in several. A face the walls close
+/// over has none. Where the cavity's history isn't known the picks are kept.
+///
+/// # Errors
+/// The kernel's, asked for a point inside a face.
+pub(crate) fn cavity_mouths(b: &Body, cavity: &Body, picks: &[Vec3]) -> std::result::Result<Vec<Vec3>, KernelError> {
+    let Some(history) = cavity.history() else { return Ok(picks.to_vec()) };
+    let picked: HashSet<FaceOrigin> =
+        picks.iter().filter_map(|q| b.nearest_face(*q)).map(|(_, face)| FaceOrigin::Face { operand: 0, face }).collect();
+    let mouths = history.faces.iter().enumerate().filter(|(_, made)| made.origins.iter().any(|from| picked.contains(from)));
+    mouths.map(|(i, _)| cavity.point_inside_face(i)).collect()
+}
+
 /// Whether `cut`, `outer` less the `cavity` with its opened faces pushed out through it, holds all that
 /// the cavity itself leaves of `outer`: the push went through no wall beside the opening (#42230).
 /// Nothing is measured where no wall stands past the flats `open` of the shelled body `b` and none
