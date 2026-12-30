@@ -835,7 +835,7 @@ fn sweep_strict_keeps_todays_errors() {
         json!({"twist": [10]}),
         json!({"twist": 1e9}),
         json!({"twist": "no_such_parameter"}),
-        json!({"twist": "1441 deg"}),
+        json!({"twist": "18001 deg"}),
         json!({"scale": true}),
         json!({"scale": 1e9}),
         json!({"scale": "x".repeat(4097)}),

@@ -139,7 +139,7 @@ fn spec(p: &Value, cmd: &str) -> Result<(GearSpec, Extent)> {
     if double && g.internal {
         return Err(bad(cmd, "`double_helical` is for external gears"));
     }
-    // The sweep that twists the teeth turns at most four times.
+    // Four turns at most, well within what the sweep that twists the teeth takes.
     if twist_over(&g, helix, width).abs() > 1440.0 {
         return Err(bad(cmd, "the teeth would turn more than four times over the face width: use a smaller helix angle or a thinner gear"));
     }
