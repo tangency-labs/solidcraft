@@ -32,15 +32,15 @@
 //!
 //! Upstream: none (solidcore's own).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::Result;
 use crate::geom::content::{Content, ContentId, Digest};
 use crate::Kernel;
 
-/// The most answers a store keeps: past it the store starts again empty. Each entry is a
-/// 16-byte digest and its answer, so the cap holds about 2 MiB however large the contents are.
+/// The most answers a store keeps. Each entry is a 16-byte digest and its answer;
+/// the bounded FIFO holds just the keys in insertion order, regardless of geometry size.
 const MOST_ENTRIES: usize = 1 << 16;
 
 /// How an answer was reached. Ordered: a proof stands for a statement, never the other way.
@@ -141,6 +141,7 @@ pub enum Proof {
 #[derive(Debug, Default)]
 pub struct Certificates {
     kept: HashMap<ContentId, Certificate>,
+    insertion_order: VecDeque<ContentId>,
     refused: HashSet<ContentId>,
     hits: u64,
     proofs: u64,
@@ -179,15 +180,22 @@ impl Certificates {
         hit
     }
 
-    /// Keeps `cert` for `key`. An answer kept already stays unless `cert` is more rigorous;
-    /// past [`MOST_ENTRIES`] the store starts again empty.
+    /// Keeps `cert` for `key`. An answer kept already stays unless `cert` is more rigorous.
+    /// At capacity, evict only the oldest inserted answer: a large STEP import can exceed
+    /// [`MOST_ENTRIES`], and clearing every proved trim gap then makes its check and heal
+    /// prove recently computed pairs again.
     pub fn keep(&mut self, key: ContentId, cert: Certificate) {
         if let Some(old) = self.kept.get(&key) {
             if old.rigor >= cert.rigor {
                 return;
             }
-        } else if self.kept.len() >= MOST_ENTRIES {
-            self.kept.clear();
+        } else {
+            if self.kept.len() >= MOST_ENTRIES {
+                if let Some(oldest) = self.insertion_order.pop_front() {
+                    self.kept.remove(&oldest);
+                }
+            }
+            self.insertion_order.push_back(key);
         }
         self.kept.insert(key, cert);
     }
@@ -390,6 +398,28 @@ mod tests {
         // a statement never replaces a proof
         s.keep(7, cert(3.0, Rigor::Stated));
         assert_eq!(s.get(7, Rigor::Stated), Some(2.0));
+    }
+
+    /// Filling the bounded cache evicts one answer, not all the other proofs.
+    #[test]
+    fn capacity_preserves_recent_proofs_and_rigor_upgrades_do_not_duplicate_keys() {
+        let mut s = Certificates::default();
+        for i in 0..MOST_ENTRIES {
+            s.keep(i as ContentId, cert(1.0, Rigor::Stated));
+        }
+        let cap = MOST_ENTRIES as ContentId;
+        s.keep(cap - 1, cert(2.0, Rigor::Proved));
+        s.keep(cap, cert(3.0, Rigor::Proved));
+        assert_eq!(s.len(), MOST_ENTRIES);
+        assert_eq!(s.get(0, Rigor::Stated), None);
+        assert_eq!(s.get(1, Rigor::Stated), Some(1.0));
+        assert_eq!(s.get(cap - 1, Rigor::Proved), Some(2.0));
+        assert_eq!(s.get(cap, Rigor::Proved), Some(3.0));
+        s.keep(cap + 1, cert(4.0, Rigor::Proved));
+        assert_eq!(s.len(), MOST_ENTRIES);
+        assert_eq!(s.get(1, Rigor::Stated), None);
+        assert_eq!(s.get(2, Rigor::Stated), Some(1.0));
+        assert_eq!(s.get(cap - 1, Rigor::Proved), Some(2.0));
     }
 
     /// Answers written out by one build are read back only by the same build.

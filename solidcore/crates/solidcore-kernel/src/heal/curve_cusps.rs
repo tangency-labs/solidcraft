@@ -347,9 +347,25 @@ fn max_certified_face_gap(
 ) -> Result<Option<f64>> {
     let faces = edge::faces(b, e, None)?;
     let floor = (tol_limit / 100.0).max(1e-12);
+    let read: &Brep = b;
+    let work = |wk: &Kernel, f| curve_face_gap_bound(wk, read, f, curve, ivl, floor);
+    // Every face bound reads the same curve and immutable body. Take answers in face
+    // order, so the first refusal, error and the counted work are those of the serial walk.
+    let mut ready = crate::beside::work_out_beside(k, faces.len(), |wk, i| {
+        let &f = faces.get(i).ok_or_else(|| {
+            crate::SolidError::invalid_input(OP, "face proof index outside input")
+        })?;
+        work(wk, f)
+    })
+    .into_iter()
+    .flatten();
     let mut worst = 0.0_f64;
     for f in faces {
-        let Some(gap) = curve_face_gap_bound(k, b, f, curve, ivl, floor)? else {
+        let result = match ready.next() {
+            Some(answer) => answer.take(k),
+            None => work(k, f),
+        };
+        let Some(gap) = result? else {
             return Ok(None);
         };
         if !gap.is_finite() {

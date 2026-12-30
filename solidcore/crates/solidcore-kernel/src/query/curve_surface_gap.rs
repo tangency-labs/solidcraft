@@ -3065,13 +3065,23 @@ impl<'a> Ahead<'a> {
         }
         (self.prime)();
         let piece_on = self.piece;
-        let made = crate::beside::work_beside(self.k, batch.len(), |wk, j| {
+        let made = crate::beside::work_beside_or_busy(self.k, batch.len(), |wk, j| {
             let &(x, y, _) = batch.get(j)?;
             piece_on(wk, x, y)
         });
-        let Some(made) = made else {
-            self.on = Some(false);
-            return piece(a, b);
+        let made = match made {
+            Ok(Some(made)) => made,
+            Err(crate::beside::PoolBusy) => {
+                // Another body's batch may end while this long proof is still cutting
+                // pieces. Work out the next pieces here, then try the pool again.
+                self.on = None;
+                self.serial = 0;
+                return piece(a, b);
+            }
+            Ok(None) => {
+                self.on = Some(false);
+                return piece(a, b);
+            }
         };
         for (j, (&(x, y, _), answer)) in batch.iter().zip(made).enumerate() {
             if j >= needed {
@@ -3174,13 +3184,20 @@ impl StackAhead {
         }
         copies.prime(net);
         // (`surface_piece` reads no kernel: the workers' counts are empty)
-        let made = crate::beside::work_beside(k, batch.len(), |_, j| {
+        let made = crate::beside::work_beside_or_busy(k, batch.len(), |_, j| {
             let &(x, y, e) = batch.get(j)?;
             copies.with(|net| piece_on(net, x, y, e))
         });
-        let Some(made) = made else {
-            self.on = false;
-            return piece_on(net, a, b, ends);
+        let made = match made {
+            Ok(Some(made)) => made,
+            Err(crate::beside::PoolBusy) => {
+                self.serial = 0;
+                return piece_on(net, a, b, ends);
+            }
+            Ok(None) => {
+                self.on = false;
+                return piece_on(net, a, b, ends);
+            }
         };
         for (&p, (answer, _)) in batch.iter().zip(made) {
             if let Some(answer) = answer {

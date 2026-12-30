@@ -228,7 +228,7 @@ pub const UNKNOWN_TYPE: i64 = 16999;
 
 /// `CollectEdgeuses`' bound on the CCW walk ("It is highly unlikely that we will
 /// ever have more than 100k edges").
-const MAX_COLLECT_STEPS: u64 = 100_000;
+pub(crate) const MAX_COLLECT_STEPS: u64 = 100_000;
 
 /// `pOptAttributeId`: whether an entity holds an attribute with the requested id
 /// (upstream `FindAttribute(id) != NULL`).

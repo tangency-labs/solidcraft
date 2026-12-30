@@ -42,9 +42,9 @@
 //!   regions, so a cavity sewn from loose faces is a void; upstream only swaps the
 //!   infinite region's flag (`SM_VS_INFINITEREGION_SWAP`) and leaves it solid (not
 //!   upstream, WR-21540, as WR-569 for `StitchIntoSolid`).
-//! - `DoStitching` collects the modified faces (`sModifiedFaces`) as upstream, though
-//!   only commented-out code reads them; its `dMinEdgeLength` is dropped for the same
-//!   reason (the lengths are still computed).
+//! - `DoStitching` does not accumulate upstream's unused modified-face list. The deleted
+//!   edge's faces are read once for the live join-cover calculation. Its unused
+//!   `dMinEdgeLength` is also dropped (the lengths are still computed).
 //! - `SmBrep::Notify(SM_NO_PRE_EDIT)` is `super::p1::brep_notify_pre_edit`
 //!   (`topology::brep::p2::notify`), which still defers inside `topology.brep_p2`.
 //!   This file's own stub returns [`SolidError::Unported`]: `CalculateBoundingBox`
@@ -80,6 +80,7 @@ use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, ShellId, VertexId};
 use crate::{Result, SolidError};
+use std::collections::BTreeSet;
 
 const OP: &str = "heal::stitch::p2";
 
@@ -467,10 +468,26 @@ fn edge_length(k: &Kernel, b: &Brep, e: EdgeId, samples: usize) -> Result<f64> {
         .0)
 }
 
-fn add_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
-    if !list.contains(&item) {
-        list.push(item);
+/// The immutable data used to order and filter the initial stitch vertices.
+/// Read the incident edges once for both classifications, in their original
+/// query order. Each vertex can be prepared independently before any gluing.
+fn vertex_sort_seed(b: &Brep, v: VertexId, direction: Vec3) -> Result<(bool, bool, f64)> {
+    let incident = vertex::edges(b, v, None)?;
+    let mut lamina = false;
+    for &e in &incident {
+        if crate::topology::edgeuse::p1::edge_is_lamina(b, e)? {
+            lamina = true;
+            break;
+        }
     }
+    let mut wire = true;
+    for &e in &incident {
+        if !crate::topology::vertexuse::edge_is_wire(b, e)? {
+            wire = false;
+            break;
+        }
+    }
+    Ok((lamina, wire, direction.dot(vertex::point(b, v)?)))
 }
 
 /// Which of `DoStitching`'s optional min-gap outputs the caller asks for
@@ -782,12 +799,12 @@ impl Stitch<'_> {
         }
 
         // (the candidate marking upstream is commented out)
-        let mut cand_edges: Vec<EdgeId> =
-            candidate_edges.map(<[EdgeId]>::to_vec).unwrap_or_default();
-        let mut cand_vertices: Vec<VertexId> = candidate_vertices
-            .map(<[VertexId]>::to_vec)
-            .unwrap_or_default();
-        let mut modified_faces: Vec<FaceId> = Vec::new();
+        // The edge candidates are queried only for membership, never traversed
+        // in insertion order. The vertex/edge traversal still determines edit order.
+        let mut cand_edges: BTreeSet<EdgeId> =
+            candidate_edges.into_iter().flatten().copied().collect();
+        let mut cand_vertices: BTreeSet<VertexId> =
+            candidate_vertices.into_iter().flatten().copied().collect();
         let mut has_wire_vertex = false;
 
         // when asked - squeeze out edges shorter than m_dStitchTol3d
@@ -804,10 +821,9 @@ impl Stitch<'_> {
                 // when edge is shorter than stitching tolerance and open (else upstream
                 // only tightens dMinEdgeLength, which nothing reads)
                 if length < tol_3d && !edge::is_closed(b, e)? {
-                    // add every face connected to this edge to the sModifiedFaces list
-                    for f in edge::faces(b, e, None)? {
-                        add_unique(&mut modified_faces, f);
-                    }
+                    // Keep the existing face-link check before squeezing; no consumer
+                    // reads the old modified-face list.
+                    let _ = edge::faces(b, e, None)?;
 
                     // get edge's vertices
                     let surv_v = edge::vertex(b, e)?;
@@ -854,7 +870,7 @@ impl Stitch<'_> {
                     }
 
                     if candidate_vertices.is_some() {
-                        add_unique(&mut cand_vertices, surv_v); // This becomes a candidate.
+                        cand_vertices.insert(surv_v); // This becomes a candidate.
                     }
                 }
             }
@@ -996,9 +1012,9 @@ impl Stitch<'_> {
                             }
                             more_work_needed = true;
 
-                            cand_vertices.push(new_v);
+                            cand_vertices.insert(new_v);
                             if !candidate_vtx {
-                                cand_vertices.push(v);
+                                cand_vertices.insert(v);
                                 if self.per_entity_candidate_split {
                                     candidate_vtx = true;
                                 }
@@ -1018,9 +1034,9 @@ impl Stitch<'_> {
                                 NodeGeomType::default(),
                             )?;
 
-                            cand_edges.push(new_e);
+                            cand_edges.insert(new_e);
                             if !candidate_edge {
-                                cand_edges.push(e);
+                                cand_edges.insert(e);
                             }
                         }
                     }
@@ -1036,19 +1052,42 @@ impl Stitch<'_> {
 
             // for every vertex - label lamina vertices and store common line
             // projection parameter for later sorting
-            let mut vertices: Vec<Option<VertexId>> =
-                bp1::vertices(b, None)?.into_iter().map(Some).collect();
+            let vertex_ids = bp1::vertices(b, None)?;
+            // Share contiguous groups of immutable vertex classifications over
+            // the kernel's existing workers. Grouping amortizes scheduling and
+            // result-lock costs for the small individual vertex queries.
+            // Consume answers in original vertex order, including errors.
+            let ahead = if vertex_ids.len() > 256 {
+                let shared: &Brep = b;
+                let chunks: Vec<_> = vertex_ids.chunks(256).collect();
+                crate::beside::work_out_beside(k, chunks.len(), |_, i| {
+                    at(&chunks, i)?
+                        .iter()
+                        .map(|&v| vertex_sort_seed(shared, v, s_vec))
+                        .collect::<Result<Vec<_>>>()
+                })
+            } else {
+                None
+            };
             let mut is_lamina_vertex: Vec<bool> = Vec::new();
             let mut sort_param: Vec<f64> = Vec::new();
-            for &v in vertices.iter().flatten() {
-                // lamina vertex := a vertex with one or more lamina edges
-                is_lamina_vertex.push(vertex::is_lamina_vertex(b, v)?);
-                // wire vertex := a vertex with only wire edges
-                if vertex::is_wire_vertex(b, v)? {
-                    has_wire_vertex = true;
+            let mut record_seed = |(lamina, wire, param): (bool, bool, f64)| {
+                is_lamina_vertex.push(lamina);
+                has_wire_vertex |= wire;
+                sort_param.push(param);
+            };
+            if let Some(answers) = ahead {
+                for answer in answers {
+                    for seed in answer.take(k)? {
+                        record_seed(seed);
+                    }
                 }
-                sort_param.push(s_vec.dot(vertex::point(b, v)?));
+            } else {
+                for &v in &vertex_ids {
+                    record_seed(vertex_sort_seed(b, v, s_vec)?);
+                }
             }
+            let mut vertices: Vec<Option<VertexId>> = vertex_ids.into_iter().map(Some).collect();
 
             // sorted index of the vertices by projection parameter; sort only lamina
             // vertices when making manifold solids, unless there's a wire vertex
@@ -1062,6 +1101,7 @@ impl Stitch<'_> {
             // for every vertex - build list of coincident vertices, then stitch (glue
             // or squeeze) them
             let mut coin_vertices: Vec<VertexId> = Vec::new();
+            let mut near: Vec<(usize, VertexId, f64)> = Vec::new();
             // (not upstream) every glue of the pass in one edit scope, where the caller gave no
             // edit context: a scope takes and gives back every attribute of the B-rep, which a
             // sew of tagged sheets has on every face and edge.
@@ -1083,7 +1123,11 @@ impl Stitch<'_> {
 
                     // load sCoinVertices with all vertices coincident with pV
                     coin_vertices.clear();
-                    let mut near: Vec<(usize, VertexId, f64)> = Vec::new();
+                    near.clear();
+                    // The search does not change topology. Keep the anchor's
+                    // point and tolerance until the collected candidates are glued.
+                    let mut anchor_point = None;
+                    let mut anchor_tolerance = None;
                     for jj in ii + 1..sorted.len() {
                         let s_jj = at(&sorted, jj)?;
                         let tv_param = at(&sort_param, s_jj)?;
@@ -1095,10 +1139,15 @@ impl Stitch<'_> {
                         let test_tol = if self.strict_tolerance {
                             tol_3d
                         } else {
-                            smos_max(
-                                tol_3d,
-                                vertex::tolerance(b, test_v)? + vertex::tolerance(b, v)?,
-                            )
+                            let test_tolerance = vertex::tolerance(b, test_v)?;
+                            let tolerance = if let Some(tolerance) = anchor_tolerance {
+                                tolerance
+                            } else {
+                                let tolerance = vertex::tolerance(b, v)?;
+                                anchor_tolerance = Some(tolerance);
+                                tolerance
+                            };
+                            smos_max(tol_3d, test_tolerance + tolerance)
                         };
 
                         // done looking when pTestV is too far along the vector
@@ -1106,7 +1155,14 @@ impl Stitch<'_> {
                             break;
                         }
 
-                        let dist = vertex::point(b, v)?.distance(vertex::point(b, test_v)?);
+                        let point = if let Some(point) = anchor_point {
+                            point
+                        } else {
+                            let point = vertex::point(b, v)?;
+                            anchor_point = Some(point);
+                            point
+                        };
+                        let dist = point.distance(vertex::point(b, test_v)?);
 
                         // when vertices are within tolerance
                         if dist < test_tol {
@@ -1272,7 +1328,7 @@ impl Stitch<'_> {
 
                         // The surviving vertex (which is pV) should be a candidate.
                         if candidate_vertices.is_some() {
-                            add_unique(&mut cand_vertices, v);
+                            cand_vertices.insert(v);
                         }
                     }
                 }
@@ -1297,7 +1353,7 @@ impl Stitch<'_> {
             };
             // (not upstream) all rounds in one run, as the vertices' (`EdgeGlues`): each glue
             // reads the B-rep as the one before left it, and the run ends whatever they return
-            let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
+            let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b, true));
             let mut glued = Ok(());
             'rounds: for &asked_only in rounds {
                 let vertices = match bp1::vertices(b, None) {
@@ -1315,7 +1371,6 @@ impl Stitch<'_> {
                         asked_only,
                         candidate_edges.is_some(),
                         &mut cand_edges,
-                        &mut modified_faces,
                         out,
                         run.as_mut(),
                     );
@@ -1399,8 +1454,6 @@ impl Stitch<'_> {
             r?;
         }
 
-        // (removing the modified faces' UV trim curves is commented out upstream)
-        let _ = modified_faces;
         Ok(())
     }
 
@@ -1417,8 +1470,7 @@ impl Stitch<'_> {
         v: VertexId,
         asked_only: bool,
         restricted: bool,
-        cand_edges: &mut Vec<EdgeId>,
-        modified_faces: &mut Vec<FaceId>,
+        cand_edges: &mut BTreeSet<EdgeId>,
         out: &mut Stitching,
         mut run: Option<&mut EdgeGlues>,
     ) -> Result<()> {
@@ -1454,6 +1506,9 @@ impl Stitch<'_> {
                     continue;
                 }
 
+                // The anchor's other endpoint cannot change between read-only
+                // candidate checks. An attempted glue invalidates it below.
+                let mut anchor_endpoint = None;
                 // iter every other vertex->edge[kk]
                 for kk in jj + 1..v_edges.len() {
                     // skip edges already processed
@@ -1468,8 +1523,14 @@ impl Stitch<'_> {
                     }
 
                     // skip edges that don't share common vertices on both ends
-                    if edge::other_vertex(b, e, Some(v))? != edge::other_vertex(b, test_e, Some(v))?
-                    {
+                    let other_end = if let Some(other) = anchor_endpoint {
+                        other
+                    } else {
+                        let other = edge::other_vertex(b, e, Some(v))?;
+                        anchor_endpoint = Some(other);
+                        other
+                    };
+                    if other_end != edge::other_vertex(b, test_e, Some(v))? {
                         continue;
                     }
 
@@ -1602,8 +1663,7 @@ impl Stitch<'_> {
                             if o != e
                                 && o != test_e
                                 && edge::is_lamina(b, o)?
-                                && edge::other_vertex(b, o, Some(v))?
-                                    == edge::other_vertex(b, e, Some(v))?
+                                && edge::other_vertex(b, o, Some(v))? == other_end
                             {
                                 others.push(o);
                             }
@@ -1665,10 +1725,10 @@ impl Stitch<'_> {
                     } else {
                         (test_e, e, jj)
                     };
-                    // place every deleted edge's face on ModifiedFaces list
-                    for f in edge::faces(b, delete, None)? {
-                        add_unique(modified_faces, f);
-                    }
+                    // The old modified-face list was never consumed. The same
+                    // faces are required to certify the join, so pass this one
+                    // authoritative read to the edit instead of collecting them twice.
+                    let deleted_faces = edge::faces(b, delete, None)?;
                     // (not upstream, #2975) capture the closure's operands before the
                     // glue, and the kept edge's tolerance after.
                     let edge_report = if self.report_gaps.is_some() {
@@ -1696,6 +1756,7 @@ impl Stitch<'_> {
                             .map_or(InfiniteHalf::Searched, InfiniteHalf::Of),
                         delete,
                         None, // header default pInsideFaceuses = NULL
+                        Some(deleted_faces),
                         run.as_deref_mut(),
                     ) {
                         Ok(()) => {
@@ -1736,9 +1797,11 @@ impl Stitch<'_> {
                         }
                     }
 
-                    // add the surviving edge, pE, to list of candidate edges
+                    // An ignored glue failure may have changed the B-rep too.
+                    anchor_endpoint = None;
+                    // add the surviving edge, pE, to the candidate set
                     if restricted {
-                        cand_edges.push(e);
+                        cand_edges.insert(e);
                     }
 
                     // increment the number of glue edge attempts
@@ -2766,7 +2829,8 @@ mod tests {
         use crate::math::Point3;
 
         const TAG: u64 = 0x7000_0761;
-        for n in [2_i32, 6] {
+        // The 9 x 9 case has 324 initial vertices, spanning worker groups.
+        for n in [2_i32, 6, 9] {
             let mut k = Kernel::default();
             let mut b = crate::topology::brep::p3::new_brep(
                 &mut k,

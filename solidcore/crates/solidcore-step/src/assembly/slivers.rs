@@ -89,7 +89,7 @@ struct Collapse {
     pairs: Vec<Pair>,
 }
 
-impl Assembly<'_> {
+impl<'t> Assembly<'t> {
     /// Whether any face is a sliver ([`Self::sliver`]).
     pub(crate) fn has_slivers(&self) -> R<bool> {
         for fi in 0..self.faces.len() {
@@ -204,7 +204,7 @@ impl Assembly<'_> {
     pub(crate) fn collapse_coincident_pairs(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<usize> {
         let mut left_out = 0;
         let mut fi = 0;
-        let mut tol_log: Option<BaselineTolLog> = None;
+        let mut tol_log: Option<BaselineTolLog<'t>> = None;
         while fi < self.faces.len() {
             if let Some(chosen) = self.coincident_pair(fi, &mut tol_log)? {
                 self.apply(&chosen);
@@ -220,7 +220,7 @@ impl Assembly<'_> {
 
     /// The collapse of face `fi`, where it is a face of two coincident edges that the read's own
     /// pcurves take collapsed ([`Self::collapse_coincident_pairs`]), with the edge kept chosen.
-    fn coincident_pair(&self, fi: usize, tol_log: &mut Option<BaselineTolLog>) -> R<Option<Collapse>> {
+    fn coincident_pair(&self, fi: usize, tol_log: &mut Option<BaselineTolLog<'t>>) -> R<Option<Collapse>> {
         let Some(face) = self.faces.get(fi) else { return Ok(None) };
         let [Bound::Edges(es)] = face.loops.as_slice() else { return Ok(None) };
         if es.len() != 2
@@ -233,12 +233,9 @@ impl Assembly<'_> {
         if !self.edges_alongside(pair.kept, pair.gone, pair.against, self.tol)? {
             return Ok(None);
         }
-        // Build the baseline tolerance log once on demand so `read_takes` can replay only the
-        // faces affected by the collapse while preserving exact earlier-face tolerance writes.
-        let log = match tol_log {
-            Some(log) => log,
-            None => tol_log.insert(BaselineTolLog::build(self)?),
-        };
+        // Extend the baseline only through the last unchanged face actually requested by
+        // either choice, preserving the original order of tolerance writes.
+        let log = tol_log.get_or_insert_with(BaselineTolLog::default);
         // Each edge as the one kept, on a copy: the tolerance the read holds it to, where the
         // read's pcurves take the collapse.
         let mut best: Option<(f64, u32, Collapse)> = None;
@@ -259,7 +256,7 @@ impl Assembly<'_> {
     /// the read then holds the edge kept to: the collapse made on a copy, and the copy's faces'
     /// pcurves made by the read's own step ([`Self::face_pcurves`]) in the read's order, up to
     /// the last face that uses the edge kept. `None` where any of them is refused.
-    fn read_takes(&self, fi: usize, c: &Collapse, log: &BaselineTolLog) -> R<Option<f64>> {
+    fn read_takes(&self, fi: usize, c: &Collapse, log: &mut BaselineTolLog<'t>) -> R<Option<f64>> {
         let Some(kept) = c.pairs.first().map(|p| p.kept) else { return Ok(None) };
         let mut copy = self.clone();
         copy.apply(c);
@@ -294,6 +291,7 @@ impl Assembly<'_> {
                 }
             } else {
                 let orig_idx = if copy_idx >= fi { copy_idx + 1 } else { copy_idx };
+                log.through(self, orig_idx)?;
                 if log.failed.contains(&orig_idx) {
                     return Ok(None);
                 }
@@ -607,20 +605,24 @@ impl Assembly<'_> {
     }
 }
 
-/// Per-face vertex/edge tolerance raises recorded by running `face_pcurves` once on an unmodified
-/// copy of the assembly, so `read_takes` can replay only faces touching the collapsed pair while
-/// preserving exact earlier-face tolerance writes in face order.
-struct BaselineTolLog {
+/// Per-face vertex/edge tolerance raises recorded by running `face_pcurves` on an unmodified
+/// copy of the assembly, through the furthest face requested. The retained copy carries forward
+/// every preceding face's tolerance changes, including those made before a refusal.
+#[derive(Default)]
+struct BaselineTolLog<'t> {
+    copy: Option<Assembly<'t>>,
     raises: Vec<(Vec<(u32, f64)>, Vec<(u32, f64)>)>,
     failed: HashSet<usize>,
 }
 
-impl BaselineTolLog {
-    fn build(asm: &Assembly<'_>) -> R<Self> {
-        let mut copy = asm.clone();
-        let mut raises = Vec::new();
-        let mut failed = HashSet::new();
-        for fi in 0..copy.faces.len() {
+impl<'t> BaselineTolLog<'t> {
+    /// Extend the log in the read's face order only as far as the caller needs.
+    fn through(&mut self, asm: &Assembly<'t>, last: usize) -> R<()> {
+        if last < self.raises.len() {
+            return Ok(());
+        }
+        let copy = self.copy.get_or_insert_with(|| asm.clone());
+        for fi in self.raises.len()..last.saturating_add(1).min(copy.faces.len()) {
             super::go_on()?;
             let mut touched_edges = Vec::new();
             let mut touched_verts = Vec::new();
@@ -652,8 +654,8 @@ impl BaselineTolLog {
             let prev_v: Vec<(u32, f64)> = touched_verts.iter().filter_map(|&v| copy.vertices.get(v as usize).map(|x| (v, x.tolerance))).collect();
             let prev_e: Vec<(u32, f64)> = touched_edges.iter().filter_map(|&e| copy.edges.get(e as usize).map(|x| (e, x.tolerance))).collect();
             if copy.face_pcurves(fi).is_err() {
-                failed.insert(fi);
-                raises.push((Vec::new(), Vec::new()));
+                self.failed.insert(fi);
+                self.raises.push((Vec::new(), Vec::new()));
                 continue;
             }
             let mut v_raises = Vec::new();
@@ -672,8 +674,60 @@ impl BaselineTolLog {
                     e_raises.push((e, after));
                 }
             }
-            raises.push((v_raises, e_raises));
+            self.raises.push((v_raises, e_raises));
         }
-        Ok(Self { raises, failed })
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::brep::Curve as BCurve;
+
+    #[test]
+    fn baseline_log_extends_only_as_far_as_requested() {
+        let mut asm = Assembly::new(1e-6, None);
+        for face in 0..3u32 {
+            let x = 2.0 * f64::from(face);
+            let points = [[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]];
+            let vertices = points.map(|point| asm.add_vertex(point).unwrap());
+            let mut uses = Vec::new();
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let (edge, along) = asm
+                    .add_edge(
+                        u64::from(face) * 3 + i as u64,
+                        BCurve::Line { start: points[i], end: points[j] },
+                        [0.0, 1.0],
+                        [vertices[i], vertices[j]],
+                    )
+                    .unwrap();
+                uses.push((edge, along));
+            }
+            asm.add_face(
+                u64::from(face),
+                BSurface::Plane { origin: points[0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+                vec![Bound::Edges(uses)],
+                Some(0),
+                true,
+            )
+            .unwrap();
+        }
+        let mut log = BaselineTolLog::default();
+        assert!(log.copy.is_none());
+        log.through(&asm, 0).unwrap();
+        assert_eq!(log.raises.len(), 1);
+        assert!(log.failed.is_empty());
+        let first = log.raises.clone();
+        log.through(&asm, 0).unwrap();
+        assert_eq!(log.raises, first);
+        log.through(&asm, 2).unwrap();
+        assert_eq!(log.raises.len(), 3);
+        assert!(log.failed.is_empty());
+        let mut full = BaselineTolLog::default();
+        full.through(&asm, 2).unwrap();
+        assert_eq!(log.raises, full.raises);
+        assert_eq!(log.failed, full.failed);
     }
 }

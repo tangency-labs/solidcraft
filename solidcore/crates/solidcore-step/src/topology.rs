@@ -825,15 +825,14 @@ fn read_with<'a>(
             return Err(why);
         }
     };
-    let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
     let (smallest, what) = smallest_feature(&first.brep);
+    let Some(fine) = resolving_tolerance(smallest, stated) else { return Ok(first) };
+    let takes_in_every_gap = stated_read_takes_in_every_gap(&first.brep, stated);
     // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
     // `smallest` (measured directly via 3D surface projection, independent of pcurve fitting
     // error), no finer pcurve tolerance can reduce its gap below `smallest`, so `fine_read_holds`
     // is guaranteed to fail. That decides for the stated read only where it takes in every gap.
-    if stated_read_takes_in_every_gap(&first.brep, stated)
-        && let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, smallest)
-    {
+    if takes_in_every_gap && let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, smallest) {
         let mut solid = first;
         solid.notes.push(format!(
             "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its smallest feature), so it is read as stated"
@@ -854,7 +853,7 @@ fn read_with<'a>(
     };
     match second {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
-        Ok(solid) if !fine_read_holds(&solid.brep, smallest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
+        Ok(solid) if !fine_read_holds(&solid.brep, smallest) && takes_in_every_gap => {
             *budget = after;
             let widest = solid.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
             let mut solid = first;

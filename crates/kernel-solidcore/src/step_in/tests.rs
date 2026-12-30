@@ -5814,8 +5814,8 @@ fn expected_first_fill(ex: &Exchange, plan: &[u64], workers: usize) -> std::coll
     expected
 }
 
-/// The first fill weighs the assembly's distinct parts on several threads, and seeds exactly the
-/// parts the weights rank first (equal weights in file order), as weighing them one by one does.
+/// First fill weighs the distinct parts and seeds the first two batches on a parallel read
+/// (one on a single worker), with equal weights in file order and the same pending bound.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn first_fill_weighs_parts_on_threads_and_seeds_the_same_parts() {
@@ -5843,17 +5843,18 @@ fn first_fill_weighs_parts_on_threads_and_seeds_the_same_parts() {
     for workers in [1, 2, 4, 5] {
         let mut queue = parallel::Queue::test_queue(workers, 0);
         queue.fill(&reading.rd);
-        let expected = expected_first_fill(&ex, &plan, workers);
+        let seeds = if workers > 1 { workers * 2 } else { workers };
+        let expected = expected_first_fill(&ex, &plan, seeds);
         let seeded: Vec<usize> = (0..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
         let wanted: Vec<usize> = (0..plan.len()).filter(|&at| expected.contains(&plan[at])).collect();
         assert_eq!(seeded, wanted, "{workers} workers");
         assert_eq!(queue.pending_len(), 2 * MAX_WINDOW - 1);
     }
-    // Four workers: the three heaviest, then the earliest of the next weight.
+    // Four workers: both batches include the eight heavy parts.
     let mut queue = parallel::Queue::test_queue(4, 0);
     queue.fill(&reading.rd);
     let seeded_late: Vec<usize> = (2 * MAX_WINDOW..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
-    assert_eq!(seeded_late, [140, 150, 170, 190]);
+    assert_eq!(seeded_late, [140, 150, 155, 160, 170, 175, 180, 190]);
 
     // The assembled import is the same with one worker as with several.
     assert_same_import(&step_import_with_workers(&text, 1).unwrap(), &step_import_with_workers(&text, 4).unwrap());

@@ -1276,9 +1276,9 @@ impl Queue {
     pub fn fill(&mut self, reader: &super::Reader) {
         let limit = 2 * super::MAX_WINDOW - 1;
         let mut batch = Vec::new();
-        // On the first fill, compute weights for the remaining distinct items and seed up to
-        // `workers` heaviest parts from anywhere in the assembly so slow tail parts start right
-        // away without exceeding the two-window memory bound (#25383).
+        // On the first fill, compute weights for distinct items and seed two batches of heavy
+        // parts from across the assembly on parallel reads. A slow part in the second batch
+        // can start as soon as a worker finishes the first. The same two-window bound applies.
         if !self.seeded {
             // The threads `map_on_threads` starts run under this thread's stop token and watch.
             let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|stop| stop.is_stopped());
@@ -1321,10 +1321,11 @@ impl Queue {
             }
             self.seeded = true;
             heavy.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-            // Seed up to `workers` heaviest items while reserving at least a prefix slice inside
-            // the two-window pending limit so file-order publication keeps moving on high-core
-            // machines too.
-            let heavy_budget = self.workers.min(limit.saturating_sub(super::MAX_WINDOW / 2).max(1));
+            // Keep a second batch of heavy items ready for the first available workers, while
+            // reserving the same prefix slice for file-order publication. With only one worker,
+            // seeding a further batch cannot overlap the heavy work.
+            let heavy_batches = if self.workers > 1 { 2 } else { 1 };
+            let heavy_budget = self.workers.saturating_mul(heavy_batches).min(limit.saturating_sub(super::MAX_WINDOW / 2).max(1));
             for (plan_idx, _, _) in heavy.into_iter().take(heavy_budget) {
                 if self.pending.len() >= limit {
                     break;

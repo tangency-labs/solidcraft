@@ -89,7 +89,6 @@ use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
-use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
@@ -872,6 +871,15 @@ pub fn create_faces_with_curves(
         // First create the big face covering the whole surface.
         // (upstream reads pSurface->GetNaturalUVDomain() before its null check)
         let surface = surface.ok_or_else(|| invalid("no surface (upstream dereferences null)"))?;
+        // Plane projection and vertex-sector queries use the authoritative use
+        // lists. An observer could read the derived cache between edits, so only
+        // an observer-free planar construction may defer it.
+        let defer_boundary_cache = matches!(surface.kind(), SurfaceKind::Plane(_))
+            && !fenv
+                .env
+                .context
+                .as_deref()
+                .is_some_and(crate::geom::context::Context::has_notify_observers);
         let natural = surface.natural_uv_domain_with_nurb(k)?;
         let big = create_face_in_region_from_surface(k, b, region, Some(surface), &natural, fenv)?;
         out.shell = big.shell;
@@ -898,150 +906,171 @@ pub fn create_faces_with_curves(
             let mut first_v: Option<VertexId> = None;
             let mut f: Option<FaceId> = None;
 
-            for jj in 0..n_edges {
-                let slot = curve_total + jj;
-                let curve = curves_3d
-                    .get_mut(slot)
-                    .ok_or_else(|| invalid("loop counts exceed the curves"))?
-                    .take();
-                let last_edge = jj + 1 == n_edges;
-                let curve = curve.ok_or_else(|| failure(TopologyFailure::CurveSlotEmpty))?;
+            let loop_result = (|| -> Result<()> {
+                for jj in 0..n_edges {
+                    let slot = curve_total + jj;
+                    let curve = curves_3d
+                        .get_mut(slot)
+                        .ok_or_else(|| invalid("loop counts exceed the curves"))?
+                        .take();
+                    let last_edge = jj + 1 == n_edges;
+                    let curve = curve.ok_or_else(|| failure(TopologyFailure::CurveSlotEmpty))?;
 
-                let ivl = curve.natural_interval();
-                let (start_param, end_param, orient) =
-                    if *at(orientations, slot)? == OrientType::Opposite {
-                        (ivl.max(), ivl.min(), OrientType::Opposite)
-                    } else {
-                        (ivl.min(), ivl.max(), OrientType::Same)
-                    };
-                let start_pt = curve.evaluate_point(k, start_param)?;
-                let end_pt = curve.evaluate_point(k, end_param)?;
-
-                // find the face in which to create a new loop
-                let face = if let Some(face) = f {
-                    face
-                } else {
-                    {
-                        if v.is_some() {
-                            return Err(defect(
-                                "the loop has a vertex but no face, though the loop's face is \
-                                 chosen with its first vertex",
-                                crate::error::SM_ERR,
-                            ));
-                        }
-                        let face = if faces.len() == 1 {
-                            new_face
+                    let ivl = curve.natural_interval();
+                    let (start_param, end_param, orient) =
+                        if *at(orientations, slot)? == OrientType::Opposite {
+                            (ivl.max(), ivl.min(), OrientType::Opposite)
                         } else {
-                            let mut found = None;
-                            for &f1 in faces.iter().flatten() {
-                                let mut pc = PointClassification::<EntityRef>::new(tol);
-                                if face_caches.get(&f1).is_none_or(|c| !c.is_fresh(b)) {
-                                    face_caches.remove(&f1);
-                                    if let Some(built) = qf2::FacePointCache::new(
+                            (ivl.min(), ivl.max(), OrientType::Same)
+                        };
+                    let start_pt = curve.evaluate_point(k, start_param)?;
+                    let end_pt = curve.evaluate_point(k, end_param)?;
+
+                    // find the face in which to create a new loop
+                    let face = if let Some(face) = f {
+                        face
+                    } else {
+                        {
+                            if v.is_some() {
+                                return Err(defect(
+                                    "the loop has a vertex but no face, though the loop's face is \
+                                 chosen with its first vertex",
+                                    crate::error::SM_ERR,
+                                ));
+                            }
+                            let face = if faces.len() == 1 {
+                                new_face
+                            } else {
+                                let mut found = None;
+                                for &f1 in faces.iter().flatten() {
+                                    let mut pc = PointClassification::<EntityRef>::new(tol);
+                                    if face_caches.get(&f1).is_none_or(|c| !c.is_fresh(b)) {
+                                        face_caches.remove(&f1);
+                                        if let Some(built) = qf2::FacePointCache::new(
+                                            k,
+                                            b,
+                                            f1,
+                                            true,
+                                            "query::face::p1::point_3d_classify",
+                                        )? {
+                                            face_caches.insert(f1, built);
+                                        }
+                                    }
+                                    let cache_ref = face_caches.get(&f1);
+                                    qf1::point_3d_classify_cached(
                                         k,
                                         b,
                                         f1,
-                                        true,
-                                        "query::face::p1::point_3d_classify",
-                                    )? {
-                                        face_caches.insert(f1, built);
+                                        start_pt,
+                                        tol,
+                                        false,
+                                        &mut pc,
+                                        qf1::Point3dClassifyOptions::default(),
+                                        cache_ref,
+                                    )?;
+                                    if pc.point_class() == PointClassType::Face {
+                                        found = Some(f1);
+                                        break;
                                     }
                                 }
-                                let cache_ref = face_caches.get(&f1);
-                                qf1::point_3d_classify_cached(
-                                    k,
-                                    b,
-                                    f1,
-                                    start_pt,
-                                    tol,
-                                    false,
-                                    &mut pc,
-                                    qf1::Point3dClassifyOptions::default(),
-                                    cache_ref,
-                                )?;
-                                if pc.point_class() == PointClassType::Face {
-                                    found = Some(f1);
-                                    break;
-                                }
-                            }
-                            // Drop any cached face invalidated by lazy mutations (e.g. trim
-                            // creation or shared tolerance growth) during classification above.
-                            face_caches.retain(|_, c| c.is_fresh(b));
-                            // if face not found then use first "big" face
-                            match found {
-                                Some(face) => face,
-                                None => faces.first().copied().flatten().ok_or_else(|| {
-                                    defect(
-                                        "the first new face is gone, though faces are deleted \
+                                // Drop any cached face invalidated by lazy mutations (e.g. trim
+                                // creation or shared tolerance growth) during classification above.
+                                face_caches.retain(|_, c| c.is_fresh(b));
+                                // if face not found then use first "big" face
+                                match found {
+                                    Some(face) => face,
+                                    None => faces.first().copied().flatten().ok_or_else(|| {
+                                        defect(
+                                            "the first new face is gone, though faces are deleted \
                                          only after every loop is made",
-                                        SM_ERR_NULL_POINTER,
-                                    )
-                                })?,
-                            }
-                        };
-                        f = Some(face);
+                                            SM_ERR_NULL_POINTER,
+                                        )
+                                    })?,
+                                }
+                            };
+                            f = Some(face);
 
-                        // Make the first vertex of the loop:
-                        let (_loop, nv) = p9::make_vertex_loop(
+                            // Make the first vertex of the loop:
+                            let (_loop, nv) = p9::make_vertex_loop(
+                                b,
+                                face,
+                                start_pt,
+                                OrientType::Opposite,
+                                fenv.env,
+                            )?;
+                            vertex::set_tolerance(b, nv, tol, true, true)?;
+                            v = Some(nv);
+                            first_v = Some(nv);
+                            face
+                        }
+                    };
+
+                    // Make a new vertex if not the last edge (if last edge, take the first
+                    // vertex of the loop)
+                    let next_v = if last_edge {
+                        first_v
+                    } else {
+                        let (_loop, nv) = p9::make_vertex_loop_with_boundary_cache(
                             b,
                             face,
-                            start_pt,
+                            end_pt,
                             OrientType::Opposite,
                             fenv.env,
+                            defer_boundary_cache && jj > 0,
                         )?;
                         vertex::set_tolerance(b, nv, tol, true, true)?;
-                        v = Some(nv);
-                        first_v = Some(nv);
-                        face
+                        Some(nv)
+                    };
+
+                    // And the real action: make the edge for this curve:
+                    let mut made = EdgeInFace::default();
+                    let editing = b.editing_enabled();
+                    p5::make_edge_in_face_with_boundary_cache(
+                        k,
+                        b,
+                        editing,
+                        Some(face),
+                        v,
+                        next_v,
+                        curve,
+                        None,
+                        ivl,
+                        orient,
+                        tol,
+                        &mut made,
+                        Some(&mut *fenv.env),
+                        (defer_boundary_cache && !last_edge).then_some(jj),
+                    )?;
+                    out.curve_edges.push(made.edge);
+
+                    // A new face must be created when the loop exhausts:
+                    if last_edge && made.face.is_none() {
+                        return Err(failure(TopologyFailure::LoopSplitNoFace));
                     }
-                };
-
-                // Make a new vertex if not the last edge (if last edge, take the first
-                // vertex of the loop)
-                let next_v = if last_edge {
-                    first_v
-                } else {
-                    let (_loop, nv) =
-                        p9::make_vertex_loop(b, face, end_pt, OrientType::Opposite, fenv.env)?;
-                    vertex::set_tolerance(b, nv, tol, true, true)?;
-                    Some(nv)
-                };
-
-                // And the real action: make the edge for this curve:
-                let mut made = EdgeInFace::default();
-                let editing = b.editing_enabled();
-                p5::make_edge_in_face(
-                    k,
-                    b,
-                    editing,
-                    Some(face),
-                    v,
-                    next_v,
-                    curve,
-                    None::<BSplineCurve>,
-                    ivl,
-                    orient,
-                    tol,
-                    &mut made,
-                    Some(&mut *fenv.env),
-                )?;
-                out.curve_edges.push(made.edge);
-
-                // A new face must be created when the loop exhausts:
-                if last_edge && made.face.is_none() {
-                    return Err(failure(TopologyFailure::LoopSplitNoFace));
-                }
-                // Register any new face created:
-                if let Some(nf) = made.face {
-                    // new face must not be created before the loop is exhausted
-                    if !last_edge {
-                        return Err(failure(TopologyFailure::LoopSplitFaceEarly));
+                    // Register any new face created:
+                    if let Some(nf) = made.face {
+                        // new face must not be created before the loop is exhausted
+                        if !last_edge {
+                            return Err(failure(TopologyFailure::LoopSplitFaceEarly));
+                        }
+                        faces.push(Some(nf));
                     }
-                    faces.push(Some(nf));
-                }
 
-                // Update the current vertex:
-                v = next_v;
+                    // Update the current vertex:
+                    v = next_v;
+                }
+                Ok(())
+            })();
+            if let Err(error) = loop_result {
+                // The original error is the operation's outcome. If the private
+                // partially built boundary is still walkable, restore its cache
+                // before returning it to the caller.
+                if defer_boundary_cache {
+                    if let Some(face) = f {
+                        let _ = p9::sync_face_cache(b, face);
+                    }
+                }
+                return Err(error);
             }
             if let Some(target_face) = f {
                 let target_synced = face_caches.get_mut(&target_face).is_some_and(|cache| {
@@ -2012,6 +2041,7 @@ mod tests {
     use crate::geom::attribute::AttributeStore;
     use crate::math::det;
     use crate::math::Point2;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::plane::Plane;
 
     fn code(e: &SolidError) -> Option<i32> {
@@ -2157,6 +2187,73 @@ mod tests {
             Some(&TopologyFailure::UvDomainOutsideSurface)
         );
         assert!(!b.editing_enabled());
+    }
+
+    #[test]
+    fn long_planar_boundary_preserves_edge_uses_and_cached_order() {
+        const N: usize = 256;
+        let radius = 30.0;
+        let step = std::f64::consts::TAU / N as f64;
+        let points: Vec<_> = (0..N)
+            .map(|i| {
+                let (sin, cos) = det::sin_cos(step * i as f64);
+                [radius * cos, radius * sin, 0.0]
+            })
+            .collect();
+        let curves: Vec<_> = (0..N)
+            .map(|i| {
+                let a = points[i];
+                let z = points[(i + 1) % N];
+                if i % 2 == 0 {
+                    line(a, z)
+                } else {
+                    line(z, a)
+                }
+            })
+            .collect();
+        with_brep(|k, b, fenv| {
+            let (faces, mapping) =
+                create_planar_faces_with_3d_curves_and_edges(k, b, None, &curves, 1e-6, fenv)
+                    .unwrap();
+            assert_eq!(faces.len(), 1);
+            assert_eq!(mapping.len(), N);
+            assert_eq!(b.edge_list().len(), N);
+            assert_eq!(b.vertex_list().len(), N);
+            let face = faces[0];
+            let loops = face2::loops(b, face, false, None).unwrap();
+            assert_eq!(loops.len(), 1);
+            assert_eq!(b.face(face).unwrap().loops, loops);
+            let lp = loops[0];
+            let (primary, mate) = loopuse::loop_loopuses(b, lp).unwrap();
+            for lu in [primary, mate.unwrap()] {
+                let uses = loopuse::edgeuses(b, lu, None, None).unwrap();
+                assert_eq!(uses.len(), N);
+                for eu in uses {
+                    assert_eq!(
+                        b.edgeuse(eu).unwrap().owner,
+                        crate::topology::EdgeuseOwner::Loopuse(Some(lu))
+                    );
+                }
+            }
+            let expected_cache: Vec<_> = loopuse::loop_edgeuses(b, lp)
+                .unwrap()
+                .into_iter()
+                .map(|eu| {
+                    let record = b.edgeuse(eu).unwrap();
+                    crate::topology::LoopEdge {
+                        edge: record.edge.unwrap(),
+                        forward: record.orientation == OrientType::Same,
+                    }
+                })
+                .collect();
+            assert_eq!(b.loop_(lp).unwrap().edges, expected_cache);
+            let expected_area = 0.5 * N as f64 * radius * radius * det::sin(step);
+            let area = crate::mass::integrator::properties::face_area(k, b, face, 1e-6).unwrap();
+            assert!(
+                (area - expected_area).abs() < 1e-5,
+                "{area} != {expected_area}"
+            );
+        });
     }
 
     #[test]

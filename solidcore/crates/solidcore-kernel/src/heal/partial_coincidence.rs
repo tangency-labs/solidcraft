@@ -2858,28 +2858,14 @@ fn cut_one_trim_pole_piece(
     if p == 0 || pw.len() <= p + 1 || u.len() != pw.len() + p + 1 {
         return Ok(None);
     }
-    let mut pts3 = Vec::new();
-    let mut max_coord = 0.0_f64;
-    for q in pw {
-        let w = if q.w == NOW { 1.0 } else { q.w };
-        if !positive(w) {
-            return Ok(None);
-        }
-        let Ok(p3) = surface.evaluate_point(k, Point2::new(q.x / w, q.y / w)) else {
-            return Ok(None);
-        };
-        max_coord = max_coord.max(p3.x.abs() + p3.y.abs() + p3.z.abs());
-        pts3.push(p3);
-    }
     // The first copy of the terminal (clamped) knot run.
     let end = u.len().saturating_sub(p + 1);
     let table = knot_multiplicities(u);
     let mult_at = |idx: usize| table.get(idx).copied().unwrap_or((0, idx));
-    let rational = nurb.is_rational();
-    let original = Curve::from(bs.clone());
-    // Each enclosure reads one span (or, for an interior cut whose join moves, the trim
-    // once): a fixed number of them bounds the work of a trim with many collapsed spans.
-    let mut proofs_left = MAX_POLE_SPAN_PROOFS;
+    // Only C0 Bézier spans at an end or interior knot can be removed here. Read
+    // that topology of the knot vector first; a trim without such a span cannot
+    // be changed, so it needs no point evaluations on the surface at all.
+    let mut spans = Vec::new();
     let mut i = p;
     while i < end {
         k.check_cancelled(OP)?;
@@ -2899,198 +2885,221 @@ fn cut_one_trim_pole_piece(
         let is_last = next == end && i > p && mult_a == p && mult_b > p;
         let is_interior = i > p && last_b < end && mult_a == p && mult_b == p;
         if is_first || is_last || is_interior {
-            let anchor_idx = if is_first { last_a } else { first };
-            let Some(&anchor_pt) = pts3.get(anchor_idx) else {
-                break;
-            };
-            // A cheap filter only: the images of the span's control points.
-            let mut max_d = 0.0_f64;
-            for j in first..=last_a {
-                let Some(&pt) = pts3.get(j) else {
-                    max_d = f64::INFINITY;
-                    break;
-                };
-                max_d = max_d.max(bounds::points(anchor_pt, pt)?);
-            }
-            let (Some(&a_val), Some(&b_val)) = (u.get(last_a), u.get(next)) else {
-                break;
-            };
-            // The certificate: the whole span's image against the retained join point. Both
-            // knots bounding the span have at least `p` copies, so its own control points and
-            // a clamped Bézier knot vector are the span exactly.
-            let span_d = if max_d <= pole_tol {
-                if proofs_left == 0 {
-                    return Ok(None);
-                }
-                proofs_left -= 1;
-                let Some(span_pts) = pw.get(first..=last_a) else {
-                    break;
-                };
-                let span_knots: Vec<f64> = std::iter::repeat_n(a_val, p + 1)
-                    .chain(std::iter::repeat_n(b_val, p + 1))
-                    .collect();
-                match Nurbs::new(span_pts.to_vec(), p, span_knots) {
-                    Ok(span) => trim_image_distance_to_point(
-                        k,
-                        surface,
-                        &Curve::from(BSplineCurve::from_nurb(span, 2, rational)),
-                        [a_val, b_val],
-                        anchor_pt,
-                    )?,
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-            if let Some(span_d) = span_d.filter(|&d| d <= pole_tol) {
-                let u_orig_min = u.first().copied().unwrap_or(0.0);
-                let u_orig_max = u.last().copied().unwrap_or(1.0);
-                let mut retained_move = 0.0_f64;
-                let (cpts, mut knots): (Vec<CPoint>, Vec<f64>) = if is_first {
-                    let Some(c_slice) = pw.get(last_a..) else {
-                        break;
-                    };
-                    let Some(k_slice) = u.get(next..) else {
-                        break;
-                    };
-                    (
-                        c_slice.to_vec(),
-                        std::iter::once(b_val)
-                            .chain(k_slice.iter().copied())
-                            .collect(),
-                    )
-                } else if is_last {
-                    let Some(c_slice) = pw.get(..=first) else {
-                        break;
-                    };
-                    let Some(k_slice) = u.get(..=last_a) else {
-                        break;
-                    };
-                    (
-                        c_slice.to_vec(),
-                        k_slice
-                            .iter()
-                            .copied()
-                            .chain(std::iter::once(a_val))
-                            .collect(),
-                    )
-                } else {
-                    // The join keeps the removed span's first point, which also ends the span
-                    // before; the span after loses its own first point (the removed span's
-                    // last). Scaling every homogeneous point after the cut by the ratio of the
-                    // two weights leaves each later span's shape as it was and gives the span
-                    // after the join's weight, so only the join's position moves it.
-                    let (Some(&q_join), Some(&q_dropped)) = (pw.get(first), pw.get(last_a)) else {
-                        break;
-                    };
-                    let scale = if rational {
-                        let ratio = q_join.w / q_dropped.w;
-                        if !positive(ratio) || !ratio.is_finite() {
-                            break;
-                        }
-                        ratio
-                    } else {
-                        1.0
-                    };
-                    let len = b_val - a_val;
-                    let c_vec: Vec<CPoint> = pw
-                        .iter()
-                        .enumerate()
-                        .filter(|&(j, _)| j <= first || j > last_a)
-                        .map(|(j, q)| {
-                            if j > last_a && rational {
-                                CPoint {
-                                    x: q.x * scale,
-                                    y: q.y * scale,
-                                    // (a 2D trim's `NOZ` marks its storage, not a coordinate)
-                                    z: if q.z == NOZ { NOZ } else { q.z * scale },
-                                    w: q.w * scale,
-                                }
-                            } else {
-                                *q
-                            }
-                        })
-                        .collect();
-                    let k_vec: Vec<f64> = u
-                        .iter()
-                        .enumerate()
-                        .filter(|&(j, _)| j < next || j > last_b)
-                        .map(|(j, &t)| if j > last_b { t - len } else { t })
-                        .collect();
-                    // The span after the join, before and after the cut, under the knot shift.
-                    let Some(&c_val) = last_b.checked_add(1).and_then(|j| u.get(j)) else {
-                        break;
-                    };
-                    // Where the join is where the span after started, the rescaled span is that
-                    // span exactly (up to the scaling's rounding, counted below with the other
-                    // rational rounding); otherwise its move is certified.
-                    let join_w = if rational { q_join.w } else { 1.0 };
-                    let dropped_w = if rational { q_dropped.w } else { 1.0 };
-                    let same_join = q_join.x / join_w == q_dropped.x / dropped_w
-                        && q_join.y / join_w == q_dropped.y / dropped_w;
-                    if same_join {
-                        (c_vec, k_vec)
-                    } else {
-                        if proofs_left == 0 {
-                            return Ok(None);
-                        }
-                        proofs_left -= 1;
-                        let unmapped = Nurbs::new(c_vec.clone(), p, k_vec.clone())?;
-                        let cut_curve = Curve::from(BSplineCurve::from_nurb(unmapped, 2, rational));
-                        let (Some(before), Some(after)) = (
-                            trim_image(k, surface, &original)?,
-                            trim_image(k, surface, &cut_curve)?,
-                        ) else {
-                            i = next;
-                            continue;
-                        };
-                        match bounds::curves(&before, [b_val, c_val], &after, [a_val, c_val - len])
-                        {
-                            Ok(d) if d.is_finite() && d <= pole_tol => retained_move = d,
-                            Err(e) if e.is_cancelled() => return Err(e),
-                            _ => {
-                                i = next;
-                                continue;
-                            }
-                        }
-                        (c_vec, k_vec)
-                    }
-                };
-                // Remap knots back onto `[u_orig_min, u_orig_max]` so `UVTrimCurve->Ivl == Edge->Ivl`
-                // (`SmEdgeuse::Test #25`) holds identically after dropping a degenerate span.
-                let k_lo = knots.first().copied().unwrap_or(u_orig_min);
-                let k_hi = knots.last().copied().unwrap_or(u_orig_max);
-                let k_span = k_hi - k_lo;
-                let orig_span = u_orig_max - u_orig_min;
-                if positive(k_span)
-                    && positive(orig_span)
-                    && ((k_lo - u_orig_min).abs() > 0.0 || (k_hi - u_orig_max).abs() > 0.0)
-                {
-                    let k_len = knots.len();
-                    for (idx, kv) in knots.iter_mut().enumerate() {
-                        if idx <= p {
-                            *kv = u_orig_min;
-                        } else if idx + p + 1 >= k_len {
-                            *kv = u_orig_max;
-                        } else {
-                            *kv = u_orig_min + (*kv - k_lo) / k_span * orig_span;
-                        }
-                    }
-                }
-                let cut = Nurbs::new(cpts, p, knots)?;
-                let curve = Curve::from(BSplineCurve::from_nurb(cut, 2, rational));
-                let bound = crate::geom::certified::next_up(
-                    span_d.max(retained_move)
-                        + if rational {
-                            4.0 * f64::EPSILON * max_coord
-                        } else {
-                            0.0
-                        },
-                );
-                return Ok(Some((curve, bound)));
-            }
+            spans.push((first, last_a, next, last_b, is_first, is_last));
         }
         i = next;
+    }
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let mut pts3 = Vec::new();
+    let mut max_coord = 0.0_f64;
+    for q in pw {
+        let w = if q.w == NOW { 1.0 } else { q.w };
+        if !positive(w) {
+            return Ok(None);
+        }
+        let Ok(p3) = surface.evaluate_point(k, Point2::new(q.x / w, q.y / w)) else {
+            return Ok(None);
+        };
+        max_coord = max_coord.max(p3.x.abs() + p3.y.abs() + p3.z.abs());
+        pts3.push(p3);
+    }
+    let rational = nurb.is_rational();
+    let mut original = None;
+    // Each enclosure reads one span (or, for an interior cut whose join moves, the trim
+    // once): a fixed number of them bounds the work of a trim with many collapsed spans.
+    let mut proofs_left = MAX_POLE_SPAN_PROOFS;
+    for (first, last_a, next, last_b, is_first, is_last) in spans {
+        k.check_cancelled(OP)?;
+        let anchor_idx = if is_first { last_a } else { first };
+        let Some(&anchor_pt) = pts3.get(anchor_idx) else {
+            break;
+        };
+        // A cheap filter only: the images of the span's control points.
+        let mut max_d = 0.0_f64;
+        for j in first..=last_a {
+            let Some(&pt) = pts3.get(j) else {
+                max_d = f64::INFINITY;
+                break;
+            };
+            max_d = max_d.max(bounds::points(anchor_pt, pt)?);
+        }
+        let (Some(&a_val), Some(&b_val)) = (u.get(last_a), u.get(next)) else {
+            break;
+        };
+        // The certificate: the whole span's image against the retained join point. Both
+        // knots bounding the span have at least `p` copies, so its own control points and
+        // a clamped Bézier knot vector are the span exactly.
+        let span_d = if max_d <= pole_tol {
+            if proofs_left == 0 {
+                return Ok(None);
+            }
+            proofs_left -= 1;
+            let Some(span_pts) = pw.get(first..=last_a) else {
+                break;
+            };
+            let span_knots: Vec<f64> = std::iter::repeat_n(a_val, p + 1)
+                .chain(std::iter::repeat_n(b_val, p + 1))
+                .collect();
+            match Nurbs::new(span_pts.to_vec(), p, span_knots) {
+                Ok(span) => trim_image_distance_to_point(
+                    k,
+                    surface,
+                    &Curve::from(BSplineCurve::from_nurb(span, 2, rational)),
+                    [a_val, b_val],
+                    anchor_pt,
+                )?,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(span_d) = span_d.filter(|&d| d <= pole_tol) {
+            let u_orig_min = u.first().copied().unwrap_or(0.0);
+            let u_orig_max = u.last().copied().unwrap_or(1.0);
+            let mut retained_move = 0.0_f64;
+            let (cpts, mut knots): (Vec<CPoint>, Vec<f64>) = if is_first {
+                let Some(c_slice) = pw.get(last_a..) else {
+                    break;
+                };
+                let Some(k_slice) = u.get(next..) else {
+                    break;
+                };
+                (
+                    c_slice.to_vec(),
+                    std::iter::once(b_val)
+                        .chain(k_slice.iter().copied())
+                        .collect(),
+                )
+            } else if is_last {
+                let Some(c_slice) = pw.get(..=first) else {
+                    break;
+                };
+                let Some(k_slice) = u.get(..=last_a) else {
+                    break;
+                };
+                (
+                    c_slice.to_vec(),
+                    k_slice
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(a_val))
+                        .collect(),
+                )
+            } else {
+                // The join keeps the removed span's first point, which also ends the span
+                // before; the span after loses its own first point (the removed span's
+                // last). Scaling every homogeneous point after the cut by the ratio of the
+                // two weights leaves each later span's shape as it was and gives the span
+                // after the join's weight, so only the join's position moves it.
+                let (Some(&q_join), Some(&q_dropped)) = (pw.get(first), pw.get(last_a)) else {
+                    break;
+                };
+                let scale = if rational {
+                    let ratio = q_join.w / q_dropped.w;
+                    if !positive(ratio) || !ratio.is_finite() {
+                        break;
+                    }
+                    ratio
+                } else {
+                    1.0
+                };
+                let len = b_val - a_val;
+                let c_vec: Vec<CPoint> = pw
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j <= first || j > last_a)
+                    .map(|(j, q)| {
+                        if j > last_a && rational {
+                            CPoint {
+                                x: q.x * scale,
+                                y: q.y * scale,
+                                // (a 2D trim's `NOZ` marks its storage, not a coordinate)
+                                z: if q.z == NOZ { NOZ } else { q.z * scale },
+                                w: q.w * scale,
+                            }
+                        } else {
+                            *q
+                        }
+                    })
+                    .collect();
+                let k_vec: Vec<f64> = u
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j < next || j > last_b)
+                    .map(|(j, &t)| if j > last_b { t - len } else { t })
+                    .collect();
+                // The span after the join, before and after the cut, under the knot shift.
+                let Some(&c_val) = last_b.checked_add(1).and_then(|j| u.get(j)) else {
+                    break;
+                };
+                // Where the join is where the span after started, the rescaled span is that
+                // span exactly (up to the scaling's rounding, counted below with the other
+                // rational rounding); otherwise its move is certified.
+                let join_w = if rational { q_join.w } else { 1.0 };
+                let dropped_w = if rational { q_dropped.w } else { 1.0 };
+                let same_join = q_join.x / join_w == q_dropped.x / dropped_w
+                    && q_join.y / join_w == q_dropped.y / dropped_w;
+                if same_join {
+                    (c_vec, k_vec)
+                } else {
+                    if proofs_left == 0 {
+                        return Ok(None);
+                    }
+                    proofs_left -= 1;
+                    let unmapped = Nurbs::new(c_vec.clone(), p, k_vec.clone())?;
+                    let cut_curve = Curve::from(BSplineCurve::from_nurb(unmapped, 2, rational));
+                    let original = original.get_or_insert_with(|| Curve::from(bs.clone()));
+                    let (Some(before), Some(after)) = (
+                        trim_image(k, surface, original)?,
+                        trim_image(k, surface, &cut_curve)?,
+                    ) else {
+                        continue;
+                    };
+                    match bounds::curves(&before, [b_val, c_val], &after, [a_val, c_val - len]) {
+                        Ok(d) if d.is_finite() && d <= pole_tol => retained_move = d,
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        _ => {
+                            continue;
+                        }
+                    }
+                    (c_vec, k_vec)
+                }
+            };
+            // Remap knots back onto `[u_orig_min, u_orig_max]` so `UVTrimCurve->Ivl == Edge->Ivl`
+            // (`SmEdgeuse::Test #25`) holds identically after dropping a degenerate span.
+            let k_lo = knots.first().copied().unwrap_or(u_orig_min);
+            let k_hi = knots.last().copied().unwrap_or(u_orig_max);
+            let k_span = k_hi - k_lo;
+            let orig_span = u_orig_max - u_orig_min;
+            if positive(k_span)
+                && positive(orig_span)
+                && ((k_lo - u_orig_min).abs() > 0.0 || (k_hi - u_orig_max).abs() > 0.0)
+            {
+                let k_len = knots.len();
+                for (idx, kv) in knots.iter_mut().enumerate() {
+                    if idx <= p {
+                        *kv = u_orig_min;
+                    } else if idx + p + 1 >= k_len {
+                        *kv = u_orig_max;
+                    } else {
+                        *kv = u_orig_min + (*kv - k_lo) / k_span * orig_span;
+                    }
+                }
+            }
+            let cut = Nurbs::new(cpts, p, knots)?;
+            let curve = Curve::from(BSplineCurve::from_nurb(cut, 2, rational));
+            let bound = crate::geom::certified::next_up(
+                span_d.max(retained_move)
+                    + if rational {
+                        4.0 * f64::EPSILON * max_coord
+                    } else {
+                        0.0
+                    },
+            );
+            return Ok(Some((curve, bound)));
+        }
     }
     Ok(None)
 }
@@ -3120,7 +3129,7 @@ fn plan_trim_pole_cuts(
     interval: [f64; 2],
     limits: PoleCutLimits,
 ) -> Result<Option<Curve>> {
-    let mut cur_bs = bs.clone();
+    let mut cur_bs = std::borrow::Cow::Borrowed(bs);
     let mut cur_curve: Option<Curve> = None;
     let mut total_move = 0.0_f64;
     for _ in 0..8 {
@@ -3136,7 +3145,7 @@ fn plan_trim_pole_cuts(
         let Some(next_bs) = b_spline_of(&next_c) else {
             return Ok(None);
         };
-        cur_bs = next_bs.clone();
+        cur_bs = std::borrow::Cow::Owned(next_bs.clone());
         cur_curve = Some(next_c);
     }
     let Some(cur_curve) = cur_curve else {
@@ -3198,6 +3207,10 @@ fn repair_trim_pole_spans_on_valid_edges(
         for v in [vs, ve].into_iter().flatten() {
             max_move_cap = max_move_cap.min(vertex::tolerance(b, v)?);
         }
+        // Mated uses can name the very same trim on the same face. An unchanged
+        // negative plan is valid for either use; any check/edit may write the body
+        // and ends this local memo.
+        let mut no_plan = BTreeSet::new();
         for eu in edge::edgeuses(b, e, None, None)? {
             if b.edgeuse(eu).is_err() {
                 continue;
@@ -3205,9 +3218,14 @@ fn repair_trim_pole_spans_on_valid_edges(
             let Some(f) = eu1::face(b, eu)? else {
                 continue;
             };
-            let (Some(trim), _) = eu1::uv_trim_curve(b, eu)? else {
+            let (Some(trim), holder) = eu1::uv_trim_curve(b, eu)? else {
                 continue;
             };
+            let memo_key = holder.map(|holder| (f, holder));
+            if memo_key.is_some_and(|key| no_plan.contains(&key)) {
+                k.check_cancelled(OP)?;
+                continue;
+            }
             let Some(bs) = b_spline_of(trim) else {
                 continue;
             };
@@ -3238,8 +3256,12 @@ fn repair_trim_pole_spans_on_valid_edges(
                 },
             )?
             else {
+                if let Some(key) = memo_key {
+                    no_plan.insert(key);
+                }
                 continue;
             };
+            no_plan.clear();
             let before_local = if use_local_check {
                 let rep = check_brep_local(k, b, CheckLevel::Level2, &[f], &[e])?;
                 let before_15 = rep.failures().filter(|r| r.test_index == 15).count();

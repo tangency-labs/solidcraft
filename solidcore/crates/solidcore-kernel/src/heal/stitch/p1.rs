@@ -1252,12 +1252,16 @@ impl<'c> Stitch<'c> {
         half: InfiniteHalf,
         delete: EdgeId,
         inside: Option<&[FaceuseId]>,
+        deleted_faces: Option<Vec<FaceId>>,
         run: Option<&mut EdgeGlues>,
     ) -> Result<()> {
         // (not upstream, #18166: the join's pending cover, taken before the glue deletes
-        // `delete`; see `JoinCover`)
+        // `delete`; see `JoinCover`). The general stitching driver already has this
+        // same face list; callers that have not read it supply None.
         let pending = if keep == delete {
             None
+        } else if let Some(faces) = deleted_faces {
+            Some(JoinCover { edge: keep, faces })
         } else {
             Some(Self::join_cover(b, keep, delete)?)
         };
@@ -1329,16 +1333,18 @@ impl<'c> Stitch<'c> {
         }
         // (the faces of each live edge, once each, in the order the joins ran)
         let mut edges: Vec<(EdgeId, Vec<FaceId>)> = Vec::new();
+        let mut edge_indices = BTreeMap::new();
         for cover in &pending {
             if b.edge(cover.edge).is_err() {
                 continue;
             }
-            let at = if let Some(at) = edges.iter().position(|(e, _)| *e == cover.edge) {
-                at
-            } else {
+            // Keep the first occurrence order in edges, but index each group
+            // rather than searching the growing list again.
+            let at = *edge_indices.entry(cover.edge).or_insert_with(|| {
+                let at = edges.len();
                 edges.push((cover.edge, Vec::new()));
-                edges.len() - 1
-            };
+                at
+            });
             let Some((_, faces)) = edges.get_mut(at) else {
                 continue;
             };
@@ -2534,6 +2540,7 @@ impl<'c> Stitch<'c> {
                         test_e,
                         None,
                         None,
+                        None,
                     ) {
                         Ok(()) => {
                             out.glued.push(e);
@@ -2765,7 +2772,7 @@ pub(crate) fn glue_edges_searching(
     delete: EdgeId,
     inside_faceuses: Option<&[FaceuseId]>,
 ) -> Result<()> {
-    let mut run = EdgeGlues::begin(k, b);
+    let mut run = EdgeGlues::begin(k, b, false);
     let r = run.glue(
         k,
         b,
@@ -2791,18 +2798,42 @@ pub(crate) fn glue_edges_searching(
 pub(crate) struct EdgeGlues {
     tag: std::sync::Weak<()>,
     state: crate::topology::brep::p2::ArenaNotifyState,
+    no_wire_edges: bool,
 }
 
 impl EdgeGlues {
     /// Takes `b`'s attributes for the run. The caller [`Self::end`]s it whatever its glues
     /// return.
-    pub(crate) fn begin(k: &mut Kernel, b: &mut Brep) -> Self {
+    pub(crate) fn begin(k: &mut Kernel, b: &mut Brep, stitch_pass: bool) -> Self {
+        // A glue can delete a wire or turn one into a face-bounded edge, but
+        // cannot turn a face-bounded edge into a wire. In a full stitch pass,
+        // prove once that all listed edge uses belong to loops. This avoids
+        // each shell merge looking for wires across the entire B-rep.
+        // Unknown or broken links keep the ordinary wire search.
+        let no_wire_edges = stitch_pass
+            && b.edge_list().iter().all(|&id| {
+                b.edge(id).is_ok_and(|edge| {
+                    !edge.edgeuses.is_empty()
+                        && edge.edgeuses.iter().all(|&eu| {
+                            b.edgeuse(eu).is_ok_and(|use_| {
+                                matches!(
+                                    use_.owner,
+                                    crate::topology::EdgeuseOwner::Loopuse(Some(_))
+                                )
+                            })
+                        })
+                })
+            });
         let (tag, records) = take_arena_records(k, b);
         let serial = k.context.issued_brep_serial(b.notify_identity());
         let state = crate::topology::brep::p2::ArenaNotifyState::with_attributes_of_reusing(
             records, b, serial,
         );
-        Self { tag, state }
+        Self {
+            tag,
+            state,
+            no_wire_edges,
+        }
     }
 
     /// One glue of the run ([`glue_edges_searching`]).
@@ -2821,8 +2852,9 @@ impl EdgeGlues {
     ) -> Result<()> {
         let serial = k.context.issued_brep_serial(b.notify_identity());
         self.state.ready_for_next_edit(b, serial);
+        let no_wire_edges = self.no_wire_edges;
         let state = &mut self.state;
-        Context::with_notification_context(k, |k, context| {
+        let result = Context::with_notification_context(k, |k, context| {
             let mut env = state.env(Some(context));
             crate::topology::brep::p7::glue_edges_general_searching(
                 k,
@@ -2834,9 +2866,16 @@ impl EdgeGlues {
                 half,
                 Some(delete),
                 inside_faceuses,
+                no_wire_edges,
                 &mut env,
             )
-        })?
+        })
+        .and_then(core::convert::identity);
+        if result.is_err() {
+            // An ignored failure can leave a partial edit.
+            self.no_wire_edges = false;
+        }
+        result
     }
 
     /// Gives `b` its attributes back, and the kernel its record map.
@@ -3839,6 +3878,25 @@ mod tests {
         assert!(k.context.user_notify_callback().is_some());
         glue_edges_general(&mut k, &mut b, e0, OrientType::Same, 0.0, false, e0, None).unwrap();
         assert_eq!(events.lock().unwrap().len(), seen);
+    }
+
+    #[test]
+    fn stitch_pass_reuses_wire_absence_only_for_face_bounded_edges() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let run = EdgeGlues::begin(&mut k, &mut b, true);
+        assert!(run.no_wire_edges);
+        run.end(&mut k, &mut b).unwrap();
+
+        let shell = b
+            .add_shell_record(crate::topology::Shell::default())
+            .unwrap();
+        edges_between(&mut b, EdgeuseOwner::Shell(Some(shell)), 1);
+        let run = EdgeGlues::begin(&mut k, &mut b, true);
+        assert!(!run.no_wire_edges);
+        run.end(&mut k, &mut b).unwrap();
     }
 
     #[test]

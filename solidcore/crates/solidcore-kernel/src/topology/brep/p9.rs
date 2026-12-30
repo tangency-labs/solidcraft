@@ -1177,12 +1177,27 @@ pub fn make_vertex_loop(
     orientation: OrientType,
     env: &mut edge::NotifyEnv<'_>,
 ) -> Result<(LoopId, VertexId)> {
+    make_vertex_loop_with_boundary_cache(b, face, point, orientation, env, false)
+}
+
+/// Add an isolated vertex loop while the curve-loop builder is extending its
+/// private boundary. The face's loop list is current; only that boundary's edge
+/// cache may be deferred until its closing edge is inserted.
+pub(crate) fn make_vertex_loop_with_boundary_cache(
+    b: &mut Brep,
+    face: FaceId,
+    point: Point3,
+    orientation: OrientType,
+    env: &mut edge::NotifyEnv<'_>,
+    boundary_cache_deferred: bool,
+) -> Result<(LoopId, VertexId)> {
     b.face(face)?;
     let listened = env
         .context
         .as_deref()
         .is_some_and(crate::geom::context::Context::has_notify_observers);
-    let face_loops_synced = !listened && b.is_face_cache_synced(face);
+    let boundary_cache_deferred = boundary_cache_deferred && !listened;
+    let face_loops_synced = !listened && (boundary_cache_deferred || b.is_face_cache_synced(face));
     face_notify(b, face, env, NotifyOperation::PreEdit)?;
     // the caller's face as supplied: checked before any record is made, so a face without
     // face uses leaves the B-rep as it was
@@ -1266,7 +1281,9 @@ pub fn make_vertex_loop(
     } else {
         sync_face_cache(b, face)?;
     }
-    b.mark_faces_cache_synced(face, None);
+    if !boundary_cache_deferred {
+        b.mark_faces_cache_synced(face, None);
+    }
     Ok((loop_, vertex))
 }
 
@@ -1336,7 +1353,7 @@ fn brep_notify(
             return Err(SolidError::invalid_input(
                 OP,
                 "unsupported construction notification",
-            ))
+            ));
         }
     };
     ignore_status(brep_notify_call(b, env, operation, data))
@@ -2242,6 +2259,20 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
     env: &mut edge::NotifyEnv<'_>,
     curve_identity: CurveIdentity<'_>,
 ) -> Result<EdgeInFaceOutput> {
+    make_edge_in_face_with_boundary_cache(k, b, input, env, curve_identity, None)
+}
+
+/// The observer-free planar curve-loop builder knows how many edges it has
+/// already added to its open boundary. Extend the authoritative use lists, but
+/// leave its derived edge cache to the regular closing-edge synchronization.
+pub(crate) fn make_edge_in_face_with_boundary_cache(
+    k: &Kernel,
+    b: &mut Brep,
+    input: EdgeInFaceInput,
+    env: &mut edge::NotifyEnv<'_>,
+    curve_identity: CurveIdentity<'_>,
+    boundary_edges: Option<usize>,
+) -> Result<EdgeInFaceOutput> {
     use crate::topology::{
         face::{p1 as fp1, p2 as fp2},
         loopuse as lu,
@@ -2285,6 +2316,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         .context
         .as_deref()
         .is_some_and(crate::geom::context::Context::has_notify_observers);
+    let boundary_edges = boundary_edges.filter(|_| !listened);
     let face_synced_before = !listened && b.is_face_cache_synced(face);
     let start_vertex = required(b.vertexuse(start)?.vertex, "start VU without vertex")?;
     let end_vertex = required(b.vertexuse(end)?.vertex, "end VU without vertex")?;
@@ -2743,8 +2775,26 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         if b.faceuse(fu)?.orientation != OrientType::Same {
             core::mem::swap(&mut top, &mut bottom);
         }
-        lu::collect_edgeuses(b, top, Some(eu1))?;
-        lu::collect_edgeuses(b, bottom, Some(eu2))?;
+        // Joining an isolated vertex to the builder's existing boundary
+        // inserts two new uses into each cycle. All old uses already belong
+        // to the retained loop, so only a changed owner needs to be written.
+        // Keep the general walk for other merges and its existing length bound.
+        let removed_lu = required(b.loop_(delete)?.loopuse, "deleted loop without loopuse")?;
+        let old_owner = if start_loop == keep { start_lu } else { end_lu };
+        let can_extend = boundary_edges.is_some_and(|edges| {
+            u64::try_from(edges).is_ok_and(|edges| edges < lu::MAX_COLLECT_STEPS / 2)
+        }) && lu::is_vertex_loopuse(b, removed_lu)?
+            && (lu::is_vertex_loopuse(b, top)? || old_owner == top);
+        if can_extend {
+            for (eu, owner) in [(eu1, top), (eu4, top), (eu2, bottom), (eu3, bottom)] {
+                b.edgeuse_mut(eu)?.owner = crate::topology::EdgeuseOwner::Loopuse(Some(owner));
+            }
+            b.loopuse_mut(top)?.start = LoopuseStart::Edgeuse(Some(eu1));
+            b.loopuse_mut(bottom)?.start = LoopuseStart::Edgeuse(Some(eu2));
+        } else {
+            lu::collect_edgeuses(b, top, Some(eu1))?;
+            lu::collect_edgeuses(b, bottom, Some(eu2))?;
+        }
         remove_old_loop_vertices(b, start)?;
         remove_old_loop_vertices(b, end)?;
         redistribute_seam_trims(k, b, edge_id, original_trim_owner, seam, &domain)?;
@@ -2811,7 +2861,25 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         vertex::set_tolerance(b, end_vertex, 2.0 * end_gap, true, true)?;
     }
     // These skeleton caches are derived from the authoritative use lists.
-    if face_synced_before {
+    // A private open curve boundary can leave its edge list stale until closure;
+    // the face's loop list and the owner back-pointers still remain current.
+    let deferred = if let (
+        Some(_),
+        FaceCacheDelta::MergedLoops {
+            keep,
+            delete_removed_from_face,
+        },
+    ) = (boundary_edges, &cache_delta)
+    {
+        if !delete_removed_from_face {
+            sync_face_loops_only(b, face)?;
+        }
+        b.loop_mut(*keep)?.face = face;
+        true
+    } else {
+        false
+    };
+    if !deferred && face_synced_before {
         match cache_delta {
             FaceCacheDelta::SplitFace {
                 new_face,
@@ -2853,14 +2921,16 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
                 sync_loop_cache(b, face, keep)?;
             }
         }
-    } else {
+    } else if !deferred {
         sync_face_cache(b, face)?;
         if let Some(new_face) = output.face {
             sync_face_cache(b, new_face)?;
         }
     }
     sync_edge_cache(b, edge_id)?;
-    b.mark_faces_cache_synced(face, output.face);
+    if !deferred {
+        b.mark_faces_cache_synced(face, output.face);
+    }
     Ok(output)
 }
 
@@ -3181,7 +3251,7 @@ fn shell_post_insert(
                 return Err(SolidError::invalid_input(
                     OP,
                     "faceuse insertion into a non-faceuse shell",
-                ))
+                ));
             }
         }
     };
@@ -3210,7 +3280,7 @@ fn shell_post_insert(
             return Err(SolidError::invalid_input(
                 OP,
                 "new faceuse missing from shell list",
-            ))
+            ));
         }
     };
     for (i, &fu) in members.iter().enumerate() {
@@ -3326,7 +3396,7 @@ fn sync_loop_cache(b: &mut Brep, face: FaceId, loop_: LoopId) -> Result<()> {
     Ok(())
 }
 
-fn sync_face_cache(b: &mut Brep, face: FaceId) -> Result<()> {
+pub(crate) fn sync_face_cache(b: &mut Brep, face: FaceId) -> Result<()> {
     let loops = crate::topology::face::p2::loops(b, face, false, None)?;
     b.face_mut(face)?.loops.clone_from(&loops);
     for loop_ in loops {

@@ -55,6 +55,8 @@ mod tracked;
 mod walls;
 mod wound;
 
+type ExactFacePcurves = Vec<Vec<Option<Curve2>>>;
+
 /// Most control points in one direction of a schema spline.
 pub(crate) const MAX_SPLINE_POINTS: usize = solidcore_record::brep::MAX_SPLINE_CONTROLS;
 /// Control points one part of a wound edge's pcurve is held to. Half of the `4_096` cap this
@@ -1122,7 +1124,13 @@ impl<'t> Assembly<'t> {
     /// states. Its closed-form pcurve then has its ends put in the box, which the pcurves'
     /// construction asks for; the record's tolerances cover the move as before (`onto_form`,
     /// `raise_edges`).
-    fn measure_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], form_box: Option<[[f64; 2]; 2]>, loop_count: usize) -> R<()> {
+    fn measure_edges(
+        &mut self,
+        surface: &BSurface,
+        edge_loops: &[Vec<(u32, bool)>],
+        form_box: Option<[[f64; 2]; 2]>,
+        loop_count: usize,
+    ) -> R<Option<ExactFacePcurves>> {
         // Only where the nearest point is in closed form: on a spline the search may settle on
         // another part of the surface, or on its boundary for a point a hair past it, and report a
         // gap the edge does not have (2.9 mm on Poppy Humanoid's leg shells, whose edges lie within
@@ -1132,7 +1140,7 @@ impl<'t> Assembly<'t> {
             return self.measure_boundary_edges(surface, edge_loops, form_box, loop_count);
         }
         if !nearest_in_closed_form(surface) {
-            return Ok(());
+            return Ok(None);
         }
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
         let starts = crate::kernel::Starts::default();
@@ -1199,7 +1207,7 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// A face that is a whole polynomial spline patch holds, on each of its four edges, the bound a
@@ -1214,6 +1222,9 @@ impl<'t> Assembly<'t> {
     /// measured on a spline (see [`Self::measure_edges`]); a face the proof does not cover is left
     /// as it is, and its pcurves are made as they were.
     ///
+    /// When no tolerance was changed, return a successful exact precheck for the caller
+    /// to reuse on the same face and input geometry.
+    ///
     /// The honest limit: with no `domain` supplied, a face of four uses on the four natural sides
     /// is read as the whole patch, and a sliver face whose trim lies within the proof's cap of a
     /// natural side cannot be told apart from an exporter's rounding.
@@ -1223,32 +1234,34 @@ impl<'t> Assembly<'t> {
         edge_loops: &[Vec<(u32, bool)>],
         domain: Option<[[f64; 2]; 2]>,
         loop_count: usize,
-    ) -> R<()> {
+    ) -> R<Option<ExactFacePcurves>> {
         if loop_count != 1 || edge_loops.len() != 1 || !matches!(edge_loops.first().map(Vec::len), Some(3 | 4)) {
-            return Ok(());
+            return Ok(None);
         }
         // A face whose edges the closed forms already take at the tolerance in force is read as it
         // always was, nothing raised: the proof is for the faces they decline.
         let fit = self.pcurve_tolerance();
-        let already = pcurve::exact_pcurves(surface, &uses_of(&self.edges, edge_loops, None)?, fit, domain);
-        if matches!(&already, Ok(l) if l.iter().flatten().all(Option::is_some)) {
-            return Ok(());
+        let mut uses = uses_of(&self.edges, edge_loops, None)?;
+        let already = pcurve::exact_pcurves(surface, &uses, fit, domain).ok();
+        if already.as_ref().is_some_and(|l| l.iter().flatten().all(Option::is_some)) {
+            return Ok(already);
         }
         // As `exact_pcurves` takes it: within the larger of the face's and the edge's.
-        let mut uses = uses_of(&self.edges, edge_loops, None)?;
+        // Reuse the edge-use views from the exact precheck.
         for u in uses.iter_mut().flatten() {
             u.tolerance = self.tol.max(u.tolerance);
         }
-        let Some(uses) = uses.first() else { return Ok(()) };
+        let Some(uses) = uses.first() else { return Ok(already) };
         let gaps = match pcurve::boundary_covers(surface, uses, domain, pcurve::SURFACE_GAP_MARGIN, MAX_TOLERANCE) {
             Ok(Some(gaps)) => gaps,
-            _ => return Ok(()),
+            _ => return Ok(already),
         };
         let edges: Vec<u32> = uses.iter().map(|u| u.edge).collect();
         for (e, gap) in edges.into_iter().zip(gaps) {
             self.cover_edge(e, gap, pcurve::SURFACE_GAP_MARGIN * gap)?;
         }
-        Ok(())
+        // The covered edges may have new tolerances. The caller rebuilds their trims.
+        Ok(None)
     }
 
     /// Edge `e`'s tolerance is at least `cover`, what its `gap` needs: refused if far off.
@@ -2941,7 +2954,7 @@ impl<'t> Assembly<'t> {
         let wound = extent.is_some_and(crate::kernel::form::winds);
         let mut extended = false;
         // How far each edge lies off this surface, so its closed form is checked at that.
-        self.measure_edges(&label, &edge_loops, box_on_form.filter(|_| !wound), face.loops.len())?;
+        let measured_exact = self.measure_edges(&label, &edge_loops, box_on_form.filter(|_| !wound), face.loops.len())?;
         // The producer's own pcurves, on a face with no form of its own, where its bounds are
         // still those they were given on ([`Assembly::add_face_with_pcurves`]).
         let given = match (&form, face_given) {
@@ -2950,7 +2963,13 @@ impl<'t> Assembly<'t> {
         };
         // Closed forms where the geometry has them; the kernel makes the rest (`trims`).
         let fit = self.pcurve_tolerance();
-        let mut exact = pcurve::exact_pcurves(&surface, &uses_of(&self.edges, &edge_loops, None)?, fit, box_on_form).map_err(|e| e.to_string())?;
+        // The spline precheck can supply the identical exact result where no edge
+        // tolerance was updated. A changed form or a cancellation uses the normal path.
+        let mut exact = if let Some(exact) = measured_exact.filter(|_| form.is_none() && !solidcore_ops::cancel::is_cancelled()) {
+            exact
+        } else {
+            pcurve::exact_pcurves(&surface, &uses_of(&self.edges, &edge_loops, None)?, fit, box_on_form).map_err(|e| e.to_string())?
+        };
         // The producer's pcurve of each use with no closed form, where it gives one.
         let mut took_given = false;
         for ((l, g), es) in exact.iter_mut().zip(given.iter().flatten()).zip(&edge_loops) {
