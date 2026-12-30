@@ -302,7 +302,9 @@ pub fn stations([start, end]: [f64; 2], knots: &[f64], least: usize, most: usize
     }
     breaks.push(end);
     let spans = breaks.len() - 1;
-    let each = least.div_ceil(spans).max(SPAN_STEPS);
+    // `least` shared among the spans, rounded up; there is always one.
+    let shared = least.saturating_add(spans - 1).checked_div(spans);
+    let each = shared.unwrap_or(least).max(SPAN_STEPS);
     let all: Vec<f64> = breaks
         .iter()
         .zip(breaks.iter().skip(1))
