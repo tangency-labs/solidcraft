@@ -1161,7 +1161,7 @@ fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
         "counters": {"c": 1, "k": 1},
     });
     let xy = json!({"type": "origin", "name": "XY"});
-    let doc = json!({"format": "solidcraft/102", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
+    let doc = json!({"format": "solidcraft/107", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
         {"id": 1, "name": "Low", "type": "sketch", "plane": xy, "sketch": circle},
         {"id": 2, "name": "High", "type": "sketch", "plane": {"type": "offset", "base": xy, "distance": "10"}, "sketch": circle},
         {"id": 3, "name": "Walls", "type": "surface_extrude", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Walls"],

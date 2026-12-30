@@ -8033,6 +8033,14 @@ pub struct Feature {
     /// after the face of another body it lies on, where it lies on one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_face_history: bool,
+    /// A Stitch saved before #40540 (format 105 or older) names its faces from geometry
+    /// (`ModelBody::new`) instead of from history, preserving the spatial tie order of
+    /// multi-profile Patch facets and positional `F<stitch>:face:<k>` names (#44858). Marked as
+    /// designs of format 105 or older are read and saved with the design so later saves keep it;
+    /// Stitches from 0.77.0, 0.78.0 and new designs stay unmarked and keep exact face history
+    /// (#20633).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub geometry_face_names: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -11759,6 +11767,7 @@ impl Document {
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
+            geometry_face_names: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,
             pattern_names_in_order: false,

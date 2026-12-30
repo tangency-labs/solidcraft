@@ -699,6 +699,7 @@ pub fn read(s: &str) -> Result<Document> {
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
+        keep_stitched_geometry_names(&mut d, header.version);
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -721,6 +722,7 @@ pub fn read(s: &str) -> Result<Document> {
     keep_mesh_centres(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
+    keep_stitched_geometry_names(&mut d, version);
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1272,6 +1274,19 @@ fn keep_numbered_pieces(d: &mut Document, version: u32, applied: Option<&[String
     if DESIGN.predates_change(version, applied, NAMED_PAST_LIMIT) {
         let past = d.features.iter_mut().skip(crate::naming::MAX_DEPTH - 1);
         past.filter(|f| !matches!(f.kind, crate::FeatureKind::Sketch { .. })).for_each(|f| f.numbered_piece_order = true);
+    }
+}
+
+/// Mark every Stitch of `d`, just read from a design saved before #40540 (format 105 or older),
+/// so its stitched body keeps naming its faces from geometry ([`crate::Feature::geometry_face_names`],
+/// #44858). Designs saved by 0.77.0 (107) and later already hold history names and stay unmarked.
+fn keep_stitched_geometry_names(d: &mut Document, version: u32) {
+    if version <= 105 {
+        for f in &mut d.features {
+            if matches!(f.kind, crate::FeatureKind::Stitch { form_seam: None, .. }) {
+                f.geometry_face_names = true;
+            }
+        }
     }
 }
 

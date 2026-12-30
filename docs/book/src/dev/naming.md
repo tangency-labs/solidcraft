@@ -103,7 +103,11 @@ The feature on which a solid loses its history says so too, on its own row in th
 features never report one.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
-lies on, where it lies on one, as later features' stored names mean.
+lies on, where it lies on one, as later features' stored names mean. A Stitch from a design saved
+before #40540 (format 105 or older) is marked `Feature::geometry_face_names` as the design is read
+and names its faces from geometry, preserving the spatial tie order of multi-profile patches and
+positional `F<stitch>:face:<k>` names; Stitches in format 107 and newer stay unmarked and keep
+exact face history.
 
 ## How a reference finds its face again
 
