@@ -89,6 +89,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "profile_offset",
             "profiles",
             "side",
             "sketch",
@@ -287,6 +288,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<FilletParams>(),
         &[
+            "after",
+            "allow_errors",
             "between_faces",
             "body",
             "body_name",
@@ -318,6 +321,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ChamferParams>(),
         &[
+            "after",
+            "allow_errors",
             "angle",
             "body",
             "body_name",
@@ -503,6 +508,8 @@ fn strict_keeps_todays_errors() {
         ("solid.mirror", json!({"plane": "XY"})),
         ("solid.mirror", json!({"features": 5, "plane": "XY"})),
         ("solid.mirror", json!({"features": ["Nope"], "plane": "XY"})),
+        ("solid.mirror", json!({"features": [99, true], "plane": "XY"})),
+        ("solid.mirror", json!({"features": [99], "plane": "XY"})),
         ("solid.mirror", json!({"bodies": 5, "plane": "XY"})),
         ("solid.mirror", json!({"bodies": ["B", 1], "plane": "XY"})),
         ("solid.mirror", json!({"bodies": ["B"], "plane": true})),
@@ -1125,6 +1132,7 @@ fn feature_result_serializes_like_the_old_reply() {
             notice: None,
             note: None,
             picks: vec![],
+            broken: None,
             error: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
@@ -2004,7 +2012,9 @@ fn the_pattern_checks_take_what_the_schemas_allow() {
         (with(row(), json!({"count2": false})), false),
         (with(row(), json!({"alignment2": "middle"})), false),
         (with(row(), json!({"reversed2": null})), false),
-        (with(row(), json!({"features": [5]})), false),
+        (with(row(), json!({"features": [5, "Hole1"]})), true),
+        (with(row(), json!({"features": [true]})), false),
+        (with(row(), json!({"features": [-1]})), false),
     ] {
         let issues = crate::schema::issues("solid.pattern.rectangular", &p);
         assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");

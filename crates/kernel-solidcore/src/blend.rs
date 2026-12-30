@@ -5363,6 +5363,76 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcraft#42206: a block 12 high whose upright edge at `e` lies in an inside
+    /// corner of 138.53° between a wall 20.224 long, from `w`, and a side 1.5 long, to `c`, where
+    /// the next side, to the origin, turns from it by 5° towards the material. A chamfer wider
+    /// than the side is the flat through its points along the wall and along the side carried on
+    /// past `c`, run on until it meets the next side, which bends into the material. It adds the
+    /// quadrilateral of `e`, its point on the wall, the flat's point on the next side and `c`, over
+    /// the height: 16.0639 at 2 (0.74.0, rolled over the crease as a round is, added 12.1153) and
+    /// 25.5159 at 2.5. The kernel builds it so, and SolidCraft's chamfer is the kernel's. The same
+    /// by two distances and by a distance and an angle from the wall, which `flip` makes the first
+    /// face.
+    #[test]
+    fn an_inside_corner_chamfer_wider_than_a_short_side_runs_on_to_the_next_side() {
+        let (w, e, c) =
+            ((-21.954130908190976, 5.139016158339634), (-1.9541309081909755, 2.1390161583396337), (-0.9899494936611664, 0.9899494936611666));
+        let outline = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (w.0, 30.0), w, e, c];
+        let segs = (0..outline.len())
+            .map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+                Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) }
+            })
+            .collect();
+        let body = crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 12.0).unwrap().pop().unwrap();
+        let before = crate::measure(&body).unwrap().volume;
+        let pick = Vec3::new(e.0, e.1, 6.0);
+        let unit = |to: (f64, f64)| {
+            let (x, y) = (to.0 - e.0, to.1 - e.1);
+            let l = (x * x + y * y).sqrt();
+            (x / l, y / l)
+        };
+        let (wall, side) = (unit(w), unit(c));
+        // `a` along the wall and `b` along the side carried on: the flat p + t (q - p) meets the
+        // next side, the line from `c` to the origin (the points `c` times 1 - u), at `t`
+        let added = |a: f64, b: f64| {
+            let p = (e.0 + wall.0 * a, e.1 + wall.1 * a);
+            let q = (e.0 + side.0 * b, e.1 + side.1 * b);
+            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+            let den = dx * -c.1 + dy * c.0;
+            let t = ((c.0 - p.0) * -c.1 + (c.1 - p.1) * c.0) / den;
+            let m = (p.0 + dx * t, p.1 + dy * t);
+            let quad = [e, p, m, c];
+            let twice: f64 = (0..4)
+                .map(|i| {
+                    let (u, v) = (quad[i], quad[(i + 1) % 4]);
+                    u.0 * v.1 - v.0 * u.1
+                })
+                .sum();
+            6.0 * twice.abs()
+        };
+        assert!((added(2.0, 2.0) - 16.063_905_45).abs() < 1e-6, "{}", added(2.0, 2.0));
+        assert!((added(2.5, 2.5) - 25.515_880_92).abs() < 1e-6, "{}", added(2.5, 2.5));
+        for d in [2.0, 2.5] {
+            let plain = chamfer(&body, &[pick], d).unwrap_or_else(|err| panic!("{d}: SMLib: {err}"));
+            let out = chamfer_carrying_face(&body, &[pick], d).unwrap_or_else(|err| panic!("{d}: {err}"));
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{d}");
+            let got = crate::measure(&out).unwrap().volume - before;
+            assert!((got - added(d, d)).abs() < 1e-6, "{d}: {got} against {}", added(d, d));
+        }
+        // with `flip` the first face is the wall: its normal is square to the wall's direction
+        let first = first_face_normal(&body, pick, true).expect("the first face");
+        assert!((first.x * wall.0 + first.y * wall.1).abs() < 1e-9 && first.z.abs() < 1e-9, "{first:?}");
+        let twenty = 20_f64.to_radians();
+        let corner = (wall.0 * side.0 + wall.1 * side.1).det_acos();
+        // by the triangle's sines, the angle's point on the side is 2 sin 20 / sin(138.53 + 20) along
+        for (second, b) in [(ChamferSide::Distance(2.5), 2.5), (ChamferSide::Angle(twenty), 2.0 * twenty.det_sin() / (corner + twenty).det_sin())] {
+            let out = chamfer_sides_carrying_face(&body, &[pick], 2.0, second, true).unwrap_or_else(|err| panic!("{second:?}: {err}"));
+            let got = crate::measure(&out).unwrap().volume - before;
+            assert!((got - added(2.0, b)).abs() < 1e-6, "{second:?}: {got} against {}", added(2.0, b));
+        }
+    }
+
     /// tangency-labs/solidcraft#20515: a 40 x 30 x 6 block with a pocket 20 x 10 x 2 in its top
     /// (x 10 to 30, y 10 to 20) and a slot through the pocket's floor from y = 11 to 11 + w, so
     /// that the floor left along the wall y = 10 is a strip 1 wide. A chamfer of that wall's foot
@@ -7542,6 +7612,55 @@ mod tests {
     /// Whether a vertex of `b` lies within `tol` of `p`.
     fn has_vertex(b: &Body, p: Vec3, tol: f64) -> bool {
         crate::native::brep_record(b).unwrap().vertices.iter().any(|v| v3(v.point).dist(p) < tol)
+    }
+
+    /// #43194: a low rib's top edge and its foot on the other side in one fillet, with a radius wider
+    /// than the rib. The kernel refuses them together, and one after the other the top round ends
+    /// on the rib's far top edge, where the foot's round starts. In 0.76.0 the rib came out too low
+    /// (3.0085 instead of 3.1058 mm² for the second), at some lengths and places and not at others.
+    #[test]
+    fn a_low_rib_s_top_and_foot_rounded_together_meet_at_its_far_edge() {
+        // as a new Fillet asks; with none held a round rolls past the far edge
+        let _overflow = fillet_overflow_scope(FilletOverflow::KeepEdges);
+        // radius, width, height, and the section over the plate by hand
+        for (r, w, h, section) in [(3.0, 2.5, 3.0, 7.611_874), (2.0, 1.5, 2.0, 3.105_779)] {
+            for (x, length) in [(1.5, 8.0), (1.5, 18.0), (1.5, 20.0), (1.5, 21.0), (1.5, 30.0), (3.0, 20.0), (3.0, 19.0)] {
+                let plate = crate::build::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 8.0)).unwrap();
+                let rib = crate::build::box_solid(Vec3::new(x, 4.0, 8.0), Vec3::new(x + length, 4.0 + w, 8.0 + h)).unwrap();
+                let part = crate::boolean(&plate, &rib, crate::BoolOp::Union).unwrap().unwrap();
+                let mid = x + 0.5 * length;
+                let picks = [Vec3::new(mid, 4.0, 8.0 + h), Vec3::new(mid, 4.0 + w, 8.0)];
+                let (out, _) = fillet_removing(&part, &picks, r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("r {r}, x {x}, {length} long: {e}"));
+                let got = (crate::measure(&out).unwrap().volume - 9600.0) / length;
+                assert!((got - section).abs() < 1e-5, "r {r}, x {x}, {length} long: section {got}, want {section}");
+            }
+        }
+    }
+
+    /// #43194: two such ribs apart from each other, all four edges in one fillet. Only a round alone
+    /// in its fillet keeps the rib's far edge. These two roll past it, as in a fillet of the two top
+    /// edges, and the rounds at the feet start on the lower edges they leave.
+    #[test]
+    fn two_low_ribs_in_one_fillet_are_rounded_past_their_far_edges() {
+        let _overflow = fillet_overflow_scope(FilletOverflow::KeepEdges);
+        let (r, w, h) = (3.0, 2.5, 3.0);
+        // the section of one rib over the plate by hand, with its foot and without; with the edge
+        // kept they are 7.611874 and 5.680457 mm²
+        for (feet, section) in [(false, 5.575_557), (true, 7.506_102)] {
+            let mut part = crate::build::box_solid(Vec3::ZERO, Vec3::new(60.0, 60.0, 8.0)).unwrap();
+            let mut picks = Vec::new();
+            for y in [4.0, 30.0] {
+                let rib = crate::build::box_solid(Vec3::new(1.5, y, 8.0), Vec3::new(21.5, y + w, 8.0 + h)).unwrap();
+                part = crate::boolean(&part, &rib, crate::BoolOp::Union).unwrap().unwrap();
+                picks.push(Vec3::new(11.5, y, 8.0 + h));
+                if feet {
+                    picks.push(Vec3::new(11.5, y + w, 8.0));
+                }
+            }
+            let (out, _) = fillet_removing(&part, &picks, r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("feet {feet}: {e}"));
+            let got = (crate::measure(&out).unwrap().volume - 28_800.0) / 40.0;
+            assert!((got - section).abs() < 1e-5, "feet {feet}: section {got}, want {section}");
+        }
     }
 
     /// The ladder's 08-chamfers/008: a boss on a block, rounded where it meets the block, picked

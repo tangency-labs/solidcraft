@@ -1168,7 +1168,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     let checks: &[&str] = match command {
         "solid.shell" => &["Tangent Chain"],
         "solid.rib" | "solid.web" | "solid.align" | "sheet.flange" | "sheet.hem" | "sheet.fold" | "sheet.jog" | "joint.create" => &["Flip"],
-        "inspect.section" => &["Hatch lines", "Show Planes"],
+        "inspect.section" => &["Hatch lines", "Show Planes", "Face the View"],
         "solid.move" => &["Create Copy"],
         "solid.combine" => &["Keep Tools", "New Component"],
         "sheet.convert" => &["Keep Original Body"],
@@ -3438,9 +3438,9 @@ fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
     }
 }
 
-/// Made higher than wide, the sheet gives its top edge's number to the right-hand edge, and the
-/// extension warns of it (#37158). The window shows the edge the extension uses, through its middle
-/// (100, 0, 70). OK takes the edge shown as picked, as picking it again would: the sheet, extended
+/// Made higher than wide, the sheet gives its top edge's number to the right-hand edge, and an
+/// extension that holds its pick by that number, as releases up to 0.77.0 saved it, warns
+/// of it (#37158). The window shows the edge the extension uses, through its middle (100, 0, 70). OK takes the edge shown as picked, as picking it again would: the sheet, extended
 /// by 10 mm to x = 110, stays, and the warning goes.
 #[test]
 fn surface_extend_editor_takes_the_edge_it_shows_as_picked() {
@@ -3452,6 +3452,12 @@ fn surface_extend_editor_takes_the_edge_it_shows_as_picked() {
     h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": "H", "body_name": "Sheet"})).unwrap();
     let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": 10})).unwrap()["feature"].as_u64().unwrap();
     h.app.run("parameters.change", json!({"name": "H", "expression": "140 mm"})).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    let extend = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let name = extend["edge_names"][0].as_str().and_then(|n| n.split_once("#[rim:4:")).unwrap().0.to_string();
+    extend["edge_names"] = json!([format!("{name}~3")]);
+    extend.as_object_mut().unwrap().remove("numbered_edges");
+    h.app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&saved.to_string()).unwrap());
     let warning = |h: &Harness| h.app.session.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
     assert!(warning(&h).contains("[50, 0, 60] (now the edge through [100, 0, 70])"), "{}", warning(&h));
     h.app.edit_feature(id);

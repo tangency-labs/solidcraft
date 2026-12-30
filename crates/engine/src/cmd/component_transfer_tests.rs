@@ -1053,16 +1053,29 @@ fn move_features_turns_a_moves_distance_into_a_turned_component() {
 /// component's Z, not the new one's. A coil's fixed Z is the design's either way.
 #[test]
 fn move_features_keeps_a_revolve_about_a_fixed_axis_where_it_was() {
-    for (command, extra) in [("solid.revolve", json!({})), ("surface.revolve", json!({})), ("solid.coil", json!({"pitch": 15, "revolutions": 2}))] {
+    for (command, extra) in [
+        ("solid.revolve", json!({})),
+        ("surface.revolve", json!({})),
+        ("solid.coil", json!({"pitch": 15, "revolutions": 2})),
+        ("form.revolve", json!({"segments": 12})),
+    ] {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
         run(&mut s, "sketch.finish", json!({}));
         let mut params = extra;
-        for (key, value) in [("sketch", json!("Profile")), ("axis", json!({"type": "world", "axis": "Z"})), ("name", json!("Turn"))] {
+        for (key, value) in [("sketch", json!("Profile")), ("axis", json!({"type": "world", "axis": "Z"}))] {
             params[key] = value;
         }
-        let turn = run(&mut s, command, params)["feature"].as_u64().unwrap();
+        let made = if command == "form.revolve" {
+            params["sketch"] = json!(s.doc.find_feature("Profile").unwrap().id);
+            run(&mut s, command, params);
+            run(&mut s, "form.prototype.commit", json!({"name": "Turn", "tolerance": 0.01}))
+        } else {
+            params["name"] = json!("Turn");
+            run(&mut s, command, params)
+        };
+        let turn = made["feature"].as_u64().unwrap();
         let bounds = |s: &Session| {
             let state = s.world_state().unwrap();
             let b = state.bodies.iter().find(|b| b.feature == turn).unwrap().body.exact_bounds().unwrap();
