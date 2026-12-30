@@ -378,6 +378,8 @@ struct Stretch<O> {
     /// Both ends as the curve's parameter and the surface's, the same twice for a place to look
     /// beside.
     ends: [(f64, Point2); 2],
+    /// Whether it lies between two single points of a dip (solidcraft#43318).
+    dip: bool,
 }
 
 /// (not upstream, solidcraft#16983) An extended edge's trim interval on its curve, and
@@ -8293,6 +8295,7 @@ impl OffsetGeometryCreation {
                     domain: ext_domain,
                     tol: tol_3d,
                     ends,
+                    dip: false,
                 };
                 let mut runs_along = false;
                 for sol in sols2.as_slice() {
@@ -8432,11 +8435,18 @@ impl OffsetGeometryCreation {
                 }
                 // Not upstream (#41702): the two places where a dip within the tolerance crosses
                 // the surface, each read as a touch above, hold one touch between them (below).
-                // The solve may give that one too, between the two
+                // The solve may give that one too, between the two. A shell refused as an edge
+                // vanishes passes them over in its second try (solidcraft#43318): another edge of
+                // the corner can end at one of the two places instead (`DipTouches`)
                 grazes.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for apart in [1, 2] {
-                    let pairs = grazes.iter().zip(grazes.iter().skip(apart));
-                    stretches.extend(pairs.map(|(&lo, &hi)| stretch([lo, hi])));
+                if !k.dip_touches.passed_over() {
+                    for apart in [1, 2] {
+                        let pairs = grazes.iter().zip(grazes.iter().skip(apart));
+                        stretches.extend(pairs.map(|(&lo, &hi)| Stretch {
+                            dip: true,
+                            ..stretch([lo, hi])
+                        }));
+                    }
                 }
                 // Not upstream (#40621): a touch may lie beside a place too, where the solve gives
                 // one of the two alone, or where the curve comes near without reaching the surface
@@ -8471,6 +8481,8 @@ impl OffsetGeometryCreation {
                     .all(|sol| sol.solution_type == SolutionType::RangeOfValues)
             {
                 let mut touches = Vec::new();
+                // whether a dip's two points gave each
+                let mut of_dip = Vec::new();
                 for stretch in stretches.iter().filter(|s| s.ends[0].0 != s.ends[1].0) {
                     touches.extend(touch_between(
                         k,
@@ -8480,6 +8492,7 @@ impl OffsetGeometryCreation {
                         &stretch.domain,
                         stretch.tol,
                     )?);
+                    of_dip.resize(touches.len(), stretch.dip);
                 }
                 if !touches.is_empty() {
                     touch = Self::carried_onto(
@@ -8491,6 +8504,10 @@ impl OffsetGeometryCreation {
                         &touches,
                         brep.brep_tolerance(base_edge)?,
                     )?;
+                    let mut given = touches.iter().zip(&of_dip);
+                    if touch.is_some_and(|at| given.any(|(&p, &dip)| dip && p == at)) {
+                        k.dip_touches.note();
+                    }
                 }
                 if touch.is_none() {
                     // (a neighbour the curve's own face runs into smoothly here is none it touches)

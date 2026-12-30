@@ -1783,6 +1783,41 @@ impl ClosedLedges {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#43318): whether an inset ends an edge at the touch
+/// between the two places where a dip within the tolerance crosses a neighbour's offset, where the
+/// solve gave those as two single points, and whether it ended any so. The solve gives an edge's two
+/// crossings, a line's or a curve's, as one where they are closer together than a ten-thousandth of
+/// the edge's parameter range and of the surface's. A corner of the part made from the one can
+/// stand at a crossing, off the touch, so the edges of that corner can end apart and nothing is
+/// left of the edge between them.
+/// Only a shell asks for the other way, with no edge ended so: one that was refused as an edge
+/// vanishes.
+#[derive(Debug, Default)]
+pub struct DipTouches {
+    passed_over: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl DipTouches {
+    /// Whether such touches are passed over.
+    #[must_use]
+    pub fn passed_over(&self) -> bool {
+        self.passed_over.get()
+    }
+
+    /// Notes that an edge ended at one.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Passes them over from here on, or not. Whether an edge ended at one since this was last
+    /// called.
+    pub fn pass_over(&self, pass: bool) -> bool {
+        self.passed_over.set(pass);
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#43041): whether the merge of a closed shell's inset left
 /// it open: a face at an edge of more than two faces with an edge of its own that no other face
 /// has. A shell made of such an inset can still close, and be refused by the body check only.
@@ -4590,6 +4625,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
     /// that is as wide as its wall is thick.
     pub closed_ledges: ClosedLedges,
+    /// Not upstream (tangency-labs/solidcraft#43318): how a shell's inset ends an edge beside a dip
+    /// within the tolerance.
+    pub dip_touches: DipTouches,
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
@@ -4835,6 +4873,7 @@ impl Kernel {
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            dip_touches: DipTouches::default(),
             open_insets: OpenInsets::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
@@ -5043,6 +5082,7 @@ impl Kernel {
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            dip_touches: DipTouches::default(),
             open_insets: OpenInsets::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
