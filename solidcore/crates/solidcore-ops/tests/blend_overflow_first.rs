@@ -1432,3 +1432,105 @@ fn a_drafted_pocket_rim_at_a_wide_chamfer_keeps_the_first_split() {
 fn a_reflected_pocket_rim_at_a_wide_chamfer_keeps_the_first_split() {
     check_pocket_rim_keeps_the_first_split(true);
 }
+
+/// A loft through three closed chains of 36 arcs (#18859), the drawn points at `digits` decimals.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn fluted_loft(digits: i32) -> Body {
+    use solidcore_ops::sweep::{loft, Curve};
+    let q = 10f64.powi(digits);
+    let at = |r: f64, d: f64, z: f64| {
+        let (s, c) = d.to_radians().sin_cos();
+        [(r * c * q).round() / q, (r * s * q).round() / q, z]
+    };
+    let section = |z: f64, r: f64| -> Vec<Curve> {
+        (0..36)
+            .map(|i| {
+                let d = 10.0 * f64::from(i);
+                let (a, m, b) = (
+                    at(r * 0.963, d - 5.0, z),
+                    at(r, d, z),
+                    at(r * 0.963, 10.0 * f64::from((i + 1) % 36) - 5.0, z),
+                );
+                // the circle through the three points
+                let (ux, uy, vx, vy) = (m[0] - a[0], m[1] - a[1], b[0] - a[0], b[1] - a[1]);
+                let (u2, v2, cross) = (
+                    ux * ux + uy * uy,
+                    vx * vx + vy * vy,
+                    2.0 * (ux * vy - uy * vx),
+                );
+                let (cx, cy) = ((vy * u2 - uy * v2) / cross, (ux * v2 - vx * u2) / cross);
+                let radius = cx.hypot(cy);
+                let turn = (-cy).atan2(-cx);
+                let end = (vy - cy).atan2(vx - cx) - turn;
+                Curve::Arc {
+                    center: [a[0] + cx, a[1] + cy, z],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [-cx / radius, -cy / radius, 0.0],
+                    radius,
+                    start: 0.0,
+                    end: end.rem_euclid(std::f64::consts::TAU),
+                }
+            })
+            .collect()
+    };
+    loft(
+        &[section(0.0, 20.0), section(10.0, 15.0), section(20.0, 8.0)],
+        2,
+        true,
+    )
+    .unwrap()
+}
+
+/// The volume a round of radius `r` takes off the top rim's flutes `picked`, checked in full.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn fluted_rim_round(digits: i32, picked: &[u32], r: f64) -> f64 {
+    let plate = fluted_loft(digits);
+    let tops: Vec<[f64; 3]> = picked
+        .iter()
+        .map(|&i| {
+            let (s, c) = (10.0 * f64::from(i)).to_radians().sin_cos();
+            [8.0 * c, 8.0 * s, 20.0]
+        })
+        .collect();
+    let edges = edges_at(&plate.to_smb(false).unwrap(), &tops);
+    let before = plate.volume(1e-6).unwrap();
+    let made = blend(&plate, Blend::Round, &edges, &[r], &[], Corners::Filled);
+    let found = session::take_check_findings();
+    assert!(
+        made.is_ok(),
+        "{picked:?} at {r}: {:?} {found:?}",
+        made.err()
+    );
+    let made = made.unwrap();
+    assert!(
+        !made.dropped.contains(&true),
+        "{picked:?} at {r}: {:?}",
+        made.dropped
+    );
+    assert!(
+        plate.check(CheckLevel::All).unwrap().is_valid(),
+        "{picked:?} at {r}"
+    );
+    before - plate.volume(1e-6).unwrap()
+}
+
+/// A round on the end rim of a loft with 36 flutes, whose points are given to four decimals
+/// (#18859). In some valleys the two rounds then meet the wall's edge 1.3e-5 mm apart, and the
+/// piece left between them kinked the rim. The same loft with its points to nine decimals has
+/// no such gap and always built: the round takes as much there.
+#[test]
+fn rounds_that_meet_a_hair_apart_in_a_lofts_valley_leave_no_kink() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    session::set_thread_certify(false);
+    for (from, r) in [(7, 0.3), (7, 0.35), (16, 0.3), (25, 0.3), (34, 0.3)] {
+        let picked = [from, from + 1];
+        let (near, exact) = (
+            fluted_rim_round(4, &picked, r),
+            fluted_rim_round(9, &picked, r),
+        );
+        assert!(
+            exact > 0.0 && (near - exact).abs() < 1e-3 * exact,
+            "{picked:?} at {r}: {near} for {exact}"
+        );
+    }
+}

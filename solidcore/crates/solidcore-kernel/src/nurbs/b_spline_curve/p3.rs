@@ -173,7 +173,7 @@ const LINE_TYPE: i64 = BSplineCurve::TYPE - 33 + 10;
 pub const MAX_SEGMENT_SAMPLES: u64 = 1 << 20;
 
 /// Cosine of `SM_CONTINUITY_ANGLE` (1 degree), as written in `AssertValid`.
-pub(crate) const COSINE_TOL: f64 = 0.999_847_695_156_391_3;
+pub const COSINE_TOL: f64 = 0.999_847_695_156_391_3;
 
 const OP_SCALE: &str = "nurbs::b_spline_curve::p3::BSplineCurve::create_by_scale_trans_rot";
 const OP_POLE: &str = "nurbs::b_spline_curve::p3::BSplineCurve::has_internal_pole";
