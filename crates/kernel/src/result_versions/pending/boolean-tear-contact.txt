@@ -1,0 +1,1 @@
+boolean: a tool wholly inside a bend is counted once on join and removed on cut when the classification ray meets both sides of a tear (#42329)
