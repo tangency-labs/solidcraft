@@ -2680,6 +2680,35 @@ fn an_extension_line_starts_past_the_round_of_a_corner() {
     }
 }
 
+/// Each end goes past its round by itself (#44296): a riser 60 high between a round of 15 at its foot and one of 2 at
+/// its top, its dimension line 4 to its right. That line runs beside the large round, whose extension line keeps its start
+/// at (1, 0), while the small round has moved 1 up at sqrt(2² - 1²) and the upper one starts 1 past that.
+#[test]
+fn an_extension_line_goes_past_its_round_whatever_the_other_end_does() {
+    let wide = LineKind::Visible.width_mm(LineGroup::DEFAULT);
+    let large = Seg2::Arc { center: Vec2::new(0.0, -15.0), radius: 15.0, start: PI / 2.0, sweep: -PI / 2.0 };
+    let small = Seg2::Arc { center: Vec2::new(0.0, 62.0), radius: 2.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let mut lines = one_stroke(large, wide, None);
+    lines.items.extend(one_stroke(small, wide, None).items);
+    let on = paper_group(
+        &dimension(length(LinearDirection::Aligned), -4.0, TextPlace::Centred),
+        &read(&[[0.0, 0.0], [0.0, 60.0]], "60.00"),
+        &view_at("1:1"),
+        0.0,
+        None,
+        LineGroup::DEFAULT,
+        [EndStyle::default(); 2],
+        TextDirection::Aligned,
+        &PaperFonts::new("", "en", true),
+        ViewShape { boundary: None, lines: Some(&lines), neighbours: &[], centre_strokes: &[] },
+        TEXT_MM,
+    )
+    .unwrap();
+    let starts = extension_starts(&on);
+    let [low, high] = starts.as_slice() else { panic!("{starts:?}") };
+    assert!(low.dist(Vec2::new(1.0, 0.0)) < 1e-9 && high.dist(Vec2::new(3.0_f64.sqrt() + 1.0, 60.0)) < 1e-9, "{starts:?}");
+}
+
 /// The same riser and edge on a view turned 30 degrees, both drawn turned on paper: the edge is still
 /// in line after the turn (parallel within 1e-9), so the lower extension line starts at (11, 0) on the
 /// view's own axes, turned onto paper with it, and the upper one at (1, 30) turned.

@@ -207,21 +207,27 @@ impl<'a> Edges<'a> {
     }
 
     /// `piece` with each extension line starting past the round its edge runs into, where the outline
-    /// has moved a gap of `sizes` aside (#44296). As it was where its dimension line runs beside such a
-    /// round, which would leave no extension line there.
+    /// has moved a gap of `sizes` aside (#44296). An end is as it was where the dimension line runs beside
+    /// its round, which would leave no extension line there.
     fn past_rounds(self, piece: Piece, sizes: &DimSizes) -> Piece {
         let DimFrame::Linear { p0, p1, dir } = piece.frame else { return piece };
         let Some(strokes) = self.strokes() else { return piece };
         let across = self.turn.on(dir.perp());
         let [first, second] = piece.reach;
-        let reach = [(p0, first), (p1, second)].map(|(p, reach)| {
+        let [past_first, past_second] = [(p0, first), (p1, second)].map(|(p, reach)| {
             let (a, b) = reach.unwrap_or((p, p));
             round_gap::past_rounds((self.turn.on(a), self.turn.on(b)), across, &strokes, sizes.gap)
                 .map(|(a, b)| (self.turn.back(a), self.turn.back(b)))
                 .or(reach)
         });
         let lines = |reach| dim_layout_sized(&piece.frame, piece.at, sizes, piece.text.half, reach).extensions;
-        if reach == piece.reach || lines(reach) < lines(piece.reach) { piece } else { Piece { reach, ..piece } }
+        let before = lines(piece.reach);
+        // Each end tried with the other as it was: one that would lose its line doesn't hold the other back.
+        let reach = [
+            if lines([past_first, second]) < before { first } else { past_first },
+            if lines([first, past_second]) < before { second } else { past_second },
+        ];
+        Piece { reach, ..piece }
     }
 }
 
