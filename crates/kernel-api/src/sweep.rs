@@ -141,7 +141,9 @@ fn rail_ok(rail: &[Vec3]) -> bool {
 impl SweepOptions {
     /// The most twist accepted: 50 turns (radians). A twisted sweep is skinned through one section
     /// per degree it turns, and at most 2048 of them, so past 5.7 turns the sections stand farther
-    /// apart: at 50 turns the volume is 2e-6 of itself off, at 100 it would be 2e-5.
+    /// apart, `h` radians, and the walls stray from the true twist by at most `5/192 r h^4` at `r`
+    /// from the path: 2e-5 of `r` at 50 turns, 1 um on a profile reaching 50 mm. The volume is then
+    /// 2e-6 of itself off.
     pub const MAX_TWIST: f64 = 50.0 * std::f64::consts::TAU;
     /// The smallest end scale accepted.
     pub const MIN_SCALE: f64 = 0.01;
