@@ -2219,7 +2219,11 @@ fn distribute_faceuses(
 ) -> Result<()> {
     let mark = lock.mark_type();
     let mut more_replaced = Vec::new();
-    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), rays.inner)?;
+    // Not upstream (#43775): the ray is fired at the new shell, which holds the split's boundary
+    // and nothing else. The old shell, fired at where it is the inner one, still holds the faces
+    // to be placed: a point that had stepped off its own face met another of them edge on, and
+    // one solid was counted as the other's hollow. A miss still means the outer shell.
+    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), split.new_shell)?;
     // for every unmarked oldShell original faceuse - ray cast to find containing shell
     let mut ii = 0;
     while let Some(&fu) = faceuses.get(ii) {
@@ -2287,7 +2291,7 @@ fn distribute_faceuses(
                 .point
             };
 
-            // fire a ray from faceuse to the shell known to be an InnerShell
+            // fire a ray from faceuse to the split's boundary
             let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
             let attempt = fire_at_inner_target(
                 k,
