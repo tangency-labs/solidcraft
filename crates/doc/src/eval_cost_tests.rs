@@ -16000,6 +16000,7 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
         "sheet-equal-halves-31750".hash(&mut h);
         "sheet-cut-on-face-34075".hash(&mut h);
         "sheet-cut-under-bend-20684".hash(&mut h);
+        "sheet-bend-relief-local-footprint".hash(&mut h);
         "sheet-contour-chain-as-drawn".hash(&mut h);
         "sheet-relief-along-a-slant".hash(&mut h);
         "sheet-pieces-apart".hash(&mut h);

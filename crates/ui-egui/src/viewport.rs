@@ -8634,6 +8634,14 @@ impl<'a, T: PartialOrd + Copy> Near<'a, T> {
     }
 }
 
+/// How near a corner is to the pointer, for [`Near`]: its distance `on_screen` in steps, then its
+/// `depth` along the pointer's ray, then the distance itself. Seen along an edge, both its ends are
+/// drawn in one place, and the one nearer the eye is meant. Two such ends differ by rounding on the
+/// screen, so distances in the same sixteenth of a point count as equal.
+fn corner_nearness(on_screen: f32, depth: f64) -> (f32, f64, f32) {
+    ((on_screen * 16.0).floor() / 16.0, depth, on_screen)
+}
+
 fn interaction_state(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::doc::ModelState> {
     if app.preview.active
         && !app.preview.rolled_back
@@ -9333,6 +9341,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     #[cfg(test)]
     EDGE_SEARCHES.with(|n| n.set(n.get() + 1));
     let mut bestv = Near::new(all);
+    let along_ray = |p: Vec3| solidcraft_kernel::affine::distance_along(o.into(), d.into(), p.into());
     let mut beste = Near::new(all);
     // Conservative 8.01 px margin on the BVH screen-box query avoids f32 projection rounding
     // misses on ancestor boxes; the exact 8.0 px check still runs per body below.
@@ -9386,8 +9395,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
-                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(dd) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
-                            bestv.offer(dd, Hit::Vertex { body: b.name.clone(), point: v });
+                        let key = corner_nearness(dd, along_ray(v));
+                        if dd < 7.0 && visible(v, body_slack) && bestv.wants(key) && !running_on.get_or_init(|| b.running_on()).at(ei, end) {
+                            bestv.offer(key, Hit::Vertex { body: b.name.clone(), point: v });
                         }
                     }
                 }
@@ -9419,8 +9429,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         for corner in corners {
             let Some(at) = proj.to_screen(corner) else { continue };
             let dd = cad_geom::dimension::screen_distance([at.x.into(), at.y.into()], [pos.x.into(), pos.y.into()]) as f32;
-            if dd < 7.0 && visible(corner, slack) && bestv.wants(dd) {
-                bestv.offer(dd, Hit::Vertex { body: body.clone(), point: corner });
+            let key = corner_nearness(dd, along_ray(corner));
+            if dd < 7.0 && visible(corner, slack) && bestv.wants(key) {
+                bestv.offer(key, Hit::Vertex { body: body.clone(), point: corner });
             }
         }
     }
@@ -9428,7 +9439,13 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if options.cut_faces {
         for (dd, hit) in crate::cut_face::borders(app, proj, pos, edge_reach) {
             match hit {
-                Hit::CutVertex { point, .. } if dd < 7.0 && bestv.wants(dd) && visible(point, slack) => bestv.offer(dd, hit),
+                Hit::CutVertex { point, .. } if dd < 7.0 && visible(point, slack) => {
+                    // By `slack` the model's own corner in the same place comes first.
+                    let key = corner_nearness(dd, along_ray(point) + slack);
+                    if bestv.wants(key) {
+                        bestv.offer(key, hit);
+                    }
+                }
                 Hit::CutEdge { point, .. } if beste.wants((dd, false)) && visible(point, slack) => beste.offer((dd, false), hit),
                 _ => {}
             }
@@ -9440,8 +9457,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         && let Some(sp) = proj.to_screen(Vec3::ZERO)
     {
         let dd = sp.distance(pos);
-        if dd < 7.0 && bestv.wants(dd) {
-            bestv.offer(dd, Hit::Vertex { body: String::new(), point: Vec3::ZERO });
+        // By `slack` a body's own corner in the same place comes first.
+        let key = corner_nearness(dd, along_ray(Vec3::ZERO) + slack);
+        if dd < 7.0 && bestv.wants(key) {
+            bestv.offer(key, Hit::Vertex { body: String::new(), point: Vec3::ZERO });
         }
     }
     // Woken snap points (a hole's centre, a line's middle) come first: right under the
@@ -9465,7 +9484,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         .v
         .iter()
         .filter(|(_, h)| matches!(h, Hit::Vertex { body, .. } if !body.is_empty() && woken_body.is_some_and(|w| w != body)))
-        .map(|x| x.0)
+        .map(|x| x.0.2)
         .fold(f32::INFINITY, f32::min);
     let (woken, behind_points): (Vec<_>, Vec<_>) = crate::snap_wake::hits(app, proj, pos)
         .into_iter()
@@ -9744,6 +9763,27 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     for (name, feature, _, q) in construction_quads_in(&shown_session) {
         if let Some(t) = ray_quad(o, d, &q) {
             planes.push((t, Hit::Plane { name, point: o + d * t, feature }));
+        }
+    }
+    // A plane seen edge-on is a line with no area to hit. The tools that take that line, the one
+    // where the plane cuts the sketch, pick it within an axis's reach (#7705).
+    if active_tool.is_some_and(crate::tools::takes_plane_line) && crate::sketch_view::active_sketch(app).is_some() {
+        let quads = origin_planes(app).into_iter().map(|(name, n, q)| (name.to_string(), None, n, q)).chain(construction_quads_in(&shown_session));
+        for (name, feature, normal, q) in quads {
+            if !edge_on(normal, d) {
+                continue;
+            }
+            let sides = (0..4).filter_map(|i| {
+                let (a, b) = (q[i], q[(i + 1) % 4]);
+                if seg_dist(pos, proj.to_screen(a)?, proj.to_screen(b)?) >= 5.0 {
+                    return None;
+                }
+                let point = cad_geom::vec_geom::axis_line_nearest_ray((a + b) * 0.5, b - a, o, d, 1.0 - 1e-9, a.dist(b) * 0.5)?;
+                Some((point.dist(o), point))
+            });
+            if let Some((t, point)) = sides.min_by(|a, b| a.0.total_cmp(&b.0)) {
+                planes.push((t, Hit::Plane { name, point, feature }));
+            }
         }
     }
     planes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -13954,8 +13994,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 if sel.iter().any(|x| matches!(x, Sel::Profile { sketch: s2, index: i2 } if s2 == sketch && *i2 == index)) {
                     continue;
                 }
-                let picked_row =
-                    profiles_can_be_covered && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && *i == index);
+                // A row that lights a picked profile shows it through whatever covers it: a body, or
+                // the result the window previews on it (#18019).
+                let picked_row = (profiles_can_be_covered || app.preview.active && app.ui.visual_style != 2)
+                    && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && *i == index);
                 let through = (app.viewport.hover_profile_behind && app.dialog.is_some() || picked_row)
                     && app.ui.visual_style != 2
                     && profile_fill_shown(app, *sketch)
@@ -14146,6 +14188,11 @@ pub(crate) fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let l2 = ab.length_sq();
     let t = if l2 > 0.0 { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
     p.distance(a + ab * t)
+}
+
+/// Whether a plane with the unit normal `normal` shows as a line along the view ray `d`.
+pub(crate) fn edge_on(normal: Vec3, d: Vec3) -> bool {
+    cad_geom::axis_geom::is_square_to(normal, d, 1e-2 * d.len())
 }
 
 /// Raw point on the active sketch plane under screen `pos` without snapping.
@@ -14549,7 +14596,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.preview.rolled_back = preview_should_roll_back(app, preview_held, platform, busy_dragging);
     }
     let proj = projection(app, rect);
-    crate::snap_cycle::update(app, &proj, app.viewport.mouse);
+    crate::snap_cycle::update(app, ui.ctx(), &proj, app.viewport.mouse);
     let skip_picking = crate::pattern_skip::active(app);
     let skip_markers = crate::pattern_skip::project(app, &proj);
     if let Ok(mut cache) = app.viewport.display.lock() {
