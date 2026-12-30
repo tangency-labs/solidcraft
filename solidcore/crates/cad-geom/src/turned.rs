@@ -72,6 +72,21 @@ pub enum Shape {
     Other,
 }
 
+impl Shape {
+    /// The cylinder of a face whose outward normal at its point `at` is `normal`.
+    #[must_use]
+    pub fn cylinder(origin: Vec3, axis: Vec3, radius: f64, at: Vec3, normal: Vec3) -> Shape {
+        let from = at - origin;
+        let away = from - axis * from.dot(axis);
+        Shape::Cylinder {
+            origin,
+            axis,
+            radius,
+            outward: away.dot(normal) > 0.0,
+        }
+    }
+}
+
 /// A face of the part: what it lies on, its area and points of its edges.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
@@ -111,7 +126,6 @@ pub struct Suggested {
 /// those on one line gives the line, pointing the way its largest coordinate is positive.
 #[must_use]
 pub fn suggest_axes(faces: &[Face], tol: &Tolerance) -> Vec<Suggested> {
-    let total: f64 = faces.iter().map(|f| f.area).sum();
     let mut order: Vec<(usize, Axis)> = Vec::new();
     for (i, f) in faces.iter().enumerate() {
         if let Shape::Cylinder { origin, axis, .. } = f.shape
@@ -123,33 +137,48 @@ pub fn suggest_axes(faces: &[Face], tol: &Tolerance) -> Vec<Suggested> {
     let area = |i: usize| faces.get(i).map_or(0.0, |f| f.area);
     order.sort_by(|a, b| area(b.0).total_cmp(&area(a.0)).then(a.0.cmp(&b.0)));
     let mut found: Vec<Suggested> = Vec::new();
-    for (i, axis) in order {
-        match found.iter_mut().find(|s| {
+    for (_, axis) in order {
+        if !found.iter().any(|s| {
             s.axis
                 .holds(axis.origin, axis.direction, tol.length, tol.angle)
         }) {
-            Some(s) => s.cylinders.push(i),
-            None => found.push(Suggested {
-                axis: Axis {
+            found.push(evidence(
+                faces,
+                Axis {
                     direction: upward(axis.direction),
                     ..axis
                 },
-                cylinders: vec![i],
-                planes: Vec::new(),
-                share: 0.0,
-            }),
+                tol,
+            ));
         }
-    }
-    for s in &mut found {
-        s.cylinders.sort_unstable();
-        s.planes = (0..faces.len())
-            .filter(|&i| matches!(faces.get(i).map(|f| f.shape), Some(Shape::Plane { normal, .. }) if normal.cross(s.axis.direction).len() <= tol.angle))
-            .collect();
-        let on: f64 = s.cylinders.iter().chain(&s.planes).map(|&i| area(i)).sum();
-        s.share = if total > 0.0 { on / total } else { 0.0 };
     }
     found.sort_by(|a, b| b.share.total_cmp(&a.share));
     found
+}
+
+/// The faces about `axis`.
+#[must_use]
+pub fn evidence(faces: &[Face], axis: Axis, tol: &Tolerance) -> Suggested {
+    let (mut cylinders, mut planes, mut on) = (Vec::new(), Vec::new(), 0.0);
+    for (i, f) in faces.iter().enumerate() {
+        match f.shape {
+            Shape::Cylinder {
+                origin, axis: line, ..
+            } if axis.holds(origin, line, tol.length, tol.angle) => cylinders.push(i),
+            Shape::Plane { normal, .. } if normal.cross(axis.direction).len() <= tol.angle => {
+                planes.push(i);
+            }
+            _ => continue,
+        }
+        on += f.area;
+    }
+    let total: f64 = faces.iter().map(|f| f.area).sum();
+    Suggested {
+        axis,
+        cylinders,
+        planes,
+        share: if total > 0.0 { on / total } else { 0.0 },
+    }
 }
 
 /// `d` or its opposite, whichever has its largest coordinate positive.
@@ -305,12 +334,21 @@ pub enum Refused {
     Several,
 }
 
+/// No section, with the faces that do not fit one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unclosed {
+    /// Why there is none.
+    pub why: Refused,
+    /// The faces no section about the axis explains, by index.
+    pub unresolved: Vec<(usize, Why)>,
+}
+
 /// The closed half-section about `axis` that the coaxial cylinders and square planes of `faces`
 /// bound, with every face it does not explain.
 ///
 /// # Errors
-/// [`Refused`] where they bound no single closed outline.
-pub fn half_section(faces: &[Face], axis: Axis, tol: &Tolerance) -> Result<HalfSection, Refused> {
+/// [`Unclosed`] where they bound no single closed outline.
+pub fn half_section(faces: &[Face], axis: Axis, tol: &Tolerance) -> Result<HalfSection, Unclosed> {
     let mut lands: Vec<Land> = Vec::new();
     let mut shoulders: Vec<Shoulder> = Vec::new();
     let mut unresolved = Vec::new();
@@ -369,13 +407,21 @@ pub fn half_section(faces: &[Face], axis: Axis, tol: &Tolerance) -> Result<HalfS
         |a, b| a.up == b.up && (a.at - b.at).abs() <= tol.length,
     );
     if lands.is_empty() {
-        return Err(Refused::NoLand);
+        return Err(Unclosed {
+            why: Refused::NoLand,
+            unresolved,
+        });
     }
     for l in &mut lands {
         l.covered = share(l.covered, TAU * l.radius * (l.span[1] - l.span[0]));
         partial(&mut unresolved, &l.faces, l.covered, tol.area);
     }
     for s in &mut shoulders {
+        // More than the ring between its edges: a disc, with a hole in it that is off the axis.
+        if s.covered > PI * (s.radii[1] - s.radii[0]) * (s.radii[1] + s.radii[0]) * (1.0 + tol.area)
+        {
+            s.radii[0] = 0.0;
+        }
         s.covered = share(
             s.covered,
             PI * (s.radii[1] - s.radii[0]) * (s.radii[1] + s.radii[0]),
@@ -383,7 +429,10 @@ pub fn half_section(faces: &[Face], axis: Axis, tol: &Tolerance) -> Result<HalfS
         partial(&mut unresolved, &s.faces, s.covered, tol.area);
     }
     unresolved.sort_by_key(|u| u.0);
-    let (outline, edges) = outline(&lands, &shoulders, tol.length)?;
+    let (outline, edges) = match outline(&lands, &shoulders, tol.length) {
+        Ok(closed) => closed,
+        Err(why) => return Err(Unclosed { why, unresolved }),
+    };
     Ok(HalfSection {
         axis,
         lands,
@@ -671,6 +720,12 @@ pub struct Support {
 }
 
 impl Support {
+    /// Whether it goes all the way round: no angle wider than 30 degrees without a corner.
+    #[must_use]
+    pub fn enough(&self) -> bool {
+        self.gap <= PI / 6.0 + 1e-6
+    }
+
     /// How far inside a circle of `radius` the middle of a flat facet over the widest gap lies.
     #[must_use]
     pub fn sag(&self, radius: f64) -> f64 {
@@ -823,14 +878,22 @@ fn corner_points(corners: &[Vec3], t: [u32; 3]) -> Option<[Vec3; 3]> {
 }
 
 /// Whether each of `points` lies on a cylinder or square plane of `candidate`: the faces picked to
-/// say which axis is meant.
+/// say which axis is meant. `sag` is how far inside a round a point may be, as a share of its
+/// radius: a point picked on a mesh's flat facet.
 #[must_use]
-pub fn holds_points(faces: &[Face], candidate: &Suggested, points: &[Vec3], tol: f64) -> bool {
+pub fn holds_points(
+    faces: &[Face],
+    candidate: &Suggested,
+    points: &[Vec3],
+    tol: f64,
+    sag: f64,
+) -> bool {
     let on = |p: Vec3, f: &Face| match f.shape {
         Shape::Cylinder { radius, .. } => {
             let at = candidate.axis.section_point(p);
             let ends = reach(f.rim.iter().map(|q| candidate.axis.section_point(*q).y));
-            (at.x - radius).abs() <= tol
+            at.x <= radius + tol
+                && at.x >= radius * (1.0 - sag) - tol
                 && ends.is_some_and(|e| at.y >= e[0] - tol && at.y <= e[1] + tol)
         }
         Shape::Plane { point, normal } => (p - point).dot(normal).abs() <= tol,

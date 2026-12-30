@@ -203,11 +203,19 @@ fn an_outline_that_does_not_close_is_refused() {
     let mut open = shaft();
     open.remove(5);
     let axis = suggest_axes(&open, &TOL)[0].axis;
-    assert_eq!(half_section(&open, axis, &TOL), Err(Refused::Open));
-    let elsewhere = Axis::new(Vec3::new(3.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
     assert_eq!(
-        half_section(&shaft(), elsewhere, &TOL),
-        Err(Refused::NoLand)
+        half_section(&open, axis, &TOL),
+        Err(Unclosed {
+            why: Refused::Open,
+            unresolved: Vec::new()
+        })
+    );
+    let elsewhere = Axis::new(Vec3::new(3.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+    let off = half_section(&shaft(), elsewhere, &TOL).unwrap_err();
+    // Its cylinders are named even so.
+    assert!(
+        off.why == Refused::NoLand && off.unresolved.len() == 4,
+        "{off:?}"
     );
     assert_eq!(
         Axis::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)),
@@ -344,7 +352,10 @@ fn a_meshs_corners_and_cuts_show_how_well_it_holds_the_section() {
     let (corners, triangles) = mesh(24);
     for one in support(&s, &corners, 1e-6) {
         assert!(
-            one.directions == 24 && (one.gap - TAU / 24.0).abs() < 1e-9 && one.most < 1e-9,
+            one.enough()
+                && one.directions == 24
+                && (one.gap - TAU / 24.0).abs() < 1e-9
+                && one.most < 1e-9,
             "{one:?}"
         );
         assert!((one.sag(6.0) - 6.0 * (1.0 - (PI / 24.0).det_cos())).abs() < 1e-9);
@@ -365,11 +376,9 @@ fn a_meshs_corners_and_cuts_show_how_well_it_holds_the_section() {
         .filter(|t| t.iter().all(|c| c / 6 >= 4))
         .collect();
     let left: Vec<Vec3> = corners.iter().copied().skip(4 * 6).collect();
-    assert!(
-        support(&s, &left, 1e-6)
-            .iter()
-            .all(|one| one.directions == 20 && (one.gap - 5.0 * TAU / 24.0).abs() < 1e-9)
-    );
+    assert!(support(&s, &left, 1e-6).iter().all(|one| !one.enough()
+        && one.directions == 20
+        && (one.gap - 5.0 * TAU / 24.0).abs() < 1e-9));
     assert!(
         angular_cuts(&s, &corners, &some, 12)
             .iter()
@@ -385,19 +394,67 @@ fn picked_points_say_which_axis_is_meant() {
         &faces,
         one,
         &[Vec3::new(0.0, 4.0, 12.0), Vec3::new(5.0, 0.0, 10.0)],
-        1e-6
+        1e-6,
+        0.0
+    ));
+    // On the middle of a mesh's facet, 24 round.
+    assert!(holds_points(
+        &faces,
+        one,
+        &[Vec3::new(0.0, 4.0 * (PI / 24.0).det_cos(), 12.0)],
+        1e-6,
+        0.035
     ));
     // Beyond the ⌀8 land's end, and off every surface.
     assert!(!holds_points(
         &faces,
         one,
         &[Vec3::new(0.0, 4.0, 5.0)],
-        1e-6
+        1e-6,
+        0.0
     ));
     assert!(!holds_points(
         &faces,
         one,
         &[Vec3::new(3.0, 0.0, 14.0)],
-        1e-6
+        1e-6,
+        0.0
     ));
+}
+
+/// A disc with a hole beside the axis is still a disc: the hole's edge is not its inner one.
+#[test]
+fn a_hole_off_the_axis_does_not_open_a_disc() {
+    let mut end = shoulder(7.0, [0.0, 5.0], true, ROUND);
+    end.area -= PI;
+    end.rim.extend(
+        ring(1.0, 7.0, 0.0, TAU)
+            .iter()
+            .map(|p| Vec3::new(p.x + 3.0, p.y, p.z)),
+    );
+    let s = about(&[
+        land(5.0, [0.0, 7.0], true, ROUND),
+        shoulder(0.0, [0.0, 5.0], false, ROUND),
+        end,
+    ]);
+    assert!(
+        matches!(s.unresolved.as_slice(), [(2, Why::Partial(c))] if (c - 24.0 / 25.0).abs() < 1e-9),
+        "{:?}",
+        s.unresolved
+    );
+}
+
+#[test]
+fn a_cylinders_side_is_read_from_its_normal() {
+    let side = |normal: Vec3| match Shape::cylinder(
+        Vec3::new(1.0, 0.0, 9.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        2.0,
+        Vec3::new(3.0, 0.0, 0.0),
+        normal,
+    ) {
+        Shape::Cylinder { outward, .. } => outward,
+        _ => panic!("a cylinder"),
+    };
+    assert!(side(Vec3::new(1.0, 0.0, 0.0)) && !side(Vec3::new(-1.0, 0.0, 0.0)));
 }
