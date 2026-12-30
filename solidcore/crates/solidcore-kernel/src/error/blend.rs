@@ -2000,6 +2000,8 @@ impl core::fmt::Display for BlendFailure {
         clippy::match_same_arms,
         reason = "one arm per variant, sorted by name, so causes added in parallel touch disjoint lines"
     )]
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ArcLengthNotConverged {
@@ -2847,6 +2849,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a blend routine that fails with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend(operation: &'static str, failure: BlendFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -2855,6 +2859,8 @@ impl crate::SolidError {
     /// `entity` (where the bare status it replaces named one).
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_at(operation: &'static str, failure: BlendFailure, entity: EntityRef) -> Self {
         Failure::new(operation, failure).at(entity).into_error()
     }
@@ -2865,6 +2871,8 @@ impl crate::SolidError {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_failed(operation: &'static str, what: &'static str) -> Self {
         Self::blend(operation, BlendFailure::Failed(what))
     }
@@ -2876,6 +2884,8 @@ impl crate::SolidError {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_missing(operation: &'static str, what: &'static str) -> Self {
         Self::blend(operation, BlendFailure::Missing(what))
     }
@@ -2884,6 +2894,8 @@ impl crate::SolidError {
     /// not there ([`BlendFailure::BandInputMissing`]), with status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_band_input_missing(operation: &'static str, input: BandInput) -> Self {
         Self::blend(operation, BlendFailure::BandInputMissing(input))
     }
@@ -2892,6 +2904,8 @@ impl crate::SolidError {
     /// there ([`BlendFailure::CrossingInputMissing`]), with status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_crossing_input_missing(operation: &'static str, input: CrossingInput) -> Self {
         Self::blend(operation, BlendFailure::CrossingInputMissing(input))
     }
@@ -2902,6 +2916,8 @@ impl crate::SolidError {
     #[cfg(test)]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn blend_invalid_value(operation: &'static str, what: &'static str) -> Self {
         Self::blend(operation, BlendFailure::InvalidValue(what))
     }
@@ -2910,6 +2926,8 @@ impl crate::SolidError {
     /// with the cause's status.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_solver(operation: &'static str, failure: SolverFailure) -> Self {
         Self::blend(operation, BlendFailure::Solver(failure))
     }
@@ -2919,6 +2937,8 @@ impl crate::SolidError {
     /// with `why`, keeping the status [`SM_ERR_NULL_POINTER`].
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn blend_null_defect(operation: &'static str, why: &'static str) -> Self {
         Failure::new(operation, BlendFailure::Defect { why })
             .with_status(SM_ERR_NULL_POINTER)
@@ -5385,6 +5405,7 @@ mod tests {
             (KeepStop::FeatureLost, ErrorKind::NotFound),
             (KeepStop::RoundNotClosed, ErrorKind::NotFound),
             (KeepStop::RoundNotSewn, ErrorKind::Failed),
+            (KeepStop::SheetOpeningInBand, ErrorKind::Unsupported),
         ] {
             rows.push((BlendFailure::KeptFeatureNotBuilt(stop), class));
         }

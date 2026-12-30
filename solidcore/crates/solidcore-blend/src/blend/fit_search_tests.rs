@@ -8,6 +8,7 @@ use super::{
     candidate_under, fit_step, largest_that_fits, largest_that_fits_beside, largest_that_fits_near,
     FitRefusal, FIT_CANDIDATES,
 };
+use super::{largest_that_serves, largest_that_serves_beside, FitSearch};
 
 /// The size a refusal builds to name the size a search for the largest ends on: the search's
 /// step next under the bound, where that is past the estimate and under the size asked.
@@ -388,4 +389,135 @@ fn a_search_started_at_an_estimate_keeps_the_refusals_of_one_without() {
         FitRefusal::Stop
     });
     assert_eq!(stopped.err(), Some(4898.0 * fit_step(5.0)));
+}
+
+/// A search asked for 6.492724380912335 (steps of 0.001), led by an estimate of 2.154, whose sizes
+/// build up to `builds` steps and serve where `serves` says; and how many bodies it asked.
+fn search_serving(
+    builds: u64,
+    serves: impl Fn(u64) -> bool,
+    budget: usize,
+) -> (FitSearch<u64, ()>, usize) {
+    let asked = 6.492_724_380_912_335;
+    let q = fit_step(asked);
+    let steps = |r: f64| (r / q).round() as u64;
+    let bodies = std::cell::Cell::new(0);
+    let search = largest_that_serves(
+        asked,
+        Some(2.154),
+        budget,
+        |r| {
+            let n = steps(r);
+            if n <= builds {
+                Ok(n)
+            } else {
+                Err(())
+            }
+        },
+        |(): &()| FitRefusal::TooLarge { named: None },
+        |n| {
+            bodies.set(bodies.get() + 1);
+            Ok(serves(*n))
+        },
+    )
+    .unwrap();
+    (search, bodies.get())
+}
+
+/// The largest size builds but does not serve (its body can't be measured): it failed, and the
+/// search goes on to a smaller one that does. Sizes build up to 2.164 (2164 steps) and serve up to
+/// 2.157: down from 2164 by 1, 2 and 4 are 2163, 2161 and 2157, which serves; between it and
+/// 2161, 2159 and 2158 don't. That is five blends more, and six bodies asked with the first.
+#[test]
+fn a_size_that_builds_but_does_not_serve_gives_way_to_a_smaller_one() {
+    let q = fit_step(6.492_724_380_912_335);
+    let (plain, asked_once) = search_serving(2164, |_| true, FIT_CANDIDATES);
+    assert_eq!(plain.found, Some((2164.0 * q, 2164)));
+    // where the largest serves, it alone is asked, and nothing more is built
+    assert_eq!(asked_once, 1);
+    let (search, asked) = search_serving(2164, |n| n <= 2157, FIT_CANDIDATES);
+    assert_eq!(search.found, Some((2157.0 * q, 2157)));
+    assert!(search.smallest_refused.is_none());
+    assert_eq!((search.tried, asked), (plain.tried + 5, 6));
+    // only the largest fails: the next one down
+    let (search, asked) = search_serving(2164, |n| n != 2164, FIT_CANDIDATES);
+    assert_eq!(search.found, Some((2163.0 * q, 2163)));
+    assert_eq!((search.tried, asked), (plain.tried + 1, 2));
+}
+
+/// Where no size serves, or no blend is left to look for one, the largest that builds is found
+/// as before, within the budget.
+#[test]
+fn where_no_size_serves_the_largest_that_builds_is_kept() {
+    let q = fit_step(6.492_724_380_912_335);
+    let (search, _) = search_serving(2164, |_| false, FIT_CANDIDATES);
+    assert_eq!(search.found, Some((2164.0 * q, 2164)));
+    assert!(search.tried <= FIT_CANDIDATES, "{}", search.tried);
+    // twelve blends are too few to follow the estimate on this grid, and reach 2164 by
+    // bisection with the last of them
+    let (search, asked) = search_serving(2164, |n| n <= 2157, 12);
+    assert_eq!(search.found, Some((2164.0 * q, 2164)));
+    assert_eq!((search.tried, asked), (12, 1));
+}
+
+/// The size found for a blend asked at 10 mm (steps of 0.01) that tells of 5.19 mm, between faces
+/// `width` wide: it fails at the sizes in `fails` and builds at all others; and how many were tried.
+fn search_serving_beside(
+    width: f64,
+    fails: &[std::ops::RangeInclusive<u64>],
+    serves: impl Fn(u64) -> bool,
+    budget: usize,
+) -> (Option<u64>, usize) {
+    let q = fit_step(10.0);
+    let search = largest_that_serves_beside(
+        10.0,
+        Some(5.19),
+        budget,
+        || vec![[width, width]],
+        |r| {
+            let n = (r / q).round() as u64;
+            if fails.iter().any(|band| band.contains(&n)) {
+                Err(())
+            } else {
+                Ok(n)
+            }
+        },
+        |(): &()| FitRefusal::Failed,
+        |n| Ok(serves(*n)),
+    )
+    .unwrap();
+    (search.found.map(|(_, n)| n), search.tried)
+}
+
+/// Both rules in one search. 5.2 to 5.24 mm fails, and the sizes past it build up to the width of the
+/// faces, 9 mm, but none of them serves; 5.19 does, where the search settles without the sizes past
+/// it. It ends there too, with blends to spare and where the sizes past the band use up all eleven.
+#[test]
+fn sizes_past_a_failure_that_do_not_serve_give_way_to_the_one_before_it() {
+    let serves = |n| n <= 519;
+    let past = |budget| search_serving_beside(9.0, &[520..=524], serves, budget);
+    // no face wider than the size refused: nothing is tried past it
+    let (plain, tried) = search_serving_beside(1.0, &[520..=524], serves, FIT_CANDIDATES);
+    assert_eq!((plain, tried), (Some(519), 2));
+    let (found, tried) = past(FIT_CANDIDATES);
+    assert_eq!(found, plain, "{tried} tried");
+    assert_eq!(past(11), (plain, 11));
+    // where the sizes past the band serve, the largest of them is found
+    let (found, _) = search_serving_beside(9.0, &[520..=524], |_| true, FIT_CANDIDATES);
+    assert_eq!(found, Some(900));
+}
+
+/// The same past two bands, 5.2 to 5.24 and 5.6 to 5.64 mm: the search settled at 5.19, then at 5.59,
+/// and the larger of the two that serves is found.
+#[test]
+fn past_two_failures_the_larger_size_before_one_that_serves_is_found() {
+    for largest in [519, 559] {
+        let (found, tried) = search_serving_beside(
+            6.0,
+            &[520..=524, 560..=564],
+            |n| n <= largest,
+            FIT_CANDIDATES,
+        );
+        assert_eq!(found, Some(largest), "{tried} tried");
+    }
 }
