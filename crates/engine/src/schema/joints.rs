@@ -3743,6 +3743,76 @@ pub struct CamResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Set where a joint's value is zero: the position the joint stands at gets the number `to`, and
+/// no jointed part moves. The joint's offset or angle takes up the difference, and everything
+/// that saves the value shifts with it, so its reach stays where it is. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetJointZeroParams {
+    /// The joint, by id or name.
+    pub joint: IdOrName,
+    /// Which of the joint's values, by name (`distance`, `angle`) or index. It may be left out for
+    /// a joint with one value.
+    #[serde(default)]
+    pub value: Option<IdOrName>,
+    /// The number the position now gets, in mm or degrees, or an expression, which is worked out
+    /// once. Default: 0.
+    #[serde(default)]
+    pub to: Option<JointValue>,
+    /// Leave out `dof` and `fixed` in the reply. Default: false.
+    #[serde(default)]
+    pub quiet: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for JointValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        JointValue::read(&Value::deserialize(d)?).map_err(D::Error::custom)
+    }
+}
+
+/// What `joint.set_zero` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetJointZeroResult {
+    #[serde(flatten)]
+    pub solved: SolveReport,
+    /// The joint, by id.
+    pub joint: u64,
+    /// The value given another zero, by name.
+    pub value: String,
+    /// The value's index on the joint.
+    pub index: usize,
+    /// The number the position had, in `unit`.
+    pub was: f64,
+    /// The number it has now.
+    pub now: f64,
+    /// `was` less `now`: how far the zero moved along the joint.
+    pub shift: f64,
+    pub unit: ValueUnit,
+    /// The features that read the value under its name: they rebuild with the new number, so they
+    /// may change shape. Empty when the value has no name or no feature reads it.
+    pub rebuilds: Vec<super::parameters::DrivenFeature>,
+    /// What saved the value beside the joint itself, and was shifted with it.
+    pub shifted: ZeroShiftedResult,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `joint.set_zero` shifted beside the joint.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ZeroShiftedResult {
+    /// The motion links the value drives or is set by, by index as `joint.list` gives them.
+    pub motion_links: Vec<usize>,
+    /// The Capture Position features, by name.
+    pub captured_positions: Vec<String>,
+    /// The motion studies, by name.
+    pub motion_studies: Vec<String>,
+    /// The traces along the value, by the id of the sketch each is in.
+    pub traces: Vec<u64>,
+    /// How many drawing views of this design have a position or an overlay that sets the joint.
+    pub drawing_views: usize,
+}
+
 /// Set or clear what a simulator reads for one value of a joint. URDF export writes these; the
 /// joint solver does not use them. Give none of the four to clear the value's dynamics.
 #[derive(Debug, Deserialize, JsonSchema)]

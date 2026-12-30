@@ -1,0 +1,10 @@
+{
+  "ar": { "cmd.joint.set_zero": "تعيين صفر المفصل" },
+  "de": { "cmd.joint.set_zero": "Gelenk-Nullpunkt setzen" },
+  "en": { "cmd.joint.set_zero": "Set Joint Zero" },
+  "he": { "cmd.joint.set_zero": "הגדרת אפס המפרק" },
+  "ja": { "cmd.joint.set_zero": "ジョイントのゼロ点を設定" },
+  "ko": { "cmd.joint.set_zero": "조인트 영점 설정" },
+  "vi": { "cmd.joint.set_zero": "Đặt điểm không của khớp" },
+  "zh": { "cmd.joint.set_zero": "设置关节零点" }
+}

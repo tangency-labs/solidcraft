@@ -3721,6 +3721,27 @@ fn two_views_one_posed_draw_differently_and_both_come_back() {
     assert!((height(&mut opened, posed) - 20.0).abs() < 1e-6);
 }
 
+/// Another zero for the hinge leaves a posed view and its overlay as they were drawn, and undo
+/// takes it back in one step (#44893).
+#[test]
+fn a_posed_view_draws_the_same_after_the_joints_zero_is_set() {
+    let (mut s, view, hinge) = hinge_pair();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}], "overlays": [[{"joint": "Hinge", "values": [45]}]]}));
+    let (tall, before) = (height(&mut s, view), s.doc.drawings.clone());
+    let r = run(&mut s, "joint.set_zero", json!({"joint": "Hinge", "to": 10}));
+    let by = -r["shift"].as_f64().unwrap();
+    assert!(by.abs() > 1.0, "{r}");
+    assert_eq!(r["shifted"]["drawing_views"], 1, "{r}");
+    assert!((height(&mut s, view) - tall).abs() < 1e-6);
+    let settings = inspect_view(&mut s, view)["settings"].clone();
+    let drawn = settings["pose"]["drawn"][0].clone();
+    assert_eq!(drawn["joint"], json!(hinge), "{settings}");
+    assert!((drawn["values"][0].as_f64().unwrap() - 90.0 - by).abs() < 1e-6, "{settings}");
+    assert!((settings["overlays"]["drawn"][0]["drawn"][0]["values"][0].as_f64().unwrap() - 45.0 - by).abs() < 1e-6, "{settings}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings, before);
+}
+
 /// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is
 /// 20 mm tall on its sheet, 40 with an overlay of the design's placement. Inspect says what each
 /// overlay draws; a projected view follows its parent's overlays until it sets its own, `[]` too.

@@ -228,7 +228,7 @@ fn is_text(s: &Session, name: &str, unit: Option<&str>) -> bool {
     s.doc.text_param(name).is_some() || unit.is_some_and(solidcraft_doc::text_params::is_text_unit)
 }
 
-fn pending_move_users(s: &Session, name: &str) -> Vec<solidcraft_doc::ParamUser> {
+pub(super) fn pending_move_users(s: &Session, name: &str) -> Vec<solidcraft_doc::ParamUser> {
     let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
     let mut by_occ: std::collections::BTreeMap<u64, std::collections::BTreeSet<&'static str>> = std::collections::BTreeMap::new();
     for r in &s.pending_move_records {
@@ -1064,15 +1064,7 @@ fn name_joint_value(s: &mut Session, p: &Value) -> Result<Value> {
     let dofs = j.kind.dofs();
     let index = match p.get("value") {
         None | Some(Value::Null) => 0,
-        Some(Value::Number(n)) => {
-            n.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "`value` must be a name or a whole number, 0 or more"))?
-        }
-        Some(Value::String(t)) => dofs
-            .iter()
-            .position(|d| d.eq_ignore_ascii_case(t.trim()))
-            .or_else(|| t.trim().parse().ok())
-            .ok_or_else(|| bad(cmd, format!("joint `{}` has no value `{t}`; its values are {}", j.name, dofs.join(", "))))?,
-        Some(_) => return Err(bad(cmd, "`value` must be a name or a whole number, 0 or more")),
+        Some(v) => super::joints::value_index(j, v, cmd)?,
     };
     if dofs.get(index).is_none() {
         return Err(bad(cmd, format!("joint `{}` has no value {index}; its values are {}", j.name, dofs.join(", "))));

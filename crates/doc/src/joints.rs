@@ -622,6 +622,12 @@ impl JointOrigin {
         self.inside.last().copied().unwrap_or(self.occurrence)
     }
 
+    /// The second reference (an axis or a face) that turns the origin and stays with it as the
+    /// design changes. A joint with one takes no sideways offset.
+    pub fn alignment(&self) -> Option<&XRef> {
+        self.snap.alignment()
+    }
+
     /// Every occurrence the origin needs: it is lost when any of them goes.
     pub fn occurrences(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.occurrence).chain(self.inside.iter().copied())
@@ -629,6 +635,17 @@ impl JointOrigin {
 }
 
 impl Snap {
+    fn alignment(&self) -> Option<&XRef> {
+        let x = match self {
+            Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } => {
+                x.as_ref()
+            }
+            Snap::BetweenFaces { snap: Some(inner), .. } => return inner.alignment(),
+            _ => None,
+        };
+        x.filter(|x| matches!(x, XRef::Reference { .. } | XRef::Planar { .. }))
+    }
+
     /// The persistent names of the faces the snap itself is on (a face's, a hole's, an edge's
     /// face, a between-faces pick's two walls), not those that only turn it.
     fn own_faces(&self) -> Vec<&String> {
@@ -5783,6 +5800,9 @@ mod rigid_groups;
 pub use rigid_groups::RigidGroup;
 #[path = "joints_rigid_pairs.rs"]
 mod rigid_pairs;
+#[path = "joints_zero.rs"]
+mod zero;
+pub use zero::{ZeroShifted, shift_saved_values, shifted_expression, zero_refusal};
 #[path = "joints_welded.rs"]
 mod welded;
 pub use welded::{WeldTouches, weld_joint_name};
