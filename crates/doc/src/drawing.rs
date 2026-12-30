@@ -67,7 +67,7 @@ use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
-use solidcraft_geom::paper::line::LineGroup;
+use solidcraft_geom::paper::line::{LineGroup, LineWeights, Pens};
 use solidcraft_geom::revision::{RevisionRecord, Tag};
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
@@ -95,6 +95,7 @@ pub mod hardware_callout;
 pub mod hatch;
 pub mod hole_callout;
 pub mod image;
+pub mod joint_types;
 pub mod length_format;
 pub mod line_maths;
 pub mod measure;
@@ -117,7 +118,7 @@ pub use fill::{
     ResolvedSketchFill, SheetFillProfile, SheetFillProfiles, SketchFill,
 };
 pub use newer::NewerDrawing;
-pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SolvedSheetSketch};
+pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SketchWeights, SolvedSheetSketch};
 
 use balloon::Balloon;
 use by_id::ById;
@@ -234,6 +235,11 @@ pub struct Drawing {
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
     pub line_group: LineGroup,
+    /// The line weights it sets by layer (#25625), over its line group's widths: a sheet may set its
+    /// own over them ([`Drawing::sheet_pens`]). Saved only when it sets one, so a template carries
+    /// them into every drawing made from it.
+    #[serde(default, skip_serializing_if = "LineWeights::is_empty")]
+    pub line_weights: LineWeights,
     /// The height of a dimension's capitals on paper, in millimetres, unless the dimension sets its
     /// own ([`dimension::Dimension::text_height`]); a note's height is its own ([`note::Note::cap_mm`]).
     /// Always written, so a later default can't change an old drawing.
@@ -366,6 +372,7 @@ const RECORD_FIELDS: &[&str] = &[
     "language",
     "font",
     "line_group",
+    "line_weights",
     "text_height",
     "tangent_edges",
     "centre_style",
@@ -477,6 +484,9 @@ pub struct Sheet {
     /// whatever zones the drawing's profile gives, until a standard or profile is set again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saved_zones: bool,
+    /// Its own line weights, layer by layer over the drawing's: a layer it doesn't set follows the drawing.
+    #[serde(default, skip_serializing_if = "LineWeights::is_empty")]
+    pub line_weights: LineWeights,
 }
 
 /// A component of one of the drawing's designs.
@@ -649,6 +659,15 @@ fn default_text_mm() -> f64 {
 }
 
 impl Drawing {
+    /// What sheet `sheet`'s own lines are drawn with: its line group, else the drawing's, and its
+    /// line weights over the drawing's. A sheet it doesn't have draws in the drawing's.
+    pub fn sheet_pens(&self, sheet: u64) -> Pens {
+        let on = self.sheets.iter().find(|one| one.id == sheet);
+        let group = on.and_then(|one| one.line_group).unwrap_or(self.line_group);
+        let weights = on.map_or(self.line_weights, |one| one.line_weights.over(self.line_weights));
+        Pens::new(group, weights)
+    }
+
     /// A drawing of no designs yet, named `name` and written in `language`, with one sheet named
     /// `sheet`: the paper `paper` with a copy of `border`. Its id, and then its sheet's, come from
     /// `id_source`, the drawing's differing from every one in `taken` (its design's drawings').
@@ -677,6 +696,7 @@ impl Drawing {
             line_group: None,
             terminator: None,
             saved_zones: false,
+            line_weights: LineWeights::default(),
         };
         let drawing = Drawing {
             format: DRAWING.format_string(DRAWING.current()),
@@ -697,6 +717,7 @@ impl Drawing {
             language: language.into(),
             font: String::new(),
             line_group: LineGroup::DEFAULT,
+            line_weights: LineWeights::default(),
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
             centre_style: None,
@@ -1680,6 +1701,8 @@ struct DrawingWire<'a> {
     font: String,
     #[serde(default)]
     line_group: LineGroup,
+    #[serde(default)]
+    line_weights: LineWeights,
     #[serde(default = "default_text_mm")]
     text_height: f64,
     #[serde(default)]
@@ -1767,6 +1790,7 @@ impl DrawingWire<'_> {
             language: self.language,
             font: self.font,
             line_group: self.line_group,
+            line_weights: self.line_weights,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
             centre_style: self.centre_style,

@@ -142,6 +142,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
             app.drawing_workspace.previous_tab = Some(app.ui.tab.clone());
             app.ui.tab = "DRAWING LAYOUT".into();
             swap_selection(app);
+            crate::select_other::close(app);
             sync_history(app);
             open_a_drawing(app);
         }
@@ -150,6 +151,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         // being edited, for when Drawing is entered again: the model's commands work with either.
         app.ui.tab = app.drawing_workspace.previous_tab.take().unwrap_or_else(|| "MODEL".into());
         swap_selection(app);
+        crate::select_other::close(app);
         sync_history(app);
         app.drawing_workspace.options = None;
         app.drawing_workspace.margins = None;
@@ -2547,6 +2549,93 @@ mod tests {
         pick(&mut h, &format!("drawing:picker:{}", solidcraft_engine::doc::ids::encode(first)));
         assert_eq!(h.app.session.open_drawing, Some(first), "picking a drawing opens it");
         assert_eq!(h.app.session.doc.drawings.len(), 2);
+    }
+
+    /// The Drawing browser lists every drawing of the design in its order (#37114): the open one with
+    /// its sheets, the others by name; a click on one opens it, from the setup page too.
+    #[test]
+    fn the_browser_lists_every_drawing_and_a_click_opens_one() {
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h);
+        for name in ["Second", "Third"] {
+            h.app.run("drawing.create", serde_json::json!({ "name": name })).unwrap();
+        }
+        let encode = solidcraft_engine::doc::ids::encode;
+        let ids: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        assert_eq!(ids.len(), 3);
+        let row = |id: u64| format!("drawing:browser:{}", encode(id));
+        // The drawings' rows and the open one's sheet rows, from the top down.
+        let listed = |h: &mut Harness| {
+            h.frames(3);
+            let mut known: Vec<(String, String)> = Vec::new();
+            for drawing in &h.app.session.doc.drawings {
+                known.push((row(drawing.id), row(drawing.id)));
+                known.extend(
+                    drawing.sheets.iter().map(|s| (format!("drawing:browser:sheet:{}", encode(s.id)), format!("sheet of {}", row(drawing.id)))),
+                );
+            }
+            let mut seen: Vec<(f32, String)> = crate::scenario::handles("drawing:browser:")
+                .into_iter()
+                .filter_map(|(name, at)| known.iter().find(|(key, _)| *key == name).map(|(_, what)| (at.y, what.clone())))
+                .collect();
+            seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+            seen.into_iter().map(|(_, what)| what).collect::<Vec<_>>()
+        };
+        for open in [ids[0], ids[2], ids[1]] {
+            h.frames(3);
+            h.step(&serde_json::json!({"click":{"handle":row(open)}})).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.session.open_drawing, Some(open), "a click on its row opens the drawing");
+            let wanted: Vec<String> =
+                ids.iter().flat_map(|id| std::iter::once(row(*id)).chain((*id == open).then(|| format!("sheet of {}", row(open))))).collect();
+            assert_eq!(listed(&mut h), wanted, "in the design's order, with the sheets of the open one");
+        }
+        new_drawing(&mut h.app);
+        assert_eq!(listed(&mut h), ids.iter().map(|id| row(*id)).collect::<Vec<_>>(), "no sheets while the setup page shows");
+        h.step(&serde_json::json!({"click":{"handle":row(ids[2])}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.open_drawing, Some(ids[2]));
+        assert!(left_for_new(&h.app).is_none(), "the setup page is left");
+    }
+
+    /// A double-click on another drawing's row only opens the drawing (#37114): the first click
+    /// takes the rows of the drawing left away, and the second falls on a row of the one opened.
+    #[test]
+    fn a_double_click_on_a_drawing_row_opens_no_view_of_it() {
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h);
+        for name in ["Second", "Third"] {
+            h.app.run("drawing.create", serde_json::json!({ "name": name })).unwrap();
+            h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        }
+        let ids: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        // The design keeps its drawings by name, so the open one is the first by its place in the list.
+        for (id, clicks) in [(ids[1], 2), (ids[2], 2), (ids[1], 3), (ids[2], 3)] {
+            open_drawing(&mut h.app, ids[0]);
+            // Long enough that no click before counts with these.
+            h.frames(30);
+            let at = |id: u64| {
+                let row = format!("drawing:browser:{}", solidcraft_engine::doc::ids::encode(id));
+                crate::scenario::handles(&row).into_iter().find(|(name, _)| *name == row).unwrap().1
+            };
+            let (open, at) = (at(ids[0]), at(id));
+            // Two clicks at one place, a few frames apart as a hand's are, so that the second meets
+            // the rows of the drawing the first one opened.
+            let (pos, button, modifiers) = (egui::pos2(at.x, at.y), egui::PointerButton::Primary, egui::Modifiers::NONE);
+            // With a click on the open drawing's row just before them, the second counts as a third.
+            for click in (0..clicks).rev() {
+                let pos = if click == 2 { egui::pos2(open.x, open.y) } else { pos };
+                h.app.synthetic.extend((0..4).map(|_| egui::Event::PointerMoved(pos)));
+                h.app.synthetic.extend([true, false].map(|pressed| egui::Event::PointerButton { pos, button, pressed, modifiers }));
+            }
+            h.settle();
+            h.frames(4);
+            let met = crate::scenario::handles("drawing:browser:sheet:").into_iter().any(|(name, on)| name.contains(":view:") && on.y == at.y);
+            assert!(met, "the second click fell on a view's row");
+            assert_eq!(h.app.session.open_drawing, Some(id));
+            assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+            assert_eq!(h.app.drawing_workspace.options, None, "no Edit View");
+        }
     }
 
     /// A sheet sketch being edited never holds Design: the model's commands and sketch tools work on
@@ -5842,6 +5931,71 @@ mod tests {
         assert_eq!(direction, ViewDirection::rotated(NamedView::IsoFrontLeft, 90.0));
         let projected = drawing.views.iter().find(|view| view.kind.parent() == Some(base.id)).unwrap();
         assert!(matches!(projected.place, ViewPlace::Aligned(_)), "projected view stays aligned to rotated base view");
+    }
+
+    /// The Base View panel's Saved view list places a view along one of the design's named views. An
+    /// Orientation button takes over from it again, before the view is placed and after.
+    #[test]
+    fn base_view_placement_offers_the_designs_named_views() {
+        use cad_geom::det::DetMath;
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        use solidcraft_engine::doc::drawing_view::ViewDirection;
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        let camera = json!({"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.3, "distance": 100});
+        h.app.run("view.save", json!({"name": "Detail", "camera": camera})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"button:drawing.view.base.planned"}})).unwrap();
+        h.frames(6);
+        let asked = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            h.app.drawing_workspace.placement.as_ref().unwrap().request(drawing).unwrap()["view"].clone()
+        };
+        let click = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+        let choose = |h: &mut Harness| {
+            h.step(&json!({"click":{"handle":"drawing:placement:saved_view"}})).unwrap();
+            h.frames(3);
+            h.step(&json!({"widget":"Detail"})).unwrap();
+            h.frames(3);
+        };
+        choose(&mut h);
+        assert_eq!(asked(&h), json!({"saved": "Detail"}));
+        assert!(crate::scenario::rect_of("drawing:placement:angle:90").is_none(), "a named view has no angle to give");
+        click(&mut h, "drawing:placement:orientation:top");
+        assert_eq!(asked(&h), json!("top"), "an Orientation button replaces the named view");
+        choose(&mut h);
+
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let at = [paper.left() + paper.width() * 0.35, paper.center().y];
+        h.step(&json!({"move":at})).unwrap();
+        h.step(&json!({"click":at})).unwrap();
+        h.frames(4);
+        let placed = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            assert_eq!(drawing.views.len(), 1);
+            let ViewKind::Base { view, .. } = drawing.views[0].kind else { panic!("a base view") };
+            view
+        };
+        let ViewDirection::Looking(looking) = placed(&h) else { panic!("the named view's own direction") };
+        // Yaw 0.5, pitch 0.3: the line of sight, from the orbit camera's definition.
+        let sight = [0.5_f64.det_sin() * 0.3_f64.det_cos(), 0.5_f64.det_cos() * 0.3_f64.det_cos(), -0.3_f64.det_sin()];
+        assert!(looking.direction.iter().zip(sight).all(|(a, b)| (a - b).abs() < 1e-9), "{looking:?}");
+        h.app.run("view.delete", json!({"view": "Detail"})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("drawing:placement:angle:90").is_none(), "the placed view keeps its own direction");
+        assert_eq!(placed(&h), ViewDirection::Looking(looking));
+        click(&mut h, "drawing:placement:orientation:top");
+        assert_eq!(placed(&h), ViewDirection::Named(NamedView::Top), "the button turns the view just placed");
     }
 
     /// Sheet Settings sets the scale the sheet's views follow. Edit View shows a view that follows it

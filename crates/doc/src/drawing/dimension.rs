@@ -8,8 +8,9 @@
 //! - **Linear**: between two points ([`ModelPoint`]): corners, or the centres of circles and arcs
 //!   (a hole's), horizontal, vertical or aligned as the view shows them, or along a direction on
 //!   the view. Measured along a direction of its own (not aligned), a point can also be the
-//!   outermost point of a circle or an arc along it ([`Extreme`], #28247): across a ring seen face
-//!   on, or to the far side of a rounded end, where no corner is.
+//!   outermost point of a circle, an arc or another curved edge along it ([`Extreme`], #28247):
+//!   across a ring seen face on, to the far side of a rounded end or to the tip of a round pipe's
+//!   mitred end, where no corner is.
 //! - **Length**: a straight edge's ends ([`ModelEdge`]).
 //! - **Angle**: between two lines, each a straight edge or the axis of a cylinder or cone face
 //!   ([`AngleArm`], #33251), the smaller angle between them, or on its other side π minus it,
@@ -79,7 +80,8 @@
 //! of it no other edge of the body reaches, by the body's topology; a centre the centre of its one
 //! named edge, which must be a circle or an arc; an outermost point that point of the exact circle
 //! its one named edge is, along the dimension's direction as the view shows it now, where the edge,
-//! or one that runs on from it round the same circle, still reaches it; a cylinder the faces its
+//! or one that runs on from it round the same circle, still reaches it, and of another curved edge
+//! the point where it turns back along that direction; a cylinder the faces its
 //! named face is now, all on one cylinder, with the silhouettes it measures on them; a flat face
 //! the faces its named face is now, all on one oriented plane and not split on purpose. What it can't decide it says
 //! ([`Status`]), and it never chooses: a lost one lists leads to what took its place (the face a
@@ -1978,7 +1980,8 @@ impl Document {
     /// tangent of an outside sphere or of a cylinder whose axis is square to the view's axis.
     /// A body bounded on both sides by one whole cylinder or circle takes that round's diameter
     /// ([`Document::overall_round`], #25951). Where a corner is the body's extreme on each side, as
-    /// a mitred end's is, it is a `linear` dimension between those corners
+    /// a mitred end's is, it is a `linear` dimension between those corners, and where a curved edge
+    /// turns back there, as a mitred round pipe's does, between those points
     /// ([`Document::overall_to_corners`], #28319).
     pub fn overall_kind(&self, model: &Model, body: &str, path: &[u64], basis: &Plane, vertical: bool) -> Result<DimensionKind> {
         let state = model.state();
@@ -2165,9 +2168,12 @@ impl Document {
     /// The overall width or height of body `b` (placed by `frame`, through `path`) on the view
     /// through `basis`, between two of its corners, when a corner is the body's extreme that way on
     /// both sides: a mitred or slanted end, whose face isn't square to the way, reaches furthest at
-    /// a corner (#28319). The corners' distance along the way must be the body's `extent`, from its
-    /// exact box, so no round or curved face bulges past them. Of the corners at each extreme, the
-    /// first that names one point is taken. None when no corner is an extreme on either side.
+    /// a corner (#28319). A round pipe's mitred end has no corner there: it reaches furthest where
+    /// its rim turns back along the way, so where the corners alone don't bound the body, those
+    /// points of its curved edges count too, each named by its edge. The points' distance along the
+    /// way must be the body's `extent`, from its exact box, so no round or curved face bulges past
+    /// them. Of the points at each extreme, the first that names one point is taken. None when no
+    /// corner and no such point is an extreme on either side.
     #[allow(clippy::too_many_arguments)]
     fn overall_to_corners(
         &self,
@@ -2182,26 +2188,50 @@ impl Document {
     ) -> Option<DimensionKind> {
         let along = if vertical { basis.y } else { basis.x };
         let offset = |point: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], along.into(), point.into());
-        let corners: Vec<(Vec3, f64)> =
-            (0..b.body.vertex_count()).filter_map(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p)).map(|p| (p, offset(p))).collect();
-        let low = corners.iter().map(|c| c.1).min_by(f64::total_cmp)?;
-        let high = corners.iter().map(|c| c.1).max_by(f64::total_cmp)?;
-        if (high - low - extent).abs() > tol * 10.0 {
-            return None;
-        }
         // A mitre's long point is shared with the member it meets, so the corner is this body's.
         let name = b.name.as_str();
-        let named = |at: f64| -> Vec<(ModelPoint, Vec3)> {
-            corners
+        let corner = |p: Vec3| self.corner_reference_drawn(model, &CornerPick::Point(p), path, |body| body == name).ok();
+        let turn = |edge: usize, side: Extreme| {
+            let pick = EdgePick::Index { body: b.name.clone(), index: edge };
+            self.extreme_of(model, &pick, path, along, side).ok().map(ModelPoint::Body)
+        };
+        let mut points: Vec<(Vec3, f64, Option<(usize, Extreme)>)> =
+            (0..b.body.vertex_count()).filter_map(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p)).map(|p| (p, offset(p), None)).collect();
+        let bounds = |points: &[(Vec3, f64, Option<(usize, Extreme)>)]| {
+            let low = points.iter().map(|c| c.1).min_by(f64::total_cmp)?;
+            let high = points.iter().map(|c| c.1).max_by(f64::total_cmp)?;
+            ((high - low - extent).abs() <= tol * 10.0).then_some((low, high))
+        };
+        let (low, high) = match bounds(&points) {
+            Some(corners) => corners,
+            None => {
+                let back = mat_inverse(frame)?;
+                for (e, side) in (0..b.body.edge_count()).flat_map(|e| [(e, Extreme::Low), (e, Extreme::High)]) {
+                    let way = apply_vector(&back, if side == Extreme::High { along } else { -along });
+                    if let Some(p) = b.body.edge_curve(e).and_then(|c| c.farthest_turn(way)).map(|p| apply_point(frame, p)) {
+                        points.push((p, offset(p), Some((e, side))));
+                    }
+                }
+                bounds(&points)?
+            }
+        };
+        let named = |at: f64, end: Extreme| -> Vec<(ModelPoint, Vec3)> {
+            points
                 .iter()
                 .filter(|c| (c.1 - at).abs() <= tol)
-                .filter_map(|c| self.corner_reference_drawn(model, &CornerPick::Point(c.0), path, |body| body == name).ok().map(|r| (r, c.0)))
+                .filter_map(|c| {
+                    match c.2 {
+                        Some((edge, side)) => (side == end).then(|| turn(edge, side)).flatten(),
+                        None => corner(c.0),
+                    }
+                    .map(|r| (r, c.0))
+                })
                 .collect()
         };
-        // Of the corners at each extreme, the pair nearest one depth: a line in the view's plane
+        // Of the points at each extreme, the pair nearest one depth: a line in the view's plane
         // isn't foreshortened, so its reading can't be switched to a longer true length.
         let depth = |p: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], basis.normal().into(), p.into());
-        let (lows, highs) = (named(low), named(high));
+        let (lows, highs) = (named(low, Extreme::Low), named(high, Extreme::High));
         let (a, b) = lows
             .iter()
             .flat_map(|l| highs.iter().map(move |h| (l, h)))
@@ -2211,7 +2241,12 @@ impl Document {
         // Read where the dimension will find them, so what it saves measures the body's extent.
         let mut lookup = Lookup::new(self, model);
         let mut at = |p: &ModelPoint| match p {
-            ModelPoint::Body(point) => lookup.corner(point).ok().map(|(q, _)| q),
+            ModelPoint::Body(point) => match point.extreme {
+                Some(side) => lookup.extreme(point, side, Some(along)),
+                None => lookup.corner(point),
+            }
+            .ok()
+            .map(|(q, _)| q),
             ModelPoint::Intersection(_) | ModelPoint::Crossing(_) | ModelPoint::Centre(_) => None,
         };
         let (from, to) = (at(&a)?, at(&b)?);
@@ -3900,16 +3935,7 @@ impl<'a> Lookup<'a> {
     fn finds_one(&mut self, reference: Reference<'_>) -> bool {
         match reference {
             Reference::Edge(edge) => self.edges(edge).is_ok_and(|found| found.whole),
-            // An outermost point is found along its dimension's direction: here, its one circle.
-            Reference::Point(point) if point.extreme.is_some() => {
-                let edge = point.edges.first().map(|name| ModelEdge {
-                    body: point.body.clone(),
-                    origin_feature: point.origin_feature,
-                    name: name.clone(),
-                    path: point.path.clone(),
-                });
-                edge.and_then(|edge| self.edges(&edge).ok()).is_some_and(|found| self.exact_circle(&found).is_some())
-            }
+            Reference::Point(point) if let Some(side) = point.extreme => self.finds_extreme(point, side),
             Reference::Point(point) => self.corner(point).is_ok(),
             Reference::Face(face) => {
                 let body = self.body(&face.body, face.origin_feature, &face.path).ok().and_then(|(i, _)| self.state.bodies.get(i));
@@ -4513,11 +4539,10 @@ impl<'a> Lookup<'a> {
         let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
         let found = self.edges(&edge)?;
         let Some(circle) = self.exact_circle(&found) else {
-            return Err(if found.whole {
-                Status::Unmeasurable(format!("edge `{name}` isn't a circle or an arc"))
-            } else {
-                Status::Ambiguous(edge_candidates(&edge.body, &found))
-            });
+            let (&[(index, _)], true) = (found.pieces.as_slice(), found.whole) else {
+                return Err(Status::Ambiguous(edge_candidates(&edge.body, &found)));
+            };
+            return self.turn_of(&found, index, name, point, side, along).map(|p| (p, found.exact));
         };
         let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let back = mat_inverse(&found.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
@@ -4558,6 +4583,53 @@ impl<'a> Lookup<'a> {
             return Err(Status::Unmeasurable(format!("edge `{name}` doesn't reach its circle's outermost point along the direction measured")));
         }
         Ok((apply_point(&found.frame, outermost), found.exact))
+    }
+
+    /// [`Lookup::extreme`] of a curved edge that is no circle, such as the ellipse of a round pipe's
+    /// mitred end (#28319): where its exact curve, edge `index` of the body `found` is on, turns back
+    /// along the direction, on the side it was picked on. Unmeasurable where the curve is straight or
+    /// ends before it turns there, since its end is a corner and not an outermost point: the turn on
+    /// its other side never stands in for it.
+    fn turn_of(&self, found: &Edges, index: usize, name: &str, point: &BodyPoint, side: Extreme, along: Vec3) -> std::result::Result<Vec3, Status> {
+        let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let back = mat_inverse(&found.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
+        let inward = |way: Vec3| apply_vector(&back, if side == Extreme::High { way } else { -way });
+        let none = || {
+            Status::Unmeasurable(format!(
+                "edge `{name}` isn't a circle or an arc, and has no outermost point along the direction measured, where it turns back"
+            ))
+        };
+        let curve = b.body.edge_curve(index).ok_or_else(none)?;
+        let mut way = inward(along);
+        // The side is the one it was picked on, however its view is turned since (#36404).
+        if let Some(picked) = point.extreme_along.map(Vec3::from) {
+            match curve.turn_side(way, inward(picked)).ok_or_else(none)? {
+                std::cmp::Ordering::Greater => {}
+                std::cmp::Ordering::Less => way = -way,
+                std::cmp::Ordering::Equal => {
+                    return Err(Status::Unmeasurable(format!(
+                        "edge `{name}`'s outermost point was picked along a direction square to the one measured now: neither side of it is that point"
+                    )));
+                }
+            }
+        }
+        curve.farthest_turn(way).map(|at| apply_point(&found.frame, at)).ok_or_else(none)
+    }
+
+    /// Whether the outermost point `point` names is still one of its edge: its one circle's, or, of
+    /// another curved edge in one piece, a point it still turns back at along the direction it was
+    /// picked along (#28319).
+    fn finds_extreme(&mut self, point: &BodyPoint, side: Extreme) -> bool {
+        let Some(name) = point.edges.first() else { return false };
+        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
+        let Ok(found) = self.edges(&edge) else { return false };
+        if self.exact_circle(&found).is_some() {
+            return true;
+        }
+        match (found.pieces.as_slice(), found.whole, point.extreme_along) {
+            (&[(index, _)], true, Some(picked)) => self.turn_of(&found, index, name, point, side, picked.into()).is_ok(),
+            _ => false,
+        }
     }
 
     /// The cylinder `face` lies on (or the pieces it was cut into, all on one cylinder), with every

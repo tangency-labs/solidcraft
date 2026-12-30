@@ -883,6 +883,15 @@ impl PathScope {
         self
     }
 
+    /// How the user of this scope lets the agent into another folder, in words for a refusal.
+    pub fn how_to_allow(&self) -> &'static str {
+        if self.assistant {
+            "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
+        } else {
+            "allow another folder with `--allow-path DIR`"
+        }
+    }
+
     /// The folders named for this scope that were left out, with the reason.
     pub fn rejected(&self) -> &[RejectedRoot] {
         &self.rejected
@@ -1070,11 +1079,7 @@ impl PathScope {
                     ),
                 );
             }
-            let allow = if self.assistant {
-                "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
-            } else {
-                "allow another folder with `--allow-path DIR`"
-            };
+            let allow = self.how_to_allow();
             Error::new(ErrorKind::PermissionDenied, format!("{path}: outside the folders this agent may use ({roots}); {allow}"))
         };
         let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));
@@ -1090,6 +1095,12 @@ impl PathScope {
             return Err(windows("trailing dots or spaces in a future path"));
         }
         touched();
+        // A link that leads to a share is known by what it says, before that server is asked.
+        if cfg!(windows)
+            && let Some(why) = link_refusal(std::path::Path::new(path), |place| self.text_refusal(place))
+        {
+            return Err(windows(why));
+        }
         let resolved = match if new { resolve_new(std::path::Path::new(path)) } else { resolve(std::path::Path::new(path)) } {
             Ok(r) => r,
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(self.missing_folder(path).unwrap_or_else(refused)),
@@ -1200,6 +1211,45 @@ fn local_drive_path(p: &std::path::Path) -> bool {
         let _ = p;
         true
     }
+}
+
+/// Why a place a link on the way to `path` leads to may not be reached: one off this computer's
+/// drives that `refusal` refuses from its text, such as a network share nobody named. Every link is
+/// read where it stands and none is followed, so no other server is asked. A drive letter counts as
+/// a drive of this computer, whatever is mapped to it.
+fn link_refusal(path: &std::path::Path, refusal: impl Fn(&str) -> Option<&'static str>) -> Option<&'static str> {
+    use std::path::{Component, Prefix};
+    // As many links as Windows follows in one path.
+    const LINKS: usize = 63;
+    let Ok(mut way) = std::path::absolute(path) else { return None };
+    for _ in 0..=LINKS {
+        let mut at = std::path::PathBuf::new();
+        let mut parts = way.components();
+        let next = loop {
+            let part = parts.next()?;
+            at.push(part);
+            if let Component::Prefix(prefix) = part {
+                let here = match prefix.kind() {
+                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+                    // A drive mounted in a folder has no letter there.
+                    Prefix::Verbatim(name) => name.to_string_lossy().to_ascii_lowercase().starts_with("volume{"),
+                    _ => false,
+                };
+                if !here && let Some(why) = refusal(&way.to_string_lossy()) {
+                    return Some(why);
+                }
+            }
+            let link = matches!(part, Component::Normal(_)) && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink());
+            if link {
+                // One that can't be read could lead anywhere.
+                let Ok(to) = std::fs::read_link(&at) else { return Some(OTHER_SHARE) };
+                break at.parent().unwrap_or(&at).join(to).join(parts.as_path());
+            }
+        };
+        let Ok(next) = std::path::absolute(next) else { return None };
+        way = next;
+    }
+    Some(OTHER_SHARE)
 }
 
 /// Why Windows would not treat `path` as a plain file on a local drive, judged by Windows rules
@@ -1774,7 +1824,10 @@ fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
 /// new one in a folder that exists. `None` for a relative path, one Windows refuses to an agent,
 /// or one that leads nowhere. It says nothing about whether the caller may read or write there.
 pub fn destination(path: &str) -> Option<std::path::PathBuf> {
-    if cfg!(target_arch = "wasm32") || (cfg!(windows) && windows_refusal(path).is_some()) || !std::path::Path::new(path).is_absolute() {
+    if cfg!(target_arch = "wasm32")
+        || (cfg!(windows) && (windows_refusal(path).is_some() || link_refusal(std::path::Path::new(path), windows_refusal).is_some()))
+        || !std::path::Path::new(path).is_absolute()
+    {
         return None;
     }
     resolve(std::path::Path::new(path)).ok()
@@ -2834,6 +2887,78 @@ mod tests {
         let e = scope.check(&short.join("part.step").to_string_lossy()).unwrap_err();
         assert!(e.to_string().contains("short (8.3) names"), "{e}");
         let _ = std::fs::remove_dir_all(&long);
+    }
+
+    /// A folder an agent may use reaches files on this computer, also through links and junctions
+    /// in it. A link to a network share is refused by where it says it leads, for a file that is
+    /// there, a new one and a file's destination, however many links lead to it.
+    #[cfg(windows)]
+    #[test]
+    fn links_in_an_allowed_folder_lead_to_local_files_and_not_to_a_share() {
+        use super::{OTHER_SHARE, PathScope, destination, link_refusal, windows_refusal};
+        use std::os::windows::{
+            fs::{symlink_dir, symlink_file},
+            process::CommandExt,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        // As a person writes it, without the `\\?\` in front.
+        let dir = std::path::PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
+        std::fs::create_dir_all(dir.join(r"parts\deep")).unwrap();
+        std::fs::write(dir.join(r"parts\a.step"), b"a").unwrap();
+        // Junctions need no special rights.
+        let junction =
+            std::process::Command::new("cmd").raw_arg(format!("/d /c mklink /J \"{0}\\joined\" \"{0}\\parts\"", dir.display())).output().unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        let scope = PathScope::new([dir.clone()]);
+        let text = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let stays = |name: &str| {
+            assert_eq!(link_refusal(&dir.join(name), windows_refusal), None, "{name}");
+            scope.check(&text(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(destination(&text(name)).is_some(), "{name}");
+        };
+        stays(r"parts\a.step");
+        stays(r"joined\a.step");
+        scope.check_new(&text(r"joined\new.step")).unwrap();
+
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir("parts", dir.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        symlink_dir(dir.join("parts"), dir.join("full")).unwrap();
+        symlink_file(r"..\a.step", dir.join(r"parts\deep\up.step")).unwrap();
+        for name in [r"near\a.step", r"full\a.step", r"near\deep\up.step", r"joined\deep\up.step"] {
+            stays(name);
+        }
+        scope.check_new(&text(r"near\new.step")).unwrap();
+
+        // No such share: a check that asked for it would find nothing and say something else.
+        let share = r"\\localhost\solidcraft-test-no-such-share";
+        symlink_dir(share, dir.join("far")).unwrap();
+        symlink_file(format!(r"{share}\a.step"), dir.join("far.step")).unwrap();
+        symlink_dir("far", dir.join("to-far")).unwrap();
+        symlink_dir(r"\\?\UNC\localhost\solidcraft-test-no-such-share", dir.join("far-long")).unwrap();
+        // Two links that lead to each other lead nowhere.
+        symlink_dir("round-b", dir.join("round-a")).unwrap();
+        symlink_dir("round-a", dir.join("round-b")).unwrap();
+        for name in ["far", r"far\a.step", "far.step", r"to-far\a.step", r"far-long\a.step", r"joined\..\far\a.step", r"round-a\a.step"] {
+            for judged in
+                [scope.check(&text(name)), scope.check_new(&text(name)), scope.check(&format!(r"\\?\{}", text(name).replace(r"joined\..\", "")))]
+            {
+                let e = judged.unwrap_err();
+                assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{name}: {e}");
+                assert!(e.to_string().contains(OTHER_SHARE), "{name}: {e}");
+            }
+            assert!(destination(&text(name)).is_none(), "{name}");
+        }
+        // Where the share is one the scope opens, a link to it is followed.
+        let named = |place: &str| windows_refusal(place).filter(|_| !place.contains("no-such-share"));
+        for name in ["far", r"far\a.step", "far.step", r"to-far\a.step", r"far-long\a.step"] {
+            assert_eq!(link_refusal(&dir.join(name), named), None, "{name}");
+        }
+        assert_eq!(link_refusal(std::path::Path::new(&format!(r"{share}\a.step")), named), None);
+        assert!(link_refusal(&dir.join(r"round-a\a.step"), named).is_some());
     }
 
     /// The open design's folder counts only when it is safe (#205): strictly inside home (or the

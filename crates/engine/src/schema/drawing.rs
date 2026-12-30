@@ -59,6 +59,12 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LineGroupParam")]
     pub line_group: Option<LineGroupParam>,
+    /// Line weights by layer (`visible`, `hidden`, `tangent`, `centre`, `dimension`,
+    /// `section_line`, `hatching`, `section_outline`, `sketch`): each a width in millimetres from 0.05 to 2.11, or text
+    /// with `mm`, `in` or `"`; `null` for a layer follows the line group.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub line_weights: Option<Value>,
     /// Whether its views draw tangent edges unless a view chooses: hide or show (the template's when
     /// not given; hide for the built-ins).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -155,6 +161,12 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LineGroupParam")]
     pub line_group: Option<LineGroupParam>,
+    /// Line weights by layer (`visible`, `hidden`, `tangent`, `centre`, `dimension`,
+    /// `section_line`, `hatching`, `section_outline`, `sketch`): each a width in millimetres from 0.05 to 2.11, or text
+    /// with `mm`, `in` or `"`; `null` for a layer follows the line group.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub line_weights: Option<Value>,
     /// Whether its views draw tangent edges unless a view chooses: hide or show.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TangentEdgesParam")]
