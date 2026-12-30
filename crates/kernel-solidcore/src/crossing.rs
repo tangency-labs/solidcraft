@@ -33,7 +33,7 @@ pub(crate) fn crossed(body: &Body, kernel: &dyn HeldKernel) -> Result<Option<Cro
             Some(given) => by_index(given.map_err(failed)?, cell.numbering_or_why()?)?,
             None => return Ok(None),
         },
-        RecordCell::Ready(_) | RecordCell::Moved(_) => crate::neutral::to_neutral(body)?,
+        RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Stored(_) => crate::neutral::to_neutral(body)?,
     };
     let Some(read) = solidcraft_kernel_api::asked::bypassed(|| kernel.from_neutral(&given)) else { return Ok(None) };
     matched(given, read.map_err(failed)?, body.face_count(), body.edge_count()).map(Some)

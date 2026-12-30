@@ -136,7 +136,7 @@ pub fn pieces(made: Vec<Arc<dyn HeldBody>>, body: &Body) -> Result<Vec<Body>> {
 pub fn record_not_kept(body: &Body) -> &[solidcraft_kernel_api::NotKept] {
     match &body.record {
         crate::body::RecordCell::Held(cell) => cell.not_kept(),
-        crate::body::RecordCell::Ready(_) | crate::body::RecordCell::Moved(_) => &[],
+        crate::body::RecordCell::Ready(_) | crate::body::RecordCell::Moved(_) | crate::body::RecordCell::Stored(_) => &[],
     }
 }
 

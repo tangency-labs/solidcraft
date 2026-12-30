@@ -21,6 +21,11 @@ fn refused(e: file::Error) -> KernelError {
 /// failed document save.
 pub fn encode_native_body(body: &Body) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("kernel", "encode_native_body");
+    // A body still in its design file is written from the record lent to it, not loaded for it.
+    body.reading(encode_read_body)
+}
+
+fn encode_read_body(body: &Body) -> Result<Vec<u8>> {
     guard("encode native B-rep", || {
         for source in body.face_sources.iter().flat_map(|s| s.iter()).flatten() {
             let mut at = source;

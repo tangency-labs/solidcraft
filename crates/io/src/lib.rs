@@ -64,6 +64,7 @@ pub use design::large_file_text;
 pub use design::max_model_records;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
+pub use design::read_design_file_for_viewing;
 pub use design::read_design_file_once;
 pub use design::read_design_file_to_open;
 pub use design::read_design_file_to_show;

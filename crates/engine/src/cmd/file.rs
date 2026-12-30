@@ -123,6 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "component_bodies?: mesh|solid (STEP component models; default mesh; solid keeps them as exact bodies, and VRML stays mesh); ",
             "representation?: mesh|brep (the board itself; default brep: a solid whose faces can be picked); ",
             "read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere; read_only: true sets a clean already-open tab read-only when reused, or opens a separate tab if it has unsaved edits; a design whose file is read-only on disk opens read-only too, and the reply says read_only_on_disk); ",
+            "for_viewing?: bool (a design: each body's exact geometry stays as the file stores it until something needs it, so a large assembly opens in less memory; nothing else differs, and document.load_geometry loads parts ahead of an edit; default false. A file without a model of this version is opened in full, and warnings says so); ",
             "linked_bodies?: all|folder (a design saved without the bodies of its linked designs and STEP files, file.save's `linked_bodies: false`: which linked files are read for them as it opens; default all; folder: only files in the design's own folder or below it, and the other links have no bodies until component.update_links reads them; warnings name each link not read); ",
             "verify?: bool (default false: a design's signature is checked and reported, `signature`) → open_elsewhere: {host, user, app, opened} when another SolidCraft has the design open (its lock file is fresh); ",
             "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving; ",
@@ -2807,7 +2808,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
                 let overwrite = split_step::read_overwrite(p, "doc.open")?;
                 let written = split_step::write(path, &options, &folder, overwrite, s.validation())?;
                 let mut open_again = json!({"path": written.root.to_string_lossy()});
-                for key in ["read_only", "verify", "linked_bodies", "new_tab", "tab"] {
+                for key in ["read_only", "verify", "linked_bodies", "for_viewing", "new_tab", "tab"] {
                     if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
                         open_again[key] = v.clone();
                     }
@@ -2898,7 +2899,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // A window (which is given a stale model to show) opens another build's model at once, and
     // is shown a signed file's.
     let windowed = s.open_stale.is_some();
-    let (mut file, mut unread) = read_design(s, path, verify, windowed)?;
+    let for_viewing = bool_(p, "for_viewing").unwrap_or(false);
+    let (mut file, mut unread) = read_design(s, path, verify, windowed, for_viewing)?;
     let disk = file.disk;
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
@@ -2991,6 +2993,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // compares them itself.
     if saved.is_none() && !rebuild {
         linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
+    }
+    let as_viewed = !for_viewing || file.model.is_some() && opened.model.recomputed == 0;
+    if !as_viewed {
+        linked.push(OPENED_IN_FULL.to_string());
     }
     let (mut reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
     if let Some(warning) = super::component_link::settle_old_links(s) {
@@ -3371,13 +3377,27 @@ fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError 
     ))
 }
 
+/// Said where `for_viewing` could leave no geometry stored.
+const OPENED_IN_FULL: &str = "Opened in full, not for viewing: the file keeps no model this version of SolidCraft can take as it is. Save the design, or go back to viewing (document.release_geometry).";
+
 /// Read the design file at `path` for `doc.open`, under its file's name if it has none of its own.
 /// With `show`, for a window: a signed file's model cache is read too, to show
 /// ([`solidcraft_io::DesignFile::shown`]). Another build's model cache comes unread, for the open
-/// to read where it uses it ([`read_stale`]).
-fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<(solidcraft_io::DesignFile, Option<solidcraft_io::UnreadStale>)> {
+/// to read where it uses it ([`read_stale`]). With `for_viewing`, the bodies of a model this
+/// build saved keep their exact geometry stored ([`super::part_geometry`]).
+fn read_design(
+    s: &mut Session,
+    path: &str,
+    verify: bool,
+    show: bool,
+    for_viewing: bool,
+) -> Result<(solidcraft_io::DesignFile, Option<solidcraft_io::UnreadStale>)> {
     let preview = s.open_preview.take();
-    let file = solidcraft_io::read_design_file_to_open(path, preview, verify, show);
+    let file = if for_viewing {
+        solidcraft_io::read_design_file_for_viewing(path, preview, verify, show)
+    } else {
+        solidcraft_io::read_design_file_to_open(path, preview, verify, show)
+    };
     let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e))?;
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;

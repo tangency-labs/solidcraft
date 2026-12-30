@@ -106,7 +106,7 @@ pub fn with_fast_blend_faces(body: crate::Body) -> crate::Body {
     if rigor() != Rigor::Fast || !body.unchecked_faces().is_empty() || body.is_mesh() {
         return body;
     }
-    let faces = blend_face_indices(body.record());
+    let faces = body.reading(|body| blend_face_indices(body.record()));
     if faces.is_empty() { body } else { body.with_unchecked_faces(faces) }
 }
 

@@ -55,6 +55,8 @@ pub(crate) enum RecordCell {
     Ready(std::sync::Arc<Brep>),
     Moved(std::sync::Arc<LazyMove>),
     Held(std::sync::Arc<crate::held::HeldCell>),
+    /// Left in the design file it was opened from until it is read ([`crate::stored`]).
+    Stored(std::sync::Arc<crate::stored::StoredCell>),
 }
 
 /// How a record moves by a rigid motion ([`crate::placement::moved`]).
@@ -122,7 +124,7 @@ impl Placing {
 /// A record moved by a rigid motion when first read ([`RecordCell::Moved`]).
 #[derive(Debug)]
 pub(crate) struct LazyMove {
-    source: std::sync::Arc<Brep>,
+    source: Source,
     /// Exact tight bounds of `source`, shared with the unmoved body and all its lazy copies so
     /// pattern copies reuse one template measurement instead of re-measuring SMLib bounds per copy.
     source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
@@ -134,9 +136,35 @@ pub(crate) struct LazyMove {
     made: std::sync::OnceLock<std::sync::Arc<Brep>>,
 }
 
+/// The record a lazy move moves: a part's in memory, or one still in its design file.
+#[derive(Clone, Debug)]
+pub(crate) enum Source {
+    Ready(std::sync::Arc<Brep>),
+    Stored(std::sync::Arc<crate::stored::StoredCell>),
+}
+
+impl Source {
+    /// The part's record (loaded first, when it is not in memory).
+    #[track_caller]
+    fn arc(&self) -> &std::sync::Arc<Brep> {
+        match self {
+            Source::Ready(r) => r,
+            Source::Stored(s) => s.record(),
+        }
+    }
+
+    /// An address naming the part while it lives.
+    fn key(&self) -> usize {
+        match self {
+            Source::Ready(r) => std::sync::Arc::as_ptr(r) as usize,
+            Source::Stored(s) => std::sync::Arc::as_ptr(s) as usize,
+        }
+    }
+}
+
 impl LazyMove {
     pub(crate) fn new(
-        source: std::sync::Arc<Brep>,
+        source: Source,
         source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
         source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
         motion: crate::placement::Rigid,
@@ -149,12 +177,13 @@ impl LazyMove {
         self.made.get_or_init(|| {
             // The record was checked to move exactly before it was placed this way; should that
             // fail after all, it is mapped, and as a last resort kept where it is (logged).
-            let moved = crate::placement::moved(&self.source, &self.motion).or_else(|| crate::placement::mapped(&self.source, &self.matrix));
+            let source = self.source.arc();
+            let moved = crate::placement::moved(source, &self.motion).or_else(|| crate::placement::mapped(source, &self.matrix));
             match moved {
                 Some(r) => std::sync::Arc::new(r),
                 None => {
                     log::error!("a lazily placed record could not be moved; it is drawn where its part is");
-                    self.source.clone()
+                    source.clone()
                 }
             }
         })
@@ -162,8 +191,22 @@ impl LazyMove {
 
     /// The record it moves (the part's), for what a rigid motion leaves as it is: its topology,
     /// its counts, its size.
+    #[track_caller]
     pub(crate) fn source(&self) -> &std::sync::Arc<Brep> {
-        &self.source
+        self.source.arc()
+    }
+
+    /// The part's cell, when its record is one left in a design file.
+    pub(crate) fn stored_source(&self) -> Option<&std::sync::Arc<crate::stored::StoredCell>> {
+        match &self.source {
+            Source::Stored(cell) => Some(cell),
+            Source::Ready(_) => None,
+        }
+    }
+
+    /// The same move, not made yet, of `record`: the part's own, lent.
+    pub(crate) fn lent(&self, record: std::sync::Arc<Brep>) -> LazyMove {
+        LazyMove::new(Source::Ready(record), self.source_bounds.clone(), self.source_smlib.clone(), self.motion, self.matrix)
     }
 
     pub(crate) fn source_bounds(&self) -> &std::sync::Arc<std::sync::Mutex<Option<Aabb3>>> {
@@ -188,6 +231,7 @@ impl RecordCell {
             RecordCell::Ready(r) => r,
             RecordCell::Moved(m) => m.record(),
             RecordCell::Held(h) => h.record(std::panic::Location::caller()),
+            RecordCell::Stored(s) => s.record(),
         }
     }
 
@@ -200,6 +244,7 @@ impl RecordCell {
             RecordCell::Ready(r) => r,
             RecordCell::Moved(m) => m.source(),
             RecordCell::Held(h) => h.record(std::panic::Location::caller()),
+            RecordCell::Stored(s) => s.record(),
         }
     }
 
@@ -209,7 +254,7 @@ impl RecordCell {
     /// the moved record's bit for bit. `None` for any other record.
     pub(crate) fn moved_to_look_at(&self) -> Option<Brep> {
         match self {
-            RecordCell::Moved(m) if m.made.get().is_none() => crate::placement::moved_record(&m.source, &m.motion),
+            RecordCell::Moved(m) if m.made.get().is_none() => crate::placement::moved_record(m.source(), &m.motion),
             _ => None,
         }
     }
@@ -220,13 +265,15 @@ impl RecordCell {
         match (self, other) {
             (RecordCell::Ready(a), RecordCell::Ready(b)) => std::sync::Arc::ptr_eq(a, b),
             (RecordCell::Moved(a), RecordCell::Moved(b)) => {
-                std::sync::Arc::ptr_eq(a, b) || (std::sync::Arc::ptr_eq(&a.source, &b.source) && a.motion == b.motion)
+                std::sync::Arc::ptr_eq(a, b) || (a.source.key() == b.source.key() && a.motion == b.motion)
             }
             (RecordCell::Moved(m), RecordCell::Ready(r)) | (RecordCell::Ready(r), RecordCell::Moved(m)) => {
                 m.made.get().is_some_and(|made| std::sync::Arc::ptr_eq(made, r))
             }
             (RecordCell::Held(a), RecordCell::Held(b)) => std::sync::Arc::ptr_eq(a, b),
-            (RecordCell::Held(_), _) | (_, RecordCell::Held(_)) => false,
+            // The shape, whether or not its geometry is loaded.
+            (RecordCell::Stored(a), RecordCell::Stored(b)) => std::sync::Arc::ptr_eq(a, b),
+            (RecordCell::Held(_) | RecordCell::Stored(_), _) | (_, RecordCell::Held(_) | RecordCell::Stored(_)) => false,
         }
     }
 
@@ -236,6 +283,7 @@ impl RecordCell {
             RecordCell::Ready(r) => std::sync::Arc::as_ptr(r) as usize,
             RecordCell::Moved(m) => std::sync::Arc::as_ptr(m) as *const u8 as usize,
             RecordCell::Held(h) => std::sync::Arc::as_ptr(h) as *const u8 as usize,
+            RecordCell::Stored(s) => std::sync::Arc::as_ptr(s) as usize,
         }
     }
 
@@ -251,7 +299,7 @@ impl RecordCell {
                 use std::hash::{Hash, Hasher};
                 let ready = m.made.get().map(|r| std::sync::Arc::as_ptr(r) as usize);
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                (std::sync::Arc::as_ptr(&m.source) as usize).hash(&mut h);
+                m.source.key().hash(&mut h);
                 let canon = |x: f64| if x == 0.0 { 0.0f64.to_bits() } else { x.to_bits() };
                 for row in m.motion.rotation {
                     for v in row {
@@ -263,7 +311,7 @@ impl RecordCell {
                 }
                 (ready, Some(h.finish()))
             }
-            RecordCell::Held(h) => (Some(std::sync::Arc::as_ptr(h) as *const u8 as usize), None),
+            RecordCell::Held(_) | RecordCell::Stored(_) => (Some(self.key()), None),
         }
     }
 
@@ -271,7 +319,7 @@ impl RecordCell {
     pub(crate) fn lazy(&self) -> Option<&LazyMove> {
         match self {
             RecordCell::Moved(m) => Some(m),
-            RecordCell::Ready(_) | RecordCell::Held(_) => None,
+            RecordCell::Ready(_) | RecordCell::Held(_) | RecordCell::Stored(_) => None,
         }
     }
 
@@ -473,8 +521,42 @@ impl OpsRefusal {
 #[derive(Clone, Debug)]
 enum WeakRecord {
     Ready(std::sync::Weak<Brep>),
-    Moved { cell: std::sync::Weak<LazyMove>, source: std::sync::Weak<Brep>, made: Option<std::sync::Weak<Brep>>, motion: crate::placement::Rigid },
+    Moved { cell: std::sync::Weak<LazyMove>, source: WeakSource, made: Option<std::sync::Weak<Brep>>, motion: crate::placement::Rigid },
     Held(std::sync::Weak<crate::held::HeldCell>),
+    Stored(WeakStored),
+}
+
+/// Names a stored record ([`RecordCell::Stored`]).
+type WeakStored = std::sync::Weak<crate::stored::StoredCell>;
+
+/// Weak counterpart to [`Source`].
+#[derive(Clone, Debug)]
+enum WeakSource {
+    Ready(std::sync::Weak<Brep>),
+    Stored(WeakStored),
+}
+
+impl WeakSource {
+    fn of(source: &Source) -> Self {
+        match source {
+            Source::Ready(r) => Self::Ready(std::sync::Arc::downgrade(r)),
+            Source::Stored(s) => Self::Stored(std::sync::Arc::downgrade(s)),
+        }
+    }
+
+    fn matches(&self, other: &Source) -> bool {
+        match self {
+            Self::Ready(r) => r.as_ptr() as usize == other.key(),
+            Self::Stored(s) => s.as_ptr() as usize == other.key(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Ready(r) => r.strong_count() > 0,
+            Self::Stored(s) => s.strong_count() > 0,
+        }
+    }
 }
 
 impl WeakRecord {
@@ -483,11 +565,12 @@ impl WeakRecord {
             RecordCell::Ready(r) => Self::Ready(std::sync::Arc::downgrade(r)),
             RecordCell::Moved(m) => Self::Moved {
                 cell: std::sync::Arc::downgrade(m),
-                source: std::sync::Arc::downgrade(&m.source),
+                source: WeakSource::of(&m.source),
                 made: m.made.get().map(std::sync::Arc::downgrade),
                 motion: m.motion,
             },
             RecordCell::Held(h) => Self::Held(std::sync::Arc::downgrade(h)),
+            RecordCell::Stored(s) => Self::Stored(std::sync::Arc::downgrade(s)),
         }
     }
 
@@ -496,7 +579,7 @@ impl WeakRecord {
             (Self::Ready(a), RecordCell::Ready(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
             (Self::Moved { cell, source, motion, .. }, RecordCell::Moved(b)) => {
                 std::ptr::eq(cell.as_ptr(), std::sync::Arc::as_ptr(b))
-                    || (std::ptr::eq(source.as_ptr(), std::sync::Arc::as_ptr(&b.source)) && *motion == b.motion)
+                    || (source.matches(&b.source) && *motion == b.motion)
             }
             (Self::Moved { cell, made, .. }, RecordCell::Ready(r)) => {
                 made.as_ref().is_some_and(|m| std::ptr::eq(m.as_ptr(), std::sync::Arc::as_ptr(r)))
@@ -504,7 +587,8 @@ impl WeakRecord {
             }
             (Self::Ready(r), RecordCell::Moved(m)) => m.made.get().is_some_and(|made| std::ptr::eq(r.as_ptr(), std::sync::Arc::as_ptr(made))),
             (Self::Held(a), RecordCell::Held(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
-            (Self::Held(_), _) | (_, RecordCell::Held(_)) => false,
+            (Self::Stored(a), RecordCell::Stored(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+            (Self::Held(_) | Self::Stored(_), _) | (_, RecordCell::Held(_) | RecordCell::Stored(_)) => false,
         }
     }
 
@@ -512,9 +596,10 @@ impl WeakRecord {
         match self {
             Self::Ready(r) => r.strong_count() > 0,
             Self::Moved { cell, source, made, .. } => {
-                cell.strong_count() > 0 || source.strong_count() > 0 || made.as_ref().is_some_and(|m| m.strong_count() > 0)
+                cell.strong_count() > 0 || source.is_alive() || made.as_ref().is_some_and(|m| m.strong_count() > 0)
             }
             Self::Held(h) => h.strong_count() > 0,
+            Self::Stored(s) => s.strong_count() > 0,
         }
     }
 }
@@ -804,10 +889,10 @@ impl SharedDisplay {
     fn original_mesh(&self, t: &MeshTolerance) -> Result<Mesh> {
         let key = t.key();
         let planned = self.plans.try_lock().ok().and_then(|made| made.iter().find(|(k, _)| *k == key).map(|(_, plan)| plan.clone()));
-        match planned {
-            Some(plan) => crate::mesh_cache::mesh(&self.original, t, || self.original.mesh_of_made(&plan)),
-            None => self.original.mesh_untimed(t),
-        }
+        self.original.reading(|original| match planned {
+            Some(plan) => crate::mesh_cache::mesh(original, t, || original.mesh_of_made(&plan)),
+            None => original.mesh_untimed(t),
+        })
     }
 }
 
@@ -1823,6 +1908,7 @@ impl Body {
         let record = match &self.record {
             RecordCell::Ready(record) => record,
             RecordCell::Moved(moved) => moved.source(),
+            RecordCell::Stored(stored) => stored.record(),
             RecordCell::Held(_) => return None,
         };
         let Loop::Edges { edges } = record.faces.get(face)?.loops.get(loop_index)? else { return None };
@@ -2136,7 +2222,8 @@ impl Body {
                 None => h.record(std::panic::Location::caller()).tolerance,
             },
             RecordCell::Ready(r) => r.tolerance,
-            RecordCell::Moved(m) => m.source().tolerance,
+            RecordCell::Moved(m) => m.stored_source().map_or_else(|| m.source().tolerance, |s| s.counts().tolerance),
+            RecordCell::Stored(s) => s.counts().tolerance,
         }
     }
 
@@ -2161,7 +2248,7 @@ impl Body {
                 Some(t) => BodyTopology::Held(t),
                 None => BodyTopology::Record(h.record(std::panic::Location::caller())),
             },
-            RecordCell::Ready(_) | RecordCell::Moved(_) => BodyTopology::Record(self.record.topology()),
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Stored(_) => BodyTopology::Record(self.record.topology()),
         }
     }
 
@@ -2201,7 +2288,7 @@ impl Body {
                     .map(|(b, imported)| match (imported, &b.record) {
                         (Some(imported), _) => Ok(Some(&imported.numbering)),
                         (None, RecordCell::Held(h)) => h.numbering().map(Some).ok_or_else(no_topology),
-                        (None, RecordCell::Ready(_) | RecordCell::Moved(_)) => Ok(None),
+                        (None, RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Stored(_)) => Ok(None),
                     })
                     .collect::<Result<_>>()?,
             };
@@ -3783,6 +3870,10 @@ impl Body {
                 return Err(KernelError::Failed(format!("{what}: {why}")));
             }
         }
+        if matches!(self.record, RecordCell::Stored(_)) {
+            let _ = self.record.arc();
+            self.record_failed(what)?;
+        }
         if self.is_mesh() {
             Err(KernelError::Invalid(format!("{what} needs a solid body; mesh bodies can only be moved, measured and exported")))
         } else {
@@ -3827,6 +3918,7 @@ impl Body {
                 Some(why) => Err(KernelError::Failed(format!("{what}: {why}"))),
                 None => Ok(()),
             },
+            RecordCell::Stored(s) => s.failure().map_or(Ok(()), |why| Err(KernelError::Failed(format!("{what}: {why}")))),
             RecordCell::Ready(_) | RecordCell::Moved(_) => Ok(()),
         }
     }
@@ -3906,7 +3998,9 @@ impl Body {
         }
         let movable = *self.placing.movable.get_or_init(|| {
             let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-            let source = self.record.lazy().map_or_else(|| self.record.arc().clone(), |m| m.source().clone());
+            let lent = self.lent();
+            let record = lent.as_ref().map_or(&self.record, |b| &b.record);
+            let source = record.lazy().map_or_else(|| record.arc().clone(), |m| m.source().clone());
             let moves = crate::placement::Rigid::of_matrix(&identity).and_then(|id| crate::placement::moved_record(&source, &id)).is_some();
             let blended = source
                 .faces
@@ -3930,18 +4024,34 @@ impl Body {
         };
         let (source, source_bounds, source_smlib, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
             Some(inner) => (
-                inner.source().clone(),
+                inner.source.clone(),
                 inner.source_bounds().clone(),
                 inner.source_smlib().clone(),
                 solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?,
             ),
-            None => (self.record.arc().clone(), self.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), matrix),
+            None => {
+                let source = match &self.record {
+                    RecordCell::Stored(cell) => Source::Stored(cell.clone()),
+                    record => Source::Ready(record.arc().clone()),
+                };
+                (source, self.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), matrix)
+            }
         };
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
         // would store the vertex before that check. `source` is the unmoved record.
-        if !(motion.is_short() && self.placing.near_origin(&source)) && !crate::placement::within_coordinate_ceiling(&source, &motion) {
-            return None;
+        let near = match &source {
+            Source::Ready(record) => self.placing.near_origin(record),
+            Source::Stored(cell) => cell.counts().near_origin,
+        };
+        if !(motion.is_short() && near) {
+            let within = match &source {
+                Source::Ready(record) => crate::placement::within_coordinate_ceiling(record, &motion),
+                Source::Stored(cell) => crate::placement::within_coordinate_ceiling(&*cell.lent().ok()?, &motion),
+            };
+            if !within {
+                return None;
+            }
         }
         Some(Body {
             record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, source_bounds, source_smlib, motion, matrix))),
@@ -4100,6 +4210,9 @@ impl Body {
         if let Some(held) = self.held_bounds() {
             return held;
         }
+        if let Some(lent) = self.lent() {
+            return lent.outline_bounds();
+        }
         let mut b = Aabb3::EMPTY;
         if let Some(m) = &self.mesh {
             for p in &m.positions {
@@ -4138,6 +4251,9 @@ impl Body {
         if self.mesh.is_some() {
             return None;
         }
+        if let Some(lent) = self.lent() {
+            return lent.edge_point_bounds();
+        }
         match &self.record {
             RecordCell::Held(_) => None,
             RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
@@ -4150,7 +4266,7 @@ impl Body {
                         .ok()?;
                 Some([Aabb3 { min: v3(lo), max: v3(hi) }, part])
             }
-            RecordCell::Ready(_) | RecordCell::Moved(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Stored(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
         }
     }
 
@@ -4261,6 +4377,9 @@ impl Body {
         }
         if let Some(b) = self.bounds.lock().ok().and_then(|g| *g) {
             return Ok((b, true));
+        }
+        if let Some(lent) = self.lent() {
+            return lent.conservative_bounds();
         }
         if let Some(lazy) = self.record.lazy() {
             let src_bb = self.lazy_source_bounds(lazy)?;
@@ -4396,6 +4515,12 @@ impl Body {
     /// [`Body::exact_bounds`], read where they are not kept yet from `form`, the form
     /// [`Body::measured_form`] gave the caller, so one measure makes it once.
     pub(crate) fn exact_bounds_on(&self, form: Option<&solidcraft_smlib::Brep>) -> Result<Aabb3> {
+        if form.is_none()
+            && self.cached_bounds().is_none()
+            && let Some(lent) = self.lent()
+        {
+            return lent.exact_bounds_on(None);
+        }
         let _span = solidcraft_profile::span("kernel", "exact_bounds");
         // Another kernel's box, when it gives one: a tight box, as this is.
         if let Some(held) = self.held_bounds() {
@@ -4510,6 +4635,9 @@ impl Body {
                 .saturating_add(m.triangles.len().saturating_mul(12))
                 .saturating_add(m.corner_normals.len().saturating_mul(72));
         }
+        if let Some(counts) = self.stored_counts() {
+            return counts.retained;
+        }
         let topology = self.topology();
         let by_topology = topology.face_count().saturating_mul(2048).saturating_add(topology.loop_places().saturating_mul(512 + 96));
         match topology {
@@ -4526,7 +4654,7 @@ impl Body {
     /// cannot mesh is left out (logged with why; [`Body::unmeshed_faces`] counts it) and the rest
     /// meshed; a body none of whose faces mesh is an error that names the first and why.
     pub fn mesh(&self, t: &MeshTolerance) -> Result<Mesh> {
-        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || self.mesh_untimed(t))
+        self.reading(|body| crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || body.mesh_untimed(t)))
     }
 
     fn mesh_untimed(&self, t: &MeshTolerance) -> Result<Mesh> {
@@ -4561,7 +4689,7 @@ impl Body {
         if self.held_body().is_some() {
             return None;
         }
-        self.meshes.as_deref().filter(|m| std::sync::Arc::ptr_eq(&m.record, self.record.arc()))
+        self.meshes.as_deref().filter(|m| !self.reads_stored_geometry() && std::sync::Arc::ptr_eq(&m.record, self.record.arc()))
     }
 
     /// The plan [`Body::mesh`] evaluates: every face's triangulation in its own parameters, each
@@ -4576,7 +4704,7 @@ impl Body {
     /// planning again. A plan at any other tolerance is made each time, as before.
     pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_kernel_api::TessPlan>> {
         self.plan_is_solidcores()?;
-        self.made_plan(t).map(MadePlan::into_data)
+        self.reading(|body| body.made_plan(t)).map(MadePlan::into_data)
     }
 
     /// Refuses the display plan of a body another kernel holds, or of a placed copy that shows
@@ -4593,9 +4721,11 @@ impl Body {
     /// data once: for a plan made to be drawn at once (a finer refinement).
     pub fn mesh_plan_and_mesh(&self, t: &MeshTolerance) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
         self.plan_is_solidcores()?;
-        let made = self.made_plan(t)?;
-        let mesh = self.mesh_of_made(&made)?;
-        Ok((MadePlan::into_data(made), mesh))
+        self.reading(|body| {
+            let made = body.made_plan(t)?;
+            let mesh = body.mesh_of_made(&made)?;
+            Ok((MadePlan::into_data(made), mesh))
+        })
     }
 
     /// [`Body::mesh_plan_and_mesh`] of a plan made to `finer` within a box, in the body's own
@@ -4662,7 +4792,7 @@ impl Body {
         if let Some((shared, m)) = self.display_of.as_deref()
             && crate::placement::Rigid::of_matrix(m).is_some()
         {
-            return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t).map(MadePlan::new))?.plan.transformed(m));
+            return Ok(remembered(&shared.plans, t, || shared.original.reading(|original| original.mesh_plan_untimed(t)).map(MadePlan::new))?.plan.transformed(m));
         }
         #[cfg(test)]
         PLANS_MADE.with(|n| n.set(n.get() + 1));
@@ -4700,10 +4830,10 @@ impl Body {
             let plans = plans.lock().ok()?;
             plans.iter().find(|(_, made)| made.handed_out(plan)).map(|(_, made)| made.clone())
         });
-        match kept {
-            Some(made) => self.mesh_of_made(&made),
-            None => self.flagged(solidcore_tess::TessPlan::evaluate_data(plan).0),
-        }
+        self.reading(|body| match kept {
+            Some(made) => body.mesh_of_made(&made),
+            None => body.flagged(solidcore_tess::TessPlan::evaluate_data(plan).0),
+        })
     }
 
     /// [`Body::mesh`] at `t`, given the plan [`Body::mesh_plan_shared`] made of this body at `t`:
@@ -4714,7 +4844,7 @@ impl Body {
         if !self.mesh_flagged_for_itself() {
             return self.mesh(t);
         }
-        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || crate::mesh_cache::mesh(self, t, || self.mesh_of(plan)))
+        self.reading(|body| crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || crate::mesh_cache::mesh(body, t, || body.mesh_of(plan))))
     }
 
     /// [`Body::mesh`]'s triangles at `t`, for a caller that reads only the triangles and the face
@@ -6993,7 +7123,7 @@ impl Body {
         if let RecordCell::Held(_) = &self.record {
             return self.topology().face_count();
         }
-        if self.mesh.is_some() { 1 } else { self.record.topology().faces.len() }
+        if self.mesh.is_some() { 1 } else { self.stored_counts().map_or_else(|| self.record.topology().faces.len(), |c| c.faces) }
     }
     /// B-rep edges (none for a mesh body).
     pub fn edge_count(&self) -> usize {
@@ -7003,14 +7133,14 @@ impl Body {
         if let RecordCell::Held(_) = &self.record {
             return self.topology().edge_count();
         }
-        self.record.topology().edges.len()
+        self.stored_counts().map_or_else(|| self.record.topology().edges.len(), |c| c.edges)
     }
     /// B-rep vertices (none for a mesh body).
     pub fn vertex_count(&self) -> usize {
         if let RecordCell::Held(_) = &self.record {
             return self.topology().vertex_count();
         }
-        self.record.topology().vertices.len()
+        self.stored_counts().map_or_else(|| self.record.topology().vertices.len(), |c| c.vertices)
     }
 
     /// What is wrong with the body as a solid: face shells that aren't closed, faces that don't

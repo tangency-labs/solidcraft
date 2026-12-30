@@ -391,7 +391,13 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
 fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id)
+    id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id) || changes_loaded_geometry(id)
+}
+
+/// Loading parts of a design open for viewing, and going back to viewing: their time goes into
+/// reading and storing bodies, which no evaluation ahead would leave in a cache (#36919).
+fn changes_loaded_geometry(id: &str) -> bool {
+    matches!(id, "document.load_geometry" | "document.release_geometry")
 }
 
 /// The Auto Constrain commands: their time goes into solving the sketch, which running them again

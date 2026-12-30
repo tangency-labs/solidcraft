@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.document_geometry": "Loaded Geometry",
+    "cmd.document_load_geometry": "Load for Editing",
+    "cmd.document_release_geometry": "Back to Viewing",
+    "home.open_for_viewing": "Open for Viewing"
+  },
+  "ar": {
+    "cmd.document_geometry": "الهندسة المحمّلة",
+    "cmd.document_load_geometry": "تحميل للتحرير",
+    "cmd.document_release_geometry": "العودة إلى العرض",
+    "home.open_for_viewing": "فتح للعرض"
+  },
+  "de": {
+    "cmd.document_geometry": "Geladene Geometrie",
+    "cmd.document_load_geometry": "Zum Bearbeiten laden",
+    "cmd.document_release_geometry": "Zurück zum Ansehen",
+    "home.open_for_viewing": "Zum Ansehen öffnen"
+  },
+  "he": {
+    "cmd.document_geometry": "גאומטריה טעונה",
+    "cmd.document_load_geometry": "טעינה לעריכה",
+    "cmd.document_release_geometry": "חזרה לצפייה",
+    "home.open_for_viewing": "פתיחה לצפייה"
+  },
+  "ja": {
+    "cmd.document_geometry": "読み込み済みのジオメトリ",
+    "cmd.document_load_geometry": "編集用に読み込む",
+    "cmd.document_release_geometry": "表示に戻る",
+    "home.open_for_viewing": "表示用に開く"
+  },
+  "ko": {
+    "cmd.document_geometry": "불러온 형상",
+    "cmd.document_load_geometry": "편집용으로 불러오기",
+    "cmd.document_release_geometry": "보기로 돌아가기",
+    "home.open_for_viewing": "보기용으로 열기"
+  },
+  "vi": {
+    "cmd.document_geometry": "Hình học đã tải",
+    "cmd.document_load_geometry": "Tải để chỉnh sửa",
+    "cmd.document_release_geometry": "Quay lại chế độ xem",
+    "home.open_for_viewing": "Mở để xem"
+  },
+  "zh": {
+    "cmd.document_geometry": "已加载的几何",
+    "cmd.document_load_geometry": "加载以编辑",
+    "cmd.document_release_geometry": "返回查看",
+    "home.open_for_viewing": "打开以查看"
+  }
+}

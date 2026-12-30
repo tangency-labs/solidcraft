@@ -265,6 +265,7 @@ mod step_crossing;
 mod step_in;
 mod step_out;
 mod stitch_split;
+mod stored;
 mod surface_extend;
 mod surface_extend_beside;
 #[cfg(test)]
@@ -604,6 +605,7 @@ pub use native::shared_brep_record;
 pub use native::smlib_body;
 pub use native::{EncodedIdentity, encoded_identity};
 pub use native::{RestoreHeld, decode_native_body, decode_native_body_with};
+pub use stored::{StoredGeometry, forget_lent_records, open_stored_body};
 pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;

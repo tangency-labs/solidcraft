@@ -1872,6 +1872,12 @@ pub struct OpenParams {
     /// a separate tab if it has unsaved edits. Default: false.
     #[serde(default)]
     pub read_only: Option<bool>,
+    /// For a design: each body's exact geometry stays as the file stores it until something needs
+    /// it, so a large assembly opens in less memory. `document.load_geometry` loads parts ahead of
+    /// an edit. A file without a model of this version is opened in full, and `warnings` says so.
+    /// Default: false.
+    #[serde(default)]
+    pub for_viewing: Option<bool>,
     /// For a design saved without the bodies of its linked designs (`file.save`'s
     /// `linked_bodies: false`): which linked design files are read for those bodies as it opens.
     /// all (the default): every one the caller may read. folder: only those in the design's own

@@ -510,6 +510,20 @@ impl Body {
         unanswered("Body::retained_bytes", 0)
     }
 
+    /// What the body holds of geometry stored in its design file: the stub reads none back.
+    #[must_use]
+    pub fn stored_geometry(&self) -> Option<solidcraft_kernel_api::exchange::StoredGeometry> {
+        None
+    }
+
+    /// Loads geometry stored in a design file: the stub's bodies have none stored.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn load_geometry(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Each edge's faces and polyline; none (counted) in the stub build.
     #[must_use]
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {

@@ -68,6 +68,24 @@ pub fn decode_native_body(bytes: &[u8]) -> crate::Result<crate::Body> {
     }
 }
 
+/// [`decode_native_body`] of `all[range]`, the body's record left in those bytes until something
+/// reads its exact geometry ([`crate::Body::load_geometry`]): what a design opened for viewing
+/// holds of the bodies its file keeps.
+///
+/// # Errors
+/// As [`decode_native_body`], and a range past the bytes.
+pub fn open_stored_body(all: &std::sync::Arc<Vec<u8>>, range: std::ops::Range<usize>) -> crate::Result<crate::Body> {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::open_stored_body(all, range, &crate::held_kernel::restore)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = (all, range);
+        Err(crate::KernelError::Failed(format!("reading a stored body: {NO_KERNEL}")))
+    }
+}
+
 /// The stub build has no kernel to write STEP.
 #[cfg(all(test, not(feature = "solidcore")))]
 mod stub_tests {

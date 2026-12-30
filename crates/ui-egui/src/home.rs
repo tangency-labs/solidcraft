@@ -1312,15 +1312,30 @@ pub fn available(app: &SolveApp, path: &str) -> bool {
 }
 
 pub fn open_recent(app: &mut SolveApp, path: &str) {
-    if !solidcraft_engine::io::vfs::exists(path) {
-        if let Some(restore) = app.services.restore_file.as_ref().filter(|_| available(app, path)) {
-            restore(path);
-            return;
-        }
-        app.set_localized_status(tr!(app, "home.recent_gone", path = &crate::display_user_path(path)), true);
-        return;
+    if recent_is_here(app, path) {
+        app.open_chosen_file(path);
     }
-    app.open_chosen_file(path);
+}
+
+/// [`open_recent`] with each part's exact geometry left stored until something needs it.
+fn open_recent_for_viewing(app: &mut SolveApp, path: &str) {
+    if recent_is_here(app, path) {
+        app.open_path_async_with_options(path, serde_json::json!({"for_viewing": true}));
+    }
+}
+
+/// Whether the recent file at `path` is there to open. One that is not is fetched again where the
+/// app can, else the status line says it is gone.
+fn recent_is_here(app: &mut SolveApp, path: &str) -> bool {
+    if solidcraft_engine::io::vfs::exists(path) {
+        return true;
+    }
+    if let Some(restore) = app.services.restore_file.as_ref().filter(|_| available(app, path)) {
+        restore(path);
+    } else {
+        app.set_localized_status(tr!(app, "home.recent_gone", path = &crate::display_user_path(path)), true);
+    }
+    false
 }
 
 /// Find out whether the recent files are there: on a thread, so the page never waits on a drive.
@@ -1409,6 +1424,8 @@ enum FileAction {
     HideRecoveryBanner,
     /// The recent design at this index in `HomeState::recent`.
     OpenRecent(usize),
+    /// [`Self::OpenRecent`] with `doc.open`'s `for_viewing` (#36919).
+    ViewRecent(usize),
     ForgetRecent(usize),
     ShowInFolder(usize),
     Sample(usize),
@@ -1692,7 +1709,11 @@ fn recent_entry<'a>(app: &'a SolveApp, index: usize, path: &'a str) -> start_pag
     } else {
         friendly_path(path).into()
     };
-    let mut menu = vec![(crate::ui_kit::Item::action("forget", app.tr_label("Remove from list"), "delete"), FileAction::ForgetRecent(index))];
+    let mut menu = Vec::new();
+    if solidcraft_engine::io::is_design_path(path) {
+        menu.push((crate::ui_kit::Item::action("view", tr!(app, "home.open_for_viewing"), "view"), FileAction::ViewRecent(index)));
+    }
+    menu.push((crate::ui_kit::Item::action("forget", app.tr_label("Remove from list"), "delete"), FileAction::ForgetRecent(index)));
     if !cfg!(target_arch = "wasm32") {
         menu.push((crate::ui_kit::Item::action("folder", app.tr_label("Show in folder"), "folder"), FileAction::ShowInFolder(index)));
     }
@@ -1949,6 +1970,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         FileAction::OpenRecent(index) => {
             if let Some(path) = app.home.recent.get(index).cloned() {
                 open_recent(app, &path);
+            }
+        }
+        FileAction::ViewRecent(index) => {
+            if let Some(path) = app.home.recent.get(index).cloned() {
+                open_recent_for_viewing(app, &path);
             }
         }
         FileAction::ForgetRecent(index) => {

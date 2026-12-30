@@ -2676,6 +2676,28 @@ fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
 
 /// The everyday actions stay on the menu; the placement, what concerns the component itself,
 /// export and organising the browser tree open in category flyouts.
+/// Load for Editing and Back to Viewing on the row of component `id`, for a design open for
+/// viewing (#36919); nothing for any other design.
+fn stored_geometry_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    let state = app.session.model.state();
+    let bodies = component_bodies(app, id);
+    let stored = |b: &&solidcraft_engine::doc::ModelBody| b.body.stored_geometry().is_some();
+    if !state.bodies.iter().any(|b| stored(&b)) {
+        return Vec::new();
+    }
+    let waiting = state
+        .bodies
+        .iter()
+        .filter(|b| id == 0 || b.component == id || bodies.contains(&b.name))
+        .any(|b| b.body.stored_geometry().is_some_and(|g| !g.loaded));
+    let parts = if id == 0 { json!({"all": true}) } else { json!({"components": [id]}) };
+    let mut items = vec![cmd(app, "document.load_geometry", "Load for Editing").with(parts).on(waiting)];
+    if id == 0 {
+        items.push(cmd(app, "document.release_geometry", "Back to Viewing").with(json!({})));
+    }
+    items
+}
+
 fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item> {
     let doc = &app.session.doc;
     let occ = doc.occurrence_of(id);
@@ -2785,6 +2807,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             own.push(act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
         }
     }
+    own.extend(stored_geometry_items(app, id));
     if id == 0 {
         own.push(act("ui.splitPartFiles", "Split into Part Files", "export").off_because(crate::linked_source::split_refusal(app)));
     }
@@ -3706,7 +3729,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         // Moving features into or out of a folder can rebuild them.
-        id @ ("solid.convert_blend" | "timeline.move_to_group") => {
+        // Loading a part, or going back to viewing, reads and stores its bodies.
+        id @ ("solid.convert_blend" | "timeline.move_to_group" | "document.load_geometry" | "document.release_geometry") => {
             let _ = app.run_heavy(id, p);
         }
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {

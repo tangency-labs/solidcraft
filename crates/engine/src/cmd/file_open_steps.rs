@@ -71,10 +71,11 @@ impl OpenSteps {
         }
         let read_only = bool_(p, "read_only").unwrap_or(false);
         let verify = bool_(p, "verify").unwrap_or(false);
+        let for_viewing = bool_(p, "for_viewing").unwrap_or(false);
         // One reading of the file gives the document, the model, whether it is signed, its
         // provenance records and the signature check, so all describe the same bytes.
         // Opened in steps for a window: a signed file's model is read to show.
-        let (mut file, mut unread) = read_design(&mut Session::default(), path, verify, true)?;
+        let (mut file, mut unread) = read_design(&mut Session::default(), path, verify, true, for_viewing)?;
         let disk = file.disk;
         let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
@@ -88,7 +89,7 @@ impl OpenSteps {
             link_warning: super::super::design_link::component_link_open_warning(&doc, path),
         };
         let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
-        let linked = super::restore_linked_inputs(&mut doc, Some(path), validation, which);
+        let mut linked = super::restore_linked_inputs(&mut doc, Some(path), validation, which);
         let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), has_model, true, &mut doc, validation);
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
@@ -139,6 +140,9 @@ impl OpenSteps {
         } else {
             Session::saved_model(&doc, saved.as_ref()).filter(|model| model.validation() == validation)
         };
+        if for_viewing && (adopted.is_none() || saved.is_none() || reused) {
+            linked.push(super::OPENED_IN_FULL.to_string());
+        }
         let steps = OpenSteps {
             path: path.to_string(),
             read_only,

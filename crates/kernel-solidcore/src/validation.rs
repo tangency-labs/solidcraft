@@ -299,7 +299,7 @@ impl Unchecked {
     fn take(&self, record: &crate::body::RecordCell) -> Option<Vec<Operand>> {
         let mine = match (&self.of, record) {
             (Of::Held(w), crate::body::RecordCell::Held(h)) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(h)),
-            (Of::Held(_), _) | (Of::Record(_), crate::body::RecordCell::Held(_)) => false,
+            (Of::Held(_), _) | (Of::Record(_), crate::body::RecordCell::Held(_) | crate::body::RecordCell::Stored(_)) => false,
             (Of::Record(w), r) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(r.arc())),
         };
         if !mine {

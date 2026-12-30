@@ -8924,6 +8924,10 @@ impl Session {
         if let (Some(original), Some((rollback, opened))) = (&prepared.editor_original, &prepared.editor_rollback) {
             self.restore_editor_history(rollback, *opened, original);
         }
+        // The evaluations kept here for undo hold the geometry the worker's copy let go of.
+        if prepared.steps.iter().any(|step| step.id == cmd::RELEASE_GEOMETRY) {
+            self.forget_step_evaluations();
+        }
         // Visibility may have changed while the worker ran. Undoing its first command must
         // restore that current view, including sketches, folders and joint glyphs.
         let shown = &prepared.source.visibility;

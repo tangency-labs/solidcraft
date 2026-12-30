@@ -259,6 +259,7 @@ pub(crate) mod imports {
         Ready(Weak<solidcore_record::brep::Brep>),
         Moved(Weak<LazyMove>),
         Held(Weak<super::HeldCell>),
+        Stored(Weak<crate::stored::StoredCell>),
     }
 
     impl Record {
@@ -267,6 +268,7 @@ pub(crate) mod imports {
                 RecordCell::Ready(r) => (Arc::as_ptr(r) as usize, Record::Ready(Arc::downgrade(r))),
                 RecordCell::Moved(m) => (Arc::as_ptr(m) as usize, Record::Moved(Arc::downgrade(m))),
                 RecordCell::Held(h) => (Arc::as_ptr(h) as usize, Record::Held(Arc::downgrade(h))),
+                RecordCell::Stored(s) => (Arc::as_ptr(s) as usize, Record::Stored(Arc::downgrade(s))),
             }
         }
 
@@ -276,6 +278,7 @@ pub(crate) mod imports {
                 (Record::Ready(w), RecordCell::Ready(r)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, r)),
                 (Record::Moved(w), RecordCell::Moved(m)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, m)),
                 (Record::Held(w), RecordCell::Held(h)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, h)),
+                (Record::Stored(w), RecordCell::Stored(s)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, s)),
                 _ => false,
             }
         }
@@ -285,6 +288,7 @@ pub(crate) mod imports {
                 Record::Ready(w) => w.strong_count() > 0,
                 Record::Moved(w) => w.strong_count() > 0,
                 Record::Held(w) => w.strong_count() > 0,
+                Record::Stored(w) => w.strong_count() > 0,
             }
         }
     }

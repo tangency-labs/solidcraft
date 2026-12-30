@@ -1297,7 +1297,7 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         // caller's own `verify` is such an option; the Verify preference's automatic one and a
         // boolean `read_only` flag do not block showing a clean design already open in a tab.
         let only_reuse_safe = request.options.iter().all(|(key, value)| {
-            value.is_null() || (key == "verify" && request.auto_verify && value.as_bool() == Some(true)) || (key == "read_only" && value.is_boolean())
+            value.is_null() || (key == "verify" && request.auto_verify && value.as_bool() == Some(true)) || (matches!(key.as_str(), "read_only" | "for_viewing") && value.is_boolean())
         });
         if !only_reuse_safe {
             return Ok(None);

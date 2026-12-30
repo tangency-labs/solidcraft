@@ -20,6 +20,7 @@ pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_dr
 pub use import_cache::ImportCache;
 pub use native_cache::{
     CacheStanding, import_store_identity, max_model_records, read_design_geometry, take_last_cache_partial, take_last_cache_refusal,
+    with_stored_geometry,
 };
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
@@ -1349,13 +1350,15 @@ pub struct DesignContainerReader<R: Read + Seek> {
     /// The fitted rounds of a model cache another build wrote, once a cache's manifest was read:
     /// [`Self::read_document`] keeps their radii.
     other_rounds: Option<native_cache::OtherRounds>,
+    /// How this build's model cache is read ([`read_design_file_for_viewing`]).
+    geometry: native_cache::Geometry,
 }
 
 impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
     /// Inspect only bytes this process just wrote. Report the expanded opening limit separately so
     /// an oversized save can still inspect its cache and keep its provenance chain.
     pub fn from_written_bytes(bytes: &'a [u8]) -> Result<Self> {
-        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?), other_rounds: None })
+        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?), other_rounds: None, geometry: native_cache::Geometry::Loaded })
     }
 
     /// Whether the directory of the just-written container exceeds a part or total opening limit.
@@ -1367,7 +1370,7 @@ impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
 impl<R: Read + Seek> DesignContainerReader<R> {
     /// Open a container (not plain JSON), enforcing the same budgets as byte IO.
     pub fn new(source: R) -> Result<Self> {
-        Ok(Self { reader: PackageReader::new(source)?, other_rounds: None })
+        Ok(Self { reader: PackageReader::new(source)?, other_rounds: None, geometry: native_cache::Geometry::Loaded })
     }
 
     /// Optional display-only data. Corruption or incompatibility is a cache miss.
@@ -1494,7 +1497,9 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     fn cache_or_stale_manifest(&mut self) -> Option<std::result::Result<(solidcraft_doc::SavedModel, CacheStanding), Value>> {
         match self.manifest_before_document()? {
             (manifest, CacheStanding::Stale) => Some(Err(manifest)),
-            (manifest, standing) => native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| Ok((model, standing))),
+            (manifest, standing) => {
+                native_cache::decode_geometry_as(&mut self.reader, manifest, self.geometry).ok().map(|model| Ok((model, standing)))
+            }
         }
     }
 
@@ -1520,7 +1525,9 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
     fn cache_before_document(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
         let (manifest, standing) = self.manifest_before_document()?;
-        native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| (model, standing))
+        // Another build's model is compared body by body or shown for a moment: never left stored.
+        let geometry = if standing == CacheStanding::Current { self.geometry } else { native_cache::Geometry::Loaded };
+        native_cache::decode_geometry_as(&mut self.reader, manifest, geometry).ok().map(|model| (model, standing))
     }
 
     /// What this container's design is read from, as a digest: `document.json` and every other
@@ -2046,14 +2053,14 @@ fn spare_handle(_: &FileSource) -> Option<FileSource> {
 /// provenance records and (with `verify`) the signature check all come from one open file, so
 /// they describe the same bytes.
 pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
-    read_design_file_for(path, notify, verify, false, None)
+    read_design_file_for(path, notify, verify, false, None, native_cache::Geometry::Loaded)
 }
 
 /// [`read_design_file_once`] for a window, which shows a signed file's model cache while the
 /// design is evaluated from its timeline ([`DesignFile::shown`]). Nothing else reads that cache:
 /// a script's or the CLI's open never decodes it.
 pub fn read_design_file_to_show(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
-    read_design_file_for(path, notify, verify, true, None)
+    read_design_file_for(path, notify, verify, true, None, native_cache::Geometry::Loaded)
 }
 
 /// [`read_design_file_once`], or with `show` [`read_design_file_to_show`], for an open that reads
@@ -2066,7 +2073,21 @@ pub fn read_design_file_to_open(
     show: bool,
 ) -> Result<(DesignFile, Option<UnreadStale>)> {
     let mut unread = None;
-    let file = read_design_file_for(path, notify, verify, show, Some(&mut unread))?;
+    let file = read_design_file_for(path, notify, verify, show, Some(&mut unread), native_cache::Geometry::Loaded)?;
+    Ok((file, unread))
+}
+
+/// [`read_design_file_to_open`] for viewing (#36919): the bodies of the model this build saved in
+/// the file keep their exact geometry in the file's bytes until something reads it
+/// (`solidcraft_kernel::Body::stored_geometry`). A file without such a model is read as ever.
+pub fn read_design_file_for_viewing(
+    path: &str,
+    notify: Option<impl FnOnce(DesignPreview)>,
+    verify: bool,
+    show: bool,
+) -> Result<(DesignFile, Option<UnreadStale>)> {
+    let mut unread = None;
+    let file = read_design_file_for(path, notify, verify, show, Some(&mut unread), native_cache::Geometry::Stored)?;
     Ok((file, unread))
 }
 
@@ -2076,6 +2097,7 @@ fn read_design_file_for(
     verify: bool,
     show_signed: bool,
     unread: Option<&mut Option<UnreadStale>>,
+    geometry: native_cache::Geometry,
 ) -> Result<DesignFile> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
@@ -2102,6 +2124,7 @@ fn read_design_file_for(
     }
     let spare = unread.as_ref().and_then(|_| spare_handle(&source));
     let mut reader = DesignContainerReader::new(&mut source)?;
+    reader.geometry = geometry;
     let signed = reader.has_provenance();
     let cache = match spare.filter(|_| !signed) {
         // An unsigned file's stale cache, for an open that reads it only where it uses it.

@@ -11,7 +11,7 @@
 //! solidcraft-cli textconv <design.sc|design.json|drawing.scdwg|template.scdwgt> a design, drawing or template file as text, for git diff
 //! solidcraft-cli export-snapshot <design.sc> --out snapshot.json [--param NAME=VALUE]... [--tolerance MM | --relative-tolerance SHARE] [--body NAME]... [--suppress ID]... [--edits edits.json] [--record]
 //!                                                             the exchange snapshot analysis tools read (docs/formats/exchange-snapshot.md)
-//! solidcraft-cli bench-open <design.sc | part.step> [--parse-only] [--save OUT.sc] [--display LEVEL [--edit NAME EXPR]] [--ops script.json] loading timings as JSON lines
+//! solidcraft-cli bench-open <design.sc | part.step> [--parse-only] [--for-viewing] [--as-drawn] [--save OUT.sc] [--display LEVEL [--edit NAME EXPR]] [--ops script.json] loading timings as JSON lines
 //! solidcraft-cli bench-agent [--scale F] [--save F] [--script-out F] a ~1,300-body design built command by command, timed
 //! solidcraft-cli bench-assistant --connect 127.0.0.1:PORT [--token T] --base-url URL --model NAME [--tasks 1,2,5] [--repeat N]
 //!                                 [--timeout-s 300] [--json out.json] [--markdown out.md]
@@ -106,7 +106,7 @@ const USAGE_TEXTCONV: &str = "  solidcraft-cli textconv <design.sc|design.json|d
 /// `export-snapshot`'s lines in the usage.
 const USAGE_EXPORT_SNAPSHOT: &str = "  solidcraft-cli export-snapshot <design.sc> --out snapshot.json [--param NAME=VALUE]... [--tolerance MM | --relative-tolerance SHARE] [--body NAME]... [--suppress ID]... [--edits edits.json] [--record]\n      (the design evaluated at the parameter values given, as the exchange snapshot analysis tools read: parameters, materials,\n       a welded mesh per body with named, typed faces, edges and corners, and the feature timeline; docs/formats/exchange-snapshot.md.\n       --suppress F<ID> rebuilds without that feature; --edits applies a JSON array of edits (suppress, partition, split_face) after it. VALUE is a number in the parameter's\n       own unit or an expression (`3 cm`, `width / 2`); --tolerance is the chord tolerance in mm, --relative-tolerance a share\n       of each body's size (default 2e-4); --body keeps only the bodies named; --record adds each body's exact B-rep; the JSON is the same bytes for the same input)\n";
 /// `bench-open`'s lines in the usage.
-const USAGE_BENCH_OPEN: &str = "  solidcraft-cli bench-open <design.sc | part.step> [--parse-only] [--save OUT.sc] [--display LEVEL [--edit NAME EXPR]] [--ops script.json] [--profile] [--profile-out trace.json]\n      (--profile and --profile-out as for run)\n      (--ops: after opening, run each command of the script and undo it, timing the command, the\n       evaluations it caused and the view it leaves: placing and meshing what changed)\n";
+const USAGE_BENCH_OPEN: &str = "  solidcraft-cli bench-open <design.sc | part.step> [--parse-only] [--for-viewing] [--as-drawn] [--save OUT.sc] [--display LEVEL [--edit NAME EXPR]] [--ops script.json] [--profile] [--profile-out trace.json]\n      (--for-viewing: as doc.open's for_viewing; --as-drawn: placements of a part share its triangles,\n       as the window draws them, instead of a copy for each)\n      (--profile and --profile-out as for run)\n      (--ops: after opening, run each command of the script and undo it, timing the command, the\n       evaluations it caused and the view it leaves: placing and meshing what changed)\n";
 /// `bench-agent`'s lines in the usage.
 const USAGE_BENCH_AGENT: &str = "  solidcraft-cli bench-agent [--scale F] [--save design.sc] [--script-out script.json]\n";
 /// `bench-assistant`'s lines in the usage.
@@ -3045,8 +3045,15 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
         (doc, None)
     } else {
         // As Open reads it: with the model the file keeps.
-        solidcraft_engine::io::read_design_file(path, None::<fn(solidcraft_engine::io::DesignPreview)>).map_err(|e| e.to_string())?
+        let preview = None::<fn(solidcraft_engine::io::DesignPreview)>;
+        if args.iter().any(|a| a == "--for-viewing") {
+            let (file, _) = solidcraft_engine::io::read_design_file_for_viewing(path, preview, false, false).map_err(|e| e.to_string())?;
+            (file.doc, file.model)
+        } else {
+            solidcraft_engine::io::read_design_file(path, preview).map_err(|e| e.to_string())?
+        }
     };
+    let as_drawn = args.iter().any(|a| a == "--as-drawn");
     let parse_ms = t.elapsed().as_secs_f64() * 1000.0;
     print_line(&json!({"step": "parse", "ms": parse_ms, "features": doc.features.len(), "saved_model": saved.is_some()}).to_string())?;
     if args.iter().any(|a| a == "--parse-only") {
@@ -3069,7 +3076,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     let place_ms = t.elapsed().as_secs_f64() * 1000.0;
     // As the desktop app prepares a design it opened.
     st.warm_meshes(|| true);
-    let triangles: usize = st.bodies.iter().map(|b| b.mesh().triangles.len()).sum();
+    let triangles: usize = st.bodies.iter().map(|b| if as_drawn { b.mesh_in_place().0 } else { b.mesh() }.triangles.len()).sum();
     print_line(&format!(
         "{}",
         json!({"step": "mesh", "ms": t.elapsed().as_secs_f64() * 1000.0, "place_ms": place_ms, "bodies": st.bodies.len(), "triangles": triangles})
@@ -3134,16 +3141,23 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     let plans = |st: &solidcraft_engine::doc::ModelState| {
         let t = std::time::Instant::now();
         solidcraft_engine::kernel::for_each_on_threads(&st.bodies, 16, |b| {
-            let _ = b.plan_mesh_at(q);
+            if as_drawn {
+                let _ = b.plan_mesh_in_place_at(q);
+            } else {
+                let _ = b.plan_mesh_at(q);
+            }
         });
-        let triangles: usize = st.bodies.iter().filter_map(|b| b.plan_mesh_at(q)).map(|m| m.triangles.len()).sum();
+        let mesh = |b: &solidcraft_engine::doc::ModelBody| if as_drawn { b.plan_mesh_in_place_at(q).map(|(m, _)| m) } else { b.plan_mesh_at(q) };
+        let triangles: usize = st.bodies.iter().filter_map(mesh).map(|m| m.triangles.len()).sum();
         (t.elapsed().as_secs_f64() * 1000.0, triangles)
     };
     let (ms, triangles) = plans(&st);
     print_line(&json!({"step": "display", "quality": q.id(), "ms": ms, "triangles": triangles}).to_string())?;
+    let mut s = s;
+    let loaded = s.execute("document.geometry", &json!({})).map_err(|e| e.to_string())?;
+    print_line(&json!({"step": "geometry", "loaded": loaded}).to_string())?;
     if let Some(i) = flag("--edit") {
         let (Some(name), Some(expr)) = (args.get(i + 1), args.get(i + 2)) else { return Err("--edit NAME EXPR".into()) };
-        let mut s = s;
         let t = std::time::Instant::now();
         s.execute("parameters.change", &json!({"name": name, "expression": expr})).map_err(|e| e.to_string())?;
         let eval_ms = t.elapsed().as_secs_f64() * 1000.0;

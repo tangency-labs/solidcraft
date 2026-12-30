@@ -158,3 +158,16 @@ mod tests {
         assert_eq!(got.read("").unwrap_err().to_string(), "no reader");
     }
 }
+
+/// What a body stored in its design file holds of its exact geometry (`Body::stored_geometry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredGeometry {
+    /// Names the shape: every copy of it, placed or not, gives the same.
+    pub id: usize,
+    /// Whether its record is in memory.
+    pub loaded: bool,
+    /// What it takes in the file, unpacked.
+    pub stored_bytes: usize,
+    /// How often it was decoded since the design was opened, for its display or to be loaded.
+    pub decoded: u64,
+}

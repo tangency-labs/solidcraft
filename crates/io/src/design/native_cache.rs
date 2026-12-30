@@ -1255,11 +1255,26 @@ pub(super) fn read_bodies<R: Read + Seek>(reader: &mut PackageReader<R>, payload
     length.and_then(|length| repeats::unpack(&data, length)).ok_or_else(|| invalid("packed model cache bodies"))
 }
 
+/// What becomes of the exact geometry of the bodies a model cache holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Geometry {
+    /// In memory, every body's.
+    #[default]
+    Loaded,
+    /// Left in the cache's bytes until something reads it (`solidcraft_kernel::open_stored_body`).
+    Stored,
+}
+
 /// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
 /// payload.
-pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
+pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, manifest: Value) -> Result<SavedModel> {
+    decode_geometry_as(reader, manifest, Geometry::Loaded)
+}
+
+/// [`decode_geometry`], every body checked alike and its geometry kept as `geometry` says.
+pub(super) fn decode_geometry_as<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value, geometry: Geometry) -> Result<SavedModel> {
     let part = |k: &str| manifest.get(k).unwrap_or(&Value::Null);
-    let data = read_bodies(reader, part("payload"), part("unpacked"))?;
+    let data = std::sync::Arc::new(read_bodies(reader, part("payload"), part("unpacked"))?);
     let count = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("model cache number"));
     let slices = manifest
         .get("slices")
@@ -1274,12 +1289,21 @@ pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut
             return Err(invalid("overlapping cached bodies"));
         }
         end = end.checked_add(length).ok_or_else(|| invalid("cached body length"))?;
-        parts.push(data.get(offset..end).ok_or_else(|| invalid("truncated cached body"))?);
+        if end > data.len() {
+            return Err(invalid("truncated cached body"));
+        }
+        parts.push(offset..end);
     }
     if end != data.len() {
         return Err(invalid("trailing cached data"));
     }
-    let decoded = solidcraft_kernel::map_on_threads(&parts, 16, |bytes| decode_cached_body(bytes));
+    let decoded = solidcraft_kernel::map_on_threads(&parts, 16, |range| {
+        let bytes = data.get(range.clone())?;
+        match geometry {
+            Geometry::Stored if !bytes.starts_with(MESH_TAG) => solidcraft_kernel::open_stored_body(&data, range.clone()).ok(),
+            _ => decode_cached_body(bytes),
+        }
+    });
     let unique = decoded.into_iter().map(Option::flatten).collect::<Option<Vec<_>>>().ok_or_else(|| invalid("cached body"))?;
     let body = |v: Option<&Value>| unique.get(count(v)?).ok_or_else(|| invalid("cached body index"));
     let shares = manifest
@@ -1310,6 +1334,33 @@ pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut
         return Err(invalid("model cache disabled after an explicit kernel override"));
     }
     Ok(SavedModel { records, bodies })
+}
+
+/// `model` as a design file would keep it, held in memory: each body's exact geometry in its
+/// encoding until something reads it. What a design open for viewing goes back to (#36919). The
+/// bodies are encoded and checked as [`encode_model_with_budget`] does; an error names one that
+/// does not come back as itself.
+pub fn with_stored_geometry(model: SavedModel) -> Result<SavedModel> {
+    let encoded = Encoded::of(&model, b"null")?;
+    if let Some(why) = encoded.failures.first() {
+        return Err(invalid(why));
+    }
+    let stored = solidcraft_kernel::map_on_threads(&encoded.slices, 16, |bytes| {
+        if bytes.starts_with(MESH_TAG) { decode_cached_body(bytes) } else { solidcraft_kernel::open_stored_body(bytes, 0..bytes.len()).ok() }
+    });
+    let stored = stored.into_iter().map(Option::flatten).collect::<Option<Vec<_>>>().ok_or_else(|| invalid("stored body"))?;
+    let body = |slice: usize| stored.get(slice).ok_or_else(|| invalid("stored body index"));
+    let shares = encoded.parts.iter().map(|part| Ok(solidcraft_kernel::DisplayShare::new(body(*part)?.clone()))).collect::<Result<Vec<_>>>()?;
+    let bodies = encoded
+        .bodies
+        .iter()
+        .map(|(slice, placed)| {
+            let own = body(*slice)?.clone();
+            let Some((part, matrix)) = placed else { return Ok(own) };
+            Ok(own.with_display_share(shares.get(*part).ok_or_else(|| invalid("stored share index"))?, *matrix))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SavedModel { records: model.records, bodies })
 }
 
 /// A 4 x 4 matrix from its 16 numbers in storage order, finite.
