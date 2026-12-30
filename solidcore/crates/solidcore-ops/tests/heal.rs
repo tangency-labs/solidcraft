@@ -723,6 +723,49 @@ fn the_records_a_heal_copies_to_undo_its_edits_do_not_grow_with_edits_times_body
     heals(&hair_steps_on_ridges(3e-4, 3, 8, TOLS), [24, 66, 44]);
 }
 
+/// Given the most changes its caller takes (#43399), a heal within them answers as without. One that
+/// passes them stops there: it squeezes the six end edges and collapses no riser where five edges
+/// may go, and in every case gives nothing and checks nothing. So does one that cuts a piece out of
+/// an edge.
+#[test]
+fn a_heal_stops_once_it_changes_more_than_its_caller_takes() {
+    use solidcore_ops::heal::{heal_tolerance_defects, heal_tolerance_defects_within, Most};
+    let (body, order) = Body::from_record(&hair_steps_on_ridges(3e-4, 3, 8, TOLS), true).unwrap();
+    let within = |squeezed, collapsed| {
+        let most = Most {
+            squeezed,
+            collapsed,
+        };
+        heal_tolerance_defects_within(&body, &order, most).unwrap()
+    };
+    let (whole, report) = heal_tolerance_defects(&body, &order).unwrap();
+    let (kept, same) = within(6, 3);
+    assert_eq!(same, report);
+    assert_eq!(
+        kept.map(|h| (h.record, h.face_source)),
+        whole.map(|h| (h.record, h.face_source))
+    );
+    for (squeezed, collapsed, done) in [(5, 3, 0), (6, 2, 3)] {
+        let (healed, report) = within(squeezed, collapsed);
+        assert!(healed.is_none() && !report.kept, "{report:?}");
+        assert_eq!((report.squeezed_edges, report.collapsed_faces), (6, done));
+        assert_eq!((&report.before, &report.after), (&None, &None));
+        assert_eq!(
+            report.why_not.as_deref(),
+            Some("the heal makes more changes than its caller takes")
+        );
+    }
+    let cut = box_with_a_collapsed_spline_span(TOLS);
+    let (body, order) = Body::from_record(&cut, true).unwrap();
+    let most = Most {
+        squeezed: 9,
+        collapsed: 9,
+    };
+    let (healed, report) = heal_tolerance_defects_within(&body, &order, most).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    assert_eq!((report.cut_pieces, &report.before), (1, &None));
+}
+
 /// The hair step ending in a 45° cap at the right face: four short edges squeezed (the cap's
 /// sides and the riser's ends), and two slivers collapsed (the cap, then the riser).
 #[test]
@@ -6241,4 +6284,24 @@ fn a_heal_under_a_fuel_limit_asks_for_no_work_beside_it() {
         }
         assert_eq!(beside(Fuel::Unlimited), (whole, 1));
     }
+}
+
+/// A body whose edges and trims are lines or circles has nothing the curve-cusp heal examines, so
+/// it returns at once without copying the body, checking it, or asking its caller to run work
+/// beside the edit.
+#[test]
+fn heal_curve_cusps_leaves_a_body_without_bspline_curves_alone() {
+    let body = solidcore_ops::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = body.own_order();
+    let join = Counted::default();
+    let (healed, report) =
+        solidcore_ops::heal::heal_curve_cusps_beside(&body, &order, Some(&join)).unwrap();
+    assert!(healed.is_none(), "{report:?}");
+    assert_eq!(
+        report.why_not.as_deref(),
+        Some("no B-spline edge curve or UV trim fails the curve check")
+    );
+    assert!(report.before.is_none(), "{report:?}");
+    assert!(report.after.is_none(), "{report:?}");
+    assert_eq!(join.0.load(std::sync::atomic::Ordering::Relaxed), 0);
 }

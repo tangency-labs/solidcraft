@@ -25,13 +25,15 @@ use std::collections::BTreeMap;
 
 use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
 use solidcore::heal::curve_cusps::{
-    heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
+    has_curve_cusp_failure, heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed,
+    CuspRefusal,
 };
 use solidcore::heal::face_loops::{heal_face_loops as core_heal_face_loops, LoopRefusal};
 use solidcore::heal::periodic_seams::{
     heal_periodic_seams as core_heal_periodic_seams, PeriodicSeamHealed, SeamHealKind, SeamRefusal,
 };
-use solidcore::heal::tolerance_defects::{heal_short_edges_and_slivers, Healed, Refusal};
+pub use solidcore::heal::tolerance_defects::Most;
+use solidcore::heal::tolerance_defects::{heal_short_edges_and_slivers_within, Healed, Refusal};
 use solidcore::topology::brep::p3::{brep_copy_mapped, edit_brep};
 use solidcore::topology::Brep;
 use solidcore::EntityRef;
@@ -409,6 +411,28 @@ pub fn heal_tolerance_defects_beside(
     order: &Order,
     join: Option<&dyn Join>,
 ) -> Result<(Option<HealedBody>, HealReport)> {
+    tolerance_defects_healed(body, order, join, None)
+}
+
+/// [`heal_tolerance_defects`] for a caller that takes no result with more changes than `most`: the
+/// heal stops at the step that makes more, and gives `None` without a check or a proof.
+///
+/// # Errors
+/// As [`heal_tolerance_defects`].
+pub fn heal_tolerance_defects_within(
+    body: &Body,
+    order: &Order,
+    most: Most,
+) -> Result<(Option<HealedBody>, HealReport)> {
+    tolerance_defects_healed(body, order, None, Some(most))
+}
+
+fn tolerance_defects_healed(
+    body: &Body,
+    order: &Order,
+    join: Option<&dyn Join>,
+    most: Option<Most>,
+) -> Result<(Option<HealedBody>, HealReport)> {
     let mut report = HealReport {
         before: None,
         after: None,
@@ -455,7 +479,7 @@ pub fn heal_tolerance_defects_beside(
                 (a, expect_copy, copies, tolerances, g.proof())
             };
             let healed = match edit_brep(k, &mut a, |k, b, scope| {
-                heal_short_edges_and_slivers(k, b, scope.env)
+                heal_short_edges_and_slivers_within(k, b, scope.env, most)
             }) {
                 Ok(h) => h,
                 // a stopped heal is the caller's stop, never "not kept"
@@ -500,6 +524,10 @@ pub fn heal_tolerance_defects_beside(
     // check-once: a heal that took nothing gives back no body, so nothing is checked or proved.
     if nothing_healed(&healed) {
         report.why_not = Some("nothing the heal takes could be proved".into());
+        return Ok((None, report));
+    }
+    if most.is_some_and(|most| most.passed_by(&healed)) {
+        report.why_not = Some("the heal makes more changes than its caller takes".into());
         return Ok((None, report));
     }
     // The body's check decides whether the healed copy is kept at all, so it runs before either
@@ -984,6 +1012,18 @@ pub fn heal_curve_cusps_beside(
         {
             return Err(Error::Argument);
         }
+    }
+    let has_candidate = run_on("heal_curve_cusps", &[("brep", body)], |k| {
+        let g = body.lock();
+        has_curve_cusp_failure(k, &g)
+    });
+    match has_candidate {
+        Ok(false) => {
+            report.why_not = Some("no B-spline edge curve or UV trim fails the curve check".into());
+            return Ok((None, report));
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        _ => {}
     }
     let edit = || {
         run_on("heal_curve_cusps", &[("brep", body)], |k| {

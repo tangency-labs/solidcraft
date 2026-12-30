@@ -14,9 +14,10 @@
 //! the model's size alone. A face no shell lists is refused, never left out, and one the assembly
 //! leaves out within the tolerance is named as not kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, MAX_SHELLS, Region, Shell, Surface, VERSION};
+use solidcore_ops::label::curve_interval;
+use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, MAX_SHELLS, MAX_SPLINE_CONTROLS, Region, Shell, Surface, VERSION};
 use solidcore_step::assembly::{
     Assembly, Bound, Kind, Solid, SweptSurface, hyperbola_curve, parabola_curve, periodic_edge, spline_curve, spline_surface,
 };
@@ -24,16 +25,25 @@ use solidcore_step::topology::{MAX_BOUNDS, MAX_FACES, MAX_FIT_TOLERANCE, MAX_LOO
 use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason};
 
+use solidcraft_kernel_services::brep::eval::CurveEval;
+
+use super::cover::looked;
 use super::loose::{Loose, nothing};
+use super::prove::off_curve;
+use super::rebuild::{Held, RECEIVED, Recipes, give, undone};
 use super::{P3, along, cross, dot, unit};
 use crate::body::Body;
 use crate::placement::{Rigid, moved};
+use crate::rigor::{Rigor, with_rigor};
 use crate::{KernelError, Result};
 
 /// Most placements one carrier is under.
-const MAX_PLACEMENTS: usize = 16;
+pub(super) const MAX_PLACEMENTS: usize = 16;
 /// How far a pcurve's ends may be from its edge's, of the interval's size, and be the edge's own.
 const SAME_INTERVAL: f64 = 1e-9;
+/// How far a net may be from the line, circle or ellipse it says it is, mm, in a model that states
+/// no wider tolerance: the design's own. One that does is taken at its word up to [`RECEIVED`].
+const FORM: f64 = 1e-6;
 
 pub(super) fn refused(what: impl std::fmt::Display) -> KernelError {
     KernelError::Invalid(format!("reading the neutral model: {what}"))
@@ -65,27 +75,104 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
     if record.faces.is_empty() {
         return Err(refused("a body of edges or points alone, and a body here has at least one face"));
     }
+    for s in &given.model.shells {
+        if let Some(e) = s.wire_edges.iter().find(|e| !used.wire_edges.contains(e.as_str())) {
+            return Err(refused(format!("wire edge {e} is in no body")));
+        }
+        if let Some(v) = s.free_vertices.iter().find(|v| !used.free_vertices.contains(v.as_str())) {
+            return Err(refused(format!("free vertex {v} is in no body")));
+        }
+    }
     let of_faces = originals(&given.faces, &r.ids.faces, "face")?;
     let of_edges = originals(&given.edges, &r.ids.edges, "edge")?;
-    let read: HashSet<usize> = faces.iter().copied().flatten().collect();
+    let from = faces;
+    let read: HashSet<usize> = from.iter().copied().flatten().collect();
     let gone = left_out(&given.model.faces, &read, &of_faces)?;
-    let (faces, made_faces) = against(&faces, &of_faces);
+    let (faces, made_faces) = against(&from, &of_faces);
+    let unnamed_edges = unnamed(&edges, &of_edges);
     let (edges, made_edges) = against(&edges, &of_edges);
+    // By the original face; where the giver named none, by each face of the body read that is it.
+    let unnamed_faces = unnamed(&from, &of_faces);
+    let of_face = |f: usize, kind, why: String| -> Vec<NotKept> {
+        let items = match of_faces.get(&f) {
+            Some(id) => vec![Item::Face(*id)],
+            None => unnamed_faces.get(&f).into_iter().flatten().map(|made| Item::MadeFace(*made)).collect(),
+        };
+        items.into_iter().map(|item| NotKept { item, kind, reason: NotKeptReason::Other(why.clone()) }).collect()
+    };
     let mut not_kept: Vec<NotKept> = extrusions
         .into_iter()
         .filter(|f| read.contains(f))
-        .filter_map(|f| {
-            Some(NotKept {
-                item: Item::Face(*of_faces.get(&f)?),
-                kind: DefinitionKind::Extrusion,
-                reason: NotKeptReason::Other("solidcore's record has no extrusion, and holds its exact spline".into()),
-            })
-        })
+        .flat_map(|f| of_face(f, DefinitionKind::Extrusion, "solidcore's record has no extrusion, and holds its exact spline".into()))
         .collect();
+    // Proved whatever the calling design builds with: a claim taken as stated is no proof.
+    let (body, lost) = with_rigor(Rigor::Certified, || defined(&r, record, &from))?;
+    not_kept.extend(lost.into_iter().flat_map(|(f, kind, why)| of_face(f, kind, why)));
     not_kept.extend(gone);
     let held: HashSet<u64> = edges.iter().map(|(from, _)| *from).collect();
-    not_kept.extend(given.edges.iter().filter(|(id, _)| !held.contains(id)).map(|(id, _)| no_edge(*id)));
-    Ok(HandedOver { body: Body::from_record(record)?, faces, edges, made_faces, made_edges, not_kept })
+    for (index, edge) in given.model.edges.iter().enumerate() {
+        let Some(id) = of_edges.get(&index) else {
+            if let Some(made) = unnamed_edges.get(&index)
+                && let Some((kind, reason)) = r.edge_form(edge)?
+            {
+                not_kept.extend(made.iter().map(|made| NotKept { item: Item::MadeEdge(*made), kind, reason: reason.clone() }));
+            }
+            continue;
+        };
+        if !used.edges.contains(&index) && !used.wire_edges.contains(edge.id.as_str()) {
+            return Err(refused(format!("edge {} is in no body", edge.id)));
+        }
+        let lost = if held.contains(id) {
+            r.edge_form(edge)?
+        } else if r.collapses(edge)? {
+            Some((DefinitionKind::Point, NotKeptReason::Other("solidcore's record has a vertex there, and no edge".into())))
+        } else {
+            not_kept.push(no_edge(*id));
+            None
+        };
+        not_kept.extend(lost.map(|(kind, reason)| NotKept { item: Item::Edge(*id), kind, reason }));
+    }
+    Ok(HandedOver { body, faces, edges, made_faces, made_edges, not_kept })
+}
+
+/// The body of `record`, each face read from a surface with a definition given it where solidcore
+/// proves the face's net is it; and the model faces that stand on their nets alone, with what they
+/// were and why. `from` says which model face each of the record's is.
+fn defined(r: &Reader<'_>, record: Brep, from: &[Option<usize>]) -> Result<(Body, Vec<(usize, DefinitionKind, String)>)> {
+    let held = r.definitions()?;
+    // By the model's face, so one split into pieces is named once.
+    let mut lost = BTreeMap::new();
+    let (mut with, mut given) = (record, Vec::new());
+    for (face, at) in from.iter().enumerate() {
+        let Some((at, held)) = at.and_then(|at| Some((at, held.get(&at)?))) else { continue };
+        let done = match &held.label {
+            Ok(label) => give(&mut with, face, label.clone(), held.moved)?,
+            Err(why) => Err(why.clone()),
+        };
+        match done {
+            Ok(()) => given.push((face, at, held.kind)),
+            Err(why) => {
+                lost.entry(at).or_insert((held.kind, why));
+            }
+        }
+    }
+    let listed = |lost: BTreeMap<usize, (DefinitionKind, String)>| lost.into_iter().map(|(f, (kind, why))| (f, kind, why)).collect();
+    if given.is_empty() {
+        return Ok((Body::from_record(with)?, listed(lost)));
+    }
+    // The kernel's own import is the last to say whether it takes the definitions.
+    let taken = Body::from_record(with.clone()).and_then(|body| body.smlib().map(|_| body));
+    match taken {
+        Ok(body) => Ok((body, listed(lost))),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Err(e) => {
+            for (face, at, kind) in given {
+                undone(&mut with, face);
+                lost.entry(at).or_insert((kind, format!("solidcore refused the body with its definitions ({e})")));
+            }
+            Ok((Body::from_record(with)?, listed(lost)))
+        }
+    }
 }
 
 /// The model's faces but those `read`, by index, as not kept: the assembly leaves out a face that
@@ -225,6 +312,17 @@ fn against(from: &[Option<usize>], originals: &HashMap<usize, u64>) -> (Vec<(u64
     (pairs, made)
 }
 
+/// The record items made from each model item the giver named no original for.
+fn unnamed(from: &[Option<usize>], originals: &HashMap<usize, u64>) -> HashMap<usize, Vec<u64>> {
+    let mut out: HashMap<usize, Vec<u64>> = HashMap::new();
+    for (i, from) in (0_u64..).zip(from) {
+        if let Some(m) = from.filter(|m| !originals.contains_key(m)) {
+            out.entry(m).or_default().push(i);
+        }
+    }
+    out
+}
+
 /// One kind of the model's things by id.
 pub(super) struct Ids<'m> {
     what: &'static str,
@@ -272,6 +370,8 @@ pub(super) struct Used<'m> {
     faces: HashSet<&'m str>,
     loops: HashSet<&'m str>,
     coedges: HashSet<&'m str>,
+    /// The edges of the faces read, by model index.
+    edges: HashSet<usize>,
     pub(super) wire_edges: HashSet<&'m str>,
     pub(super) free_vertices: HashSet<&'m str>,
 }
@@ -288,14 +388,52 @@ pub(super) struct Reader<'m> {
     pub(super) ids: AllIds<'m>,
     /// One model unit in millimetres.
     mm: f64,
+    /// What its surfaces with definitions are.
+    recipes: Recipes<'m>,
 }
 
-/// A curve as the record takes it, or a conic without end that needs its edge's interval.
+/// A curve as the record takes it, or one without end that needs its edge's interval.
 #[derive(Clone, Debug)]
 pub(super) enum Carried {
-    Curve { curve: Curve, periodic: bool },
-    Parabola { vertex: P3, axis: P3, x: P3, focal: f64 },
-    Hyperbola { centre: P3, axis: P3, x: P3, radii: [f64; 2] },
+    Curve {
+        curve: Curve,
+        periodic: bool,
+    },
+    /// A line, a circle or an ellipse, over the parameter of the `net` it was given on.
+    Form {
+        curve: Curve,
+        net: Curve,
+    },
+    /// `origin + t direction`, `t` in the model's unit: the direction's length is the distance
+    /// one of `t` goes.
+    Line {
+        origin: P3,
+        direction: P3,
+    },
+    Parabola {
+        vertex: P3,
+        axis: P3,
+        x: P3,
+        focal: f64,
+    },
+    Hyperbola {
+        centre: P3,
+        axis: P3,
+        x: P3,
+        radii: [f64; 2],
+    },
+}
+
+impl Carried {
+    /// The curve where it is wanted without an interval: of a line, the piece 1 mm long from its
+    /// origin. `None` for a parabola or hyperbola.
+    fn whole(self) -> Option<Curve> {
+        match self {
+            Carried::Curve { curve, .. } | Carried::Form { curve, .. } => Some(curve),
+            Carried::Line { origin, direction } => Some(Curve::Line { start: origin, end: along(origin, unit(direction)?, 1.0) }),
+            Carried::Parabola { .. } | Carried::Hyperbola { .. } => None,
+        }
+    }
 }
 
 /// A surface as the record takes it, or one whose record form depends on the face it carries.
@@ -353,6 +491,7 @@ impl<'m> Reader<'m> {
                 surfaces: Ids::new("surface", m.surfaces.iter().map(|x| &x.id))?,
             },
             mm,
+            recipes: Recipes::new(m, mm),
         })
     }
 
@@ -412,7 +551,9 @@ impl<'m> Reader<'m> {
         let trims = solidcraft_smlib::pcurves::SmlibImportTrims;
         let mut b = Builder {
             r: self,
-            asm: Assembly::new(tolerance, Some(&trims)).cones_as_stored(),
+            // An edge in pieces has no one number: a thread's helix is kept whole as far as a
+            // record's spline holds its pcurve.
+            asm: Assembly::new(tolerance, Some(&trims)).cones_as_stored().wound_edges_whole_to(MAX_SPLINE_CONTROLS),
             vertices: HashMap::new(),
             one_with: HashMap::new(),
             edges: HashMap::new(),
@@ -439,11 +580,29 @@ impl<'m> Reader<'m> {
             b.root(v);
         }
         let (one_with, vertices, edges) = (b.one_with, b.vertices, b.edges);
+        used.edges.extend(edges.keys());
         let read = if made.is_empty() { nothing(tolerance) } else { Read::of(b.asm.finish(0, String::new(), made, kind).map_err(refused)?) };
         if !loose {
             return Ok(read);
         }
         Loose::new(self, read, one_with, vertices.into_keys().collect(), edges.into_keys().collect())?.add(&shells, used)
+    }
+
+    /// Whether an edge has no length: no curve, or a curve that is a point.
+    fn collapses(&self, edge: &model::Edge) -> Result<bool> {
+        let id = match &edge.carrier {
+            model::EdgeCarrier::Free | model::EdgeCarrier::Endpoints(_) => return Ok(true),
+            model::EdgeCarrier::Curve(id) | model::EdgeCarrier::Bounded { curve: id, .. } => id,
+        };
+        let mut id = id;
+        for _ in 0..=MAX_PLACEMENTS {
+            match &self.ids.curves.of(&self.m.curves, id)?.1.carrier {
+                model::CurveCarrier::Degenerate { .. } => return Ok(true),
+                model::CurveCarrier::Placed { basis, .. } => id = basis,
+                _ => return Ok(false),
+            }
+        }
+        Err(refused(format!("curve {id} is under more than {MAX_PLACEMENTS} placements")))
     }
 
     /// A length of the model in millimetres: finite and not negative.
@@ -464,34 +623,161 @@ impl<'m> Reader<'m> {
     }
 
     fn frame(&self, f: &model::Frame) -> Result<Frame> {
-        let z = unit(f.axis).ok_or_else(|| refused("a frame without an axis"))?;
-        let x = unit(f.x).ok_or_else(|| refused("a frame without an x axis"))?;
-        let across = along(x, z, -dot(x, z));
-        if !(dot(across, across) > 1e-18) {
-            return Err(refused("a frame whose x axis is along its z axis"));
-        }
-        let x_axis = unit(across).ok_or_else(|| refused("a frame without an x axis"))?;
-        Ok(Frame { origin: self.point(f.origin)?, x_axis, y_axis: cross(z, x_axis) })
+        frame(f, self.mm)
     }
 
     /// A placement as a motion in millimetres; one that scales, shears or reflects is refused.
     fn rigid(&self, p: &model::Placement, what: &str) -> Result<Rigid> {
-        let [x, y, z] = p.rows;
-        let columns =
-            [[x[0], y[0], z[0], 0.0], [x[1], y[1], z[1], 0.0], [x[2], y[2], z[2], 0.0], [x[3] * self.mm, y[3] * self.mm, z[3] * self.mm, 1.0]];
-        Rigid::of_matrix(&columns).ok_or_else(|| refused(format!("{what} is not a rotation and a translation")))
+        rigid(p, self.mm).ok_or_else(|| refused(format!("{what} is not a rotation and a translation")))
+    }
+
+    /// What each face on a surface with a definition is, where its body is placed, by the model's
+    /// index of the face.
+    fn definitions(&self) -> Result<HashMap<usize, Held>> {
+        let mut out = HashMap::new();
+        for b in &self.m.bodies {
+            let place = b.placement.as_ref().map(|p| self.rigid(p, "the body's placement")).transpose()?;
+            for region in &b.regions {
+                for shell in &self.ids.regions.of(&self.m.regions, region)?.1.shells {
+                    for face in &self.ids.shells.of(&self.m.shells, shell)?.1.faces {
+                        let (index, face) = self.ids.faces.of(&self.m.faces, face)?;
+                        if let Some(mut held) = self.held(&face.surface)? {
+                            if let Some(motion) = &place {
+                                held.moved_by(motion);
+                            }
+                            out.insert(index, held);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// What surface `id` is where it has a definition, moved by the placements it is under.
+    fn held(&self, id: &str) -> Result<Option<Held>> {
+        let (mut index, mut s) = self.ids.surfaces.of(&self.m.surfaces, id)?;
+        let mut placed = Vec::new();
+        while let model::SurfaceCarrier::Placed { basis, placement } = &s.carrier {
+            if placed.len() >= MAX_PLACEMENTS {
+                return Err(refused(format!("surface {id} is under more than {MAX_PLACEMENTS} placements")));
+            }
+            placed.push(self.rigid(placement, "a surface's placement")?);
+            (index, s) = self.ids.surfaces.of(&self.m.surfaces, basis)?;
+        }
+        let model::SurfaceCarrier::Defined(d) = &s.carrier else { return Ok(None) };
+        let mut held = self.recipes.read(index, d);
+        placed.iter().rev().for_each(|motion| held.moved_by(motion));
+        Ok(Some(held))
+    }
+
+    /// What `edge` loses by being on a curve that is a net and the line, circle or ellipse it is
+    /// a net of: the net where solidcore holds that curve, else what it was.
+    fn edge_form(&self, edge: &model::Edge) -> Result<Option<(DefinitionKind, NotKeptReason)>> {
+        let (model::EdgeCarrier::Curve(id) | model::EdgeCarrier::Bounded { curve: id, .. }) = &edge.carrier else { return Ok(None) };
+        let (mut index, mut c) = self.ids.curves.of(&self.m.curves, id)?;
+        for _ in 0..=MAX_PLACEMENTS {
+            match &c.carrier {
+                model::CurveCarrier::Placed { basis, .. } => (index, c) = self.ids.curves.of(&self.m.curves, basis)?,
+                model::CurveCarrier::Form(f) => {
+                    return Ok(Some(match self.exact(index, f)? {
+                        Ok((Curve::Line { .. }, _)) => (DefinitionKind::Line, NotKeptReason::FormParameters),
+                        Ok(_) => (DefinitionKind::Conic, NotKeptReason::FormParameters),
+                        Err(why) => (self.form_kind(&f.exact), NotKeptReason::Other(why)),
+                    }));
+                }
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// What a net said to be the curve `id` was said to be.
+    fn form_kind(&self, id: &str) -> DefinitionKind {
+        match self.curve(id, 1) {
+            Ok(Some(Carried::Line { .. })) => DefinitionKind::Line,
+            _ => DefinitionKind::Conic,
+        }
+    }
+
+    /// The line, circle or ellipse the model's curve `index`, `f`, says its net is, run the way
+    /// the net runs, and the net; or why it is taken for the net alone.
+    fn exact(&self, index: usize, f: &model::definition::CurveForm) -> Result<std::result::Result<(Curve, Curve), String>> {
+        if let Some(why) = self.recipes.curve_fault(index) {
+            return Ok(Err(why.to_owned()));
+        }
+        if f.net.periodic {
+            return Ok(Err("its net is periodic".into()));
+        }
+        let net = self.spline(&f.net, f.weighted)?;
+        let Some(curve) = self.curve(&f.exact, 1)?.and_then(Carried::whole) else {
+            return Ok(Err(format!("{} is no line, circle or ellipse", f.exact)));
+        };
+        // One run the other way is the same curve turned over.
+        let turned = match &curve {
+            Curve::Line { start, end } => Curve::Line { start: *end, end: *start },
+            Curve::Circle { frame, radius } => Curve::Circle { frame: turned_over(frame), radius: *radius },
+            Curve::Ellipse { frame, radii } => Curve::Ellipse { frame: turned_over(frame), radii: *radii },
+            _ => return Ok(Err(format!("{} is no line, circle or ellipse", f.exact))),
+        };
+        let near = self.length(self.m.tolerance.unwrap_or(0.0), "its tolerance")?.clamp(FORM, RECEIVED);
+        let curve = [curve, turned].into_iter().find(|c| off_curve(c, &net).is_some_and(|off| off <= near));
+        Ok(curve.map(|c| (c, net)).ok_or_else(|| format!("its net is not {}", f.exact)))
+    }
+
+    /// A spline of the model's; `weighted`: its points are multiplied by their weights.
+    fn spline(&self, n: &model::NurbsCurve, weighted: bool) -> Result<Curve> {
+        let points = n.points.iter().map(|p| self.point(*p)).collect::<Result<Vec<_>>>()?;
+        if let (true, Some(w)) = (weighted, &n.weights) {
+            let sound = w.len() == points.len() && w.iter().all(|w| w.is_finite() && *w > 0.0);
+            if !sound {
+                return Err(refused("a curve's weights"));
+            }
+            if clamped(&n.knots, n.degree as usize, points.len()) {
+                let homogeneous = points.iter().zip(w).map(|(p, w)| [p[0], p[1], p[2], *w]).collect();
+                return Ok(Curve::RationalSpline { knots: n.knots.clone(), homogeneous });
+            }
+            let points: Vec<P3> = points.iter().zip(w).map(|(p, w)| p.map(|x| x / w)).collect();
+            return spline_curve(n.degree as usize, n.knots.clone(), &points, Some(w)).map_err(refused);
+        }
+        spline_curve(n.degree as usize, n.knots.clone(), &points, n.weights.as_deref()).map_err(refused)
+    }
+
+    /// A net of the model's, to the bit where its points are multiplied by their weights, as the
+    /// record has them.
+    fn net(&self, id: &str, n: &model::NurbsSurface, weighted: bool) -> Result<Surface> {
+        if n.u_periodic || n.v_periodic {
+            return Err(refused(format!("surface {id} is a periodic NURBS surface, which solidcore does not read yet")));
+        }
+        let mut points = n.points.iter().map(|row| row.iter().map(|p| self.point(*p)).collect()).collect::<Result<Vec<Vec<_>>>>()?;
+        let degrees = [n.u_degree as usize, n.v_degree as usize];
+        if let (true, Some(w)) = (weighted, &n.weights) {
+            let across = points.first().map_or(0, Vec::len);
+            let whole = w.len() == points.len() && points.iter().zip(w).all(|(p, w)| p.len() == across && w.len() == across);
+            if !(whole && w.iter().flatten().all(|w| w.is_finite() && *w > 0.0)) {
+                return Err(refused(format!("surface {id}'s weights")));
+            }
+            if clamped(&n.u_knots, degrees[0], points.len()) && clamped(&n.v_knots, degrees[1], across) {
+                let row = |(p, w): (&Vec<P3>, &Vec<f64>)| p.iter().zip(w).map(|(p, w)| [p[0], p[1], p[2], *w]).collect();
+                let homogeneous = points.iter().zip(w).map(row).collect();
+                return Ok(Surface::RationalSpline { u_knots: n.u_knots.clone(), v_knots: n.v_knots.clone(), homogeneous });
+            }
+            for (p, w) in points.iter_mut().flatten().zip(w.iter().flatten()) {
+                *p = p.map(|x| x / w);
+            }
+        }
+        spline_surface(degrees, [n.u_knots.clone(), n.v_knots.clone()], &points, n.weights.as_deref()).map_err(refused)
     }
 
     /// Curve `id`, or `None` for one of no length.
     pub(super) fn curve(&self, id: &str, depth: usize) -> Result<Option<Carried>> {
         use model::CurveCarrier as From;
-        let (_, c) = self.ids.curves.of(&self.m.curves, id)?;
+        let (index, c) = self.ids.curves.of(&self.m.curves, id)?;
         let whole = |curve| Some(Carried::Curve { curve, periodic: false });
         Ok(match &c.carrier {
             From::Line { origin, direction } => {
-                let start = self.point(*origin)?;
-                let d = unit(*direction).ok_or_else(|| refused(format!("line {id} has no direction")))?;
-                whole(Curve::Line { start, end: along(start, d, 1.0) })
+                unit(*direction).ok_or_else(|| refused(format!("line {id} has no direction")))?;
+                Some(Carried::Line { origin: self.point(*origin)?, direction: *direction })
             }
             From::Circle { frame, radius } => whole(Curve::Circle { frame: self.frame(frame)?, radius: self.size(*radius, "a circle's radius")? }),
             From::Ellipse { frame, major, minor } => whole(Curve::Ellipse {
@@ -512,11 +798,12 @@ impl<'m> Reader<'m> {
                 let radii = [self.size(*major, "a hyperbola's radius")?, self.size(*minor, "a hyperbola's radius")?];
                 Some(Carried::Hyperbola { centre: f.origin, axis: cross(f.x_axis, f.y_axis), x: f.x_axis, radii })
             }
-            From::Nurbs(n) => {
-                let points = n.points.iter().map(|p| self.point(*p)).collect::<Result<Vec<_>>>()?;
-                let curve = spline_curve(n.degree as usize, n.knots.clone(), &points, n.weights.as_deref()).map_err(refused)?;
-                Some(Carried::Curve { curve, periodic: n.periodic })
-            }
+            From::Nurbs(n) => Some(Carried::Curve { curve: self.spline(n, false)?, periodic: n.periodic }),
+            From::NurbsWeighted(n) => Some(Carried::Curve { curve: self.spline(n, true)?, periodic: n.periodic }),
+            From::Form(f) => Some(match self.exact(index, f)? {
+                Ok((curve, net)) => Carried::Form { curve, net },
+                Err(_) => Carried::Curve { curve: self.spline(&f.net, f.weighted)?, periodic: f.net.periodic },
+            }),
             From::Polyline { points } => whole(Curve::Polyline { points: points.iter().map(|p| self.point(*p)).collect::<Result<_>>()? }),
             From::Degenerate { .. } => None,
             From::Placed { basis, placement } => {
@@ -527,6 +814,12 @@ impl<'m> Reader<'m> {
                 match self.curve(basis, depth + 1)? {
                     None => None,
                     Some(Carried::Curve { curve, periodic }) => Some(Carried::Curve { curve: placed_curve(&motion, &curve)?, periodic }),
+                    Some(Carried::Form { curve, net }) => {
+                        Some(Carried::Form { curve: placed_curve(&motion, &curve)?, net: placed_curve(&motion, &net)? })
+                    }
+                    Some(Carried::Line { origin, direction }) => {
+                        Some(Carried::Line { origin: motion.point(origin), direction: motion.direction(direction) })
+                    }
                     Some(Carried::Parabola { vertex, axis, x, focal }) => {
                         Some(Carried::Parabola { vertex: motion.point(vertex), axis: motion.direction(axis), x: motion.direction(x), focal })
                     }
@@ -534,14 +827,6 @@ impl<'m> Reader<'m> {
                         Some(Carried::Hyperbola { centre: motion.point(centre), axis: motion.direction(axis), x: motion.direction(x), radii })
                     }
                 }
-            }
-            From::NurbsWeighted(_) => {
-                return Err(refused(format!(
-                    "curve {id} is a spline whose points are multiplied by their weights, which solidcore does not read yet"
-                )));
-            }
-            From::Form(_) => {
-                return Err(refused(format!("curve {id} is a spline that says it is a line or a conic, which solidcore does not read yet")));
             }
             From::Other { kind } => return Err(refused(format!("curve {id} is a {kind}, which solidcore does not read"))),
         })
@@ -555,11 +840,25 @@ impl<'m> Reader<'m> {
         }
         let (i, same) = ([a, b], Some(Param { scale: 1.0, shift: 0.0 }));
         Ok(match carried {
-            // A line's parameter is its length in the model's unit; the record's runs 0 to 1.
-            Carried::Curve { curve: Curve::Line { start, end }, .. } => {
-                let d = super::sub(end, start);
-                let line = Curve::Line { start: along(start, d, a * self.mm), end: along(start, d, b * self.mm) };
-                (line, [0.0, 1.0], Some(Param { scale: 1.0 / (b - a), shift: -a / (b - a) }))
+            // One of a line's parameter goes the direction's length, in the model's unit; the
+            // record's runs 0 to 1.
+            Carried::Line { origin, direction } => {
+                let [start, end] = [a, b].map(|t| along(origin, direction, t * self.mm));
+                let param = Param { scale: 1.0 / (b - a), shift: -a / (b - a) };
+                if !start.iter().chain(&end).chain([&param.scale, &param.shift]).all(|x| x.is_finite()) {
+                    return Err(refused(format!("an edge from {a} to {b} on a line of direction {direction:?}, which is not finite")));
+                }
+                (Curve::Line { start, end }, [0.0, 1.0], Some(param))
+            }
+            Carried::Form { curve, net } => {
+                let [a, b] = on_exact(&curve, &net, i).ok_or_else(|| refused(format!("an edge from {a} to {b} on its curve's net")))?;
+                match curve {
+                    Curve::Line { start, end } => {
+                        let d = super::sub(end, start);
+                        (Curve::Line { start: along(start, d, a), end: along(start, d, b) }, [0.0, 1.0], None)
+                    }
+                    curve => (curve, [a, b], None),
+                }
             }
             Carried::Curve { curve, periodic: true } => {
                 let (curve, i) = periodic_edge(curve, i).map_err(refused)?;
@@ -576,11 +875,8 @@ impl<'m> Reader<'m> {
 
     /// The profile of a swept surface.
     fn profile(&self, id: &str) -> Result<Curve> {
-        match self.curve(id, 0)? {
-            Some(Carried::Curve { curve, .. }) => Ok(curve),
-            Some(_) => Err(refused(format!("the profile {id} is a parabola or hyperbola without its extent"))),
-            None => Err(refused(format!("the profile {id} has no length"))),
-        }
+        let carried = self.curve(id, 0)?.ok_or_else(|| refused(format!("the profile {id} has no length")))?;
+        carried.whole().ok_or_else(|| refused(format!("the profile {id} is a parabola or hyperbola without its extent")))
     }
 
     /// Surface `id`, and whether it is an extrusion.
@@ -628,14 +924,10 @@ impl<'m> Reader<'m> {
                     (OnSurface::Swept(SweptSurface::Revolution { profile, origin: f.origin, axis }), false)
                 }
             }
-            From::Nurbs(n) => {
-                if n.u_periodic || n.v_periodic {
-                    return Err(refused(format!("surface {id} is a periodic NURBS surface, which solidcore does not read yet")));
-                }
-                let points = n.points.iter().map(|row| row.iter().map(|p| self.point(*p)).collect()).collect::<Result<Vec<Vec<_>>>>()?;
-                let degrees = [n.u_degree as usize, n.v_degree as usize];
-                record(spline_surface(degrees, [n.u_knots.clone(), n.v_knots.clone()], &points, n.weights.as_deref()).map_err(refused)?)
-            }
+            From::Nurbs(n) => record(self.net(id, n, false)?),
+            From::NurbsWeighted(n) => record(self.net(id, n, true)?),
+            // Its net; what it is comes back once the body stands ([`Reader::definitions`]).
+            From::Defined(d) => record(self.net(id, &d.net, d.weighted)?),
             From::Extrusion { profile, vector } => {
                 let direction = unit(*vector).ok_or_else(|| refused("an extrusion along nothing"))?;
                 (OnSurface::Swept(SweptSurface::LinearSweep { profile: self.profile(profile)?, direction }), true)
@@ -652,15 +944,61 @@ impl<'m> Reader<'m> {
                 let (basis, extruded) = self.surface(basis, depth + 1)?;
                 (placed_surface(&motion, basis)?, extruded)
             }
-            From::NurbsWeighted(_) => {
-                return Err(refused(format!(
-                    "surface {id} is a spline whose points are multiplied by their weights, which solidcore does not read yet"
-                )));
-            }
-            From::Defined(_) => return Err(refused(format!("surface {id} is given by its definition, which solidcore does not read yet"))),
             From::Other { kind } => return Err(refused(format!("surface {id} is a {kind}, which solidcore does not read"))),
         })
     }
+}
+
+/// `f` as the record has one, its x axis made square to its axis.
+pub(super) fn frame(f: &model::Frame, mm: f64) -> Result<Frame> {
+    let z = unit(f.axis).ok_or_else(|| refused("a frame without an axis"))?;
+    let x = unit(f.x).ok_or_else(|| refused("a frame without an x axis"))?;
+    let across = along(x, z, -dot(x, z));
+    if !(dot(across, across) > 1e-18) {
+        return Err(refused("a frame whose x axis is along its z axis"));
+    }
+    let x_axis = unit(across).ok_or_else(|| refused("a frame without an x axis"))?;
+    let origin = f.origin.map(|x| x * mm);
+    if !origin.iter().all(|x| x.is_finite()) {
+        return Err(refused("a point that is not finite"));
+    }
+    Ok(Frame { origin, x_axis, y_axis: cross(z, x_axis) })
+}
+
+/// A placement in a unit of `mm` as a motion in millimetres; `None` for one that scales, shears or
+/// reflects.
+pub(super) fn rigid(p: &model::Placement, mm: f64) -> Option<Rigid> {
+    let [x, y, z] = p.rows;
+    let columns = [[x[0], y[0], z[0], 0.0], [x[1], y[1], z[1], 0.0], [x[2], y[2], z[2], 0.0], [x[3] * mm, y[3] * mm, z[3] * mm, 1.0]];
+    Rigid::of_matrix(&columns)
+}
+
+/// Whether `knots` fit `points` control points at `degree`, rise, and are held at both ends: a
+/// spline the record takes as it is.
+fn clamped(knots: &[f64], degree: usize, points: usize) -> bool {
+    let ends = |k: &[f64]| k.windows(2).all(|w| matches!(w, [a, b] if a == b));
+    degree >= 1
+        && points > degree
+        && knots.len() == points + degree + 1
+        && knots.iter().all(|k| k.is_finite())
+        && knots.windows(2).all(|w| matches!(w, [a, b] if a <= b))
+        && knots.get(..=degree).is_some_and(ends)
+        && knots.get(points..).is_some_and(ends)
+        && knots.get(degree) < knots.get(points)
+}
+
+/// A frame whose angles run the other way.
+fn turned_over(f: &Frame) -> Frame {
+    Frame { y_axis: f.y_axis.map(|y| -y), ..*f }
+}
+
+/// The `interval` of `net` on the line, circle or ellipse `curve` it is: its angles, forward, or
+/// how far along the line's own piece.
+fn on_exact(curve: &Curve, net: &Curve, interval: [f64; 2]) -> Option<[f64; 2]> {
+    let Curve::Line { start, end } = curve else { return curve_interval(curve, Some(net), interval) };
+    let (net, d) = (CurveEval::new(net).ok()?, super::sub(*end, *start));
+    let at = |t: f64| net.point(t).map(|p| dot(super::sub([p.x, p.y, p.z], *start), d) / dot(d, d));
+    Some([at(interval[0])?, at(interval[1])?])
 }
 
 pub(super) fn named(what: &str, id: &str, e: KernelError) -> KernelError {
@@ -709,16 +1047,22 @@ type BoundUses = (Bound, Vec<Option<Curve2>>);
 
 impl<'m> Builder<'_, 'm, '_> {
     /// The two ends of each edge of no length in the region's loops made one vertex. Ends apart
-    /// stay apart, and the edge is refused when it is read.
+    /// stay apart, and the edge is refused when it is read. What is listed twice is refused before it
+    /// is walked again, so this is as much work as the model is large.
     fn join_collapsed(&mut self, shells: &[&'m model::Shell]) -> Result<()> {
         let r = self.r;
-        for id in shells.iter().flat_map(|s| &s.faces) {
-            for l in loops_of(r.ids.faces.of(&r.m.faces, id)?.1).0 {
-                let model::Boundary::Ring(ring) = &r.ids.loops.of(&r.m.loops, l)?.1.boundary else { continue };
+        let mut seen = Used::default();
+        for (shell, id) in shells.iter().flat_map(|s| s.faces.iter().map(move |f| (s, f))) {
+            let (_, face) = r.ids.faces.of(&r.m.faces, id)?;
+            once(&mut seen.faces, "face", id, &face.shell, &shell.id)?;
+            for l in loops_of(face).0 {
+                let (_, of) = r.ids.loops.of(&r.m.loops, l)?;
+                once(&mut seen.loops, "loop", l, &of.face, &face.id)?;
+                let model::Boundary::Ring(ring) = &of.boundary else { continue };
                 for c in ring.iter().take(MAX_LOOP) {
-                    let (_, coedge) = r.ids.coedges.of(&r.m.coedges, c)?;
+                    let (_, coedge) = r.ids.coedges.of(&r.m.coedges, looked(c))?;
                     let (_, edge) = r.ids.edges.of(&r.m.edges, &coedge.edge)?;
-                    if !self.collapses(edge)? {
+                    if !r.collapses(edge)? {
                         continue;
                     }
                     let (a, b) = (self.root(r.ids.vertices.get(&edge.start)?), self.root(r.ids.vertices.get(&edge.end)?));
@@ -729,23 +1073,6 @@ impl<'m> Builder<'_, 'm, '_> {
             }
         }
         Ok(())
-    }
-
-    /// Whether an edge has no length: no curve, or a curve that is a point.
-    fn collapses(&self, edge: &model::Edge) -> Result<bool> {
-        let id = match &edge.carrier {
-            model::EdgeCarrier::Free | model::EdgeCarrier::Endpoints(_) => return Ok(true),
-            model::EdgeCarrier::Curve(id) | model::EdgeCarrier::Bounded { curve: id, .. } => id,
-        };
-        let mut id = id;
-        for _ in 0..=MAX_PLACEMENTS {
-            match &self.r.ids.curves.of(&self.r.m.curves, id)?.1.carrier {
-                model::CurveCarrier::Degenerate { .. } => return Ok(true),
-                model::CurveCarrier::Placed { basis, .. } => id = basis,
-                _ => return Ok(false),
-            }
-        }
-        Err(refused(format!("curve {id} is under more than {MAX_PLACEMENTS} placements")))
     }
 
     fn root(&mut self, v: usize) -> usize {
@@ -830,9 +1157,7 @@ impl<'m> Builder<'_, 'm, '_> {
     ) -> Result<(u32, bool, Option<(Param, [f64; 2])>)> {
         let Some(interval) = interval else {
             // Where the model gives no parameters, the vertices say where the edge is.
-            let Carried::Curve { curve, .. } = carried else {
-                return Err(refused("an edge on a parabola or hyperbola without its parameters"));
-            };
+            let curve = carried.whole().ok_or_else(|| refused("an edge on a parabola or hyperbola without its parameters"))?;
             let (e, along) = self.asm.add_edge_on(origin, curve, ends).map_err(refused)?;
             return Ok((e, along, None));
         };
@@ -856,7 +1181,10 @@ impl<'m> Builder<'_, 'm, '_> {
         let charted = self.r.m.units == model::LengthUnit::Millimetre
             && matches!(
                 self.r.ids.surfaces.of(&self.r.m.surfaces, &face.surface)?.1.carrier,
-                model::SurfaceCarrier::Plane { .. } | model::SurfaceCarrier::Nurbs(_)
+                model::SurfaceCarrier::Plane { .. }
+                    | model::SurfaceCarrier::Nurbs(_)
+                    | model::SurfaceCarrier::NurbsWeighted(_)
+                    | model::SurfaceCarrier::Defined(_)
             );
         let mut bounds: Vec<BoundUses> = Vec::with_capacity(loops.len());
         for id in loops {
@@ -947,12 +1275,12 @@ pub(super) fn loops_of(face: &model::Face) -> (Vec<&String>, Option<usize>) {
 }
 
 /// A model pcurve over the record edge's `interval`, its parameter through `param`; `None` where
-/// it does not run over just that interval, is a conic's, or has its points multiplied by their
-/// weights (the assembly then makes its own from the edge and the surface).
+/// it does not run over just that interval, or is a conic's (the assembly then makes its own from
+/// the edge and the surface).
 fn pcurve(p: &model::Pcurve, param: Param, interval: [f64; 2]) -> Result<Option<Curve2>> {
     let finite = |points: &[[f64; 2]]| points.iter().flatten().all(|x| x.is_finite());
     match p {
-        model::Pcurve::Circle { .. } | model::Pcurve::Ellipse { .. } | model::Pcurve::NurbsWeighted(_) => Ok(None),
+        model::Pcurve::Circle { .. } | model::Pcurve::Ellipse { .. } => Ok(None),
         model::Pcurve::Line { origin, direction } => {
             let [a, b] = interval;
             let at = |t: f64| {
@@ -965,7 +1293,7 @@ fn pcurve(p: &model::Pcurve, param: Param, interval: [f64; 2]) -> Result<Option<
             }
             Ok(Some(Curve2::Spline { knots: vec![a, a, b, b], points }))
         }
-        model::Pcurve::Nurbs(n) => {
+        model::Pcurve::Nurbs(n) | model::Pcurve::NurbsWeighted(n) => {
             let degree = n.degree as usize;
             if degree < 1 || n.points.len() <= degree || n.knots.len() != n.points.len() + degree + 1 || !finite(&n.points) {
                 return Err(refused("a pcurve whose degree, knots and points do not go together"));
@@ -985,14 +1313,55 @@ fn pcurve(p: &model::Pcurve, param: Param, interval: [f64; 2]) -> Result<Option<
                     *k = end;
                 }
             }
+            // A knot of its own that close to an end may now be past it.
+            if knots.windows(2).any(|w| w[0] > w[1]) {
+                return Ok(None);
+            }
             match &n.weights {
                 None => Ok(Some(Curve2::Spline { knots, points: n.points.clone() })),
                 Some(w) if w.len() == n.points.len() && w.iter().all(|w| w.is_finite() && *w > 0.0) => {
-                    let homogeneous = n.points.iter().zip(w).map(|(p, w)| [p[0] * w, p[1] * w, *w]).collect();
+                    let weighted = matches!(p, model::Pcurve::NurbsWeighted(_));
+                    let stored = |x: f64, w: f64| if weighted { x } else { x * w };
+                    let homogeneous = n.points.iter().zip(w).map(|(p, w)| [stored(p[0], *w), stored(p[1], *w), *w]).collect();
                     Ok(Some(Curve2::RationalSpline { knots, homogeneous }))
                 }
                 Some(_) => Err(refused("a pcurve's weights")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rational_pcurve_is_read_with_its_points_stated_either_way() {
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let (points, weights) = (vec![[1.0, 0.0], [3.0, 5.0], [0.0, 1.0]], vec![1.0, 0.5, 2.0]);
+        let times = vec![[1.0, 0.0], [1.5, 2.5], [0.0, 2.0]];
+        let of = |points| model::NurbsPcurve { degree: 2, knots: knots.clone(), points, weights: Some(weights.clone()) };
+        for made in [model::Pcurve::Nurbs(of(points)), model::Pcurve::NurbsWeighted(of(times.clone()))] {
+            let read = pcurve(&made, Param { scale: 1.0, shift: 0.0 }, [0.0, 1.0]).unwrap();
+            let Some(Curve2::RationalSpline { knots: on, homogeneous }) = read else { panic!("{made:?} read as {read:?}") };
+            assert_eq!(on, knots);
+            let want: Vec<[f64; 3]> = times.iter().zip(&weights).map(|(p, w)| [p[0], p[1], *w]).collect();
+            assert_eq!(homogeneous, want, "{made:?}");
+        }
+    }
+
+    #[test]
+    fn a_pcurve_with_a_knot_beside_its_end_is_not_taken() {
+        // Its end is 5e-10 past the edge's, and brought onto that. A knot of its own half way
+        // between the two would then be after its end.
+        let at = |inner: f64| {
+            let knots = vec![0.0, 0.0, inner, 1.0 + 5e-10, 1.0 + 5e-10];
+            let points = vec![[0.0, 0.0], [0.5, 1.0], [1.0, 1.0]];
+            let made = model::Pcurve::Nurbs(model::NurbsPcurve { degree: 1, knots, points, weights: None });
+            pcurve(&made, Param { scale: 1.0, shift: 0.0 }, [0.0, 1.0]).unwrap()
+        };
+        assert!(at(1.0 + 2.5e-10).is_none(), "the assembly makes its own");
+        let Some(Curve2::Spline { knots, .. }) = at(0.5) else { panic!("a spline") };
+        assert_eq!(knots, [0.0, 0.0, 0.5, 1.0, 1.0]);
     }
 }

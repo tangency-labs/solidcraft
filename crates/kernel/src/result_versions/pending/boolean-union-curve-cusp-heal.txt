@@ -1,0 +1,1 @@
+boolean: a union of bodies whose B-spline edge curve or UV trim has a curve cusp inside tolerance may now come out with that curve repaired (trimmed, refit or split), or without boolean history when its entities change (tangency-labs/solidcraft#39999)

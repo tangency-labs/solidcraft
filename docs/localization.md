@@ -113,6 +113,8 @@ each conditional label branches on (origin shown, bodies locked, bodies hidden) 
 are seen, and fails on any label the catalog has never seen. Unit symbols are left out of the
 sweep: `mm` is `mm` in every language, so they are not prose to translate. The sweep also asserts
 it keeps reaching a broad set of labels, so it cannot pass by finding nothing.
+`every_menu_label_in_the_code_is_in_the_english_catalog` reads the labels in the code too, for the rows
+of states the sweep does not open, such as a lost projection or a sketch pattern.
 
 `cargo xtask i18n` prints the same picture across every locale — which messages each one is
 missing and which command labels English cannot translate. `--check` turns it into a non-zero exit

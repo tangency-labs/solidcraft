@@ -237,16 +237,34 @@ pub fn split_sharp_edge_at(
     })
 }
 
+/// Whether `bs` can fail a curve cusp test: tests #13 and #14 measure the radius of
+/// curvature, which a clamped straight line (degree 1, two control points) never has below
+/// tolerance. A curve missing its NURB is still checked, since `check_bspline` builds it.
+fn bspline_may_fail_cusp_test(bs: &BSplineCurve, dim: u64) -> bool {
+    if bs.dim() != dim {
+        return false;
+    }
+    !matches!(
+        (bs.degree(), bs.number_control_points()),
+        (Ok(degree), Ok(controls)) if degree <= 1 && controls <= 2
+    )
+}
+
 /// Whether the B-spline 3D curve of `e` fails `SmBSplineCurve::Test #14` or one of its
-/// B-spline UV trims fails `Test #13`.
-fn edge_reads_sharp(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
-    let ends = edge_ends(k, b, e)?;
+/// B-spline UV trims fails `Test #13`, without changing `b`.
+fn edge_reads_sharp(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    let mut ends: Option<EdgeEnds> = None;
     if let Some(CurveKind::BSpline(bs)) = b.edge(e)?.curve.as_ref().map(Curve::kind) {
-        if bs.dim() == 3 {
-            let (ok, list) =
-                check_bspline(k, bs, ObjectKey(u64::from(e.index())), None, Some(&ends))?;
-            if !ok && !failing_params_for_test(&list, 14).is_empty() {
-                return Ok(true);
+        if bspline_may_fail_cusp_test(bs, 3) {
+            if ends.is_none() {
+                ends = Some(edge_ends(k, b, e)?);
+            }
+            if let Some(ends) = ends.as_ref() {
+                let (ok, list) =
+                    check_bspline(k, bs, ObjectKey(u64::from(e.index())), None, Some(ends))?;
+                if !ok && !failing_params_for_test(&list, 14).is_empty() {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -261,7 +279,7 @@ fn edge_reads_sharp(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
         let CurveKind::BSpline(bs) = trim.kind() else {
             continue;
         };
-        if bs.dim() != 2 {
+        if !bspline_may_fail_cusp_test(bs, 2) {
             continue;
         }
         let Some(f) = eu1::face(b, holder)? else {
@@ -276,14 +294,38 @@ fn edge_reads_sharp(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
         else {
             continue;
         };
-        let (ok, list) = check_bspline(
-            k,
-            bs,
-            ObjectKey(u64::from(holder.index())),
-            Some(&surface),
-            Some(&ends),
-        )?;
-        if !ok && !failing_params_for_test(&list, 13).is_empty() {
+        if ends.is_none() {
+            ends = Some(edge_ends(k, b, e)?);
+        }
+        if let Some(ends) = ends.as_ref() {
+            let (ok, list) = check_bspline(
+                k,
+                bs,
+                ObjectKey(u64::from(holder.index())),
+                Some(&surface),
+                Some(ends),
+            )?;
+            if !ok && !failing_params_for_test(&list, 13).is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `b` has a B-spline 3D edge curve that fails `SmBSplineCurve::Test #14` or a
+/// B-spline 2D UV trim that fails `Test #13`, read without copying `b`. Callers use this to
+/// skip the curve-cusp heal for a body with nothing to heal.
+///
+/// # Errors
+/// Cancellation and geometry evaluation failures.
+pub fn has_curve_cusp_failure(k: &Kernel, b: &Brep) -> Result<bool> {
+    for e in p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        if b.edge(e).is_err() {
+            continue;
+        }
+        if edge_reads_sharp(k, b, e)? {
             return Ok(true);
         }
     }

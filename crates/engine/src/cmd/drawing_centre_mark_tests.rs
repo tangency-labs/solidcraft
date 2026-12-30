@@ -886,6 +886,74 @@ fn a_hole_on_a_pitch_circle_can_still_take_its_own_centre_mark() {
     assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}))["status"], "ok");
 }
 
+/// Asked for `from_centre`, a pitch circle's radial lines start at the circle's centre and end where
+/// they do without it, `overshoot_mm` past each hole's rim. It is off unless asked for and then
+/// leaves nothing in the file, and an edit changes only what it names (#33884).
+#[test]
+fn a_pitch_circles_lines_can_start_at_its_centre() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    // Each radial line's ends, by how far out from the view's middle they are (1:1, holes 30 mm out).
+    let reach = |s: &mut Session, circle: &Value| -> Vec<[f64; 2]> {
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        crate::drawing_scene::extract(s, sheet).unwrap();
+        let drawing = s.drawing("test").unwrap().clone();
+        crate::drawing_scene::settle(s, &drawing);
+        let scene = crate::drawing_scene::extract(s, sheet).unwrap();
+        let id = ids::decode(circle.as_str().unwrap()).unwrap();
+        let group = scene.scene.groups.iter().find(|g| g.object == id).unwrap();
+        let paths = group.items.iter().filter_map(|item| match item {
+            solidcraft_geom::paper::Item::Stroke { path, .. } => Some(path.as_slice()),
+            _ => None,
+        });
+        let centre = paths
+            .clone()
+            .find_map(|path| match path {
+                [cad_values::Seg2::Arc { center, .. }] => Some(*center),
+                _ => None,
+            })
+            .unwrap();
+        paths
+            .filter_map(|path| match path {
+                [cad_values::Seg2::Line { a, b }] => Some([a.dist(centre), b.dist(centre)]),
+                _ => None,
+            })
+            .collect()
+    };
+    let near = |found: &[[f64; 2]], want: [f64; 2]| {
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().all(|ends| (ends[0] - want[0]).abs() < 1e-9 && (ends[1] - want[1]).abs() < 1e-9), "{found:?}, not {want:?}");
+    };
+    let plain = run(&mut s, CIRCLE_ADD, circle_params(view, &rims));
+    assert!(plain["record"].get("from_centre").is_none(), "{plain}");
+    near(&reach(&mut s, &plain["circle"]), [24.0, 36.0]);
+
+    let edit = |s: &mut Session, change: Value| {
+        let mut params = json!({"circle": plain["circle"]});
+        params.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        run(s, "drawing.center_circle.edit", params)["changed"].clone()
+    };
+    assert_eq!(edit(&mut s, json!({"from_centre": true})), json!(["from_centre"]));
+    near(&reach(&mut s, &plain["circle"]), [0.0, 36.0]);
+    assert_eq!(edit(&mut s, json!({"from_centre": true})), json!([]), "as it was: nothing to undo");
+    assert_eq!(edit(&mut s, json!({"overshoot_mm": 5.0})), json!(["overshoot_mm"]));
+    near(&reach(&mut s, &plain["circle"]), [0.0, 39.0]);
+    let nothing = s.execute("drawing.center_circle.edit", &json!({"circle": plain["circle"]})).unwrap_err().to_string();
+    assert!(nothing.contains("overshoot_mm, from_centre or both"), "{nothing}");
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    assert_eq!(solidcraft_doc::drawing::Drawing::from_json(&saved).unwrap().to_json().unwrap(), saved);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    near(&reach(&mut s, &plain["circle"]), [24.0, 36.0]);
+
+    // The Center Line tool's command takes it too; one or two holes make no radial lines.
+    let mut params = circle_params(view, &rims);
+    params["from_centre"] = json!(true);
+    let made = run(&mut s, "drawing.center_marks.from_holes", params.clone());
+    near(&reach(&mut s, &made["circles"][0]), [0.0, 36.0]);
+    params["holes"].as_array_mut().unwrap().truncate(2);
+    assert_eq!(run(&mut s, "drawing.center_marks.from_holes", params)["made"], "line");
+}
+
 #[test]
 fn copying_a_view_copies_its_pitch_circle() {
     let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
