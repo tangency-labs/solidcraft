@@ -3848,7 +3848,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         super::features_more::refuse_emboss_apart(s, id, Some(f))?;
     }
     if let Some(sources) = copy_sources {
-        s.step_over_held_names(None);
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
     }
     reply(
@@ -7100,7 +7099,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     };
     trial.construct_only = false;
     trial.redefining = None;
-    let r = r?;
+    // The plane being edited is not built in the trial: asking for it as its own base fails there
+    // before the check below is reached (#3567).
+    let r = r.map_err(|e| {
+        if matches!(old.kind, FeatureKind::ConstructionPlane { .. })
+            && e.to_string().contains(&format!("construction plane `{}` is on a face", old.name))
+        {
+            return bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name));
+        }
+        e
+    })?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
         // A pattern of picked placements adds them again once and keeps no feature (#22942).
         Some(_) => bad(
@@ -7752,7 +7760,6 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
     if !rolled_back && let Some(sources) = copy_sources {
-        s.step_over_held_names(None);
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
     }
     // A legacy Scale keeps its thread records, but the trial built it with the marker off and

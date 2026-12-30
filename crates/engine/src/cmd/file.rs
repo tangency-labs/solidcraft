@@ -282,7 +282,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5914,12 +5914,20 @@ fn make_export_folder(path: &str) -> Result<()> {
 }
 
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
-fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
+    publish_export_file(path, bytes, true)
+}
+
+/// [`write_export_file`], which without `replace` refuses a file that is there by the time it is
+/// written, and leaves it as it is.
+pub(super) fn publish_export_file(path: &str, bytes: &[u8], replace: bool) -> Result<()> {
     let _span = solidcraft_profile::span("export", "write_file");
     refuse_cancelled_export()?;
     make_export_folder(path)?;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
-    solidcraft_io::write_atomic(std::path::Path::new(path), bytes, false).map_err(|e| {
+    let file = std::path::Path::new(path);
+    let written = if replace { solidcraft_io::write_atomic(file, bytes, false) } else { solidcraft_io::safe_write::create_atomic(file, bytes) };
+    written.map_err(|e| {
         if e.kind() == std::io::ErrorKind::Interrupted && solidcraft_kernel::watch::cancelled() {
             EngineError::Cancelled("export".into())
         } else if solidcraft_io::safe_write::is_write_denied(&e) {
@@ -5932,7 +5940,7 @@ fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
 
 /// An export cancelled while its files were made writes none of them: the reply says it was
 /// cancelled, and nothing is left at the paths it was given.
-fn refuse_cancelled_export() -> Result<()> {
+pub(super) fn refuse_cancelled_export() -> Result<()> {
     if solidcraft_doc::progress::cancelled() {
         return Err(EngineError::Cancelled("export".into()));
     }
@@ -5947,7 +5955,7 @@ fn refuse_cancelled_export() -> Result<()> {
 /// way. With the setting off (the default) nothing is proved and the bodies are written as
 /// built, as other CAD programs write theirs; a check on request (`diagnostics.validation` with
 /// `prove`) still proves them.
-fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
+pub(super) fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
     if !s.doc.certify_geometry {
         return Ok(Vec::new());
     }
@@ -10172,8 +10180,8 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     /// #36562: `ap242_edition` is what the file says of itself. Left out it is Edition 1, byte for
-    /// byte the file `file.export` writes; 3 and 4 change the schema identifier and the protocol's
-    /// year alone, in every kind of STEP file the command writes, and each opens as the same model.
+    /// byte the file `file.export` writes. Editions 2 to 4 change only the schema identifier and the
+    /// protocol year in every kind of STEP file, and each opens as the same model.
     #[test]
     fn step_export_declares_the_edition_asked_for_and_changes_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
@@ -10223,7 +10231,7 @@ Shape { geometry Box { size 2 2 2 } }",
             };
             let first = model(&default);
             assert_eq!(first.1.pmi.datums.len(), usize::from(params.get("pmi").is_some()), "{params}");
-            for (edition, version, year) in [(3, 4, 2022), (4, 7, 2025)] {
+            for (edition, version, year) in [(2, 3, 2020), (3, 4, 2022), (4, 7, 2025)] {
                 let text = write("file.export_step", json!(edition));
                 let changed: Vec<_> = default.lines().zip(text.lines()).filter(|(a, b)| a != b).map(|(_, b)| b).collect();
                 assert_eq!((default.lines().count(), changed.len()), (text.lines().count(), 2), "{params}: {changed:?}");
@@ -10234,9 +10242,9 @@ Shape { geometry Box { size 2 2 2 } }",
         }
         // Any other edition is refused and leaves the file there as it was.
         let before = std::fs::read(&path).unwrap();
-        for edition in [json!(2), json!(5), json!("3"), json!(3.5), json!(true)] {
+        for edition in [json!(0), json!(5), json!("3"), json!(3.5), json!(true)] {
             let error = flat.execute("file.export_step", &json!({"path": path, "ap242_edition": edition})).unwrap_err().to_string();
-            assert!(error.contains("`ap242_edition` must be 1, 3 or 4"), "{edition}: {error}");
+            assert!(error.contains("`ap242_edition` must be 1, 2, 3 or 4"), "{edition}: {error}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
