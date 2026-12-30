@@ -114,7 +114,7 @@ fn symmetric_extrude_invalid_convention_is_atomic() {
 }
 
 #[test]
-fn symmetric_extrude_thin_wall_uses_total_distance_and_to_object_remains_one_sided() {
+fn symmetric_extrude_thin_wall_uses_total_distance() {
     let s = fixture(json!({"thin":true,"thickness":"2 mm"}));
     let st = s.model.state();
     let body = st.body("Block").unwrap();
@@ -122,7 +122,126 @@ fn symmetric_extrude_thin_wall_uses_total_distance_and_to_object_remains_one_sid
     assert!((b.min.z + 5.0).abs() < 1e-7 && (b.max.z - 5.0).abs() < 1e-7);
     // A centred 2 mm wall around a 10 mm square: (12² - 8²) × 10.
     assert!((solidcraft_kernel::measure(&body.body).unwrap().volume - 800.0).abs() < 1e-7);
-    check(&fixture(json!({"to":[0,0,10]})), 0.0, 10.0);
+}
+
+/// Symmetric with To Object runs to the object and as far the other way from the start, whatever
+/// the distance convention, above or below the sketch (#11431).
+#[test]
+fn symmetric_extrude_to_object_reaches_as_far_on_both_sides() {
+    for convention in ["total_distance", "legacy_per_side"] {
+        check(&fixture(json!({"to":[0,0,10],"convention":convention})), -10.0, 10.0);
+    }
+    check(&fixture(json!({"to":[0,0,-10]})), -10.0, 10.0);
+    // 3 mm past the object on its side, and as far on the other.
+    check(&fixture(json!({"to":[0,0,10],"to_offset":"3 mm"})), -13.0, 13.0);
+    // Both sides are measured from the start, not from the sketch.
+    check(&fixture(json!({"to":[0,0,10],"start_offset":"4 mm"})), -2.0, 10.0);
+    check(&fixture(json!({"to":[0,0,10],"from":[0,0,4]})), -2.0, 10.0);
+    // One Side still stops at the object.
+    check(&fixture(json!({"to":[0,0,10],"direction":"positive"})), 0.0, 10.0);
+
+    // A face of another body, which is followed when it moves.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":"5 mm","corner":[30,0,20],"body_name":"Target","name":"Target"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Square"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch":"Square","to":[35,5,25],"direction":"symmetric","operation":"new","name":"Depth","body_name":"Block"}),
+    );
+    check(&s, -25.0, 25.0);
+    let height = s.doc.find_feature("Target").unwrap().param_names[2].clone();
+    run(&mut s, "parameters.change", json!({"name":height,"expression":"8 mm"}));
+    check(&s, -28.0, 28.0);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), -28.0, 28.0);
+}
+
+/// `auto` looks both ways for a symmetric extrude To Object, as it does by distance: one half runs
+/// down into the plate the sketch is on, whichever side the object is (#11431).
+#[test]
+fn symmetric_extrude_to_object_is_a_cut_when_either_side_enters_a_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":20,"corner":[-15,-15,-20],"body_name":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Square"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let auto = |extra: Value| {
+        let mut p = json!({"sketch":"Square","direction":"symmetric"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        crate::auto_operation(&s, &p).unwrap()
+    };
+    assert_eq!(auto(json!({"distance":"20 mm"})), Some("cut"));
+    assert_eq!(auto(json!({"to":[0,0,10]})), Some("cut"), "object above the plate");
+    assert_eq!(auto(json!({"to":[0,0,-10]})), Some("cut"), "object inside the plate");
+    assert_eq!(auto(json!({"to":[0,0,10],"direction":"positive"})), Some("join"), "One Side only goes up");
+}
+
+/// With Symmetric Offset, each side starts the offset away from the sketch: the first ends at the
+/// object and the other mirrors it. An object back across the sketch from the start is refused.
+#[test]
+fn symmetric_extrude_to_object_with_symmetric_offset_leaves_the_gap_in_the_middle() {
+    for (to, offset) in [(10, "4 mm"), (-10, "-4 mm")] {
+        let s = fixture(json!({"to":[0,0,to],"start_offset":offset,"symmetric_offset":true}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let bounds: Vec<_> = s.model.state().bodies.iter().map(|b| b.mesh().bounds()).collect();
+        let low = bounds.iter().map(|b| b.min.z).fold(f64::MAX, f64::min);
+        let high = bounds.iter().map(|b| b.max.z).fold(f64::MIN, f64::max);
+        assert!((low + 10.0).abs() < 1e-7 && (high - 10.0).abs() < 1e-7, "{bounds:?}");
+        let volume: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+        assert!((volume - 1200.0).abs() < 1e-7, "{volume}");
+    }
+    let mut s = fixture(json!({}));
+    let error = s
+        .execute(
+            "solid.extrude",
+            &json!({"sketch":"Square","to":[0,0,-10],"direction":"symmetric","start_offset":"4 mm","symmetric_offset":true,"operation":"new"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("must lie past the start offset"), "{error}");
+}
+
+/// A taper drafts both sides of a symmetric extrude To Object from the start plane.
+#[test]
+fn symmetric_extrude_to_object_tapers_both_sides() {
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap();
+    let to = volume(&fixture(json!({"to":[0,0,10],"taper":"-5 deg"})));
+    let distance = volume(&fixture(json!({"distance":"20 mm","taper":"-5 deg"})));
+    assert!((to.volume - distance.volume).abs() < 1e-7, "{to:?} {distance:?}");
+    assert!(to.centroid.z.abs() < 1e-7, "{to:?}");
+}
+
+/// A curved face or one at a slant has no one distance to repeat on the other side: refused in
+/// words, not built on one side.
+#[test]
+fn symmetric_extrude_to_a_curved_or_slanted_face_is_refused() {
+    let mut s = fixture(json!({}));
+    run(&mut s, "solid.cylinder", json!({"radius":20,"height":40,"base":[5,-20,40],"axis":[0,1,0],"body_name":"Round"}));
+    let request = |direction: &str| json!({"sketch":"Square","to":[5,5,20],"direction":direction,"operation":"new"});
+    let error = s.execute("solid.extrude", &request("symmetric")).unwrap_err().to_string();
+    assert!(error.contains("Symmetric with To Object on a curved face"), "{error}");
+    run(&mut s, "solid.extrude", request("positive"));
+    let sheet = |direction: &str| json!({"sketch":"Square","to":[5,5,20],"direction":direction});
+    let error = s.execute("surface.extrude", &sheet("symmetric")).unwrap_err().to_string();
+    assert!(error.contains("both sides (symmetric or a second side) with To Object on a curved or slanted face"), "{error}");
+    run(&mut s, "surface.extrude", sheet("positive"));
+}
+
+/// Designs saved while Symmetric with To Object built one side only keep that body, as One Side.
+#[test]
+fn saved_symmetric_extrudes_to_an_object_keep_their_one_side() {
+    let mut s = fixture(json!({"to":[0,0,10]}));
+    run(&mut s, "surface.extrude", json!({"sketch":"Square","to":[0,0,10],"direction":"symmetric","name":"Sheet","body_name":"Sheet"}));
+    check(&s, -10.0, 10.0);
+    assert_z(&s, "Sheet", -10.0, 10.0);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["format"] = json!("solidcraft/98");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    let s = Session::new(Document::from_json(&saved.to_string()).unwrap());
+    check(&s, 0.0, 10.0);
+    assert_z(&s, "Sheet", 0.0, 10.0);
 }
 
 /// The z range of surface body `name`.
