@@ -902,7 +902,7 @@ impl<'a> OperandNames<'a> {
                 edges: OnceLock::new(),
                 no_mesh: false,
             }),
-            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
+            Operand::Halves { .. } | Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false })
             }
             // Grown from a body before the feature: named after its faces.
@@ -941,7 +941,7 @@ impl<'a> OperandNames<'a> {
                 let names = body.names.cached_names()?;
                 Some(OperandNames { operand, names, body: Some(body.as_ref().clone()), edges: OnceLock::new(), no_mesh: true })
             }
-            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
+            Operand::Halves { .. } | Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: true })
             }
             Operand::Stage(stage) => {
@@ -1002,6 +1002,17 @@ impl<'a> OperandNames<'a> {
                 }
             }),
             Operand::Inner(_) => given(&self.names).map(|n| inner_face(&n, fid)),
+            Operand::Halves { faces } => {
+                let face = faces.get(face)?.as_ref()?;
+                Some(Named {
+                    name: face.name.clone(),
+                    aliases: face.aliases.clone(),
+                    synonyms: face.synonyms.clone(),
+                    verified: face.verified,
+                    former: face.former.clone(),
+                    ..Named::default()
+                })
+            }
             Operand::Made(roles) => made_face(roles, face, fid),
             Operand::Rebuilt { roles, feature } => made_face(roles, face, *feature),
             Operand::CopiedTool { roles, feature, instance, .. } => {
@@ -1009,13 +1020,19 @@ impl<'a> OperandNames<'a> {
                 let (first, rest) = roles.get(face)?.split_first()?;
                 Some(Named { name: named(first), synonyms: rest.iter().map(named).collect(), verified: true, ..Named::default() })
             }
-            Operand::Grown { faces, .. } => {
+            Operand::Grown { faces, names, .. } => {
                 let grown = faces.get(face)?.as_ref()?;
                 let feature = grown.feature.unwrap_or(fid);
                 // After the faces it was grown from: their name, the one they are all pieces of.
-                let around = |k: usize| {
-                    let info = self.names.info.get(k)?;
-                    Some(Named { name: self.names.faces.get(k)?.clone(), verified: info.verified, ..Named::default() })
+                let around = |k: usize| match names {
+                    Some(names) => {
+                        let face = names.get(k)?.as_ref()?;
+                        Some(Named { name: face.name.clone(), verified: face.verified, ..Named::default() })
+                    }
+                    None => {
+                        let info = self.names.info.get(k)?;
+                        Some(Named { name: self.names.faces.get(k)?.clone(), verified: info.verified, ..Named::default() })
+                    }
                 };
                 let after = |on: &[usize]| -> Option<Option<Named>> {
                     if on.is_empty() {
@@ -1156,6 +1173,7 @@ impl<'a> OperandNames<'a> {
             }
             Operand::Copy { .. }
             | Operand::Inner(_)
+            | Operand::Halves { .. }
             | Operand::Made(_)
             | Operand::CopiedTool { .. }
             | Operand::Rebuilt { .. }

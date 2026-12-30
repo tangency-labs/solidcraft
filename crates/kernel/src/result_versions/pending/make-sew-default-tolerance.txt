@@ -1,1 +1,0 @@
-make: a Stitch with no tolerance given joins edges that meet within their own stated tolerances again, as before 0.69.0, instead of leaving such a seam open (#38961)
