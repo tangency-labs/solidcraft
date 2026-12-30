@@ -41,7 +41,7 @@ use super::CommandSpec;
 use super::drawing_model_dimensions::{one_wall, shown_as};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::{
-    Drag, GAP_MM, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, SET_STEP_MM, Text, TextDirection, Turn, dragged_with, half_of, laid_out, paper_group,
+    Drag, GAP_MM, LineRole, NotDragged, OnPaper, SET_STEP_MM, Text, TextDirection, Turn, dragged_with, half_of, laid_out, paper_group,
     set_dimension_text,
 };
 use crate::drawing_scene::{NO_PLACE, ShapeNow, moved};
@@ -1963,7 +1963,7 @@ impl DimensionDrag {
         let text = set_dimension_text(&ready.read, lettering, cap_mm);
         let mut reads: Vec<String> = ready.read.members.iter().map(|member| member.text.clone()).collect();
         if matches!(ready.dimension.kind, DimensionKind::Ordinate { .. }) {
-            reads.push(ORIGIN_TEXT.to_owned());
+            reads.push(ready.read.origin.clone());
         }
         reads.sort_unstable();
         reads.dedup();

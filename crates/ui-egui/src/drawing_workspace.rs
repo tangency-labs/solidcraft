@@ -5037,6 +5037,30 @@ mod tests {
         assert!(h.widget("cm").is_none(), "gone, it isn't offered");
     }
 
+    /// The settings panel's checkbox (#34893) shows the unit after the drawing's lengths and hides it
+    /// again, one undo step each; Undo puts it back.
+    #[test]
+    fn the_settings_panel_shows_the_units() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        drawing_with_a_view(&mut h).unwrap();
+        h.app.drawing_workspace.settings_open = true;
+        h.frames(4);
+        let now = |h: &Harness| h.app.session.drawing("test").unwrap().show_units;
+        let steps = h.app.session.undo.len();
+        for on in [true, false] {
+            assert_eq!(now(&h), !on);
+            h.step(&json!({"widget": "Show the unit after each length"})).unwrap();
+            h.frames(3);
+            assert_eq!(now(&h), on);
+        }
+        assert_eq!(h.app.session.undo.len(), steps + 2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(now(&h), "Undo takes back the last click");
+    }
+
     /// The dimension panel's Second unit row (#22084) gives a dimension its own, or none, over the
     /// drawing's, and shows one only a command gives, centimetres, as itself.
     #[test]

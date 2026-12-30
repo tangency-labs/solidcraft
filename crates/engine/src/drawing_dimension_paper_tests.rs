@@ -81,6 +81,7 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         second_line: None,
         warnings: Vec::new(),
         members: Vec::new(),
+        origin: "0".into(),
         exact: true,
         // Front view: x along X and y along Z.
         points: points.iter().map(|[x, y]| Vec3::new(*x, 0.0, *y)).collect(),
@@ -1426,6 +1427,10 @@ fn an_ordinate_set_shows_each_number_at_its_leaders_end() {
         let start = Vec2::new(x + TEXT_MM * 0.5, 25.0 + SIZES.gap);
         assert!(run.origin.dist(start) < 1e-9, "{}: {:?} for {start:?}", run.text, run.origin);
     }
+    // Where the drawing shows its unit, the origin has it as its targets do.
+    let with_unit = Resolved { origin: "0 mm".into(), ..r.clone() };
+    let group = laid(&dimension(kind.clone(), 10.0, TextPlace::Centred), &with_unit, &view_at("1:1")).unwrap().group;
+    assert_eq!(runs(&group)[0].text, "0 mm");
 
     // Below, its leaders run down from a gap under each point to 10 under the lowest, the origin.
     let below = laid(&dimension(kind.clone(), -10.0, TextPlace::Centred), &r, &view_at("1:1")).unwrap().group;
