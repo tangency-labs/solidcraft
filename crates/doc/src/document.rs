@@ -11832,7 +11832,7 @@ impl Document {
         let dependants: Vec<u64> = self
             .features
             .iter()
-            .filter(|f| !gone.contains(&f.id) && f.kind.deleted_with(|sketch| gone.contains(&sketch) || self.feature_index(sketch).is_none()))
+            .filter(|f| !gone.contains(&f.id) && f.kind.deleted_with(|sketch| gone.contains(&sketch), |sketch| self.feature_index(sketch).is_none()))
             .map(|f| f.id)
             .collect();
         gone.extend(dependants);

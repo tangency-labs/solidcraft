@@ -1994,9 +1994,11 @@ fn a_web_keeps_the_sketch_of_each_of_its_curves() {
     h.frames(2);
     h.app.dialog.as_mut().unwrap().inputs[0].items = picks.clone();
     let (id, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().pop().unwrap();
-    assert_eq!((id, &p["sketch"], &p["curves"]), ("solid.web", &json!(long), &curves));
+    assert_eq!((id.as_str(), &p["sketch"], &p["curves"]), ("solid.web", &json!(long), &curves));
     cancel(&mut h.app);
 
+    let mut p = p;
+    p["direction"] = json!("normal");
     let web = h.app.run("solid.web", p).unwrap()["feature"].as_u64().unwrap();
     let d = for_feature(&h.app, web, None).unwrap();
     assert_eq!(d.inputs[0].items, picks);

@@ -178,17 +178,18 @@ impl FeatureKind {
         }
     }
 
-    /// Whether the feature is deleted with the sketches `gone` says are: with any it is built from
-    /// ([`FeatureKind::deleted_with_sketches`]), but a Web of several sketches only with the last of
-    /// them. One that lost some of them keeps the others' walls to edit, and says what is missing.
-    pub fn deleted_with(&self, gone: impl Fn(u64) -> bool) -> bool {
-        let sketches = self.deleted_with_sketches();
+    /// Whether the feature is deleted with the sketches `gone` says are being deleted: with any it is
+    /// built from ([`FeatureKind::deleted_with_sketches`]), but a Web of several sketches only with the
+    /// last of them, the others being `missing` already. One that lost some of them keeps the others'
+    /// walls to edit, and says what is missing. A feature whose sketch was missing before stays.
+    pub(crate) fn deleted_with(&self, gone: impl Fn(u64) -> bool, missing: impl Fn(u64) -> bool) -> bool {
         if !self.is_web_of_several_sketches() {
-            return sketches.into_iter().any(gone);
+            return self.deleted_with_sketches().into_iter().any(gone);
         }
         let FeatureKind::Rib { sketch, curves, other_sketches, .. } = self else { return false };
-        let own = (!curves.is_empty()).then_some(sketch);
-        own.into_iter().chain(other_sketches.iter().filter(|o| !o.curves.is_empty()).map(|o| &o.sketch)).all(|s| gone(s.0))
+        let own = (!curves.is_empty()).then_some(sketch.0);
+        let used: Vec<u64> = own.into_iter().chain(other_sketches.iter().filter(|o| !o.curves.is_empty()).map(|o| o.sketch.0)).collect();
+        used.iter().any(|s| gone(*s)) && used.iter().all(|s| gone(*s) || missing(*s))
     }
 
     /// An edit of the Web `was` into this one, which counts its sketches anew: each sketch both have
@@ -248,8 +249,13 @@ mod tests {
     #[test]
     fn a_web_goes_with_the_last_of_its_sketches_and_one_of_a_single_sketch_with_it() {
         let two = web(2, &["l1"], &[(3, &["l1"], 1)]);
-        assert!(!two.deleted_with(|s| s == 2) && !two.deleted_with(|s| s == 3) && two.deleted_with(|_| true));
-        assert!(web(2, &["l1"], &[]).deleted_with(|s| s == 2));
+        let one = web(2, &["l1"], &[]);
+        let there = |_| false;
+        assert!(!two.deleted_with(|s| s == 2, there) && !two.deleted_with(|s| s == 3, there) && two.deleted_with(|_| true, there));
+        assert!(two.deleted_with(|s| s == 2, |s| s == 3));
+        assert!(one.deleted_with(|s| s == 2, there));
+        // Something else is deleted: a feature whose sketches were missing before stays.
+        assert!(!two.deleted_with(|s| s == 9, |_| true) && !one.deleted_with(|s| s == 9, |_| true));
     }
 
     /// A Web of one sketch saves what it always has.
