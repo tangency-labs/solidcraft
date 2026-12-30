@@ -979,15 +979,16 @@ fn profile_section_radius<'a>(
             break;
         }
         k.check_cancelled(OP_SECTION)?;
-        let opts = radial_section_options(vec![span.face], tolerance);
-        let contact = if at_rim {
-            radius_of_end_contact(k, b, span, height, tolerance, bi)?
-        } else {
-            None
-        };
-        if let Some(r) = contact {
-            radius = Some(radius.map_or(r, |previous| previous.max(r)));
+        if at_rim {
+            if let Some(r) = sphere_pole_radius(k, b, span, height, tolerance)? {
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+                continue;
+            }
+            if let Some(r) = radius_of_end_contact(k, b, span, height, tolerance, bi)? {
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+            }
         }
+        let opts = radial_section_options(vec![span.face], tolerance);
         if span.patches.is_empty() {
             if let Some(r) = radius_of_section(k, b, height, &opts, bi, None)? {
                 radius = Some(radius.map_or(r, |previous| previous.max(r)));
@@ -1021,6 +1022,43 @@ fn radial_section_options(faces: Vec<FaceId>, tolerance: f64) -> PlanarSectionOp
         },
         ..PlanarSectionOptions::default()
     }
+}
+
+/// A sphere at its axial pole meets the plane in one point. Use that point
+/// when it lies in the face. A nearby solver witness within the plane tolerance
+/// can have a much larger radius because the sphere is tangent there.
+fn sphere_pole_radius(
+    k: &Kernel,
+    b: &mut Brep,
+    span: &ProfileSpan,
+    z: f64,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let Some(surface) = face2::surface(b, span.face)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(None);
+    };
+    let dir = if z == span.heights[0] {
+        -Vec3::Z
+    } else {
+        Vec3::Z
+    };
+    let pole = sphere.base().position().origin() + dir * sphere.radius();
+    if (pole.z - z).abs() > tolerance {
+        return Ok(None);
+    }
+    let Some(class) =
+        crate::query::face::p1::probe(face3::point_3d_classify(k, b, span.face, pole, tolerance))?
+    else {
+        return Ok(None);
+    };
+    Ok(matches!(
+        class,
+        PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+    )
+    .then(|| crate::math::det::hypot(pole.x, pole.y)))
 }
 
 /// A supporting plane may touch a face in one point with no intersection
