@@ -324,23 +324,3 @@ fn the_image_of_a_box_is_the_box_of_its_corners_images() {
     assert_eq!(turned.max, Vec3::new(10.0, 1.0, 1.0));
     assert!(Aabb3::EMPTY.image_bounds(|p| p).is_empty());
 }
-
-/// Boxes that overlap by no more than the tolerance along one axis only touch there; one that
-/// holds the other along every axis is kept however thin it is.
-#[test]
-fn boxes_that_overlap_less_than_the_tolerance_along_an_axis_cannot_penetrate() {
-    let bx = |lo: [f64; 3], hi: [f64; 3]| Aabb3 { min: Vec3::new(lo[0], lo[1], lo[2]), max: Vec3::new(hi[0], hi[1], hi[2]) };
-    let unit = bx([0.0; 3], [1.0; 3]);
-    for (from, reaches) in [(1.5, false), (1.0, false), (1.0 - 1e-7, false), (1.0 - 1e-5, true), (0.5, true)] {
-        for axis in 0..3 {
-            let (mut lo, mut hi) = ([0.0; 3], [1.0; 3]);
-            lo[axis] = from;
-            hi[axis] = from + 1.0;
-            let other = bx(lo, hi);
-            assert_eq!(unit.may_penetrate(&other, 1e-6), reaches, "{from} along {axis}");
-            assert_eq!(other.may_penetrate(&unit, 1e-6), reaches, "{from} along {axis}, the other way");
-        }
-    }
-    let thin = bx([0.5, 0.5, 0.5], [0.5 + 1e-8, 0.6, 0.6]);
-    assert!(unit.may_penetrate(&thin, 1e-6) && thin.may_penetrate(&unit, 1e-6));
-}

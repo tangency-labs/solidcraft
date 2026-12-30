@@ -38,6 +38,7 @@ scx-deform = { workspace = true }
 scx-drawing = { workspace = true }
 scx-dxf = { workspace = true }
 scx-forms = { workspace = true }
+scx-forms-clearance = { workspace = true }
 scx-frames = { workspace = true }
 scx-hlr = { workspace = true }
 scx-iges = { workspace = true }

@@ -75,7 +75,7 @@ crates/engine/src/cmd/component_matrix.rs:TOLERANCE tolerance
 crates/engine/src/cmd/drawing_note.rs:off_paper::EPS tolerance
 crates/engine/src/cmd/fastener_stack.rs:AXIS_TOLERANCE tolerance
 crates/engine/src/cmd/fastener_stack.rs:LENGTH_EPS tolerance
-# Forms Pull (main #32523) is unported until scx has it: its clearance tolerance goes with it when Pull comes from scx (scx PF5753, c17).
+# Forms Pull (main #32523): how much of the offset asked for may be missing, which scx's proof takes as an argument (scx_forms_clearance::Want).
 crates/engine/src/cmd/forms_prototype/pull.rs:CLEARANCE_TOLERANCE tolerance
 # main's frame sections from a file (6589c047a1): how far apart a DXF's line ends may lie, and how finely a nesting check draws an outline.
 crates/engine/src/cmd/frame_profile_file.rs:DXF_JOIN_TOLERANCE_MM tolerance
@@ -198,7 +198,6 @@ crates/geom/src/fill_general.rs:CORNER_ANGLE_TOL tolerance
 crates/geom/src/fill_iso.rs:BREAK_TOL tolerance
 # main's fill (c35): the most a knot may move, as a share of its piece; nothing is drawn.
 crates/geom/src/fill_iso.rs:MOST_CUT_TOL tolerance
-crates/geom/src/fill_iso.rs:Quilt::ring sampling
 crates/geom/src/fill_iso.rs:WEIGHT_TOL tolerance
 crates/geom/src/fill_iso.rs:linkage sampling
 crates/geom/src/fill_iso.rs:nearest sampling

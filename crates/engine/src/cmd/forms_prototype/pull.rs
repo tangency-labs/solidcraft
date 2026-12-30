@@ -9,7 +9,7 @@
 //! points.
 //!
 //! Then the kernel proves that the evaluated Form keeps the offset over all the pull moves, or
-//! measures a place where it does not (`form_clearance` in solidcore-forms). Where it does not, the
+//! measures a place where it does not (`Body::form_clearance`). Where it does not, the
 //! kernel looks for the smallest raises of the pulled points that bring it there. The Form with
 //! them is judged again, and they are dropped only if it is then still measured to miss the
 //! offset: raises that leave it unproved stay, and the reply says `unproven`, never `kept`. The
@@ -279,9 +279,6 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
     let faces: Vec<usize> = if chosen.is_empty() { all_faces.clone() } else { chosen.iter().copied().collect() };
     let on = body.tolerance().max(ON_TARGET_FLOOR);
     let measuring = Target { body, faces: all_faces, open, on };
-    // The port: scx has no Pull maths (main's solidcore-forms `form_cage::pull` and
-    // `form_clearance`), so a pull the arguments allow is refused here, before anything moves.
-    solidcraft_feature_forms::pull::unported().map_err(|e| refuse(e.to_string()))?;
 
     let form = form(s)?;
     let controls = form.control_positions();

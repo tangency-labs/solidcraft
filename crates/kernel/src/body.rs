@@ -2,6 +2,7 @@ use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel_api::HeldBody;
+use solidcraft_kernel_services::form_pull::form_clearance::{Answer, Clearance, FormCage, Raises, Want, Why};
 use solidcraft_values::Vec3;
 use solidcraft_values::wire::Arr;
 
@@ -506,6 +507,23 @@ pub(crate) fn bodyq_error(what: &str, e: scx_bodyq::BodyqError) -> KernelError {
         scx_bodyq::BodyqError::Cancelled => KernelError::Stopped(format!("{what} cancelled")),
         e => KernelError::Failed(format!("{what}: {e:?}")),
     }
+}
+
+/// Why scx's Form clearance gave no answer. "Not proved" isn't among these: it's an answer.
+fn clearance_error(what: &str, e: scx_forms_clearance::ClearanceError) -> KernelError {
+    use scx_forms_clearance::ClearanceError as E;
+    match e {
+        E::Body(e) => bodyq_error(what, e),
+        E::Cancelled => KernelError::Stopped(format!("{what} cancelled")),
+        e @ (E::Invalid { .. } | E::Cage(_)) => KernelError::Invalid(format!("{what}: {e}")),
+    }
+}
+
+/// The app counts the looks down from scx's own first allowance.
+const _: () = assert!(solidcraft_kernel_services::form_pull::form_clearance::MAX_LOOKS == scx_forms_clearance::MAX_LOOKS);
+
+fn scx_want(want: Want) -> scx_forms_clearance::Want {
+    scx_forms_clearance::Want { offset: want.offset, tolerance: want.tolerance }
 }
 
 /// The meshes made of one body (see [`Body::keeping_meshes`]), or its plans (see
@@ -4176,47 +4194,54 @@ impl Body {
     }
 
     /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body, proved for
-    /// every point of it (main's #32523 `form_clearance`, solidcore-forms): unported, scx has no
-    /// Form clearance proof.
+    /// every point of it or not at all (`scx_forms_clearance::clearance`). `looks` counts down the
+    /// work that is left for all answers about one edit. Stops with the work over this thread.
     ///
     /// # Errors
-    /// [`KernelError::Unported`], always.
-    pub fn form_clearance(
-        &self,
-        _cage: &solidcraft_kernel_services::form_pull::form_clearance::FormCage,
-        faces: &[usize],
-        want: solidcraft_kernel_services::form_pull::form_clearance::Want,
-        _looks: &mut usize,
-    ) -> Result<solidcraft_kernel_services::form_pull::form_clearance::Clearance> {
-        Err(crate::route::unported(
-            crate::scx::gaps::Gap::Helper,
-            format!("Form clearance ({} faces, offset {} mm): scx has no proof that a Form keeps an offset from a body", faces.len(), want.offset),
-        ))
+    /// [`KernelError::Invalid`] for a cage, faces or distances scx refuses;
+    /// [`KernelError::Stopped`] when the work over this thread stops; the body's own errors (a mesh
+    /// body has no exact faces).
+    pub fn form_clearance(&self, cage: &FormCage, faces: &[usize], want: Want, looks: &mut usize) -> Result<Clearance> {
+        use scx_forms_clearance as scx;
+        let (cage, error) = cage.placed();
+        let found = scx::clearance(self.scx()?, (&cage, error), faces, scx_want(want), looks, &crate::scx::call_stop())
+            .map_err(|e| clearance_error("Form clearance", e))?;
+        let answer = match found.answer {
+            scx::Answer::Kept => Answer::Kept,
+            scx::Answer::Broken => Answer::Broken,
+            scx::Answer::Unproven(why) => Answer::Unproven(match why {
+                scx::Why::WorkLimit => Why::WorkLimit,
+                scx::Why::TargetSurface => Why::TargetSurface,
+                scx::Why::TargetTolerance => Why::TargetTolerance,
+                scx::Why::Side => Why::Side,
+                scx::Why::Sheet => Why::Sheet,
+            }),
+        };
+        Ok(Clearance { answer, least: found.least.map(|(distance, p)| (distance, Vec3::new(p.x, p.y, p.z))) })
     }
 
-    /// The smallest raises that bring the evaluated Form to an offset from this body (main's
-    /// #32523 `form_raises`): unported, as [`Body::form_clearance`].
+    /// The smallest raises a search finds that bring the evaluated Form to an offset from this body
+    /// (`scx_forms_clearance::raise`): a guide, which only [`Body::form_clearance`] proves. Each
+    /// raise names the control points it moves and how far each goes, in the body's space, a
+    /// millimetre of it.
     ///
     /// # Errors
-    /// [`KernelError::Unported`], always.
+    /// As [`Body::form_clearance`], and for a raise of points the cage doesn't have.
     pub fn form_raises(
         &self,
-        _cage: &solidcraft_kernel_services::form_pull::form_clearance::FormCage,
+        cage: &FormCage,
         faces: &[usize],
-        want: solidcraft_kernel_services::form_pull::form_clearance::Want,
+        want: Want,
         raises: &[Vec<(usize, Vec3)>],
-        _cap: f64,
-        _looks: &mut usize,
-    ) -> Result<solidcraft_kernel_services::form_pull::form_clearance::Raises> {
-        Err(crate::route::unported(
-            crate::scx::gaps::Gap::Helper,
-            format!(
-                "Form raises ({} faces, {} points, offset {} mm): scx has no proof that a Form keeps an offset from a body",
-                faces.len(),
-                raises.len(),
-                want.offset
-            ),
-        ))
+        cap: f64,
+        looks: &mut usize,
+    ) -> Result<Raises> {
+        let (cage, error) = cage.placed();
+        let raises: Vec<Vec<_>> = raises.iter().map(|moves| moves.iter().map(|&(id, by)| (id, XVec3::new(by.x, by.y, by.z))).collect()).collect();
+        let stop = crate::scx::call_stop();
+        let found = scx_forms_clearance::raise(self.scx()?, (&cage, error), faces, scx_want(want), (&raises, cap), looks, &stop)
+            .map_err(|e| clearance_error("Form raises", e))?;
+        Ok(Raises { raises: found.raises, enough: found.enough, rounds: found.rounds })
     }
 
     /// The points of `faces` and `edges` and of `other`'s edge `edge` nearest each other.

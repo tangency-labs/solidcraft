@@ -89,16 +89,6 @@ mod tests {
     }
 
     #[test]
-    fn a_surface_frame_runs_along_the_way_and_faces_out() {
-        let frame = Rigid3::on_surface(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 0.0, 0.0), Vec3::Z);
-        let frame = frame.unwrap();
-        assert_eq!((frame.x, frame.y, frame.z), (Vec3::X, Vec3::Y, Vec3::Z));
-        assert_eq!(frame.shift, Vec3::new(1.0, 2.0, 3.0));
-        assert_eq!(Rigid3::on_surface(Vec3::ZERO, Vec3::ZERO, Vec3::Z), None);
-        assert_eq!(Rigid3::on_surface(Vec3::ZERO, Vec3::Z, Vec3::Z), None);
-    }
-
-    #[test]
     fn a_box_is_moved_farthest_at_a_corner() {
         // A quarter turn about Z takes a point its distance from Z times the root of 2.
         let turned = Rigid3::frame(Vec3::ZERO, Vec3::Y, -Vec3::X).unwrap();

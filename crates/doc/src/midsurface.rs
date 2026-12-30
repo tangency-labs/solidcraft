@@ -2838,7 +2838,7 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
             aspect, gap, opts.min_aspect
         ));
     }
-    if coverage < MIN_COVERAGE - RATIO_TOL {
+    if coverage < MIN_COVERAGE * (1.0 - RATIO_TOL) {
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
     // Anything solid-side between the two faces, seen from the middle of the biggest overlap?
@@ -3436,7 +3436,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
             aspect, thickest, opts.min_aspect
         ));
     }
-    if coverage < MIN_COVERAGE - RATIO_TOL {
+    if coverage < MIN_COVERAGE * (1.0 - RATIO_TOL) {
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
     // Probed where both faces have material (their openings left out), as the steep check is:

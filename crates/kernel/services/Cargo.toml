@@ -16,6 +16,7 @@ workspace = true
 # adapter (SCX_ADAPTER_PACKAGES in xtask/src/layers.rs).
 scx-brep = { workspace = true }
 scx-forms = { workspace = true }
+scx-forms-model = { workspace = true }
 scx-mesh = { workspace = true }
 scx-num = { workspace = true }
 scx-nurbs = { workspace = true }

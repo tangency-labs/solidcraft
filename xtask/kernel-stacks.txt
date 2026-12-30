@@ -12,7 +12,6 @@ apps/solidcraft/src/gpu_probe.rs runs and reads the graphics probe child process
 apps/solidcraft/src/lib.rs:easyprint_upload uploads an exported file over HTTP
 apps/solidcraft/src/lib.rs:end_process exits the process
 apps/solidcraft/src/lib.rs:on_exit waits for shader compiles and pictures at exit
-apps/solidcraft/src/lib.rs:services waits for the file manager's child process
 apps/solidcraft/src/lib.rs:tickets_http sends a support ticket over HTTP
 apps/solidcraft/src/lib.rs:ui installs the command-line link
 apps/solidcraft/src/lib.rs:usage_http sends usage statistics over HTTP
@@ -25,7 +24,9 @@ apps/solidcraft/src/system_quit.rs listens for the system's quit request
 apps/solidcraft/src/watchdog.rs watches for a hung window and passes signals on
 apps/solidcraft/src/x11_pointers.rs:forward waits for X pointer events and passes them on; no kernel work
 crates/engine/src/apps.rs waits for an app the design was sent to
+crates/engine/src/cmd/file.rs:use_step_import_store deletes kept imports of earlier builds; reads their headers only
 crates/engine/src/slicers.rs waits for a slicer process and reads the session bus
+crates/io/src/at_work.rs:report_in writes how many calls a server answers and holds, and takes a request to stop
 crates/kernel/src/lib.rs:catch_worker_panic one thread that only panics, to test the panic hook
 crates/mcp/src/backend/remote.rs subscribes to the app's control stream on a socket
 crates/mcp/src/server.rs reads and writes the MCP streams; tool calls run on the caller's thread (8 MiB main thread), side calls go to the app over its socket
@@ -39,6 +40,7 @@ crates/ui-egui/src/browser_links.rs lists link files and their stamps (`componen
 crates/ui-egui/src/browser_model.rs lists the occurrence paths of bodies from the document
 crates/ui-egui/src/dialogs_insert_drawing.rs reads a DXF or SVG file's size (`sketch.drawing_bounds`)
 crates/ui-egui/src/dialogs_save_mesh.rs waits for a slicer to start
+crates/ui-egui/src/font_preview.rs:spawn_drawing draws font names from font files
 crates/ui-egui/src/fonts.rs loads system fonts
 crates/ui-egui/src/fonts/system_fallback.rs lists the system's fallback fonts
 crates/ui-egui/src/forms_prototype/diagnostics.rs:prepare pairs a Form's check context with its source definition
@@ -48,6 +50,8 @@ crates/ui-egui/src/forms_prototype/transform_job.rs moves a Form's cage
 crates/ui-egui/src/frame_watch.rs watches the window's frame times
 crates/ui-egui/src/gpu.rs decodes a background picture
 crates/ui-egui/src/home.rs:ask_present checks which recent files still exist
+crates/ui-egui/src/home.rs:build_cold waits for the time limit of the start page's pictures and stops them; they are built on `thumbnails`, which has the kernel's stack
+crates/ui-egui/src/home.rs:close empties or deletes a mark file as the app closes
 crates/ui-egui/src/mesh_lod.rs simplifies display meshes already made
 crates/ui-egui/src/new_window.rs waits for a new window's process
 crates/ui-egui/src/open_elsewhere.rs writes and reads design lock files
@@ -67,6 +71,8 @@ crates/ui-egui/src/render_workspace_thumbnails.rs path-traces a shot from a scen
 crates/ui-egui/src/sketch_text.rs lists fonts
 crates/ui-egui/src/starting.rs:spawn_with_wake its one user scans library places' folders
 crates/ui-egui/src/update.rs checks for, downloads and installs app updates
+crates/ui-egui/src/update/at_quit.rs:end asks other SolidCraft processes to end and waits for them
+crates/ui-egui/src/update/at_quit.rs:start_looking lists the running processes and their reports
 crates/ui-egui/src/verify_job.rs reads a design file's provenance signature
 crates/ui-egui/src/view_memory.rs writes the remembered views file
 crates/ui-egui/src/worker.rs:start the caller's stack: `worker::spawn` (here listed per caller) or `spawn_with_main_stack` (8 MiB)

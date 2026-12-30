@@ -10,6 +10,7 @@
 //! leans, or a notch that would cut into the flange's bend) is named in a warning, and the flange
 //! is built as it is drawn. What a panel at the flange's own corner does is not looked at here.
 
+use scx_num::extent3d::Extent3d;
 use solidcraft_feature_sheet_metal::{Bend, Bent, Development, Fold, JointKind, Lap, Rigid3, Surface};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
@@ -17,6 +18,7 @@ use solidcraft_kernel::sheet_section::{SectionPiece, bend_line, clearance, flat_
 use solidcraft_kernel::{BoolOp, planar_regions_boolean};
 use solidcraft_values::{Plane, Region2, Vec2, Vec3};
 
+use crate::scx_values::xp;
 use crate::sheet::{FlatWork, MIN_CORNER_GAP};
 use crate::sheet_surface::{Piece, RegionOrigins, Regions, boolean_past_holes, pieces, planar_union};
 use crate::sheet_surface_features::{area, band, bent_box, edges_on, extent, half};
@@ -78,6 +80,17 @@ fn slab_box(place: &Rigid3, own: &Region2, t: f64) -> Aabb3 {
     face(0.0).union(&face(t))
 }
 
+/// Whether what the two boxes hold may share more than a touch: along no axis do they overlap by
+/// less than [`TOUCH`]. A box inside the other counts, also one that lies against a face of it from
+/// inside. A box that is empty or not finite says nothing, so it counts too.
+fn may_share(a: &Aabb3, b: &Aabb3) -> bool {
+    let corners = |b: &Aabb3| Extent3d::from_corners(xp(b.min), xp(b.max));
+    let (Some(a), Some(b)) = (corners(a), corners(b)) else { return true };
+    // scx's boxes are disjoint where a gap wider than its allowance parts them: a gap of -TOUCH is
+    // an overlap of TOUCH.
+    !a.are_disjoint(&b, -TOUCH)
+}
+
 /// The metal the two regions share, where it is more than a touch.
 fn shared(a: &[Region2], b: &Region2) -> Result<Vec<Region2>> {
     let mut out = planar_regions_boolean(a, std::slice::from_ref(b), BoolOp::Intersect, NEAR)?;
@@ -112,7 +125,7 @@ impl SurfaceSheet {
         let (p, f) = (joint.a.panel, joint.b.panel);
         let flat = |i: usize| matches!(self.sheet.panels.get(i).map(|x| &x.surface), Some(Surface::Plane));
         let (Some(view), Some(reach), true) = (folded.place(f), folded.panel_box(f, t), flat(f)) else { return none };
-        let near = |b: &Aabb3| reach.may_penetrate(b, TOUCH);
+        let near = |b: &Aabb3| may_share(&reach, b);
         let touches = |x: usize, y: usize| self.sheet.joints.iter().any(|q| (q.a.panel == x && q.b.panel == y) || (q.a.panel == y && q.b.panel == x));
         // A panel beside the flange (on its own panel, or closed against it) and that panel's bend
         // are the corner's to settle.
@@ -359,4 +372,57 @@ fn bend_sections(view: &Rigid3, bent: &Bent, region: &Region2, t: f64) -> Result
         out.extend(ring_piece(view, axis, start, mid, to - from).map(|section| (section, whole)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_share;
+    use solidcraft_geom::Aabb3;
+    use solidcraft_values::Vec3;
+
+    fn bx(lo: [f64; 3], hi: [f64; 3]) -> Aabb3 {
+        Aabb3 { min: Vec3::new(lo[0], lo[1], lo[2]), max: Vec3::new(hi[0], hi[1], hi[2]) }
+    }
+
+    /// The unit box, and one that spans `from..to` along `axis` and 0.2 to 0.8 along the others.
+    fn pair(axis: usize, from: f64, to: f64) -> [Aabb3; 2] {
+        let (mut lo, mut hi) = ([0.2; 3], [0.8; 3]);
+        lo[axis] = from;
+        hi[axis] = to;
+        [bx([0.0; 3], [1.0; 3]), bx(lo, hi)]
+    }
+
+    /// Boxes that overlap by no more than a touch (1e-6 mm) along one axis only touch there; one
+    /// that holds the other along every axis is kept however thin it is.
+    #[test]
+    fn boxes_that_overlap_less_than_the_tolerance_along_an_axis_cannot_penetrate() {
+        for (from, reaches) in [(1.5, false), (1.0, false), (1.0 - 1e-7, false), (1.0 - 1e-5, true), (0.5, true)] {
+            for axis in 0..3 {
+                let [unit, other] = pair(axis, from, from + 1.0);
+                assert_eq!(may_share(&unit, &other), reaches, "{from} along {axis}");
+                assert_eq!(may_share(&other, &unit), reaches, "{from} along {axis}, the other way");
+            }
+        }
+        let [unit, thin] = pair(0, 0.5, 0.5 + 1e-8);
+        assert!(may_share(&unit, &thin) && may_share(&thin, &unit));
+    }
+
+    /// A wall inside a flange's box is looked at, also where it lies against one of the box's faces
+    /// from inside: it overlaps by its whole thickness there.
+    #[test]
+    fn a_box_inside_at_a_face_may_share() {
+        for axis in 0..3 {
+            for (from, to) in [(0.9, 1.0), (0.0, 0.1), (1.0 - 1e-5, 1.0), (0.4, 0.6), (0.0, 1.0)] {
+                let [unit, inside] = pair(axis, from, to);
+                assert!(may_share(&unit, &inside) && may_share(&inside, &unit), "{from} to {to} along {axis}");
+            }
+        }
+    }
+
+    /// An empty box rules nothing out.
+    #[test]
+    fn an_empty_box_may_share() {
+        let [unit, _] = pair(0, 0.0, 1.0);
+        assert!(may_share(&unit, &Aabb3::EMPTY) && may_share(&Aabb3::EMPTY, &unit));
+    }
 }
