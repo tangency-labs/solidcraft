@@ -2801,8 +2801,6 @@
     "ui.weld.notice.stops_at_gap": "Húsenica sa preruší v medzere spoja (otvor, sedlo alebo výrez). Počet úsekov: {stretches}, celková dĺžka {length} mm.",
     "ui.weld.notice.stops_past_fillet_angle": "Húsenica končí tam, kde uhol medzi stenami rúr prekročí {degrees}°. Ďalej je potrebný zvar v drážke ({source}).",
     "ui.weld.notice.stops_where_leg_leaves_face": "Húsenica končí tam, kde odvesna presahuje stenu. Steny tu zvierajú uhol {degrees}°.",
-    "ui.weld.passes_layout": "Počet húseníc vo vrstve",
-    "ui.weld.passes_layout.hint": "Od koreňa, napr. 1, 2, 3",
     "ui.weld.passes_layout.invalid": "Počty húseníc vo vrstvách musia byť kladné celé čísla, napr. 1, 2, 3",
     "ui.weld.path.one_sketch": "Voľný zvar vedie pozdĺž kriviek jedného náčrtu. Vyberte ich v tom istom náčrte.",
     "ui.weld.pick.edge": "{body} · hrana {index}",

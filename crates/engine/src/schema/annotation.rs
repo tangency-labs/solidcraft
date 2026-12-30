@@ -530,6 +530,9 @@ pub enum CheckKind {
     /// A frame or datum feature on a plane dimension that measures no feature of size: a
     /// location, a pitch, a length along an arc, or two faces that face the same way.
     NotASize,
+    /// A plane with dimensions that an older version put on a face of a part standing turned: they measure
+    /// the face as if seen from another side.
+    TurnedPart,
     /// A form tolerance on a shape it is not the form of, such as flatness on a hole's wall.
     ShapeMismatch,
     /// A frame that names its own feature as a datum.
@@ -555,6 +558,7 @@ impl CheckKind {
         CheckKind::DuplicateDatum,
         CheckKind::OtherComponent,
         CheckKind::NotASize,
+        CheckKind::TurnedPart,
         CheckKind::ShapeMismatch,
         CheckKind::SelfDatum,
         CheckKind::AngleMismatch,

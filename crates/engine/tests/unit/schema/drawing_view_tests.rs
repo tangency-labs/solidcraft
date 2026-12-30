@@ -125,7 +125,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };
     let mut theirs: Vec<String> = own.as_object().map(|o| o.keys().map(named).collect()).unwrap_or_default();
     // And the view's label, its turn and its axonometry (#13044), which aren't settings a child follows,
-    // a section view's cut line and thin-face hatching, a detail view's region and border (#25423), and the view's own name (#24734).
+    // a section view's cut line, where it is lined up (#33230) and thin-face hatching, a detail view's region and border (#25423), and the view's own name (#24734).
     theirs.extend(
         [
             "align",
@@ -136,6 +136,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
             "hatch_thin_faces",
             "label",
             "line",
+            "line_align",
             "linked",
             "name",
             "place",

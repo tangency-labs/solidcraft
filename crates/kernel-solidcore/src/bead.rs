@@ -123,7 +123,7 @@ pub fn weld(
 ) -> Result<(Body, Vec<CornerRead>)> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    let (bead, reads) =
+    let (bead, reads, _) =
         guard(WHAT, || solidcore_ops::bead::weld_body_within(ops, order, runs, face, spans, within, ends, corner.clone()).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Ok((Body::from_record(record)?, reads))
@@ -157,10 +157,30 @@ pub fn weld_among(
 ) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
-    let (bead, stopped, reads) =
+    let (bead, stopped, reads, _) =
         guard(WHAT, || solidcore_ops::bead::weld_among_along(&pairs, joints, face, spans, ends, stops, along, corner.clone()).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Ok((Body::from_record(record)?, stopped, reads))
+}
+
+/// The piece round an outside corner between two beads laid apart by [`weld_among`], each a joint
+/// with its own size and face (each a joint that ends at the corner): its section grows round the
+/// corner from the first bead's end to the second's, and its flat ends are the beads' own, so it
+/// joins them. `round` is the face that rounds the corner off, a cylinder (its part's place in
+/// `parts`, its record index); none for a sharp corner. The beads are not built or read, every part
+/// is left as it was, and whether the piece's toe stays on its plate is not looked at.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for an index or a size the bead cannot take, beads with no one end each
+/// at the corner and a `round` that is no cylinder; [`KernelError::Failed`] for a corner not built
+/// (not an outside corner of two beads on one plane, a leaning wall at a rounded one, a face of
+/// two halves beside an arc, a concave face too deep); a mesh part.
+pub fn corner_between(parts: &[&Body], beads: [(Placed, BeadFace); 2], round: Option<[usize; 2]>) -> Result<Body> {
+    let forms = forms_of(parts)?;
+    let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
+    let piece = guard(WHAT, || solidcore_ops::bead::corner_between(&pairs, beads, round).map_err(kernel_error))?;
+    let (record, _) = piece.to_record().map_err(kernel_error)?;
+    Body::from_record(record)
 }
 
 /// The angle (radians) between the two faces of the joint `between` among `parts`, at the middle

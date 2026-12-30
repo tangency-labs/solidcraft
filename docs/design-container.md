@@ -71,7 +71,7 @@ added, 768 MiB by default. These limits guard opening a file. A save is written 
 whatever its size. There are at most 65,534 entries, one for each
 different embedded mesh among them; 0.70 and earlier read at most 10,000. A
 [signed](formats/cose-provenance.md) save holds at most 10,000 signed parts.
-Duplicate/ambiguous entry names, path traversal, ZIP64 and multi-disk packages are
+Duplicate/ambiguous entry names, path traversal, damaged lists of entries and multi-disk packages are
 refused. Entries are read in memory; no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
 checked, along with blob hashes. Hashes detect correspondence and corruption, not trust.
 

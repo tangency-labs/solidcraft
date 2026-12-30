@@ -1,6 +1,7 @@
 //! Shared controls for editable lists and parameter validation.
 use super::{Accessory, render};
 use crate::ui_kit as kit;
+use kit::BackingTooltipExt as _;
 
 /// Supply the transparent model picture and footprint to the kit's standard animated object view.
 pub(crate) fn register_model_preview(ctx: &egui::Context, resource: &str, image: Option<kit::PreviewImage>) {
@@ -22,16 +23,18 @@ pub(crate) fn register_choice_image(ctx: &egui::Context, key: &str, image: egui:
 pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_rect: &mut Option<egui::Rect>) -> bool {
     match control {
         Accessory::TextAction { label, value, hint, action, target, clicked } => {
+            // The box takes the whole row: a form is only as wide as its labels need, and the
+            // button beside it left a path a few letters wide (#43673).
             let response = kit::row(ui, label, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = kit::button(ui, action, kit::Button::Normal);
-                    super::visible_target(ui, target, button.rect);
-                    *clicked = button.clicked();
-                    kit::text_field_reserving(ui, value, hint, 0.0).1
-                })
-                .inner
+                let response = kit::text_field_reserving(ui, value, hint, 0.0).1;
+                if value.is_empty() { response } else { response.backing_on_hover_text(value.as_str()) }
             });
             *control_rect = Some(response.rect);
+            kit::row(ui, "", |ui| {
+                let button = kit::button(ui, action, kit::Button::Normal);
+                super::visible_target(ui, target, button.rect);
+                *clicked = button.clicked();
+            });
         }
         Accessory::IconChoice { label, options, selected } => {
             *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_icons(ui, id, selected, &options)).rect);
@@ -106,11 +109,12 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return kit::row(ui, label, |ui| if expression { kit::focused_field(ui, text) } else { kit::focused_text_field(ui, text, "") });
         }
         Accessory::GeometryPick(pick, outcome) => super::geometry_pick::show(ui, id, pick, outcome),
-        Accessory::Readouts { namespace, wrapped, rows, chosen, hovered } => {
+        Accessory::Readouts { namespace, wrapped, room, rows, chosen, hovered, acted } => {
+            let mut events = super::readouts::Events { chosen, hovered, acted };
             if wrapped {
-                super::readouts::wrapped(ui, namespace, &rows, hovered);
+                super::readouts::wrapped(ui, namespace, &rows, &mut events);
             } else {
-                super::readouts::lined_up(ui, namespace, &rows, chosen, hovered);
+                super::readouts::lined_up(ui, namespace, room, &rows, &mut events);
             }
         }
         Accessory::Modes { label, selected, options } => {
@@ -120,23 +124,6 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             let config = kit::Segments { targets: &targets, help: &help, proportional: true, ..Default::default() };
             let shown = kit::named_control(ui, label, |ui| ui.scope(|ui| kit::segmented(ui, selected, &labels, config)).response);
             *control_rect = Some(shown.rect);
-        }
-        Accessory::Results { least_rows, children } => {
-            // The form's own viewport ends where its footer starts; the room below these fields' top is
-            // theirs, less the margin the form keeps there. In whole points: a fraction over and the
-            // form would scroll too.
-            let t = solidcraft_theme::Tokens::get();
-            let end = (ui.clip_rect().bottom() - t.space_12).floor();
-            let room = (end - ui.cursor().top()).max(kit::row_height() * least_rows as f32);
-            let shown = egui::ScrollArea::vertical()
-                .id_salt(id)
-                .max_height(room)
-                .auto_shrink([false, true])
-                .show(ui, |ui| super::render_fields(ui, children, None));
-            kit::fade_cut_ends(ui, &shown, t.dialog_body, true);
-            crate::scenario::publish_rect(&format!("dialog:scroll:{id}"), shown.inner_rect);
-            *control_rect = Some(shown.inner_rect);
-            return shown.inner;
         }
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);
@@ -198,7 +185,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 }
             });
         }
-        Accessory::List { items, selected, chosen, visible_rows } => super::catalog::list(ui, id, &items, selected, chosen, visible_rows),
+        Accessory::List { items, selected, chosen, activated, visible_rows } => {
+            super::catalog::list(ui, id, &items, selected, (chosen, activated), visible_rows)
+        }
         Accessory::SavedChoice { label, display, count, with_caption, active, selected, save } => {
             *control_rect = Some(kit::row(ui, label, |ui| {
                 let mut menu = |ui: &mut egui::Ui| {

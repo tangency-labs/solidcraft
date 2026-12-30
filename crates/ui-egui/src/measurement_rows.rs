@@ -20,11 +20,20 @@ pub(crate) struct Row {
     pub(crate) value: Quantity,
     /// The distance the view draws when this row is chosen, for the rows there is a choice of.
     pub(crate) shows: Option<Shown>,
+    /// The `value` of `measurement.add` that keeps this row with the design; none for what no kept
+    /// measurement measures, such as an offset, a perimeter or a position.
+    pub(crate) keeps: Option<&'static str>,
 }
 
 impl Row {
     fn new(key: &'static str, name: &str, value: Quantity) -> Row {
-        Row { key, name: name.to_owned(), value, shows: None }
+        let keeps = match key {
+            "distance" | "distance_mm" => Some("distance"),
+            "max" => Some("max_distance"),
+            "center_distance" | "angle" | "diameter" | "radius" | "length" | "area" => Some(key),
+            _ => None,
+        };
+        Row { key, name: name.to_owned(), value, shows: None, keeps }
     }
 
     /// Is it how far apart a pair's ends are along an axis?
@@ -193,14 +202,16 @@ pub(crate) fn item(it: &Value) -> Vec<Row> {
     let place = |v: &Value| vec3_of(v).map(|v| [v.x, v.y, v.z]);
     let position = |v: &Value| place(v).map(|at| Row::new("position", tr!("Position"), Quantity::Position(at)));
     let round = it.get("diameter").is_some();
+    // A round edge's length is its circumference or its arc length; a round face has no length.
+    let around = |key, name: &str, value| Row { keeps: it.get("length_mm").map(|_| "length"), ..Row::new(key, name, value) };
     let mut rows = Vec::new();
     if round {
         rows.push(Row::new("diameter", tr!("Diameter"), mm(&it["diameter"])));
         rows.push(Row::new("radius", tr!("Radius"), mm(&it["radius"])));
         if it.get("circumference").is_some() {
-            rows.push(Row::new("circumference", tr!("Circumference"), mm(&it["circumference"])));
+            rows.push(around("circumference", tr!("Circumference"), mm(&it["circumference"])));
         } else if let Some(angle) = it["angle_deg"].as_f64() {
-            rows.push(Row::new("arc_length", tr!("Arc length"), mm(&it["arc_length"])));
+            rows.push(around("arc_length", tr!("Arc length"), mm(&it["arc_length"])));
             rows.push(Row::new("angle", solidcraft_ui_text::tr_label("Angle"), Quantity::Degrees(angle)));
         }
     }

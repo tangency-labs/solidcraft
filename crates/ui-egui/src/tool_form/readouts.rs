@@ -1,35 +1,72 @@
-//! Named values that can be copied: rows whose names, values and Copy buttons line up, or names that
-//! wrap to the width.
+//! Named values that can be copied: rows whose names, values and buttons line up, or names that wrap to
+//! the width. A row can have a button of its own before Copy.
 use crate::ui_kit::{self, BackingTooltipExt as _};
 use egui::{Align, Layout, Rect, pos2, vec2};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_intent::form::Readout;
+use solidcraft_ui_intent::form::{Readout, ReadoutAction};
 
-/// The Copy button of `entry` in `rect`.
-fn copy_button(ui: &mut egui::Ui, namespace: &str, entry: &Readout, rect: Rect) {
-    let key = entry.key.as_str();
-    // In the place given, taking none of its own from the rows.
-    let mut place = ui.new_child(egui::UiBuilder::new().id_salt((key, "copy")).max_rect(rect));
-    let button = ui_kit::icon_button_at(&mut place, rect, "copy", solidcraft_ui_text::tr_label("Copy"));
-    crate::scenario::publish_target(&format!("{namespace}:copy:{key}"), button.rect);
-    if button.clicked() {
-        ui.ctx().copy_text(entry.copy_text.clone());
-    }
+/// What the pointer did to the rows, by their index.
+pub(super) struct Events<'a> {
+    pub chosen: &'a mut Option<usize>,
+    pub hovered: &'a mut Option<usize>,
+    pub acted: &'a mut Option<usize>,
 }
 
-/// Rows of a name, wrapping to the width, with its Copy button at its end and any value under it.
-pub(super) fn wrapped(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], hovered: &mut Option<usize>) {
+/// How wide a row's own button is.
+fn action_width(ui: &egui::Ui, action: &ReadoutAction) -> f32 {
+    if action.icon.is_some() { Tokens::get().form_close_size } else { ui_kit::ContentWidth::button(ui, &action.label) }
+}
+
+/// The buttons at the right end of `line`: the row's own, then Copy. Whether its own was pressed.
+fn buttons(ui: &mut egui::Ui, namespace: &str, entry: &Readout, line: Rect) -> bool {
+    let key = entry.key.as_str();
+    let size = vec2(Tokens::get().form_close_size, Tokens::get().form_close_size);
+    let copy = Rect::from_center_size(pos2(line.right() - size.x / 2.0, line.center().y), size);
+    // Each in the place given, taking none of its own from the rows.
+    if entry.copy {
+        let mut place = ui.new_child(egui::UiBuilder::new().id_salt((key, "copy")).max_rect(copy));
+        let button = ui_kit::icon_button_at(&mut place, copy, "copy", solidcraft_ui_text::tr_label("Copy"));
+        crate::scenario::publish_target(&format!("{namespace}:copy:{key}"), button.rect);
+        if button.clicked() {
+            ui.ctx().copy_text(entry.copy_text.clone());
+        }
+    }
+    let Some(action) = &entry.action else { return false };
+    let right = copy.left() - Tokens::get().space_4;
+    let rect = Rect::from_min_max(pos2(right - action_width(ui, action), line.top()), pos2(right, line.bottom()));
+    let layout = Layout::right_to_left(Align::Center);
+    let mut place = ui.new_child(egui::UiBuilder::new().id_salt((key, action.key)).max_rect(rect).layout(layout));
+    let show = |ui: &mut egui::Ui| match action.icon {
+        Some(icon) => ui_kit::icon_button_at(ui, Rect::from_center_size(rect.center(), size), icon, &action.help),
+        None => ui_kit::button(ui, action.label.as_str(), ui_kit::Button::Small).backing_on_hover_text(&action.help),
+    };
+    let response = place.add_enabled_ui(action.enabled, show).inner.backing_on_disabled_hover_text(&action.help);
+    crate::scenario::publish_target(&format!("{namespace}:{}:{key}", action.key), response.rect);
+    // One press, one action: once a row is deleted, the next one is under the pointer.
+    response.clicked() && !response.double_clicked()
+}
+
+/// How much of a row's right end [`buttons`] takes, with `action` for its own.
+fn buttons_width(action: f32) -> f32 {
+    let t = Tokens::get();
+    t.form_close_size + if action > 0.0 { t.space_4 + action } else { 0.0 }
+}
+
+/// Rows of a name, wrapping to the width, with its buttons at its end and any value under it.
+pub(super) fn wrapped(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], events: &mut Events<'_>) {
     for (i, entry) in rows.iter().enumerate() {
-        let Readout { key, name, value, copy, flagged, .. } = entry;
+        let Readout { key, name, value, copy, flagged, action, .. } = entry;
         let top = ui.cursor().top();
         let text = |ui: &mut egui::Ui| ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), *flagged)).rect;
-        let named = if *copy {
+        let named = if *copy || action.is_some() {
             ui.horizontal_top(|ui| {
-                let size = Tokens::get().form_close_size;
-                let width = (ui.available_width() - size - ui.spacing().item_spacing.x).max(0.0);
+                let ends = buttons_width(action.as_ref().map_or(0.0, |action| action_width(ui, action)));
+                let width = (ui.available_width() - ends - ui.spacing().item_spacing.x).max(0.0);
                 let named = ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), text).inner;
-                let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
-                copy_button(ui, namespace, entry, rect);
+                let (rect, _) = ui.allocate_exact_size(vec2(ends, Tokens::get().form_close_size), egui::Sense::hover());
+                if buttons(ui, namespace, entry, rect) {
+                    *events.acted = Some(i);
+                }
                 named
             })
             .inner
@@ -38,41 +75,64 @@ pub(super) fn wrapped(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], hove
         };
         let shown = if value.is_empty() { named } else { ui_kit::text(ui, value, ui_kit::Text::Report(&format!("{key}_value"), *flagged)).rect };
         crate::scenario::publish_rect(&format!("dialog:report:{key}"), shown);
+        note(ui, entry);
         let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
         crate::scenario::publish_target(&format!("dialog:row:{name}"), row);
         if ui.rect_contains_pointer(row) {
-            *hovered = Some(i);
+            *events.hovered = Some(i);
         }
     }
 }
 
-/// Rows of a name, its value and its Copy button, each in line with the other rows' and with those of
-/// the readouts above and below: names from the left after the room for a mark, values up to the
-/// buttons at the right edge. A row to choose has its mark filled when it is the one shown. Over a row
-/// that can be copied, a tooltip has the text that Copy gives. A value that does not fit beside its name goes under it, and the second unit's always does.
-pub(super) fn lined_up(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], chosen: &mut Option<usize>, hovered: &mut Option<usize>) {
+/// The line under a row that says why it is as it is.
+fn note(ui: &mut egui::Ui, entry: &Readout) {
+    let Some(text) = &entry.note else { return };
+    let key = format!("{}_note", entry.key);
+    let kind = if entry.flagged { ui_kit::Text::Report(&key, true) } else { ui_kit::Text::Note(&key) };
+    ui_kit::Table::row_note(ui, |ui| ui_kit::text(ui, text, kind));
+}
+
+/// Rows of a name, its value and its buttons, each in line with the other rows' and with those of the
+/// readouts above and below that keep the same `room` for a button of a row's own: names from the left
+/// after the room for a mark, values up to the buttons at the right edge. A row to choose has its mark
+/// filled when it is the one shown. Over a row that can be copied, a tooltip has the text that Copy
+/// gives. A value that does not fit beside its name goes under it, and the second unit's always does.
+pub(super) fn lined_up(ui: &mut egui::Ui, namespace: &str, room: &str, rows: &[Readout], events: &mut Events<'_>) {
+    let room = if room.is_empty() { 0.0 } else { ui_kit::ContentWidth::button(ui, room) };
+    let action = rows.iter().filter_map(|entry| entry.action.as_ref()).map(|action| action_width(ui, action)).fold(room, f32::max);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, entry) in rows.iter().enumerate() {
-            let (row, clicked) = lined_up_row(ui, namespace, entry);
-            if ui.rect_contains_pointer(row) {
-                *hovered = Some(i);
+            let RowEvents { rect, chosen, acted } = lined_up_row(ui, namespace, entry, buttons_width(action));
+            note(ui, entry);
+            if ui.rect_contains_pointer(rect) {
+                *events.hovered = Some(i);
             }
-            if clicked {
-                *chosen = Some(i);
+            if chosen {
+                *events.chosen = Some(i);
+            }
+            if acted {
+                *events.acted = Some(i);
             }
         }
     });
 }
 
-/// One row of [`lined_up`]: where it is, and whether it was chosen.
-fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout) -> (Rect, bool) {
+/// Where a row of [`lined_up`] is, whether it was chosen, and whether its own button was pressed.
+struct RowEvents {
+    rect: Rect,
+    chosen: bool,
+    acted: bool,
+}
+
+/// One row of [`lined_up`], whose buttons take `ends` of its right end.
+fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout, ends: f32) -> RowEvents {
     let t = Tokens::get();
     let Readout { key, name, value, secondary, selected, copy, .. } = entry;
-    let (line, button, small) = (ui_kit::row_height(), t.form_close_size, egui::FontId::proportional(t.font_small));
+    let (line, small) = (ui_kit::row_height(), egui::FontId::proportional(t.font_small));
     let width = ui.available_width();
-    // What a line has for its words: the mark before them and the button after them left out.
-    let words = (width - t.space_16 - button - t.space_4).max(0.0);
+    // What a line has for its words: the mark before them and the buttons after them left out.
+    let words = (width - t.space_16 - ends - t.space_4).max(0.0);
     let value_width = if value.is_empty() { 0.0 } else { ui_kit::ContentWidth::label(ui, value) };
     let beside = ui_kit::ContentWidth::label(ui, name) + t.space_8 + value_width <= words;
     let second_height = if secondary.is_some() { ui.fonts_mut(|fonts| fonts.row_height(&small)) + t.space_4 } else { 0.0 };
@@ -119,13 +179,12 @@ fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout) -> (Rect, b
         crate::scenario::publish_rect(&format!("dialog:report:{key}:secondary"), rect);
     }
     if *copy {
-        // Up to the button, whose own tooltip says what it does, and beside the list, whose other rows
+        // Up to the buttons, whose own tooltips say what they do, and beside the list, whose other rows
         // stay readable.
         let words = Rect::from_min_max(row.min, pos2(right, row.bottom()));
         ui.interact(words, response.id.with("whole"), egui::Sense::hover()).backing_on_hover_text_beside(row, &entry.copy_text);
-        let middle = pos2(row.right() - button / 2.0, row.top() + line / 2.0);
-        copy_button(ui, namespace, entry, Rect::from_center_size(middle, vec2(button, button)));
     }
+    let acted = buttons(ui, namespace, entry, Rect::from_min_size(row.min, vec2(width, line)));
     crate::scenario::publish_target(&format!("dialog:row:{name}"), row);
-    (row, selected.is_some() && response.clicked())
+    RowEvents { rect: row, chosen: selected.is_some() && response.clicked(), acted }
 }

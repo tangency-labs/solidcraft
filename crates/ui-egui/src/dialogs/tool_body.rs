@@ -44,6 +44,12 @@ pub trait ToolBody {
         self.show(fields)
     }
 
+    /// Present a long answer under fields that stay in place: a host whose form scrolls gives `body` the
+    /// room the form has left, `least_rows` rows at least, and scrolls it there.
+    fn scrolled(&mut self, _id: &str, _least_rows: usize, body: impl FnOnce(&mut Self)) {
+        body(self);
+    }
+
     /// Present a disclosure before generating its potentially expensive contents.
     fn expanded(&mut self, id: &str, label: &str, default_open: bool) -> bool {
         let mut expanded = true;

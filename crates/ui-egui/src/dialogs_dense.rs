@@ -1,6 +1,7 @@
 //! Dense ports of the common feature forms. Commands and parameter construction stay in dialogs.
 use super::tool_body::{PickLayout, ToolBody, picks_range, render};
 use super::*;
+use crate::kept_measurements::Keep;
 use crate::measured::Quantity;
 use crate::measurement_rows::About;
 use crate::tool_form::Field;
@@ -1018,7 +1019,9 @@ fn sketch_curves_fields<'a>(app: &SolveApp, on: &'a mut bool) -> [Field<'a>; 2] 
 /// Build the common tool body in the order its values and picks depend on each other.
 pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let mut enter = false;
-    if matches!(d.kind, Kind::Sketch | Kind::SketchModify(_) | Kind::Text(_) | Kind::TextMove(_) | Kind::EditParam { .. }) {
+    if matches!(d.kind, Kind::Sketch | Kind::SketchModify(_) | Kind::Text(_) | Kind::TextMove(_) | Kind::EditParam { .. })
+        && !d.attachment_pick(d.active)
+    {
         let prompt = if let Some(input) = d.active_input() {
             tr(hint(input)).to_owned()
         } else {
@@ -1084,6 +1087,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if matches!(d.kind, Kind::Measure { .. }) {
         quick_measure_row(app, host);
     }
+    super::section_box::mode_row(app, d, host);
     split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
@@ -1098,9 +1102,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // Object (above), Selection, then the Move Type and its own picks.
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         crate::dialogs_move::type_row(app, d, host);
+        crate::dialogs_move::coordinates::options(app, d, host);
         crate::dialogs_move::direction_row(app, d, host);
         let n = d.inputs.len();
-        picks_range(host, d, &app.session, 1..n, PickLayout::Inline);
+        let start = if crate::dialogs_move::coordinates::pivot_input(d) { 1 } else { 2 };
+        picks_range(host, d, &app.session, start..n, PickLayout::Inline);
     } else if matches!(d.kind, Kind::TransformFace { .. }) {
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         let mode = if transform_face::pivot_input(d).is_some() {
@@ -1156,7 +1162,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let range = 0..d.inputs.len();
         picks_range(host, d, &app.session, range, PickLayout::Group);
     } else {
-        let range = 0..d.visible_input_count();
+        let range = 0..d.visible_input_count().min(d.support_count());
         if !range.is_empty() {
             picks_range(host, d, &app.session, range, PickLayout::Group);
         }
@@ -1403,6 +1409,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::warning("targets_hidden_joined", &note)]);
             }
             enter |= crate::dialogs_new_component::name_row(d, host);
+            follow_sketch_row(app, d, host);
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
@@ -1413,6 +1420,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 taper,
                 taper_present,
                 taper2,
+                profile_offset,
                 all2,
                 start,
                 offset_start,
@@ -1477,7 +1485,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
-            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
+            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty() || !profile_offset.trim().is_empty();
             let taper_tip = extrude_tip("Taper Angle", tr!("ui.extrude_taper_tip"));
             let mut fields =
                 vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
@@ -1497,6 +1505,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
                 }
             }
+            if !*thin {
+                fields.push(Field::expr("profile_offset", "ui.profile_offset", profile_offset, "0").with_help(tr!("ui.profile_offset_tip")));
+            }
             enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
             if *taper != first {
                 *taper_present = !taper.trim().is_empty();
@@ -1504,14 +1515,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if start_mode != old_start {
                 *offset_start = start_mode == 1;
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);
-                // Offset and From Object both show the Offset row: a switch between them keeps
-                // the offset typed there. Profile Plane hides it and gets it back on return.
-                if (old_start == 0) != (start_mode == 0) {
-                    std::mem::swap(start, &mut d.mode_drafts.start_offset);
-                }
-                if start_mode == 1 && start.is_empty() {
-                    *start = length_default(&app.session, "5");
-                }
+                d.mode_drafts.start_changed(start, old_start, start_mode, length_default(&app.session, "5"));
             }
         }
         Kind::Fillet { radius, chamfer, chain, ctype, distance2, angle, flip, setback } => {
@@ -1811,6 +1815,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }
+    enter |= super::attachment::rows(app, d, host);
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
     enter |= body_name_row(d, host);
@@ -1832,6 +1837,20 @@ fn trailing_cut_options(kind: &Kind) -> Option<usize> {
         | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => Some(*operation),
         Kind::Primitive { cmd, operation, .. } if crate::dialogs::KEEP_REMOVED_PRIMITIVES.contains(cmd) && *cmd != "solid.coil" => Some(*operation),
         _ => None,
+    }
+}
+
+/// Extrude's and Revolve's Follow Sketch, while the picks are profiles of one sketch (#8200).
+fn follow_sketch_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    use crate::follow_sketch as follow;
+    if !follow::offered(d) {
+        return;
+    }
+    let was = follow::on(&app.session, d);
+    let mut now = was;
+    render(host, [Field::toggle(follow::KEY, "ui.follow_sketch", &mut now).with_help(tr!("ui.follow_sketch_tip"))]);
+    if now != was {
+        follow::set(&app.session, d, now);
     }
 }
 
@@ -1990,7 +2009,7 @@ pub(crate) fn primitive_label(key: &str) -> &str {
     match key {
         "length" => "ui.length",
         "width" => "ui.width",
-        "height" => "ui.height",
+        "height" | "coil_height" => "ui.height",
         "top_x_min" => "ui.wedge_top_x_min",
         "top_x_max" => "ui.wedge_top_x_max",
         "top_z_min" => "ui.wedge_top_z_min",
@@ -2439,6 +2458,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
             enter |= crate::dialogs_new_component::name_row(d, host);
+            follow_sketch_row(app, d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -2728,8 +2748,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }
         }
-        k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k, &d.inputs, &move_constraint, offers_handles.then_some(&mut handles));
+        Kind::Move { .. } => {
+            enter |= crate::dialogs_move::rows(host, d, &move_constraint, offers_handles.then_some(&mut handles));
             if handles {
                 crate::dialogs_move::ask_handles(d);
             }
@@ -2922,9 +2942,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             render(host, [Field::toggle("inverted", "ui.finger_joint_inverted", inverted)]);
         }
         Kind::Surface(k) => {
+            let offset = crate::dialogs::length_default(&app.session, "5");
             enter |= match k {
                 crate::dialogs_surface::Surf::Untrim { .. } => crate::dialogs_surface::untrim_rows(app, host, k, &d.inputs),
-                _ => crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts),
+                _ => crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts, offset),
             };
             if matches!(k, crate::dialogs_surface::Surf::Stitch { .. }) {
                 crate::dialogs_surface::stitch_warning(app, host);
@@ -2968,38 +2989,30 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, part_axes, spacing, enclosed, labels, at, .. } => {
-            let drawn = labels.hovered_axis;
-            let names = measured_names(app, d.inputs.first().map_or(&[], |input| &input.items));
-            let mode = (*spacing, *enclosed);
-            let options = MeasureOptions { dual: dual_units, part_axes, spacing, enclosed };
-            measure_rows(app, host, result.as_ref(), &names, show, options, &mut labels.hovered_axis);
-            // The same open chain gives a length or a refusal, depending on the request.
-            if mode != (*spacing, *enclosed) {
-                *at = None;
-                host.request_repaint();
-            }
-            // The view was painted before these rows: paint it again for the new hover.
-            if labels.hovered_axis != drawn {
-                host.request_repaint();
-            }
-        }
+        Kind::Measure { .. } => measure_panel(app, d, host),
         Kind::Section { .. } => {
-            enter |= section::rows(app, d, host);
+            let boxed = super::section_box::on(&d.kind);
+            enter |= if boxed { super::section_box::rows(app, d, host) } else { section::rows(app, d, host) };
             let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
             let mut keep = if *slice { 2 } else { usize::from(*flip) };
             let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
-            let mut fields = vec![Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP)];
-            if *slice {
+            let mut fields = Vec::new();
+            if !boxed {
+                fields.push(Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP));
+            }
+            if *slice && !boxed {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
-            fields.push(Field::section(
-                "feature_options",
-                "Options",
-                true,
-                vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)],
-            ));
+            let mut options = vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)];
+            // A box has no side to turn to the view.
+            if !boxed {
+                options.push(
+                    Field::toggle("section_faces_view", "section.face_view", &mut app.preferences.section_faces_view)
+                        .with_help(tr!("section.face_view_tip")),
+                );
+            }
+            fields.push(Field::section("feature_options", "Options", true, options));
             enter |= render(host, fields);
             (*flip, *slice) = (keep == 1, keep == 2);
             if planes {
@@ -3007,13 +3020,17 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             } else {
                 d.extra.insert("planes_hidden".into(), json!(true));
             }
-            if edit.is_some() {
+            if boxed {
+                // The box is the whole section: what is in its way is said with its sides.
+            } else if edit.is_some() {
                 render(host, [crate::tool_form::Field::hint("section_edit", tr!("section.edit_hint"))]);
             } else if *add && !app.session.section.is_empty() {
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
             saved_section_rows(app, d, host);
-            enter |= section::pivot_rows(app, d, host);
+            if super::section_box::by_plane(&d.kind) {
+                enter |= section::pivot_rows(app, d, host);
+            }
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=
@@ -3174,6 +3191,25 @@ struct MeasuredGroup {
     id: String,
     heading: String,
     rows: Vec<Readout>,
+    /// What each row's Keep button keeps.
+    keeps: Vec<Option<Kept>>,
+}
+
+impl MeasuredGroup {
+    fn new(id: String, heading: String, rows: impl IntoIterator<Item = (Readout, Option<Kept>)>) -> Self {
+        let (rows, keeps) = rows.into_iter().unzip();
+        MeasuredGroup { id, heading, rows, keeps }
+    }
+}
+
+/// The `value` of `measurement.add` that a row keeps, and the item it is of: none for one of all the
+/// picks.
+type Kept = (&'static str, Option<usize>);
+
+/// `readout` with the Keep button of `value` of `item`, for a value that a design can keep.
+fn with_keep(keep: &Keep<'_>, readout: Readout, value: Option<&'static str>, item: Option<usize>) -> (Readout, Option<Kept>) {
+    let action = value.and_then(|_| keep.action(item));
+    (Readout { action, ..readout }, value.map(|value| (value, item)))
 }
 
 /// A row of the Measure panel: a value, its second unit when `dual`, and its Copy button.
@@ -3189,9 +3225,8 @@ fn measured_row(app: &SolveApp, key: String, name: &str, quantity: Quantity, dua
         },
         value: value.shown,
         secondary: second.map(|second| second.shown),
-        selected: None,
         copy: quantity != Quantity::Nothing,
-        flagged: false,
+        ..Default::default()
     }
 }
 
@@ -3206,26 +3241,37 @@ fn measured_rows(app: &SolveApp, key: &str, name: &str, quantity: Quantity, dual
         .collect()
 }
 
-/// Row `k` of measured item `i`, under the item's own heading.
-fn item_row(app: &SolveApp, i: usize, k: usize, row: crate::measurement_rows::Row, dual: bool) -> Vec<Readout> {
-    // A place is on three rows, which need no more than their axes.
-    let name = if matches!(row.value, Quantity::Position(_)) { "" } else { &row.name };
-    measured_rows(app, &format!("measure_item_{i}_{k}"), name, row.value, dual)
+/// The rows of measured item `i`, under the item's own heading.
+fn item_rows(app: &SolveApp, keep: &Keep<'_>, i: usize, rows: Vec<crate::measurement_rows::Row>, dual: bool) -> Vec<(Readout, Option<Kept>)> {
+    let none = rows.iter().all(|row| row.keeps.is_none());
+    let mut lines = Vec::new();
+    for (k, row) in rows.into_iter().enumerate() {
+        // A place is on three rows, which need no more than their axes.
+        let name = if matches!(row.value, Quantity::Position(_)) { "" } else { &row.name };
+        let rows = measured_rows(app, &format!("measure_item_{i}_{k}"), name, row.value, dual);
+        lines.extend(rows.into_iter().map(|readout| with_keep(keep, readout, row.keeps, Some(i))));
+    }
+    // A point, a plane or an axis has no value to keep: the button on its first row says so.
+    if let Some((first, _)) = lines.first_mut().filter(|_| none) {
+        first.action = keep.action(Some(i)).filter(|button| !button.enabled);
+    }
+    lines
 }
 
 /// Several items in one group, a row each: `lengths` of a loop's edges, else what each measures
 /// first, a hole's diameter.
-fn items_group(app: &SolveApp, items: &[Value], names: &[String], lengths: bool, dual: bool) -> MeasuredGroup {
+fn items_group(app: &SolveApp, keep: &Keep<'_>, items: &[Value], names: &[String], lengths: bool, dual: bool) -> MeasuredGroup {
     let rows = items.iter().enumerate().filter_map(|(i, item)| {
         let first = crate::measurement_rows::item(item).into_iter().next()?;
         let length = item["length_mm"].as_f64().filter(|_| lengths).map(|v| Quantity::Mm(v, 1));
+        let keeps = if length.is_some() { Some("length") } else { first.keeps };
         let mut row = measured_row(app, format!("measure_item_{i}_0"), &item_name(names, items.len(), i), length.unwrap_or(first.value), dual);
         if length.is_none() && first.key == "diameter" {
             row.value = format!("{} {}", solidcraft_engine::doc::tolerance::DIAMETER_SIGN, row.value);
         }
-        Some(row)
+        Some(with_keep(keep, row, keeps, Some(i)))
     });
-    MeasuredGroup { id: "measured_items".into(), heading: tr!("Items").to_owned(), rows: rows.collect() }
+    MeasuredGroup::new("measured_items".into(), tr!("Items").to_owned(), rows)
 }
 
 /// What a picked item is called in the panel, after the number the view marks it with when several
@@ -3296,29 +3342,53 @@ fn quick_measure_row(app: &mut SolveApp, host: &mut impl ToolBody) {
 }
 
 /// What the Measure panel's options are set to.
-struct MeasureOptions<'a> {
-    dual: &'a mut bool,
-    part_axes: &'a mut bool,
-    spacing: &'a mut bool,
-    enclosed: &'a mut bool,
+#[derive(Clone, Copy, Default)]
+struct MeasureOptions {
+    dual: bool,
+    part_axes: bool,
+    spacing: bool,
+    enclosed: bool,
 }
 
-/// The measurement in the dialog, one list under the options that stay in place: everything quick
-/// measurement picks from too ([`crate::measurement_rows::groups`]), the items of a longer selection ([`items_group`]) and a face's
-/// second moments of area ([`area_moment_rows`]). `names` are the picked items' ([`measured_names`]).
-fn measure_rows(
-    app: &SolveApp,
-    host: &mut impl ToolBody,
-    r: Option<&Value>,
-    names: &[String],
-    show: &mut Option<Shown>,
-    options: MeasureOptions<'_>,
-    hovered_axis: &mut Option<usize>,
-) {
-    let MeasureOptions { dual, part_axes, spacing, enclosed } = options;
-    *hovered_axis = None;
+impl MeasureOptions {
+    /// Which of the panel's modes is on: one or two items, hole spacing or loop area.
+    fn mode(self) -> usize {
+        if self.spacing { 1 } else { usize::from(self.enclosed) * 2 }
+    }
+}
+
+/// The Measure panel under its picks: the options stay in place, over one list that scrolls, of what is
+/// measured and of what the design keeps.
+fn measure_panel(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let Kind::Measure { result, show, dual_units, part_axes, spacing, enclosed, at, .. } = &mut d.kind else { return };
+    let mut options = MeasureOptions { dual: *dual_units, part_axes: *part_axes, spacing: *spacing, enclosed: *enclosed };
+    let mode = options.mode();
+    measure_options(host, result.as_ref(), *show, &mut options);
+    (*dual_units, *part_axes, *spacing, *enclosed) = (options.dual, options.part_axes, options.spacing, options.enclosed);
+    // The same open chain gives a length or a refusal, depending on the request.
+    if mode != options.mode() {
+        *at = None;
+        host.request_repaint();
+    }
+    host.scrolled("measured", 3, |host| {
+        let Kind::Measure { result, of, show, labels, .. } = &mut d.kind else { return };
+        let (names, drawn) = (measured_names(app, of), labels.hovered_axis);
+        let kept = measure_results(app, host, result.as_ref(), (of, &names), show, options, &mut labels.hovered_axis);
+        // The view was painted before these rows: paint it again for the new hover.
+        if labels.hovered_axis != drawn {
+            host.request_repaint();
+        }
+        if let Some(params) = kept {
+            crate::kept_measurements::keep(app, d, params);
+        }
+        crate::kept_measurements::rows(app, d, host);
+    });
+}
+
+/// The options of the Measure panel, for the measurement `r` with its distance `show` shown.
+fn measure_options(host: &mut impl ToolBody, r: Option<&Value>, show: Option<Shown>, options: &mut MeasureOptions) {
     let mode = |label, target, help| crate::tool_form::ModeOption { label, target, help };
-    let mut selected = if *spacing { 1 } else { usize::from(*enclosed) * 2 };
+    let mut selected = options.mode();
     render(
         host,
         [
@@ -3334,39 +3404,67 @@ fn measure_rows(
                     ],
                 },
             ),
-            Field::toggle("dual_units", tr!("measure.dual_units"), dual).with_help(tr!("measure.dual_units_help")).target("measure:dual_units"),
+            Field::toggle("dual_units", tr!("measure.dual_units"), &mut options.dual)
+                .with_help(tr!("measure.dual_units_help"))
+                .target("measure:dual_units"),
         ],
     );
-    if r.is_some_and(|r| crate::measurement_rows::part_offsets(r, *show).is_some()) {
-        render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), part_axes).target("measure:part_axes")]);
+    if r.is_some_and(|r| crate::measurement_rows::part_offsets(r, show).is_some()) {
+        render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), &mut options.part_axes).target("measure:part_axes")]);
     }
-    (*spacing, *enclosed) = (selected == 1, selected == 2);
-    let hint = match selected {
+    (options.spacing, options.enclosed) = (selected == 1, selected == 2);
+}
+
+/// What the pointer did to the rows of a group, by their index.
+#[derive(Clone, Default)]
+struct Pointed {
+    chosen: Option<usize>,
+    hovered: Option<usize>,
+    acted: Option<usize>,
+}
+
+/// Everything measured, in one list: what quick measurement picks from too
+/// ([`crate::measurement_rows::groups`]), the items of a longer selection ([`items_group`]) and a face's
+/// second moments of area ([`area_moment_rows`]). `picks` are what `r` measured, with their names
+/// ([`measured_names`]). `measurement.add`'s parameters for a Keep button pressed.
+fn measure_results(
+    app: &SolveApp,
+    host: &mut impl ToolBody,
+    r: Option<&Value>,
+    (picks, names): (&[Sel], &[String]),
+    show: &mut Option<Shown>,
+    options: MeasureOptions,
+    hovered_axis: &mut Option<usize>,
+) -> Option<Value> {
+    let MeasureOptions { dual, part_axes, enclosed, .. } = options;
+    *hovered_axis = None;
+    let hint = match options.mode() {
         1 => tr!("measure.spacing_hint"),
         2 => tr!("measure.enclosed_hint"),
         _ => tr!("pick one or two vertices, edges or faces"),
     };
     let Some(r) = r else {
         render(host, [crate::tool_form::Field::hint("measure", hint)]);
-        return;
+        return None;
     };
     let items = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let keep = Keep::new(app, picks, items.len());
     let error = r.get("error").and_then(Value::as_str);
     // More picks than one or two, added up: that they are no row of holes and no loop matters only to
     // the modes that look for one.
-    let added_up = selected == 0 && items.len() > 2 && r["count"].is_number();
+    let added_up = options.mode() == 0 && items.len() > 2 && r["count"].is_number();
     if let Some(e) = error.filter(|_| !added_up) {
         render(host, [Field::content("measure_error", crate::tool_form::Content::Error(e))]);
         if items.is_empty() {
-            return;
+            return None;
         }
     }
-    let by_spacing = r.get("spacing").filter(|sp| sp.is_object() && !*enclosed);
+    let by_spacing = r.get("spacing").filter(|sp| sp.is_object() && !enclosed);
     let mut groups = Vec::new();
     // Which distance a row shows in the view when it is picked: the first rows of the pair's group.
     let current = shown_distance(r, *show).map(|(which, ..)| which);
     let (mut pair, mut choices, mut keys, mut has_distance) = (None, Vec::new(), Vec::new(), false);
-    for group in crate::measurement_rows::groups(r, *show, *part_axes) {
+    for group in crate::measurement_rows::groups(r, *show, part_axes) {
         let (id, heading) = match group.about {
             About::Spacing => {
                 let Some(sp) = by_spacing else { continue };
@@ -3375,7 +3473,11 @@ fn measure_rows(
             About::Loop => ("enclosed_results".to_owned(), tr!("Loop").to_owned()),
             About::Pair => ("measure_results".to_owned(), tr!("measure.between").to_owned()),
             About::Together => ("measure_total".to_owned(), tr!("measure.together").to_owned()),
-            About::Item(i) => (format!("measured_item_{i}"), item_name(names, items.len(), i)),
+            About::Item(i) => {
+                let rows = item_rows(app, &keep, i, group.rows, dual);
+                groups.push(MeasuredGroup::new(format!("measured_item_{i}"), item_name(names, items.len(), i), rows));
+                continue;
+            }
         };
         if group.about == About::Pair {
             pair = Some(groups.len());
@@ -3383,59 +3485,55 @@ fn measure_rows(
             keys = group.rows.iter().map(|row| row.key).collect();
             has_distance = group.rows.iter().any(|row| matches!(row.key, "distance" | "distance_mm"));
         }
-        let rows = group.rows.into_iter().enumerate().flat_map(|(k, row)| match group.about {
-            About::Item(i) => item_row(app, i, k, row, *dual),
-            // Its gaps have a row each, all of one kind.
-            About::Spacing => vec![measured_row(app, format!("measure_{}_{k}", row.key), &row.name, row.value, *dual)],
-            _ => {
-                let selected = row.shows.map(|which| Some(which) == current);
-                vec![Readout { selected, ..measured_row(app, row.key.to_owned(), &row.name, row.value, *dual) }]
-            }
+        let rows = group.rows.into_iter().enumerate().map(|(k, row)| {
+            // The gaps of a row of holes have a row each, all of one kind.
+            let key = if group.about == About::Spacing { format!("measure_{}_{k}", row.key) } else { row.key.to_owned() };
+            let selected = row.shows.map(|which| Some(which) == current);
+            with_keep(&keep, Readout { selected, ..measured_row(app, key, &row.name, row.value, dual) }, row.keeps, None)
         });
-        groups.push(MeasuredGroup { id, heading, rows: rows.collect() });
+        groups.push(MeasuredGroup::new(id, heading, rows));
     }
     if items.len() > 2 {
-        groups.push(items_group(app, items, names, by_spacing.is_none(), *dual));
+        groups.push(items_group(app, &keep, items, names, by_spacing.is_none(), dual));
     }
     // A mode that waits for more picks says so, over what those so far measure.
-    let waiting = selected != 0 && by_spacing.is_none() && !r["enclosed"].is_object() && error.is_none();
+    let waiting = options.mode() != 0 && by_spacing.is_none() && !r["enclosed"].is_object() && error.is_none();
     let note = crate::measurement_rows::approximate_note(r).filter(|_| has_distance);
-    let moments = r["area_moments"].is_object().then(|| area_moment_rows(app, &r["area_moments"], *dual));
+    let moments = r["area_moments"].is_object().then(|| area_moment_rows(app, &r["area_moments"], dual));
     let rows: Vec<Vec<Readout>> = groups.iter_mut().map(|group| std::mem::take(&mut group.rows)).collect();
-    let mut pointed: Vec<(Option<usize>, Option<usize>)> = vec![(None, None); groups.len()];
-    let (mut chosen, mut hovered) = (None, None);
+    let mut pointed = vec![Pointed::default(); groups.len()];
+    let mut at_moments = Pointed::default();
     let mut fields = Vec::new();
     if waiting {
         fields.push(Field::hint("measure", hint));
     }
-    for (i, ((group, rows), (chosen, hovered))) in groups.iter().zip(rows).zip(&mut pointed).enumerate() {
+    for (i, ((group, rows), pointed)) in groups.iter().zip(rows).zip(&mut pointed).enumerate() {
         fields.push(Field::content(&group.heading, crate::tool_form::Content::Heading(&group.heading)));
-        fields.push(measured_field(&group.id, "measure", rows, chosen, hovered));
+        fields.push(measured_field(&group.id, "measure", rows, pointed));
         if let Some(note) = note.as_deref().filter(|_| Some(i) == pair) {
             fields.push(Field::hint("closest_approximate", note).target("measure:closest_approximate"));
         }
     }
     if let Some(rows) = moments {
-        let rows = measured_field("measure_area_moment_values", "measure_moment", rows, &mut chosen, &mut hovered);
+        let rows = measured_field("measure_area_moment_values", "measure_moment", rows, &mut at_moments);
         fields.push(Field::section("measure_area_moments", tr!("measure.area_moments"), false, vec![rows]));
     }
-    render(host, [Field::accessory("measured", crate::tool_form::Accessory::Results { least_rows: 3, children: fields })]);
-    let Some(&(chosen, hovered)) = pair.and_then(|at| pointed.get(at)) else { return };
-    if let Some(which) = chosen.and_then(|i| choices.get(i)) {
-        *show = Some(*which);
+    render(host, fields);
+    if let Some(at) = pair.and_then(|at| pointed.get(at)) {
+        if let Some(which) = at.chosen.and_then(|i| choices.get(i)) {
+            *show = Some(*which);
+        }
+        *hovered_axis = at.hovered.and_then(|i| keys.get(i)).and_then(|key| offset_axis(key));
     }
-    *hovered_axis = hovered.and_then(|i| keys.get(i)).and_then(|key| offset_axis(key));
+    let pressed = groups.iter().zip(&pointed).find_map(|(group, at)| *group.keeps.get(at.acted?)?);
+    pressed.and_then(|(value, item)| keep.params(value, item))
 }
 
 /// The rows of one group, lined up with the other groups'.
-fn measured_field<'a>(
-    id: &'a str,
-    namespace: &'a str,
-    rows: Vec<Readout>,
-    chosen: &'a mut Option<usize>,
-    hovered: &'a mut Option<usize>,
-) -> Field<'a> {
-    Field::accessory(id, crate::tool_form::Accessory::Readouts { namespace, wrapped: false, rows, chosen, hovered })
+fn measured_field<'a>(id: &'a str, namespace: &'a str, rows: Vec<Readout>, pointed: &'a mut Pointed) -> Field<'a> {
+    let Pointed { chosen, hovered, acted } = pointed;
+    let room = tr!("measure.keep");
+    Field::accessory(id, crate::tool_form::Accessory::Readouts { namespace, wrapped: false, room, rows, chosen, hovered, acted })
 }
 
 /// The axis (0, 1, 2) whose offset a Measure row with this key shows.
@@ -3484,8 +3582,11 @@ mod tests {
         assert!(matches!(&d.kind,Kind::PatternRect{count,spacing,..} if count=="17"&&spacing=="33 mm"), "{:?}", d.kind);
     }
 
-    fn options([dual, part_axes, spacing, enclosed]: &mut [bool; 4]) -> MeasureOptions<'_> {
-        MeasureOptions { dual, part_axes, spacing, enclosed }
+    /// The panel's options and results, with nothing picked in the window itself.
+    fn measure_rows(app: &SolveApp, ui: &mut egui::Ui, r: &Value, show: &mut Option<Shown>, dual: bool) {
+        let mut options = MeasureOptions { dual, ..Default::default() };
+        measure_options(ui, Some(r), *show, &mut options);
+        measure_results(app, ui, Some(r), (&[], &[]), show, options, &mut None);
     }
 
     #[test]
@@ -3514,11 +3615,7 @@ mod tests {
                             time: Some(frame as f64 / 60.0),
                             ..Default::default()
                         },
-                        |ui| {
-                            crate::ui_kit::scope(ui, |ui| {
-                                measure_rows(&h.app, ui, Some(&r), &[], &mut None, options(&mut [true, false, false, false]), &mut None)
-                            })
-                        },
+                        |ui| crate::ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, &r, &mut None, true)),
                     );
                     // Nothing is painted: drop the frame's texture changes.
                     output.textures_delta.clear();
@@ -3569,9 +3666,7 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        crate::ui_kit::scope(ui, |ui| {
-                            measure_rows(app, ui, Some(result), &[], shown, options(&mut [dual, false, false, false]), &mut None)
-                        });
+                        crate::ui_kit::scope(ui, |ui| measure_rows(app, ui, result, shown, dual));
                     },
                 )
             };

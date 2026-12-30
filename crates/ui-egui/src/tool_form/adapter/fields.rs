@@ -187,9 +187,7 @@ impl Panel {
             | E::Accessory(A::CountedSection { label, children, .. }) => {
                 group(Some(label), children.iter_mut().filter_map(|f| self.field(&id, f, enabled)).collect())
             }
-            E::Accessory(A::Scroll { children, .. } | A::Results { children, .. }) => {
-                group(None, children.iter_mut().filter_map(|f| self.field(&id, f, enabled)).collect())
-            }
+            E::Accessory(A::Scroll { children, .. }) => group(None, children.iter_mut().filter_map(|f| self.field(&id, f, enabled)).collect()),
             E::Accessory(A::Managed { children, locked }) => {
                 group(None, children.iter_mut().filter_map(|f| self.field(&id, f, enabled && !*locked)).collect())
             }

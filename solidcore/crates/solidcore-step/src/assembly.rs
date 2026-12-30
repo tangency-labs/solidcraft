@@ -30,7 +30,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::curve_gap::GapFace;
-use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
+use solidcore_ops::pcurve::{self, EdgeUse, LoopArea, TrimEdge, TrimFace, TrimUse, Trims};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{
     self, Brep, Curve as BCurve, Curve2, Edge, EdgeUseRef, Face, Frame, Loop, Natural, OrientedEdge, OrientedFace, Region, Shell,
@@ -518,6 +518,9 @@ pub struct Assembly<'t> {
     /// Straight B-spline edges (control points on one line) whose vertices lie off their curve,
     /// read as the segment between the vertices, as a line edge is.
     pub(crate) straight_splines_between_vertices: usize,
+    /// Straight B-spline edges that turn back on their line, read as the segment between their
+    /// vertices.
+    pub(crate) straight_splines_turned_back: usize,
     /// Splines that stop short of a vertex, carried on straight to it: each one's EDGE_CURVE and
     /// the gap closed (mm).
     pub(crate) carried: Vec<(u64, f64)>,
@@ -603,6 +606,7 @@ impl<'t> Assembly<'t> {
             sense_mismatches: 0,
             lines_between_vertices: 0,
             straight_splines_between_vertices: 0,
+            straight_splines_turned_back: 0,
             carried: Vec::new(),
             curves_rebuilt: 0,
             chords_rounded: Vec::new(),
@@ -1757,6 +1761,12 @@ impl<'t> Assembly<'t> {
                 self.straight_splines_between_vertices
             ));
         }
+        if self.straight_splines_turned_back > 0 {
+            notes.push(format!(
+                "{} straight B-spline edges that turn back on themselves read as the segment between their vertices",
+                self.straight_splines_turned_back
+            ));
+        }
         notes.extend(crate::topology::carried_note(&self.carried));
         if self.edges_turned > 0 {
             notes.push(format!("{} edges whose vertices lie at the other ends of their intervals turned round", self.edges_turned));
@@ -1820,6 +1830,12 @@ impl<'t> Assembly<'t> {
                 "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
                 self.tol
             ));
+        }
+        // A closed spline has an outside as a sphere does. Settle it before making faces
+        // ahead: completing it adds a seam edge and can reuse a boundary's pole vertex.
+        let spline_outsides = self.complete_spline_outsides(&shells)?;
+        if spline_outsides > 0 {
+            notes.push(format!("{spline_outsides} faces on closed spline surfaces given their outside seams"));
         }
         // Each face's pcurves; a face whose loops disagree with its same_sense is turned over.
         let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(self.faces.len());
@@ -3184,26 +3200,27 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        // The areas the loops' pcurves enclose, integrated along them, not on polygons: both the
-        // way a thin ring runs (the chords of a long arc can fall past its other side) and which
-        // of two nested loops of nearly one size is the larger must not depend on how finely, or
-        // in how many edges, each is sampled. The polygon only tells which loops close, and
-        // gives the integration its scale. Each with an estimate of its error: `(area, error)`.
-        let sizes: Vec<Option<(f64, f64)>> =
-            edge_loops.iter().zip(&pcs).map(|(l, pc)| loop_area(l, pc, periods).and_then(|scale| loop_area_integrated(l, pc, scale.abs()))).collect();
-        let shapes: Vec<Option<f64>> = sizes.iter().map(|a| a.map(|(a, _)| a)).collect();
+        // The areas the loops' pcurves enclose, each within bounds the kernel proves: which loop
+        // is the largest and which way each runs are decided by them, as the record check and
+        // Repair decide a loop's sense, never by samples (the chords of a thin ring's long arc can
+        // fall past its other side). A loop they don't decide is left the way the file has it,
+        // and turned only with the whole face.
+        let areas = loop_areas(&edge_loops, &pcs, periods, &[])?;
+        let clockwise = |i: usize| areas.get(i).copied().flatten().and_then(|a| a.clockwise());
+        let all_close = areas.iter().all(Option::is_some);
         let face = self.faces.get_mut(fi).ok_or("face reference")?;
         let marked = face.outer.and_then(|o| positions.iter().position(|p| *p == o));
         // Certainly the largest; else the file's own outer bound; else, with nothing better, the
-        // largest measured.
-        let largest = largest_loop(&sizes).or(marked).or_else(|| {
-            sizes.iter().enumerate().filter_map(|(i, a)| a.map(|(a, _)| (i, a.abs()))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+        // one proved to enclose the most at least.
+        let largest = largest_loop(&areas).or(marked).or_else(|| {
+            let least = |a: LoopArea| a.size()[0];
+            areas.iter().enumerate().filter_map(|(i, a)| a.map(|a| (i, least(a)))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
         });
         let outer = match (marked, largest) {
             // A marked outer loop that closes in (u, v) but another encloses more: that one.
-            (Some(m), Some(l)) if shapes.get(m).copied().flatten().is_some() => l,
+            (Some(m), Some(l)) if areas.get(m).copied().flatten().is_some() => l,
             (Some(m), _) => m,
-            (None, Some(l)) if shapes.iter().all(Option::is_some) => l,
+            (None, Some(l)) if all_close => l,
             (None, _) => 0,
         };
         face.outer = positions.get(outer).copied();
@@ -3214,13 +3231,14 @@ impl<'t> Assembly<'t> {
             surface,
             BSurface::Plane { .. } | BSurface::Cylinder { .. } | BSurface::Cone { .. } | BSurface::Spline { .. } | BSurface::RationalSpline { .. }
         );
-        let clockwise = shapes.get(outer).copied().flatten().is_some_and(|a| a < 0.0);
+        let outer_way = clockwise(outer);
         // A face bounded by seam uses alone (a whole torus within its two seams) has loops that
         // run each edge both ways: run backwards they are the same uses, so they say nothing of
         // the face's side. One running clockwise is run the other way; the face keeps its side.
         let seams_only = edge_loops.iter().all(|l| seam_only(l));
-        let flip = can_turn && clockwise && !seams_only;
-        let rerun = flip || (clockwise && seams_only);
+        let backwards = outer_way == Some(true);
+        let flip = can_turn && backwards && !seams_only;
+        let rerun = flip || (backwards && seams_only);
         if rerun {
             for l in &mut face.loops {
                 if let Bound::Edges(es) = l {
@@ -3232,16 +3250,15 @@ impl<'t> Assembly<'t> {
             face.forward = !face.forward;
         }
         let mut pcs: Vec<Vec<Curve2>> = if rerun { pcs.into_iter().map(|l| l.into_iter().rev().collect()).collect() } else { pcs };
-        // Each loop's area as it now runs.
-        let mut areas: Vec<Option<f64>> = shapes.iter().map(|a| a.map(|a| if rerun { -a } else { a })).collect();
+        // Whether each loop runs clockwise as it now runs, where its area proves it.
+        let mut ways: Vec<Option<bool>> = (0..areas.len()).map(|i| clockwise(i).map(|way| way != rerun)).collect();
         // An inner bound written the way the outer one runs (its FACE_BOUND orientation wrong):
         // on a face whose loops all close in (u, v), each loop but the outer runs clockwise, so
-        // such a loop is run the other way. Its uses and their pcurves are the same.
-        if can_turn && !seams_only && shapes.iter().all(Option::is_some) {
-            for (i, area) in shapes.iter().enumerate() {
-                let Some(a) = *area else { continue };
-                let a = if rerun { -a } else { a };
-                if i == outer || !(a > 0.0) {
+        // such a loop is run the other way. Its uses and their pcurves are the same. Where the
+        // outer loop's own way is not proved, nothing says which way the others are to run.
+        if can_turn && !seams_only && all_close && outer_way.is_some() {
+            for (i, way) in ways.iter_mut().enumerate() {
+                if i == outer || *way != Some(false) {
                     continue;
                 }
                 if let Some(Bound::Edges(es)) = positions.get(i).and_then(|&p| face.loops.get_mut(p)) {
@@ -3250,9 +3267,7 @@ impl<'t> Assembly<'t> {
                 if let Some(l) = pcs.get_mut(i) {
                     l.reverse();
                 }
-                if let Some(slot) = areas.get_mut(i) {
-                    *slot = Some(-a);
-                }
+                *way = Some(true);
                 self.inner_loops_turned += 1;
             }
         }
@@ -3279,7 +3294,7 @@ impl<'t> Assembly<'t> {
             );
         }
         // The outer loop runs counter-clockwise and every other loop clockwise.
-        let sound: Vec<bool> = areas.iter().enumerate().map(|(i, a)| a.is_some_and(|a| if i == outer { a > 0.0 } else { a < 0.0 })).collect();
+        let sound: Vec<bool> = ways.iter().enumerate().map(|(i, way)| *way == Some(i != outer)).collect();
         // Two uses that start at one vertex start at one place of (u, v), not a period apart.
         let place = |(l, k): (usize, usize)| places.get(l).and_then(|ps| ps.get(k)).copied().flatten();
         let same_place = |a: (usize, usize), b: (usize, usize)| {
@@ -4200,174 +4215,45 @@ fn natural_periods(s: &BSurface) -> [bool; 2] {
     solidcore_ops::label::surface_natural(s).map(|n| matches!(n, Natural::Periodic))
 }
 
-/// The signed area a loop encloses in (u, v) (positive counter-clockwise), or `None` when it
-/// does not close there (it winds around a periodic direction) or is degenerate.
-fn loop_area(l: &[(u32, bool)], pcs: &[Curve2], periodic: [bool; 2]) -> Option<f64> {
-    loop_area_sampled(l, pcs, periodic, 16)
+/// The signed area each loop of a face encloses in (u, v) (positive counter-clockwise), within
+/// bounds the kernel proves ([`pcurve::loop_areas`]), as far as they settle which way it runs and
+/// which loop is the largest ([`largest_loop`]). `slack` is how far each loop's area may lie from
+/// its pcurves' (none past its end). `None` for a loop that does not close there: it winds round
+/// a direction that is `periodic`. A gap between one use's end and the next one's start (within
+/// the file's tolerance) is closed by a straight chord.
+fn loop_areas(loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>], periodic: [bool; 2], slack: &[f64]) -> R<Vec<Option<LoopArea>>> {
+    let mut closed = Vec::new();
+    let mut asked = Vec::new();
+    for (i, (l, pc)) in loops.iter().zip(pcs).enumerate() {
+        closed.push(loop_closes(l, pc, periodic));
+        if closed.last() == Some(&true) {
+            let uses: Vec<(&Curve2, bool)> = pc.iter().zip(l).map(|(c, &(_, forward))| (c, forward)).collect();
+            asked.push((uses, slack.get(i).copied().unwrap_or(0.0)));
+        }
+    }
+    let mut areas = pcurve::loop_areas(&asked).map_err(|e| e.to_string())?.into_iter();
+    Ok(closed.into_iter().map(|closes| if closes { areas.next() } else { None }).collect())
 }
 
-/// The loop that encloses the most, by `sizes` (`(area, error estimate)` per loop, `None` for one
-/// that doesn't close): only when its lead over every other loop is more than their error
-/// estimates together and rounding. `None` when the areas can't tell; the file's own outer bound
-/// (`FACE_OUTER_BOUND`, the file's declaration of which loop is outer) then decides.
-fn largest_loop(sizes: &[Option<(f64, f64)>]) -> Option<usize> {
-    let known: Vec<(usize, f64, f64)> = sizes.iter().enumerate().filter_map(|(i, s)| s.map(|(a, e)| (i, a.abs(), e))).collect();
-    let &(best, area, error) = known.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let certain = known.iter().all(|&(i, other, other_error)| i == best || area - error > other + other_error + 4.0 * f64::EPSILON * (area + other));
-    certain.then_some(best)
-}
-
-/// The signed area a closed loop of pcurves encloses in (u, v), integrated along the curves, and
-/// an estimate of the integration's error: half of the integral of `(u - u0) dv - (v - v0) du`
-/// (Green), with `(u0, v0)` the loop's first point. Each edge is integrated knot span by knot span
-/// (the curve is smooth within a span) by an eight-point Gauss–Legendre rule, exact on a polynomial
-/// span of degree at most [`GREEN_EXACT_DEGREE`] (halved once, the halves' disagreement its rounding
-/// error), adaptive on a rational one: a piece is halved until its halves agree with it, so a rational arc is measured to rounding however its
-/// parameter runs, and where the halving budget ends first the disagreement left is the reported
-/// error. Halves agree once they differ by rounding: relative to the piece, or to `scale` (the
-/// loop's rough area, [`loop_area`]) for a piece that adds little. A gap between one edge's end
-/// and the next edge's start (within the file's tolerance) is closed by a straight chord. `None`
-/// for a malformed pcurve. Only call it on a loop [`loop_area`] found closed.
-fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<(f64, f64)> {
-    loop_area_pieces(l, pcs, scale).map(|(area, _)| area)
-}
-
-/// [`loop_area_integrated`] and the pieces of curve it integrated (each by one eight-point rule).
-fn loop_area_pieces(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<((f64, f64), usize)> {
-    let floor = 1e-15 * scale;
-    let mut pieces = 0usize;
-    let ends = |c: &Curve2, forward: bool| -> Option<([f64; 2], [f64; 2])> {
+/// Whether a loop's pcurves end where they start in (u, v), and not a turn of a `periodic`
+/// direction away.
+fn loop_closes(l: &[(u32, bool)], pcs: &[Curve2], periodic: [bool; 2]) -> bool {
+    let end = |k: Option<(&(u32, bool), &Curve2)>, last: bool| {
+        let (&(_, forward), c) = k?;
         let [a, b] = c.interval()?;
-        let (p, q) = (solidcore_ops::pcurve::eval(c, a)?, solidcore_ops::pcurve::eval(c, b)?);
-        Some(if forward { (p, q) } else { (q, p) })
+        solidcore_ops::pcurve::eval(c, if forward == last { b } else { a })
     };
-    let (&(_, first_forward), first_curve) = (l.first()?, pcs.first()?);
-    let origin = ends(first_curve, first_forward)?.0;
-    let cross = |p: [f64; 2], q: [f64; 2]| (p[0] - origin[0]) * (q[1] - origin[1]) - (q[0] - origin[0]) * (p[1] - origin[1]);
-    let mut budget = GREEN_BUDGET;
-    let (mut twice, mut error) = (0.0, 0.0);
-    let mut previous_end: Option<[f64; 2]> = None;
-    for (&(_, forward), c) in l.iter().zip(pcs) {
-        let [t0, t1] = c.interval()?;
-        // the kernel's form once for the edge: each point converted again would copy the whole
-        // curve, and a fitted pcurve of thousands of spans is evaluated thousands of times
-        let kc = solidcore_convert::curve2(c);
-        let knots = match c {
-            Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
-        };
-        // A polynomial piece of degree p has a Green integrand of degree 2p - 1, which the
-        // eight-point rule takes exactly up to p = 8: its halves differ from it by rounding alone,
-        // which halving again only repeats (where the evaluations round, down to the depth or the
-        // budget). One halving then, its disagreement the error; a rational piece is refined as
-        // before.
-        let exact = match c {
-            Curve2::Spline { knots, points } => knots.len().checked_sub(points.len() + 1).is_some_and(|p| p <= GREEN_EXACT_DEGREE),
-            Curve2::RationalSpline { .. } => false,
-        };
-        let depth = if exact { 0 } else { GREEN_DEPTH };
-        let mut breaks = vec![t0];
-        breaks.extend(knots.iter().copied().filter(|k| *k > t0 && *k < t1));
-        breaks.push(t1);
-        breaks.dedup();
-        let mut edge = 0.0;
-        for span in breaks.windows(2) {
-            let (a, b) = (*span.first()?, *span.get(1)?);
-            let whole = green_piece(&kc, origin, a, b)?;
-            pieces += 1;
-            let (value, e) = green_adaptive(&kc, origin, [a, b], whole, floor, depth, &mut budget)?;
-            edge += value;
-            error += e;
-        }
-        let (start, end) = ends(c, forward)?;
-        if let Some(prev) = previous_end {
-            twice += cross(prev, start);
-        }
-        twice += if forward { edge } else { -edge };
-        previous_end = Some(end);
-    }
-    twice += cross(previous_end?, origin);
-    let pieces = pieces + (GREEN_BUDGET - budget);
-    (twice.is_finite() && error.is_finite()).then_some(((0.5 * twice, 0.5 * error), pieces))
+    let (Some(first), Some(last)) = (end(l.iter().zip(pcs).next(), false), end(l.iter().zip(pcs).next_back(), true)) else { return false };
+    first.iter().zip(&last).zip(periodic).all(|((a, b), wraps)| !wraps || (a - b).abs() <= 1.0)
 }
 
-/// Most halvings of one piece in [`loop_area_integrated`].
-const GREEN_DEPTH: u32 = 40;
-/// The highest degree of a polynomial pcurve whose Green integrand (degree `2p - 1`) the
-/// eight-point Gauss–Legendre rule of [`green_piece`] integrates exactly (degree 15).
-const GREEN_EXACT_DEGREE: usize = 8;
-/// Most pieces [`loop_area_integrated`] integrates for one loop.
-const GREEN_BUDGET: usize = 100_000;
-
-/// `(u - u0) v' - (v - v0) u'` of `c` over `[a, b]` by eight-point Gauss–Legendre.
-fn green_piece(c: &solidcore::eval::Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
-    const NODES: &[f64] = &[0.1834346424956498, 0.525532409916329, 0.7966664774136267, 0.9602898564975363];
-    const WEIGHTS: &[f64] = &[0.362683783378362, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
-    let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-    let mut sum = 0.0;
-    for (x, w) in NODES.iter().zip(WEIGHTS) {
-        for t in [mid - half * x, mid + half * x] {
-            let (p, d) = solidcore::eval::pcurve::eval_d1(c, t)?;
-            sum += w * half * ((p[0] - origin[0]) * d[1] - (p[1] - origin[1]) * d[0]);
-        }
-    }
-    Some(sum)
-}
-
-/// [`green_piece`] over `[a, b]` (`whole` its value there) refined by halving until the halves
-/// agree with the whole to rounding (relative, or within `floor`), at most `depth` times and within
-/// `budget` pieces: the value, and the disagreement left where the refining ended early.
-fn green_adaptive(
-    c: &solidcore::eval::Curve2,
-    origin: [f64; 2],
-    [a, b]: [f64; 2],
-    whole: f64,
-    floor: f64,
-    depth: u32,
-    budget: &mut usize,
-) -> Option<(f64, f64)> {
-    let m = 0.5 * (a + b);
-    let (left, right) = (green_piece(c, origin, a, m)?, green_piece(c, origin, m, b)?);
-    *budget = budget.saturating_sub(2);
-    let halves = left + right;
-    let gap = (halves - whole).abs();
-    if gap <= 1e-13 * (left.abs() + right.abs()) + floor || depth == 0 || *budget == 0 {
-        return Some((halves, gap));
-    }
-    let (l, el) = green_adaptive(c, origin, [a, m], left, floor, depth - 1, budget)?;
-    let (r, er) = green_adaptive(c, origin, [m, b], right, floor, depth - 1, budget)?;
-    Some((l + r, el + er))
-}
-
-/// [`loop_area`] with `steps` chords on each edge. A rational arc sampled evenly in its parameter
-/// is not sampled evenly in its angle, so a coarse polygon of one circle can be a percent smaller
-/// than a polygon of another circle of nearly the same size; telling nested loops apart by their
-/// size takes a finer one.
-fn loop_area_sampled(l: &[(u32, bool)], pcs: &[Curve2], periodic: [bool; 2], steps: u32) -> Option<f64> {
-    let steps = steps.max(1);
-    let mut pts: Vec<[f64; 2]> = Vec::new();
-    for (&(_, forward), c) in l.iter().zip(pcs) {
-        let [a, b] = c.interval()?;
-        for k in 0..=steps {
-            let s = f64::from(k) / f64::from(steps);
-            let t = if forward { a + (b - a) * s } else { b - (b - a) * s };
-            pts.push(solidcore_ops::pcurve::eval(c, t)?);
-        }
-    }
-    let (first, last) = (*pts.first()?, *pts.last()?);
-    for d in 0..2 {
-        if periodic.get(d).copied().unwrap_or(false) && (first.get(d)? - last.get(d)?).abs() > 1.0 {
-            return None;
-        }
-    }
-    let mut area = 0.0;
-    let mut magnitude = 0.0;
-    for w in pts.windows(2) {
-        let (p, q) = (w.first()?, w.get(1)?);
-        let c = (p[0] - first[0]) * (q[1] - first[1]) - (q[0] - first[0]) * (p[1] - first[1]);
-        area += c;
-        magnitude += c.abs();
-    }
-    (area.abs() > 1e-9 * magnitude && magnitude > 0.0).then_some(0.5 * area)
+/// The loop that encloses the most, by `areas` (`None` for a loop that doesn't close), where
+/// their bounds prove it ([`pcurve::largest_loop`]). `None` when they can't tell; the file's own
+/// outer bound (`FACE_OUTER_BOUND`, the file's declaration of which loop is outer) then decides.
+fn largest_loop(areas: &[Option<LoopArea>]) -> Option<usize> {
+    let known: Vec<(usize, LoopArea)> = areas.iter().enumerate().filter_map(|(i, a)| a.map(|a| (i, a))).collect();
+    let largest = pcurve::largest_loop(known.iter().map(|(_, a)| a))?;
+    known.get(largest).map(|(i, _)| *i)
 }
 
 /// The parameters `tolerance` (mm) moves a face on `label` over the height `v` by, along its two

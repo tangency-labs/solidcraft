@@ -1381,8 +1381,10 @@ impl<'b, 'a> Builder<'b, 'a> {
         // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape:
         // the vertex's tolerance covers the gap, and one no tolerance covers is refused
         // (`raise_vertex`).
+        // A straight B-spline that turns back on its line is that segment too (#12805).
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
-        if far && !closed && ps != pe {
+        let turns_back = straight_spline_turns_back(&curve, interval, self.asm.tol);
+        if (far || turns_back) && !closed && ps != pe {
             let line = matches!(curve, BCurve::Line { .. });
             if line || straight_spline(&curve, self.asm.tol) {
                 let [a, z] = vertices;
@@ -1391,6 +1393,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 gaps = [0.0; 2];
                 if line && !from_spline {
                     self.asm.lines_between_vertices += 1;
+                } else if turns_back {
+                    self.asm.straight_splines_turned_back += 1;
                 } else {
                     self.asm.straight_splines_between_vertices += 1;
                 }
@@ -1955,7 +1959,11 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// A POLY_LOOP (ISO 10303-42: a closed polygon of points) as edge uses: a line from each
     /// point to the next and from the last back to the first, a point written twice in a row
     /// skipped. Each point is a vertex and each side an edge, shared with every other loop that
-    /// has the same two points, as the faces of a FACETED_BREP share them.
+    /// has the same two points, as the faces of a FACETED_BREP share them. A side shorter than the
+    /// tolerance is an edge too, as a short EDGE_CURVE is: [`feature_tolerance`] then has the solid
+    /// read at a tolerance that tells its ends apart. Two points closer than any edge the kernel
+    /// keeps ([`SHORTEST_EDGE`]) are one corner: joined, and the loop runs on without that side, as
+    /// an EDGE_LOOP does without a line of no length.
     fn poly_loop(&mut self, lp_id: u64, edges_so_far: &mut usize) -> R<Vec<(u32, bool)>> {
         let lp = entity(self.ex, lp_id)?;
         let mut pts = refs(lp.params().get(1), "poly loop")?;
@@ -1978,8 +1986,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             let (va, vb) = (self.point_vertex(key.0)?, self.point_vertex(key.1)?);
             let (pa, pb) = (self.asm.point(va)?, self.asm.point(vb)?);
-            if v3(pa).dist(v3(pb)) <= self.asm.tol {
-                return Err(format!("poly loop #{lp_id}: a side of no length"));
+            if v3(pa).dist(v3(pb)) < SHORTEST_EDGE && self.meet(va, vb)? {
+                continue;
             }
             let e = index(self.asm.edges.len())?;
             self.asm.edges.push(EdgeB {
@@ -1993,6 +2001,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             });
             self.poly_edges.insert(key, e);
             uses.push((e, forward));
+        }
+        if uses.is_empty() {
+            return Err(format!("poly loop #{lp_id} has only sides of no length"));
         }
         Ok(uses)
     }
@@ -2219,6 +2230,56 @@ fn projection_resolution(t: f64) -> f64 {
     0.5e-15 * (1.0 + t.abs())
 }
 
+/// A product of nonnegative factors divided by positive factors, with powers of two
+/// carried separately. In particular, a short span times a tiny common weight must
+/// not underflow before the common weight has cancelled.
+fn positive_product_ratio(numerator: [f64; 3], denominator: [f64; 2]) -> f64 {
+    fn split(mut x: f64) -> (f64, i32) {
+        let mut adjustment = 0;
+        if x < f64::MIN_POSITIVE {
+            x *= 18_014_398_509_481_984.0; // 2^54, exact even for subnormals
+            adjustment = -54;
+        }
+        let bits = x.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjustment;
+        (f64::from_bits((bits & ((1_u64 << 52) - 1)) | (1023_u64 << 52)), exponent)
+    }
+    if numerator.contains(&0.0) {
+        return 0.0;
+    }
+    if numerator.iter().chain(denominator.iter()).any(|x| !x.is_finite() || *x <= 0.0) {
+        return f64::INFINITY;
+    }
+    let (mut m, mut e) = (1.0, 0);
+    for x in numerator {
+        let (part, exponent) = split(x);
+        m *= part;
+        e += exponent;
+    }
+    for x in denominator {
+        let (part, exponent) = split(x);
+        m /= part;
+        e -= exponent;
+    }
+    while m >= 2.0 {
+        m *= 0.5;
+        e += 1;
+    }
+    while m < 1.0 {
+        m *= 2.0;
+        e -= 1;
+    }
+    if e > 1023 {
+        f64::INFINITY
+    } else if e < -1074 {
+        f64::from_bits(1)
+    } else if e < -1022 {
+        m * f64::from_bits(1_u64 << (e + 1074))
+    } else {
+        m * f64::from_bits(((e + 1023) as u64) << 52)
+    }
+}
+
 /// Spline `curve` on a parameter that resolves every edge the kernel keeps on it, the same curve
 /// point for point.
 ///
@@ -2245,22 +2306,26 @@ fn projection_resolution(t: f64) -> f64 {
 /// `S` is bounded from the derivative's control points (Piegl and Tiller, The NURBS Book,
 /// eqs. 3.4 and 4.8): a spline's derivative is `Σ N_{i,p-1} p (P_{i+1} − P_i) / Δ_i` with
 /// `Δ_i = t_{i+p+1} − t_{i+1}` (terms with `Δ_i = 0` vanish), so `|C'| ≤ max p |P_{i+1} − P_i| / Δ_i`;
-/// a rational one's is `Σ N_{i,p-1} p (w_{i+1} (P_{i+1} − C) − w_i (P_i − C)) / (Δ_i W)`. Term `i`
+/// a rational one's is `Σ N_{i,p-1} p (w_{i+1} (P_{i+1} − P_i) + (w_{i+1} − w_i) (P_i − C)) / (Δ_i W)`. For increasing
+/// weights, rewrite the numerator as `w_i (P_{i+1} − P_i) + (w_{i+1} − w_i) (P_{i+1} − C)`; for
+/// decreasing weights the displayed form already uses the lighter end. Term `i`
 /// is nonzero only on the knot spans `j = i + 1 ..= i + p`, where `C` lies in the hull of
 /// `P_{j-p} ..= P_j` and `W ≥ min w_{j-p ..= j}` (positive weights); both index ranges lie in
-/// `i + 1 − p ..= i + p`, so `|C'| ≤ max p (w_i + w_{i+1}) D_i / (Δ_i m_i)`, with `D_i` the
+/// `i + 1 − p ..= i + p`, so `|C'| ≤ max p (min(w_i,w_{i+1}) |P_{i+1} − P_i| + |w_{i+1} − w_i| D_i) / (Δ_i m_i)`, with `D_i` the
 /// diagonal of the box of `P_{i+1-p} ..= P_{i+p}` and `m_i` their least weight (local, so a long
-/// rational curve's bound is not its whole extent over each span). The bound is raised by 16 ε,
-/// past the rounding of the at most 16 operations behind each term (γ_16 is below 8.1 ε). A curve whose bound is not finite is refused (only a file whose spans are far
+/// rational curve's bound is not its whole extent over each span). Homogeneous coordinates are
+/// enclosed in a local frame before measuring distances, including division rounding. The bound
+/// is raised by 64 ε to cover rounding in the weights and each term. A curve whose bound is not finite is refused (only a file whose spans are far
 /// below any rounding of its points gets one).
 fn resolvable(curve: BCurve) -> R<BCurve> {
-    let (knots, points, weights): (&[f64], Vec<Vec3>, Option<Vec<f64>>) = match &curve {
+    use solidcore_nurbs::next_up;
+    use solidcore_nurbs::plan::uv::{seam_displacement_upper, seam_norm_upper, seam_point_bounds};
+
+    let (knots, points, homogeneous): (&[f64], Vec<Vec3>, Option<&[[f64; 4]]>) = match &curve {
         BCurve::Spline { knots, points } => (knots, points.iter().map(|p| v3(*p)).collect(), None),
-        BCurve::RationalSpline { knots, homogeneous } => (
-            knots,
-            homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect(),
-            Some(homogeneous.iter().map(|h| h[3]).collect()),
-        ),
+        BCurve::RationalSpline { knots, homogeneous } => {
+            (knots, homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect(), Some(homogeneous))
+        }
         _ => return Ok(curve),
     };
     let n = points.len();
@@ -2268,19 +2333,20 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
     let p = degree as f64;
     // The rational bound's factor `D_i / min w` over the points `i + 1 − p ..= i + p` (weights
     // are positive, `check_values`).
-    let spread = |w: &[f64], i: usize| -> Option<f64> {
+    let spread = |h: &[[f64; 4]], i: usize| -> Option<(f64, f64)> {
         let (from, to) = ((i + 1).saturating_sub(degree), (i + degree).min(n.saturating_sub(1)));
-        let (near, weights) = (points.get(from..=to)?, w.get(from..=to)?);
+        let (near, origin) = (h.get(from..=to)?, points.get(from)?);
+        let origin = [origin.x, origin.y, origin.z];
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for q in near {
-            for (k, x) in [q.x, q.y, q.z].into_iter().enumerate() {
+        for &q in near {
+            for (k, [a, b]) in seam_point_bounds(q, origin)?.into_iter().enumerate() {
                 if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
-                    (*l, *h) = (l.min(x), h.max(x));
+                    (*l, *h) = (l.min(a), h.max(b));
                 }
             }
         }
-        let least = weights.iter().copied().fold(f64::INFINITY, f64::min);
-        Some(v3(hi).dist(v3(lo)) / least)
+        let least = near.iter().map(|q| q[3]).fold(f64::INFINITY, f64::min);
+        Some((seam_norm_upper(hi.into_iter().zip(lo).map(|(h, l)| next_up(h - l))), least))
     };
     let mut speed: f64 = 0.0;
     for (i, pair) in points.windows(2).enumerate() {
@@ -2290,16 +2356,22 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
             continue;
         }
         let (Some(a), Some(b)) = (pair.first(), pair.last()) else { continue };
-        let term = match &weights {
+        let term = match homogeneous {
             None => p * b.dist(*a) / span,
-            Some(w) => {
-                let (Some(wa), Some(wb), Some(d)) = (w.get(i), w.get(i + 1), spread(w, i)) else { continue };
-                p * (wa + wb) * d / span
+            Some(h) => {
+                let (Some(&ha), Some(&hb), Some((d, least))) = (h.get(i), h.get(i + 1), spread(h, i)) else {
+                    return Err("a rational B-spline has unbounded control coordinates".into());
+                };
+                let Some(distance) = seam_displacement_upper(ha, hb, [a.x, a.y, a.z]) else {
+                    return Err("a rational B-spline has unbounded control coordinates".into());
+                };
+                positive_product_ratio([p, ha[3].min(hb[3]), distance], [least, span])
+                    + positive_product_ratio([p, (hb[3] - ha[3]).abs(), d], [least, span])
             }
         };
         speed = speed.max(term);
     }
-    let speed = speed * (1.0 + 16.0 * f64::EPSILON);
+    let speed = speed * (1.0 + 64.0 * f64::EPSILON);
     if !speed.is_finite() {
         return Err("a B-spline curve too fast in its own parameter to rescale".into());
     }
@@ -2940,16 +3012,7 @@ pub(crate) fn unfolded_surface(s: &BSurface, tol: f64) -> Option<(BSurface, usiz
 /// apart. Every point of such a curve is a convex combination of its control points, so the
 /// curve lies within `tol` of that line: it is a straight line written as a spline.
 pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
-    let points: Vec<Vec3> = match c {
-        BCurve::Spline { points, .. } => points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect(),
-        BCurve::RationalSpline { homogeneous, .. } => {
-            if !homogeneous.iter().all(|h| h[3] > 0.0) {
-                return false;
-            }
-            homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect()
-        }
-        _ => return false,
-    };
+    let Some(points) = control_points(c) else { return false };
     let (Some(&a), Some(&z)) = (points.first(), points.last()) else { return false };
     if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         return false;
@@ -2963,6 +3026,31 @@ pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
         let off = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z).cross(span).len() / length;
         off <= tol
     })
+}
+
+/// The control points of a B-spline (plain, or rational with positive weights).
+fn control_points(c: &BCurve) -> Option<Vec<Vec3>> {
+    match c {
+        BCurve::Spline { points, .. } => Some(points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect()),
+        BCurve::RationalSpline { homogeneous, .. } if homogeneous.iter().all(|h| h[3] > 0.0) => {
+            Some(homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Whether `c` is a [`straight_spline`] whose piece on `interval`, the part the edge uses, steps back
+/// along its line by more than `tol` (mm). The edge can then run past an end or over itself, and has
+/// a point where it stops and turns round, which nothing can be cut along.
+fn straight_spline_turns_back(c: &BCurve, interval: [f64; 2], tol: f64) -> bool {
+    use solidcore_nurbs::spline::{HPoint, piece_steps_back};
+    let (knots, ctrl): (_, Vec<HPoint>) = match c {
+        BCurve::Spline { knots, points, .. } => (knots, points.iter().map(|&[x, y, z]| HPoint { x, y, z, w: 1.0 }).collect()),
+        BCurve::RationalSpline { knots, homogeneous, .. } => (knots, homogeneous.iter().map(|&[x, y, z, w]| HPoint { x, y, z, w }).collect()),
+        _ => return false,
+    };
+    let Some(degree) = knots.len().checked_sub(ctrl.len() + 1) else { return false };
+    straight_spline(c, tol) && piece_steps_back(degree, knots, &ctrl, interval, tol)
 }
 
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those

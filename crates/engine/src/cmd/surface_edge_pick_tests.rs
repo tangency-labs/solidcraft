@@ -3,7 +3,9 @@
 //! edge used is the one the name gives either way, as before.
 //!
 //! The free edges of a sheet with one face share a name and are numbered along the axis their
-//! middles spread widest on, so each case works out which edge has the picked one's number.
+//! middles spread widest on, so each case works out which edge has the picked one's number. A sheet
+//! built from a sketch names them by their place around its rim (#40131), which finds the edge
+//! picked where a number doesn't: `numbered` gives a design the names it had before.
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -69,6 +71,17 @@ fn extended() -> Session {
     s
 }
 
+/// `s` saved with its last feature's one pick named by its number `k`, as releases before rims had
+/// names (0.77.0) save it, and opened.
+fn numbered(s: &Session, k: usize) -> Session {
+    saved_and_opened(s, |doc| {
+        let f = doc["features"].as_array_mut().unwrap().last_mut().unwrap();
+        let name = f["edge_names"][0].as_str().and_then(|n| n.split_once("#[rim:4:").or_else(|| n.split_once("#[rim:6:"))).unwrap().0.to_string();
+        f["edge_names"] = json!([format!("{name}~{k}")]);
+        f.as_object_mut().unwrap().remove("numbered_edges");
+    })
+}
+
 const FLIPPED: &str = "may be on a different edge than was picked: [50, 0, 60] (now the edge through [100, 0, 70]); check it, or pick it again";
 
 /// Moved or stretched, the sheet carries the pick with it onto the top edge: nothing is said, and
@@ -88,13 +101,17 @@ fn a_sheet_moved_or_stretched_says_nothing() {
 }
 
 /// Wider than high, the edges are numbered left, bottom, top, right; higher than wide, bottom,
-/// left, right, top. So past 100 mm the top edge's number is the right-hand edge's, which is
-/// extended as before (to x = 110), and the extension says so, also when the design is saved and
-/// opened. Back below, it says nothing.
+/// left, right, top. So past 100 mm the top edge's number is the right-hand edge's. By its place
+/// around the rim the top edge is found, 100 by 140 and 10 mm above. A design saved that high with the
+/// number extends the right-hand edge as before (to x = 110), and the extension says so, also when
+/// the design is saved and opened again. Back below, it says nothing.
 #[test]
 fn an_extension_whose_edge_number_went_to_another_edge_says_so() {
     let mut s = extended();
     set(&mut s, "H", "140 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 150.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let mut s = numbered(&s, 3);
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 110.0, 0.0, 140.0]);
     assert_eq!(said(&mut s, "Extend1"), FLIPPED);
     let mut again = saved_and_opened(&s, |_| {});
@@ -107,27 +124,34 @@ fn an_extension_whose_edge_number_went_to_another_edge_says_so() {
 
 /// Narrowed to 50 mm the sheet is higher than wide, so the number is the right-hand edge's, and
 /// the pick lies on that edge's very end. Lying on it there is no proof: the corner is on the top
-/// edge as well.
+/// edge as well, which its place around the rim finds.
 #[test]
 fn a_pick_left_at_a_corner_is_not_taken_for_its_edge() {
     let mut s = extended();
     set(&mut s, "W", "50 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 50.0, 0.0, 70.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let mut s = numbered(&s, 3);
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 60.0, 0.0, 60.0]);
     assert_eq!(said(&mut s, "Extend1"), "may be on a different edge than was picked: [50, 0, 60]; check it, or pick it again");
 }
 
-/// A design saved before places were kept has only the names: it builds as it did and says
-/// nothing until its edge is picked again.
+/// A design saved before places were kept has only the names. On opening, the edge its number gives
+/// is named by its place around the rim, so it stays the top edge past 100 mm, with nothing said.
 #[test]
 fn a_design_saved_without_places_builds_as_it_did() {
     let s = extended();
     let mut old = saved_and_opened(&s, |doc| {
         for feature in doc["features"].as_array_mut().unwrap() {
-            feature.as_object_mut().unwrap().remove("edge_refs");
+            let feature = feature.as_object_mut().unwrap();
+            if feature.remove("edge_refs").is_some() {
+                feature.insert("edge_names".into(), json!(["F2:side:l1~3"]));
+            }
         }
     });
+    assert!(kept(&old, "Extend1").1[0].contains("#[rim:4:base]"));
     set(&mut old, "H", "140 mm");
-    assert_bounds(&mut old, "Sheet", [0.0, 0.0, 0.0, 110.0, 0.0, 140.0]);
+    assert_bounds(&mut old, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 150.0]);
     assert_eq!(said(&mut old, "Extend1"), "");
     // An edit of something else has no place to keep, and keeps none.
     run(&mut old, "timeline.edit", json!({"feature": "Extend1", "set": {"distance": "5 mm"}}));
@@ -136,13 +160,13 @@ fn a_design_saved_without_places_builds_as_it_did() {
     run(&mut old, "timeline.edit", json!({"feature": "Extend1", "set": {"edges": [[50, 0, 140]]}}));
     assert_eq!(refs(&old).len(), 1);
     set(&mut old, "H", "60 mm");
-    // Numbered fourth when picked, and that is the right-hand edge again.
-    assert_bounds(&mut old, "Sheet", [0.0, 0.0, 0.0, 105.0, 0.0, 60.0]);
-    assert!(said(&mut old, "Extend1").contains("[50, 0, 140] (now the edge through [100, 0, 30])"));
+    // Numbered fourth when picked, which is the right-hand edge again: the rim gives the top.
+    assert_bounds(&mut old, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 65.0]);
+    assert_eq!(said(&mut old, "Extend1"), "");
 }
 
-/// An edit that leaves the pick alone keeps the place with the name, so the warning stays; the
-/// edge picked again is kept where it is now, and the warning goes.
+/// An edit that leaves the pick alone keeps the place with the name, so the warning of a pick held by
+/// its number stays; the edge picked again is kept where it is now, and the warning goes.
 #[test]
 fn an_edit_keeps_the_place_until_the_edge_is_picked_again() {
     let mut s = extended();
@@ -152,17 +176,20 @@ fn an_edit_keeps_the_place_until_the_edge_is_picked_again() {
     let picked = refs(&s);
     assert_eq!(place(&s), [[0.0, 60.0, 1.0]]);
     set(&mut s, "H", "140 mm");
-    run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"distance": "5 mm"}}));
-    assert_eq!(refs(&s), picked);
-    assert_eq!(said(&mut s, "Extend1"), FLIPPED);
-    // The saved point sent again means the pick's own edge: its name, its place and the warning stay.
-    run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"edges": [[50, 0, 60]]}}));
-    assert_eq!(refs(&s), picked);
-    assert_eq!(said(&mut s, "Extend1"), FLIPPED);
-    run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"edges": [[50, 0, 140]]}}));
-    assert_eq!(place(&s), [[0.0, 140.0, 1.0]]);
-    assert_eq!(said(&mut s, "Extend1"), "");
-    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 145.0]);
+    let old = numbered(&s, 3);
+    for (mut s, warned) in [(s, ""), (old, FLIPPED)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"distance": "5 mm"}}));
+        assert_eq!(refs(&s), picked);
+        assert_eq!(said(&mut s, "Extend1"), warned);
+        // The saved point sent again means the pick's own edge: its name, its place and the warning stay.
+        run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"edges": [[50, 0, 60]]}}));
+        assert_eq!(refs(&s), picked);
+        assert_eq!(said(&mut s, "Extend1"), warned);
+        run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"edges": [[50, 0, 140]]}}));
+        assert_eq!(place(&s), [[0.0, 140.0, 1.0]]);
+        assert_eq!(said(&mut s, "Extend1"), "");
+        assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 145.0]);
+    }
 }
 
 /// A flat sheet 60 deep and `W` wide (100) with a step at `N` (40): the riser, x = N from y = 30
@@ -188,19 +215,30 @@ fn a_step_is_followed_while_it_is_the_nearest_edge_of_its_direction() {
     set(&mut s, "N", "44 mm");
     assert!((area(&mut s) - 4470.0).abs() < 1e-6);
     assert_eq!(said(&mut s, "Extend1"), "");
-    // At 55 the bottom edge (50) is third and is extended: 100 * 30 + 55 * 30 + 5 * 100. The
-    // riser runs as the picked edge did and is nearer, so this is not it.
+    // At 55 the riser is found by its place around the rim: 100 * 30 + 55 * 30 + 5 * 30.
     set(&mut s, "N", "55 mm");
+    assert!((area(&mut s) - 4800.0).abs() < 1e-6);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    // The bottom edge (50) is third and is extended by the number: 100 * 30 + 55 * 30 + 5 * 100. The
+    // riser runs as the picked edge did and is nearer, so this is not it.
+    let mut s = numbered(&s, 3);
     assert!((area(&mut s) - 5150.0).abs() < 1e-6);
     assert!(said(&mut s, "Extend1").contains("[40, 45, 0] (now the edge through [50, 0, 0])"));
     // The sheet widened: the pick is still on the riser.
     let mut s = build();
     set(&mut s, "W", "200 mm");
     assert_eq!(said(&mut s, "Extend1"), "");
-    // Narrowed to 45 it is deeper than wide, and the third edge by y is the left one, which runs as
-    // the riser does: the pick is still on the riser, so this is not it.
+    // Narrowed to 46 the riser is 6 from the right-hand side: 46 * 30 + 40 * 30 + 5 * 30.
     let mut s = build();
-    set(&mut s, "W", "45 mm");
+    set(&mut s, "W", "46 mm");
+    assert!((area(&mut s) - 2730.0).abs() < 1e-6);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    // At 45 its 5 mm end on that side, which leaves the tread no length: refused, as a new extension
+    // there is. The sheet is deeper than wide, and the third edge by y is the left one, which
+    // runs as the riser does: the pick is still on the riser, so this is not it.
+    let narrowed = run(&mut s, "parameters.change", json!({"name": "W", "expression": "45 mm"}));
+    assert!(narrowed["errors"].to_string().contains("collapsed line"), "{narrowed}");
+    let mut s = numbered(&s, 3);
     assert_bounds(&mut s, "Sheet", [-5.0, 0.0, 0.0, 45.0, 60.0, 0.0]);
     assert!(said(&mut s, "Extend1").contains("[40, 45, 0] (now the edge through [0, 30, 0])"));
 }
@@ -222,8 +260,11 @@ fn a_boundary_surface_through_another_edge_says_so() {
     set(&mut s, "H", "90 mm");
     assert_eq!(said(&mut s, &feature), "");
     assert_bounds(&mut s, "Strip", [0.0, 0.0, 90.0, 100.0, 30.0, 200.0]);
-    // Through the right-hand edge now, which starts at z = 0.
     set(&mut s, "H", "140 mm");
+    assert_bounds(&mut s, "Strip", [0.0, 0.0, 140.0, 100.0, 30.0, 200.0]);
+    assert_eq!(said(&mut s, &feature), "");
+    // By its number, through the right-hand edge, which starts at z = 0.
+    let mut s = numbered(&s, 3);
     assert_bounds(&mut s, "Strip", [0.0, 0.0, 0.0, 100.0, 30.0, 200.0]);
     assert_eq!(said(&mut s, &feature), FLIPPED);
 }
@@ -264,6 +305,97 @@ fn a_patch_says_when_a_name_finds_no_edge() {
     );
 }
 
+/// A flat sheet inside `outline`, 100 by 60, with 10 mm added past its top edge at `pick`, whose sketch
+/// then loses the sides `gone` and gets lines through `points`, their ids from m1 on.
+fn redrawn(outline: &Value, pick: Value, gone: Value, points: &Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Outline", "body_name": "Sheet"}));
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [pick], "distance": "10 mm"}));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 70.0, 0.0]);
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    run(&mut s, "sketch.delete", json!({"entities": gone}));
+    let ids: Vec<String> = (1..points.as_array().unwrap().len()).map(|k| format!("m{k}")).collect();
+    run(&mut s, "sketch.line", json!({"points": points, "closed": false, "ids": ids}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A corner added gives the rim another count, so the name finds nothing. With the corner in the right-hand
+/// side the pick is still on the top edge, which is extended, silently. With it in the top edge
+/// itself, that edge is gone and the pick is on none: refused, saying so, where its number would
+/// take the bottom edge.
+#[test]
+fn a_corner_added_to_the_rim_is_never_silent_on_another_side() {
+    let outline = json!([[0, 0], [100, 0], [100, 60], [0, 60]]);
+    let mut s = redrawn(&outline, json!([50, 60, 0]), json!(["l2"]), &json!([[100, 0], [110, 30], [100, 60]]));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 110.0, 70.0, 0.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let mut s = redrawn(&outline, json!([50, 60, 0]), json!(["l3"]), &json!([[100, 60], [60, 90], [0, 60]]));
+    let r = run(&mut s, "timeline.inspect", json!({"feature": "Extend1"}));
+    let gone = "the edge picked at [50, 60, 0] no longer exists, because the sheet's outline changed; pick the edge again in Surface Extend";
+    assert!(r["error"].as_str().is_some_and(|e| e.contains(gone)), "{r}");
+}
+
+/// One corner cut off less and another more leaves the rim's count: fourth from the bottom edge was the
+/// top edge, and is now the cut beside it, which runs much as the top edge does. The pick is still on
+/// the top edge, so the extension says that this may not be it. So it does with the top edge moved up
+/// by 20 in the same edit, which leaves the pick on no edge: the box carries it to (40, 80), on the new
+/// top edge, and the cut is 10 away.
+#[test]
+fn a_side_removed_and_another_added_says_so() {
+    let outline = json!([[0, 0], [100, 0], [100, 50], [70, 60], [0, 60]]);
+    for top in [60, 80] {
+        let sides = json!([[100, 0], [100, top], [30, top], [0, top - 10], [0, 0]]);
+        let mut s = redrawn(&outline, json!([40, 60, 0]), json!(["l2", "l3", "l4", "l5"]), &sides);
+        let said = said(&mut s, "Extend1");
+        assert!(said.starts_with("may be on a different edge than was picked: [40, 60, 0]"), "top at {top}: {said}");
+    }
+}
+
+/// A sheet moved keeps its edges' places around the rim. A pipe of radius 1 along the top edge stays on
+/// it when the sheet's body gets an offset and then becomes higher than wide, and so does an
+/// extension made after a Move.
+#[test]
+fn a_moved_sheet_keeps_its_edges() {
+    let mut s = Session::default();
+    upright(&mut s);
+    run(&mut s, "solid.pipe", json!({"path_body": "Sheet", "path_edges": [[50, 0, 60]], "diameter": 2, "operation": "new", "body_name": "Pipe"}));
+    let offset = solidcraft_doc::rigid(cad_values::Vec3::new(7.0, -3.0, 11.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("Sheet".into(), offset);
+    s.refresh();
+    for (h, z) in [(60, 71.0), (140, 151.0)] {
+        set(&mut s, "H", &format!("{h} mm"));
+        let (got, want) = (bounds(&mut s, "Pipe"), [7.0, -4.0, z - 1.0, 107.0, -2.0, z + 1.0]);
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "{h}: {got:?}, not {want:?}");
+        assert_eq!(said_last(&mut s), "");
+    }
+    let mut s = Session::default();
+    upright(&mut s);
+    run(&mut s, "solid.move", json!({"bodies": ["Sheet"], "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[0, 50, 60]], "distance": "10 mm"}));
+    set(&mut s, "H", "140 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 0.0, 100.0, 150.0]);
+    assert_eq!(said_last(&mut s), "");
+}
+
+/// The top edge of a box's side drawn as two lines is kept by the line under the pick, as it has no rim.
+#[test]
+fn a_pick_on_a_side_of_two_lines_keeps_its_line() {
+    for (x, line) in [(5.0, "l1"), (15.0, "l2")] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [20, 0], [20, 10], [0, 10]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "body_name": "Box"}));
+        strip(&mut s, "Box", [x, 0.0, 5.0], "40 mm", |s| run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]})));
+        let name = s.doc.features.last().unwrap().edge_names[0].clone();
+        assert!(name.contains(&format!(":side:{line}|")), "{name}");
+    }
+}
+
 /// An edge that took the number but runs across the picked one is not it, however near the pick:
 /// the pick in the middle of the top edge ends up on the right-hand edge itself once the sheet is
 /// half as wide and then higher; a pick 0.1 from the corner stays within a pick's reach of it.
@@ -272,6 +404,9 @@ fn an_edge_that_runs_across_the_picked_one_is_not_it() {
     let mut s = extended();
     set(&mut s, "W", "50 mm");
     set(&mut s, "H", "70 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 50.0, 0.0, 80.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let mut s = numbered(&s, 3);
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 60.0, 0.0, 70.0]);
     assert_eq!(said(&mut s, "Extend1"), "may be on a different edge than was picked: [50, 0, 60]; check it, or pick it again");
     let mut s = Session::default();
@@ -279,12 +414,15 @@ fn an_edge_that_runs_across_the_picked_one_is_not_it() {
     run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[99.9, 0, 60]], "distance": "10 mm"}));
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 70.0]);
     set(&mut s, "H", "140 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 150.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let mut s = numbered(&s, 3);
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 110.0, 0.0, 140.0]);
     assert!(said(&mut s, "Extend1").contains("[99.9, 0, 60]"));
 }
 
-/// A pick on the corner takes the right-hand edge and its name, so it is judged as any other: past
-/// 100 mm high that edge's number, the fourth, is the top edge's.
+/// A pick on the corner takes the right-hand edge and its name, so it is judged as any other: it stays
+/// that edge by its place around the rim, while its number, the fourth, is the top edge's past 100 mm high.
 #[test]
 fn a_pick_on_a_corner_is_judged_by_the_edge_it_took() {
     let mut s = Session::default();
@@ -293,6 +431,9 @@ fn a_pick_on_a_corner_is_judged_by_the_edge_it_took() {
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 110.0, 0.0, 60.0]);
     assert_eq!(said(&mut s, "Extend1"), "");
     set(&mut s, "H", "140 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 110.0, 0.0, 140.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let mut s = numbered(&s, 4);
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 150.0]);
     assert!(said(&mut s, "Extend1").contains("[100, 0, 60] (now the edge through [50, 0, 140])"));
 }
@@ -371,8 +512,8 @@ fn a_round_edge_is_not_taken_for_a_straight_one() {
 }
 
 /// The upright sheet drawn at angle A keeps its edges' numbers, whichever way its box is widest.
-/// Turned and then made higher than wide, the right-hand edge has the top edge's number: 10 mm past
-/// (50, 86.60) along the foot, at (55, 95.26).
+/// Turned and then made higher than wide, the top edge is still found by its place around the rim, but
+/// the right-hand edge has its number: 10 mm past (50, 86.60) along the foot, at (55, 95.26).
 #[test]
 fn a_turned_sheet_says_nothing_until_the_number_moves() {
     let mut s = Session::default();
@@ -392,6 +533,9 @@ fn a_turned_sheet_says_nothing_until_the_number_moves() {
         assert_eq!(said(&mut s, "Extend1"), "", "{angle}");
     }
     set(&mut s, "H", "140 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0 * half, 100.0 * rise, 150.0]);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let mut s = numbered(&s, 3);
     assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 110.0 * half, 110.0 * rise, 140.0]);
     assert!(said(&mut s, "Extend1").contains("[50, 0, 60] (now the edge through"));
 }
@@ -537,8 +681,9 @@ fn a_patch_redefined_with_its_saved_loop_keeps_the_places() {
 /// A design saved by SolidCraft 0.75.0, whose picks have names and no places: the upright sheet, 100 by
 /// 60, with a strip from its top edge to a line at z = 200 and then 10 mm added past that edge, and a
 /// tube 3 high with a patch over it. It opens, builds again, and comes back from Undo as it was
-/// saved, with nothing said. At 140 high and the tube 20, 0.75.0 gives the shapes checked here: the
-/// strip and the 10 mm are on the right-hand edge. An edit of a length names no edge anew.
+/// saved, with nothing said. At 140 high and the tube 20, 0.75.0 gives the strip checked here, on the
+/// right-hand edge. The 10 mm stay on the top edge, named by its place around the rim on opening.
+/// An edit of a length names no edge anew.
 #[test]
 fn a_design_saved_by_0_75_0_builds_as_it_did() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/picked-edges-0.75.0.sc");
@@ -572,7 +717,7 @@ fn a_design_saved_by_0_75_0_builds_as_it_did() {
     saved(&mut s);
     set(&mut s, "C", "20 mm");
     set(&mut s, "H", "140 mm");
-    holds(&mut s, [110.0, 140.0], 0.0, 20.0);
+    holds(&mut s, [100.0, 150.0], 0.0, 20.0);
     for _ in 0..2 {
         run(&mut s, "edit.undo", json!({}));
     }
@@ -590,22 +735,24 @@ fn redefine(s: &mut Session, name: &str, command: &str, params: &Value) {
     run(s, "timeline.redefine", json!({"feature": name, "command": command, "params": params}));
 }
 
-/// An extension redefined with another distance and its saved point is no new pick. At 50 by 70 the top edge's
+/// An extension redefined with another distance and its saved point is no new pick, held by its number. At 50 by 70 the top edge's
 /// number is the right-hand edge's, on which the point (50, 0, 60) lies: that edge is extended as
 /// before, by 5 mm to x = 55, and the warning, the name and the place stay. Another point of the edge
 /// is a pick of it, with a place in the box of 70 mm, and the warning goes.
 #[test]
 fn an_extension_redefined_with_its_saved_point_still_says_so() {
     let mut s = extended();
-    let picked = kept(&s, "Extend1");
     set(&mut s, "W", "50 mm");
     set(&mut s, "H", "70 mm");
+    let mut s = numbered(&s, 3);
+    let picked = kept(&s, "Extend1");
     let warned = "may be on a different edge than was picked: [50, 0, 60]; check it, or pick it again";
     assert_eq!(said(&mut s, "Extend1"), warned);
     let params = |z: f64| json!({"body": "Sheet", "edges": [[50, 0, z]], "distance": "5 mm"});
     let mut old = saved_and_opened(&s, |doc| {
         for feature in doc["features"].as_array_mut().unwrap() {
             feature.as_object_mut().unwrap().remove("edge_refs");
+            feature.as_object_mut().unwrap().remove("numbered_edges");
         }
     });
     redefine(&mut s, "Extend1", "surface.extend", &params(60.0));
@@ -620,7 +767,9 @@ fn an_extension_redefined_with_its_saved_point_still_says_so() {
     // Saved without places, it gets none for a point that is no new pick.
     redefine(&mut old, "Extend1", "surface.extend", &params(60.0));
     assert_bounds(&mut old, "Sheet", [0.0, 0.0, 0.0, 55.0, 0.0, 70.0]);
-    assert_eq!(kept(&old, "Extend1"), (Vec::new(), picked.1));
+    // Its number was the right-hand edge's on opening, which has its place around the rim since.
+    let (places, names) = kept(&old, "Extend1");
+    assert!(places.is_empty() && names[0].contains("#[rim:4:base]"), "{places:?} {names:?}");
 }
 
 /// The upright sheet, a line at z = 200 and a boundary surface `Span` from it to the sheet's top edge,
@@ -639,10 +788,11 @@ fn spanned() -> (Session, Value) {
     (s, params)
 }
 
-/// The same for a boundary surface, whose strip starts at the right-hand edge, from z = 0, in a sheet 50 by 70.
+/// The same for a boundary surface held by its number, whose strip starts at the right-hand edge, from z = 0, in a sheet 50 by 70.
 #[test]
 fn a_boundary_surface_redefined_with_its_saved_point_still_says_so() {
-    let (mut s, mut params) = spanned();
+    let (s, mut params) = spanned();
+    let mut s = numbered(&s, 3);
     let picked = kept(&s, "Span");
     assert_eq!((picked.0.len(), picked.1.len()), (1, 1));
     set(&mut s, "W", "50 mm");
@@ -772,26 +922,212 @@ fn a_pick_whose_edge_has_its_corner_there_now_keeps_the_edge_and_its_place() {
 }
 
 /// Narrowed to 50 mm, the top edge's number is the right-hand edge's, and the pick lies on the corner of both.
-/// Redefined with the saved point, an extension (5 mm, to x = 55) and a boundary surface (from z = 0) keep to
-/// the edge they use, and still say that it may be another.
+/// Redefined with the saved point, an extension (5 mm, to x = 55) and a boundary surface (from z = 0) held by the
+/// number keep to the edge they use, and still say that it may be another. Held by its place around the rim it
+/// is the top edge (to z = 65, and from z = 60), before and after, with nothing said.
 #[test]
 fn a_saved_point_at_a_corner_of_the_edge_used_keeps_the_warning_in_a_redefine() {
     let warned = "may be on a different edge than was picked: [50, 0, 60]; check it, or pick it again";
     let mut s = extended();
-    let picked = kept(&s, "Extend1");
     set(&mut s, "W", "50 mm");
-    assert_eq!(said(&mut s, "Extend1"), warned);
-    redefine(&mut s, "Extend1", "surface.extend", &json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": "5 mm"}));
-    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 55.0, 0.0, 60.0]);
-    assert_eq!(kept(&s, "Extend1"), picked);
-    assert_eq!(said(&mut s, "Extend1"), warned);
+    let old = numbered(&s, 3);
+    for (mut s, warned, [x, z]) in [(s, "", [50.0, 65.0]), (old, warned, [55.0, 60.0])] {
+        let picked = kept(&s, "Extend1");
+        assert_eq!(said(&mut s, "Extend1"), warned);
+        redefine(&mut s, "Extend1", "surface.extend", &json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": "5 mm"}));
+        assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, x, 0.0, z]);
+        assert_eq!(kept(&s, "Extend1"), picked);
+        assert_eq!(said(&mut s, "Extend1"), warned);
+    }
     let (mut s, params) = spanned();
-    let picked = kept(&s, "Span");
     set(&mut s, "W", "50 mm");
-    assert_bounds(&mut s, "Strip", [0.0, 0.0, 0.0, 100.0, 30.0, 200.0]);
-    assert_eq!(said(&mut s, "Span"), warned);
-    redefine(&mut s, "Span", "surface.boundary", &params);
-    assert_bounds(&mut s, "Strip", [0.0, 0.0, 0.0, 100.0, 30.0, 200.0]);
-    assert_eq!(kept(&s, "Span"), picked);
-    assert_eq!(said(&mut s, "Span"), warned);
+    let old = numbered(&s, 3);
+    for (mut s, warned, low) in [(s, "", 60.0), (old, warned, 0.0)] {
+        let picked = kept(&s, "Span");
+        assert_bounds(&mut s, "Strip", [0.0, 0.0, low, 100.0, 30.0, 200.0]);
+        assert_eq!(said(&mut s, "Span"), warned);
+        redefine(&mut s, "Span", "surface.boundary", &params);
+        assert_bounds(&mut s, "Strip", [0.0, 0.0, low, 100.0, 30.0, 200.0]);
+        assert_eq!(kept(&s, "Span"), picked);
+        assert_eq!(said(&mut s, "Span"), warned);
+    }
+}
+
+/// A window, which shows a design another build saved as it was saved and rebuilds it beside.
+fn window(path: &std::path::Path) -> Session {
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// SolidCraft 0.75.0 cut 75 mm² off the right leg of the sheet U with its extension, which it held by
+/// an edge's number (#42540): 1375 for 1450. The window shows and keeps the 1375. Saved and opened
+/// again, the sheet is as it was kept and nothing is said a second time.
+#[test]
+fn an_extension_kept_as_saved_stays_so_when_saved_and_opened_again() {
+    let area = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "U").unwrap()["area_mm2"].as_f64().unwrap()
+    };
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-up-to-spline-wall-on-rim-0.75.0.sc");
+    let mut s = window(&fixture);
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("U came out differently"), "{said}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kept.sc");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut again = window(&path);
+    assert!((area(&mut again) - 1375.0).abs() < 1e-6, "{}", area(&mut again));
+    let said = again.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((area(&mut again) - 1375.0).abs() < 1e-6, "{}", area(&mut again));
+}
+
+/// `doc` in a file whose saved model another build made, which kept no place around the rim for its
+/// sheets.
+fn saved_without_anchors(dir: &std::path::Path, doc: &Document) -> std::path::PathBuf {
+    fn without_anchors(v: &mut Value) {
+        match v {
+            Value::Object(map) => {
+                map.remove("rim_anchor");
+                map.remove("rim_anchor_records");
+                map.values_mut().for_each(without_anchors);
+            }
+            Value::Array(all) => all.iter_mut().for_each(without_anchors),
+            _ => {}
+        }
+    }
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(doc);
+    let mut saved = model.saved(doc).unwrap();
+    without_anchors(&mut saved.records);
+    crate::cmd::open_kept_tests::with_stale_model(dir, "old.sc", doc, &saved)
+}
+
+/// The upright sheet with its top edge extended by 10 mm, the edge held by its number, third along x,
+/// as releases before rims had names saved it, and the name without its number.
+fn extended_by_number() -> (Document, String) {
+    let mut old: Value = serde_json::from_str(&extended().doc.to_json()).unwrap();
+    let f = old["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let name = f["edge_names"][0].as_str().and_then(|n| n.split_once("#[rim:4:")).unwrap().0.to_string();
+    f["edge_names"] = json!([format!("{name}~3")]);
+    f.as_object_mut().unwrap().remove("numbered_edges");
+    (Document::from_json(&old.to_string()).unwrap(), name)
+}
+
+/// The upright sheet with its top edge extended by 10 mm, saved by a build that kept no place around
+/// the rim for the sheet and held the edge by its number, third along x. The window shows it as saved
+/// and the rebuild finds nothing different. Saved and opened again, the extension has the edge's name
+/// around the rim, so 140 high, where the third edge is the right-hand one, it is still the top edge
+/// that is extended: 150 high.
+#[test]
+fn an_extension_held_by_its_number_gets_its_name_after_a_save_and_open() {
+    let (old, name) = extended_by_number();
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = window(&saved_without_anchors(dir.path(), &old));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    assert_eq!(kept(&s, "Extend1").1, [format!("{name}~3")]);
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 70.0]);
+    let path = dir.path().join("again.sc");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut again = window(&path);
+    again.settle_recheck(true);
+    assert!(kept(&again, "Extend1").1[0].contains("#[rim:4:"), "{:?}", kept(&again, "Extend1"));
+    set(&mut again, "H", "140 mm");
+    assert_bounds(&mut again, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 150.0]);
+}
+
+/// The upright sheet alone, saved by such a build, and its top edge extended in the window while
+/// the rebuild still runs: the sheet has no rim to name the edge by, so the pick has its number. Saved
+/// and opened again it has the name, on the same edge: 140 high, it is the top that gets the 10 mm.
+#[test]
+fn an_edge_picked_before_the_rebuild_ends_gets_its_name_after_a_save_and_open() {
+    let mut old = Session::default();
+    upright(&mut old);
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = window(&saved_without_anchors(dir.path(), &old.doc));
+    assert!(s.rechecking());
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": "10 mm"}));
+    assert!(kept(&s, "Extend1").1[0].ends_with("~3"), "{:?}", kept(&s, "Extend1"));
+    let path = dir.path().join("again.sc");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut again = window(&path);
+    again.settle_recheck(true);
+    assert!(kept(&again, "Extend1").1[0].contains("#[rim:4:"), "{:?}", kept(&again, "Extend1"));
+    assert_bounds(&mut again, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 70.0]);
+    set(&mut again, "H", "140 mm");
+    assert_bounds(&mut again, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 150.0]);
+}
+
+/// The same design with the rebuild taken: the sheet has its anchor now and the extension the edge's name,
+/// and nothing is unsaved. An edit of the distance that leaves the pick alone, by its field or by OK in the
+/// window with the saved point, keeps the name, and so does a save and an open.
+#[test]
+fn the_rebuild_gives_the_edge_its_name_and_a_changed_distance_keeps_it() {
+    let (old, name) = extended_by_number();
+    for by_window in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = window(&saved_without_anchors(dir.path(), &old));
+        s.settle_recheck(true);
+        assert!(!s.rechecking());
+        let named = [format!("{name}#[rim:4:base]~3")];
+        assert_eq!(kept(&s, "Extend1").1, named);
+        assert!(!s.is_dirty());
+        if by_window {
+            redefine(&mut s, "Extend1", "surface.extend", &json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": "5 mm"}));
+        } else {
+            run(&mut s, "timeline.edit", json!({"feature": "Extend1", "set": {"distance": "5 mm"}}));
+        }
+        assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 65.0]);
+        assert_eq!(kept(&s, "Extend1").1, named, "window {by_window}");
+        let path = dir.path().join("again.sc");
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut again = window(&path);
+        again.settle_recheck(true);
+        assert_eq!(kept(&again, "Extend1").1, named, "window {by_window}, opened again");
+        set(&mut again, "H", "140 mm");
+        assert_bounds(&mut again, "Sheet", [0.0, 0.0, 0.0, 100.0, 0.0, 145.0]);
+    }
+}
+
+/// `extend-side-gone-0.77.0.sc`, saved by the 0.77.0 release CLI (`solidcraft-cli run --save`): a sheet
+/// of 100 x 60 with 10 mm added past its top edge, picked at (50, 60, 0), whose sketch then got a corner
+/// at (60, 90) in place of that edge. The edge's number was the bottom edge's from then on, so
+/// 0.77.0 extended that, and said nothing: 6000 + 1500 + 1000 = 8500. The design is shown so and stays so
+/// after the rebuild beside the window, and when saved and opened again. 0.77.0 kept no place for the
+/// pick (`edge_refs`), so nothing tells that it is another edge, and there is no warning.
+///
+/// The rebuild gives the bottom edge its name, the first of five sides from l1. With the outline drawn
+/// back to four sides that name finds nothing, and the pick's point takes the top edge again:
+/// 6000 + 1000 = 7000.
+#[test]
+fn a_design_saved_with_the_picked_side_gone_stays_as_it_was_saved() {
+    let area = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-side-gone-0.77.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("again.sc");
+    for path in [&fixture, &again] {
+        let mut s = window(path);
+        for rebuilt in [false, true] {
+            if rebuilt {
+                let told = s.settle_recheck(true).join(" ");
+                assert!(!told.contains("came out differently"), "{path:?}: {told}");
+            }
+            assert!((area(&mut s) - 8500.0).abs() < 1e-6, "{path:?}, rebuilt {rebuilt}: {}", area(&mut s));
+            assert_eq!(said(&mut s, "Extend1"), "", "{path:?}, rebuilt {rebuilt}");
+        }
+        assert_eq!(kept(&s, "Extend1").1, ["F2:face:0#[rim:5:l1]~1"], "{path:?}");
+        run(&mut s, "file.save_as", json!({"path": again}));
+    }
+    let mut s = window(&again);
+    s.settle_recheck(true);
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["m1", "m2"]}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 60], [0, 60]], "closed": false, "ids": ["m3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(said(&mut s, "Extend1"), "");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 100.0, 70.0, 0.0]);
+    assert!((area(&mut s) - 7000.0).abs() < 1e-6, "{}", area(&mut s));
 }

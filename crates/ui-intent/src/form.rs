@@ -470,20 +470,19 @@ pub enum Accessory<'a> {
         selected: &'a mut usize,
         options: Vec<ModeOption<'a>>,
     },
-    /// Fields that scroll by themselves in the room the form has left, so that what is above them
-    /// stays in place; at least `least_rows` control rows high.
-    Results {
-        least_rows: usize,
-        children: Vec<Field<'a>>,
-    },
     Readouts {
         namespace: &'a str,
         /// Names that wrap to the width instead of a name and its value on one line: for names too
         /// long to cut short (a refusal's faces).
         wrapped: bool,
+        /// The label of a [`Readout::action`] whose room each row has before Copy, with the button or
+        /// without, so that the values of several readouts line up; empty for no such room.
+        room: &'a str,
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
+        /// The row whose [`Readout::action`] was pressed.
+        acted: &'a mut Option<usize>,
     },
     ValidatedExpression {
         label: &'a str,
@@ -529,6 +528,8 @@ pub enum Accessory<'a> {
         items: Vec<CatalogItem>,
         selected: Option<&'a str>,
         chosen: &'a mut Option<String>,
+        /// Set when the row was chosen by a double-click.
+        activated: &'a mut bool,
         visible_rows: usize,
     },
     /// A named preset can be recalled, or the edited parameters saved over the selected entry.
@@ -716,6 +717,7 @@ pub struct ModeOption<'a> {
 }
 
 /// A named value that can be copied, selected or linked to an object under the pointer.
+#[derive(Default)]
 pub struct Readout {
     pub key: String,
     pub name: String,
@@ -728,6 +730,22 @@ pub struct Readout {
     /// Drawn in the error colour: a row standing for something refused (a face the view rings
     /// in that colour while the row is under the pointer).
     pub flagged: bool,
+    /// The row's own button at its end, such as Keep.
+    pub action: Option<ReadoutAction>,
+    /// A line under the row, such as why it has no value: in the error colour when `flagged`.
+    pub note: Option<String>,
+}
+
+/// A button at the end of a [`Readout`]'s row. `{namespace}:{key}:{row key}` names it for
+/// automation.
+pub struct ReadoutAction {
+    pub key: &'static str,
+    pub label: String,
+    /// Drawn in place of the label.
+    pub icon: Option<&'static str>,
+    /// What it does, or why it is off.
+    pub help: String,
+    pub enabled: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.
@@ -945,10 +963,7 @@ impl<'a> Field<'a> {
             | Element::Reference { children, .. }
             | Element::Group { children, .. }
             | Element::Accessory(
-                Accessory::Scroll { children, .. }
-                | Accessory::Results { children, .. }
-                | Accessory::CountedSection { children, .. }
-                | Accessory::Managed { children, .. },
+                Accessory::Scroll { children, .. } | Accessory::CountedSection { children, .. } | Accessory::Managed { children, .. },
             ) => children,
             _ => &[],
         }
@@ -961,10 +976,7 @@ impl<'a> Field<'a> {
             | Element::Reference { children, .. }
             | Element::Group { children, .. }
             | Element::Accessory(
-                Accessory::Scroll { children, .. }
-                | Accessory::Results { children, .. }
-                | Accessory::CountedSection { children, .. }
-                | Accessory::Managed { children, .. },
+                Accessory::Scroll { children, .. } | Accessory::CountedSection { children, .. } | Accessory::Managed { children, .. },
             ) => Some(children),
             _ => None,
         }
