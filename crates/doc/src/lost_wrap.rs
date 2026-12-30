@@ -146,11 +146,12 @@ impl<'a> LostWrap<'a> {
     fn read_all(mut text: &'a str) -> Option<Vec<Self>> {
         let mut out = Vec::new();
         loop {
-            if let Some(last) = Self::read(text) {
-                out.push(last);
+            // The shortest first: read whole, two that begin and end alike look like one with a long body.
+            let next = text.match_indices("; ").find_map(|(at, joint)| Some((Self::read(text.get(..at)?)?, text.get(at + joint.len()..)?)));
+            let Some((one, rest)) = next else {
+                out.push(Self::read(text)?);
                 return Some(out);
-            }
-            let (one, rest) = text.match_indices("; ").find_map(|(at, joint)| Some((Self::read(text.get(..at)?)?, text.get(at + joint.len()..)?)))?;
+            };
             out.push(one);
             text = rest;
         }
