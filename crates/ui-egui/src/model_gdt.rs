@@ -16,7 +16,8 @@
 //! - Once Feature is picked, the box follows the pointer on that plane and a click places it; Move
 //!   places it again. The fields are the drawing's own editor ([`gdt::fields`]), never a copy.
 //! - A click on a placed frame or datum opens the same tool on it: OK runs `annotation.frame.edit` or
-//!   `annotation.datum.edit`, and a new pick in Feature changes what it controls.
+//!   `annotation.datum.edit`, and a new pick in Feature changes what it controls. Its own box covers
+//!   what is behind it: nothing there is picked through it ([`owns_pointer`]).
 //! - Annotation Plane: pick an origin or construction plane or a planar face, or choose a standard
 //!   view's plane (or one the design has, which is made active again, never doubled); OK makes
 //!   it and makes it the active plane of Annotate mode, whose tools then put annotations on it.
@@ -836,12 +837,16 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
 /// A click in the view: places the open tool's box on its plane while it waits for its place, picks
 /// the plane dimension clicked into its Feature, or,
 /// with no tool open, opens the tool on the placed frame or datum clicked. True when it took the
-/// click.
-pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p: Pos2) -> bool {
+/// click. The second click of a double-click (`double`) goes with the first, which opened the tool
+/// or placed the box: Feature never picks with it, also where the hand drifted off the box (#44085).
+pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p: Pos2, double: bool) -> bool {
     match app.dialog.as_ref() {
         Some(d) => {
             let DialogKind::ModelGdt(k) = &d.kind else { return false };
             if !k.placing(&d.inputs) {
+                if double && k.what == What::Gdt {
+                    return true;
+                }
                 let Some((plane, id, _)) = dimension_at(app, window, p) else { return false };
                 pick_dimension(app, plane, &id);
                 return true;
@@ -871,6 +876,43 @@ pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p
             None => false,
         },
     }
+}
+
+/// Whether the open tool's frame or datum, standing at its place, has its box under `p`: it covers
+/// the model there, so nothing behind it lights up or is picked (#44085). While the next click places
+/// it, the box follows the pointer and covers nothing.
+pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(d) = app.dialog.as_ref() else { return false };
+    let DialogKind::ModelGdt(k) = &d.kind else { return false };
+    if k.what != What::Gdt || k.placing(&d.inputs) {
+        return false;
+    }
+    let Some([x, y]) = k.at else { return false };
+    let Some((_, plane)) = on(app, k, &d.inputs) else { return false };
+    own_box(app, k, &d.inputs, proj, plane.to_world(Vec2::new(x, y))).is_some_and(|b| b.rect.expand(model_annotations::pad(b.scale)).contains(p))
+}
+
+/// The open tool's frame or datum as the view draws it.
+struct OwnBox {
+    kind: model_annotations::Kind,
+    layout: rules::Layout,
+    rect: egui::Rect,
+    /// Screen points per paper mm.
+    scale: f32,
+}
+
+/// The open tool's frame or datum with its place at `at` in the design. None while its fields make
+/// none.
+fn own_box(app: &SolveApp, k: &Tool, inputs: &[SelInput], proj: &Proj, at: Vec3) -> Option<OwnBox> {
+    let standard = standard(app, component(app, k, inputs));
+    let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
+    let (layout, kind) = match k.fields.kind {
+        Kind::Frame => (drawing_scene::gdt::frame_items(&k.fields.frame(standard).ok()?).ok()?, model_annotations::Kind::Frame),
+        Kind::Datum => (rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok()?, model_annotations::Kind::Datum),
+    };
+    let scale = model_annotations::view_pixels_per_mm(app, proj);
+    let rect = model_annotations::box_rect(kind, proj.to_screen(at)?, layout.size_mm, scale);
+    Some(OwnBox { kind, layout, rect, scale })
 }
 
 /// Each frame: the open tool's frame or datum as it will stand, on its plane at the pointer while it
@@ -914,16 +956,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         crate::scenario::publish_rect("viewport:model_gdt_preview", egui::Rect::from_center_size(at, egui::vec2(12.0, 12.0)));
         return;
     }
-    let standard = standard(app, component(app, k, &d.inputs));
-    let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
-    let (layout, kind) = match k.fields.kind {
-        Kind::Frame => (k.fields.frame(standard).ok().and_then(|f| drawing_scene::gdt::frame_items(&f).ok()), model_annotations::Kind::Frame),
-        Kind::Datum => (rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok(), model_annotations::Kind::Datum),
-    };
-    let Some(layout) = layout else { return };
-    let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
-    let scale = model_annotations::view_pixels_per_mm(app, proj);
-    let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
+    let Some(OwnBox { kind, layout, rect, scale }) = own_box(app, k, &d.inputs, proj, plane.to_world(local)) else { return };
     let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
     let on_face = match selection::items(&d.inputs, 0).first() {
         Some(sel) => matches!(sel, Sel::Face { .. }),
