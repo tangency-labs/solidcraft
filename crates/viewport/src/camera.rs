@@ -102,6 +102,15 @@ pub fn ease_in_out(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Whether any part of a pointer step reaches the dial's central circle.
+pub fn dial_enters_circle(centre: [f64; 2], from: [f64; 2], to: [f64; 2], radius: f64) -> bool {
+    let point = |p: [f64; 2]| Vec3::new(p[0], p[1], 0.0);
+    // By its path: imported, the trait's `dot`, `dist` and others would clash with `Vec3Ops`.
+    let distance = cad_geom::vec_geom::Vec3Geom::dist_to_segment(point(centre), point(from), point(to));
+    // Not `<=`: a point that isn't a number has to count as inside, so that `dial_turn` gives 0.
+    !(distance > radius.max(0.0))
+}
+
 /// How far a pointer moving from `from` to `to` turned around `centre`, as a dial turns: the
 /// signed angle (radians) between the two directions from the centre, positive clockwise on a
 /// screen whose y grows downwards (the way [`Camera::roll_by`] turns the picture). Motion straight
@@ -112,19 +121,8 @@ pub fn ease_in_out(t: f64) -> f64 {
 pub fn dial_turn(centre: [f64; 2], from: [f64; 2], to: [f64; 2], dead_zone: f64) -> f64 {
     let (ax, ay) = (from[0] - centre[0], from[1] - centre[1]);
     let (bx, by) = (to[0] - centre[0], to[1] - centre[1]);
-    let zone = dead_zone.max(0.0);
-    let near = |x: f64, y: f64| !(x.hypot(y) > zone);
-    if near(ax, ay) || near(bx, by) {
+    if dial_enters_circle(centre, from, to, dead_zone) {
         return 0.0;
-    }
-    // The point of the step nearest the centre: the segment's parameter, clamped to its ends.
-    let (dx, dy) = (bx - ax, by - ay);
-    let length2 = dx * dx + dy * dy;
-    if length2 > 0.0 {
-        let t = (-(ax * dx + ay * dy) / length2).clamp(0.0, 1.0);
-        if near(ax + dx * t, ay + dy * t) {
-            return 0.0;
-        }
     }
     let turn = (ax * by - ay * bx).atan2(ax * bx + ay * by);
     if turn.is_finite() { turn } else { 0.0 }
@@ -1072,6 +1070,15 @@ impl Camera {
         }
         to
     }
+    /// The same camera looking from direction `back` (target → eye) with `up` at the top of the
+    /// screen, as far as it lies in the screen. `None` when `up` runs along the view, so that it
+    /// says nothing about the top, or a direction isn't finite and nonzero.
+    pub fn looking_from_with_top(&self, back: Vec3, up: Vec3) -> Option<Camera> {
+        let angles = cad_geom::view_orientation::eye_angles(self.to_frame(back), Vec3::ZERO, Some(self.to_frame(up))).ok()?;
+        let to = Camera { yaw: angles.yaw, pitch: angles.pitch, roll: angles.roll, ..*self };
+        // Already looking there: this only stores the turn of a view straight up or down upright.
+        Some(to.turned_to(back, false))
+    }
     /// The same camera looking from direction `back` (target → eye). Straight up or down
     /// keeps the yaw, rounded to the nearest quarter turn so the view stays square.
     pub fn looking_from(&self, back: Vec3) -> Camera {
@@ -1647,6 +1654,21 @@ mod tests {
     }
 
     #[test]
+    fn dial_entry_counts_a_crossing_or_tangent_but_not_a_near_miss() {
+        let c = [20., 30.];
+        assert!(dial_enters_circle(c, [10., 30.], [30., 30.], 5.));
+        assert!(dial_enters_circle(c, [10., 35.], [30., 35.], 5.));
+        assert!(!dial_enters_circle(c, [10., 36.], [30., 36.], 5.));
+        assert!(!dial_enters_circle(c, [10., 30.], [10., 30.], 5.));
+        // A step of no length counts by its point, inside or exactly on the rim.
+        assert!(dial_enters_circle(c, [22., 31.], [22., 31.], 5.));
+        assert!(dial_enters_circle(c, [25., 30.], [25., 30.], 5.));
+        // A point that isn't a number counts as inside.
+        assert!(dial_enters_circle(c, [f64::NAN, 30.], [30., 36.], 5.));
+        assert!(dial_enters_circle(c, [10., 36.], [30., f64::NAN], 5.));
+    }
+
+    #[test]
     fn a_dial_turn_follows_the_pointer_around_the_centre_and_ignores_the_middle() {
         use std::f64::consts::FRAC_PI_2;
         let c = [400.0, 300.0];
@@ -1957,6 +1979,35 @@ mod tests {
             let mut near = Camera { fov, distance: 1.5e-3, ..Camera::default() };
             near.zoom_at(0.5, None);
             assert_eq!(near.distance, 1e-3);
+        }
+    }
+
+    /// #38905: the top asked for points up the screen from every direction, a top or bottom view
+    /// stays stored upright, and a direction along the view says nothing about its top.
+    #[test]
+    fn looking_from_with_top_puts_a_direction_at_the_top_of_the_screen() {
+        let own = ViewFrame::new(-Vec3::Y, Vec3::X).unwrap();
+        let ways = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(-0.6, 0.0, 0.8), Vec3::new(1.0, -2.0, 0.5), Vec3::new(3.0, 1.0, -7.0)];
+        for (axis, frame) in [(UpAxis::Z, None), (UpAxis::Y, None), (UpAxis::Z, Some(own))] {
+            let cam = Camera { yaw: 0.6, pitch: 0.5, roll: 1.1, distance: 77.0, fov: 0.6, up: axis, frame, ..Camera::default() };
+            for back in ways.into_iter().flat_map(|v| [v, -v]) {
+                let from = back.normalized().unwrap();
+                assert_eq!(cam.looking_from_with_top(back, back * 3.0), None);
+                assert_eq!(cam.looking_from_with_top(back, back * -1.0), None);
+                for top in ways.into_iter().filter(|top| top.normalized().unwrap().cross(from).len() > 1e-6) {
+                    let to = cam.looking_from_with_top(back, top).unwrap();
+                    let up = (top - from * top.dot(from)).normalized().unwrap();
+                    assert!(to.back().dist(from) < 1e-9 && to.basis().1.dist(up) < 1e-9, "{back:?} {top:?}: {to:?}");
+                    assert_eq!((to.target, to.distance, to.fov, to.up, to.frame), (cam.target, cam.distance, cam.fov, cam.up, cam.frame));
+                    if (to.pitch.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+                        assert_eq!(to.roll, 0.0, "straight up or down the heading holds the turn");
+                    }
+                }
+            }
+        }
+        for bad in [Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0)] {
+            assert_eq!(Camera::default().looking_from_with_top(bad, Vec3::Z), None);
+            assert_eq!(Camera::default().looking_from_with_top(Vec3::Z, bad), None);
         }
     }
 

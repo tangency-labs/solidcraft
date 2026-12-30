@@ -9,8 +9,9 @@
 //!    here.
 //! 2. Format (`cargo xtask fmt`, and solidcore/ when it changed).
 //! 3. The quick repository checks of `cargo xtask ci`: assets, lists, skills, layers,
-//!    ui-containers, mesh-decisions, raw-files; shared, building each shared crate the change can affect on
-//!    its own; licences when a manifest or the lockfile changed, icons when an icon file changed.
+//!    ui-containers, mesh-decisions, raw-files, step-records; shared, building each shared crate
+//!    the change can affect on its own; licences when a manifest or the lockfile changed, icons
+//!    when an icon file changed.
 //! 4. `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as `cargo xtask ci`
 //!    runs it (and reusing its build), so a change that breaks a dependent crate still fails.
 //! 5. The selected packages' tests, with nextest's `ci` profile (no heavy tests), from the
@@ -141,6 +142,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     step("ui-modules", crate::ui_modules::run(root, o.base.as_deref()));
     step("mesh-decisions", crate::mesh_decisions::run(root));
     step("raw-files", crate::raw_files::run(root, &[]));
+    let base: Vec<&str> = o.base.as_deref().map(|b| vec!["--base", b]).unwrap_or_default();
+    step("step-records", crate::step_records::run(root, &base));
     let manifests = paths.iter().any(|p| p == "Cargo.lock" || p == "Cargo.toml" || (p.ends_with("/Cargo.toml") && !p.starts_with("solidcore/")));
     step("shared", crate::shared::check(root, Some(&paths), crate::shared::Tests::Build));
     if manifests {

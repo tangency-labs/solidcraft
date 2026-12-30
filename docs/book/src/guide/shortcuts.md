@@ -73,9 +73,9 @@ Keys handled by the window itself:
 |---|---|
 | S | command search under the ribbon search field |
 | V | show or hide the selected bodies, sketches and planes; with a right-click menu open, its Show/Hide (a folder, the Origin folder, an origin plane) |
-| F2 | rename the selected browser or timeline item; with several bodies selected, all of them: the first takes the name, the others `name (2)`, `name (3)`…, as **Rename Selected Bodies** does in a selected body's menu |
+| F2 | rename the selected browser or timeline item; with several bodies selected, all of them: the first takes the name, the others `name (2)`, `name (3)`…, as **Rename Selected Bodies** does in a selected body's menu; on a component whose instance has a name of its own, as from a STEP file, that instance |
 | F6 | fit the view to the selection, or to everything shown when nothing is selected; with a drawing open, fit the sheet (as End does) |
-| ← → ↑ ↓ | turn the view 15° (with Shift, a quarter turn); while the Browser has the keyboard (after a click on one of its rows, until a click elsewhere), ↑ ↓ step through its rows, ← closes an open row or goes out to the row holding it (a body to its folder, a part to its assembly), → opens a closed row or goes in to its first row, Enter opens the selected item as a double click does, and the view stays still. Every row is a stop: an item (a body, a part, a joint) is selected, a folder is outlined and selects nothing (Preferences › Navigation › *Arrow keys move through the Browser while it has focus*) |
+| ← → ↑ ↓ | turn the view 15° (with Shift, a quarter turn); while the Browser has the keyboard (after a click on one of its rows, until a click elsewhere), ↑ ↓ step through its rows, ← closes an open row or goes out to the row holding it (a body to its folder, a part to its assembly), → opens a closed row or goes in to its first row, Shift+↑ ↓ extend the selection, Enter opens the selected item as a double click does, and the view stays still, also with Ctrl or Alt held. Every row is a stop: an item (a body, a part, a joint) is selected, a folder is outlined and selects nothing (Preferences › Navigation › *Arrow keys move through the Browser while it has focus*) |
 | Ctrl+← → ↑ ↓ | pan the view |
 | Alt+← → | roll the view 15° about the line of sight (with Shift, a quarter turn) |
 | PageUp / PageDown | zoom in / out |
@@ -105,6 +105,7 @@ Mouse and touch:
 | Click again on the same spot | select the next thing under the cursor (click cycling) |
 | Hold the left button still (long-press on touch), or right-click › Select Other… | list everything under the cursor to pick from |
 | Double-click a sketch curve or edge | select its chain or tangent loop |
+| Double-click an origin plane in an empty design | start the first sketch on it |
 | Right-click in the view with a dialog open | go on to the dialog's next empty selection box; once every box has something, OK. An empty box the feature needs stays, and the status line says what to pick (off by default; turn it on in Preferences › General › Dialogs › Right-click confirms dialog inputs) |
 | Double-click the middle button | go Home: the home view, framing everything shown (Preferences › Navigation › Middle double-click: Home, Fit or Off) |
 

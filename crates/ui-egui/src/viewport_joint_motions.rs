@@ -131,11 +131,13 @@ pub(crate) fn follow(app: &mut SolveApp) {
 }
 
 /// The design, world and uncaptured moves the frames shown now began on: a joint drag's, a joint
-/// handle drag's, the Motion Study dialog's steps or the steps `motion.play` previews.
+/// handle drag's, the Motion Study dialog's steps, a drag's release still computing or the steps
+/// `motion.play` previews.
 fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
     crate::joint_drag::began_on(app)
         .or_else(|| crate::joint_handles::began_on(app))
         .or_else(|| crate::dialogs_motion::began_on(app))
+        .or_else(|| crate::joint_drag::released_on(app))
         // A step that shows poses is drawn from the placed world: the GPU moves only occurrences.
         .or_else(|| play_preview(app).filter(|p| !p.poses).map(|p| (&p.design, &p.world, &p.pending)))
 }
@@ -343,13 +345,14 @@ fn first_path(doc: &Document, comp: u64) -> Vec<u64> {
 /// the CPU from where they are (a section's outlines, an analysis's colours, a preview, an open
 /// dialog's feedback, kept print faces, a face or an edge lit on a moving part, a sketch or
 /// construction moving with one, the picture while a design opens, Wireframe's outlines on
-/// curved surfaces, #12789, see-through moving bodies where their order is sorted on the CPU).
+/// curved surfaces, #12789, in the whole view or on a moving body alone, see-through moving bodies where their order is sorted on the CPU).
 fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
     // See-through surfaces blended without sorting need nothing from the CPU.
     let sorted_on_the_cpu = !app.viewport.gpu.is_some_and(|g| g.oit);
     !l.stale
         && !(l.see_through && sorted_on_the_cpu)
         && app.ui.visual_style != 2
+        && !l.world.bodies.iter().zip(&l.carried).any(|(b, carrier)| carrier.is_some() && super::body_style(app, b.definition_name()) == 2)
         // A dialog draws what it previews or picks where the world shown has it.
         // The Motion Study dialog shows its steps only as these moves (`dialogs_motion::began_on`).
         && (app.dialog.is_none() || crate::dialogs_motion::began_on(app).is_some())

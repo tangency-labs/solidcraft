@@ -94,7 +94,7 @@ fn circle_holes_touching(shift: f64) -> brep::Brep {
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: false }],
         });
-        sides.push(brep::OrientedEdge { edge: position, forward: true, pcurve: brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![*a, *b] } });
+        sides.push(brep::OrientedEdge { edge: position, forward: true, pcurve: brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![*a, *b] }.into() });
     }
     let mut loops = vec![Loop::Edges { edges: sides }];
     // Top, left, bottom, right, top again: the side midpoints in the circle's turning order.
@@ -113,14 +113,14 @@ fn circle_holes_touching(shift: f64) -> brep::Brep {
         vertices.push(brep::Vertex { point: [centre[0], centre[1] + 0.5, 0.0], tolerance: tol });
         edges.push(brep::Edge {
             curve: Curve::Circle { frame: brep::Frame { origin: [centre[0], centre[1], 0.0], x_axis: [0.0, 1.0, 0.0], y_axis: [-1.0, 0.0, 0.0] }, radius: 0.5 },
-            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }),
+            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }.into()),
             interval: [0.0, 1.0],
             vertices: [vertex, vertex],
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: hole, position: 0, upper: true }],
         });
         let edge = u32::try_from(edges.len() - 1).unwrap();
-        loops.push(Loop::Edges { edges: vec![brep::OrientedEdge { edge, forward: false, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control } }] });
+        loops.push(Loop::Edges { edges: vec![brep::OrientedEdge { edge, forward: false, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control }.into() }] });
     }
     brep::Brep {
         version: brep::VERSION,
@@ -215,14 +215,14 @@ fn circle_holes_touching_and_a_lune(shift: f64) -> brep::Brep {
         let (curve, control) = arc(h, c);
         b.edges.push(brep::Edge {
             curve,
-            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }),
+            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }.into()),
             interval: [0.0, 1.0],
             vertices: [first, first + 1],
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face, r#loop: 0, position, upper: !forward }],
         });
         let edge = u32::try_from(b.edges.len() - 1).unwrap();
-        sides.push(brep::OrientedEdge { edge, forward, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control } });
+        sides.push(brep::OrientedEdge { edge, forward, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control }.into() });
     }
     b.faces.push(brep::Face {
         surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
@@ -485,7 +485,7 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
             tolerance: tol,
             uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: !forward }],
         });
-        uses.push(brep::OrientedEdge { edge: position, forward, pcurve });
+        uses.push(brep::OrientedEdge { edge: position, forward, pcurve: pcurve.into() });
     }
     brep::Brep {
         version: brep::VERSION,
@@ -501,7 +501,7 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
                 u_knots: arc_knots,
                 v_knots: vec![0.0, 0.0, 1.0, 1.0],
                 homogeneous: (0..=8).map(|i| vec![control(radius, 0.0, i), control(radius, height, i)]).collect(),
-            }),
+            }.into()),
             domain: [[0.0, 1.0], [0.0, 1.0]],
             loops: vec![Loop::Edges { edges: uses }],
         }],
@@ -689,6 +689,30 @@ fn a_boundary_side_whose_chord_passes_a_node_inside_is_asked_to_be_halved() {
     assert!(turned_sides(&face, &plan(0.9)).is_empty());
 }
 
+/// An export asks for no node where a triangle is turned by next to nothing (#33085): on a flat ring
+/// 3 mm out, a node 0.00001 mm past the chord of a side turns a triangle of that height. Its side is
+/// asked for when every turned triangle counts, and not when one has to be 0.0001 mm high. A node
+/// 0.05 mm past the chord is asked for either way.
+#[test]
+fn a_triangle_turned_by_less_than_the_least_height_asks_for_no_node() {
+    let face = poles::Face::new(
+        EvalSurface::Revolved {
+            profile: solidcore::eval::plan::EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[2.0, 0.0, 0.0, 1.0], [3.0, 0.0, 0.0, 1.0]] },
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap: false,
+        },
+        1e-6,
+    );
+    let point = |u: f64, v: f64| face.derivs(u, v).expect("evaluates").0;
+    let fixed = [point(1.0, 0.0), point(1.0, 0.4)];
+    // The chord's middle lies at radius 3 cos 0.2; u is the radius less 2.
+    let chord = 3.0 * det::cos(0.2) - 2.0;
+    let asked = |past: f64, least: f64| turned_sides_of(&face, &fixed, &[[1.0, 0.0], [1.0, 0.4], [chord + past, 0.2]], &[[0, 1, 2]], least).len();
+    assert_eq!([asked(1e-5, 0.0), asked(1e-5, 1e-4), asked(0.05, 0.0), asked(0.05, 1e-4)], [1, 0, 1, 1]);
+}
+
 /// A flat face asks for no size: a box's faces are meshed as their boundary alone, two
 /// triangles each (#13266), at the display and the export tolerance alike.
 #[test]
@@ -740,7 +764,7 @@ fn an_arc_is_divided_the_same_with_and_without_its_direction() {
                         let point = |t: f64| Vec3::new(r * det::cos(angle(t)), r * det::sin(angle(t)), 0.0);
                         let at = |t: f64| -> Result<Vec3> { Ok(point(t)) };
                         let along = |t: f64| Some(Vec3::new(-r * det::sin(angle(t)), r * det::cos(angle(t)), 0.0) * speed(t));
-                        let rules = size::Rules { tol: chord, max_len: f64::INFINITY, turn };
+                        let rules = size::Rules { tol: chord, max_len: f64::INFINITY, turn, focus: None };
                         let initial = if share == 1.0 { 4 } else { 1 };
                         let nodes = |direction: &dyn Fn(f64) -> Option<Vec3>| {
                             let between = edges::Between { direction, strays: &|_, _| false };
@@ -849,7 +873,7 @@ mod refusals {
     fn move_pcurve(b: &mut brep::Brep, face: usize, du: f64) -> u32 {
         let Loop::Edges { edges } = &mut b.faces[face].loops[0] else { panic!("an edge loop") };
         let oe = &mut edges[0];
-        match &mut oe.pcurve {
+        match &mut *oe.pcurve {
             brep::Curve2::Spline { points, .. } => {
                 for p in points.iter_mut() {
                     p[0] += du;
@@ -1807,7 +1831,7 @@ fn edge_gaps_are_those_of_every_chord_measured_directly() {
     for name in ["box_with_hole", "plate_with_holes_touching_at_points", "plate_990_with_small_hole", "cylinder_with_cross_hole", "disc_with_boss_tangent_inside_its_rim", "smlib_coil_lower_half", "smlib_thread_in_bore", "smlib_thread_run_out", "torus_22_4"] {
         let b = fixture(name);
         let tol = 1e-3 * size_of(name);
-        let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None };
+        let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None, focus: None };
         let nodes: Vec<edges::Nodes> = (0..b.edges.len()).map(|e| edges::sample_edge(&b, e, &rules, f64::INFINITY).unwrap()).collect();
         for reach in [2.0 * tol, 50.0 * tol, 500.0 * tol, 8e307] {
             let gaps = edge_gaps(&b, &nodes, reach);
@@ -1958,7 +1982,7 @@ fn twisted_tip(to_pole: bool) -> brep::Brep {
         let k = k as u32;
         let used = brep::EdgeUseRef { face: 0, r#loop: 0, position: k, upper: !forward };
         edges.push(brep::Edge { curve, nurbs: None, interval: [0.0, 1.0], vertices, tolerance: 1e-7, uses: vec![used] });
-        lp.push(brep::OrientedEdge { edge: k, forward, pcurve });
+        lp.push(brep::OrientedEdge { edge: k, forward, pcurve: pcurve.into() });
     }
     brep::Brep {
         version: 4,
@@ -2009,5 +2033,59 @@ fn a_face_with_a_pole_meshes_whichever_end_of_u_the_pole_is_at() {
         assert!(sides.values().all(|n| *n == 1), "a side used twice one way, to the pole: {to_pole}");
         let open = sides.keys().filter(|(a, b)| !sides.contains_key(&(*b, *a))).count();
         assert_eq!(open, 3, "to the pole: {to_pole}");
+    }
+}
+
+/// #33085: the edges of a long thread or coil have thousands of nodes, and their gaps are looked for
+/// on the worker pool, a run of an edge's nodes at a time. They are still what measuring every
+/// node against every chord gives, to the last bit, on edges long enough to be shared out: one
+/// at least on either body, the coil's 0.2 of its size from the circle at its other end.
+#[test]
+fn edge_gaps_of_long_edges_are_those_of_every_chord() {
+    use crate::fixtures::{fixture, size_of};
+    for name in ["smlib_coil_lower_half", "smlib_thread_in_bore"] {
+        let b = fixture(name);
+        let mut tol = 1e-3 * size_of(name);
+        let sampled = |tol: f64| -> Vec<edges::Nodes> {
+            let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None, focus: None };
+            (0..b.edges.len()).map(|e| edges::sample_edge(&b, e, &rules, f64::INFINITY).unwrap()).collect()
+        };
+        let long = |n: &edges::Nodes| n.points.len() > crate::par::SHARED + 100;
+        let reach = 0.25 * size_of(name);
+        let (mut nodes, mut gaps) = (Vec::new(), Vec::new());
+        for _ in 0..12 {
+            nodes = sampled(tol);
+            gaps = edge_gaps(&b, &nodes, reach);
+            if nodes.iter().zip(&gaps).any(|(n, gap)| long(n) && *gap < reach) {
+                break;
+            }
+            tol *= 0.25;
+        }
+        // Every pair of chords costs the square of their number: a few long edges are enough, two
+        // with a neighbour in reach and one without.
+        let of = |near: bool| -> Vec<usize> { (0..gaps.len()).filter(|&e| long(&nodes[e]) && (gaps[e] < reach) == near).collect() };
+        let (near, far) = (of(true), of(false));
+        assert!(!near.is_empty(), "{name}: no long edge near another");
+        for &e in near.iter().take(2).chain(far.first()) {
+            let gap = gaps[e];
+            let mut direct = reach;
+            for f in &b.faces {
+                let es: Vec<usize> = face_edges(f).map(|oe| oe.edge as usize).collect();
+                if !es.contains(&e) || matches!(b.edges[e].curve, Curve::Line { .. }) {
+                    continue;
+                }
+                for &k in es.iter().filter(|&&k| k != e && !b.edges[k].vertices.iter().any(|v| b.edges[e].vertices.contains(v))) {
+                    for w in nodes[k].points.windows(2) {
+                        let (a, d) = (w[0], w[1] - w[0]);
+                        for &p in &nodes[e].points {
+                            let along = (p - a).dot(d);
+                            let foot = if along <= 0.0 { p - a } else if along >= d.dot(d) { p - w[1] } else { a + d * (along / d.dot(d)) - p };
+                            direct = direct.min(foot.length());
+                        }
+                    }
+                }
+            }
+            assert_eq!(gap.to_bits(), direct.to_bits(), "{name}, edge {e}: {gap}, directly {direct}");
+        }
     }
 }

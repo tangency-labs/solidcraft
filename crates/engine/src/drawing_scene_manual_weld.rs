@@ -23,6 +23,7 @@ use solidcraft_sketch::{Outcome, PaperFonts, TextStyle};
 
 use super::marks::Mark;
 use crate::Session;
+use crate::drawing_dimension_paper::text_box;
 
 /// A weld leader's line width: thin (ISO 128 line group 0.5), as a frame's.
 const LEADER_MM: f64 = 0.25;
@@ -44,6 +45,17 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
         .filter(|weld| frames.contains_key(&weld.view))
         .filter_map(|annotation| Some(draw(s, drawing, annotation, frames.get(&annotation.view)?, wait)))
         .collect()
+}
+
+/// The box of each text the weld symbols among `marks` draw, where it is drawn, with its kind, as
+/// [`super::gdt::text_boxes`] has the frames'. Their strokes and leaders are left out, and so is a symbol
+/// not drawn: one refused, or one whose font is still looked for.
+pub(super) fn text_boxes(marks: &[Mark]) -> impl Iterator<Item = (ObjectKind, [Vec2; 4])> + '_ {
+    marks.iter().filter(|mark| mark.kind == ObjectKind::WeldAnnotation).flat_map(|mark| {
+        let texts = mark.group.iter().flat_map(|group| &group.items).filter(|item| matches!(item, Item::Text(_)));
+        let inked = texts.map(|item| super::item_bounds(item, &mark.fonts)).filter(|bounds| !bounds.is_empty());
+        inked.map(|bounds| (mark.kind, text_box((bounds.min + bounds.max) * 0.5, Vec2::X, (bounds.max - bounds.min) * 0.5)))
+    })
 }
 
 pub(crate) type MeasuredText = BTreeMap<(String, u64), (Vec<TextRun>, Vec<Font>, f64)>;
