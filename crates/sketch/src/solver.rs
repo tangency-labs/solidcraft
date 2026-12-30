@@ -3976,20 +3976,21 @@ fn solve_about_centres(
             }
         }
         let rest: Vec<usize> = vars.iter().copied().filter(|v| !held.contains(v)).collect();
-        let rest_blocks = blocks_reading(blocks, &rest);
-        columns(col, &rest, vars);
-        let (its, mut residual) = if rest.is_empty() { (0, 0.0) } else { lm_in(sk, lay, &rest_blocks, &rest, x, col, budget, give_up) };
-        iterations += its;
-        if residual < ACCEPT && !rest.is_empty() {
-            residual = residual.min(polish(sk, lay, &rest_blocks, &rest, x, col, residual, budget));
-        }
-        columns(col, vars, vars);
-        // Those rows, and the ones that read only what was held.
-        if residual < ACCEPT {
-            residual = max_abs(&system(sk, lay, blocks, x, false).0);
-        }
-        if residual < ACCEPT {
-            return Some((iterations, residual));
+        // The rows that read only what is held: where one is off, there is nothing to try.
+        let held_blocks: Vec<(Block, Vec<usize>)> =
+            blocks.iter().filter(|(_, bv)| !bv.iter().any(|v| rest.binary_search(v).is_ok())).map(|(b, v)| (copy_block(b), v.clone())).collect();
+        if max_abs(&system(sk, lay, &held_blocks, x, false).0) < ACCEPT {
+            let rest_blocks = blocks_reading(blocks, &rest);
+            columns(col, &rest, vars);
+            let (its, mut residual) = if rest.is_empty() { (0, 0.0) } else { lm_in(sk, lay, &rest_blocks, &rest, x, col, budget, give_up) };
+            iterations += its;
+            if residual < ACCEPT && !rest.is_empty() {
+                residual = residual.min(polish(sk, lay, &rest_blocks, &rest, x, col, residual, budget));
+            }
+            columns(col, vars, vars);
+            if residual < ACCEPT {
+                return Some((iterations, max_abs(&system(sk, lay, blocks, x, false).0)));
+            }
         }
         for (&v, s0) in vars.iter().zip(&start) {
             if let Some(s) = x.get_mut(v) {

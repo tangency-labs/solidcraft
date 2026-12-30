@@ -35,15 +35,15 @@ impl Sketch {
             if curve.link.is_some() {
                 continue;
             }
-            let Some((Some((_, opposite)), minor)) = self.ellipse_axis_lines(e) else { continue };
-            let (Some(centre), Some(end), Some(was)) = (self.point(c), self.point(m), self.point(opposite)) else { continue };
-            let there = centre * 2.0 - end;
-            if !(was.dist(there) > SAME_PLACE) {
-                continue;
-            }
             let locked = locked.get_or_insert_with(|| self.locked_points());
             let free = |p: usize| locked.get(p) == Some(&false);
             if !free(c) || free(m) {
+                continue;
+            }
+            let Some((Some((major, opposite)), minor)) = self.ellipse_axis_lines(e) else { continue };
+            let (Some(centre), Some(end), Some(was)) = (self.point(c), self.point(m), self.point(opposite)) else { continue };
+            let there = centre * 2.0 - end;
+            if !(was.dist(there) > SAME_PLACE) {
                 continue;
             }
             let radius = self.constraints.iter().filter(|k| !k.driven).find_map(|k| match k.kind {
@@ -52,6 +52,12 @@ impl Sketch {
             });
             let radius = radius.unwrap_or(r);
             let mut ends = vec![(opposite, there)];
+            // A diameter drawn at a slant is no minor axis: only a line held square is.
+            let square = |l: usize| {
+                let pair = |a: usize, b: usize| (a, b) == (l, major) || (a, b) == (major, l);
+                self.constraints.iter().any(|k| !k.driven && matches!(k.kind, ConstraintKind::Perpendicular { a, b } if pair(a, b)))
+            };
+            let minor = minor.filter(|(l, ..)| square(*l));
             // With the major end on the centre there is no direction: the minor axis stays.
             if let (Some((_, a, b)), Some(direction)) = (minor, cad_geom::sketch::line_direction(centre, end))
                 && let Some(at) = self.point(a)

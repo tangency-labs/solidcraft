@@ -1042,12 +1042,38 @@ fn an_ellipse_sized_by_a_parameter_keeps_its_centre_among_tied_ones() {
     let mut s = fitted_ellipse(json!("9 mm + fit"));
     let far = sketch(&s).points.iter().find(|p| p.pos.dist(Vec2::new(-14.0, 0.0)) < 1e-6).unwrap().id.clone();
     let line = run(&mut s, "sketch.line", json!({"points":[[-20,5],[-40,5]]}))["curves"][0].as_str().unwrap().to_string();
-    run(&mut s, "sketch.constraint.coincident", json!({"a":format!("{line}.start"),"b":far}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a":far,"b":format!("{line}.start")}));
+    about_origin(&s, 14.0, 9.0, "before the change");
     fit(&mut s, 2.5);
     about_origin(&s, 16.5, 11.5, "with a line on the end of its axis");
     let sk = sketch(&s);
     let solidcraft_sketch::CurveKind::Line { a, .. } = sk.curves[sk.curve_index(&line).unwrap()].kind else { panic!("a line") };
     assert!(sk.points[a].pos.dist(Vec2::new(-16.5, 0.0)) < 1e-6, "{:?}", sk.points[a].pos);
+}
+
+/// A diameter drawn at a slant in place of the minor axis stays slanted, about the centre, with
+/// its ends on the ellipse (#44794).
+#[test]
+fn an_ellipse_sized_by_a_parameter_keeps_a_slanted_diameter() {
+    use solidcraft_sketch::{ConstraintKind as K, CurveKind};
+    let mut s = fitted_ellipse(json!(9));
+    let sk = sketch(&s);
+    let minor =
+        sk.constraints.iter().find_map(|k| if let K::Perpendicular { a, .. } = k.kind { Some(sk.curves[a].id.clone()) } else { None }).unwrap();
+    run(&mut s, "sketch.delete", json!({"entities":[minor]}));
+    // On x²/14² + y²/9² = 1 at 40°: (14 cos 40°, 9 sin 40°).
+    let line =
+        run(&mut s, "sketch.line", json!({"points":[[-10.724622, -5.785088], [10.724622, 5.785088]]}))["curves"][0].as_str().unwrap().to_string();
+    let ellipse = sketch(&s).curves.iter().find(|c| matches!(c.kind, CurveKind::Ellipse { .. })).unwrap().id.clone();
+    run(&mut s, "sketch.constraint.midpoint", json!({"point":format!("{ellipse}.center"),"line":line}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a":ellipse,"b":format!("{line}.end")}));
+    fit(&mut s, 2.5);
+    let ([centre, major], _) = ellipse_points(&s);
+    assert!(centre.len() < 1e-6 && (major.x - 16.5).abs() < 1e-6, "{centre:?} {major:?}");
+    let sk = sketch(&s);
+    let CurveKind::Line { a, b } = sk.curves[sk.curve_index(&line).unwrap()].kind else { panic!("a line") };
+    let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+    assert!((a + b).len() < 1e-6 && b.x > 8.0 && b.y > 4.0, "{a:?} {b:?}");
 }
 
 /// The parameter takes the major end through the centre to the other side: the ellipse is as long
