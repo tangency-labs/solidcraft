@@ -22,7 +22,7 @@ fn weld() -> WeldSettings {
 }
 
 fn plate(name: &str, thickness: f64) -> Part {
-    Part { name: name.into(), material: Some("S355".into()), thickness_mm: Some(thickness), outside_diameter_mm: None, plate: true }
+    Part { name: name.into(), material: Some("S355".into()), thickness_mm: Some(thickness), outside_diameter_mm: None }
 }
 
 /// The points of `on` that are not a plain fit, with how they stand.
