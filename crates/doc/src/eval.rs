@@ -8643,14 +8643,14 @@ fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
 
 /// What makes this thread's bodies, for the context digest: the rigor ([`certify_digest`]) and,
 /// when it is not solidcore alone, the kernel asked for them (the design's own or the program's,
-/// [`kernel::route_spelling`]). A result of one kernel is never taken for another's.
+/// [`crate::kernel_stamp::KernelKey`]). A result of one kernel is never taken for another's.
 pub(crate) fn build_digest(rigor: kernel::rigor::Rigor) -> u64 {
-    let route = kernel::route_spelling();
-    if route.is_empty() {
+    let made_by = crate::kernel_stamp::KernelKey::here();
+    if made_by.is_solidcore() {
         return certify_digest(rigor);
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    ("kernel route", certify_digest(rigor), route).hash(&mut h);
+    ("kernel route", certify_digest(rigor), made_by).hash(&mut h);
     h.finish()
 }
 

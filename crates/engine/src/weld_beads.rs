@@ -1020,7 +1020,7 @@ impl Session {
         let Some((settings, beads)) = long else { return };
         // (with no thread to be had, the guard dropped with the closure says it is over)
         let (done, world) = (Measuring(self.weld_beads.clone(), of), world.clone());
-        let _ = std::thread::Builder::new().name("weld-reach".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("weld-reach".into()).spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let beads = Ok(named("", &settings, beads));
             let reach = (region(&settings, &world, &beads), touched(&settings, &world, &beads));
             if let Ok(mut held) = done.0.lock()
@@ -1028,7 +1028,7 @@ impl Session {
             {
                 held.measured = Some((done.1.clone(), reach));
             }
-        });
+        }));
     }
 
     /// Whether the previewed beads are still being measured ([`Session::keep_weld_preview`]):
