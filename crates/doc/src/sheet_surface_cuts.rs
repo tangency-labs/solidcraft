@@ -54,7 +54,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_holes::ops::bore_copies;
-use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Rip, Surface, curve_through};
+use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Rip, Surface, Trim, curve_through};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
 
 use crate::sheet::FlatWork;
@@ -3571,7 +3571,7 @@ fn onto_panels(
                     own.push(across_laps(sk, p, g, &rips, tol)?);
                 }
             }
-            // The bends' ends the panel no longer runs on past.
+            // The bends' ends the panel no longer runs on past: a corner there went whole.
             let mut ended: Vec<(usize, bool)> = Vec::new();
             let slotted = match dev.placements.get(p).copied().flatten() {
                 Some(place) if !own.is_empty() => {
@@ -3744,10 +3744,13 @@ struct TakenCorner {
     region: Region2,
     /// What of the panel lies beside it, across the bend's tangent line, and holds it.
     holds: Vec<Region2>,
-    /// The stretch of the tangent line between the two, from the bend's end out.
-    line: [Vec2; 2],
-    /// The flat, turned so that `line` runs along x from the origin.
-    along: Rigid2,
+    /// The way the bend's joint runs.
+    along: Vec2,
+    /// The flat, turned so that the bend's tangent line between the two runs along x, from the
+    /// bend's end at the origin out.
+    turned: Rigid2,
+    /// Whether `holds` lies above that line there.
+    above: bool,
 }
 
 /// What of a [`TakenCorner`] goes with a cut (see [`Slots::corners_with`]).
@@ -3766,12 +3769,12 @@ struct Slots {
     sides: Vec<Seg2>,
 }
 
-/// What the slots of the bends' reliefs take from the panels' outlines, and the corners beside bends
-/// that get none, in the flat `dev`. The outlines run on across them, and they are cut when the sheet
-/// is built.
+/// What the slots of the bends' reliefs take from the panels' outlines, in the flat `dev`, and the
+/// corners beside the bends' ends that get none. The outlines run on across them, and they are cut
+/// when the sheet is built.
 fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<Slots, String> {
     let mut out = Slots::default();
-    for (corner, trim) in dev.trims.iter().map(|trim| (false, trim)).chain(dev.corners.iter().map(|trim| (true, trim))) {
+    for trim in &dev.trims {
         let Some(beyond) = &trim.slot else { continue };
         let (Some(panel), Some(place)) = (sk.sheet.panels.get(trim.panel), dev.placements.get(trim.panel).copied().flatten()) else { continue };
         let own = [place.region(&panel.region)];
@@ -3782,24 +3785,82 @@ fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<
         let bends: Vec<Region2> = dev.zones.iter().filter(|z| z.panels.contains(&trim.panel)).map(|z| z.region.clone()).collect();
         let slot = planar_regions_boolean(&slot, &bends, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
         let along = trim.line[1] - trim.line[0];
-        if corner {
-            let Some(joint) = sk.sheet.joints.get(trim.joint) else { continue };
-            let anchor = if joint.a.panel == trim.panel { &joint.a } else { &joint.b };
-            let Some(turned) = Rigid2::onto(trim.line[0], along, Vec2::ZERO, Vec2::X) else { continue };
-            let end = (trim.joint, turned.vector(place.vector(anchor.dir)).x > 0.0);
-            let taken = |region| TakenCorner { panel: trim.panel, end, region, holds: past.clone(), line: trim.line, along: turned };
-            out.corners.extend(slot.into_iter().map(taken));
-            continue;
-        }
         out.slots.extend(slot.into_iter().map(|region| Slot { panel: trim.panel, region, past: past.clone(), along }));
+    }
+    for trim in &dev.corners {
+        out.corners.extend(or_as_before(taken_corner(sk, dev, trim, tol))?.unwrap_or_default());
     }
     if !(out.slots.is_empty() && out.corners.is_empty()) {
         let panels = sk.sheet.panels.iter().zip(&dev.placements).filter_map(|(panel, place)| Some(place.as_ref()?.region(&panel.region)));
-        let taken = out.slots.iter().map(|slot| &slot.region).chain(out.corners.iter().map(|corner| &corner.region));
-        let sides = panels.chain(taken.cloned());
+        let sides = panels.chain(out.slots.iter().map(|slot| slot.region.clone()));
         out.sides = sides.flat_map(|r| r.loops().flat_map(|l| l.segs.clone()).collect::<Vec<_>>()).collect();
     }
     Ok(out)
+}
+
+/// The corner `trim` of [`Development::corners`], less what the sheet's cuts took there already: none
+/// where nothing is left of it.
+fn taken_corner(sk: &SurfaceSheet, dev: &Development, trim: &Trim, tol: f64) -> std::result::Result<Vec<TakenCorner>, String> {
+    let (Some(beside), Some(panel), Some(joint)) = (&trim.slot, sk.sheet.panels.get(trim.panel), sk.sheet.joints.get(trim.joint)) else {
+        return Ok(Vec::new());
+    };
+    let along = trim.line[1] - trim.line[0];
+    let (Some(place), Some(turned)) = (dev.placements.get(trim.panel).copied().flatten(), Rigid2::onto(trim.line[0], along, Vec2::ZERO, Vec2::X))
+    else {
+        return Ok(Vec::new());
+    };
+    let own = [place.region(&panel.region)];
+    let of = |tool: &Region2| planar_regions_boolean(&own, std::slice::from_ref(tool), BoolOp::Intersect, tol).map_err(|e| e.to_string());
+    // Where the band reaches into another bend, that has its material.
+    let bends = dev.zones.iter().filter(|z| z.panels.contains(&trim.panel)).map(|z| z.region.clone());
+    let region = past_cut(&of(&trim.region)?, &bends.chain(dev.cuts.iter().cloned()).collect::<Vec<_>>(), tol)?;
+    let holds = past_cut(&of(beside)?, &dev.cuts, tol)?;
+    let anchor = if joint.a.panel == trim.panel { &joint.a } else { &joint.b };
+    let end = (trim.joint, turned.vector(place.vector(anchor.dir)).x > 0.0);
+    let above = turned.point(beside.interior_point()).y > 0.0;
+    Ok(region.into_iter().map(|region| TakenCorner { panel: trim.panel, end, region, holds: holds.clone(), along, turned, above }).collect())
+}
+
+/// `r`, or none where it could not be worked out: the cut then goes on as it did without it. A cancel
+/// still fails (see [`shadow_step`]).
+fn or_as_before<T>(r: std::result::Result<T, String>) -> std::result::Result<Option<T>, String> {
+    match shadow_step(r) {
+        Ok(value) => Ok(Some(value)),
+        Err(ShadowStep::Keep) => Ok(None),
+        Err(ShadowStep::Cancel(why)) => Err(why),
+    }
+}
+
+impl TakenCorner {
+    /// What of the corner goes with a cut that took `gone`, in the flat: what lies past the last of
+    /// the panel beside it. A corner has no material, so its far part would stay in the outline past
+    /// the cut. Where the cut runs through the bend too, it would be a piece of its own there, and a
+    /// flange added later would run on to it; where the cut stays within the set-back, a flange on
+    /// the new end would start beside it (#42857). A cut that takes nothing of the panel at the far
+    /// end of the corner leaves it as it was.
+    fn gone_with(&self, gone: &[Region2], tol: f64) -> std::result::Result<Vec<GoneCorner>, String> {
+        let (before, reach) = (self.reach(&self.holds, tol), self.reach(&past_cut(&self.holds, gone, tol)?, tol));
+        if before - reach <= tol * 10.0 {
+            return Ok(Vec::new());
+        }
+        if reach <= tol * 10.0 {
+            return Ok(vec![GoneCorner { region: self.region.clone(), end: Some(self.end) }]);
+        }
+        let around = loop_box(&self.turned.region(&self.region).outer).inflated(before);
+        let (lo, hi) = (Vec2::new(reach, around.min.y), around.max);
+        let outer = Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]).ccw();
+        let past = self.turned.inverse().region(&Region2 { outer, holes: Vec::new() });
+        let part = planar_regions_boolean(std::slice::from_ref(&self.region), &[past], BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+        Ok(part.into_iter().map(|region| GoneCorner { region, end: None }).collect())
+    }
+
+    /// How far out from the bend's end `pieces` of the panel lie along the tangent line, read just
+    /// inside them.
+    fn reach(&self, pieces: &[Region2], tol: f64) -> f64 {
+        let inside = if self.above { tol } else { -tol } * 10.0;
+        let line = (Vec2::new(0.0, inside), Vec2::X);
+        pieces.iter().flat_map(|r| crate::sheet_surface_convert::crossings_across(&self.turned.region(r), line)).fold(0.0, f64::max)
+    }
 }
 
 impl Slots {
@@ -3829,37 +3890,16 @@ impl Slots {
     }
 
     /// What of the corners that bends take (of panel `of` alone, if given) goes with what a cut took,
-    /// `gone`, in the flat: what lies past the last of the panel beside it. A corner has no material
-    /// either, so its far part would stay in the outline past the cut. Where the cut runs through the
-    /// bend too, it would be a piece of its own there, and a flange added later would run on to it;
-    /// where the cut stays within the set-back, a flange on the new end would start beside it (#42857).
+    /// `gone`, in the flat (see [`TakenCorner::gone_with`]).
     ///
     /// A cut that runs at a slant to the bend is left without it, as in [`Slots::gone_with`].
     fn corners_with(&self, gone: &[Region2], of: Option<usize>, tol: f64) -> std::result::Result<Vec<GoneCorner>, String> {
         let own = self.cut_edges(gone, tol);
         let mut out = Vec::new();
-        for corner in self.corners.iter().filter(|corner| of.is_none_or(|p| p == corner.panel) && !corner.holds.is_empty()) {
-            let [from, to] = corner.line;
-            if slanted(&own, to - from) {
-                continue;
+        for corner in self.corners.iter().filter(|corner| of.is_none_or(|p| p == corner.panel)) {
+            if !slanted(&own, corner.along) {
+                out.extend(or_as_before(corner.gone_with(gone, tol))?.unwrap_or_default());
             }
-            // How far along the line the panel still lies beside it.
-            let held = past_cut(&corner.holds, gone, tol)?;
-            let reach = held.iter().map(|r| loop_box(&corner.along.region(r).outer).max.x).fold(0.0, f64::max);
-            let length = from.dist(to);
-            if length - reach <= tol * 100.0 {
-                continue;
-            }
-            if reach <= tol * 100.0 {
-                out.push(GoneCorner { region: corner.region.clone(), end: Some(corner.end) });
-                continue;
-            }
-            let around = loop_box(&corner.along.region(&corner.region).outer).inflated(length);
-            let (lo, hi) = (Vec2::new(reach, around.min.y), around.max);
-            let outer = Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]).ccw();
-            let past = corner.along.inverse().region(&Region2 { outer, holes: Vec::new() });
-            let part = planar_regions_boolean(std::slice::from_ref(&corner.region), &[past], BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
-            out.extend(part.into_iter().map(|region| GoneCorner { region, end: None }));
         }
         Ok(out)
     }
@@ -3899,11 +3939,12 @@ fn past_cut(regions: &[Region2], gone: &[Region2], tol: f64) -> std::result::Res
     Ok(left)
 }
 
-/// The sheet's `cuts`, those past the first `known` with the slots that go with them (see
-/// [`Slots::gone_with`] and [`Slots::corners_with`]), each slot with every cut that runs into it: a slot can lie between two of
-/// them, and the flat's booleans take no two cuts that only share an edge. `from_panels`: what the
-/// same cut took of the panels themselves, in the flat. A cut that takes a whole flange off takes
-/// its bend as a cut of the sheet's, and what the panel runs on past the bend's ends from the panel.
+/// The sheet's `cuts`, those past the first `known` with the slots and corners that go with them (see
+/// [`Slots::gone_with`] and [`Slots::corners_with`]), each slot with every cut that runs into it: a
+/// slot can lie between two of them, and the flat's booleans take no two cuts that only share an
+/// edge. `from_panels`: what the same cut took of the panels themselves, in the flat. A cut that takes
+/// a whole flange off takes its bend as a cut of the sheet's, and what the panel runs on past the
+/// bend's ends from the panel.
 fn cuts_with_slots(
     cuts: &[Cut],
     known: usize,
@@ -3934,7 +3975,7 @@ fn cuts_with_slots(
         };
         let back = place.inverse();
         let mut met = vec![cut.region.clone()];
-        for slot in with.iter().copied() {
+        for slot in &with {
             let here = back.region(slot);
             if meet(&cut.region, &here)? {
                 met.push(here);
