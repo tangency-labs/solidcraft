@@ -15,9 +15,10 @@ const INCLINED_FORMAT: &str = "solidcraft-model-cache/13";
 /// not packed. All else is the same.
 const UNPACKED_FORMAT: &str = "solidcraft-model-cache/10";
 const UNPACKED_INCLINED_FORMAT: &str = "solidcraft-model-cache/11";
-// Only caches with drafted or separate walls need a reader that understands them. A reader
-// that sees the old format could turn the difference into permanent base features. A design
-// with both names both, so a reader that knows only one of them evaluates it again.
+// Only caches with drafted or separate walls, or walls with a round top, need a reader that
+// understands them. A reader that sees the old format could turn the difference into permanent
+// base features. A design with several names each, so a reader that knows only some of them
+// evaluates it again.
 // So does one with distances that an older reader keeps but doesn't build by (`own_distances`
 // lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
 fn model_format(records: &Value, packed: bool) -> String {
@@ -34,8 +35,9 @@ fn model_format(records: &Value, packed: bool) -> String {
         (false, true) => "+rib-new-body",
         (false, false) => "",
     };
+    let tops = if has("rib_top_records") { "+rib-top" } else { "" };
     let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
-    format!("{version}{walls}{distances}")
+    format!("{version}{walls}{tops}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";

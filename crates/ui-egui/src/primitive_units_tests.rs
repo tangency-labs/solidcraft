@@ -828,8 +828,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.shell", &["2"]),
         // The last field is the Allowance, blank until the user gives one (#36051).
         ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3", ""]),
-        ("solid.rib", &["2", "", "", "", ""]),
-        ("solid.web", &["2", "", "", "", ""]),
+        ("solid.rib", &["2", "", "", "0.5", "", ""]),
+        ("solid.web", &["2", "", "", "0.5", "", ""]),
         ("solid.emboss", &["1", "", ""]),
         ("solid.offset_face", &["2"]),
         ("solid.pattern.rectangular", &["20", "20", "100", "100"]),

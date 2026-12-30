@@ -535,6 +535,8 @@ pub mod topology;
 /// call.
 pub mod tspline;
 pub mod validity;
+mod wall_top;
+pub use wall_top::{TopEdge, TopEdgeLie, wall_full_round_radii, wall_top_edges};
 
 pub use axes::{
     AxialPiece, AxisSpread, CommonAxis, axial_face_section, common_axis, extended_levels, face_neighbours, faces_about_axis, meeting_levels,

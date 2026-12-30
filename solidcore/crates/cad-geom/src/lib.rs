@@ -152,6 +152,7 @@ pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 pub mod view_part;
+pub mod wall_top;
 pub mod wide_ring;
 
 #[cfg(test)]

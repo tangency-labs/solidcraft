@@ -2112,6 +2112,423 @@ fn rib_root_fillet_needs_a_joined_wall() {
     }
 }
 
+/// A 60 x 40 x 5 plate, 12000 mm³, and a line 30 long along its middle, 10 above it, both ends
+/// free. `in_plane` draws it on the upright plane through the middle, else on a plane over the plate.
+fn plate_under_a_line(in_plane: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    let up = if in_plane { [0, 0, 1] } else { [0, 1, 0] };
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": up}, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [45, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// What rounds of radius `r` take off a right-angled edge, or add in one, per mm: a square less a
+/// quarter disc.
+fn off(r: f64) -> f64 {
+    r * r * (1.0 - std::f64::consts::FRAC_PI_4)
+}
+
+/// #36671: on a wall 4 wide a top radius of 1 on both sides leaves a flat strip 2 wide, the
+/// junction with the plate stays sharp and the ends flat. Without the option the top is sharp.
+#[test]
+fn rib_top_radius_leaves_a_flat_strip_and_a_sharp_root() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    for (command, in_plane) in [("solid.rib", false), ("solid.rib", true), ("solid.web", false), ("solid.web", true)] {
+        let mut s = plate_under_a_line(in_plane);
+        let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4});
+        if !in_plane {
+            wall["direction"] = json!("normal");
+        }
+        let before = s.doc.to_json();
+        let sharp = 12000.0 + 30.0 * 4.0 * 10.0;
+        run(&mut s, command, wall.clone());
+        assert!(rel(volume(&mut s), sharp) < 1e-8);
+        assert!(!s.doc.to_json().contains("\"top_"), "a sharp top is saved as before");
+        run(&mut s, "edit.undo", json!({}));
+
+        wall["top_radius"] = json!("1 mm");
+        run(&mut s, command, wall.clone());
+        let expected = sharp - 30.0 * 2.0 * off(1.0);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut reopened] {
+            let got = volume(s);
+            assert!(rel(got, expected) < 1e-8, "{command}: {got} vs {expected}");
+            let state = s.model.state();
+            let plate = &state.body("Plate").unwrap().body;
+            assert!(plate.validity().is_empty());
+            // 0.0005 below the top a round is 0.032 past the strip's edge, so the strip ends
+            // between 0.99 and 1.05 from the middle. The end across the run is flat up to its top.
+            for side in [-1.0, 1.0] {
+                let points = [
+                    Vec3::new(30.0, 20.0 + side * 0.99, 14.9995),
+                    Vec3::new(30.0, 20.0 + side * 1.05, 14.9995),
+                    Vec3::new(30.0, 20.0 + side * 2.001, 5.001),
+                    Vec3::new(30.0 + side * 14.999, 20.0, 14.999),
+                    Vec3::new(30.0 + side * 15.001, 20.0, 14.999),
+                ];
+                assert_eq!(plate.classify_points(&points).unwrap(), [Inside, Outside, Outside, Inside, Outside], "{command}");
+            }
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+
+        // Half the width is the most that fits, and it is a full round.
+        for (radius, fits) in [(json!(2), true), (json!("2.1 mm"), false), (json!(100), false), (json!(-1), false), (json!(true), false)] {
+            wall["top_radius"] = radius.clone();
+            let made = s.execute(command, &wall);
+            assert_eq!(made.is_ok(), fits, "{command} {radius}: {made:?}");
+            if fits {
+                assert!(rel(volume(&mut s), sharp - 30.0 * 2.0 * off(2.0)) < 1e-8);
+                run(&mut s, "edit.undo", json!({}));
+            } else if radius == json!("2.1 mm") {
+                let error = made.unwrap_err().to_string();
+                assert!(error.contains("2.1 mm") && error.contains("2 mm at most"), "{error}");
+            }
+            assert_eq!(s.doc.to_json(), before);
+        }
+        wall["top_radius"] = json!(0);
+        run(&mut s, command, wall.clone());
+        assert!(rel(volume(&mut s), sharp) < 1e-8);
+    }
+}
+
+/// #36671: a full round is a semicircle over the wall, and follows the wall's width.
+#[test]
+fn rib_full_round_is_a_semicircle_that_follows_the_width() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    for (command, in_plane) in [("solid.rib", false), ("solid.rib", true), ("solid.web", false)] {
+        let mut s = plate_under_a_line(in_plane);
+        run(&mut s, "parameters.add", json!({"name": "wide", "expression": "4 mm"}));
+        let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": "wide", "top_full_round": true, "name": "Wall"});
+        if !in_plane {
+            wall["direction"] = json!("normal");
+        }
+        run(&mut s, command, wall.clone());
+        for wide in [4.0, 6.5, 0.8] {
+            run(&mut s, "parameters.change", json!({"name": "wide", "expression": format!("{wide} mm")}));
+            let r = wide / 2.0;
+            let expected = 12000.0 + 30.0 * (wide * (10.0 - r) + std::f64::consts::PI * r * r / 2.0);
+            let got = volume(&mut s);
+            assert!(rel(got, expected) < 1e-8, "{command} {wide}: {got} vs {expected}");
+            let state = s.model.state();
+            let plate = &state.body("Plate").unwrap().body;
+            assert!(plate.validity().is_empty());
+            for angle in [5.0_f64, 45.0, 90.0, 135.0, 175.0] {
+                let (sin, cos) = angle.to_radians().det_sin_cos();
+                let points = [0.999, 1.001].map(|k| Vec3::new(30.0, 20.0 + k * r * cos, 15.0 - r + k * r * sin));
+                assert_eq!(plate.classify_points(&points).unwrap(), [Inside, Outside], "{command} {wide} {angle}");
+            }
+        }
+        // The width says the radius, so one given as well is refused, and nothing changes.
+        let before = s.doc.to_json();
+        wall["top_radius"] = json!(1);
+        let error = s.execute(command, &wall).unwrap_err().to_string();
+        assert!(error.contains("leave out `top_radius`"), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+/// #36671: the top and the root are rounded each by its own radius.
+#[test]
+fn rib_top_and_root_rounds_are_independent() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = plate_under_a_line(false);
+        for (root, top) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0), (1.5, 0.5), (1.0, 2.0)] {
+            let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": "normal", "fillet": root});
+            if top == 2.0 {
+                wall["top_full_round"] = json!(true);
+            } else {
+                wall["top_radius"] = json!(top);
+            }
+            run(&mut s, command, wall);
+            let expected = 12000.0 + 30.0 * (40.0 + 2.0 * off(root) - 2.0 * off(top));
+            let got = volume(&mut s);
+            assert!(rel(got, expected) < 1e-8, "{command} root {root}, top {top}: {got} vs {expected}");
+            assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty());
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// A round tangent to the top and to a side that leans by `lean` (positive: the wall widens
+/// downwards, so the two meet at `θ` = 90° + `lean`) takes `r² (cot(θ/2) - (π - θ)/2)` per mm. A
+/// full round of a top `w` wide has the radius `w/2 tan(θ/2)`, not half the thickness (#36671).
+#[test]
+fn rib_full_round_takes_the_width_a_drafted_wall_has_at_its_top() {
+    let lean = 2.0_f64.to_radians();
+    let slope = lean.det_tan();
+    // The line over the plate is the top and keeps the thickness there. A line drawn on the plate
+    // is the root, so 10 higher the wall is narrower or wider than its thickness.
+    for (on_plate, draft, top, leans) in [
+        (false, "2 deg", 4.0, lean),
+        (false, "-2 deg", 4.0, -lean),
+        (true, "2 deg", 4.0 + 20.0 * slope, -lean),
+        (true, "-2 deg", 4.0 - 20.0 * slope, lean),
+    ] {
+        let mut s = plate_under_a_line(false);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5, "name": "Low"}));
+        run(&mut s, "sketch.line", json!({"points": [[15, 20], [45, 20]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": "normal", "draft": draft});
+        if on_plate {
+            (wall["sketch"], wall["depth"], wall["flip"]) = (json!("Low"), json!(10), json!(true));
+        }
+        let theta = std::f64::consts::FRAC_PI_2 + leans;
+        let area = 10.0 * (top + 10.0 * leans.det_tan());
+        let largest = top / 2.0 * (theta / 2.0).det_tan();
+        for r in [0.0, 1.0, largest] {
+            wall["top_radius"] = json!(r);
+            if r == largest {
+                wall["top_radius"] = Value::Null;
+                wall["top_full_round"] = json!(true);
+            }
+            run(&mut s, "solid.rib", wall.clone());
+            let taken = 2.0 * r * r * (1.0 / (theta / 2.0).det_tan() - (std::f64::consts::PI - theta) / 2.0);
+            let (got, expected) = (volume(&mut s), 12000.0 + 30.0 * (area - taken));
+            assert!(rel(got, expected) < 1e-8, "{on_plate} {draft} r = {r}: {got} vs {expected}");
+            assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty());
+            run(&mut s, "edit.undo", json!({}));
+        }
+        wall["top_full_round"] = json!(false);
+        wall["top_radius"] = json!(largest + 0.05);
+        let error = s.execute("solid.rib", &wall).unwrap_err().to_string();
+        assert!(error.contains("mm at most"), "{error}");
+    }
+}
+
+/// Two walls 4 wide and 10 high that cross at right angles share `w(z)²` at each height. Under a
+/// round of `r` along both edges `w` = 4 - 2r + 2√(r² - u²), so they share 4²(10 - r) plus
+/// (4 - 2r)² r + (4 - 2r) π r² + 8/3 r³ (#36671).
+#[test]
+fn webs_with_round_tops_cross_and_meet_the_sides_of_a_tray() {
+    for r in [1.0, 2.0] {
+        let round = if r == 2.0 { ("top_full_round", json!(true)) } else { ("top_radius", json!(r)) };
+        let area = 40.0 - 2.0 * off(r);
+        let flat: f64 = 4.0 - 2.0 * r;
+        let shared = 16.0 * (10.0 - r) + flat * flat * r + flat * std::f64::consts::PI * r * r + 8.0 / 3.0 * r * r * r;
+
+        let mut s = plate_under_a_line(false);
+        run(&mut s, "sketch.edit", json!({"sketch": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[30, -12], [30, 12]], "ids": ["l2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut web = json!({"sketch": "R", "curves": ["l1", "l2"], "thickness": 4, "direction": "normal"});
+        web[round.0] = round.1.clone();
+        run(&mut s, "solid.web", web);
+        let (got, expected) = (volume(&mut s), 12000.0 + (30.0 + 24.0) * area - shared);
+        assert!(rel(got, expected) < 1e-8, "crossing, r = {r}: {got} vs {expected}");
+        assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty());
+
+        // Walls 58 and 38 long between the sides of a tray 1 thick, their tops level with its rim.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 11, "corner": [0, 0, 0], "body_name": "Tray"}));
+        run(&mut s, "solid.shell", json!({"faces": [[30, 20, 11]], "thickness": 1}));
+        let tray = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 11, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[1, 20], [59, 20]], "ids": ["l1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 1], [30, 39]], "ids": ["l2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut web = json!({"sketch": "R", "curves": ["l1", "l2"], "thickness": 4, "direction": "normal"});
+        web[round.0] = round.1;
+        run(&mut s, "solid.web", web);
+        let (got, expected) = (volume(&mut s) - tray, (58.0 + 38.0) * area - shared);
+        assert!(rel(got, expected) < 1e-7, "tray, r = {r}: {got} vs {expected}");
+        assert!(s.model.state().body("Tray").unwrap().body.validity().is_empty());
+    }
+}
+
+/// #36671: mirrored and patterned copies of a wall, joined or a body of its own, have its round top.
+#[test]
+fn copies_of_a_rib_keep_its_round_top() {
+    for (round, r) in [(("top_radius", json!(1)), 1.0), (("top_full_round", json!(true)), 2.0)] {
+        for (operation, on_plate) in [("join", false), ("join", true), ("new", false)] {
+            for copy in ["solid.mirror", "solid.pattern.rectangular"] {
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": if on_plate { 5 } else { 15 }, "name": "R"}));
+                run(&mut s, "sketch.line", json!({"points": [[15, 10], [45, 10]], "ids": ["l1"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let mut wall =
+                    json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": "normal", "operation": operation, "name": "Wall"});
+                wall[round.0] = round.1.clone();
+                if on_plate {
+                    (wall["depth"], wall["flip"]) = (json!(10), json!(true));
+                }
+                run(&mut s, "solid.rib", wall);
+                let params = match copy {
+                    "solid.mirror" => json!({"features": ["Wall"], "plane": {"origin": [0, 20, 0], "normal": [0, 1, 0]}}),
+                    _ => json!({"features": ["Wall"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}),
+                };
+                run(&mut s, copy, params);
+                let one = 30.0 * (40.0 - 2.0 * off(r));
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                for s in [&mut s, &mut reopened] {
+                    let got = volume(s);
+                    assert!(rel(got, 12000.0 + 2.0 * one) < 1e-8, "{copy} {operation} {on_plate} {r}: {got}");
+                    let state = s.model.state();
+                    assert_eq!(state.bodies.len(), if operation == "new" { 3 } else { 1 });
+                    assert!(state.bodies.iter().all(|b| b.body.validity().is_empty()));
+                }
+            }
+        }
+    }
+}
+
+/// #36671: a slab over the wall can leave none, one or both of its top edges free. What cannot be
+/// rounded is refused in words, and the design stays as it was.
+#[test]
+fn rib_top_round_says_why_a_covered_top_cannot_have_one() {
+    let under = |x: f64, y: f64| {
+        let mut s = plate_under_a_line(false);
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 60.0 - x, "width": 40.0 - y, "height": 5, "corner": [x, y, 15], "operation": "new", "body_name": "Slab"}),
+        );
+        s
+    };
+    let wall = |key: &str, value: Value| {
+        let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": "normal", "participants": ["*"]});
+        wall[key] = value;
+        wall
+    };
+    let (radius, full) = (wall("top_radius", json!(1)), wall("top_full_round", json!(true)));
+    for (x, y, params, why) in [
+        (0.0, 0.0, &radius, "no free top to round"),
+        (0.0, 0.0, &full, "no free top to round"),
+        (30.0, 0.0, &radius, "part of the wall's top edges"),
+        (0.0, 20.0, &full, "needs both top edges"),
+    ] {
+        let mut s = under(x, y);
+        let before = s.doc.to_json();
+        let error = s.execute("solid.rib", params).unwrap_err().to_string();
+        assert!(error.contains(why), "slab from {x}, {y}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    // The slab from the middle of the wall on covers one edge: the other takes the radius.
+    let mut s = under(0.0, 20.0);
+    run(&mut s, "solid.rib", radius);
+    let expected = 12000.0 + 60.0 * 20.0 * 5.0 + 30.0 * (40.0 - off(1.0));
+    let got = volume(&mut s);
+    assert!(rel(got, expected) < 1e-8, "{got} vs {expected}");
+}
+
+/// #36671: a wall on both sides of its curves has a top at each end that is free.
+#[test]
+fn a_symmetric_rib_has_every_free_end_rounded() {
+    for in_plane in [false, true] {
+        // A 5 x 40 x 30 post at the end of the plate. The wall runs from it, 5 to 45.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 40, "height": 25, "corner": [0, 0, 5], "operation": "join"}));
+        let up = if in_plane { [0, 0, 1] } else { [0, 1, 0] };
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": up}, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [45, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let part = 12000.0 + 5.0 * 40.0 * 25.0;
+        for (depth, tops, high) in [(json!(4), 4.0, 8.0), (Value::Null, 2.0, 10.0)] {
+            let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "symmetric": true, "top_radius": 1, "depth": depth});
+            if !in_plane {
+                wall["direction"] = json!("normal");
+            }
+            run(&mut s, "solid.rib", wall);
+            let (got, expected) = (volume(&mut s), part + 40.0 * (4.0 * high - tops * off(1.0)));
+            assert!(rel(got, expected) < 1e-7, "in plane {in_plane}, {high} high: {got} vs {expected}");
+            assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty());
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// #36671: a gusset's sloped top is rounded into the wall and the floor it runs between. At a
+/// depth `d` under the top, 20√2 long, the gusset is 2d shorter, so rounds of `r` take
+/// `L r² (1 - π/4) - 2 r³ (5/6 - π/4)` off each edge.
+#[test]
+fn a_gusset_has_its_sloped_top_rounded() {
+    let mut s = bracket();
+    let before = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 25], [25, 5]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (round, r) in [(("top_radius", json!(1)), 1.0_f64), (("top_full_round", json!(true)), 2.0)] {
+        let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4});
+        wall[round.0] = round.1;
+        run(&mut s, "solid.rib", wall);
+        let edge = 20.0 * 2.0_f64.sqrt() * off(r) - 2.0 * r * r * r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4);
+        let (got, expected) = (volume(&mut s) - before, 200.0 * 4.0 - 2.0 * edge);
+        assert!(rel(got, expected) < 1e-7, "r = {r}: {got} vs {expected}");
+        assert!(s.model.state().body("L").unwrap().body.validity().is_empty());
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// #36671: along a quarter circle of radius 20 the round follows the wall. Its section lies evenly
+/// on both sides of the arc, so the wall is the section times the arc's length (Pappus).
+#[test]
+fn a_rib_along_an_arc_has_its_top_rounded_all_along() {
+    for (round, r) in [(("top_radius", json!(1)), 1.0), (("top_full_round", json!(true)), 2.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [10, 10], "start": [30, 10], "end": [10, 30], "ids": ["a1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut wall = json!({"sketch": "R", "curves": ["a1"], "thickness": 4, "direction": "normal"});
+        wall[round.0] = round.1;
+        run(&mut s, "solid.rib", wall);
+        let expected = 12000.0 + 20.0 * std::f64::consts::FRAC_PI_2 * (40.0 - 2.0 * off(r));
+        let got = volume(&mut s);
+        assert!(rel(got, expected) < 1e-7, "r = {r}: {got} vs {expected}");
+        assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty());
+    }
+}
+
+/// #36671: a wall in a direction of its own is 12.5 long along it and 20 wide, and its top lies
+/// across that direction.
+#[test]
+fn an_inclined_rib_has_its_top_rounded() {
+    for command in ["solid.rib", "solid.web"] {
+        for (round, r) in [(("top_radius", json!(0.5)), 0.5), (("top_full_round", json!(true)), 1.0)] {
+            let mut s = inclined_rib_plate();
+            let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "custom", "growth": [0, 3, -4]});
+            wall[round.0] = round.1;
+            run(&mut s, command, wall);
+            let (got, expected) = (volume(&mut s), 8500.0 - 20.0 * 2.0 * off(r));
+            assert!(rel(got, expected) < 1e-8, "{command} r = {r}: {got} vs {expected}");
+        }
+    }
+}
+
+/// #36671: a saved model says that its build rounds the tops. One without the mark left them sharp,
+/// so it is built again, and a reader that does not know the option takes no such model.
+#[test]
+fn a_rib_with_a_round_top_rebuilds_an_older_model() {
+    for round in [("top_radius", json!(1)), ("top_full_round", json!(true))] {
+        let mut s = plate_under_a_line(false);
+        let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": "normal"});
+        run(&mut s, "solid.rib", wall.clone());
+        let sharp = s.model.saved(&s.doc).unwrap();
+        assert!(sharp.supports_rib_top(&s.doc) && sharp.records.get("rib_top_records").is_none());
+        run(&mut s, "edit.undo", json!({}));
+        wall[round.0] = round.1;
+        run(&mut s, "solid.rib", wall);
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        assert!(!sharp.supports_rib_top(&s.doc) && saved.supports_rib_top(&s.doc));
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-top");
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_ok());
+        saved.records.as_object_mut().unwrap().remove("rib_top_records");
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
+        assert!(crate::cmd::open_saved_model::keep_saved_model(&mut s, &saved).is_empty());
+        let expected = 12000.0 + 30.0 * (40.0 - 2.0 * off(if round.0 == "top_radius" { 1.0 } else { 2.0 }));
+        assert!(rel(volume(&mut s), expected) < 1e-8);
+    }
+}
+
 /// The walls end at the top of the unchanged plate. Two crossing walls share the
 /// 2 by 2 square where they intersect, counted only once (#36492).
 #[test]

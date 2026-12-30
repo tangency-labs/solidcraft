@@ -308,7 +308,9 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             lengths
         }
         D::Emboss { depth, offset_x, offset_y, .. } => vec![depth, offset_x, offset_y],
-        D::Rib { thickness, depth, fillet, start_offset, end_offset, .. } => vec![thickness, depth, fillet, start_offset, end_offset],
+        D::Rib { thickness, depth, fillet, top_radius, start_offset, end_offset, .. } => {
+            vec![thickness, depth, fillet, top_radius, start_offset, end_offset]
+        }
         D::CellGrid(c) => vec![&mut c.size, &mut c.web, &mut c.depth, &mut c.margin],
         D::LivingHinge(h) => vec![&mut h.slot_length, &mut h.bridge, &mut h.row_spacing, &mut h.slot_width, &mut h.margin],
         D::PathPattern { spacing, start, fraction: false, .. } => vec![spacing, start],

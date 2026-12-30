@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ui.rib_top": "الحواف العلوية",
+    "ui.rib_top_radius": "نصف القطر العلوي",
+    "ui.rib_top_radius_needed": "أدخل نصف قطر للحواف العلوية",
+    "ui.rib_top_sharp": "حادة"
+  },
+  "de": {
+    "ui.rib_top": "Oberkanten",
+    "ui.rib_top_radius": "Radius oben",
+    "ui.rib_top_radius_needed": "Geben Sie einen Radius für die Oberkanten ein",
+    "ui.rib_top_sharp": "Scharf"
+  },
+  "en": {
+    "ui.rib_top": "Top edges",
+    "ui.rib_top_radius": "Top radius",
+    "ui.rib_top_radius_needed": "Enter a radius for the top edges",
+    "ui.rib_top_sharp": "Sharp"
+  },
+  "he": {
+    "ui.rib_top": "קצוות עליונים",
+    "ui.rib_top_radius": "רדיוס עליון",
+    "ui.rib_top_radius_needed": "הזינו רדיוס לקצוות העליונים",
+    "ui.rib_top_sharp": "חדים"
+  },
+  "ja": {
+    "ui.rib_top": "上端のエッジ",
+    "ui.rib_top_radius": "上端の半径",
+    "ui.rib_top_radius_needed": "上端のエッジの半径を入力してください",
+    "ui.rib_top_sharp": "シャープ"
+  },
+  "ko": {
+    "ui.rib_top": "위쪽 모서리",
+    "ui.rib_top_radius": "위쪽 반지름",
+    "ui.rib_top_radius_needed": "위쪽 모서리의 반지름을 입력하세요",
+    "ui.rib_top_sharp": "날카롭게"
+  },
+  "vi": {
+    "ui.rib_top": "Cạnh trên",
+    "ui.rib_top_radius": "Bán kính trên",
+    "ui.rib_top_radius_needed": "Nhập bán kính cho các cạnh trên",
+    "ui.rib_top_sharp": "Sắc cạnh"
+  },
+  "zh": {
+    "ui.rib_top": "顶部边线",
+    "ui.rib_top_radius": "顶部半径",
+    "ui.rib_top_radius_needed": "请输入顶部边线的半径",
+    "ui.rib_top_sharp": "锐边"
+  }
+}

@@ -130,6 +130,15 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "blank_or_length")]
     #[schemars(schema_with = "blank_or_length_schema")]
     pub fillet: Option<LengthExpr>,
+    /// Radius along the free top edges of each wall, apart from the root. The ends across the wall
+    /// stay flat. Leave blank or set to zero for a sharp top.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub top_radius: Option<LengthExpr>,
+    /// True: each top is rounded from side to side, by the wall's width there. Goes without
+    /// `top_radius`. Default: false.
+    #[serde(default)]
+    pub top_full_round: Option<bool>,
     /// Angle on each wall face. Positive narrows the wall along the pull. Default: zero.
     #[serde(default)]
     pub draft: Option<AngleExpr>,
