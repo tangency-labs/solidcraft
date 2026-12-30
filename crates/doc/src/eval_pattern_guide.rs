@@ -111,7 +111,8 @@ pub fn pattern_guide_within(
             if count < 2 || *even_spacing || (*straight_spacing && *extent && count > 2) {
                 return Ok(None);
             }
-            let sources = PatternSources { features, bodies, placements, seed: None, copier, closed_path: None };
+            let path_names = pattern_path_names(copier.and_then(|i| doc.features.get(i)), pattern);
+            let sources = PatternSources { features, bodies, placements, seed: None, path_names, copier, closed_path: None };
             let course = pattern_course(doc, &vals, st, component, pattern, &sources)?;
             // Along the path every copy keeps its share of the length left; a straight line's is
             // not known before the copies are placed.
