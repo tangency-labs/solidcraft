@@ -3434,6 +3434,7 @@ mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
+mod hole_wider_than_pocket_saved;
 mod hollow_ball_trimmed_block_saved;
 mod hopper_corner_one_fillet_saved;
 mod import_component;

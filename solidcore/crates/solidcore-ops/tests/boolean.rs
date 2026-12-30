@@ -2706,6 +2706,139 @@ fn parallel_holes_a_hair_less_than_tangent_cut_as_touching() {
     }
 }
 
+/// tangency-labs/solidcraft#42187: a round pocket of radius r, then a hole through it or a peg
+/// joined into it whose radius is r + 3e-5 and whose axis lies 4e-5 beside the pocket's, each made
+/// as the app makes it (a rectangle and circles extruded, the circles' seams at 0.6131 rad). The
+/// pocket's circle lies inside the wider one except a crescent at most 4e-5 - 3e-5 = 1e-5 wide,
+/// the contact tolerance, so the two walls touch along one line and the pocket's wall lies inside
+/// the wider one. The pocket's wall and floor were kept, and each part came out a valid solid
+/// short by the pocket's volume (22618396.79 for 23341472.79, 367592.89 for 367907.09), with no
+/// message. By hand, each horizontal section is the block's rectangle less or plus the discs:
+/// the hole takes its disc over the block's height, and the pocket only its crescent outside the
+/// hole, `pi r^2 - lens`, over its depth; the peg adds its disc above the block, and the crescent
+/// of the pocket outside the peg stays empty over the pocket's depth. The lens of two circles of
+/// radii `a`, `b`, centres `d` apart is `a^2 acos(p) + b^2 acos(q) - sqrt(k) / 2`, with
+/// `p = (d^2 + a^2 - b^2) / (2 d a)`, `q = (d^2 + b^2 - a^2) / (2 d b)` and
+/// `k = (a + b - d)(a - b + d)(b - a + d)(a + b + d)`. The crescent lies within the contact
+/// tolerance of the wider wall and may be merged into it, so the volume may be up to the
+/// crescent's area times the pocket's depth more (0.030 and 0.00015).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_hole_or_peg_a_hair_wider_than_a_round_pocket_and_beside_it_takes_the_pocket_once() {
+    all_fixes();
+    let block = |[lx, ly, lz]: [f64; 3]| {
+        let p = [
+            [0.0, 0.0, 0.0],
+            [lx, 0.0, 0.0],
+            [lx, ly, 0.0],
+            [0.0, ly, 0.0],
+        ];
+        let rectangle: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        extrude(
+            &rectangle,
+            [0.0, 0.0, 1.0],
+            lz,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let rod = |r: f64, at: [f64; 3], h: f64| {
+        let circle = [Curve::Arc {
+            center: at,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            h,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let lens = |a: f64, b: f64, d: f64| {
+        let p = (d * d + (a - b) * (a + b)) / (2.0 * d * a);
+        let q = (d * d - (a - b) * (a + b)) / (2.0 * d * b);
+        let k = (a + b - d) * (a - b + d) * (b - a + d) * (a + b + d);
+        a * a * det::acos(p) + b * b * det::acos(q) - 0.5 * k.sqrt()
+    };
+    // (block, pocket radius and centre, pocket floor, second radius and centre, its base and
+    // height, whether it is joined)
+    let rows = [
+        (
+            [600.0, 600.0, 68.06],
+            73.66,
+            [265.31, 395.58],
+            25.64,
+            73.66003,
+            [265.31004, 395.58],
+            -10.0,
+            88.06,
+            false,
+        ),
+        (
+            [150.0, 150.0, 16.22],
+            6.58,
+            [73.88, 89.93],
+            13.91,
+            6.58003,
+            [73.88004, 89.93],
+            6.955,
+            31.005,
+            true,
+        ),
+    ];
+    for (size, r1, c1, floor, r2, c2, base, height, joined) in rows {
+        let [lx, ly, lz] = size;
+        let pocket = rod(r1, [c1[0], c1[1], floor], lz + 10.0 - floor);
+        let first = boolean(block(size), pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let second = rod(r2, [c2[0], c2[1], base], height);
+        let op = if joined {
+            BooleanOp::Union
+        } else {
+            BooleanOp::Subtract
+        };
+        let made = boolean(first, second, op)
+            .unwrap_or_else(|e| panic!("r {r1}, joined {joined}: {e}"))
+            .unwrap();
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "r {r1}, joined {joined}: {}",
+            report.text
+        );
+        let d = c2[0] - c1[0];
+        let depth = lz - floor;
+        let crescent = PI * r1 * r1 - lens(r1, r2, d);
+        let whole = lx * ly * lz;
+        let exact = if joined {
+            whole + PI * r2 * r2 * (base + height - lz) - crescent * depth
+        } else {
+            whole - PI * r2 * r2 * lz - crescent * depth
+        };
+        let got = volume(&made);
+        assert!(
+            got >= exact - 1e-9 * whole && got <= exact + crescent * depth + 1e-9 * whole,
+            "r {r1}, joined {joined}: {got}, closed form {exact} (+ {} without the crescent)",
+            crescent * depth
+        );
+    }
+}
+
 // ---- #15049: a cut whose profile has a cusp, swept onto a face its line sweeps onto -------
 
 /// The arc of radius `radius` about the x-parallel axis through `center`, from angle `start`
