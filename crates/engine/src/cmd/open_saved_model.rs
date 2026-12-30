@@ -457,10 +457,14 @@ pub(super) fn lies_in(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) 
     if a.is_mesh() || b.is_mesh() {
         return false;
     }
-    let (tol, edges) = (body_tolerance(a), face_edges(a));
-    let points: Vec<_> =
-        (0..a.face_count()).flat_map(|i| face_points(a, i, &edges, tol)).map(|p| solidcraft_values::Vec3::new(p[0], p[1], p[2])).collect();
+    let points = spread_points(a);
     !points.is_empty() && b.classify_points(&points).is_ok_and(|at| at.iter().all(|c| !matches!(c, solidcraft_kernel::PointClass::Outside)))
+}
+
+/// Points spread over the faces of `a`, on its exact surfaces.
+fn spread_points(a: &solidcraft_kernel::Body) -> Vec<solidcraft_values::Vec3> {
+    let (tol, edges) = (body_tolerance(a), face_edges(a));
+    (0..a.face_count()).flat_map(|i| face_points(a, i, &edges, tol)).map(|p| solidcraft_values::Vec3::new(p[0], p[1], p[2])).collect()
 }
 
 /// `why` and, when there is one, what `also` adds to it.
@@ -1842,22 +1846,23 @@ fn made_of_saved(
 
 /// Whether the solids `a` and `b` are proved to share no material. Where the kernel can't tell from
 /// their distance (a saved body with a small fault of its own, #39067), their intersection is worked
-/// out: it must be empty either way round, and no point found inside both.
+/// out: it must be empty either way round, and no point spread over the faces of one may be inside
+/// the other.
 fn proved_apart(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    use solidcraft_kernel::{BoolOp, DistanceShape, MeshTolerance, Validation, boolean, interiors_disjoint, overlap_witness, validating};
+    use solidcraft_kernel::{BoolOp, Validation, boolean, interiors_disjoint, validating};
     interiors_disjoint(a, b).unwrap_or_else(|| {
         if [a, b].iter().any(|body| body.is_mesh() || body.is_surface()) {
             return false;
         }
         let empty = |a, b| matches!(validating(Validation::EachStep, || boolean(a, b, BoolOp::Intersect)).0, Ok(None));
-        let chord = 0.05;
-        let mesh = |body: &solidcraft_kernel::Body| body.mesh(&MeshTolerance::chord(chord));
-        empty(a, b)
-            && empty(b, a)
-            && mesh(a).is_ok_and(|ma| {
-                mesh(b).is_ok_and(|mb| matches!(overlap_witness(&DistanceShape::new(a, &ma, chord), &DistanceShape::new(b, &mb, chord)), Ok(None)))
-            })
+        empty(a, b) && empty(b, a) && none_inside(a, b) && none_inside(b, a)
     })
+}
+
+/// Whether every point spread over the faces of `a` is told to be outside `b` or on its boundary.
+fn none_inside(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+    let points = spread_points(a);
+    !points.is_empty() && b.classify_points(&points).is_ok_and(|at| at.iter().all(|c| !matches!(c, solidcraft_kernel::PointClass::Inside)))
 }
 
 /// Whether the rebuilt solid `piece` is proved to share no material with any body of `saved`, nor to
