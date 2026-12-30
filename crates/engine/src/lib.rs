@@ -9586,6 +9586,7 @@ impl Session {
         merge_hidden(&mut self.visibility.hidden_folders, &start.hidden_folders, &computed.visibility.hidden_folders);
         merge_hidden(&mut self.visibility.hidden_joint_origins, &start.hidden_joint_origins, &computed.visibility.hidden_joint_origins);
         self.body_renames = computed.body_renames;
+        self.callout_edits = computed.callout_edits;
         self.body_name_change = computed.body_name_change;
         // Only committed source reads cross back from the worker. A no-op read must not
         // replace a disk observation made since this evaluation began; changed source bytes

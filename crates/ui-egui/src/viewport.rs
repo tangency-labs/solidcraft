@@ -4416,10 +4416,16 @@ impl Instances {
                                 self.packed.1 += 1;
                                 t.clone()
                             }
-                            (None, None) => taken_shared_tris(&mesh).unwrap_or_else(|| {
-                                self.packed.0 += 1;
-                                build_shared_tris(&mesh, body)
-                            }),
+                            (None, None) => {
+                                // Made ahead as the file was opened, or packed now.
+                                if let Some(ahead) = taken_shared_tris(&mesh) {
+                                    self.packed.1 += 1;
+                                    ahead
+                                } else {
+                                    self.packed.0 += 1;
+                                    build_shared_tris(&mesh, body)
+                                }
+                            }
                         },
                         if levels { self.lods.levels(&mesh, body).map(|l| l.as_ref().clone()).unwrap_or_default() } else { Vec::new() },
                     ),
@@ -25112,6 +25118,8 @@ mod tests {
         assert_eq!(warmed.vertices.len() / crate::gpu::SHARED_SIZE, 161 * 161, "the grid's corners shared");
         assert_eq!(warmed.indices.as_slice(), body.flat_mesh_in_place().unwrap().1.as_flattened());
         let scene = build_scene(&app);
+        let parts = &crate::view_work::inspect(&app);
+        assert_eq!((&parts["parts_built"], &parts["parts_kept"]), (&serde_json::json!(0), &serde_json::json!(1)), "at hand, not packed");
         assert_eq!(scene.instanced.len(), 1, "a large mesh alone is drawn from shared vertices");
         assert!(std::sync::Arc::ptr_eq(&scene.instanced[0].tris, &warmed), "the ones made ahead");
         assert!(!WARMED.lock().unwrap().iter().any(|(m, _)| std::sync::Arc::ptr_eq(m, &mesh)), "taken");

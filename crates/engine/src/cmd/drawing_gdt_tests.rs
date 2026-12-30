@@ -6200,6 +6200,15 @@ fn an_edit_of_what_is_written_on_the_model_keeps_the_model_and_says_so() {
         assert_eq!((s.evaluations, s.model.recomputed), (evaluations, recomputed), "{command} evaluated the design");
         assert!(Arc::ptr_eq(&s.world_state().unwrap(), &world), "{command} placed the bodies again");
     }
+    // The same edit computed on a copy and taken over, as the window does with a long one, says so too.
+    let before = Arc::downgrade(&s.doc);
+    let edit = ("annotation.plane.edit".to_owned(), json!({"plane": plane, "set": {"hidden": false}}));
+    let computed = s.scratch().compute_commands(&[edit], None).unwrap();
+    s.accept_commands(computed).unwrap();
+    assert!(!s.doc.annotations.planes[0].hidden && !before.ptr_eq(&Arc::downgrade(&s.doc)));
+    assert!(s.only_callouts_changed_since(&before) && s.only_callouts_changed_since(&start), "computed on a copy");
+    assert_eq!(s.model.recomputed, recomputed, "the copy evaluated the design");
+    assert!(Arc::ptr_eq(&s.world_state().unwrap(), &world), "the copy placed the bodies again");
     // Another design is not one of these edits away, and neither is this one once its shape or a colour changed.
     assert!(!s.only_callouts_changed_since(&Arc::downgrade(&model_fixture().doc)));
     let before = Arc::downgrade(&s.doc);

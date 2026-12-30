@@ -583,6 +583,20 @@ pub struct FileLoad {
     /// Tests: report the worker thread, then wait for the window's explicit release.
     #[cfg(test)]
     pub worker_gate: Option<(Sender<std::thread::ThreadId>, Receiver<()>)>,
+    /// Tests: hold the next load's result once it is computed ([`DeliveryGate`]).
+    #[cfg(test)]
+    delivery_gate: Option<DeliveryGate>,
+}
+
+/// Tests: a result that is ready and held back, to be handed over late.
+#[cfg(test)]
+struct DeliveryGate {
+    /// Told once the result is there, and whether it is one.
+    computed: Sender<bool>,
+    /// Waited for before it is handed over.
+    release: Receiver<()>,
+    /// Told once it was handed over.
+    delivered: Sender<()>,
 }
 
 impl Default for FileLoad {
@@ -603,6 +617,8 @@ impl Default for FileLoad {
             hold_at: None,
             #[cfg(test)]
             worker_gate: None,
+            #[cfg(test)]
+            delivery_gate: None,
         }
     }
 }
@@ -1765,6 +1781,8 @@ fn start(app: &mut SolveApp) {
     let shows_stale = shows_stale(app, &request, command);
     #[cfg(test)]
     let worker_gate = app.file_load.worker_gate.take();
+    #[cfg(test)]
+    let delivery_gate = app.file_load.delivery_gate.take();
     // A plugin's failure is worded on the worker, in the window's language.
     let language = app.preferences.language.clone();
     let spawned = std::thread::Builder::new().name("file-load".into()).spawn(move || {
@@ -1814,7 +1832,16 @@ fn start(app: &mut SolveApp) {
         }))
         .unwrap_or_else(|_| Err("the file operation failed; the current design is unchanged".into()));
         worker_finished.store(true, Ordering::Relaxed);
+        #[cfg(test)]
+        if let Some(gate) = &delivery_gate {
+            let _ = gate.computed.send(result.is_ok());
+            let _ = gate.release.recv_timeout(std::time::Duration::from_secs(60));
+        }
         let _ = tx.send(result);
+        #[cfg(test)]
+        if let Some(gate) = delivery_gate {
+            let _ = gate.delivered.send(());
+        }
     });
     match spawned {
         Ok(_) => {
@@ -6126,10 +6153,13 @@ M30
         h.app.file_load.cancel();
         as_it_was(&mut h, "read, and not shown yet");
 
-        // The newer revision, opened while the older one's worker is still at it.
-        let (started, release) = gate(&mut h);
+        // The newer revision, opened while the older one is read in full and about to be handed over.
+        let (computed_tx, computed) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (delivered_tx, delivered) = std::sync::mpsc::channel();
+        h.app.file_load.delivery_gate = Some(DeliveryGate { computed: computed_tx, release: release_rx, delivered: delivered_tx });
         open(&mut h, &older);
-        started.recv_timeout(minute).unwrap();
+        assert!(computed.recv_timeout(minute).unwrap(), "the older revision was read");
         cancel(&mut h);
         open(&mut h, &newer);
         let bodies = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().bodies.len();
@@ -6139,9 +6169,9 @@ M30
             std::thread::yield_now();
         }
         assert_eq!(bodies(&h), 13, "{:?}", h.app.status);
-        release.send(()).unwrap();
         let opened = h.app.session.doc.clone();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        release.send(()).unwrap();
+        delivered.recv_timeout(minute).unwrap();
         h.frames(5);
         assert!(h.app.file_load.idle() && Arc::ptr_eq(&h.app.session.doc, &opened) && bodies(&h) == 13, "the older revision stays out");
     }

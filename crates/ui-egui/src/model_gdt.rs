@@ -1373,6 +1373,39 @@ mod tests {
         assert!((o.x - 60.0).abs() < 1e-9 && o.y.abs() < 1e-9 && (o.z - 190.0).abs() < 1e-9, "the plane stands at the component's origin: {o:?}");
     }
 
+    /// The planes of a component placed twice stand together at the placement being worked in, also
+    /// when all that changed since they stood at the other one is a frame on one of them (#36651).
+    #[test]
+    fn the_planes_of_a_component_placed_twice_stay_together_when_one_is_edited() {
+        let mut h = Harness::new();
+        let created = h.app.run("component.create", json!({"name": "Frame", "grounded": false})).unwrap();
+        let (component, first) = (created["component"].as_u64().unwrap(), created["occurrence"].as_u64().unwrap());
+        h.app.run("solid.box", json!({"length": 100, "width": 20, "height": 30, "body_name": "Bar"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component": component, "translate": [0, 70, 0]})).unwrap();
+        let second = copy["occurrence"].as_u64().unwrap();
+        let mut plane = |view: &str| -> (u64, u64) {
+            let plane = json!({"component": component, "on": {"view": view}});
+            let plane = h.app.run("annotation.plane.add", plane).unwrap()["plane"].as_u64().unwrap();
+            let frame = json!({"plane": plane, "characteristic": "flatness", "tolerance_mm": 0.1, "controls": {"face": [50, 0, 15]}, "at": [0, -10]});
+            (plane, h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap())
+        };
+        let ((front, edited), (top, _)) = (plane("front"), plane("top"));
+        // Where both planes stand along Y with a placement of the component active, after an edit of
+        // the front plane's frame if there is one.
+        let mut stand = |occurrence: u64, tolerance: Option<f64>| {
+            h.app.run("component.activate", json!({"component": component, "occurrence": occurrence, "path": [occurrence]})).unwrap();
+            if let Some(tolerance) = tolerance {
+                h.app.run("annotation.frame.edit", json!({"frame": edited, "set": {"tolerance_mm": tolerance}})).unwrap();
+            }
+            [front, top].map(|plane| model_annotations::plane_of(&h.app, plane).unwrap().origin.y)
+        };
+        assert_eq!(stand(first, None), [0.0, 0.0]);
+        assert_eq!(stand(second, Some(0.2)), [70.0, 70.0], "the second one active, then one frame edited");
+        assert_eq!(stand(first, None), [0.0, 0.0], "the first one active again");
+        assert_eq!(stand(first, Some(0.3)), [0.0, 0.0]);
+    }
+
     /// In an assembly, an annotation on a sub-component's face is that component's, not the root's:
     /// it goes on that component's plane, takes that component's next datum letter and standard,
     /// and its editor sets that component's standard.

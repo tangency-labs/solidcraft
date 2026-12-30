@@ -25,7 +25,7 @@ use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::{Document, ModelState};
+use solidcraft_engine::doc::{Document, Mat, ModelState};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -106,20 +106,23 @@ pub(crate) struct PlaneView {
 /// One annotation plane with all on it, as found on the model: kept while an edit elsewhere on the
 /// model's annotations leaves it as it is.
 struct PlaneWork {
-    /// The plane this was worked out from, and the standard its annotations are drawn by.
+    /// The plane this was worked out from, the standard its annotations are drawn by, and where its
+    /// component stood ([`placement`]).
     source: AnnotationPlane,
     standard: gdt::Standard,
+    placement: Option<Mat>,
     /// Its annotations, hidden or not.
     all: Vec<Arc<Placed>>,
     view: PlaneView,
 }
 
 impl PlaneWork {
-    /// Whether `plane`, drawn by `standard`, looks as this does but for being shown or hidden, or
-    /// for its name.
-    fn holds(&self, plane: &AnnotationPlane, standard: gdt::Standard) -> bool {
+    /// Whether `plane`, drawn by `standard` and standing at `placement`, looks as this does but for
+    /// being shown or hidden, or for its name.
+    fn holds(&self, plane: &AnnotationPlane, standard: gdt::Standard, placement: Option<Mat>) -> bool {
         let AnnotationPlane { id, component, name: _, on, sketch, frames, datums, hidden: _ } = &self.source;
         self.standard == standard
+            && self.placement == placement
             && *id == plane.id
             && *component == plane.component
             && *on == plane.on
@@ -147,10 +150,19 @@ struct Worked {
     work: Vec<Arc<PlaneWork>>,
 }
 
+/// The annotations as last worked out, for the design and model state they were worked out from
+/// (by identity, held weakly so that no other takes their place in memory) and the occurrence
+/// being worked in, where the planes of its component stand.
+#[derive(Clone)]
+struct Last {
+    doc: Weak<Document>,
+    state: Weak<ModelState>,
+    active: (u64, Option<Vec<u64>>),
+    worked: Arc<Worked>,
+}
+
 thread_local! {
-    /// The annotations as last worked out, for the design and model state they were worked out
-    /// from (by identity, held weakly so that no other takes their place in memory).
-    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Worked>)>> = const { RefCell::new(None) };
+    static WORKED: RefCell<Option<Last>> = const { RefCell::new(None) };
     /// Where each frame and datum box was drawn last, per view tile (tile, id, box), for the
     /// right-click menu, which has a screen point but no projection.
     static DRAWN: RefCell<Vec<(Rect, u64, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -162,25 +174,30 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
-/// Every annotation and plane, worked out again only when the design or the model changed: only the
-/// planes that changed, when the change was one of what is written on the model.
+/// Every annotation and plane, worked out again only when the design, the model or the occurrence
+/// being worked in changed: only the planes that changed or stand elsewhere, when the change was
+/// one of what is written on the model.
 fn worked(app: &SolveApp) -> Arc<Worked> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
     let key = (Arc::downgrade(doc), Arc::downgrade(&state));
-    let last = WORKED.with(|c| c.borrow().clone());
-    if let Some((_, _, hit)) = last.as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)) {
-        return hit.clone();
+    let active = (app.session.active_component, app.session.active_occurrence_path.clone());
+    let last = WORKED.with(|c| c.borrow().clone()).filter(|last| last.state.ptr_eq(&key.1));
+    if let Some(last) = last.as_ref().filter(|last| last.doc.ptr_eq(&key.0) && last.active == active) {
+        return last.worked.clone();
     }
     let kept: std::collections::HashMap<u64, &Arc<PlaneWork>> = match &last {
-        Some((d, s, w)) if s.ptr_eq(&key.1) && app.session.only_callouts_changed_since(d) => w.work.iter().map(|w| (w.source.id, w)).collect(),
+        Some(last) if app.session.only_callouts_changed_since(&last.doc) => last.worked.work.iter().map(|w| (w.source.id, w)).collect(),
         _ => Default::default(),
     };
     let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
+    let mut placements: std::collections::HashMap<u64, Option<Mat>> = Default::default();
     let mut work: Vec<Arc<PlaneWork>> = Vec::with_capacity(doc.annotations.planes.len());
     for plane in &doc.annotations.planes {
         let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
-        if let Some(same) = kept.get(&plane.id).filter(|w| w.holds(plane, standard)) {
+        // What it measures is read where its component stands, on a face too.
+        let placement = *placements.entry(plane.component).or_insert_with(|| placement(app, plane.component));
+        if let Some(same) = kept.get(&plane.id).filter(|w| w.holds(plane, standard, placement)) {
             crate::view_work::add(&app.viewport.work.annotations_kept, same.count());
             work.push(Arc::clone(same));
             continue;
@@ -190,7 +207,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         // is in its component's frame.
         let found = doc.annotation_plane_frame(&vals, &state, plane).ok().map(|f| match plane.on {
             PlaneSource::Face { .. } => f,
-            PlaneSource::Plane { .. } => placed_frame(app, plane.component, f),
+            PlaneSource::Plane { .. } => at_placement(placement, f),
         });
         if let Some(frame) = &found {
             LAST_PLANE.with(|c| c.borrow_mut().insert((app.session.uid, plane.id), *frame));
@@ -227,7 +244,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard)), f.at, &f.controls);
         }
         let view = PlaneView { id: plane.id, plane: frame, lost: plane_lost, now };
-        let made = PlaneWork { source: plane.clone(), standard, all, view };
+        let made = PlaneWork { source: plane.clone(), standard, placement, all, view };
         crate::view_work::add(&app.viewport.work.annotations_found, made.count());
         work.push(Arc::new(made));
     }
@@ -238,7 +255,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let lost = all.iter().filter(|p| p.lost).map(|p| p.id).collect();
     let planes = work.iter().map(|w| w.view.clone()).collect();
     let worked = Arc::new(Worked { all, shown, lost, planes, work });
-    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
+    WORKED.with(|c| *c.borrow_mut() = Some(Last { doc: key.0, state: key.1, active, worked: worked.clone() }));
     worked
 }
 
@@ -265,10 +282,16 @@ pub(crate) fn dimension_end(app: &SolveApp, plane: u64, constraint: &str) -> Opt
 /// is), placed where the component stands in the design (#33815): the frame the projection reads
 /// ([`crate::dialogs::feature_frame`]), as [`crate::canvas::profile_plane`] places a sketch.
 pub(crate) fn placed_frame(app: &SolveApp, component: u64, f: cad_values::Plane) -> cad_values::Plane {
-    if component == 0 {
-        return f;
-    }
-    solidcraft_engine::doc::map_plane(&crate::dialogs::feature_frame(&app.session, component), &f).unwrap_or(f)
+    at_placement(placement(app, component), f)
+}
+
+/// Where `component` stands in the design for [`placed_frame`]; `None` for the design's own.
+fn placement(app: &SolveApp, component: u64) -> Option<Mat> {
+    (component != 0).then(|| crate::dialogs::feature_frame(&app.session, component))
+}
+
+fn at_placement(placement: Option<Mat>, f: cad_values::Plane) -> cad_values::Plane {
+    placement.and_then(|m| solidcraft_engine::doc::map_plane(&m, &f)).unwrap_or(f)
 }
 
 /// Every shown annotation, worked out again only when the design or the model changed.

@@ -52,8 +52,9 @@ impl ViewWork {
     }
 }
 
-/// `ui.inspect`'s `view_work`: the counts, the model scenes built, and the features of the design in
-/// front evaluated since it was opened.
+/// `ui.inspect`'s `view_work`: the counts, the model scenes built, and the features the model of the
+/// design in front has evaluated. That one is the model's own and not the window's: it is another in
+/// another tab, and starts again when the design is computed from nothing.
 pub(crate) fn inspect(app: &SolveApp) -> Value {
     let mut out: serde_json::Map<String, Value> =
         app.viewport.work.counts().into_iter().map(|(name, count)| (name.to_owned(), json!(count))).collect();
