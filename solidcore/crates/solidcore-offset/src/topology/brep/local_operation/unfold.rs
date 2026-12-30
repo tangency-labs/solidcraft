@@ -944,7 +944,8 @@ mod tests {
     }
 
     /// A control point whose knots are all nearer each other than the knot tolerance shapes the strip
-    /// between them: where the face covers it, the point is not free. Past the face points are.
+    /// between them: where the face covers it, the point is not free, and stays bit for bit where the
+    /// net is laid out again. Past the face a point is free, and moves.
     #[test]
     fn a_point_between_close_knots_is_held_where_the_face_covers_them() {
         let mut k = Kernel::default();
@@ -960,17 +961,27 @@ mod tests {
             let u = vec![u0, u0, u0, c, c, d, d, far, end, end, end];
             let v = vec![on.v_min(), on.v_min(), on.v_max(), on.v_max()];
             let net = (0..8)
-                .map(|i| {
-                    [0.0, 1.0]
-                        .map(|y| CPoint::new(f64::from(i), y, 0.0, NOW))
-                        .to_vec()
+                .map(|i: i32| {
+                    // (the last row doubles back)
+                    let x = f64::from(if i == 7 { 5 } else { i });
+                    let z = f64::from(i * i);
+                    [0.0, 1.0].map(|y| CPoint::new(x, y, z, NOW)).to_vec()
                 })
                 .collect();
-            let net = BSplineSurface::keeping_knots(&Nurb::new(net, 2, 1, u, v).unwrap());
+            let nurb = Nurb::new(net, 2, 1, u, v).unwrap();
+            let net = BSplineSurface::keeping_knots(&nurb);
             let spans = Spans::of(&k, &mut b, f, &net).unwrap().unwrap();
             let free = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| spans.free((i, 0), (2, 1)));
             let past = [false, false, false, false, false, false, false, true];
             assert_eq!(free, past, "{gap:e}");
+            let made = laid_out(&k, &net, &spans, 1e-6).unwrap().unwrap();
+            let made = made.gw_nurb().unwrap();
+            for (i, free) in free.into_iter().enumerate() {
+                for j in 0..2 {
+                    let kept = made.cpt(i, j).unwrap() == nurb.cpt(i, j).unwrap();
+                    assert_eq!(kept, !free, "{gap:e}: {i}, {j}");
+                }
+            }
         }
     }
 

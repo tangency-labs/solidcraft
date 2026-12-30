@@ -2380,8 +2380,9 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
 /// `target`'s base continued, which a decision to a tolerance does not need (a plane is
 /// taken for its target the same way, by its distance). A net built with "Certify geometry" off
 /// can be farther than `tol` from its own definition, by up to [`UNCERTIFIED_CEILING`] times its
-/// sampled bound. One off `target` by no more than that is on it where its definition is: where the
-/// surface it was offset from is proved within `tol` of `S` ([`lies_on_extension`]). A surface
+/// sampled bound. One off `target` by no more than that is on it where its definition is `target`
+/// itself over the box, at no distance: where the surface it was offset from has there the very
+/// knots and control points of `S` ([`same_part`]), so the same points and normals. A surface
 /// that is no such net, whose domain does not meet `S`'s in
 /// a box, or whose patches do not refine `S`'s there (each breakpoint of `S` inside the box
 /// one of the net's, as a net certified on `S` has them) is not on `target`.
@@ -2477,10 +2478,44 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     }
     let domain = s.natural_uv_domain_with_nurb(k)?;
     let (own, distance) = definition.base_at_net(k, &domain, false)?;
-    Ok(
-        distance.to_bits() == d.to_bits()
-            && lies_on_extension(k, &own, target.base_surface(), tol)?,
-    )
+    let own = as_b_spline(k, &own)?;
+    let Some(own) = own.as_ref().and_then(|own| own.gw_nurb()) else {
+        return Ok(false);
+    };
+    let shared = Rectangle { ul, ur, vb, vt };
+    Ok(distance.to_bits() == d.to_bits() && same_part(own, base, shared)?)
+}
+
+/// Whether the parts of `a` and `b` over `rect` ([`part_from_joints`]) are one net: the same degrees,
+/// knots, control points and weights, compared as they are.
+///
+/// # Errors
+///
+/// Those of the extraction.
+fn same_part(a: &Nurb, b: &Nurb, rect: Rectangle) -> Result<bool> {
+    let over = |net: &Nurb| {
+        let (us, vs) = (net.u_knots(), net.v_knots());
+        let ends = |knots: &[f64]| knots.first().copied().zip(knots.last().copied());
+        ends(us).zip(ends(vs)).is_some_and(|((ul, ur), (vb, vt))| {
+            ul <= rect.ul && rect.ur <= ur && vb <= rect.vb && rect.vt <= vt
+        })
+    };
+    if !over(a) || !over(b) {
+        return Ok(false);
+    }
+    let ((a, _), (b, _)) = (part_from_joints(a, rect)?, part_from_joints(b, rect)?);
+    let points = |net: &Nurb| -> Vec<[f64; 4]> {
+        let points = net.cpts();
+        points
+            .iter()
+            .flatten()
+            .map(|c| [c.x, c.y, c.z, c.w])
+            .collect()
+    };
+    Ok(a.degrees() == b.degrees()
+        && a.u_knots() == b.u_knots()
+        && a.v_knots() == b.v_knots()
+        && points(&a) == points(&b))
 }
 
 /// The part of `net` over `rect` ([`extract_patch_unsnapped`]), and how far at most it is from
@@ -9308,8 +9343,8 @@ mod tests {
 
     /// A sheet built with "Certify geometry" off, 3e-6 off the target at a tolerance of 1e-6 and a
     /// sampled bound of 9e-7, is on it where it was offset from the target's own base run on, and is
-    /// not where that base is itself 3e-6 away, nor 1e-4 off the target, nor where its bound is a
-    /// proved one.
+    /// not where that base is itself 3e-6 away, nor where it is within the tolerance but bent, its
+    /// normals others, nor 1e-4 off the target, nor where its bound is a proved one.
     #[test]
     fn a_sampled_sheet_off_its_target_is_on_it_by_its_base_alone() {
         use crate::nurbs::b_spline_surface::p1::BSplineSurface;
@@ -9318,28 +9353,34 @@ mod tests {
         use crate::surface::offset_surface::SS_UNKNOWN;
         let k = Kernel::default();
         let (d, tol, bound) = (1.0, 1e-6, 9e-7);
-        let over = |a: f64, b: f64, off: f64| {
+        // (its joints at the sides of what it runs on from, as an extension's are)
+        let over = |rows: &[f64], off: f64| {
             let net = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)].map(|(x, y)| {
-                [a, b]
-                    .map(|v| CPoint::new(x, y + off, 20.0 * v, NOW))
-                    .to_vec()
+                let at = |&v: &f64| CPoint::new(x, y + off, 20.0 * v, NOW);
+                rows.iter().map(at).collect::<Vec<_>>()
             });
             let u = vec![0., 0., 0., 1., 1., 1.];
-            Nurb::new(net.to_vec(), 2, 1, u, vec![a, a, b, b]).unwrap()
+            let v = [&rows[..1], rows, &rows[rows.len() - 1..]].concat();
+            Nurb::new(net.to_vec(), 2, 1, u, v).unwrap()
         };
+        let long = [-1.0, 0.0, 1.0, 2.0];
         let surface = |s: &Nurb| Surface::from(BSplineSurface::from_nurb(s.clone(), false));
-        let base = surface(&over(0.0, 1.0, 0.0));
+        let base = surface(&over(&[0.0, 1.0], 0.0));
         let target = OffsetSurface::new(&k, d, base, true, SS_UNKNOWN).unwrap();
         let net = |off: f64| {
-            let made = certified_offset(&k, &over(-1.0, 2.0, off), d, 1e-7).unwrap();
+            let made = certified_offset(&k, &over(&long, off), d, 1e-7).unwrap();
             made.surface
         };
-        let own = |off: f64| surface(&over(-1.0, 2.0, off));
+        let own = |off: f64| surface(&over(&long, off));
         let on = |s: &Surface| lies_on_offset(&k, s, &target, tol).unwrap();
         let sampled = |off, base| sampled_sheet_surface(net(off), own(base), d, bound).unwrap();
         assert!(on(&sampled(0.0, 0.0)));
         assert!(on(&sampled(3e-6, 0.0)));
         assert!(!on(&sampled(3e-6, 3e-6)));
+        let mut bent = over(&long, 0.0);
+        bent.cpt_mut(1, 1).unwrap().y += 5e-7;
+        let bent = sampled_sheet_surface(net(3e-6), surface(&bent), d, bound).unwrap();
+        assert!(!on(&bent));
         assert!(!on(&sampled(1e-4, 0.0)));
         assert!(!on(
             &certified_sheet_surface(net(3e-6), own(0.0), d, bound).unwrap()
