@@ -1884,18 +1884,28 @@ fn came_from<'a>(piece: &ModelBody, saved: &'a ModelState, rebuilt: &ModelState)
 
 /// Whether a saved body holds all of `piece`: where it is, or where the Moves made of the body it was
 /// split off would have put it. The second is said only where it is proved: the two share the whole
-/// volume of the piece.
+/// volume of the piece. After a join a piece no longer says what it was split off. Then the saved body
+/// must also be made up of the piece and of what the rebuild has under its name, with nothing in both.
 fn held_by_a_saved(piece: &ModelBody, saved: &ModelState, rebuilt: &ModelState) -> bool {
     use solidcraft_kernel::{BoolOp, Validation, boolean, measure, validating};
     if saved.bodies.iter().any(|whole| lies_in(&piece.body, &whole.body)) {
         return true;
     }
-    let Some(whole) = came_from(piece, saved, rebuilt) else { return false };
-    let Some(there) = moved_with(piece, rebuilt.body(&whole.name).unwrap_or(whole)) else { return false };
     let volume_of = |body: &solidcraft_kernel::Body| measure(body).ok().map(|m| m.volume);
-    let shared = || validating(Validation::EachStep, || boolean(&there, &whole.body, BoolOp::Intersect)).0.ok().flatten();
-    lies_in(&there, &whole.body)
-        && volume_of(&there).zip(shared().as_ref().and_then(volume_of)).is_some_and(|(all, held)| all > 0.0 && (all - held).abs() <= 1e-6 * all)
+    let Some(all) = volume_of(&piece.body).filter(|all| *all > 0.0) else { return false };
+    let holds = |whole: &ModelBody, there: &solidcraft_kernel::Body| {
+        let shared = || validating(Validation::EachStep, || boolean(there, &whole.body, BoolOp::Intersect)).0.ok().flatten();
+        lies_in(there, &whole.body) && shared().as_ref().and_then(volume_of).is_some_and(|held| (all - held).abs() <= 1e-6 * all)
+    };
+    if let Some(whole) = came_from(piece, saved, rebuilt) {
+        return moved_with(piece, rebuilt.body(&whole.name).unwrap_or(whole)).is_some_and(|there| holds(whole, &there));
+    }
+    saved.bodies.iter().filter(|whole| !whole.body.is_mesh() && !whole.body.is_surface()).any(|whole| {
+        let Some(rest) = rebuilt.body(&whole.name) else { return false };
+        let adds_up =
+            volume_of(&whole.body).zip(volume_of(&rest.body)).is_some_and(|(whole, rest)| (whole - rest - all).abs() <= 1e-6 * whole.min(all));
+        adds_up && moved_with(piece, rest).is_some_and(|there| holds(whole, &there) && proved_apart(&there, &rest.body))
+    })
 }
 
 /// `piece` where it would be had each Move made of `whole` since moved it too: a Move names the
