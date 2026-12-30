@@ -154,6 +154,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             head_on_value: true,
             give_way: None,
             base_dot: false,
+            rests: false,
             wall: None,
         };
         let id = egui::Id::unique("sc_rib_arrow").with(key);
