@@ -34,11 +34,11 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.helix", "Helix"
 
 /// A start or end condition from its JSON: `{angle}` or `{point}`, `None` when left out.
 fn end_of(p: &Value, key: &str, cmd: &str) -> Result<HelixEnd> {
-    let msg = || bad(cmd, format!("`{key}` must be {{angle: degrees}} or {{point: [x,y,z]}}"));
+    let msg = || bad(cmd, format!("`{key}` must be {{angle: degrees, below 1e9 either way}} or {{point: [x,y,z]}}"));
     match p.get(key) {
         None | Some(Value::Null) => Ok(HelixEnd::Angle(0.0)),
         Some(v) => match (v.get("angle"), v.get("point")) {
-            (Some(a), None) => a.as_f64().filter(|a| a.is_finite()).map(HelixEnd::Angle).ok_or_else(msg),
+            (Some(a), None) => a.as_f64().filter(|a| a.is_finite() && a.abs() < 1e9).map(HelixEnd::Angle).ok_or_else(msg),
             (None, Some(pt)) => vec3(pt).map(HelixEnd::Point).ok_or_else(msg),
             _ => Err(msg()),
         },
@@ -104,7 +104,7 @@ fn helix(s: &mut Session, p: &Value) -> Result<Value> {
             .map_err(|e| bad(cmd, e.to_string()))?;
             (one_link(s, cmd, LinkKind::Include, src)?, r)
         }
-        Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::Helix { .. }), report)?,
+        Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::Helix { .. }), |st, _, src| report(st, src))?,
     };
     serde_json::to_value(HelixResult {
         made,

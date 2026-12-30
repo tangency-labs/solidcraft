@@ -182,8 +182,15 @@ makes the opposite hand: its own flat pattern, DXF and bend table, the mirror im
 original's flat, with the same thickness side, bends and flat lengths, and holes where the
 mirror puts them. A copy from **Move** (`copy: true`) or a body pattern keeps the original's
 flat pattern. Every copy takes further sheet metal features of its own. Mirroring with
-`combine` joins the two halves into one solid, which has no single sheet model yet; mirroring
-or patterning flange features themselves is not supported yet.
+`combine` joins the two halves into one solid, which has no single sheet model yet.
+
+Mirror and Pattern also repeat an edge flange itself (`features`), on the free edge the copy
+lands on. A set-back flange keeps its place and its length there, also where that edge is
+shorter or longer than the first one, because a corner was rounded or cut, say. On an edge that
+leans against the first one, it ends square across from where the copy puts its ends. A flange
+without a set-back runs to the end of the edge it is on. Where the edge ends before the flange
+does, the copy stops at the edge's end, and the feature says so. A flange with segments isn't
+copied where the edge ends before a place where two segments meet: the copy is refused.
 
 An edge flange's `height` runs along the flange to its far edge. Where it is measured from is
 the feature's `height_from` (Height From in the Flange dialog): `outer` (the default, Outer
@@ -235,12 +242,20 @@ corner of the base (the base runs on past it, like the leg of an L), the rest of
 stays, and the rule's **bend relief** (`relief_width` and `relief_depth`; Relief Width and
 Relief Depth in Sheet Metal Rules) is cut into it beside the bend's end: a slot the relief
 width wide, from the relief depth before the bend line to the relief width past the flange's
-far edge in the flat pattern. The bend and the flange are then free of the base, folded and
+far edge in the flat pattern. Where the corner isn't square the flange's side leans, and the
+slot follows it. The bend and the flange are then free of the base, folded and
 flat. Where the base runs on past the bend's end by less than the relief width, no slot is
 cut: the base is cut back to the bend's tangent line there instead, so that none of it lies
 against the bend's end. A relief that can't be
 cut (a width under 0.01 mm, or a slot that would cut the base apart) is left out, and the
 flange feature reports a warning saying where.
+
+A flange can be high enough to reach another part of the same sheet: `inside`, on the end of a
+contour flange's wall, it reaches the lip that hangs from the web. It is then notched round the
+lip and the lip's bend, with the gap it keeps from the web, and goes only as far as it still hangs
+from its own bend. If nothing of it would be left past the bend, the flange is refused, naming the
+wall in the way. Where the flange can't be notched exactly (it leans, or the notch would cut into
+its bend) it is built as drawn, and the feature reports a warning naming the wall it runs through.
 
 An edge flange can also stand short of its edge's ends, or run past them. `start_setback` and
 `end_setback` (Start Set-back and End Set-back under Advanced in the Flange dialog) stop the
@@ -262,6 +277,10 @@ zero or more.
 {"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
  "start_extension":"4 mm","end_extension":"4 mm"}}
 ```
+
+A flange, a path flange or a hem can be long or steep enough to come down through another wall
+of the sheet once it is folded. It is built as asked, and the feature's warning says where the
+two meet: make it shorter, turn it away, or cut the wall back there.
 
 Where a cut-out has taken part of an edge away (a corner cut off the plate, a notch in the
 middle of an edge), an edge flange picked on that edge runs along the stretch the cut-outs
@@ -576,20 +595,22 @@ modeled cylinder, and the sharp edges that are not picked are cut open. A modele
 bend or a roll as in Convert, its inside radius measured in the body's own thickness. Round walls
 that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. The sheet
 is still the rule's: the rule's thickness, taken into the material from the surface side, and
-the rule's bend radius, whatever the body's, and the feature's warning says where they differ.
+the rule's bend radius, whatever the body's (but see `keep_radii` below), and the feature's
+warning says where they differ.
 To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.
 
-A rule has one bend radius, so Recognize cannot keep bends of different radii. Take a part 1.5 mm
-thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of
-R1.5 (of two radii that as many bends have, the smaller), all four bends of the sheet and of its
-flat pattern are R1.5, and the warning says where the body differs. `sheet.recognize` has no
-option for a radius per bend. `sheet.measure_body` lists the radius of each modeled bend in
-`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern. It takes no
-`skip`, so the list can include bends on faces that `sheet.recognize` leaves out with `skip`, which
-`new_rule` does not count.
+A rule has one bend radius, so by default every bend takes it. Take a part 1.5 mm thick with
+three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of R1.5 (of two
+radii that as many bends have, the smaller), all four bends of the sheet and of its flat pattern
+are R1.5, and the warning says where the body differs. With `keep_radii` (Keep Modeled Radii in
+the dialog), each modeled bend keeps its own inside radius instead: the fourth bend stays R2.6 and
+unfolds by R2.6, with the rule's K-factor. A sharp edge picked as a bend has no radius to keep and
+takes the rule's. `sheet.measure_body` lists the radius of each modeled bend in `bend_radii_mm`,
+so a script can check for a mix. It takes no `skip`, so the list can include bends on faces that
+`sheet.recognize` leaves out with `skip`, which `new_rule` does not count.
 
 ```json
 {"command":"solid.box","params":{"length":100,"width":60,"height":30,"body_name":"Tray"}}
@@ -647,8 +668,9 @@ drawing is the same part, only its units are different; the bend table's CSV sta
 ```
 
 `"bend_lines"` (default `true`) and `"markings"` (default `true`) keep or leave out the bend
-centre lines and the letters' contours with the bend notes — for a cutter that would cut or etch
-them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
+centre lines and the letters' contours with the notes of bends and formed beads — for a cutter that
+would cut or etch them. The notes beside hardware holes don't follow `"markings"`: they are written
+only when `"hardware_notes": true` asks for them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
 or the Sheet Metal ribbon. The choices apply to that export only.
 
 | Layer | Colour | Line | Holds |
@@ -658,7 +680,7 @@ or the Sheet Metal ribbon. The choices apply to that export only.
 | `TEXT` | 2 yellow | continuous | the letters that text cut through the sheet, with their counters; only with `"text": "cut"`, the default |
 | `ETCH` | 6 magenta | continuous | letters as single contours, to be marked and not cut: `"text": "etch"`, and always text machined to a depth |
 | `BEND_UP`, `BEND_DOWN` | 1 red, 5 blue | `DASHED` | the bend centre lines, by direction |
-| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line, only with `"bend_notes": true` |
+| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line and formed bead, only with `"bend_notes": true` and not with `"markings": false` |
 | `POCKET_…` | 3 green | continuous | pockets, a layer for each depth (see below) |
 | `PERFORATION` | 3 green | continuous | the holes of a perforation field |
 | `HARDWARE` | 8 grey | continuous | the note beside each press-in hardware hole, `M3 nut` or `M4 stud 10 mm`, as high as `note_height`; only with `"hardware_notes": true`, and not with `"layers": "single"` |
@@ -750,7 +772,8 @@ keeps the setting in its rule, so templates made from it read their bends the sa
 A design with several sheet bodies exports one file for each with `"per_body": true`: the files
 are `<path>-<body>.dxf` (characters a file name cannot hold become `_`; two bodies that would
 share a name get `_2`, `_3`…), and the reply lists them in `files`. Without a `path` it lists
-their DXF texts instead.
+their DXF texts instead. In the app, **Export DXF** has a **Body** list for such a design: one of the
+bodies, or **All bodies, one file each**, which asks for a folder and never replaces a file there.
 
 Base-flange profiles keep their interior holes. Through cuts that cross a sheet edge become
 notches in the flat outline; overlapping and repeated cuts remove their combined area once.
@@ -810,7 +833,9 @@ positive retained or removed depth layer must meet the kernel's 0.000001 mm extr
 resolution; smaller layers report an error rather than being rounded away. To Object can
 retain a tool that trims to a straight prism, using its actual trimmed footprint. A curved
 tool with varying depth is refused before changing sheet geometry. Pocket profiles can move with planar panels when forming,
-but a pocket crossing a bend zone cannot yet be refolded. Machining folded bend material,
+but a pocket crossing a bend zone cannot yet be refolded. A pocket cut into the unfolded sheet across a
+bend's edge is refused where Refold would lose more than 5% of it; where it would lose less, the cut
+gets a warning with the amount. Machining folded bend material,
 tapered sheet cuts and other unsupported 3D sheet Cut/Intersect operations report an error before changing
 the design; they cannot silently restore removed material during a later sheet rebuild.
 

@@ -11,14 +11,14 @@ use serde::Deserialize;
 
 use super::config::NameList;
 use super::types::{
-    AngleExpr, ConventionParam, DirectionParam, DraftCornerParam, FeatureCommon, IdOrName, LengthExpr, ProfilesParam, RevolveAxis, RevolveDirection,
-    ToPoint, feature_common, present,
+    AngleExpr, ConventionParam, DirectionParam, DraftCornerParam, FeatureCommon, FromObject, IdOrName, LengthExpr, ProfilesParam, RevolveAxis,
+    RevolveDirection, ToPoint, feature_common, present,
 };
 
 /// Extrude a sketch's curves or profiles into a surface body: walls only, no caps.
 ///
 /// The extent keys `solid.extrude` has beyond these (`through_all`, `extent`, `taper2` and
-/// `from`) are left out: a surface extrude refuses them as "not supported yet".
+/// `profile_offset`) are left out: a surface extrude refuses them as "not supported yet".
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceExtrudeParams {
@@ -54,6 +54,12 @@ pub struct SurfaceExtrudeParams {
     /// Start this far from the sketch plane, along its normal.
     #[serde(default)]
     pub start_offset: Option<LengthExpr>,
+    /// From Object: start at this face or point instead of the sketch plane (plus
+    /// `start_offset`), or at a plane or point the extrude follows when it moves. A face or plane
+    /// at a slant to the sketch, and a curved face, are refused.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "FromObject")]
+    pub from: Option<FromObject>,
     /// Draft angle of the walls, the profile being the section at the start (positive: outward,
     /// so the far end is larger; negative: inward). Closed profiles and closed loops of curves
     /// only; a profile's holes lean the other way, as on `solid.extrude`'s solid, whose side walls
@@ -85,6 +91,10 @@ pub struct SurfaceExtrudeParams {
     /// walls are. False: a wall per span, as surface extrudes saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not swept into a wall. False sweeps one, as surface
+    /// extrudes saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -125,7 +135,8 @@ pub struct SurfaceRevolveParams {
     /// Split `angle` evenly either side of the sketch. Default: false.
     #[serde(default)]
     pub symmetric: Option<bool>,
-    /// `symmetric` is the same as `symmetric: true`.
+    /// `symmetric` is the same as `symmetric: true`, `positive` the same as leaving it out. The
+    /// command refuses every other value, `null` aside, whatever the parameter check.
     #[serde(default)]
     pub direction: Option<RevolveDirection>,
     /// Each face faces the side Surface Extrude's would: the curve's direction crossed with the
@@ -141,6 +152,10 @@ pub struct SurfaceRevolveParams {
     /// are. False: a wall per span, as surface revolves saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not turned into a wall. False turns one, as surface
+    /// revolves saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

@@ -14,7 +14,7 @@ use solidcore::surface::face_pair::{
     facing_planes as kernel_facing_planes, inset as kernel_inset, OutwardPlane as Plane,
 };
 use solidcore::surface::face_pair_cylinder::{
-    axial_range_in as kernel_axial_range_in, facing_cylinders as kernel_facing_cylinders,
+    axial_range_in as kernel_axial_range_in, facing_cylinders_within as kernel_facing_cylinders,
     material_toward_axis as kernel_material_toward_axis,
     round_directions as kernel_round_directions, wall_steps as kernel_wall_steps,
     CylinderFace as KernelCylinder,
@@ -74,6 +74,66 @@ pub fn facing_planes(
             }),
         )
     })
+}
+
+/// Two points on the side edges of a prismatic end, and the radius tangent
+/// to the two opposite walls. The end may slope across the wall spacing.
+pub struct FullRoundSection {
+    /// Edge midpoints in wall order.
+    pub points: [[f64; 3]; 2],
+    /// Half the wall spacing.
+    pub radius: f64,
+}
+
+impl crate::Body {
+    /// Check the two selected walls, their straight edges on the end, and the
+    /// caps at either end of the edges. Each wall gives its face, edge index
+    /// and edge direction. Indices are in `order`. A non-prismatic section
+    /// or walls that do not face each other give no result.
+    ///
+    /// # Errors
+    /// Invalid indices or a kernel failure querying the faces or edges.
+    pub fn full_round_section(
+        &self,
+        order: &crate::Order,
+        walls: [(usize, usize, [f64; 3]); 2],
+        caps: [usize; 2],
+    ) -> Result<Option<FullRoundSection>> {
+        let wall = |(face, edge, direction)| -> Result<Option<OutwardPlane>> {
+            let Some(normal) = self.face_plane_normal(order, face)? else {
+                return Ok(None);
+            };
+            let point = self.edge_middle(order, edge)?;
+            for cap in caps {
+                if self
+                    .face_square_level(order, cap, direction, point)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(OutwardPlane {
+                point,
+                outward: normal.value,
+            }))
+        };
+        let [first, second] = walls;
+        let (Some(a), Some(b)) = (wall(first)?, wall(second)?) else {
+            return Ok(None);
+        };
+        let (lo, hi) = self.bounds()?;
+        run("face_pair::full_round_section", |k| {
+            let radius = solidcore::surface::face_pair::full_round_radius(
+                k,
+                [&plane(&a), &plane(&b)],
+                [vec(lo), vec(hi)],
+            )?;
+            Ok(radius.map(|radius| FullRoundSection {
+                points: [a.point, b.point],
+                radius,
+            }))
+        })
+    }
 }
 
 /// Two planes whose outward normals point apart, leaning apart past the kernel's zone tolerance
@@ -216,6 +276,9 @@ pub struct FacingCylinders {
     pub axis_point: [f64; 3],
     /// The shared axis's unit direction.
     pub axis: [f64; 3],
+    /// How far apart the two axes are (0 when they are one): the wall is `thickness` thick to
+    /// within this everywhere.
+    pub apart: f64,
 }
 
 fn cylinder(c: &CylinderFace) -> KernelCylinder {
@@ -235,13 +298,29 @@ fn cylinder(c: &CylinderFace) -> KernelCylinder {
 /// The kernel's refusal ([`crate::Error::Status`]) of a point, axis or radius that is not finite,
 /// a radius that is not positive, or an axis of zero length.
 pub fn facing_cylinders(a: &CylinderFace, b: &CylinderFace) -> Result<Option<FacingCylinders>> {
+    facing_cylinders_within(a, b, 0.0)
+}
+
+/// [`facing_cylinders`], with the two axes parallel and up to `apart` from each other
+/// ([`solidcore::surface::face_pair_cylinder::facing_cylinders_within`]).
+///
+/// # Errors
+/// As [`facing_cylinders`], and for an `apart` that is negative or not finite.
+pub fn facing_cylinders_within(
+    a: &CylinderFace,
+    b: &CylinderFace,
+    apart: f64,
+) -> Result<Option<FacingCylinders>> {
     run("face_pair::facing_cylinders", |k| {
         Ok(
-            kernel_facing_cylinders(k, &cylinder(a), &cylinder(b))?.map(|f| FacingCylinders {
-                thickness: f.thickness,
-                mid_radius: f.mid_radius,
-                axis_point: [f.axis_point.x, f.axis_point.y, f.axis_point.z],
-                axis: [f.axis.x, f.axis.y, f.axis.z],
+            kernel_facing_cylinders(k, &cylinder(a), &cylinder(b), apart)?.map(|f| {
+                FacingCylinders {
+                    thickness: f.thickness,
+                    mid_radius: f.mid_radius,
+                    axis_point: [f.axis_point.x, f.axis_point.y, f.axis_point.z],
+                    axis: [f.axis.x, f.axis.y, f.axis.z],
+                    apart: f.apart,
+                }
             }),
         )
     })

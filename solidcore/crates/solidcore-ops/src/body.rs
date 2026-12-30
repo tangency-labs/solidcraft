@@ -65,9 +65,9 @@ pub(crate) struct Held {
     /// its check runs validate-only: the record's tolerances are the ones it states (#19593).
     trusted_record: bool,
     /// The search structure ray fires walk ([`RayCache`]), made by the first ray fire and kept
-    /// for the next while nothing but ray fires has had the B-rep (and used only while the
-    /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
-    /// it drops the proof ([`BodyGuard`]).
+    /// for the next while nothing but ray fires and points asked on a face has had the B-rep
+    /// (and used only while the B-rep is in the [`RayState`] it was made from): any other
+    /// mutable access drops it, as it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
@@ -276,7 +276,7 @@ pub struct Outward {
 /// ([`crate::session::set_fixes`], [`crate::session::set_thread_fixes`]), so they can differ
 /// between two operations; a proof made under other settings is not taken.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Settings {
+pub(crate) struct Settings {
     tolerances: solidcore::kernel::Tolerances,
     fixes: solidcore::kernel::UpstreamFixes,
     /// The context's stored model size estimate, size ratio and zone tolerance, by their bits.
@@ -284,7 +284,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn of(k: &Kernel) -> Settings {
+    pub(crate) fn of(k: &Kernel) -> Settings {
         Settings {
             tolerances: k.tolerances,
             fixes: k.fixes,
@@ -348,7 +348,7 @@ fn prove_naming(
 ///
 /// # Errors
 /// The kernel's cancellation and unported statuses.
-fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
+pub(crate) fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
     match create_missing_uv_trim_curves(k, b) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(()),
@@ -384,6 +384,19 @@ impl std::ops::DerefMut for BodyGuard<'_> {
 thread_local! {
     static EXPECT_UNCHANGED: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// What [`refusing_ends_elsewhere`] keeps no blend of with an end on another edge's ball.
+    static OWN_ENDS_ONLY: std::cell::Cell<Option<OwnEndsOnly>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A body [`refusing_ends_elsewhere`] watches.
+#[derive(Clone, Copy)]
+struct OwnEndsOnly {
+    key: usize,
+    /// How many times its B-rep had been open to change when the watch began.
+    edits: u64,
+    /// Whether a blend of it was refused.
+    refused: bool,
 }
 
 fn body_key(body: &Body) -> usize {
@@ -415,6 +428,66 @@ pub(crate) fn changed_since_expected(body: &Body, edits: u64) -> bool {
     EXPECT_UNCHANGED.with(|c| {
         c.get()
             .is_some_and(|(key, want)| key == body_key(body) && want != edits)
+    })
+}
+
+/// `f`, a blend of `body`, during which a result with an end on another edge's ball
+/// ([`solidcore::blend::fillet_executive::session::ends_elsewhere`]) is not kept: the body is put
+/// back, the call answers [`Error::ChangedMeanwhile`], and the second answer is true. Then no
+/// other change of the body is kept in `f` either: what a retry in it makes of the refusal is not
+/// what `f` alone would have built. Only while the body is as it was when it had been open to
+/// change `edits` times: once `f` has changed it, all is kept as without this. So is all that has
+/// no such end.
+pub(crate) fn refusing_ends_elsewhere<T>(
+    body: &Body,
+    edits: u64,
+    f: impl FnOnce() -> T,
+) -> (T, bool) {
+    let of = OwnEndsOnly {
+        key: body_key(body),
+        edits,
+        refused: false,
+    };
+    watching_ends(Some(of), f)
+}
+
+/// `f`, with nothing refused that [`refusing_ends_elsewhere`] refuses.
+pub(crate) fn keeping_ends_elsewhere<T>(f: impl FnOnce() -> T) -> T {
+    watching_ends(None, f).0
+}
+
+fn watching_ends<T>(of: Option<OwnEndsOnly>, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Option<OwnEndsOnly>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            OWN_ENDS_ONLY.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(OWN_ENDS_ONLY.with(|c| c.replace(of)));
+    let made =
+        solidcore::blend::fillet_executive::session::watching_ends_elsewhere(of.is_some(), f);
+    let refused = OWN_ENDS_ONLY.with(|c| c.get().is_some_and(|of| of.refused));
+    (made, refused)
+}
+
+/// Whether the change of `body` about to be kept, its lock held with the count `edits` from before
+/// that change, is one [`refusing_ends_elsewhere`] refuses, noted there if so.
+pub(crate) fn refused_for_its_ends(body: &Body, edits: u64) -> bool {
+    OWN_ENDS_ONLY.with(|c| {
+        let Some(of) = c.get() else {
+            return false;
+        };
+        let refused = of.key == body_key(body)
+            && of.edits == edits
+            && (of.refused || solidcore::blend::fillet_executive::session::ends_elsewhere());
+        if refused {
+            c.set(Some(OwnEndsOnly {
+                refused: true,
+                ..of
+            }));
+        }
+        refused
     })
 }
 
@@ -667,7 +740,10 @@ impl Body {
     /// body stays and the result built on the older one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.edits != seen || changed_since_expected(self, held.edits) {
+        if held.edits != seen
+            || changed_since_expected(self, held.edits)
+            || refused_for_its_ends(self, held.edits)
+        {
             return false;
         }
         expected_change_kept(self);
@@ -1162,6 +1238,22 @@ impl Body {
         self.with_record("brep::to_record", |_, record, order| Ok((record, order)))
     }
 
+    /// [`Body::to_record`] of a sheet made only to read a file's trims from
+    /// ([`crate::pcurve::KernelTrims`]): the trims it builds raise their edges' tolerances by a
+    /// sampled distance, not a proved one ([`Kernel::with_sampled_trim_raise`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::to_record`].
+    pub(crate) fn to_record_sampled(&self) -> Result<(Record, Order)> {
+        with_body("brep::to_record", self, |k, b| {
+            match k.with_sampled_trim_raise(|k| to_record(k, b)) {
+                Ok(made) => Ok(Ok(made)),
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => Ok(Err(refused(e))),
+            }
+        })?
+    }
+
     /// `f` on this body's kernel B-rep with its record and [`Order`] ([`Body::to_record`]), in
     /// one call under the body's lock, so the order is the one of the B-rep `f` reads. The body
     /// is edited as [`Body::to_record`] edits it.
@@ -1552,7 +1644,7 @@ fn finish_proved_or_keep(
 ///
 /// # Errors
 /// The kernel's other errors from the check, a cancellation among them.
-fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> {
+pub(crate) fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> {
     if b.naming() == NamingScheme::Unknown {
         return Ok(None);
     }
@@ -1588,7 +1680,9 @@ thread_local! {
 ///
 /// Only `Some(true)` is taken as it is. A result it does not pass goes to the level-2 check
 /// as before, which names the test the result fails (or keeps it), so a judge can only spare
-/// a check, never refuse a result the check passes.
+/// a check, never refuse a result the check passes. Two results it fails are not taken
+/// all the same: a blend at a size a refusal would name, and one built only with a seam turned
+/// after the blend was refused (solidcraft#43145).
 #[derive(Clone, Copy)]
 pub struct FinishJudge(pub fn(Body) -> Option<bool>);
 
@@ -1607,8 +1701,8 @@ impl std::fmt::Debug for FinishJudge {
 }
 
 /// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
-/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry".
-/// `None` where it cannot say or its thread panicked.
+/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
+/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
 ///
 /// # Errors
 /// The kernel's, from the copy; the blend's stop or its fuel running out
@@ -1616,15 +1710,49 @@ impl std::fmt::Debug for FinishJudge {
 fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Option<bool>> {
     let copy = Body::from_kernel(brep_copy(k, b)?);
     let stop = k.cancel.clone();
+    let verdict = judged_apart(copy, judge, stop, k.fixes, k.certify_geometry);
+    k.check_cancelled("blend finish judge")?;
+    Ok(verdict)
+}
+
+/// `judge`'s verdict on `body`, taken apart, asked between a blend's kernel calls: on a thread
+/// of its own whose calls run as this thread's do ([`judged_apart`]), so what this thread keeps
+/// of the blend's last failure (its code and words, [`crate::session::take_failure_code`]) stays
+/// the blend's. `None` where it cannot say or its thread panicked.
+///
+/// # Errors
+/// [`Error::Cancelled`] where this thread's calls were stopped meanwhile.
+pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Option<bool>> {
+    let verdict = judged_apart(
+        body,
+        judge,
+        crate::cancel::current(),
+        crate::session::current_fixes(),
+        crate::session::certifies(),
+    );
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(verdict)
+}
+
+/// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
+/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+fn judged_apart(
+    copy: Body,
+    judge: FinishJudge,
+    stop: Option<solidcore::kernel::CancelToken>,
+    fixes: solidcore::kernel::UpstreamFixes,
+    certify: bool,
+) -> Option<bool> {
     let fuel = crate::fuel::current();
-    let (fixes, certify) = (k.fixes, k.certify_geometry);
-    let verdict = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
         std::thread::Builder::new()
             .spawn_scoped(s, move || {
                 let run = || {
-                    crate::session::with_thread_fixes(fixes, || {
+                    crate::session::with_thread_fixes(Some(fixes), || {
                         crate::session::certifying(certify, || {
                             crate::fuel::within(fuel, || (judge.0)(copy))
                         })
@@ -1639,9 +1767,7 @@ fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Opt
             .join()
             .ok()
             .flatten()
-    });
-    k.check_cancelled("blend finish judge")?;
-    Ok(verdict)
+    })
 }
 
 /// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
@@ -1669,6 +1795,9 @@ fn invalid_as_held(
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
+    if !c.is_valid() {
+        crate::session::keep_findings(&c.lines());
+    }
     Ok(if c.is_valid() {
         None
     } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
@@ -1822,6 +1951,20 @@ pub fn make_wedge(
     .map(Body::new)
 }
 
+/// The tetrahedron with its corners at `corners`, in either order round.
+///
+/// # Errors
+/// [`Error::Argument`] for a corner that is not finite; [`Error::Refused`] for corners in one
+/// plane.
+pub fn make_tetrahedron(corners: [[f64; 3]; 4]) -> Result<Body> {
+    let [p, q, r, s] = corners;
+    let corners = [point(p)?, point(q)?, point(r)?, point(s)?];
+    run("create_tetrahedron", |k| {
+        primitives::create_tetrahedron(k, corners)
+    })
+    .map(Body::new)
+}
+
 /// A cylinder about +Z from its base centre, radius and height positive (`SmApiCreateCylinder`).
 ///
 /// # Errors
@@ -1902,6 +2045,39 @@ pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Res
             },
         )
     })
+}
+
+/// A standalone point body holding one vertex shell at `at` (#30918).
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate that is not finite.
+pub fn make_point(at: [f64; 3]) -> Result<Body> {
+    let p = point(at)?;
+    run("create_point", |k| primitives::create_point(k, p)).map(Body::new)
+}
+
+/// A standalone wire body built from one connected chain of `curves`, open or closed (#30918).
+///
+/// Consecutive curves must meet end-to-start within the B-rep tolerance; if the last curve's
+/// end meets the first curve's start within that tolerance (including a single closed curve),
+/// the wire closes on its starting vertex.
+///
+/// # Errors
+/// [`Error::Argument`] for an empty or invalid curve list; [`Error::Refused`] when a curve is
+/// shorter than the B-rep tolerance or the curves do not form a connected chain.
+pub fn make_wire(curves: &[crate::sweep::Curve]) -> Result<Body> {
+    if curves.is_empty() {
+        return Err(Error::Argument);
+    }
+    run("create_wire", |k| {
+        let parsed = match crate::sweep::kernel_curves(k, curves) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(primitives::create_wire(k, &parsed)
+            .map(Body::new)
+            .map_err(status))
+    })?
 }
 
 #[cfg(test)]
@@ -2399,6 +2575,93 @@ mod tests {
         );
     }
 
+    /// A point asked on a face over the B-rep lent copy on write, as [`Body::point_on_face`] and
+    /// [`Body::point_within_face_outline`] lend it, answers as over the B-rep snapshotted first
+    /// ([`Brep::with_rollback`], before #43728) and leaves it as that does, kept and refused.
+    /// Once every face has been asked, asking again writes nothing, so nothing is copied. The
+    /// body's own two questions go that way: they leave the structure its rays walk, which
+    /// [`crate::session::with_body`] drops.
+    #[test]
+    fn a_point_on_a_face_lent_copy_on_write_answers_as_one_snapshotted_first() {
+        use solidcore::query::face::p1::{point_on_face_edit, point_within_face_outline_edit};
+        use solidcore::topology::BrepEdit;
+        // the B-rep's value, its caches left out (a snapshot's start empty)
+        fn value(b: &Brep) -> String {
+            format!("{:?}", b.snapshot().unwrap())
+        }
+        fn ask(
+            k: &Kernel,
+            mut b: BrepEdit<'_>,
+            f: FaceId,
+            p: Vec3,
+            outline: bool,
+        ) -> solidcore::Result<(Option<Vec3>, bool)> {
+            let found = if outline {
+                point_within_face_outline_edit(k, b.reborrow(), f, p, 1e-6)?
+            } else {
+                point_on_face_edit(k, b.reborrow(), f, p, 1e-6)?
+            };
+            Ok((found, b.wrote()))
+        }
+        // a point of a plate with three blind holes, and how many faces it lies on and how many
+        // have it within their outline
+        let points = [
+            ("on the top", [30.0, 4.0, 8.0], 1, 1),
+            ("over the mouth of a hole", [6.0, 10.0, 8.0], 0, 1),
+            ("on the bottom of a hole", [6.0, 10.0, 3.0], 1, 1),
+            ("at a corner", [0.0, 0.0, 0.0], 3, 3),
+            ("beside the top", [70.0, 4.0, 8.0], 0, 0),
+        ];
+        let mut k = Kernel::default();
+        let plate = holed_plate(&mut k, 3);
+        let faces = plate.face_list().to_vec();
+        let mut wrote_some = false;
+        for (outline, keep) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut cow = plate.clone_standing_for_self().unwrap();
+            let mut snap = plate.clone_standing_for_self().unwrap();
+            let start = value(&cow);
+            for pass in 0..2 {
+                for (place, p, on, within) in points {
+                    let p = Vec3::new(p[0], p[1], p[2]);
+                    let at = format!("{place}, outline {outline}, keep {keep}, pass {pass}");
+                    let mut found = 0;
+                    for &f in &faces {
+                        let (lazy, wrote) = cow
+                            .with_rollback_on_write(|b| ask(&k, b, f, p, outline), |_| keep)
+                            .unwrap();
+                        let (first, _) = snap
+                            .with_rollback(|b| ask(&k, BrepEdit::new(b), f, p, outline), |_| keep)
+                            .unwrap();
+                        assert_eq!(lazy, first, "{at}, {f:?}");
+                        assert!(!(keep && pass == 1 && wrote), "{at}, {f:?}: wrote again");
+                        wrote_some |= wrote;
+                        found += usize::from(lazy.is_some());
+                    }
+                    assert_eq!(found, if outline { within } else { on }, "{at}");
+                    assert_eq!(value(&cow), value(&snap), "{at}: the B-reps differ");
+                    assert!(keep || value(&cow) == start, "{at}: not put back");
+                }
+            }
+        }
+        assert!(
+            wrote_some,
+            "no question made a lazy edit: that way is untested"
+        );
+
+        let body = Body::new(plate);
+        let order = body.own_order();
+        let hit = body.fire_ray(&order, [30.0, 4.0, 20.0], [0.0, 0.0, -1.0]);
+        assert!(hit.unwrap().is_some() && body.keeps_rays());
+        for f in 0..faces.len() {
+            body.point_on_face(&order, f, [6.0, 10.0, 8.0], 1e-6)
+                .unwrap();
+            assert!(body.keeps_rays(), "face {f}: point_on_face");
+            body.point_within_face_outline(&order, f, [6.0, 10.0, 8.0], 1e-6)
+                .unwrap();
+            assert!(body.keeps_rays(), "face {f}: point_within_face_outline");
+        }
+    }
+
     /// A ray whose solve makes trims or raises tolerances keeps the face caches of the faces
     /// whose [`FaceInputs`] it left as they were, and each later ray fire (`fire_ray`'s whole
     /// fire, `ray_fire_kept`) over them answers, and leaves the B-rep, as the same fire over a
@@ -2531,6 +2794,209 @@ mod tests {
         assert!(
             wrote_again.is_empty(),
             "rays meeting a face wrote again: {wrote_again:#?}"
+        );
+    }
+
+    /// `b` with every UV trim curve dropped: the solves of its rays and points make them.
+    fn without_trims(mut b: Brep) -> Brep {
+        let uses: Vec<_> = b.edgeuses().ids().collect();
+        for eu in uses {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        b
+    }
+
+    /// The body's B-rep, its caches left out, as a copy of it holds it.
+    fn written_out(body: &Body) -> String {
+        let copy = body.lock().clone_standing_for_self().unwrap();
+        format!("{:?}", copy.snapshot().unwrap())
+    }
+
+    /// A copy of the body as it stands, with nothing kept beside it.
+    fn as_it_stands(body: &Body) -> Body {
+        Body::new(body.lock().clone_standing_for_self().unwrap())
+    }
+
+    /// Hits to the bit: each one's face, point and distance.
+    type HitBits = Vec<(usize, [u64; 3], u64)>;
+
+    /// The hits of a ray by the kernel's one-ray query, which keeps nothing from any other ray,
+    /// in the order [`Body::face_hits_by_ray`] gives them.
+    fn hits_of_one_ray(body: &Body, o: [f64; 3], d: [f64; 3]) -> HitBits {
+        use solidcore::query::brep::{face_hits, Ray};
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let ray = Ray::new(v(o), v(d)).unwrap();
+        let order = body.own_order();
+        let mut hits: Vec<_> = with_body("one ray", body, |k, b| face_hits(k, b, ray))
+            .unwrap()
+            .into_iter()
+            .map(|h| {
+                let face = order.faces.iter().position(|&f| f == h.face).unwrap();
+                (face, [h.point.x, h.point.y, h.point.z], h.distance)
+            })
+            .collect();
+        hits.sort_by(|p, q| p.2.total_cmp(&q.2).then(p.0.cmp(&q.0)));
+        hits.into_iter()
+            .map(|(face, point, distance)| (face, point.map(f64::to_bits), distance.to_bits()))
+            .collect()
+    }
+
+    fn hit_bits(hits: &[crate::measure::FaceHit]) -> HitBits {
+        hits.iter()
+            .map(|h| (h.face, h.point.map(f64::to_bits), h.distance.to_bits()))
+            .collect()
+    }
+
+    /// Rays and points asked of one body in turn through [`BodyQueries`] answer, to the bit, as
+    /// each does alone of a copy of the body as it stands with nothing kept, and leave the same
+    /// B-rep: on a box, a cylinder and a plate with three blind holes, and on the plate without
+    /// its UV trims, which the rays then make. A refused question between two others changes
+    /// neither. The distances and classes are the shapes' own: the plate is 60 x 20 x 8 with
+    /// holes of radius 2 at x = 6, 14 and 22 down to z = 3.
+    #[test]
+    fn queries_of_one_body_answer_as_each_alone_to_the_bit() {
+        use crate::{BodyQueries, PointClass, PointClass::*};
+        type Asked = (
+            Vec<([f64; 3], [f64; 3], Vec<f64>)>,
+            Vec<([f64; 3], PointClass)>,
+        );
+        let mut k = Kernel::default();
+        let (down, along) = ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let plate_asked: Asked = (
+            vec![
+                ([6.0, 10.0, 20.0], down, vec![17.0, 20.0]),
+                ([10.0, 10.0, 20.0], down, vec![12.0, 20.0]),
+                (
+                    [-5.0, 10.0, 6.0],
+                    along,
+                    vec![5.0, 9.0, 13.0, 17.0, 21.0, 25.0, 29.0, 65.0],
+                ),
+                ([10.0, 10.0, 6.0], along, vec![2.0, 6.0, 10.0, 14.0, 50.0]),
+                ([30.0, 50.0, 20.0], down, vec![]),
+            ],
+            vec![
+                ([6.0, 10.0, 5.0], Outside),
+                ([6.0, 10.0, 1.0], Inside),
+                ([6.0, 10.0, 3.0], OnBoundary),
+                ([10.0, 10.0, 5.0], Inside),
+                ([8.0, 10.0, 5.0], OnBoundary),
+            ],
+        );
+        let plate = holed_plate(&mut k, 3);
+        let bodies: Vec<(&str, Brep, Asked)> = vec![
+            (
+                "box",
+                primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+                (
+                    vec![
+                        ([3.0, 4.0, 20.0], down, vec![10.0, 20.0]),
+                        ([5.0, 5.0, 5.0], along, vec![5.0]),
+                        // down the side x = 10: a stretch along a face is no hit
+                        ([10.0, 4.0, 20.0], down, vec![10.0, 20.0]),
+                        ([50.0, 50.0, 20.0], down, vec![]),
+                    ],
+                    vec![
+                        ([3.0, 4.0, 5.0], Inside),
+                        ([3.0, 4.0, 10.0], OnBoundary),
+                        ([3.0, 4.0, 11.0], Outside),
+                    ],
+                ),
+            ),
+            (
+                "cylinder",
+                primitives::create_cylinder(&mut k, Vec3::ZERO, 5.0, 10.0).unwrap(),
+                (
+                    vec![
+                        ([-20.0, 3.0, 4.0], along, vec![16.0, 24.0]),
+                        ([-20.0, 0.0, 4.0], along, vec![15.0, 25.0]),
+                        ([1.0, 2.0, 20.0], down, vec![10.0, 20.0]),
+                        ([9.0, 9.0, 20.0], down, vec![]),
+                    ],
+                    vec![
+                        ([1.0, 2.0, 5.0], Inside),
+                        ([3.0, 4.0, 5.0], OnBoundary),
+                        ([4.0, 4.0, 5.0], Outside),
+                    ],
+                ),
+            ),
+            (
+                "plate",
+                plate.clone_standing_for_self().unwrap(),
+                plate_asked.clone(),
+            ),
+            ("plate without trims", without_trims(plate), plate_asked),
+        ];
+        for (name, brep, (rays, points)) in bodies {
+            let body = Body::new(brep);
+            let order = body.own_order();
+            let mut queries = BodyQueries::new(&body);
+            for pass in 0..2 {
+                for (i, (o, d, distances)) in rays.iter().enumerate() {
+                    let at = format!("{name}, pass {pass}, ray {i}");
+                    let alone = as_it_stands(&body);
+                    let hits = queries.face_hits_by_ray(&order, *o, *d).unwrap();
+                    assert_eq!(hit_bits(&hits), hits_of_one_ray(&alone, *o, *d), "{at}");
+                    assert_eq!(written_out(&body), written_out(&alone), "{at}: the body");
+                    assert_eq!(hits.len(), distances.len(), "{at}: {hits:?}");
+                    for (hit, want) in hits.iter().zip(distances) {
+                        assert!((hit.distance - want).abs() < 1e-6, "{at}: {hits:?}");
+                    }
+                    // refused, between two that are answered
+                    assert_eq!(
+                        queries.face_hits_by_ray(&order, *o, [0.0; 3]),
+                        Err(Error::Argument)
+                    );
+                    assert_eq!(
+                        queries.classify_point([f64::NAN, 0.0, 0.0]),
+                        Err(Error::Argument)
+                    );
+                    for (p, want) in points.iter().cycle().skip(i).take(2) {
+                        let class = queries.classify_point(*p);
+                        assert_eq!(class, as_it_stands(&body).classify_point(*p), "{at}, {p:?}");
+                        assert_eq!(class, Ok(*want), "{at}, {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A question cancelled part way leaves the body as it was, and the questions after it answer
+    /// as if it had not been asked: at doubling numbers of the kernel's checks for a cancel, on a
+    /// plate without its UV trims, which the ray makes.
+    #[test]
+    fn queries_of_one_body_go_on_as_before_after_a_cancelled_one() {
+        use crate::cancel::{within, CancelToken};
+        use crate::{BodyQueries, PointClass};
+        let mut k = Kernel::default();
+        let plate = without_trims(holed_plate(&mut k, 1));
+        let (o, d) = ([-5.0, 10.0, 6.0], [1.0, 0.0, 0.0]);
+        let p = [6.0, 10.0, 1.0];
+        let (mut rays, mut points) = (0, 0);
+        for polls in (0..=14).map(|n| 1_u64 << n) {
+            let body = Body::new(plate.clone_standing_for_self().unwrap());
+            let order = body.own_order();
+            let before = written_out(&body);
+            let mut queries = BodyQueries::new(&body);
+            let stopped = within(&CancelToken::after_polls(polls), || {
+                queries.face_hits_by_ray(&order, o, d)
+            });
+            if stopped == Err(Error::Cancelled) {
+                rays += 1;
+                assert_eq!(written_out(&body), before, "{polls} checks: the body");
+            }
+            let alone = as_it_stands(&body);
+            let hits = queries.face_hits_by_ray(&order, o, d).unwrap();
+            assert_eq!(hit_bits(&hits), hits_of_one_ray(&alone, o, d), "{polls}");
+            assert_eq!(written_out(&body), written_out(&alone), "{polls}: after");
+            let stopped = within(&CancelToken::after_polls(polls), || {
+                queries.classify_point(p)
+            });
+            points += usize::from(stopped == Err(Error::Cancelled));
+            assert_eq!(queries.classify_point(p), Ok(PointClass::Inside), "{polls}");
+        }
+        assert!(
+            rays > 0 && points > 0,
+            "{rays} rays, {points} points cancelled"
         );
     }
 
@@ -2956,6 +3422,270 @@ mod tests {
                 (a * 1.99..=a * 2.01).contains(&b),
                 "expected 2x scaled tol: {a:e} -> {b:e}"
             );
+        }
+    }
+
+    #[test]
+    fn make_point_round_trips_transforms_bounds_and_measures() {
+        use solidcore_record::brep::Shell;
+
+        let p = make_point([3.0, -4.0, 5.0]).unwrap();
+        let (rec, order) = p.to_record().unwrap();
+        assert!(rec.faces.is_empty());
+        assert!(rec.edges.is_empty());
+        assert_eq!(rec.vertices.len(), 1);
+        assert_eq!(rec.vertices[0].point, [3.0, -4.0, 5.0]);
+        assert!(matches!(
+            rec.shells.as_slice(),
+            [Shell::Vertex { vertex: 0 }]
+        ));
+
+        let (lo, hi) = p.bounds().unwrap();
+        assert_eq!(lo, [3.0, -4.0, 5.0]);
+        assert_eq!(hi, [3.0, -4.0, 5.0]);
+
+        let dist = p.vertex_distance(&order, 0, [6.0, 0.0, 5.0]).unwrap();
+        assert!((dist.value - 5.0).abs() < 1e-12, "dist {dist:?}");
+
+        // Round-trip through the record and transform.
+        let (rt, _) = Body::from_record(&rec, true).unwrap();
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 2.0, -5.0, 1.0],
+        ];
+        rt.transform(&shift).unwrap();
+        let (rec2, _) = rt.to_record().unwrap();
+        assert_eq!(rec2.vertices[0].point, [13.0, -2.0, 0.0]);
+        let (lo2, hi2) = rt.bounds().unwrap();
+        assert_eq!(lo2, [13.0, -2.0, 0.0]);
+        assert_eq!(hi2, [13.0, -2.0, 0.0]);
+
+        assert_eq!(
+            make_point([f64::NAN, 0.0, 0.0]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(
+            make_point([0.0, f64::INFINITY, 0.0]).err(),
+            Some(Error::Argument)
+        );
+    }
+
+    #[test]
+    fn make_wire_builds_open_closed_and_circle_chains_and_refuses_disconnected() {
+        use crate::sweep::Curve as SweepCurve;
+        use solidcore_record::brep::Shell;
+
+        // Open 2-segment wire.
+        let open = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [10.0, 0.0, 0.0],
+                end: [10.0, 5.0, 0.0],
+            },
+        ])
+        .unwrap();
+        let (rec, order) = open.to_record().unwrap();
+        assert!(rec.faces.is_empty());
+        assert_eq!(rec.edges.len(), 2);
+        assert_eq!(rec.vertices.len(), 3);
+        assert!(matches!(
+            rec.shells.as_slice(),
+            [Shell::Wire { edges }] if edges.len() == 2
+        ));
+        let (lo, hi) = open.bounds().unwrap();
+        assert_eq!(lo, [0.0, 0.0, 0.0]);
+        assert_eq!(hi, [10.0, 5.0, 0.0]);
+        let closest = open
+            .edge_closest_point(&order, 0, [4.0, 3.0, 0.0])
+            .unwrap()
+            .unwrap();
+        assert!((closest.distance - 3.0).abs() < 1e-9, "{closest:?}");
+
+        let (rt, _) = Body::from_record(&rec, true).unwrap();
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        rt.transform(&shift).unwrap();
+        let (lo2, hi2) = rt.bounds().unwrap();
+        assert_eq!(lo2, [1.0, 2.0, 3.0]);
+        assert_eq!(hi2, [11.0, 7.0, 3.0]);
+
+        // Closed 3-segment triangle wire: 3 edges, 3 vertices (closed on start vertex).
+        let tri = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [6.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [6.0, 0.0, 0.0],
+                end: [3.0, 4.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [3.0, 4.0, 0.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+        let (tri_rec, _) = tri.to_record().unwrap();
+        assert!(tri_rec.faces.is_empty());
+        assert_eq!(tri_rec.edges.len(), 3);
+        assert_eq!(tri_rec.vertices.len(), 3);
+        let (tri_rt, _) = Body::from_record(&tri_rec, true).unwrap();
+        assert_eq!(tri_rt.to_record().unwrap().0.edges.len(), 3);
+
+        // Single closed circle wire: 1 edge, 1 vertex.
+        let circle = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }])
+        .unwrap();
+        let (circ_rec, _) = circle.to_record().unwrap();
+        assert!(circ_rec.faces.is_empty());
+        assert_eq!(circ_rec.edges.len(), 1);
+        assert_eq!(circ_rec.vertices.len(), 1);
+        let (clo, chi) = circle.bounds().unwrap();
+        assert!((clo[0] + 5.0).abs() < 1e-6 && (chi[0] - 5.0).abs() < 1e-6);
+
+        // Empty, too-short, and disconnected wires are refused with typed errors.
+        assert_eq!(make_wire(&[]).err(), Some(Error::Argument));
+        let short_single = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [1e-8, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(short_single, Err(Error::Refused { .. })),
+            "expected Refused for too-short single wire edge, got {short_single:?}"
+        );
+        let short_in_chain = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [5.0, 0.0, 0.0],
+                end: [5.0 + 1e-8, 0.0, 0.0],
+            },
+        ]);
+        assert!(
+            matches!(short_in_chain, Err(Error::Refused { .. })),
+            "expected Refused for too-short segment in wire chain, got {short_in_chain:?}"
+        );
+        // Near-threshold closed circles: a circle of radius 1.62e-6 has exact circumference
+        // 2*pi*1.62e-6 ~= 1.018e-5 > 1e-5 (accepted even though its 5-chord length is < 1e-5),
+        // while radius 1.5e-6 has circumference ~= 9.425e-6 <= 1e-5 (refused).
+        let near_above = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.62e-6,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }])
+        .unwrap();
+        let (na_rec, _) = near_above.to_record().unwrap();
+        assert_eq!(na_rec.edges.len(), 1);
+        assert_eq!(na_rec.vertices.len(), 1);
+        let near_below = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.5e-6,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }]);
+        assert!(
+            matches!(near_below, Err(Error::Refused { .. })),
+            "expected Refused for sub-tolerance closed circle, got {near_below:?}"
+        );
+        // Length boundary on a line: below tolerance is refused as too short, exact tolerance
+        // (inconclusive rounding bracket straddling tol) is refused with the distinct unproved
+        // refusal rather than constructing an edge of length == tol, and above tolerance succeeds.
+        let tol = 1e-5_f64;
+        let line_below = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [0.5 * tol, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(
+                line_below,
+                Err(Error::Refused {
+                    reason: "wire curve is shorter than tolerance",
+                    ..
+                })
+            ),
+            "expected WireCurveTooShort below tolerance, got {line_below:?}"
+        );
+        let line_exact = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [tol, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(
+                line_exact,
+                Err(Error::Refused {
+                    reason: "wire curve length could not be proved greater than tolerance",
+                    ..
+                })
+            ),
+            "expected WireCurveLengthNotProved at exact tolerance, got {line_exact:?}"
+        );
+        let line_above = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [2.0 * tol, 0.0, 0.0],
+        }])
+        .unwrap();
+        let (la_rec, _) = line_above.to_record().unwrap();
+        assert_eq!(la_rec.edges.len(), 1);
+        assert_eq!(la_rec.vertices.len(), 2);
+        let gap = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [6.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+        ]);
+        assert!(
+            matches!(gap, Err(Error::Refused { .. })),
+            "expected Refused for disconnected wire, got {gap:?}"
+        );
+
+        // Closure boundary on single-curve wires matches multi-curve wires: exact endpoint gap
+        // <= tol closes (1 vertex), gap > tol stays open (2 vertices).
+        for (label, gap_len, want_vertices) in [
+            ("below tol", 0.5 * tol, 1_usize),
+            ("equal tol", tol, 1_usize),
+            ("above tol", 2.0 * tol, 2_usize),
+        ] {
+            // Clamped cubic NURBS with exact endpoints [0, 0, 0] and [gap_len, 0, 0].
+            let loop_curve = SweepCurve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [0.0, 0.0, 0.0, 1.0],
+                    [5.0, 5.0, 0.0, 1.0],
+                    [10.0, 0.0, 0.0, 1.0],
+                    [gap_len, 0.0, 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            };
+            let w = make_wire(&[loop_curve]).unwrap();
+            let (w_rec, _) = w.to_record().unwrap();
+            assert_eq!(w_rec.edges.len(), 1, "{label}: edge count");
+            assert_eq!(w_rec.vertices.len(), want_vertices, "{label}: vertex count");
         }
     }
 }

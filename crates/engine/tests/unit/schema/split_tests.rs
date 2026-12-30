@@ -487,7 +487,7 @@ fn a_swept_surface_whose_edges_only_touch_the_body_splits_it() {
 
 /// #9305: what Split Body by faces refuses, each leaving the design as it was: the first face
 /// alone (it ends inside the cube), `tool_faces` without `tool_sheet` "faces", a point off the
-/// tool, the whole of a solid, an infinite plane with a sheet, and a mode it does not know.
+/// tool, the whole of a solid that misses the body, an infinite plane with a sheet, and a mode it does not know.
 #[test]
 fn split_body_by_faces_refuses_what_does_not_cut_through() {
     let mut s = bent_sheet();
@@ -497,7 +497,7 @@ fn split_body_by_faces_refuses_what_does_not_cut_through() {
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "faces"}), "do not cut the body through"),
         (json!({"body": "Cube", "tool": tool, "tool_faces": [[9, 7, 10]]}), "needs `tool_sheet`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "faces", "tool_faces": [[500, 500, 500]]}), "not on a face"),
-        (json!({"body": "Cube", "tool": {"body": "Block", "point": [30, 2, 2]}, "tool_sheet": "body"}), "not a surface body"),
+        (json!({"body": "Cube", "tool": {"body": "Block", "point": [30, 2, 2]}, "tool_sheet": "body"}), "`Block` does not cut `Cube` through"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_plane": true}), "takes no `tool_sheet`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "nope"}), "tool_sheet"),
     ] {
@@ -547,8 +547,26 @@ fn split_body_cuts_with_several_whole_surface_bodies() {
     }
 }
 
+/// #40668: a part of the body that a whole surface body passes by comes out once. A split saved
+/// without `passed_by_once` keeps both copies, for what is built on them.
+#[test]
+fn split_body_by_several_surface_bodies_gives_a_part_passed_by_once() {
+    let mut s = flat_sheets();
+    s.execute("solid.box", &json!({"corner": [0, 30, 5], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Cube"]}))
+        .unwrap();
+    let p = json!({"body": "Cube", "tool": {"body": "AtX3", "point": [3, 2, 10]}, "tool_sheet": "body", "tool_bodies": ["AtX8"]});
+    s.execute("solid.split_body", &p).unwrap();
+    let near = |v: &[f64], want: &[f64]| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    assert!(near(&cube_parts(&s), &[200.0, 300.0, 500.0, 1000.0]), "{:?}", cube_parts(&s));
+    let mut older: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let split = older["features"].as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(split.as_object_mut().unwrap().remove("passed_by_once"), Some(json!(true)));
+    let older = crate::session_new(solidcraft_doc::Document::from_json(&older.to_string()).unwrap());
+    assert!(near(&cube_parts(&older), &[200.0, 300.0, 500.0, 1000.0, 1000.0]), "{:?}", cube_parts(&older));
+}
+
 /// #13303: what Split Body with several surface bodies refuses, each leaving the design as it
-/// was: other bodies without `tool_sheet` "body" or with a plane, a body the design lacks, a solid, the tool's
+/// was: other bodies without `tool_sheet` "body" or with a plane, a body the design lacks, a solid that misses the body, the tool's
 /// body again, one body twice, and a body that cuts no piece.
 #[test]
 fn split_body_by_several_surface_bodies_refuses_what_cannot_cut() {
@@ -559,7 +577,7 @@ fn split_body_by_several_surface_bodies_refuses_what_cannot_cut() {
         (json!({"body": "Cube", "tool": tool, "tool_bodies": ["AtX8"]}), "`tool_bodies` and `tool_body_features` need `tool_sheet` \"body\""),
         (json!({"body": "Cube", "plane": "XY", "tool_bodies": ["AtX8"]}), "needs a face `tool`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Nope"]}), "no body `Nope`"),
-        (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Block"]}), "not a surface body"),
+        (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Block"]}), "`Block` does not cut `Cube` through"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["AtX3"]}), "a splitting tool twice"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["AtX8", "AtX8"]}), "a splitting tool twice"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Away"]}), "`Away` does not cut `Cube` through"),
@@ -569,6 +587,163 @@ fn split_body_by_several_surface_bodies_refuses_what_cannot_cut() {
         assert!(e.contains(says), "{p}: {e}");
         assert_eq!(s.doc.to_json(), before, "{p}");
     }
+}
+
+/// A 20 mm cube `Cube` at the origin, and the solids `make` adds.
+fn cube_and(make: &[(&str, Value)]) -> Session {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
+    for (id, p) in make {
+        s.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    }
+    s
+}
+
+fn block(name: &str, corner: [f64; 3], size: [f64; 3]) -> (&'static str, Value) {
+    let [length, width, height] = size;
+    ("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "new", "body_name": name}))
+}
+
+/// #2588: a solid picked whole splits a body along the solid's own faces: the part inside it,
+/// and the rest. A face of the solid extended does not: a rounded edge runs on as a full
+/// cylinder. Each part inside, by hand (the cube is 8000 mm³, and the parts add up to it):
+/// - the reported block, with an edge rounded by 2 mm, reaches 17 along x, 10 along y and 4 up,
+///   less the corner the round takes off: 17 · (10 · 4 - (4 - π)) mm³;
+/// - a 6 mm square bar through the cube, 6 · 6 · 20 = 720; the same bar ending inside it at
+///   z = 12, 6 · 6 · 12 = 432; and a 6 mm cube wholly inside, 216;
+/// - a bar across a corner edge, flush with two sides: 6 · 6 · 20 = 720;
+/// - a ball of radius 8 about the corner (20, 20, 20), an eighth of it: 4/3 · π · 512 / 8.
+///
+/// The solid stays as it was, and a reopened design builds the same parts.
+#[test]
+fn split_body_cuts_with_a_whole_solid() {
+    let pi = std::f64::consts::PI;
+    let round = ("solid.fillet", json!({"edges": [[7, 10, 4]], "radius": 2}));
+    for (make, point, inside) in [
+        (vec![block("Tool", [-3.0, -10.0, -3.0], [20.0, 20.0, 7.0]), round], [7, -10, 0], 17.0 * (40.0 - (4.0 - pi))),
+        (vec![block("Tool", [5.0, 5.0, -5.0], [6.0, 6.0, 30.0])], [5, 8, 10], 720.0),
+        (vec![block("Tool", [5.0, 5.0, -5.0], [6.0, 6.0, 17.0])], [5, 8, 10], 432.0),
+        (vec![block("Tool", [5.0, 5.0, 5.0], [6.0, 6.0, 6.0])], [5, 8, 8], 216.0),
+        (vec![block("Tool", [0.0, 0.0, 0.0], [6.0, 6.0, 20.0])], [6, 3, 10], 720.0),
+        (
+            vec![("solid.sphere", json!({"radius": 8, "center": [20, 20, 20], "operation": "new", "body_name": "Tool"}))],
+            [28, 20, 20],
+            4.0 / 3.0 * pi * 512.0 / 8.0,
+        ),
+    ] {
+        let mut want = [inside, 8000.0 - inside];
+        want.sort_by(f64::total_cmp);
+        let near = |v: &[f64]| v.len() == 2 && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3);
+        let mut s = cube_and(&make);
+        let whole = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Tool").unwrap().body).unwrap().volume;
+        let tool = whole(&s);
+        let p = json!({"body": "Cube", "tool": {"body": "Tool", "point": point}, "tool_sheet": "body"});
+        let id = s.execute("solid.split_body", &p).unwrap_or_else(|e| panic!("{make:?}: {e}"))["feature"].as_u64().unwrap();
+        assert!(near(&cube_parts(&s)), "{make:?}: {:?}, not {want:?}", cube_parts(&s));
+        // The part inside keeps the body's name, though the rest is larger (#39553).
+        let kept = solidcraft_kernel::measure(&s.model.state().body("Cube").unwrap().body).unwrap().volume;
+        assert!((kept - inside).abs() < 1e-3, "{make:?}: {kept}");
+        assert_eq!(whole(&s), tool, "{make:?}");
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_none(), "{make:?}");
+        assert!(near(&cube_parts(&reopened)), "{make:?}: {:?}", cube_parts(&reopened));
+    }
+}
+
+/// #2588: a solid that leaves nothing to split off is refused, and the design stays as it was:
+/// it misses the body, only touches it, or holds all of it.
+#[test]
+fn split_body_refuses_a_whole_solid_that_does_not_cut() {
+    for (tool, point) in [
+        (block("Tool", [50.0, 0.0, 0.0], [6.0, 6.0, 6.0]), [50, 3, 3]),
+        (block("Tool", [20.0, 0.0, 0.0], [6.0, 20.0, 20.0]), [26, 3, 3]),
+        (block("Tool", [-5.0, -5.0, -5.0], [40.0, 40.0, 40.0]), [-5, 3, 3]),
+    ] {
+        let mut s = cube_and(std::slice::from_ref(&tool));
+        let before = s.doc.to_json();
+        let p = json!({"body": "Cube", "tool": {"body": "Tool", "point": point}, "tool_sheet": "body"});
+        let e = s.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("`Tool` does not cut `Cube` through"), "{tool:?}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{tool:?}");
+    }
+}
+
+/// #2588: solids cut together, and with a surface body, each the pieces it crosses. Two bars
+/// through the cube, 4 · 4 and 6 · 6 mm, leave 320, 720 and 6960 mm³. The plane x = 10 with the
+/// 6 mm bar over x 7…13 cuts the bar and the rest in two: 3 · 6 · 20 = 360 twice, and
+/// 4000 - 360 = 3640 twice.
+#[test]
+fn split_body_cuts_with_several_solids_and_a_surface_body() {
+    let near = |v: &[f64], want: &[f64]| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    let mut s = cube_and(&[block("A", [2.0, 2.0, -5.0], [4.0, 4.0, 30.0]), block("B", [7.0, 7.0, -5.0], [6.0, 6.0, 30.0])]);
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Half"})).unwrap();
+    let curves = s.execute("sketch.line", &json!({"points": [[10, -5], [10, 25]]})).unwrap()["created"]["curves"].clone();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("surface.extrude", &json!({"sketch": "Half", "curves": curves, "distance": 30, "body_name": "Sheet"})).unwrap();
+    for (tool, point, others, want) in [
+        ("A", [2, 4, 10], json!(["B"]), vec![320.0, 720.0, 6960.0]),
+        ("Sheet", [10, 1, 10], json!(["B"]), vec![360.0, 360.0, 3640.0, 3640.0]),
+        ("B", [7, 8, 10], json!(["Sheet"]), vec![360.0, 360.0, 3640.0, 3640.0]),
+    ] {
+        let p = json!({"body": "Cube", "tool": {"body": tool, "point": point}, "tool_sheet": "body", "tool_bodies": others});
+        s.execute("solid.split_body", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(near(&cube_parts(&s), &want), "{p}: {:?}", cube_parts(&s));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// #2588: a solid cuts where it is shown, at its component's placement and at a further one, and
+/// the split follows its size. The 6 mm bar of `Part` stands at x 1…7, moved by 2 to 3…9; its
+/// second placement, 11 further along x, is at 14…20, flush with the cube's side.
+#[test]
+fn split_body_cuts_with_a_solid_where_it_is_shown() {
+    let near = |v: &[f64], want: &[f64]| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    let mut s = cube_and(&[]);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("parameters.add", json!({"name": "wide", "expression": "6 mm"}));
+    run("component.create", json!({"name": "Part", "grounded": false}));
+    run("solid.box", json!({"corner": [1, 5, -5], "length": "wide", "width": 6, "height": 30, "body_name": "Bar"}));
+    run("component.activate", json!({"component": "root"}));
+    run("occurrence.move", json!({"occurrence": "Part:1", "translate": [2, 0, 0]}));
+    run("component.capture_position", json!({}));
+    run("occurrence.copy", json!({"component": "Part", "translate": [11, 0, 0]}));
+    let p = json!({"body": "Cube", "tool": {"body": "Bar", "point": [3, 8, 10]}, "tool_sheet": "body", "tool_bodies": ["Bar (Part:2)"]});
+    run("solid.split_body", p);
+    let bounds = |s: &Session| -> Vec<(f64, f64)> {
+        let mut v: Vec<(f64, f64)> = s
+            .model
+            .state()
+            .bodies
+            .iter()
+            .filter(|b| b.name.starts_with("Cube"))
+            .map(|b| b.body.exact_bounds().unwrap())
+            .map(|b| (b.min.x, b.max.x))
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    };
+    assert!(near(&cube_parts(&s), &[720.0, 720.0, 6560.0]), "{:?} {:?}", cube_parts(&s), bounds(&s));
+    let b = bounds(&s);
+    assert!((b[1].0 - 3.0).abs() < 1e-6 && (b[2].1 - 20.0).abs() < 1e-6, "{b:?}");
+    s.execute("parameters.change", &json!({"name": "wide", "expression": "4 mm"})).unwrap();
+    assert!(near(&cube_parts(&s), &[480.0, 480.0, 7040.0]), "{:?} {:?}", cube_parts(&s), bounds(&s));
+}
+
+/// #2588: a surface body is split by a solid too, along the solid's faces: the 20 · 20 mm face
+/// z = 10 by a 6 mm square bar through it leaves 36 and 364 mm².
+#[test]
+fn split_body_splits_a_surface_body_with_a_whole_solid() {
+    let mut s = cube_and(&[block("Bar", [5.0, 5.0, -5.0], [6.0, 6.0, 30.0])]);
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Flat"})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("surface.patch", &json!({"sketch": "Flat", "body_name": "Sheet"})).unwrap();
+    let p = json!({"body": "Sheet", "tool": {"body": "Bar", "point": [5, 8, 10]}, "tool_sheet": "body"});
+    s.execute("solid.split_body", &p).unwrap();
+    let mut areas: Vec<f64> =
+        s.model.state().bodies.iter().filter(|b| b.name.starts_with("Sheet")).map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert!(areas.len() == 2 && (areas[0] - 36.0).abs() < 1e-6 && (areas[1] - 364.0).abs() < 1e-6, "{areas:?}");
 }
 
 /// #13303 review: another surface body from a further placement of a component cuts where that
@@ -741,5 +916,114 @@ fn split_body_splits_a_surface_body_along_sketch_curves() {
         areas.sort_by(f64::total_cmp);
         let want = [past, whole - past];
         assert!(areas.len() == 2 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3 * b), "{cut} {p}: {areas:?} want {want:?}");
+    }
+}
+
+/// #35235: Split Body by a sketch circle exactly tangent to the body's top face splits the box
+/// into three closed solids (the main body below the cylinder and two slivers above it that
+/// touched along the tangent line), while a circle tangent from outside still refuses cleanly.
+/// Box [0, 700] x [-30, 30] x [0, 7] (294 000 mm³), circle on YZ at (0, -243) radius 250:
+/// each sliver has cross-section ∫₀³⁰ (250 − √(250² − y²)) dy, volume 12 627.356956 mm³, and
+/// the lower piece is 294 000 − 2 · sliver = 268 745.286088 mm³.
+#[test]
+fn split_body_by_tangent_sketch_circle_splits_into_three_closed_solids() {
+    let r = 250.0f64;
+    let w = 30.0f64;
+    let sliver = 700.0 * (r * w - 0.5 * (w * (r * r - w * w).sqrt() + r * r * (w / r).det_asin()));
+    let lower = 700.0 * 60.0 * 7.0 - 2.0 * sliver;
+    let want = [sliver, sliver, lower];
+
+    for (label, use_curves) in [("curves", true), ("line", false)] {
+        let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{label} {id} {p}: {e}"));
+        run("solid.box", json!({"corner": [0, -30, 0], "length": 700, "width": 60, "height": 7, "body_name": "Board"}));
+        let sk = run("sketch.create", json!({"plane": "YZ", "name": "Cut"}))["sketch"].as_u64().unwrap();
+        run("sketch.circle.center", json!({"center": [0, -243], "radius": 250, "id": "cut"}));
+        run("sketch.finish", json!({}));
+        let p = if use_curves {
+            json!({"body": "Board", "sketch": sk, "curves": ["cut"], "extend": false})
+        } else {
+            json!({"body": "Board", "sketch": sk, "line": "cut"})
+        };
+        let id = run("solid.split_body", p.clone())["feature"].as_u64().unwrap();
+        let volumes = |s: &Session| {
+            let st = s.model.state();
+            let pieces: Vec<_> = st.bodies.iter().filter(|b| b.name.starts_with("Board")).collect();
+            assert!(pieces.iter().all(|b| !b.body.is_surface()), "{label}: every piece is a closed solid");
+            let mut v: Vec<f64> = pieces.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let got = volumes(&s);
+        assert!(got.len() == 3 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4 * b), "{label}: got {got:?} want {want:?}");
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_none(), "{label}: reopen failed");
+        let got_reopened = volumes(&reopened);
+        assert!(
+            got_reopened.len() == 3 && got_reopened.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4 * b),
+            "{label} reopen: got {got_reopened:?} want {want:?}"
+        );
+    }
+
+    // A circle tangent to the top face from outside (z = 257, r = 250) does not cut through.
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"corner": [0, -30, 0], "length": 700, "width": 60, "height": 7, "body_name": "Board"})).unwrap();
+    let sk = s.execute("sketch.create", &json!({"plane": "YZ", "name": "Kiss"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.circle.center", &json!({"center": [0, 257], "radius": 250, "id": "kiss"})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let err = s
+        .execute("solid.split_body", &json!({"body": "Board", "sketch": sk, "curves": ["kiss"], "extend": false}))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("do not cut"), "exterior tangent circle should be refused: {err}");
+}
+
+/// #41061: a circle and a line that both touch one hole part the wedge between the three from the
+/// rest, whichever cuts first. The wedge meets the rest along the two touching lines only, so it
+/// is a body of its own; with the circle first it stayed in one body with the rest, and nothing
+/// said so. Block 40 x 30 x 20 with a hole of radius 2.5 at (12, 15); the circle of radius 3 at
+/// (6.5, 15), or mirrored at (17.5, 15), where the line of contact is the seam of the hole's wall;
+/// the line y = 12.5. In section the wedge is the trapezoid of the hole's centre, its foot on the
+/// line, the circle's crossing of the line and its centre, less a quarter of the hole and the
+/// circle's sector: 46.707449 mm³.
+#[test]
+fn a_circle_and_a_line_that_touch_one_hole_split_a_block_alike_in_either_order() {
+    let (a, b, h) = (2.5f64, 3.0f64, 20.0f64);
+    let pi = std::f64::consts::PI;
+    let half = (b * b - a * a).sqrt();
+    let wedge = h * (a * (2.0 * (a + b) - half) / 2.0 - pi * a * a / 4.0 - b * b * (a / b).det_asin() / 2.0);
+    // the circle's part below the line, and what is left of the block above and below
+    let below = b * b * (a / b).det_acos() - a * half;
+    let (above_circle, under) = (h * (pi * b * b - below), h * (40.0 * 12.5 - below));
+    let above = h * (40.0 * 17.5 - pi * a * a) - above_circle - wedge;
+    for x in [6.5, 17.5] {
+        for circle_first in [true, false] {
+            let label = format!("circle at {x}, circle first {circle_first}");
+            let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+            let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{label} {id} {p}: {e}"));
+            run("solid.box", json!({"length": 40, "width": 30, "height": h, "body_name": "Block"}));
+            run("solid.cylinder", json!({"base": [12, 15, -5], "radius": a, "height": 30, "operation": "cut"}));
+            let sk = run("sketch.create", json!({"plane": "XY", "name": "Cuts"}))["sketch"].as_u64().unwrap();
+            run("sketch.circle.center", json!({"center": [x, 15], "radius": b, "id": "ring"}));
+            run("sketch.line", json!({"points": [[-5, 12.5], [45, 12.5]], "ids": ["cut"]}));
+            run("sketch.finish", json!({}));
+            let order = if circle_first { ["ring", "cut"] } else { ["cut", "ring"] };
+            for curve in order {
+                // every body the curve crosses, as the pieces of the first split are cut again
+                let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+                let mut split = 0;
+                for body in bodies {
+                    split += usize::from(s.execute("solid.split_body", &json!({"body": body, "sketch": sk, "line": curve})).is_ok());
+                }
+                assert!(split > 0, "{label}: {curve} splits nothing");
+            }
+            let mut got: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            got.sort_by(f64::total_cmp);
+            let want = [wedge, h * below, above_circle, under, above];
+            let mut want = want.to_vec();
+            want.sort_by(f64::total_cmp);
+            assert!(got.len() == 5 && got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6 * b), "{label}: got {got:?} want {want:?}");
+        }
     }
 }

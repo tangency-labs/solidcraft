@@ -79,9 +79,17 @@ impl Runtime for Solidcore {
         crate::failure::corner_edges_not_computed(code)
     }
 
+    fn not_a_closed_solid(&self, code: &ErrorCode) -> bool {
+        crate::failure::not_a_closed_solid(code)
+    }
+
     /// solidcore's "Certify geometry" for this thread's calls (`session::set_thread_certify`).
     fn set_thread_rigor(&self, rigor: Rigor) -> Rigor {
         if session::set_thread_certify(rigor == Rigor::Certified) { Rigor::Certified } else { Rigor::Fast }
+    }
+
+    fn set_thread_second_try(&self, on: bool) -> bool {
+        session::set_thread_second_try(on)
     }
 }
 
