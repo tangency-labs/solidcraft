@@ -234,7 +234,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             _ => k.simple_metadata().map(|(command, _)| command),
         },
         Kind::Assembly(k) => match k {
-            crate::dialogs_assembly::Asm::FromBodies => Some("component.from_bodies"),
+            crate::dialogs_assembly::Asm::FromBodies { .. } => Some("component.from_bodies"),
             crate::dialogs_assembly::Asm::NewComponent { .. } => Some("component.create"),
             crate::dialogs_assembly::Asm::Joint(f) => Some(if f.as_built { "joint.as_built" } else { "joint.create" }),
             crate::dialogs_assembly::Asm::JointOrigin { .. } => Some("joint.origin"),
@@ -1023,12 +1023,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 Kind::Text(_) => "sketch_panel.text_hint",
                 Kind::TextMove(_) => "sketch_panel.move_hint",
                 Kind::EditParam { .. } => "sketch_panel.dimension_hint",
+                Kind::SketchModify(_) if d.line_corner.is_some() => "sketch_panel.dimension_hint",
                 _ => "dialog.selection_guidance",
             };
             tr(key).to_owned()
         };
         render(host, [Field::hint("tool", &prompt).with_help(&prompt)]);
-        if matches!(&d.kind, Kind::SketchModify(k) if k.previews()) {
+        if !d.inputs.is_empty() && matches!(&d.kind, Kind::SketchModify(k) if k.previews()) {
             let label = d.active_input().map(|input| tr(input.label)).unwrap_or_else(|| tr("Objects"));
             let step = tr!("dialog.selection_step", step = &(d.active + 1).to_string(), total = &d.inputs.len().to_string(), input = label);
             render(host, [Field::hint("step", &step).with_help(tr!("dialog.selection_guidance"))]);
@@ -2278,26 +2279,53 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     enter
 }
 
-/// Scale's Type was switched (`was_per_axis` is the type before): Uniform is Per axis with the
+/// Scale's Type was switched (`was` is the type before): Uniform is Per axis with the
 /// same factor on X, Y and Z, so the factor typed goes with the switch whenever it says the same
 /// scale (owner, 2026-12-17: a mode switch keeps what was typed). Per axis -> Uniform takes the
-/// factor only when X, Y and Z are equal; three different factors are no uniform one.
-fn scale_type_switched(kind: &mut Kind, was_per_axis: bool) {
-    let Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } = kind else { return };
-    if *per_axis == was_per_axis {
+/// factor only when X, Y and Z are equal; three different factors are no uniform one. To size has
+/// its own three lengths, and neither takes the other's.
+fn scale_type_switched(kind: &mut Kind, was: usize) {
+    let Kind::Scale { factor, by, factor_x, factor_y, factor_z, .. } = kind else { return };
+    if *by == was || *by == super::SCALE_TO_SIZE || was == super::SCALE_TO_SIZE {
         return;
     }
     let even = factor_x.trim() == factor_y.trim() && factor_y.trim() == factor_z.trim();
     if !even {
         return;
     }
-    if *per_axis {
+    if *by == super::SCALE_PER_AXIS {
         for axis in [factor_x, factor_y, factor_z] {
             axis.clone_from(factor);
         }
     } else {
         factor.clone_from(factor_x);
     }
+}
+
+/// Scale's To size opens at the size the picked bodies have, and follows the picks: a size nobody
+/// changed becomes the new bodies', one that was typed stays.
+fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
+    let Kind::Scale { by: super::SCALE_TO_SIZE, size, present, .. } = &mut d.kind else { return };
+    // A field left empty follows the picks again.
+    for ((typed, size), present) in d.mode_drafts.scale_typed.iter_mut().zip(size.iter()).zip(present.iter()) {
+        *typed = !size.trim().is_empty() && (*typed || size != present);
+    }
+    let picks = selection::items(&d.inputs, 0);
+    if d.mode_drafts.scale_picks.as_deref() == Some(picks) {
+        return;
+    }
+    // Bodies that can't be sized together show no size here; the command says why.
+    let features = super::sel_feature_ids(picks).into_iter().map(solidcraft_engine::doc::FeatureId).collect::<Vec<_>>();
+    let now = solidcraft_engine::cmd::scale_size::present_size(&app.session, &picks.body_names(), &features, d.editing.map(|(id, _)| id))
+        .map(|now| now.map(|mm| if mm > 1e-9 { crate::length_input::model(&app.session.doc, mm) } else { String::new() }))
+        .unwrap_or_default();
+    for (((size, present), now), typed) in size.iter_mut().zip(present.iter_mut()).zip(now).zip(d.mode_drafts.scale_typed) {
+        if !typed {
+            size.clone_from(&now);
+        }
+        *present = now;
+    }
+    d.mode_drafts.scale_picks = Some(picks.to_vec());
 }
 
 /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
@@ -2322,10 +2350,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { .. } | crate::dialogs_surface::Surf::Boundary { .. })) {
         d.mode_drafts.kept_shape = crate::dialogs_surface::KeptShape::of(&d.extra, selection::items(&d.inputs, 0).len());
     }
-    let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
+    let scale_was = if let Kind::Scale { by, .. } = &d.kind { *by } else { 0 };
+    show_scale_size(app, d);
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
-        scale_type_switched(&mut d.kind, scale_was_per_axis);
+        scale_type_switched(&mut d.kind, scale_was);
+        show_scale_size(app, d);
         if let Kind::Rib { direction, .. } = &d.kind {
             d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
         }
@@ -4858,9 +4888,11 @@ mod tests {
     /// Scale Uniform <-> Per axis keeps the factor while it is one factor for all three axes.
     #[test]
     fn a_scale_type_switch_keeps_the_factor_typed() {
-        let scale = |factor: &str, per_axis: bool, [x, y, z]: [&str; 3]| Kind::Scale {
+        let scale = |factor: &str, by: usize, [x, y, z]: [&str; 3]| Kind::Scale {
+            size: Default::default(),
+            present: Default::default(),
             factor: factor.into(),
-            per_axis,
+            by,
             factor_x: x.into(),
             factor_y: y.into(),
             factor_z: z.into(),
@@ -4869,17 +4901,17 @@ mod tests {
             Kind::Scale { factor, factor_x, factor_y, factor_z, .. } => [factor, factor_x, factor_y, factor_z].map(String::clone),
             _ => Default::default(),
         };
-        let mut kind = scale("2.5", true, ["1", "1", "1"]);
-        scale_type_switched(&mut kind, false);
+        let mut kind = scale("2.5", 1, ["1", "1", "1"]);
+        scale_type_switched(&mut kind, 0);
         assert_eq!(factors(&kind), ["2.5", "2.5", "2.5", "2.5"], "Uniform -> Per axis");
-        let mut kind = scale("2.5", false, ["2.5", "4", "2.5"]);
-        scale_type_switched(&mut kind, true);
+        let mut kind = scale("2.5", 0, ["2.5", "4", "2.5"]);
+        scale_type_switched(&mut kind, 1);
         assert_eq!(factors(&kind)[0], "2.5", "uneven axes give no uniform factor");
-        let mut kind = scale("3", true, ["2.5", "2.5", "2.5"]);
-        scale_type_switched(&mut kind, true);
+        let mut kind = scale("3", 1, ["2.5", "2.5", "2.5"]);
+        scale_type_switched(&mut kind, 1);
         assert_eq!(factors(&kind), ["3", "2.5", "2.5", "2.5"], "no switch, nothing moves");
-        let mut kind = scale("3", false, ["0.5", "0.5", "0.5"]);
-        scale_type_switched(&mut kind, true);
+        let mut kind = scale("3", 0, ["0.5", "0.5", "0.5"]);
+        scale_type_switched(&mut kind, 1);
         assert_eq!(factors(&kind)[0], "0.5", "Per axis -> Uniform");
     }
 

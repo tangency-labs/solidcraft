@@ -4612,6 +4612,49 @@ fn associative_trace_ignores_another_mechanism_on_the_same_ground() {
     assert_eq!(s.motion_traces.recomputations, count);
 }
 
+/// A kept trace goes on along the value of the same meaning when its joint changes type, and its
+/// curve stays where it is: a slide's 20 mm became an arc of 20 degrees, and its start at 5 mm a
+/// turn of 5 radians (#44105). With no such value the curve stays as it is, no longer updates, and
+/// the reply says so. Undo brings the trace back.
+#[test]
+fn a_kept_trace_follows_its_joints_type() {
+    let cases = [
+        ("slider", 5, 0, 20, "cylindrical", Some(1)),
+        ("cylindrical", 0, 1, 20, "slider", Some(0)),
+        ("cylindrical", 0, 0, 90, "revolute", Some(0)),
+        ("revolute", 0, 0, 90, "slider", None),
+    ];
+    for (was, start, index, to, kind, after) in cases {
+        let at = format!("{was} to {kind}");
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": was, "name": "Rail", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}}));
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": start}));
+        let p = place(&s, "B", Vec3::new(20.0, 0.0, 0.0));
+        let kept = json!({"occurrence": "B", "point": [p.x, p.y, p.z], "joint": "Rail", "index": index, "from": 0, "to": to, "samples": 11});
+        let id = run(&mut s, "motion.trace.keep", kept)["sketch"].as_u64().unwrap();
+        let (fit, traces) = (kept_trace_fit(&s, id), s.doc.assembly.traces.clone());
+        let reply = run(&mut s, "joint.edit", json!({"joint": "Rail", "type": kind}));
+        let now = kept_trace_fit(&s, id);
+        assert!(now.len() == fit.len() && now.iter().zip(&fit).all(|(a, b)| near(*a, *b)), "{at}: {now:?} for {fit:?}");
+        let listed = run(&mut s, "motion.list", json!({}))["traces"].clone();
+        match after {
+            Some(index) => {
+                assert!(reply.get("warnings").is_none(), "{at}: {reply}");
+                assert_eq!((&listed[0]["motion"]["index"], &listed[0]["error"]), (&json!(index), &Value::Null), "{at}: {listed}");
+            }
+            None => {
+                let line =
+                    "motion trace Motion Trace1: the angle of Rail is dropped, as the joint is now slider; its curve stays and no longer updates";
+                assert_eq!(reply["warnings"], json!([line]), "{at}");
+                assert_eq!(listed, json!([]), "{at}");
+            }
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.assembly.traces, traces, "{at}, undone");
+        assert!(kept_trace_fit(&s, id).iter().zip(&fit).all(|(a, b)| near(*a, *b)), "{at}, undone");
+    }
+}
+
 /// The middle of a slider-crank's rod: halfway between the crank pin on its circle and the wrist
 /// pin at a·cos θ + √(b² − (a·sin θ)²).
 #[test]
