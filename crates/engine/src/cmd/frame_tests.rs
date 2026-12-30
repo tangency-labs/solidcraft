@@ -297,6 +297,29 @@ fn members_are_made_of_a_standard_size_by_name() {
 }
 
 #[test]
+fn members_are_made_of_a_european_size_by_its_en_10365_name() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    // EN 10365 writes the H sections `HE 200 A`: the members are named as the list names the size.
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": {"size": "HE 200 A"}}));
+    let names: Vec<String> = bodies(&mut s).into_iter().map(|b| b.0).collect();
+    assert_eq!(names, ["HEA 200", "HEA 200 (2)", "HEA 200 (3)", "HEA 200 (4)"]);
+    // 53.83 cm² in STAD's table; 190 deep, as an HEA 200 is, and 200 wide; each member the length of its line.
+    let props = run(&mut s, "frame.profile.properties", json!({"profile": {"size": "HEA 200"}}));
+    let area = f(&props["area"]);
+    assert!(rel(area, 5383.0) < 0.005, "{props}");
+    assert!((f(&props["width"]) - 200.0).abs() < 1e-9 && (f(&props["height"]) - 190.0).abs() < 1e-9, "{props}");
+    let v = total_volume(&mut s);
+    assert!(rel(v, area * 2000.0) < MEASURED, "{v} vs {}", area * 2000.0);
+    // A UPN 200's flanges slope at 8 %, and its flange is the channel's own: 11.16 at the middle
+    // of the flange, where the table's 11.5 is half the width from the back of the web.
+    let upn = run(&mut s, "frame.profile.properties", json!({"profile": {"size": "UPN 200"}}));
+    assert!(rel(f(&upn["area"]), 3220.0) < 0.005, "{upn}");
+    assert!((f(&upn["profile"]["flange"]) - 11.16).abs() < 1e-9, "{upn}");
+    assert!((f(&upn["profile"]["flange_slope"]) - solidcraft_doc::frame::sizes::UPN_FLANGE_SLOPE).abs() < 1e-4, "{upn}");
+}
+
+#[test]
 fn standard_sizes_are_listed_and_refused_with_the_reason() {
     let mut s = Session::default();
     let out = run(&mut s, "frame.profile.list", json!({}));
@@ -317,6 +340,13 @@ fn standard_sizes_are_listed_and_refused_with_the_reason() {
     let only = run(&mut s, "frame.profile.list", json!({"family": "SHS"}));
     assert_eq!(only["sizes"].as_array().map(Vec::len), Some(1));
     assert!(s.execute("frame.profile.list", &json!({"family": "XYZ"})).unwrap_err().to_string().contains("`family`"));
+    // The refusal and the command's help name every family the list has, in its order.
+    let families: Vec<&str> = sizes.iter().filter_map(|entry| entry["family"].as_str()).collect();
+    let refused = s.execute("frame.profile.list", &json!({"family": "XYZ"})).unwrap_err().to_string();
+    assert!(refused.contains(&super::Family::listed()) && refused.contains("UPN"), "{refused}");
+    let commands = run(&mut s, "engine.commands", json!({}));
+    let help = commands.as_array().unwrap().iter().find(|c| c["id"] == "frame.profile.list").and_then(|c| c["params"].as_str()).unwrap_or_default();
+    assert!(help.starts_with(&format!("family?: {} (", families.join("|"))), "{help}");
     rectangle_frame(&mut s);
     for (profile, why) in [
         (json!({"size": "RSC 203x89", "height": 200}), "brings its own dimensions"),
@@ -13607,14 +13637,30 @@ fn a_reused_name_in_the_same_frame_feature_does_not_steal_a_plate() {
     run(&mut s, "sketch.line", json!({"points":[[400,0],[400,"-PostHeight"]]}));
     run(&mut s, "sketch.finish", json!({}));
     let new = sketch_lines(&s, "PostPath").into_iter().find(|line| line.0 != old).unwrap().0;
-    let names = serde_json::Map::from_iter([(old, json!("Other")), (new, json!("Post"))]);
-    run(
-        &mut s,
-        "timeline.redefine",
-        json!({"feature":source,"command":"frame.member","params":{"sketch":"PostPath","profile":{"kind":"rect_tube","width":40,"height":40,"wall":3,"outer_radius":0},"body_name":"Post","names":names}}),
-    );
-    assert!(s.model.result(plate).unwrap().error.is_some(), "the original line lost its body name; do not attach to the other line");
-    assert!(s.model.state().body("EndPlate").is_none());
+    let redefine = |more: Value| {
+        let mut params =
+            json!({"sketch":"PostPath","profile":{"kind":"rect_tube","width":40,"height":40,"wall":3,"outer_radius":0},"body_name":"Post"});
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("timeline.redefine", json!({"feature":source,"command":"frame.member","params":params}))
+    };
+    // The name goes to the other line: the plate's own line is no longer a member, or has another
+    // name that the plate was not told of.
+    let traded = json!({&old: "Other", &new: "Post"});
+    for (command, params) in
+        [redefine(json!({"lines":[&new],"names":{&new: "Post"}})), ("timeline.edit", json!({"feature":source,"set":{"names":&traded}}))]
+    {
+        run(&mut s, command, params);
+        assert!(s.model.result(plate).unwrap().error.is_some(), "{command}: the original line lost its body name; do not attach to the other line");
+        assert!(s.model.state().body("EndPlate").is_none(), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.state().body("EndPlate").is_some(), "{command}");
+    }
+    // An edit that renames the plate's member takes the plate along, on its own line (#42755).
+    let (command, params) = redefine(json!({"names":&traded}));
+    run(&mut s, command, params);
+    let at =
+        |name: &str| s.model.state().body(name).map(|b| b.body.exact_bounds().unwrap()).map(|b| (b.min.x.round() as i64, b.max.x.round() as i64));
+    assert_eq!((at("Other"), at("Post"), at("EndPlate")), (Some((180, 220)), Some((380, 420)), Some((150, 250))));
 }
 
 #[test]
@@ -14916,14 +14962,17 @@ fn inspect_lists_section_and_checks() {
     let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
     assert_eq!(r["mark"], "EP-1");
     assert_eq!(r["variant"], "Rect Tube 40x40x3, square cut");
-    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1", "face_body": null}, {"number": 2, "body": "EP-1.2", "face_body": null}]));
+    assert_eq!(
+        r["ends"],
+        json!([{"number": 1, "body": "EP-1.1", "face_body": null, "turn": 0.0}, {"number": 2, "body": "EP-1.2", "face_body": null, "turn": 0.0}])
+    );
     // With a face plate, an end names its body too.
     let mut fp = capped_post(tube());
     let face = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10});
     let top_fp = face_pick(&fp, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
     let fid = run(&mut fp, "frame.end_plate", json!({"faces": [top_fp], "face_plate": face}))["feature"].clone();
     let ends = run(&mut fp, "frame.end_plate.inspect", json!({"feature": fid}))["ends"].clone();
-    assert_eq!(ends, json!([{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP"}]));
+    assert_eq!(ends, json!([{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP", "turn": 0.0}]));
     // The tube's outline and its hole, 40 across about the centre.
     let section = r["section"].as_array().unwrap();
     assert_eq!(section.len(), 2, "{r}");
@@ -15120,6 +15169,8 @@ fn end_plate_hostile_params_never_panic() {
         json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 0})]}),
         json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 1_000_001})]}),
         json!({"faces": [top.clone()], "direction": "sideways"}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "turn": 1e300})]}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "turn": "90 deg"})]}),
         json!({"faces": [{"face": [1e308, 0, 0], "body": "Post", "index": 0}]}),
         json!({"faces": [{"face": [0, 0, 300], "body": "Post", "index": u64::MAX}]}),
         json!({"faces": [one, also_one]}),
@@ -15413,6 +15464,89 @@ fn three_end_plates() -> Session {
     run(&mut s, "frame.end_plate", p);
     run(&mut s, "body.rename", json!({"body": "EP-1.2", "name": "Brace plate"}));
     s
+}
+
+/// The turns of the ends of Endplate Connector `id`.
+fn end_turns(s: &Session, id: u64) -> Vec<f64> {
+    let solidcraft_doc::FeatureKind::FrameEndPlate { ends, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+    ends.iter().map(|e| e.turn).collect()
+}
+
+/// Each end's plate takes its own turn: one flipped points the other way with its hole, its name
+/// and type stay, and a split, a saved file and an edit keep it.
+#[test]
+fn end_plate_turns_each_ends_plate_by_its_own_angle() {
+    let mut s = two_posts(tube());
+    let pick = |s: &Session, body: &str, x: f64, turn: Value| {
+        let mut f = face_pick(s, body, [x, 0.0, 300.0], [0.0, 0.0, 1.0]);
+        f["turn"] = turn;
+        f
+    };
+    let faces = [pick(&s, "Post", 18.5, json!(0)), pick(&s, "Post2", 218.5, json!(-180))];
+    // 100 to one side of the post and 30 to the other three.
+    let p = json!({"faces": faces, "plate": {"x0": -30, "x1": 100, "y0": -30, "y1": 30, "thickness": 10}, "holes": [{"x": 70, "y": 0}], "bolt": 12});
+    let r = run(&mut s, "frame.end_plate", p);
+    let id = r["id"].as_u64().or_else(|| r["feature"].as_u64()).unwrap_or_else(|| s.doc.features.last().unwrap().id);
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2"], "{r}");
+    assert_eq!(end_turns(&s, id), [0.0, 180.0], "kept within one turn");
+    let (a, b) = (measured(&mut s, "EP-1.1"), measured(&mut s, "EP-1.2"));
+    // About the posts' centres, x = 0 and x = 200, the one is the other pointing back.
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let (lo, hi) = ([a.2[0], a.2[1]], [a.3[0], a.3[1]]);
+    assert!(near(b.2[0] - 200.0, -hi[0]) && near(b.3[0] - 200.0, -lo[0]) && near(b.2[1], -hi[1]) && near(b.3[1], -lo[1]), "{a:?} {b:?}");
+    assert!(rel(a.1, b.1) < 1e-9 && rel(a.1, (130.0 * 60.0 - PI * 49.0) * 10.0) < 1e-6, "{a:?} {b:?}");
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    assert_eq!((&r["ends"][0]["turn"], &r["ends"][1]["turn"]), (&json!(0.0), &json!(180.0)), "{r}");
+    assert!(!r["checks"].to_string().contains("turned"), "a flipped plate still covers the tube: {r}");
+    // Saved only on the end that has one, and read back.
+    let saved = s.doc.to_json();
+    assert_eq!(saved.matches("\"turn\"").count(), 1, "{saved}");
+    let read = solidcraft_doc::Document::from_json(&saved).unwrap();
+    assert_eq!(read.feature(id).unwrap().kind, s.doc.feature(id).unwrap().kind);
+    // Split off, the end keeps its turn.
+    let r = run(&mut s, "frame.end_plate.split", json!({"feature": id, "ends": [2]}));
+    assert_eq!((end_turns(&s, id), end_turns(&s, r["feature"].as_u64().unwrap())), (vec![0.0], vec![180.0]));
+    let split = measured(&mut s, "EP-2.2");
+    assert!(split.2.iter().chain(&split.3).zip(b.2.iter().chain(&b.3)).all(|(p, q)| near(*p, *q)), "{split:?} {b:?}");
+}
+
+/// A plate left to its default size is fitted round the member as its end is turned: 20 mm all
+/// round a 40 x 100 tube, whichever way the plate points.
+#[test]
+fn a_turned_ends_default_plate_covers_its_member() {
+    let post = |turn: f64| {
+        let mut s = capped_post(json!({"kind": "rect_tube", "width": 40, "height": 100, "wall": 3}));
+        let tube = measured(&mut s, "Post");
+        let mut top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+        top["turn"] = json!(turn);
+        run(&mut s, "frame.end_plate", json!({"faces": [top]}));
+        (tube, measured(&mut s, "EP-1.1"))
+    };
+    for turn in [0.0, 90.0, 180.0, 270.0] {
+        let (tube, plate) = post(turn);
+        for i in 0..2 {
+            assert!(
+                (plate.2[i] - (tube.2[i] - 20.0)).abs() < 1e-6 && (plate.3[i] - (tube.3[i] + 20.0)).abs() < 1e-6,
+                "turned {turn}: {tube:?} {plate:?}"
+            );
+        }
+    }
+}
+
+/// A turned plate whose hole lands on the member's steel, or that no longer covers the member,
+/// is named in the checks; it is built all the same.
+#[test]
+fn end_plate_checks_name_the_turned_plate_that_misses_its_member() {
+    let mut s = two_posts(tube());
+    let mut faces = [face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]), face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0])];
+    faces[1]["turn"] = json!(180);
+    let p = json!({"faces": faces, "plate": {"x0": -20, "x1": 100, "y0": -30, "y1": 10, "thickness": 10}, "holes": [{"x": 70, "y": 0}], "bolt": 12});
+    let r = run(&mut s, "frame.end_plate", p);
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.2"]), "{r}");
+    let id = s.doc.features.last().unwrap().id;
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    let named: Vec<&str> = r["checks"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).filter(|t| t.starts_with("EP-1.")).collect();
+    assert_eq!(named, ["EP-1.2, turned 180°: the plate doesn't cover the whole section"], "{r}");
 }
 
 #[test]
@@ -16158,4 +16292,97 @@ fn a_section_files_path_is_saved_relative_to_the_design_and_found_again_when_the
     assert!(!said.contains("came out differently"), "{said}");
     let v = opened.model.state().body("Bar").unwrap().body.volume_at(0.1).unwrap();
     assert!((v - 20_000.0).abs() < 1.0, "{v}");
+}
+
+/// #42755: members an edit gives another name, or none, keep their material by the line each is on,
+/// those of one group alone too.
+#[test]
+fn members_renamed_in_their_feature_keep_their_own_material() {
+    use std::collections::BTreeMap;
+    let materials =
+        |s: &Session| -> BTreeMap<String, String> { s.model.state().bodies.iter().map(|b| (b.name.clone(), s.doc.body_material(&b.name))).collect() };
+    let want = |rows: &[(&str, &str)]| -> BTreeMap<String, String> { rows.iter().map(|(n, m)| (n.to_string(), m.to_string())).collect() };
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let (rails, posts) = rails_and_posts(&s);
+    let lines = |more: Value| {
+        let mut p = json!({"sketch": "Frame", "profile": tube(), "lines": [&rails[0], &posts[0]]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    let fid = run(&mut s, "frame.member", lines(json!({"body_name": "Rail"})))["feature"].clone();
+    run(&mut s, "material.assign", json!({"bodies": ["Rail"], "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rail (2)"], "material": "Brass"}));
+    for (params, names) in [
+        (lines(json!({"body_name": "Beam", "corner": "mitre"})), ["Beam", "Beam (2)"]),
+        (lines(json!({})), ["Rect Tube 40x40x3", "Rect Tube 40x40x3 (2)"]),
+    ] {
+        run(&mut s, "timeline.redefine", json!({"feature": fid, "command": "frame.member", "params": params}));
+        assert_eq!(materials(&s), want(&[(names[0], "Steel"), (names[1], "Brass")]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(materials(&s), want(&[("Rail", "Steel"), ("Rail (2)", "Brass")]));
+    }
+
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let (rails, posts) = rails_and_posts(&s);
+    let mut p = grouped(&rails, &posts);
+    let fid = run(&mut s, "frame.member", p.clone())["feature"].clone();
+    for (body, material) in [("Rail", "Steel"), ("Rail (2)", "Brass"), ("Post", "Aluminum")] {
+        run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+    }
+    p["groups"][0]["body_name"] = json!("Beam");
+    run(&mut s, "timeline.redefine", json!({"feature": fid, "command": "frame.member", "params": p}));
+    assert_eq!(materials(&s), want(&[("Beam", "Steel"), ("Beam (2)", "Brass"), ("Post", "Aluminum"), ("Post (2)", "Default")]));
+}
+
+/// #43075: a line taken out of the frame gives its member's name to another line's member. That one keeps its
+/// own material, colour, visibility and selection, and the step that moves it, not what the gone member had.
+#[test]
+fn a_member_given_the_name_of_one_taken_out_stays_what_it_is() {
+    for gone_is_set in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [400, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 200], [600, 200]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let params = |more: Value| {
+            let mut p = json!({"sketch": "Frame", "profile": tube(), "corner": "none"});
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            p
+        };
+        let fid = run(&mut s, "frame.member", params(json!({"names": {"a": "A", "b": "B"}})))["feature"].clone();
+        // What is set is set on one of the two: on the member taken out, or on the one that stays.
+        let set = if gone_is_set { "A" } else { "B" };
+        run(&mut s, "material.assign", json!({"bodies": [set], "material": "Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies": [set], "color": "#d01c1c"}));
+        run(&mut s, "browser.visibility", json!({"items": [set], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"bodies": [set], "percent": 40}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [0, 0, 50]}));
+        run(&mut s, "select.set", json!({"items": [{"type": "body", "name": set}]}));
+        let look = s.doc.appearances.bodies.get(set).cloned();
+        let undo = s.undo.len();
+        let edit = json!({"feature": fid, "command": "frame.member", "params": params(json!({"lines": ["b"], "names": {"b": "A"}}))});
+        let reply = run(&mut s, "timeline.redefine", edit);
+        assert!(reply.get("note").is_none(), "{reply}");
+        let check = |s: &Session| {
+            let state = s.model.state();
+            let [body] = state.bodies.as_slice() else { panic!("one member") };
+            let low = body.body.exact_bounds().unwrap().min;
+            assert_eq!(body.name, "A");
+            assert!(near3([low.x, low.y, low.z], [0.0, 180.0, 30.0]), "{low:?}");
+            assert_eq!(s.doc.body_material("A"), if gone_is_set { "Default" } else { "Steel" });
+            assert_eq!(s.doc.appearances.bodies.get("A"), look.as_ref().filter(|_| !gone_is_set));
+        };
+        check(&s);
+        assert_eq!(s.visibility.hidden_bodies.iter().any(|n| n == "A"), !gone_is_set);
+        assert_eq!(s.visibility.opacity.bodies().contains_key("A"), !gone_is_set);
+        assert_eq!(s.selection.iter().filter_map(crate::Sel::body_name).collect::<Vec<_>>(), if gone_is_set { vec![] } else { vec!["A"] });
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.doc.body_material(set).as_str(), s.doc.appearances.bodies.get(set)), ("Steel", look.as_ref()));
+        assert_eq!(s.model.state().bodies.len(), 2);
+        assert_eq!(s.visibility.hidden_bodies, [set]);
+    }
 }

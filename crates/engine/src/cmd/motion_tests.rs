@@ -2265,6 +2265,52 @@ fn a_two_frame_drive_gives_two_different_frames() {
 }
 
 #[test]
+fn study_export_frames_intermediate_joint_travel_and_preserves_explicit_cameras() {
+    use solidcraft_viewport::Camera;
+    let mut s = rail();
+    // Equal endpoints and midpoint would miss the excursion to x=200..210 at frame 1.
+    let study =
+        run(&mut s, "motion.study", json!({"steps":4,"keys":[{"joint":"Rail","points":[[0,10],[1,190],[2,10],[4,10]]}]}))["study"].as_u64().unwrap();
+    let before = (s.doc.clone(), s.pending_moves.clone(), s.undo.len());
+    let dir = out_dir("swept-study");
+    let path = dir.join("travel.gif");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = {
+        let seen = seen.clone();
+        move |scene: &solidcraft_viewport::Scene, cam: &Camera, w: u32, h: u32| {
+            let right = scene.meshes.iter().map(|m| m.mesh.bounds().max.x).fold(f64::NEG_INFINITY, f64::max);
+            seen.lock().unwrap().push((*cam, right));
+            cpu(scene, cam, w, h)
+        }
+    };
+    let export = |source: &Session, extra: Value| {
+        let mut p = json!({"study":study,"samples":5,"path":path.to_string_lossy(),"width":32,"height":64,"grid":false,"axes":false});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        super::animation::export_with(source, &p, Some(&record)).unwrap();
+        std::mem::take(&mut *seen.lock().unwrap())
+    };
+    let auto = export(&s, json!({}));
+    assert_eq!(auto.len(), 5);
+    assert!((auto[1].1 - 210.0).abs() < 1e-5 && auto[0].1 < 100.0 && auto[4].1 < 100.0, "{auto:?}");
+    let mut expected = Camera::default();
+    let swept = solidcraft_geom::Aabb3 { min: Vec3::ZERO, max: Vec3::new(210.0, 10.0, 10.0) };
+    assert!(expected.fit_aspect(&solidcraft_render::view_bounds(&swept), 0.5));
+    assert!(auto.iter().all(|(c, _)| c.target.dist(expected.target) < 1e-5 && (c.distance - expected.distance).abs() < 1e-4), "{auto:?}");
+    let fixed = Camera { distance: 45.0, yaw: 0.5, pitch: 0.25, target: Vec3::new(3.0, 4.0, 5.0), ..Camera::default() };
+    assert!(export(&s, json!({"camera":fixed})).iter().all(|(c, _)| *c == fixed));
+    assert_eq!((s.doc.clone(), s.pending_moves.clone(), s.undo.len()), before);
+    s.camera = Some(fixed);
+    assert!(export(&s, json!({})).iter().all(|(c, _)| *c == fixed));
+    s.camera = None;
+    let keyed = export(&s, json!({"camera_keys":[{"at":0.0,"yaw":0.0},{"at":1.0,"yaw":1.0}]}));
+    let home = crate::view::home_camera(&s).unwrap();
+    assert_eq!(keyed.len(), 5);
+    assert!(keyed.iter().all(|(c, _)| c.target == home.target && c.distance == home.distance));
+    assert!((keyed[4].0.yaw - 1.0).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn an_animation_is_drawn_from_the_camera_given() {
     let mut s = rail();
     let dir = out_dir("camera");
@@ -3617,6 +3663,66 @@ fn a_key_index_that_is_no_whole_number_is_refused_not_read_as_the_first_value() 
     assert_eq!(s.doc.assembly.studies[0].keys[0].index, 1);
     run(&mut s, "motion.study", json!({"name": "Turn", "keys": [{"joint": "Cyl", "points": [[0, 0], [100, 90]]}]}));
     assert_eq!(s.doc.assembly.studies[1].keys[0].index, 0);
+}
+
+#[test]
+fn motion_removing_one_joint_track_preserves_other_tracks_and_is_undoable() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "dist0", "expression": "5 mm"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "cylindrical", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": [0, "dist0"], "name": "Cyl"}),
+    );
+    let id = run(
+        &mut s,
+        "motion.study",
+        json!({"name":"Two moving axes","steps":24,"keys":[
+            {"joint":"Cyl","index":0,"points":[[0,0],[24,12]]},
+            {"joint":"Cyl","index":1,"points":[[0,"dist0"],[12.25,8],[24,11]],"easings":["ease_in_out","step"]}
+        ]}),
+    )["study"]
+        .as_u64()
+        .unwrap();
+    let before = s.doc.assembly.studies[0].clone();
+    assert_eq!(before.keys[1].points[1].0, 12.25);
+    let joint = before.keys[0].joint;
+    let undo = s.undo.len();
+    let remove = json!({"study":id,"remove_joint_track":{"joint":joint,"index":0}});
+    for invalid in [
+        json!({"remove_joint_track":{"joint":joint,"index":0}}),
+        json!({"study":id,"keys":[],"remove_joint_track":{"joint":joint,"index":0}}),
+        json!({"study":id,"remove_joint_track":{"joint":joint}}),
+        json!({"study":id,"remove_joint_track":{"joint":joint,"index":-1}}),
+        json!({"study":id,"remove_joint_track":{"joint":joint,"index":2}}),
+        json!({"study":id,"remove_joint_track":{"joint":joint,"index":0,"extra":true}}),
+    ] {
+        assert!(s.execute("motion.study", &invalid).is_err(), "{invalid}");
+        assert_eq!(s.doc.assembly.studies.len(), 1);
+        assert_eq!(s.doc.assembly.studies[0], before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    run(&mut s, "motion.study", remove.clone());
+    let after = s.doc.assembly.studies[0].clone();
+    assert_eq!(after.id, id);
+    assert_eq!(after.keys, [before.keys[1].clone()]);
+    assert_eq!(s.doc.assembly.joints[0].id, joint);
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!(s.execute("motion.study", &remove).is_err());
+    assert_eq!(s.doc.assembly.studies[0], after);
+    assert_eq!(s.undo.len(), undo + 1);
+    let loaded = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(loaded.assembly.studies[0], after);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.studies[0], before);
 }
 
 #[test]
