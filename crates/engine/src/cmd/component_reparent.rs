@@ -32,6 +32,13 @@ fn plane_paths(p: &mut PlaneRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize
             true
         }
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane_paths(base, f, depth),
+        PlaneRef::Attached { base, attachment } => {
+            let mut ok = plane_paths(base, f, depth);
+            for g in attachment.refs_mut() {
+                ok &= geo_paths(g, f, depth);
+            }
+            ok
+        }
         PlaneRef::ThroughPoint { base, point } => plane_paths(base, f, depth) & geo_paths(point, f, depth),
         PlaneRef::AtAngle { base, line, pivot, .. } => {
             let mut fine = plane_paths(base, f, depth);
@@ -335,12 +342,14 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                     rebase(&mut anchor.path);
                     rebase(&mut anchor.author_path);
                 }
+                nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
             }
             FeatureKind::ConstructionPlane { plane } => {
                 if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
                     rebase(&mut anchor.path);
                     rebase(&mut anchor.author_path);
                 }
+                nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
             }
             FeatureKind::Mirror { plane, placements, .. } => {
                 for path in placements {
@@ -424,6 +433,15 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                 o.name
             ),
         ));
+    }
+    // A kept measurement in the placement moved goes with it. One in another placement of the old
+    // parent has nothing to measure any more: the part is there no longer, and keeps its path.
+    if !scratch.doc.measurements.is_empty() {
+        for item in scratch.doc_mut().measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+            if let Some(inside) = item.path.strip_prefix(old_path.as_slice()) {
+                item.path = new_path.iter().chain(inside).copied().collect();
+            }
+        }
     }
     // The paths through it follow it before the model is worked out again: that drops a selected
     // or active placement whose path no longer leads anywhere.

@@ -10,11 +10,12 @@ use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 
 use cad_values::{Loop2, Plane, Vec2, Vec3};
 use solidcraft_geom::Ring;
-use solidcraft_kernel::CylinderFace;
+use solidcraft_kernel::api::topology::TopoLoop;
+use solidcraft_kernel::{Body, CylinderFace, EdgeCurveKind};
 
 use super::{FacePick, Snap, XRef, component_bodies};
 use crate::history_names::Match;
-use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, apply_vector, mat_inverse};
+use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, apply_vector, mat_inverse, mat_mul};
 
 /// A face found by its persistent name: its body, its index there, the point of it nearest the
 /// pick (the component's coordinates) and the body's offset (a body moved in from another
@@ -88,7 +89,9 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     // On none of them (the face's body has gone to another component since): wherever the name
     // is now. Never silently resolve onto a different linked component's own bodies (e.g. after
     // single-placement `component.relink` when a face was not matched onto the new source).
-    super::LOOKED_EVERYWHERE.set(true);
+    super::LOOKED_EVERYWHERE.with_borrow_mut(|owners| {
+        owners.get_or_insert_default();
+    });
     let hit = crate::name_lookup::locate_face(st, name, pick).ok_or_else(|| gone(name))?;
     let body = st.bodies.get(hit.body).ok_or_else(|| gone(name))?;
     if body.component != component
@@ -108,12 +111,41 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
         }
         super::FOUND_FOR_THIS_SOLVE.set(true);
     }
-    let Some(offset) = doc.model_body_offset(body).copied() else {
-        return Ok(NamedFace { body, face: hit.face, point: hit.point, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false });
-    };
+    // The body's own coordinates are its component's: seen from the side's component, the body is where the
+    // design shows it (#41827).
+    let owner = doc.model_body_component(body);
+    super::LOOKED_EVERYWHERE.with_borrow_mut(|owners| owners.get_or_insert_default().push(owner));
+    let own = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
+    let offset = mat_mul(&seen_from(doc, component, owner).ok_or_else(|| gone(name))?, &own);
+    if offset == IDENTITY {
+        return Ok(NamedFace { body, face: hit.face, point: hit.point, offset, pieces: Vec::new(), whole_of_piece: false });
+    }
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
+}
+
+/// The component of the body that the first face `side`'s snap itself is on is found on, for a side on
+/// `component`. A frame kept from an earlier solve under the component's own bodies was found on one of them.
+pub(super) fn owner<'a, B: IntoIterator<Item = &'a ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    side: &super::JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<u64> {
+    let (Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. }) = &side.snap else { return None };
+    if super::origin_key(doc, side, bodies_for).is_some_and(|(key, bodies)| matches!(st.origin_frames.get(&key, &bodies), Some(Ok(_)))) {
+        return Some(component);
+    }
+    st.origin_frames.note_resolved();
+    Some(doc.model_body_component(named_face(doc, st, component, *pick, face.as_deref()?).ok()?.body))
+}
+
+/// Where the design has component `other`, in the coordinates of `component` (`None`: a singular placement).
+pub(super) fn seen_from(doc: &Document, component: u64, other: u64) -> Option<Mat> {
+    let (here, there) = (doc.component_transform(component), doc.component_transform(other));
+    if here == there { Some(IDENTITY) } else { Some(mat_mul(&mat_inverse(&here)?, &there)) }
 }
 
 /// Whether a solve keeps every placement of `component` where it is, though not all are grounded: the other
@@ -992,6 +1024,76 @@ fn end_named(b: &ModelBody, face: usize, own: &RoundFace, name: &str) -> Option<
         }
         _ => None,
     }
+}
+
+/// Bound the work for the joint picker and for resolving the same opening on a later solve.
+pub const MAX_OUTLINE_EDGES: usize = 4096;
+
+/// Only two semicircles and two straight sides on a single closed rim qualify.
+/// Check the rim before asking the hole reader about the rest of the body.
+fn slot_rim(body: &Body, edges: &[(u32, bool)]) -> Option<([usize; 2], Vec3)> {
+    let [a, b, c, d] = edges else { return None };
+    let line = |e: u32| body.edge_curve(e as usize).is_some_and(|c| matches!(c.kind(), EdgeCurveKind::Line));
+    let (first, second) = if line(a.0) && line(c.0) {
+        (b.0, d.0)
+    } else if line(b.0) && line(d.0) {
+        (a.0, c.0)
+    } else {
+        return None;
+    };
+    let end = |e| solidcraft_kernel::edge_circle(body, e as usize).filter(|c| (c.angle.abs() - std::f64::consts::PI).abs() <= 1e-7);
+    let (p, q) = (end(first)?, end(second)?);
+    let at = p.center.lerp(q.center, 0.5);
+    (at.is_finite() && p.center.dist(q.center) > 1e-6 && (p.radius - q.radius).abs() <= 1e-6).then_some(([first as usize, second as usize], at))
+}
+
+/// The hole reader already knows which walls form one inward-facing slot.
+/// Match both round edges by identity, never by how close two holes are.
+pub fn slot_middles(body: &Body, face: usize) -> Vec<(Vec3, [usize; 2])> {
+    let Some(loops) = body.topology().face_loops(face) else { return Vec::new() };
+    let mut rims = Vec::new();
+    let mut left = MAX_OUTLINE_EDGES;
+    for ring in &loops {
+        let TopoLoop::Edges(edges) = ring else { continue };
+        let Some(rest) = left.checked_sub(edges.len()) else { break };
+        left = rest;
+        if let Some(rim) = slot_rim(body, edges) {
+            rims.push(rim);
+        }
+    }
+    if rims.is_empty() {
+        return Vec::new();
+    }
+    let Ok(bores) = solidcraft_feature_holes::hole_stacks_route::hole_bores(body) else { return Vec::new() };
+    rims.into_iter()
+        .filter_map(|(ends, at)| {
+            let mut slots = bores.iter().filter(|b| b.slot.is_some() && b.rims.len() == 4 && ends.iter().all(|e| b.rims.binary_search(e).is_ok()));
+            let walls = slots.next()?.faces.as_slice().try_into().ok()?;
+            slots.next().is_none().then_some((at, walls))
+        })
+        .collect()
+}
+
+/// Find the same opening again. A missing wall must not redirect a joint to another slot.
+pub(super) fn slot_middle(doc: &Document, st: &ModelState, component: u64, names: &[String; 3]) -> Result<(Vec3, Vec3)> {
+    let lost = || DocError::Invalid("joint origin: the slot no longer has one matching rim on this component".into());
+    let [rim, first, second] = names;
+    let (body, face) = alignment_face(doc, st, component, rim).map_err(|_| lost())?;
+    let wall = |name: &str| {
+        let (owner, index) = alignment_face(doc, st, component, name).ok()?;
+        std::ptr::eq(body, owner).then_some(index)
+    };
+    let ends = [wall(first).ok_or_else(lost)?, wall(second).ok_or_else(lost)?];
+    let mut found = slot_middles(&body.body, face).into_iter().filter(|(_, [a, b])| ends == [*a, *b] || ends == [*b, *a]);
+    let (at, _) = found.next().ok_or_else(lost)?;
+    let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&body.body, face) else {
+        return Err(lost());
+    };
+    if found.next().is_some() {
+        return Err(lost());
+    }
+    let offset = doc.model_body_offset(body).unwrap_or(&IDENTITY);
+    Ok((apply_point(offset, at), apply_vector(offset, *normal)))
 }
 
 /// One exact named face on the permitted component; no proximity tie-break.

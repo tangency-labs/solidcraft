@@ -67,7 +67,7 @@ fn a_round_past_the_side_refused_by_0_69_0_builds_on_open() {
 /// with the hole alone. The round takes `(1 - pi/4) 8000² 25000`. Where it overlaps the hole it is
 /// at most `0.01² / 16000` deep, so what both would take is under 1e-8 mm³.
 ///
-/// The design opens as saved, the note says Block came out differently, and Undo shows the round.
+/// The design opens as saved, the rebuild says the round builds now and shows it, and Undo shows it as saved.
 #[test]
 fn a_large_round_just_into_a_hole_refused_by_0_69_0_builds_when_opened() {
     let saved = 6e13 - PI * 5000.0 * 5000.0 * 40000.0;
@@ -77,9 +77,9 @@ fn a_large_round_just_into_a_hole_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }
@@ -103,9 +103,9 @@ fn an_offset_face_whose_round_just_reaches_a_hole_refused_by_0_70_0_builds_when_
     assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
     assert_eq!(s.model.results.iter().filter(|r| r.error.is_some()).count(), 1, "0.70.0 refused the Offset Face: {:?}", s.model.results);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }
