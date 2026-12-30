@@ -642,18 +642,33 @@ pub struct Given<'a> {
 }
 
 /// The fields of a frame (type, tolerance, modifiers, datums) or a datum (its letters), then the
-/// standard, then what is wrong, if anything: the one editor the drawing's tools and the model's
-/// show. Returns the standard picked (`asme` or `iso`) when that changes something; the caller sets it.
-pub(crate) fn fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) -> Option<&'static str> {
+/// drawing's standard, then what is wrong, if anything. Returns the standard picked (`asme` or
+/// `iso`) when that changes something; the caller sets it.
+fn fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) -> Option<&'static str> {
+    own_fields(ui, draft, given);
+    let chosen = standard_field(ui, given.standard, given.old_zones);
+    problem_field(ui, draft, given);
+    chosen
+}
+
+/// [`fields`] as the model's tools show them, which have the component's standard below
+/// ([`crate::annotation_standard`]).
+pub(crate) fn model_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
+    own_fields(ui, draft, given);
+    problem_field(ui, draft, given);
+}
+
+fn own_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     match draft.kind {
         Kind::Frame => frame_fields(ui, draft, given),
         Kind::Datum => datum_fields(ui, draft, given),
     }
-    let chosen = standard_field(ui, given.standard, given.old_zones);
+}
+
+fn problem_field(ui: &mut egui::Ui, draft: &Draft, given: &Given<'_>) {
     if let Some(problem) = draft.problem(given.standard) {
         ui_kit::text(ui, &problem, ui_kit::Text::Error("drawing_gdt_problem"));
     }
-    chosen
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -984,9 +999,15 @@ fn standard_field(ui: &mut egui::Ui, standard: Standard, again: bool) -> Option<
         .inner
     });
     match picked {
-        Some(ui_kit::Picked::Listed(chosen)) if again || chosen != value => Some(if chosen == "iso" { "iso" } else { "asme" }),
+        Some(ui_kit::Picked::Listed(chosen)) if again || chosen != value => standard_word(&chosen),
         _ => None,
     }
+}
+
+/// The standard the list's row `row` sets; none for any other row, so one added to the list never
+/// sets a standard it isn't.
+pub(crate) fn standard_word(row: &str) -> Option<&'static str> {
+    ["iso", "asme"].into_iter().find(|word| *word == row)
 }
 
 /// A frame's values as `drawing.gdt.frame.*` and `annotation.frame.*` take them, the place apart:

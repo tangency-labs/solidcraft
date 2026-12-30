@@ -16,6 +16,8 @@
 //!   datum feature and its datum.
 //! - A distance's end projected from a model corner is written on that corner's `VERTEX_POINT`.
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
+//! - The standard the annotations read in, chosen or from the design's units, is named for the part
+//!   (`ISO 1101` or `ASME Y14.5`). When components read in different ones, none is.
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
 //!   assembly, a datum whose letter another component's datum took (the file holds each letter
@@ -24,13 +26,15 @@
 //!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
+use std::collections::BTreeSet;
+
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
-use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
+use solidcraft_geom::gdt::{Characteristic, MaterialModifier, Standard, ZoneShape};
 use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
-    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+    PmiStandard, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkKind, LinkSource, Sketch};
 
@@ -46,6 +50,9 @@ pub struct PmiReport {
     pub tolerances: usize,
     /// Dimensions written.
     pub dimensions: usize,
+    /// The standard the file names for them; none when it holds none, or when its annotations read
+    /// in two standards.
+    pub standard: Option<Standard>,
     /// One line for each datum, frame or dimension not written, with why.
     pub not_written: Vec<String>,
 }
@@ -376,6 +383,8 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             }
         }
     }
+    // The components something is written of: the file names the standard they read in.
+    let mut components: BTreeSet<u64> = letters.iter().map(|(component, _)| *component).collect();
     for plane in &annotations.planes {
         let standard = annotations.standard_in_use(plane.component, units);
         for f in &plane.frames {
@@ -410,7 +419,10 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 })
             })();
             match written {
-                Ok(t) => pmi.tolerances.push(t),
+                Ok(t) => {
+                    components.insert(plane.component);
+                    pmi.tolerances.push(t);
+                }
                 Err(why) => report.not_written.push(format!("{what}: {why}")),
             }
         }
@@ -420,12 +432,27 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             match dimension(bodies, plane, c) {
                 Ok(mut d) => {
                     d.datum = on_sizes.iter().find(|(p, id, _)| *p == index && *id == c.id).map(|(_, _, letters)| letters.clone());
+                    components.insert(plane.component);
                     pmi.dimensions.push(d);
                 }
                 Err(why) => report.not_written.push(format!("dimension {} on {}: {why}", c.id, plane.name)),
             }
         }
     }
+    let mut standards = components.into_iter().map(|c| annotations.standard_in_use(c, units));
+    let first = standards.next();
+    if standards.all(|s| Some(s) == first) {
+        report.standard = first;
+    } else {
+        report.not_written.push(
+            "the standard: the annotations read in ISO 1101 and in ASME Y14.5, by component, and a STEP file names one for its part; it names none"
+                .to_owned(),
+        );
+    }
+    pmi.standard = report.standard.map(|s| match s {
+        Standard::Iso1101_2017Iso5459_2024 => PmiStandard::Iso1101,
+        Standard::AsmeY14_5_2018 => PmiStandard::AsmeY145,
+    });
     report.datums = letters.len();
     report.tolerances = pmi.tolerances.len();
     report.dimensions = pmi.dimensions.len();

@@ -119,6 +119,9 @@ pub struct AnnotationPlane {
     pub frames: Vec<ModelFrame>,
     pub datums: Vec<ModelDatum>,
     pub hidden: bool,
+    /// The standards the STEP file it came in from names, as text; empty when it names none. None
+    /// for a plane made here. Never what its frames are read by: that is `standards` above.
+    pub source_standards: Option<Vec<String>>,
 }
 ```
 
@@ -364,7 +367,7 @@ Everything is a command. Tools are thin. **Programmatic calls never open dialogs
 | `sketch.dimension_tolerance { sketch, constraint, tolerance }` (null clears it) | New, for any sketch. Sets or clears a tolerance without retyping the value |
 | `annotation.frame.add` / `.edit` / `.delete` / `.inspect` | Same parameters and schema as `drawing.gdt.frame.*`, with `plane` in place of `view` and `controls` as `ModelControls` |
 | `annotation.datum.add` / `.edit` / `.delete` / `.inspect` | Same, mirroring `drawing.gdt.datum.*` |
-| `annotation.standard { component, standard }` | ISO or ASME for a component |
+| `annotation.standard { component, standard, dry_run? }` | ISO or ASME for a component, or `automatic`: with the design's units again. The answer names the frames the new one refuses; `dry_run` only asks |
 | `annotation.choices` | As `drawing.gdt.choices`: the options a pick allows, with the reason each one is refused |
 | `annotation.list { component?, plane?, kind? }` | The read API jubaumann23 and tholutz asked for. Each item comes with its kind, value, tolerance, modifiers, datum references, the persistent face and edge names (as `model.faces` gives them) and its status |
 | `annotation.move_to_model { drawing, frame or datum }` | S2: turns a #26104 drawing frame or datum into a model one |
@@ -454,6 +457,7 @@ sketch dimension interaction.
 | Ⓜ / Ⓛ on the zone | `GEOMETRIC_TOLERANCE_WITH_MODIFIERS` |
 | Projected height | `PROJECTED_ZONE_DEFINITION` |
 | Face and edge reference | `SHAPE_ASPECT` → `GEOMETRIC_ITEM_SPECIFIC_USAGE` → the `ADVANCED_FACE` or `EDGE_CURVE` that `step_out.rs` writes |
+| The standard they read in | `APPLIED_DOCUMENT_REFERENCE` from the part's PMI context (`PRODUCT_DEFINITION_CONTEXT_ASSOCIATION`) to a `DOCUMENT` that stands for the product `ISO 1101`, or a version `ASME Y14.5-2018` of the product `ASME Y14.5` (CAx-IF PMI practice 4.1, section 4). None when components read in different ones. Read back as text beside the component's own standard, which an import never changes |
 | Plane | no semantic equivalent. Written as the annotation plane of the presentation once presentation is added, and ignored by semantic readers |
 
 The mapping lines up with cadmpeg's `PmiDefinition` one to one, except for presentation. This is the shape S4

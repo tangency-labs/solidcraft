@@ -802,6 +802,7 @@ pub use step_out::PmiMaterial;
 pub use step_out::PmiMeasured;
 pub use step_out::PmiQualifier;
 pub use step_out::PmiSize;
+pub use step_out::PmiStandard;
 pub use step_out::PmiTolerance;
 pub use step_out::PmiToleranceKind;
 pub use step_out::PmiVertex;

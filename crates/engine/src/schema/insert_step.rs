@@ -485,6 +485,10 @@ pub struct PmiRead {
     pub datums: usize,
     /// Feature control frames added.
     pub tolerances: usize,
+    /// The dimensioning standards the file names for its PMI, as it names them; empty when it names
+    /// none. The component they came into keeps its own (`annotation.standard`).
+    #[serde(default)]
+    pub standards: Vec<String>,
     /// Each datum, tolerance or dimension of the file not brought in, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_read: Vec<String>,

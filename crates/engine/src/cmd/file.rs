@@ -6307,6 +6307,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             datums: report.datums,
             tolerances: report.tolerances,
             dimensions: report.dimensions,
+            standard: report.standard.map(|standard| crate::schema::drawing_gdt::standard_word(standard).to_owned()),
             not_written: report.not_written,
         })
         .map_err(|e| EngineError::Other(e.to_string()))?;

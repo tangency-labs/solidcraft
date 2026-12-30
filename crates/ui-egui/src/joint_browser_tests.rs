@@ -1803,6 +1803,7 @@ fn an_annotation_plane_offset_beside_a_parameter_is_drawn_in_the_designs_unit() 
         frames: Vec::new(),
         datums: Vec::new(),
         hidden: false,
+        source_standards: None,
     });
     let z = crate::model_annotations::plane_of(&h.app, id).map_or(f64::NAN, |p| p.origin.z);
     assert!((z - 20.32).abs() < 1e-9, "the annotation plane is drawn at z {z}");

@@ -355,6 +355,7 @@ fn model_plane() -> crate::annotations::AnnotationPlane {
             letters: "A".into(),
         }],
         hidden: false,
+        source_standards: None,
     }
 }
 

@@ -1449,6 +1449,15 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         let (datums, tolerances, dimensions) = (count("datums"), count("tolerances"), count("dimensions"));
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
+        let standard = match pmi.get("standard").and_then(Value::as_str) {
+            Some("iso") => Some(tr!(language, "ui.annotation_standard.iso")),
+            Some("asme") => Some(tr!(language, "ui.annotation_standard.asme")),
+            _ => None,
+        };
+        if let Some(standard) = standard {
+            line.push(' ');
+            line.push_str(&tr!(language, "ui.annotation_standard.exported", standard = standard));
+        }
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
     } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
         // Written without it: say so, so nobody sends the file on thinking it is there.
@@ -1481,6 +1490,13 @@ pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
     let mut line = tr!(language, "ui.imported_pmi", datums = &count("datums"), tolerances = &count("tolerances"));
+    // The file's own standard, told apart from none, when anything came in to read by it.
+    if pmi.get("plane").is_some_and(Value::is_u64) {
+        let named: Vec<&str> = pmi.get("standards").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let named = if named.is_empty() { tr!(language, "ui.annotation_standard.not_stated").to_owned() } else { named.join(", ") };
+        line.push(' ');
+        line.push_str(&tr!(language, "ui.annotation_standard.imported", standard = &named));
+    }
     say_pmi_left_out(app, language, pmi.get("not_read"), &mut line, "ui.pmi_not_read");
     match app.status.as_mut().filter(|_| joins) {
         Some((text, ..)) => {
@@ -4788,6 +4804,15 @@ mod header_report_tests {
         assert_eq!(app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((counts, false)));
         say_pmi_read(&mut app, &json!({}), false);
         assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(counts), "a file read without its GD&T says nothing of it");
+        // The standard the file names, or that it names none.
+        let mut said = |pmi: Value| {
+            say_pmi_read(&mut app, &json!({ "pmi": pmi }), false);
+            app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+        };
+        let named = said(json!({"plane": 4, "datums": 2, "tolerances": 3, "standards": ["ASME Y14.5-2009"]}));
+        assert_eq!(named, format!("{counts} Standard in the file: ASME Y14.5-2009."));
+        let unnamed = said(json!({"plane": 4, "datums": 2, "tolerances": 3, "standards": []}));
+        assert_eq!(unnamed, format!("{counts} Standard in the file: not stated."));
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a

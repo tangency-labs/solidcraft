@@ -291,6 +291,7 @@ mod status_tests {
         assert!(app.session.log.last().is_some_and(|l| l.starts_with("Redo: ") && !l.contains("edit.redo")), "{:?}", app.session.log.last());
     }
 }
+mod annotation_standard;
 mod app_bar_custom;
 mod app_plugins;
 #[cfg(test)]

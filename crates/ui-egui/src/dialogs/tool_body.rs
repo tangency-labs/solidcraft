@@ -2,7 +2,7 @@
 //! Controllers bind the draft and consume intent. Only the desktop adapter has a widget context.
 
 pub(super) mod desktop;
-pub(crate) use desktop::{DesktopToolBody, desktop_fields};
+pub(crate) use desktop::{DesktopToolBody, desktop_fields, reveal_new_note};
 
 use super::{Dialog, Kind, Sel, SelInput, Session};
 use crate::SolveApp;
@@ -130,12 +130,12 @@ pub trait ToolBody {
     /// The Endplate Connector's Edit Plate… button and plate preview.
     fn end_plate_preview(&mut self, _app: &mut SolveApp, _k: &mut crate::dialogs_end_plate::EndPlate) {}
     /// The GD&T fields of a model Datum Feature or Feature Control Frame: the drawing's own editor
-    /// ([`crate::drawing_workspace::gdt::fields`]). Returns the standard picked, when that changes something.
-    fn gdt_fields(
-        &mut self,
-        _draft: &mut crate::drawing_workspace::gdt::Draft,
-        _given: &crate::drawing_workspace::gdt::Given<'_>,
-    ) -> Option<&'static str> {
+    /// ([`crate::drawing_workspace::gdt::model_fields`]).
+    fn gdt_fields(&mut self, _draft: &mut crate::drawing_workspace::gdt::Draft, _given: &crate::drawing_workspace::gdt::Given<'_>) {}
+
+    /// The standard a component's PMI reads in ([`crate::annotation_standard`]). Returns what was
+    /// picked or answered.
+    fn annotation_standard(&mut self, _shown: &crate::annotation_standard::Shown) -> Option<crate::annotation_standard::Act> {
         None
     }
 

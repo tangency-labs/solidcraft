@@ -8,11 +8,14 @@
 //!   edge (the others are listed), with its zone, Ⓜ or Ⓛ and its datums in order;
 //! - a size that establishes a datum: that datum, on the size's face.
 //!
+//! The dimensioning standard the file names is kept with them as text, for the reader to see beside
+//! the component's own, which an import never changes.
+//!
 //! They go on one new annotation plane square to the front view, each box beside the point its
 //! leader ends at. Not brought in yet, each listed with why: dimensions (they are plane dimensions
 //! on projected model edges), spherical zones, and frames on a datum that did not come in.
 
-use solidcraft_doc::annotations::{ModelControls, ModelDatum, ModelFrame};
+use solidcraft_doc::annotations::{MAX_SOURCE_STANDARD_CHARS, MAX_SOURCE_STANDARDS, ModelControls, ModelDatum, ModelFrame};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::naming::{edge_names, face_names, face_spot};
 use solidcraft_geom::PlaneGeom;
@@ -65,6 +68,8 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         }
     };
     out.not_read = read.not_read;
+    // As the design keeps them (`AnnotationPlane::source_standards`).
+    out.standards = read.standards.iter().take(MAX_SOURCE_STANDARDS).map(|name| name.chars().take(MAX_SOURCE_STANDARD_CHARS).collect()).collect();
     let pmi = read.pmi;
     for d in &pmi.dimensions {
         let what = match &d.measured {
@@ -104,6 +109,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         frames: Vec::new(),
         datums: Vec::new(),
         hidden: false,
+        source_standards: Some(out.standards.clone()),
     };
     s.doc_mut().annotations.planes.push(plane);
     out.plane = Some(plane_id);

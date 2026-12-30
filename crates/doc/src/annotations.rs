@@ -45,6 +45,10 @@ use crate::{DocError, Document, Model, PlaneRef, Result};
 pub const MAX_PLANES: usize = 1_000;
 /// The most frames, and the most datums, one plane may hold.
 pub const MAX_PER_PLANE: usize = 1_000;
+/// The most dimensioning standards a plane keeps from its file, and the longest of their names, in
+/// characters.
+pub const MAX_SOURCE_STANDARDS: usize = 8;
+pub const MAX_SOURCE_STANDARD_CHARS: usize = 64;
 /// The longest plane name, in bytes.
 pub const MAX_NAME_BYTES: usize = 256;
 
@@ -100,6 +104,11 @@ pub struct AnnotationPlane {
     /// Kept but not drawn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// The dimensioning standards the file these annotations came in from names for them, in its
+    /// own words ("ASME Y14.5-2009"); empty: it names none. None: they were made here. Only what
+    /// the file says: they read in the component's standard ([`Annotations::standard_in_use`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_standards: Option<Vec<String>>,
 }
 
 /// What a frame controls, or what a datum feature is, on the model.
@@ -164,6 +173,21 @@ impl ModelFrame {
             zone: self.zone.clone(),
             datums: self.datums.clone(),
         }
+    }
+
+    /// The frame to show when its component reads in `standard`: in that one, or, when that
+    /// refuses it, in the other if it takes it, so that what needs attention still reads as what
+    /// it is. Whether it is refused is [`Annotations::findings`]' to say.
+    pub fn shown(&self, standard: Standard) -> gdt::Frame {
+        let frame = self.frame(standard);
+        if frame.validate().is_ok() {
+            return frame;
+        }
+        let other = match standard {
+            Standard::Iso1101_2017Iso5459_2024 => Standard::AsmeY14_5_2018,
+            Standard::AsmeY14_5_2018 => Standard::Iso1101_2017Iso5459_2024,
+        };
+        Some(self.frame(other)).filter(|f| f.validate().is_ok()).unwrap_or(frame)
     }
 }
 
@@ -329,6 +353,12 @@ impl Annotations {
             require(plane.frames.len() <= MAX_PER_PLANE && plane.datums.len() <= MAX_PER_PLANE, || {
                 format!("a plane holds at most {MAX_PER_PLANE} frames and {MAX_PER_PLANE} datums")
             })?;
+            let stated = plane.source_standards.as_deref().unwrap_or_default();
+            require(stated.len() <= MAX_SOURCE_STANDARDS && stated.iter().all(|name| is_source_standard(name)), || {
+                format!(
+                    "a plane keeps at most {MAX_SOURCE_STANDARDS} of its file's standards, each 1 to {MAX_SOURCE_STANDARD_CHARS} characters without control characters"
+                )
+            })?;
             for frame in &plane.frames {
                 require(frame.id != 0 && ids.insert(frame.id), || format!("frame {} repeats an id", frame.id))?;
                 check_controls(plane, &frame.controls)?;
@@ -358,6 +388,10 @@ pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> std::result
     let annotations = Annotations::deserialize(d)?;
     annotations.validate().map_err(serde::de::Error::custom)?;
     Ok(annotations)
+}
+
+fn is_source_standard(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= MAX_SOURCE_STANDARD_CHARS && !name.chars().any(char::is_control)
 }
 
 fn require(ok: bool, why: impl FnOnce() -> String) -> Result<()> {

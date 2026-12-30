@@ -81,7 +81,61 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
             pmi.dimensions.push(PmiDimension { measured, ..d });
         }
     }
-    Ok(ReadPmi { pmi, not_read })
+    Ok(ReadPmi { pmi, standards: standards(&ex), not_read })
+}
+
+/// The longest standard's name kept, and the most of them: a file names one or two.
+const MAX_STANDARD_CHARS: usize = 64;
+const MAX_STANDARDS: usize = 8;
+
+/// The dimensioning standards the file applies to its PMI (RP 4.1, section 4), each once and in
+/// file order. A document is taken for one when the reference is on a context for dimensioning and
+/// tolerancing; a document applied to anything else (a material specification) is not. Its name is
+/// the version it stands for (`ASME Y14.5-2009`), else the product (`ISO 1101:2017`, or its number
+/// alone), else the document's own number.
+fn standards(ex: &Exchange) -> Vec<String> {
+    let at = |id: u64, name: &str, param: usize| ex.get(id).filter(|e| e.name() == name)?.params().get(param).cloned();
+    let text = |id: u64, name: &str, param: usize| -> Option<String> {
+        let text: String = at(id, name, param)?.as_str()?.trim().chars().filter(|c| !c.is_control()).take(MAX_STANDARD_CHARS).collect();
+        (!text.is_empty()).then_some(text)
+    };
+    let mut stands_for: BTreeMap<u64, u64> = BTreeMap::new();
+    for e in ex.entities.values().filter(|e| e.name() == "DOCUMENT_PRODUCT_EQUIVALENCE") {
+        if let (Some(document), Some(product)) = (e.params().get(2).and_then(Param::as_ref_id), e.params().get(3).and_then(Param::as_ref_id)) {
+            stands_for.entry(document).or_insert(product);
+        }
+    }
+    let product_name = |id: u64| {
+        let (number, name) = (text(id, "PRODUCT", 0)?, text(id, "PRODUCT", 1));
+        Some(name.filter(|name| name.starts_with(&number)).unwrap_or(number))
+    };
+    let mut out: Vec<String> = Vec::new();
+    for e in ex.entities.values().filter(|e| e.name() == "APPLIED_DOCUMENT_REFERENCE") {
+        let Some(document) = e.params().first().and_then(Param::as_ref_id) else { continue };
+        let for_pmi = e.params().get(2).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id).any(|item| {
+            at(item, "PRODUCT_DEFINITION_CONTEXT", 1)
+                .and_then(|context| text(context.as_ref_id()?, "APPLICATION_CONTEXT", 0))
+                .is_some_and(|application| application.to_ascii_lowercase().starts_with("geometrical dimensioning and tolerancing"))
+        });
+        if !for_pmi {
+            continue;
+        }
+        let name = stands_for
+            .get(&document)
+            .and_then(|id| {
+                text(*id, "PRODUCT_DEFINITION_FORMATION", 0)
+                    .or_else(|| product_name(at(*id, "PRODUCT_DEFINITION_FORMATION", 2)?.as_ref_id()?))
+                    .or_else(|| product_name(*id))
+            })
+            .or_else(|| text(document, "DOCUMENT", 0));
+        if let Some(name) = name
+            && out.len() < MAX_STANDARDS
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
 }
 
 fn item_words(item: &PmiItem) -> String {

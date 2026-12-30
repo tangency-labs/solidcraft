@@ -31,6 +31,7 @@ fn every_kind() -> (Vec<Body>, StepPmi) {
         |kind, name: &str, value_mm, zone, material, datums, items| PmiTolerance { kind, name: name.into(), value_mm, zone, material, datums, items };
     let dimension = |measured, value, deviations, qualifier, fit, datum| PmiDimension { measured, value, deviations, qualifier, fit, datum };
     let pmi = StepPmi {
+        standard: None,
         datums: vec![
             PmiDatum { label: "A".into(), items: vec![face(2, false)] },
             PmiDatum { label: "B".into(), items: vec![PmiItem::Edge(PmiEdge { body: 0, edge })] },
@@ -118,6 +119,7 @@ fn export(bodies: &[Body], pmi: &StepPmi) -> crate::StepExport {
 fn renamed(pmi: &StepPmi, rename: impl Fn(&PmiItem) -> PmiItem) -> StepPmi {
     let all = |items: &[PmiItem]| items.iter().map(&rename).collect::<Vec<_>>();
     StepPmi {
+        standard: pmi.standard,
         datums: pmi.datums.iter().map(|d| PmiDatum { items: all(&d.items), ..d.clone() }).collect(),
         tolerances: pmi.tolerances.iter().map(|t| PmiTolerance { items: all(&t.items), ..t.clone() }).collect(),
         dimensions: pmi
@@ -278,6 +280,7 @@ fn a_file_without_pmi_reads_none_and_what_cannot_be_read_is_listed() {
     let imported = crate::step_import(&written.text).unwrap();
     let block: Vec<ImportedBody> = imported.bodies.into_iter().filter(|b| b.face_origin.len() == 6).collect();
     let read = step_read_pmi(&written.text, &block).unwrap();
+    assert!(read.standards.is_empty(), "the file names no standard: {:?}", read.standards);
     assert_eq!(read.pmi.datums.len(), 2);
     assert_eq!(read.pmi.tolerances.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["F1", "F2", "F4", "F5", "F6"]);
     assert_eq!(read.pmi.dimensions.len(), 3, "{:?}", read.not_read);
@@ -309,6 +312,7 @@ fn two_edges_between_the_same_two_faces_each_come_back_on_their_own_edge() {
     let corner =
         r.vertices.iter().position(|v| (v.point[0] - 6.0).abs() < 1e-6 && (v.point[1] - 8.0).abs() < 1e-6 && v.point[2].abs() < 1e-6).unwrap();
     let pmi = StepPmi {
+        standard: None,
         datums: vec![
             PmiDatum { label: "A".into(), items: vec![PmiItem::Edge(PmiEdge { body: 0, edge: upper })] },
             PmiDatum { label: "B".into(), items: vec![PmiItem::Edge(PmiEdge { body: 0, edge: lower })] },
@@ -347,4 +351,50 @@ fn two_edges_between_the_same_two_faces_each_come_back_on_their_own_edge() {
     assert_eq!(ends(&from[0]), [[6000, 8000, 0]]);
     sides = ends(&to[0]).iter().map(|p| p[1]).collect();
     assert_eq!(sides, [-8000, -8000]);
+}
+
+/// The standard a file names is read as the CAx-IF PMI practice 4.1 has it written (section 4,
+/// figure 1): an ASME one from the version its document stands for, an ISO one from the product. The
+/// texts below are the figure's, not this writer's.
+#[test]
+fn the_standard_a_file_names_is_read_in_its_own_words() {
+    let (bodies, pmi) = every_kind();
+    let plain = export(&bodies, &pmi).text;
+    let read = |lines: &str| {
+        let end = plain.rfind("ENDSEC;").unwrap();
+        step_read_pmi(&format!("{}{lines}{}", &plain[..end], &plain[end..]), &[]).unwrap().standards
+    };
+    let context = "#90001=APPLICATION_CONTEXT('geometrical dimensioning and tolerancing representation');\n\
+                   #90002=PRODUCT_DEFINITION_CONTEXT('',#90001,'design');\n\
+                   #90003=DOCUMENT_TYPE('configuration controlled document version');\n\
+                   #90004=DOCUMENT(' ',' ',' ',#90003);\n\
+                   #90005=APPLIED_DOCUMENT_REFERENCE(#90004,'',(#90002));\n";
+    let asme = |edition: &str| {
+        format!(
+            "{context}#90006=PRODUCT('ASME Y14.5','Dimensioning and Tolerancing','',());\n\
+             #90007=PRODUCT_DEFINITION_FORMATION('{edition}','',#90006);\n\
+             #90008=DOCUMENT_PRODUCT_EQUIVALENCE('equivalence','',#90004,#90007);\n"
+        )
+    };
+    let iso = |name: &str| {
+        format!(
+            "{context}#90006=PRODUCT('ISO 1101','{name}','',());\n\
+             #90008=DOCUMENT_PRODUCT_EQUIVALENCE('equivalence','',#90004,#90006);\n"
+        )
+    };
+    assert_eq!(read(&asme("ASME Y14.5-2009")), ["ASME Y14.5-2009"]);
+    assert_eq!(read(&asme("ASME Y14.5M-1994")), ["ASME Y14.5M-1994"]);
+    assert_eq!(read(&asme("")), ["ASME Y14.5"], "a version without an id: the product's");
+    assert_eq!(read(&iso("Geometrical tolerancing")), ["ISO 1101"]);
+    assert_eq!(read(&iso("ISO 1101:2017")), ["ISO 1101:2017"]);
+    // A document that stands for no product: its own number, and nothing when that is blank.
+    assert!(read(context).is_empty());
+    assert_eq!(read(&context.replace("DOCUMENT(' '", "DOCUMENT('ISO 1101'")), ["ISO 1101"]);
+    // Named twice it reads once; a document applied to anything but the PMI is not its standard.
+    let twice = format!("{}#90009=APPLIED_DOCUMENT_REFERENCE(#90004,'',(#90002));\n", iso("x"));
+    assert_eq!(read(&twice), ["ISO 1101"]);
+    assert!(read(&iso("x").replace("geometrical dimensioning and tolerancing representation", "material specification")).is_empty());
+    // Whatever a file holds there: a dangling reference, a product standing for itself, no end of text.
+    assert!(read("#90005=APPLIED_DOCUMENT_REFERENCE(#90004,'',(#90002,$,'x'));\n#90008=DOCUMENT_PRODUCT_EQUIVALENCE($,$,$);\n").is_empty());
+    assert_eq!(read(&asme(&"ASME ".repeat(500)))[0].chars().count(), 64);
 }

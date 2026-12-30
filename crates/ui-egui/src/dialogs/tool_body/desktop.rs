@@ -171,12 +171,12 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::end_plate_canvas::show(app, self.ui, k);
     }
 
-    fn gdt_fields(
-        &mut self,
-        draft: &mut crate::drawing_workspace::gdt::Draft,
-        given: &crate::drawing_workspace::gdt::Given<'_>,
-    ) -> Option<&'static str> {
-        crate::drawing_workspace::gdt::fields(self.ui, draft, given)
+    fn gdt_fields(&mut self, draft: &mut crate::drawing_workspace::gdt::Draft, given: &crate::drawing_workspace::gdt::Given<'_>) {
+        crate::drawing_workspace::gdt::model_fields(self.ui, draft, given);
+    }
+
+    fn annotation_standard(&mut self, shown: &crate::annotation_standard::Shown) -> Option<crate::annotation_standard::Act> {
+        crate::annotation_standard::fields(self.ui, shown)
     }
 
     fn popup_visible(&mut self, id: &'static str) {
@@ -223,7 +223,7 @@ const NOTE_SHOWN: &str = "sc_dialog_note_shown";
 /// the frame it appears and of the next, as a pass thrown away drops its scroll and a card that
 /// grows with it is placed for its new height a frame later. After that the note stays where the
 /// user scrolls it.
-fn reveal_new_note(ui: &mut egui::Ui, rect: egui::Rect) {
+pub(crate) fn reveal_new_note(ui: &mut egui::Ui, rect: egui::Rect) {
     let id = egui::Id::unique(NOTE_SHOWN);
     let frame = ui.ctx().cumulative_frame_nr();
     let first = match ui.data(|m| m.get_temp::<(u64, u64)>(id)) {

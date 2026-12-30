@@ -252,16 +252,29 @@ pub struct PmiDimension {
     pub datum: Option<String>,
 }
 
+/// The dimensioning standard a file's PMI reads by (CAx-IF PMI practice 4.1, section 4): a reader
+/// takes the envelope requirement for ASME and independency for ISO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmiStandard {
+    /// ISO 1101:2017.
+    Iso1101,
+    /// ASME Y14.5-2018.
+    AsmeY145,
+}
+
 /// The semantic PMI to write with an export.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StepPmi {
+    /// The standard the file names for its part. One read from a file is in
+    /// [`ReadPmi::standards`] instead, in the file's own words.
+    pub standard: Option<PmiStandard>,
     pub datums: Vec<PmiDatum>,
     pub tolerances: Vec<PmiTolerance>,
     pub dimensions: Vec<PmiDimension>,
 }
 
 impl StepPmi {
-    /// Whether there is nothing to write.
+    /// Whether there is nothing to write: a standard alone says nothing about the part.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.datums.is_empty() && self.tolerances.is_empty() && self.dimensions.is_empty()
@@ -273,6 +286,9 @@ impl StepPmi {
 pub struct ReadPmi {
     /// Items are indices into the bodies given to the read and their records.
     pub pmi: StepPmi,
+    /// The dimensioning standards the file names for its PMI, as it names them (`ISO 1101`,
+    /// `ASME Y14.5-2009`), each once; none when it names no standard.
+    pub standards: Vec<String>,
     /// One line for each record left out, saying which and why.
     pub not_read: Vec<String>,
 }

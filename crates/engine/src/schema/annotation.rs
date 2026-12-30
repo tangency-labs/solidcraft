@@ -93,6 +93,11 @@ pub struct PlaneResult {
     pub datums: usize,
     pub dimensions: usize,
     pub hidden: bool,
+    /// Annotations a file brought in: the dimensioning standards the file names for them, as it
+    /// names them; empty when it names none. Left out for a plane made here. The standard they are
+    /// read in now is the component's (`annotation.standard`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_standards: Option<Vec<String>>,
 }
 
 /// What `annotation.plane.list` returns.

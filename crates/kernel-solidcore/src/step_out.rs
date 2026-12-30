@@ -11,8 +11,8 @@ use crate::{KernelError, Result};
 
 mod pmi;
 pub use pmi::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
-    PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiStandard,
+    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
@@ -537,6 +537,7 @@ mod tests {
             items: faces,
         };
         StepPmi {
+            standard: None,
             datums: vec![PmiDatum { label: "A".into(), items: vec![face(2, false)] }, PmiDatum { label: "B".into(), items: vec![face(0, false)] }],
             tolerances: vec![
                 tolerance(PmiToleranceKind::Flatness, "F1", 0.05, PmiZone::Width, None, vec![], vec![face(2, false)]),
@@ -684,6 +685,73 @@ mod tests {
         assert!((crate::measure(&read.bodies[0].body).unwrap().volume - 12_000.0).abs() < 1e-6);
     }
 
+    /// The standard is written as the CAx-IF PMI practice 4.1 has it (section 4, figure 1), and the
+    /// file reads back as the same one part, with the standard named and no other change.
+    #[test]
+    fn the_standard_is_a_document_of_the_parts_pmi_context() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let export = |standard| {
+            let part = ExportBody { name: "Block".into(), body: &body, color: None };
+            let pmi = StepPmi { standard, ..sample_pmi(&body) };
+            step_export_bodies_with_pmi(&[part], &StepHeader::default(), |_, _| String::new(), &pmi).unwrap().text
+        };
+        let plain = export(None);
+        assert!(!plain.contains("DOCUMENT"));
+        for (standard, kind, product, named) in [
+            (PmiStandard::Iso1101, "configuration controlled document", "ISO 1101", "ISO 1101:2017"),
+            (PmiStandard::AsmeY145, "configuration controlled document version", "ASME Y14.5", "ASME Y14.5-2018"),
+        ] {
+            let text = export(Some(standard));
+            let ex = p21::parse(&text).unwrap();
+            let only = |name: &str| {
+                let found: Vec<_> = ex.entities.iter().filter(|(_, e)| e.name() == name).collect();
+                assert_eq!(found.len(), 1, "{name}");
+                (*found[0].0, found[0].1)
+            };
+            let to = |e: &p21::Entity, at: usize| ex.get(e.params()[at].as_ref_id().unwrap()).unwrap();
+            let words = |e: &p21::Entity, at: usize| e.params()[at].as_str().unwrap().to_owned();
+            // The part's own definition has the PMI context beside its design one.
+            let (_, association) = only("PRODUCT_DEFINITION_CONTEXT_ASSOCIATION");
+            let part = to(association, 0);
+            assert_eq!(part.name(), "PRODUCT_DEFINITION");
+            assert_eq!(words(to(to(part, 2), 2), 1), "Part", "the product a file without a name in its header has");
+            assert_eq!(words(to(association, 2), 0), "additional context");
+            let context = to(association, 1);
+            assert_eq!((context.name(), words(context, 2)), ("PRODUCT_DEFINITION_CONTEXT", "design".into()));
+            assert_eq!(words(to(context, 1), 0), "geometrical dimensioning and tolerancing representation");
+            // The document reference is on that context, and mandatory.
+            let (applied, reference) = only("APPLIED_DOCUMENT_REFERENCE");
+            assert_eq!(reference.params()[2].as_list().unwrap()[0].as_ref_id(), association.params()[1].as_ref_id());
+            let (_, role) = only("ROLE_ASSOCIATION");
+            assert_eq!((words(to(role, 0), 0), role.params()[1].as_ref_id()), ("mandatory".into(), Some(applied)));
+            // Its document stands for the standard.
+            let (_, equivalence) = only("DOCUMENT_PRODUCT_EQUIVALENCE");
+            assert_eq!((words(equivalence, 0), equivalence.params()[2].as_ref_id()), ("equivalence".into(), reference.params()[0].as_ref_id()));
+            assert_eq!(words(to(to(reference, 0), 3), 0), kind);
+            let stands_for = to(equivalence, 3);
+            let standard_product = if standard == PmiStandard::AsmeY145 {
+                assert_eq!((stands_for.name(), words(stands_for, 0)), ("PRODUCT_DEFINITION_FORMATION", named.into()));
+                to(stands_for, 2)
+            } else {
+                stands_for
+            };
+            assert_eq!((standard_product.name(), words(standard_product, 0)), ("PRODUCT", product.into()));
+            // The file adds these to what it was, and reads as the same part.
+            let end = plain.rfind("ENDSEC;").unwrap();
+            assert_eq!(
+                plain[..end].lines().count() + if standard == PmiStandard::AsmeY145 { 13 } else { 12 },
+                text[..text.rfind("ENDSEC;").unwrap()].lines().count()
+            );
+            let (before, after) = (crate::step_import(&plain).unwrap(), crate::step_import(&text).unwrap());
+            assert_eq!((after.bodies.len(), &after.bodies[0].name, &after.warnings), (1, &before.bodies[0].name, &before.warnings));
+            let (was, read) = (crate::step_read_pmi(&plain, &before.bodies).unwrap(), crate::step_read_pmi(&text, &after.bodies).unwrap());
+            assert_eq!((was.standards.len(), read.standards), (0, vec![named.to_owned()]));
+            assert_eq!((read.pmi, read.not_read), (was.pmi, was.not_read));
+        }
+        // A standard alone is not PMI: nothing is written.
+        assert!(StepPmi { standard: Some(PmiStandard::Iso1101), ..StepPmi::default() }.is_empty());
+    }
+
     /// A 40 × 30 × 10 block and a Ø10 × 10 pin beside it, and the dimensions the dimension tests
     /// write on them: the pin's Ø10 +0.1/-0.05 on its cylinder face, 40 ±0.2 between the block's
     /// two bottom edges along y, and 30 between its front and back faces.
@@ -693,6 +761,7 @@ mod tests {
         let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
         let (left, right) = (bottom_edge_along_y(&block, 0.0), bottom_edge_along_y(&block, 40.0));
         let mut pmi = StepPmi {
+            standard: None,
             dimensions: vec![
                 PmiDimension {
                     measured: PmiMeasured::Size { size: PmiSize::Diameter, items: vec![PmiItem::Face(PmiFace { body: 1, face: side })] },

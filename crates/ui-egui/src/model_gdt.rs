@@ -103,11 +103,23 @@ pub struct Tool {
     /// The component its fields were last set for ([`component`]): a new pick on another
     /// component's face gives a new datum that component's next free letter.
     pub(crate) component: u64,
+    /// Another standard picked that would refuse tolerances, until it is answered.
+    pub(crate) standard: Option<crate::annotation_standard::Pending>,
 }
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
+        Tool {
+            what: What::Gdt,
+            fields: Draft::new(kind),
+            editing: None,
+            on: None,
+            at: None,
+            moving: false,
+            clicked: None,
+            component: 0,
+            standard: None,
+        }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -504,6 +516,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     }
     if k.what == What::Plane {
         plane_rows(app, host, k, inputs, component);
+        standard_rows(app, host, k, inputs, component);
         return false;
     }
     let standard = standard(app, component);
@@ -553,6 +566,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         }
     }
     if k.what == What::Dimension {
+        standard_rows(app, host, k, inputs, component);
         return false;
     }
     // The fields: the drawing's own editor.
@@ -566,12 +580,18 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| &d.identifier == old)).count());
     let given = Given { standard, letters: &letters, own, naming, on_model: true, old_zones: false };
     k.fields.refused = None;
-    if let Some(chosen) = host.gdt_fields(&mut k.fields, &given)
-        && let Err(error) = app.run("annotation.standard", json!({"component": component, "standard": chosen}))
-    {
-        app.set_status(error, true);
-    }
+    host.gdt_fields(&mut k.fields, &given);
+    standard_rows(app, host, k, inputs, component);
     false
+}
+
+/// The component's standard, with what the file of the plane it goes on names.
+fn standard_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: &[SelInput], component: u64) {
+    let plane = match on(app, k, inputs) {
+        Some((On::Plane(id), _)) => Some(id),
+        _ => None,
+    };
+    crate::annotation_standard::rows(app, host, component, plane, &mut k.standard);
 }
 
 /// Annotation Plane's panel: with nothing picked, Plane, chosen from the component's planes and
@@ -1108,6 +1128,116 @@ mod tests {
         assert!(cmds[0].1["set"].get("controls").is_none(), "what it controls stays until picked again");
         run(&mut h.app, &k, &inputs).unwrap();
         assert_eq!(h.app.session.doc.annotations.planes[0].frames[0].at, [95.0, 25.0]);
+    }
+
+    /// A box whose height carries a symmetry, which ISO 1101 takes and ASME Y14.5-2018 refuses:
+    /// the harness and the frame.
+    fn symmetry() -> (Harness, u64) {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 1100}));
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let ends = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+        h.app.run("sketch.dimension", json!({"sketch": plane, "entities": ends, "type": "vertical", "text_at": [-20, 15]})).unwrap();
+        let height = h.app.run("annotation.list", json!({"kind": "dimension"})).unwrap()["items"][0]["id"].clone();
+        let frame = json!({"plane": plane, "controls": {"dimension": height}, "at": [-40, 20], "characteristic": "symmetry",
+            "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+        let frame = h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap();
+        h.app.ui.tab = "ANNOTATE".into();
+        h.frames(2);
+        (h, frame)
+    }
+
+    /// #36548: Annotate's tools list Automatic, ISO, ASME and, greyed out, JIS. Another standard
+    /// that refuses a tolerance is asked about first: Keep changes nothing, Switch is one undo
+    /// step, the tolerance keeps its values and is marked, and Automatic gives the same design.
+    #[test]
+    fn another_standard_names_what_it_refuses_and_changes_nothing_until_switch() {
+        use crate::test_support::click;
+        let (mut h, frame) = symmetry();
+        let design = |h: &Harness| serde_json::to_string(&*h.app.session.doc).unwrap();
+        let (start, steps) = (design(&h), h.app.session.undo.len());
+        let marked = |h: &Harness| model_annotations::placed(&h.app).iter().find(|p| p.id == frame).map(|p| (p.refused, p.lost));
+        let pending = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(DialogKind::ModelGdt(k)) => k.standard.is_some(),
+            _ => panic!("the tool stays open"),
+        };
+        let pick = |h: &mut Harness, row: &str| {
+            click(h, "annotation:standard");
+            click(h, &format!("annotation:standard:{row}"));
+            h.frames(4);
+        };
+        assert_eq!(marked(&h), Some((false, false)));
+        for id in [DATUM, FRAME, PLANE, DIMENSION] {
+            h.app.start(id);
+            h.frames(4);
+            pick(&mut h, "jis");
+            assert!(!pending(&h) && design(&h) == start, "{id}: JIS can't be picked");
+            // Its click leaves the list open.
+            click(&mut h, "annotation:standard:asme");
+            h.frames(4);
+            assert!(pending(&h), "{id}: asked first");
+            assert_eq!((design(&h), h.app.session.undo.len()), (start.clone(), steps), "{id}");
+            click(&mut h, "annotation:standard:keep");
+            h.frames(2);
+            assert!(!pending(&h) && design(&h) == start, "{id}: Keep");
+            // Cancelling the tool with the question open changes nothing either.
+            pick(&mut h, "asme");
+            crate::dialogs::cancel(&mut h.app);
+            h.app.dialog = None;
+            h.frames(2);
+            assert_eq!((design(&h), h.app.session.undo.len()), (start.clone(), steps), "{id}: Cancel");
+        }
+        h.app.start(DATUM);
+        h.frames(4);
+        pick(&mut h, "asme");
+        click(&mut h, "annotation:standard:switch");
+        h.frames(2);
+        assert_eq!(standard(&h.app, 0), Standard::AsmeY14_5_2018);
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        assert_eq!(marked(&h), Some((true, false)), "it is still drawn, and marked");
+        let (_, kept) = h.app.session.doc.annotations.frame(frame).unwrap();
+        assert_eq!(model_annotations::frame_label(kept, Standard::AsmeY14_5_2018), "Symmetry 0.1 | A", "it reads as what it is");
+        // Back refuses nothing, so nothing is asked, and the file is what it was.
+        pick(&mut h, "automatic");
+        assert!(!pending(&h) && design(&h) == start);
+        // ISO, as the units already give, asks nothing, and is the design's own choice from then on.
+        pick(&mut h, "iso");
+        assert!(h.app.session.doc.annotations.standards.contains_key(&0));
+        for _ in 0..3 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!((design(&h), marked(&h)), (start, Some((false, false))));
+    }
+
+    /// #36548: with the standard on Automatic, a change of units says which tolerances the other
+    /// standard refuses and offers Undo; with one chosen it says nothing.
+    #[test]
+    fn a_change_of_units_says_what_the_other_standard_refuses() {
+        let (mut h, frame) = symmetry();
+        let start = serde_json::to_string(&*h.app.session.doc).unwrap();
+        let units = |h: &mut Harness, units: &str| {
+            let item = crate::context_menu::items(&h.app, &crate::context_menu::Target::Units)
+                .into_iter()
+                .find(|i| i.params.as_ref().is_some_and(|p| p["units"] == units))
+                .unwrap();
+            h.app.status = None;
+            crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+            h.app.status.as_ref().map(|s| s.0.clone())
+        };
+        assert_eq!(units(&mut h, "cm"), None, "the same standard");
+        h.app.run("edit.undo", json!({})).unwrap();
+        let said = units(&mut h, "in").unwrap();
+        assert_eq!(said, "PMI now reads in ASME Y14.5. Need attention: 1 (Symmetry 0.1 | A).");
+        assert!(h.app.offers_undo());
+        assert!(model_annotations::placed(&h.app).iter().any(|p| p.id == frame && p.refused));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(serde_json::to_string(&*h.app.session.doc).unwrap(), start);
+        h.app.run("annotation.standard", json!({"standard": "iso"})).unwrap();
+        assert_eq!(units(&mut h, "in"), None, "a chosen standard stays");
+        assert_eq!(standard(&h.app, 0), Standard::Iso1101_2017Iso5459_2024);
     }
 
     /// A dimension on the annotation plane of a component placed away from the origin is drawn on

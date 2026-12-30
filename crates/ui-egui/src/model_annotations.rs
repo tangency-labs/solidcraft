@@ -6,6 +6,7 @@
 //!   screen. A leader runs to what they control: a dot on a face, an arrowhead on an edge, the
 //!   filled datum triangle for a datum. A frame on a size dimension points at the feature the
 //!   dimension sizes (a hole's centre).
+//! - A frame its component's standard refuses is drawn as it is in the warning colour, with a !.
 //! - A lost reference is drawn at its last good place in the warning colour, with a ✕ (D26: shape,
 //!   never colour alone), and is never moved to other geometry.
 //! - A plane that can't be worked out any more (its construction plane was deleted) stays where it
@@ -84,6 +85,9 @@ pub(crate) struct Placed {
     on_face: bool,
     /// Its reference is lost (or its plane is).
     pub(crate) lost: bool,
+    /// A frame its component's standard refuses, after another was chosen or came with the units:
+    /// kept as it is, and marked, until it is changed.
+    pub(crate) refused: bool,
     /// The component its plane belongs to: the component's Annotations folder eye hides it.
     component: u64,
     /// Drawn: its plane is shown and has a place (now, or when it was last found).
@@ -157,7 +161,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
         let plane_component = plane.component;
         let to_world = |p: Vec2| frame.map_or(Vec3::new(p.x, p.y, 0.0), |f| f.to_world(p));
-        let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
+        let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls, refused: bool| {
             let Ok(layout) = layout else { return };
             let (status, end) = doc.resolve_model_controls(&app.session.model, plane, controls);
             let dimension_lost = matches!(controls, ModelControls::Dimension { constraint } if now.as_ref().is_some_and(|n| n.is_lost(constraint)));
@@ -178,14 +182,22 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             let at = to_world(Vec2::new(at[0], at[1]));
             let plane = frame.unwrap_or(cad_values::Plane::XY);
             let on_face = matches!(controls, ModelControls::Face { .. });
-            all.push(Placed { id, kind, layout, at, end, on_face, lost, component: plane_component, shown, plane });
+            all.push(Placed { id, kind, layout, at, end, on_face, lost, refused, component: plane_component, shown, plane });
         };
         for datum in &plane.datums {
             let identifier = gdt::DatumIdentifier { standard, letters: datum.letters.clone() };
-            add(datum.id, Kind::Datum, identifier.layout(Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM }), datum.at, &datum.controls);
+            add(
+                datum.id,
+                Kind::Datum,
+                identifier.layout(Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM }),
+                datum.at,
+                &datum.controls,
+                false,
+            );
         }
         for f in &plane.frames {
-            add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard)), f.at, &f.controls);
+            let refused = f.frame(standard).validate().is_err();
+            add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.shown(standard)), f.at, &f.controls, refused);
         }
         planes.push(PlaneView { id: plane.id, plane: frame, lost: plane_lost, now });
     }
@@ -247,7 +259,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             continue;
         }
         let Some(rect) = screen_rect(app, p, proj) else { continue };
-        let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
+        let ink = if p.lost || p.refused { t.warning } else { t.text }.gamma_multiply(fade);
         DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(pad(scale)).intersect(tile))));
         crate::scenario::publish_target(&format!("annotation:{}", p.id), rect);
         paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.on_face, p.kind, &p.layout, ink, fade, scale);
@@ -258,6 +270,12 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             let stroke = Stroke::new(1.8 * grow.sqrt(), ink);
             painter.line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
             painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
+        } else if p.refused {
+            // ! there: its reference is found, and its standard refuses it.
+            let c = rect.right_top() + vec2(6.0, -2.0) * grow;
+            let r = 4.0 * grow;
+            painter.line_segment([c + vec2(0.0, -r), c + vec2(0.0, 0.25 * r)], Stroke::new(1.8 * grow.sqrt(), ink));
+            painter.circle_filled(c + vec2(0.0, r), 1.2 * grow.sqrt(), ink);
         }
     }
 }
@@ -479,7 +497,7 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
 /// The Annotations folder of component `component` in the Browser, beside its Joints (RFC 0025,
 /// §5.2): shown only when the component has an annotation plane. Each plane is a row with its eye;
 /// under it, its datum features and feature control frames, each marked when what it references is
-/// lost. The folder's eye hides them all.
+/// lost or its component's standard refuses it. The folder's eye hides them all.
 /// A right-click on the folder's row asks for its menu (the type filter), and one on a plane,
 /// frame, datum or note row for that one's menu (#29110): where, and for what.
 pub(crate) fn browser_rows(
@@ -519,7 +537,7 @@ pub(crate) fn browser_rows(
     }
     // Marks come from every annotation, shown or not: a hidden plane's lost frame still reads lost.
     let worked = worked(app);
-    let lost = |id: u64| worked.all.iter().any(|p| p.id == id && p.lost);
+    let marked = |id: u64| worked.all.iter().any(|p| p.id == id && (p.lost || p.refused));
     let plane_lost = |id: u64| worked.planes.iter().any(|p| p.id == id && p.lost);
     let standard = app.session.doc.annotations.standard_in_use(component, &app.session.doc.units);
     for plane in planes {
@@ -572,7 +590,7 @@ pub(crate) fn browser_rows(
             // A kind the type filter hides reads faded, as a hidden plane's do.
             let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
             let child_key = format!("annotation:{id}");
-            let warn = lost(id);
+            let warn = marked(id);
             let r = node_row(
                 rows,
                 Spec { key: &child_key, ..Default::default() },
@@ -806,8 +824,9 @@ fn note_label(text: &str) -> String {
 
 /// A frame's row: its characteristic's name, then its tolerance and datums as the frame reads
 /// them, with the circled modifiers written out, since the Browser's text has no such glyphs.
-fn frame_label(f: &solidcraft_engine::doc::annotations::ModelFrame, standard: gdt::Standard) -> String {
-    let cells = f.frame(standard).compartments().unwrap_or_default();
+/// One that `standard` refuses reads as what it is.
+pub(crate) fn frame_label(f: &solidcraft_engine::doc::annotations::ModelFrame, standard: gdt::Standard) -> String {
+    let cells = f.shown(standard).compartments().unwrap_or_default();
     let rest = cells.get(1..).unwrap_or_default().join(" | ").replace('Ⓜ', " (M)").replace('Ⓛ', " (L)").replace('Ⓟ', " (P)");
     format!("{} {rest}", crate::drawing_workspace::gdt::name(f.characteristic))
 }

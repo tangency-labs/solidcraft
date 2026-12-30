@@ -3569,6 +3569,11 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
             crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
         }
+        "document.units" if item.params.is_some() => {
+            if let Ok(reply) = app.run("document.units", p) {
+                crate::annotation_standard::say_units_attention(app, &reply);
+            }
+        }
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }

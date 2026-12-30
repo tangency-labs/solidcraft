@@ -247,6 +247,11 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
+    /// The dimensioning standard the file names for them, `iso` or `asme`: the one the annotations
+    /// read in, chosen or from the design's units. None when nothing was written, or when
+    /// components read in different ones (`not_written` says so).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard: Option<String>,
     /// Each datum, frame or dimension not written, with why, and one line with how many notes
     /// were left out (notes are not written to STEP).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1318,7 +1323,7 @@ pub struct ExportResult {
     pub ap242_edition: Option<u8>,
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pmi: Option<PmiWritten>,
+    pub pmi: Option<Box<PmiWritten>>,
     /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
     /// file is written from, those on bodies `bodies` leaves out included (a thread does not always
     /// record its body).

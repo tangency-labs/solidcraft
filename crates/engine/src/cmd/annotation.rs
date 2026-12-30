@@ -192,6 +192,7 @@ fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
         frames: Vec::new(),
         datums: Vec::new(),
         hidden: false,
+        source_standards: None,
     };
     let status = s.doc.annotation_plane_status(&s.model, &plane);
     if let Status::Lost(why, _) = status {
@@ -218,6 +219,7 @@ fn plane_reply(s: &Session, id: u64) -> Result<PlaneResult> {
         datums: plane.datums.len(),
         dimensions: plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).count(),
         hidden: plane.hidden,
+        source_standards: plane.source_standards.clone(),
     })
 }
 
@@ -530,7 +532,7 @@ fn frame_item<'n>(
         plane: plane.id,
         component: plane.component,
         record: json(frame)?,
-        text: frame.frame(standard).text().ok(),
+        text: frame.shown(standard).text().ok(),
         references: references(&frame.controls),
         status,
         attention,

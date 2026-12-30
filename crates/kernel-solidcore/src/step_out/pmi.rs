@@ -31,7 +31,10 @@
 //! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`
 //!   that applies to itself, with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
-//!   named `dimensional note` with that word in its value's representation.
+//!   named `dimensional note` with that word in its value's representation;
+//! - the dimensioning standard is an `APPLIED_DOCUMENT_REFERENCE` from the part's PMI context to a
+//!   document that stands for the product `ISO 1101`, or for a version of the product `ASME Y14.5`
+//!   (RP 4.1, section 4).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -43,8 +46,8 @@ use solidcore_step::write::{real, string};
 use crate::{KernelError, Result};
 
 pub use solidcraft_kernel_api::step_export::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
-    PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiStandard,
+    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 
 /// What the STEP writer reads of a [`PmiMaterial`].
@@ -170,6 +173,9 @@ fn refs(ids: &[u64]) -> String {
 /// representation each face is an item of and each representation's context.
 struct Anchors {
     pds: u64,
+    /// The part's `PRODUCT_DEFINITION`, and the `PRODUCT_CONTEXT` its product is in.
+    definition: u64,
+    product_context: Option<u64>,
     mm: u64,
     angle: Option<u64>,
     rep_of_face: BTreeMap<u64, u64>,
@@ -185,7 +191,7 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             && let Some(def) = e.params().get(2).and_then(Param::as_ref_id)
             && ex.get(def).is_some_and(|d| d.name() == "PRODUCT_DEFINITION")
         {
-            pds.push(*id);
+            pds.push((*id, def));
         }
         if mm.is_none() && e.has("LENGTH_UNIT") && e.has("SI_UNIT") {
             mm = Some(*id);
@@ -194,10 +200,11 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             angle = Some(*id);
         }
     }
-    let [pds] = pds.as_slice() else {
+    let [(pds, definition)] = pds.as_slice() else {
         return Err(invalid(format!("the export has {} parts; PMI is written for a single part", pds.len())));
     };
     let mm = mm.ok_or_else(|| invalid("the export has no length unit"))?;
+    let product_context = ex.entities.iter().find(|(_, e)| e.name() == "PRODUCT_CONTEXT").map(|(id, _)| *id);
     // The faces each B-rep representation holds, through its solids, shells and oriented faces.
     const WALK: &[&str] = &[
         "MANIFOLD_SOLID_BREP",
@@ -232,7 +239,7 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             }
         }
     }
-    Ok(Anchors { pds: *pds, mm, angle, rep_of_face, context_of_rep })
+    Ok(Anchors { pds: *pds, definition: *definition, product_context, mm, angle, rep_of_face, context_of_rep })
 }
 
 fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
@@ -273,6 +280,33 @@ pub(super) fn edges_named(records: &[&Brep], pmi: &StepPmi) -> BTreeSet<(usize, 
     out
 }
 
+/// The dimensioning standard of the part `definition` (RP 4.1, section 4, figure 1): the document
+/// reference applies to a second context of the part, the one for its PMI, and the document stands
+/// for the standard as a product. An ASME standard is named with its edition by a version of that
+/// product, an ISO one by the product alone, whose name says the edition here.
+fn write_standard(out: &mut Lines, standard: PmiStandard, definition: u64, product_context: u64) {
+    let application = out.add("APPLICATION_CONTEXT('geometrical dimensioning and tolerancing representation')");
+    let context = out.add(&format!("PRODUCT_DEFINITION_CONTEXT('',{},'design')", r(application)));
+    let role = out.add("PRODUCT_DEFINITION_CONTEXT_ROLE('additional context',$)");
+    out.add(&format!("PRODUCT_DEFINITION_CONTEXT_ASSOCIATION({},{},{})", r(definition), r(context), r(role)));
+    let (kind, id, name) = match standard {
+        PmiStandard::Iso1101 => ("configuration controlled document", "ISO 1101", "ISO 1101:2017"),
+        PmiStandard::AsmeY145 => ("configuration controlled document version", "ASME Y14.5", "ASME Y14.5"),
+    };
+    let product = out.add(&format!("PRODUCT({},{},'',({}))", string(id), string(name), r(product_context)));
+    out.add(&format!("PRODUCT_RELATED_PRODUCT_CATEGORY('document',$,({}))", r(product)));
+    let named = match standard {
+        PmiStandard::Iso1101 => product,
+        PmiStandard::AsmeY145 => out.add(&format!("PRODUCT_DEFINITION_FORMATION('ASME Y14.5-2018','',{})", r(product))),
+    };
+    let kind = out.add(&format!("DOCUMENT_TYPE({})", string(kind)));
+    let document = out.add(&format!("DOCUMENT('','','',{})", r(kind)));
+    out.add(&format!("DOCUMENT_PRODUCT_EQUIVALENCE('equivalence','',{},{})", r(document), r(named)));
+    let applied = out.add(&format!("APPLIED_DOCUMENT_REFERENCE({},'',({}))", r(document), r(context)));
+    let mandatory = out.add("OBJECT_ROLE('mandatory',$)");
+    out.add(&format!("ROLE_ASSOCIATION({},{})", r(mandatory), r(applied)));
+}
+
 /// The STEP text of a single-part export of `records` with `pmi` written into its DATA section
 /// (the text as it is when `pmi` is empty). `face_ids`, `edge_ids` and `vertex_ids` are the
 /// export's own (`StepExport::face_ids`, `StepExport::edge_ids`, `StepExport::vertex_ids`). Refused, with nothing written, when a record names a face or edge the
@@ -296,6 +330,10 @@ pub fn write_pmi(
     let max = ex.entities.keys().next_back().copied().unwrap_or(0);
     let mut out = Lines { next: max + 1, text: String::new() };
     let pds = at.pds;
+    if let Some(standard) = pmi.standard {
+        let product_context = at.product_context.ok_or_else(|| invalid("the export has no product context"))?;
+        write_standard(&mut out, standard, at.definition, product_context);
+    }
 
     // One GEOMETRIC_ITEM_SPECIFIC_USAGE per face of a shape aspect.
     let face_of = |f: &PmiFace| -> Result<(u64, u64)> {
