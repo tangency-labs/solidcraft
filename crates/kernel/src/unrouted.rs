@@ -864,7 +864,7 @@ mod tests {
         let square = given(&|| flat([0.0, 0.0], [10.0, 10.0], 0.0));
         let at = |x: f64, y: f64| solidcraft_kernel_api::record::Vec2::new(x, y);
         let bent = vec![Seg2::Line { a: at(-5.0, 3.0), b: at(5.0, 3.0) }, Seg2::Line { a: at(5.0, 3.0), b: at(15.0, 7.0) }];
-        let knife = given(&|| crate::extrude_sheet(&Plane::XY, &[bent.clone()], -5.0, 5.0).expect("the cutter"));
+        let knife = given(&|| crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&bent), -5.0, 5.0).expect("the cutter"));
         let (low, high) = (v(2.0, 1.0, 0.0), v(2.0, 9.0, 0.0));
         let trimmed = |by: &Body, keep: TrimKeep<'_>| trim_sheet_keep(&square, by, keep).expect("trimmed");
         out.push(("trim_sheet_keep, below", 35.0, 1, trimmed(&knife, TrimKeep::Side(low))));
