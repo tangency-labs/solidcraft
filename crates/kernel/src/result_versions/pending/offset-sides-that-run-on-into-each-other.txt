@@ -1,0 +1,1 @@
+offset: a side moved beside one it meets at an angle of a few degrees or less ends exactly where the two walls meet (#13103)

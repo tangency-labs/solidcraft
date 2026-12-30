@@ -1,7 +1,8 @@
 //! A face moved until the fillet that follows it rolls over a pin or a hole on the face beside
 //! it: the fillet is put back round the pin or hole, which stays. Each result is compared with
 //! the same shape made the other way round: moved first, filleted, and the pin joined or the
-//! hole cut last. And a flat side moved along the round wall it ends on, as far as that wall goes.
+//! hole cut last. A flat side moved along the round wall it ends on, as far as that wall goes. And
+//! every side of an extruded outline moved at once, where its curves run on into each other.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -13,11 +14,13 @@ use std::f64::consts::PI;
 
 use solidcore::math::det;
 use solidcore_ops::blend::{blend, Blend, Corners};
+use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{
     boolean::boolean, make_box, make_cone, make_cylinder, offset_faces, Body, BooleanOp,
     CheckLevel, Error,
 };
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 /// The top of the plate every case stands on.
 const TOP: f64 = 12.0;
@@ -648,5 +651,154 @@ fn a_round_that_a_hole_opens_moves_when_it_is_picked_with_its_sides() {
         let grown = make_box([0.0, -d, 0.0], [40.0 + d, 40.0 + d, DEEP]).unwrap();
         let grown = corner_rounded(grown, [40.0 + d, -d, DEEP / 2.0], 10.0 + d);
         same_volume(&format!("moved {d}"), &got, &drilled(grown, &[hole]));
+    }
+}
+
+/// The closed outline of `points`: two make a line, four a cubic, each from the last one's end.
+fn outline(pieces: &[&[[f64; 2]]]) -> Vec<Seg2> {
+    let at = |p: [f64; 2]| Vec2::new(p[0], p[1]);
+    pieces
+        .iter()
+        .map(|&piece| match *piece {
+            [a, b] => Seg2::Line { a: at(a), b: at(b) },
+            [p0, p1, p2, p3] => Seg2::Cubic {
+                p0: at(p0),
+                p1: at(p1),
+                p2: at(p2),
+                p3: at(p3),
+            },
+            _ => panic!("two points or four"),
+        })
+        .collect()
+}
+
+/// The point of `piece` at `t` and its derivative.
+fn on(piece: &Seg2, t: f64) -> [Vec2; 2] {
+    let [p0, p1, p2, p3] = match *piece {
+        Seg2::Line { a, b } => {
+            let at = |t: f64| Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            [a, at(1.0 / 3.0), at(2.0 / 3.0), b]
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3],
+        _ => panic!("a line or a cubic"),
+    };
+    let s = 1.0 - t;
+    let mix = |w: [f64; 4]| {
+        Vec2::new(
+            w[0] * p0.x + w[1] * p1.x + w[2] * p2.x + w[3] * p3.x,
+            w[0] * p0.y + w[1] * p1.y + w[2] * p2.y + w[3] * p3.y,
+        )
+    };
+    let at = mix([s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]);
+    let way = mix([
+        -3.0 * s * s,
+        3.0 * s * s - 6.0 * s * t,
+        6.0 * s * t - 3.0 * t * t,
+        3.0 * t * t,
+    ]);
+    [at, way]
+}
+
+/// The area inside `loop_` (counter-clockwise) with every side moved out by `d`: its own, `d`
+/// times its length, and `d²` times half what its curves turn and the tangent of half of each
+/// corner's angle.
+fn moved_area(loop_: &[Seg2], d: f64) -> f64 {
+    let (mut area, mut length) = (0.0, 0.0);
+    let steps = 4000;
+    for piece in loop_ {
+        for i in 0..=steps {
+            let weight = match i {
+                0 => 1.0,
+                i if i == steps => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            } / (3.0 * steps as f64);
+            let [at, way] = on(piece, i as f64 / steps as f64);
+            area += weight * (at.x * way.y - at.y * way.x) / 2.0;
+            length += weight * way.x.hypot(way.y);
+        }
+    }
+    let (mut turned, mut corners) = (2.0 * PI, 0.0);
+    for (i, next) in loop_.iter().enumerate() {
+        let before = &loop_[(i + loop_.len() - 1) % loop_.len()];
+        let ([_, a], [_, b]) = (on(before, 1.0), on(next, 0.0));
+        let angle = det::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
+        turned -= angle;
+        corners += det::tan(angle / 2.0);
+    }
+    area + d * length + d * d * (turned / 2.0 + corners)
+}
+
+/// Every side of `loop_`, 5 high, moved by `d`: the volume the moved outline has.
+fn sides_moved(what: &str, loop_: &[Seg2], d: f64) {
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let region = Region2 {
+        outer: Loop2 {
+            segs: loop_.to_vec(),
+        },
+        holes: Vec::new(),
+    };
+    let b = extrude_planar_regions(&plane, &[region], 0.0, 5.0).unwrap();
+    let picks: Vec<_> = loop_
+        .iter()
+        .map(|piece| on(piece, 0.5)[0])
+        .map(|at| [at.x, at.y, 2.5])
+        .collect();
+    let got = moved_together(b, &picks, d).unwrap_or_else(|e| panic!("{what}, moved {d}: {e}"));
+    let (got, want) = (got.volume(1e-10).unwrap(), 5.0 * moved_area(loop_, d));
+    // (a curve run on past its end bends as it did: a little off the straight line reckoned with)
+    assert!(
+        (got - want).abs() < 2e-4,
+        "{what}, moved {d}: {got} against {want}"
+    );
+}
+
+/// Two curves that run on into each other, exactly or with a hair of a corner between them, as
+/// the outline of a letter o has them (#13103): the offsets of both walls lie almost in one
+/// another where they meet.
+#[test]
+fn sides_that_run_on_into_each_other_move_together() {
+    for kink in [0.0, 1e-3, 0.018, -0.01] {
+        let loop_ = outline(&[
+            &[[0.0, 0.0], [20.0, 0.0], [20.0, 30.0], [0.0, 30.0]],
+            &[
+                [0.0, 30.0],
+                [-20.0, 30.0 + 20.0 * kink],
+                [-20.0, -20.0 * kink],
+                [0.0, 0.0],
+            ],
+        ]);
+        for d in [0.2, -0.02] {
+            sides_moved(&format!("two curves, a corner of {kink}"), &loop_, d);
+        }
+    }
+}
+
+/// A straight side that runs on into a curve, as the stem of a letter n does (#13103).
+#[test]
+fn a_flat_side_that_runs_on_into_a_curve_moves_with_it() {
+    for kink in [0.0, 3e-3, 0.01, -0.01] {
+        let loop_ = outline(&[
+            &[[0.0, 0.0], [10.0, 0.0]],
+            &[
+                [10.0, 0.0],
+                [30.0, 20.0 * kink],
+                [30.0, 30.0 - 20.0 * kink],
+                [10.0, 30.0],
+            ],
+            &[[10.0, 30.0], [0.0, 30.0]],
+            &[[0.0, 30.0], [0.0, 0.0]],
+        ]);
+        for d in [-0.1, 0.01] {
+            sides_moved(
+                &format!("a line and a curve, a corner of {kink}"),
+                &loop_,
+                d,
+            );
+        }
     }
 }

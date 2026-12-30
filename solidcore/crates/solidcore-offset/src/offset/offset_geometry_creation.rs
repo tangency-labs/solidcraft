@@ -274,6 +274,7 @@
 
 mod contact_branches;
 mod net_cells;
+mod ruled_walls;
 mod thread_cap_rail;
 mod thread_corner;
 use thread_corner::ThreadCornerEnd;
@@ -7269,6 +7270,86 @@ impl OffsetGeometryCreation {
         Ok(Some(t))
     }
 
+    /// Not upstream (solidcraft#13103): where the original vertex `vertex` of `base_edge` has one
+    /// other edge along which two walls ruled that way meet nearly tangent
+    /// ([`Self::ruled_walls_meeting`]), the parameter on `curve` (the base edge's offset curve)
+    /// of its crossing with the line their new surfaces meet on, the one nearest the vertex. Each
+    /// wall cuts the other's curve there only to the solve's tolerance over the angle's sine; the
+    /// line crosses it squarely. `None` without exactly one such edge or without a crossing.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads, the line and the intersection.
+    fn end_on_moved_ruled_edge<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        vertex: O,
+        base_edge: O,
+        curve: O,
+    ) -> Result<Option<f64>> {
+        let mut line = None;
+        for g in brep.vertex_edges(vertex)? {
+            if g == base_edge {
+                continue;
+            }
+            // (the uses the offset carries: each face has a use on its other side too)
+            let mut moved = None;
+            for eu in brep.edge_edgeuses(g)? {
+                if let Some(other) = brep.edgeuse_radial(eu)? {
+                    if executive.offset_edgeuse(eu).is_some()
+                        && executive.offset_edgeuse(other).is_some()
+                    {
+                        moved = Some((eu, other));
+                        break;
+                    }
+                }
+            }
+            let Some((eu, other)) = moved else {
+                continue;
+            };
+            let met = self.moved_ruled_walls_meeting(k, brep, executive, [eu, other], g)?;
+            let Some((met, _)) = met else {
+                continue;
+            };
+            if line.replace(met.line()?).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(line) = line else {
+            return Ok(None);
+        };
+        let at = brep.vertex_point(vertex)?;
+        let tol = max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
+        let line = store_curve(brep, line)?;
+        let (own, run) = (curve_of(brep, curve)?, curve_of(brep, line)?);
+        let roots: SolutionArray<O> = own.global_curve_intersect(
+            k,
+            &own.natural_interval(),
+            run,
+            &run.natural_interval(),
+            tol,
+            &CurveIntersectOptions {
+                skip_global_coincidence_check: false,
+                handles: [Some(curve), Some(line)],
+                analytic_handles: [None, None],
+            },
+        )?;
+        let mut best: Option<(f64, f64)> = None;
+        for root in roots.as_slice() {
+            if root.solution_type != SolutionType::SingleValue {
+                continue;
+            }
+            let t = root.start.param(0)?;
+            let away = distance(own.evaluate_point(k, t)?, at);
+            if best.is_none_or(|(least, _)| away < least) {
+                best = Some((away, t));
+            }
+        }
+        Ok(best.map(|(_, t)| t))
+    }
+
     /// Not upstream (#34027): whether `point` lies within `tol` of the surface of face `f`
     /// over the surface's whole natural domain. `false` for a face without a surface.
     ///
@@ -7785,6 +7866,21 @@ impl OffsetGeometryCreation {
                         Err(e) if !e.is_cancelled() => None,
                         r => r?,
                     };
+                    // (#13103) and so does an edge of two moved walls ruled along it, by the line
+                    // they meet on
+                    if on_kept.is_none() {
+                        on_kept = match self.end_on_moved_ruled_edge(
+                            k,
+                            brep,
+                            executive,
+                            base_vertex,
+                            base_edge,
+                            curve_3d,
+                        ) {
+                            Err(e) if !e.is_cancelled() => None,
+                            r => r?,
+                        };
+                    }
                     if on_kept.is_some() {
                         executive.note_blunt_end();
                     }
@@ -11562,6 +11658,102 @@ impl OffsetGeometryCreation {
         }
     }
 
+    /// Where two walls ruled along a straight edge at which they are nearly tangent meet
+    /// ([`ruled_walls::ruled_walls_meeting`], solidcraft#13103), on their extended surfaces, which
+    /// come with it. `None` for two analytic surfaces, which have rules of their own.
+    ///
+    /// # Errors
+    ///
+    /// Those of the extensions and the evaluations.
+    fn ruled_walls_meeting<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        [edgeuse, other_edgeuse]: [O; 2],
+        edge: O,
+        [surf1, surf2]: [O; 2],
+    ) -> Result<Option<(ruled_walls::Meeting, [Surface; 2])>> {
+        let mut analytic = true;
+        for s in [surf1, surf2] {
+            analytic &= AnalyticSupport::of(surface_of(brep, s)?).is_some();
+        }
+        if analytic {
+            return Ok(None);
+        }
+        let tolerance = brep.edge_tolerance(edge)?;
+        let straight = match brep.edge_curve(edge)? {
+            Some(curve) => {
+                curve_of(brep, curve)?
+                    .is_linear(k, tolerance, false)?
+                    .linear
+            }
+            None => false,
+        };
+        if !straight
+            || surf1 == surf2
+            || edgeuse == other_edgeuse
+            || !brep.edgeuse_is_tangent_sector(k, edgeuse, ruled_walls::NEARLY_TANGENT_DEGREES)?
+        {
+            return Ok(None);
+        }
+        let mut at = |t| edgeuse_normalized_evaluate(k, brep, edgeuse, t, false, false, true);
+        let (start, middle, end) = (at(0.0)?, at(0.5)?, at(1.0)?);
+        let length = (end - start).length();
+        if length <= tolerance {
+            return Ok(None);
+        }
+        let along = (end - start) * (1.0 / length);
+        let (h1, d1) = executive.get_create_extended_surface(k, brep, surf1)?;
+        let (h2, d2) = executive.get_create_extended_surface(k, brep, surf2)?;
+        if h1 == h2 {
+            return Ok(None);
+        }
+        let walls = [
+            surface_of(brep, h1)?.clone_for_evaluation()?,
+            surface_of(brep, h2)?.clone_for_evaluation()?,
+        ];
+        let met = ruled_walls::ruled_walls_meeting(
+            k,
+            walls.each_ref(),
+            [&d1, &d2],
+            middle,
+            along,
+            brep.brep_tolerance(edge)? / 4.0,
+        )?;
+        Ok(met.map(|met| (met, walls)))
+    }
+
+    /// [`Self::ruled_walls_meeting`] of the new surfaces of the faces on either side of `edge`,
+    /// from its original edge uses.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads and of the meeting.
+    fn moved_ruled_walls_meeting<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        uses: [O; 2],
+        edge: O,
+    ) -> Result<Option<(ruled_walls::Meeting, [Surface; 2])>> {
+        let mut surfaces = Vec::new();
+        for u in uses {
+            let face = match executive.offset_edgeuse(u) {
+                Some(offset) => brep.edgeuse_face(offset)?,
+                None => None,
+            };
+            if let Some(face) = face {
+                surfaces.extend(brep.face_surface(face)?);
+            }
+        }
+        let &[first, second] = surfaces.as_slice() else {
+            return Ok(None);
+        };
+        self.ruled_walls_meeting(k, brep, executive, uses, edge, [first, second])
+    }
+
     /// `MateEdges(ctx, exec, pEdgeuse, pOtherEdgeuse, pOffsetEdgeuse,
     /// pOtherOffsetEdgeuse, eMarkType)`: mates two offset edge uses by extending their
     /// faces' surfaces and intersecting them (at a quarter of the B-rep tolerance, 20
@@ -11674,7 +11866,24 @@ impl OffsetGeometryCreation {
         } else {
             None
         };
-        let curved_use = if open_use.is_some() {
+        // (solidcraft#13103) walls ruled along a straight edge they are nearly tangent at: the
+        // line they meet on, in closed form
+        let ruled = match self.ruled_walls_meeting(
+            k,
+            brep,
+            executive,
+            [edgeuse, other_edgeuse],
+            edge,
+            [surf1, surf2],
+        )? {
+            Some((met, walls)) => {
+                met.section(k, walls.each_ref(), brep.brep_tolerance(edge)? / 4.0)?
+            }
+            None => None,
+        };
+        let curved_use = if ruled.is_some() {
+            None
+        } else if open_use.is_some() {
             open_use
         } else if crossing_tangent {
             let plane = |h: O| -> Result<bool> {
@@ -11794,7 +12003,9 @@ impl OffsetGeometryCreation {
         let other = if same { &s1 } else { &s2 };
         // The exact section uses the live wall definition. An evaluation copy of
         // a screw carries only its label, which cannot certify a normal offset.
-        let section = if executive.refines_thread_corners() && ssi_tol == march_tol {
+        let section = if ruled.is_some() {
+            ruled
+        } else if executive.refines_thread_corners() && ssi_tol == march_tol {
             if extension1.kept_sweep().is_some() {
                 executive.thread_cylinder_section(
                     k,
@@ -13005,8 +13216,26 @@ impl OffsetGeometryCreation {
             // surfaces cross (certified in every normal section by the reach) meet at an
             // angle: their edge is mated (on the curved face's side, `mate_edges`), not
             // extended and trimmed along its old line.
-            let tan_sec = !executive.crosses_at(original_edgeuse)
+            // (solidcraft#13103) So is an edge of walls ruled along it whose moved edges came
+            // apart by more than the tolerance, however nearly the walls touch.
+            let mut tan_sec = !executive.crosses_at(original_edgeuse)
                 && brep.edgeuse_is_tangent_sector(k, original_edgeuse, tan_tol_deg)?;
+            if tan_sec && !lamina && executive.is_local_operation() {
+                if let (Some(other), Some(off), Some(other_off)) =
+                    (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse)
+                {
+                    tan_sec = !(self.have_tangent_gaps(k, brep, 10, off, other_off)?
+                        && self
+                            .moved_ruled_walls_meeting(
+                                k,
+                                brep,
+                                executive,
+                                [original_edgeuse, other],
+                                orig_edge,
+                            )?
+                            .is_some());
+                }
+            }
 
             if !lamina
                 && !executive.crosses_at(original_edgeuse)
