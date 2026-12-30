@@ -141,6 +141,10 @@ Endpoints and multi-client serialization:
   multi-step edits (such as sketch creation, geometry, `sketch.finish` and `solid.extrude`) in a
   single atomic `batch` (default `rollback: true`) so another client's request cannot interleave
   mid-sequence, and check `document.revision` when coordinating reads and writes across clients.
+  When another client changed the design, opened another one or saved it to another file since a
+  client's last call, the reply to that client's next edit says so. The edit still runs.
+  `inspect_design`, `document.inspect` and `document.revision` show the design as it is, so an
+  edit after one of them carries no such note.
 
 `execute` `view.pick` with `rays: [{origin, dir}…]` answers in every session, headless too:
 for each world ray, the body, face index, world `point`, outward `normal` and `depth` where it
