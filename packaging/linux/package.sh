@@ -54,15 +54,11 @@ echo "==> SolidCraft $VERSION for Linux $ARCH ($FORMATS)"
 # linker writes. The crash symbol index reads the symbol table, which stays (docs/crash-reports.md).
 export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-false}"
 if [ "$SKIP_BUILD" = 0 ]; then
-  cargo_build=(cargo build)
-  if [ "${SOLIDCRAFT_AUDITABLE:-0}" = 1 ]; then
-    cargo_build=(cargo auditable build)
-  fi
   if [ -n "${CROSS_TARGET:-}" ]; then
-    (cd "$ROOT" && "${cargo_build[@]}" --release --locked -p solidcraft -p solidcraft-cli --target "$CROSS_TARGET")
+    (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli --target "$CROSS_TARGET")
     BIN="$CARGO_TARGET_DIR/$CROSS_TARGET/release"
   else
-    (cd "$ROOT" && "${cargo_build[@]}" --release --locked -p solidcraft -p solidcraft-cli)
+    (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli)
     BIN="$CARGO_TARGET_DIR/release"
   fi
 else
@@ -93,16 +89,30 @@ strip_binaries() {
   else
     strip "$@" 2>/dev/null || true
   fi
-  if [ "${SOLIDCRAFT_AUDITABLE:-0}" = 1 ]; then
-    local exe
-    for exe in "$@"; do
-      if ! readelf --wide --section-headers "$exe" | grep -F '.dep-v0' >/dev/null; then
-        echo "::warning::$exe has no dependency audit metadata after stripping" >&2
-      fi
-    done
+}
+# Generate the lists from the same checkout and resolution as the build above.
+# A --skip-build binary may be from another checkout. Never guess its dependencies.
+audit=0
+if [ "${SOLIDCRAFT_AUDITABLE:-0}" = 1 ] && [ "$SKIP_BUILD" = 0 ]; then
+  audit=1
+  (cd "$ROOT" && python3 "$HERE/audit.py" "$WORK") || warn "Could not generate all Rust dependency lists"
+fi
+add_audit_info() {
+  [ "$audit" = 1 ] || return 0
+  local exe="$1" program="$2"
+  # Work on a copy. A missing tool or bad section must leave the stripped program intact.
+  if [ -s "$WORK/$program" ] &&
+    "${CROSS_OBJCOPY:-objcopy}" --add-section ".dep-v0=$WORK/$program" \
+      --set-section-flags .dep-v0=readonly "$exe" "$WORK/with-audit" &&
+    readelf -SW "$WORK/with-audit" | grep -F ' .dep-v0 ' >/dev/null; then
+    mv "$WORK/with-audit" "$exe"
+  else
+    warn "$program has no dependency audit metadata after stripping"
   fi
 }
 strip_binaries "$STAGE/usr/bin/solidcraft" "$STAGE/usr/bin/solidcraft-cli"
+add_audit_info "$STAGE/usr/bin/solidcraft" solidcraft
+add_audit_info "$STAGE/usr/bin/solidcraft-cli" solidcraft-cli-bundle
 install -Dm644 "$WORK/index/SolidCraft.sym.gz" "$STAGE/usr/lib/solidcraft/SolidCraft.sym.gz"
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 # solidcraft:// links: a hidden entry of their own, so the visible one opens files as it always has.
@@ -123,6 +133,7 @@ CLI_DIR="$WORK/cli/solidcraft-cli-$VERSION-linux-$ARCH"
 mkdir -p "$CLI_DIR"
 install -m 755 "$BIN/solidcraft-cli" "$CLI_DIR/solidcraft-cli"
 strip_binaries "$CLI_DIR/solidcraft-cli"
+add_audit_info "$CLI_DIR/solidcraft-cli" solidcraft-cli
 copy_docs "$CLI_DIR"
 tar -C "$WORK/cli" -czf "$DIST/solidcraft-cli-$VERSION-linux-$ARCH.tar.gz" "solidcraft-cli-$VERSION-linux-$ARCH"
 echo "wrote $DIST/solidcraft-cli-$VERSION-linux-$ARCH.tar.gz"

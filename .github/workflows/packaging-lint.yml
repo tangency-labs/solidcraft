@@ -43,6 +43,8 @@ jobs:
         run: python3 -I packaging/tests/release_notes_test.py
       - name: Windows executable icon validation regression
         run: python3 packaging/tests/windows_icon_test.py
+      - name: Linux dependency metadata
+        run: python3 -I packaging/tests/linux_audit_test.py
       - name: AppImage CLI wrapper regression
         run: python3 packaging/tests/apprun_test.py
       - name: Flatpak desktop smoke validation regression
