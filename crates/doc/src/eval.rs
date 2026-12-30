@@ -137,6 +137,8 @@ pub struct ModelBody {
     pub tangent_corners: usize,
     /// Sketch line that produced this frame member, independent of its current body name.
     pub(crate) frame_member_line: Option<Arc<str>>,
+    /// The input edge from which to walk a one-face sheet's boundary (#40131).
+    pub(crate) rim_anchor: Option<Arc<crate::naming::RimAnchor>>,
     // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
     // meshing any snapshot also warms every unchanged copy of this body.
     /// The box of the body's display mesh ([`ModelBody::mesh_bounds`]), worked out once: framing
@@ -645,6 +647,7 @@ impl ModelBody {
             feature,
             tangent_corners: 0,
             frame_member_line: None,
+            rim_anchor: None,
             mesh: Arc::new(MeshCell::default()),
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
@@ -5687,6 +5690,9 @@ pub struct Model {
     /// Only shows a state another build computed ([`Model::showing`]): never evaluated, never
     /// current, never saved.
     shown_only: bool,
+    /// Taken over from another build that kept no place around the rim for its sheets
+    /// ([`Model::lacks_rim_anchors`]).
+    pub(crate) rim_anchors_missing: bool,
     /// Imports whose SMLib check found a part to repair after they were shown, not yet taken by
     /// a window ([`Model::take_import_notices`]), in the order their checks were settled.
     import_notices: Vec<u64>,
@@ -14443,6 +14449,10 @@ impl Model {
         if self.shown_only {
             return;
         }
+        // Every sheet evaluated here gets its anchor: only with no result reused has each one its own.
+        if self.no_cache {
+            self.rim_anchors_missing = false;
+        }
         // Results are reused and cached as the imports were read, whatever was repaired after.
         self.repaired_imports.restore(&mut self.results);
         // A second try still running beside a window is of the design as it was: it is stopped, not
@@ -19837,6 +19847,10 @@ fn apply_traced_with(
                     // A tool that meets the body yet leaves nothing is a failed boolean, not an
                     // empty result, unless the two are proved to touch only: one side of a block
                     // parted along the tip of its notch lies against a tool over the other (#38620).
+                    let stop_when_cancelled = || {
+                        let stopped = kernel::watch::cancelled() || kernel::stop_token().is_some_and(|token| token.is_cancelled());
+                        if stopped { Err(DocError::Kernel(kernel::KernelError::Stopped("intersect: cancelled".into()))) } else { Ok(()) }
+                    };
                     let (mut met, mut touched) = (false, false);
                     if !named && !target.body.is_mesh() {
                         for t in local_tools {
@@ -19845,13 +19859,21 @@ fn apply_traced_with(
                             }
                             if kernel::interiors_disjoint(&target.body, &t.body) != Some(true) {
                                 // The proof gives no answer when it is cancelled.
-                                if kernel::watch::cancelled() || kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
-                                    return Err(DocError::Kernel(kernel::KernelError::Stopped("intersect: cancelled".into())));
-                                }
+                                stop_when_cancelled()?;
                                 met = true;
                                 break;
                             }
-                            touched = true;
+                            // The contact test reaches past a hair's clearance: say that they touch
+                            // only where they come within their tolerances of each other.
+                            let reach = target.body.tolerance() + t.body.tolerance();
+                            touched |= match target.body.touches_within(&t.body, reach) {
+                                Ok(near) => near != Some(false),
+                                Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                                Err(_) => {
+                                    stop_when_cancelled()?;
+                                    true
+                                }
+                            };
                         }
                     }
                     if named || met {
@@ -28538,7 +28560,8 @@ fn feature_tools_with_constructor(
                 let bodies = revolve(&ss.plane, regions, o, d, sweep)?;
                 let tools = regions.iter().zip(bodies).map(|(r, body)| tool(r, body, None)).collect();
                 let n = ss.plane.normal();
-                let tol_side = |q: Vec3| if flat(q).dot(u0) > 0.0 { ((q - ss.plane.origin).dot(n)).abs() } else { f64::MAX };
+                // (a point on the axis is on neither side, whatever its last digits say)
+                let tol_side = |q: Vec3| if flat(q).dot(u0) > 1e-6 * u0.len() { ((q - ss.plane.origin).dot(n)).abs() } else { f64::MAX };
                 trim_to_body(tools, tb, tol_side, trim_operand)
             };
             if *convention == crate::RevolveConvention::LegacyAxisStart
@@ -30005,7 +30028,7 @@ pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &Featur
         .iter()
         .map(|p| {
             let edge = kernel::chain(&b.body, &[p.0]).ok().and_then(|c| c.first().map(|(edge, _)| *edge));
-            edge.and_then(|edge| b.picked_edge_name(edge, p.0)).unwrap_or_default()
+            edge.and_then(|edge| b.edge_pick_name(edge, p.0)).unwrap_or_default()
         })
         .collect();
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
@@ -40954,6 +40977,41 @@ fn extrude_to_next(
     Ok(out)
 }
 
+/// Whether flat face `face` of `body` lies at a tool's start: a point inside it is within `tol` of it
+/// (`dist_to_start` 0 there). A tool's start cap, or what a cut left of it.
+fn flat_face_at_start(body: &Body, face: usize, dist_to_start: &impl Fn(Vec3) -> f64, tol: f64) -> kernel::Result<bool> {
+    Ok(matches!(kernel::face_surface(body, face), Some(kernel::FaceSurface::Plane { .. })) && dist_to_start(body.point_inside_face(face)?) < tol)
+}
+
+/// Whether `piece`, cut from `tool`, touches the tool's start (`dist_to_start` 0 there, within `tol`): it
+/// has some of the tool's start cap, or meets that cap along an edge, at a corner or inside a face,
+/// where the body it was cut with runs through the start. Contact where `dist_to_start` isn't 0, as
+/// on a revolve's axis, is none. A piece whose box is clear of the cap's isn't measured.
+fn touches_start(piece: &Body, tool: &Body, dist_to_start: &impl Fn(Vec3) -> f64, tol: f64) -> Result<bool> {
+    let at_start = |p: Option<Vec3>| p.is_some_and(|p| dist_to_start(p) < tol);
+    if (0..piece.face_count()).any(|face| flat_face_at_start(piece, face, dist_to_start, tol).unwrap_or(false))
+        || (0..piece.vertex_count()).any(|vertex| at_start(piece.vertex_point(vertex)))
+        || (0..piece.edge_count()).any(|edge| at_start(kernel::edge_middle(piece, edge).ok().flatten()))
+    {
+        return Ok(true);
+    }
+    let mut start = Vec::new();
+    for face in 0..tool.face_count() {
+        if flat_face_at_start(tool, face, dist_to_start, tol)? {
+            start.push(face);
+        }
+    }
+    let mut near: Vec<usize> = (0..piece.face_count()).collect();
+    if let (Some(caps), Some(boxes)) = (tool.face_boxes(), piece.face_boxes()) {
+        let caps: Vec<_> = start.iter().filter_map(|face| caps.get(*face)).collect();
+        near.retain(|face| boxes.get(*face).is_none_or(|own| caps.iter().any(|cap| cap.distance_to_box(own) <= tol)));
+    }
+    if start.is_empty() || near.is_empty() {
+        return Ok(false);
+    }
+    Ok(kernel::faces_closest(tool, &start, piece, &near)?.is_some_and(|c| c.distance < tol && dist_to_start(c.to) < tol))
+}
+
 /// Tools run through `target`, cut back to its surface: each tool less the body, keeping the
 /// piece(s) that touch the start (`dist_to_start` 0 there).
 fn trim_to_body(
@@ -40971,11 +41029,7 @@ fn trim_to_body(
         let lineages = crate::lineage::Lineage::lumps(&cut.body, cut.lineage.as_ref(), &lumps);
         for (lump, lineage) in lumps.into_iter().zip(lineages) {
             let tol = (lump.size() * 1e-4).max(1e-6);
-            let touches = lump
-                .mesh(&solidcraft_kernel::MeshTolerance::chord((lump.size() * 1e-2).max(1e-2)))
-                .map(|m| m.positions.iter().any(|q| dist_to_start(*q) < tol))
-                .unwrap_or(false);
-            if touches {
+            if touches_start(&lump, &t.body, &dist_to_start, tol)? {
                 out.push(Traced { body: lump, lineage, recipe: None });
             }
         }
@@ -46685,6 +46739,7 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     out.source_name = body.source_name.clone();
     out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
     out.repair_issue = body.repair_issue.clone();
+    out.rim_anchor = crate::naming::moved_rim_anchor(body, &out.body, motion);
     out
 }
 
@@ -48229,6 +48284,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
     moved.imported = b.imported.clone();
     moved.repair_issue = b.repair_issue.clone();
+    moved.rim_anchor = crate::naming::moved_rim_anchor(b, &placed.body, m);
     // Moving a body keeps its faces (and their order): it keeps their names, and each face's
     // sketch frame moves with it.
     moved.names = crate::naming::NameCell::same(b).moved_by(m);
@@ -49200,6 +49256,51 @@ mod world_placement_cache_tests {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
+
+    /// On a revolve's tool only the profile's side of the axis is the start (#42580). The tool turns the
+    /// rectangle x 0 to 10, z 0 to 5 about Z by 200°. A piece of its first 30° stands on the start. One of
+    /// its last 40° has the axis too, which the start cap ends on, and nothing else of it: that is no
+    /// contact. Nor is one from 60° to 100°.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_piece_that_has_only_the_axis_does_not_touch_the_start_of_a_revolve() {
+        let section =
+            Region2 { outer: Loop2::polygon(&[(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 5.0)].map(|(x, y)| Vec2::new(x, y))), holes: Vec::new() };
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let turned = |from: f64, to: f64| {
+            let made = kernel::revolve(&plane, std::slice::from_ref(&section), Vec2::ZERO, Vec2::new(0.0, 1.0), (to - from).to_radians()).unwrap();
+            kernel::transform_matrix(&made[0], crate::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, from.to_radians())).unwrap()
+        };
+        let start = |q: Vec3| if q.x > 1e-6 { q.y.abs() } else { f64::MAX };
+        let tool = turned(0.0, 200.0);
+        for (from, to, touches) in [(0.0, 30.0, true), (160.0, 200.0, false), (60.0, 100.0, false)] {
+            assert_eq!(touches_start(&turned(from, to), &tool, &start, 1e-3).unwrap(), touches, "{from} to {to}");
+        }
+    }
+
+    /// A tool cut back to a body keeps what touches its start (#42580). A cylinder of radius 10 lies along y
+    /// with its axis at the start, z = 0; the tool runs from there to z = 30 over y = 0 to 5. Over x = 0 to 10
+    /// what is left above the cylinder meets the start along the line x = 10 alone, and is kept:
+    /// 5 (10 · 30 - π 10² / 4) mm³. Over x = 0 to 9.9 it comes down to z = √(100 - 9.9²) = 1.41 and no
+    /// farther, and over x = 0 to 12 it stands on the start between 10 and 12.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_tool_cut_back_to_a_body_keeps_the_piece_that_meets_its_start_along_an_edge() {
+        let round = kernel::cylinder(Vec3::new(0.0, -20.0, 0.0), Vec3::Y, 10.0, 40.0).unwrap();
+        let target = ModelBody::new("Round".into(), round, 1);
+        let trimmed = |x: f64| {
+            let tool = Traced { body: kernel::box_solid(Vec3::ZERO, Vec3::new(x, 5.0, 30.0)).unwrap(), lineage: None, recipe: None };
+            trim_to_body(vec![tool], &target, |q| q.z.abs(), ModelBody::traced)
+        };
+        let quarter = std::f64::consts::PI * 100.0 / 4.0;
+        for (x, area) in [(10.0, 300.0 - quarter), (12.0, 360.0 - quarter)] {
+            let kept = trimmed(x).unwrap();
+            assert_eq!(kept.len(), 1, "x {x}");
+            let volume = kernel::measure(&kept[0].body).unwrap().volume;
+            assert!((volume - 5.0 * area).abs() < 1e-6 * volume, "x {x}: {volume}, by hand {}", 5.0 * area);
+        }
+        assert!(trimmed(9.9).is_err_and(|e| e.to_string().contains("nothing lies between the profile and the To object")));
+    }
 
     /// A pick at an end of an edge is taken to the middle of the edge's own curve (#42580). A box 40 by
     /// 30 by 20 with the edge along x at y = 30, z = 20 rounded by r: the arc on its x = 40 face runs
