@@ -1284,9 +1284,7 @@ fn a_tapered_cut_stands_out_along_its_slope() {
     run(&mut s, "solid.cone", json!({"base": [70, 10, 0], "radius": 5, "height": "thick", "operation": "cut"}));
     let (text, reply) = written(&mut s, "cones");
     assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
-    for height in ["thick + 0.02", "5 + 0.01", "thick + 0.01"] {
-        assert!(text.contains(&format!("cylinder(h = {height}, r1 = ")), "{height}\n{text}");
-    }
+    assert!(text.contains("cylinder(h = 5 + 0.01, r1 = ") && text.matches("cylinder(h = thick + ").count() == 3, "{text}");
     let (shapes, _) = Reader::read(&text);
     // The edge of each hole on the plate, a thousandth of a millimetre into it.
     for (x, z, radius) in [(10.0, 9.999, 4.0), (30.0, 9.999, 4.0), (50.0, 0.001, 6.0), (50.0, 9.999, 2.0), (70.0, 0.001, 5.0)] {
@@ -1339,6 +1337,43 @@ fn a_cone_that_cuts_may_come_to_a_tip() {
     for (x, z, radius) in [(15.0, 0.01, 6.993), (15.0, 5.0, 3.5), (15.0, 9.0, 0.7), (40.0, 1.0, 0.8), (40.0, 5.0, 4.0), (40.0, 9.99, 7.992)] {
         let sides = [-0.02, 0.02].map(|by| tips[0]([x + radius + by, 10.0, z]));
         assert_eq!(sides, [false, true], "the radius at x = {x}, z = {z}\n{text}");
+    }
+}
+
+/// A shallow cone keeps its slope when a parameter brings either radius to nought: the end goes on no
+/// farther than to the tip, or the cone would be 0.2 mm wider all the way (20 mm in 1 mm of height).
+#[test]
+fn a_shallow_cone_keeps_its_slope_down_to_a_tip() {
+    let mut s = crate::session();
+    for name in ["tip", "mouth"] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "2 mm"}));
+    }
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 1}));
+    run(&mut s, "solid.cone", json!({"base": [25, 25, 0], "radius": 20, "top_radius": "tip", "height": 1, "operation": "cut"}));
+    run(&mut s, "solid.cone", json!({"base": [75, 25, 0], "radius": "mouth", "top_radius": 20, "height": 1, "operation": "cut"}));
+    let (text, reply) = written(&mut s, "shallow");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    let (tips, _) = Reader::read(&text.replace("tip = 2;", "tip = 0;").replace("mouth = 2;", "mouth = 0;"));
+    for (x, z, radius) in [(25.0, 0.01, 19.8), (25.0, 0.5, 10.0), (25.0, 0.99, 0.2), (75.0, 0.01, 0.2), (75.0, 0.5, 10.0), (75.0, 0.99, 19.8)] {
+        let sides = [-0.02, 0.02].map(|by| tips[0]([x + radius + by, 25.0, z]));
+        assert_eq!(sides, [false, true], "the radius at x = {x}, z = {z}\n{text}");
+    }
+}
+
+/// A blind cut that leaves half a thousandth of a millimetre keeps it: the floor is nearer to the
+/// cut's end than the end would stand out. A cylinder and a box, from below.
+#[test]
+fn the_thinnest_floor_of_a_blind_cut_stays() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [15, 15, 0], "radius": 5, "height": 9.9995, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [35, 10, 0], "length": 10, "width": 10, "height": 9.9995, "operation": "cut"}));
+    let (text, reply) = written(&mut s, "thin floor");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    let (shapes, _) = Reader::read(&text);
+    for x in [15.0, 40.0] {
+        assert!(shapes[0]([x, 15.0, 9.99975]) && !shapes[0]([x, 15.0, 9.999]), "the floor at x = {x}\n{text}");
+        assert!(!shapes[0]([x, 15.0, 0.0]), "open below at x = {x}\n{text}");
     }
 }
 
@@ -1428,7 +1463,7 @@ fn centred_copies_keep_their_count() {
     );
     run(&mut s, "solid.hole", json!({"position": [20, 0, 5], "direction": [0, 0, -1], "diameter": 9, "name": "Round"}));
     run(&mut s, "solid.pattern.circular", json!({"features": ["Round"], "axis": "Z", "count": "n", "angle": "90 deg", "alignment": "center"}));
-    let (text, _) = written(&mut s, "centred");
+    let (text, _) = written(&mut s, "centred copies");
     let (more, _) = Reader::read(&text.replace("n = 2;", "n = 4;").replace("step = 14;", "step = 18;"));
     for (x, y, hole) in [(-10.0, -30.0, true), (8.0, -30.0, true), (26.0, -30.0, false), (20.0, 0.0, true), (0.0, 20.0, true), (-20.0, 0.0, false)] {
         assert_eq!(!more[0]([x, y, 2.0]), hole, "at {x}, {y}\n{text}");

@@ -44,10 +44,17 @@ const DEEPEST: usize = 64;
 /// How far a cutting tool stands out of the body, so that no skin is left over the cut and the
 /// preview does not flicker where the two faces lie in one plane.
 const PROUD: f64 = 0.01;
-/// Nearer the end of a tool than this, a face of the body lies in the end's own plane.
-const FLUSH: f64 = 0.001;
+/// Nearer the end of a tool than this, a face of the body lies in the end's own plane. Just past
+/// what the kernel grows a face's box by, so that a floor of half a thousandth of a millimetre
+/// under a blind cut is still seen and stays.
+const FLUSH: f64 = 0.000_05;
 /// Dimensions of a sketch tried, at most: each takes two solves of the sketch.
 const DIMENSIONS_TRIED: usize = 48;
+
+/// The ends that may stand out, by [`PROUD`].
+fn standing_out(ends: [bool; 2]) -> [Option<Scad>; 2] {
+    ends.map(|may| may.then(|| PROUD.into()))
+}
 
 /// A design in OpenSCAD's language.
 #[derive(Clone, Debug, Default)]
@@ -745,7 +752,7 @@ impl Writer<'_> {
                 let place = crate::mat_mul(&moved(values(&at)), &turn);
                 let across = [Vec2::new(-r.value(), -r.value()), Vec2::new(r.value(), r.value())];
                 let make = |from: Scad, height: Scad, _| Shape::round([r.clone(), r.clone()], from, height).and_then(|s| s.placed(&at, &turn));
-                self.standing([cuts; 2], (&0.0.into(), &self.length(vals, height)?), across, &place, &make)
+                self.standing(standing_out([cuts; 2]), (&0.0.into(), &self.length(vals, height)?), across, &place, &make)
             }
             FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
                 let (axis, turn) = upright(axis)?;
@@ -785,11 +792,11 @@ impl Writer<'_> {
     }
 
     /// A tool that stands on its sketch from `from`, `height` high, made by `make` and placed by
-    /// `place`, `across` being the box round it there. Each of its `ends` asked for stands out a
-    /// little where the cut comes out of the body: `make` is told by how much each does.
+    /// `place`, `across` being the box round it there. Each of its `ends` that may stand out by a
+    /// length does where the cut comes out of the body, `make` being told whether by [`PROUD`].
     fn standing(
         &self,
-        ends: [bool; 2],
+        ends: [Option<Scad>; 2],
         (from, height): (&Scad, &Scad),
         [low, high]: [Vec2; 2],
         place: &crate::Mat,
@@ -801,22 +808,28 @@ impl Writer<'_> {
         let [below, above] = [0, 1].map(|k: usize| {
             let (a, b) = beyond[k];
             let there = csg::box_at(place, [[low.x, low.y, a], [high.x, high.y, b]]);
-            (ends[k] && self.open(there)).then_some(there)
+            (ends[k].is_some() && self.open(there)).then_some(there)
         });
         let by = [below, above].map(|there| if there.is_some() { PROUD } else { 0.0 });
         let out: Vec<[Vec3; 2]> = below.into_iter().chain(above).collect();
         if out.is_empty() {
             return Some(flush);
         }
-        let from = if below.is_some() { from.clone().less(PROUD) } else { from.clone() };
-        let proud = make(from, height.clone().plus(PROUD * out.len() as f64), by)?;
+        let [low, high] = ends;
+        let (low, high) = (low.filter(|_| below.is_some()), high.filter(|_| above.is_some()));
+        let from = low.iter().fold(from.clone(), |from, by| from.less(by.clone()));
+        let longer = match (low, high) {
+            (Some(Scad::Number(a)), Some(Scad::Number(b))) => height.clone().plus(a + b),
+            (low, high) => low.into_iter().chain(high).fold(height.clone(), Scad::plus),
+        };
+        let proud = make(from, longer, by)?;
         Some(Shape { flush: Some(Arc::new((flush, out))), ..proud })
     }
 
     /// A cone about `middle` that cuts, with its radii at the lower and the upper end. For each
     /// millimetre up (or down, where the flag is false) it is wider by `steep`. An end that stands
-    /// out goes on along the slope, so that the cone leaves the body where it did; a tip has no
-    /// way on and stays.
+    /// out goes on along the slope, so that the cone leaves the body where it did, and no farther than
+    /// to the tip, which another value may bring nearer than [`PROUD`]. A tip has no way on and stays.
     fn cone(
         &self,
         ends: [bool; 2],
@@ -833,16 +846,25 @@ impl Writer<'_> {
             }
             let more = Scad::from(by).times(steep.clone());
             let r = if wider { r.clone().plus(more) } else { r.clone().less(more) };
-            // OpenSCAD draws nothing for a radius below nought, which another value may give. A tip
-            // there is one again, less than `PROUD` past its place.
+            // OpenSCAD draws nothing for a radius below nought, which another value may give.
             if r.follows() { Scad::call("max", vec![0.0.into(), r]) } else { r }
         };
         let reach = [on(bottom, PROUD, !up), on(top, PROUD, *up)].map(|r| r.value());
+        // Up to the tip where that is nearer: the slope stays the design's.
+        let by = |r: &Scad, wider: bool| -> Scad {
+            let narrows = if wider { steep.clone().negated() } else { steep.clone() };
+            if !on(r, PROUD, wider).follows() {
+                return PROUD.into();
+            }
+            Scad::call("min", vec![PROUD.into(), r.clone().over(Scad::call("max", vec![narrows, 1e-9.into()]))])
+        };
+        let may = [ends[0] && reach[0] > 0.0, ends[1] && reach[1] > 0.0];
+        let ends = [may[0].then(|| by(bottom, !up)), may[1].then(|| by(top, *up))];
         let widest = reach.into_iter().fold(bottom.value().max(top.value()), f64::max);
         let make = |from: Scad, height: Scad, [below, above]: [f64; 2]| {
             Shape::round([on(bottom, below, !up), on(top, above, *up)], 0.0.into(), height).and_then(|s| there(s, from))
         };
-        self.standing([ends[0] && reach[0] > 0.0, ends[1] && reach[1] > 0.0], (from, height), csg::circle_box(middle, widest), place, &make)
+        self.standing(ends, (from, height), csg::circle_box(middle, widest), place, &make)
     }
 
     /// A box that cuts, standing out a little on each side where the cut comes out of the body.
@@ -1194,7 +1216,7 @@ impl Writer<'_> {
                 let across = csg::circle_box(c.each_ref().map(Scad::value), r.value());
                 let make =
                     |from: Scad, height: Scad, _| Shape::round([r.clone(), r.clone()], 0.0.into(), height).and_then(|s| from_there(s, &c, from));
-                self.standing(ends, (from, height), across, base, &make).into_iter().collect()
+                self.standing(standing_out(ends), (from, height), across, base, &make).into_iter().collect()
             }
             (Some((c, r)), Some(t)) => {
                 let steep = Scad::call("tan", vec![t.clone()]);
@@ -1216,7 +1238,7 @@ impl Writer<'_> {
                     let solid = Solid::Prism(rings.clone(), height.value());
                     from_there(Shape::new(format!("linear_extrude(height = {height})\n{}", inner(&code)), solid), &[0.0.into(), 0.0.into()], from)
                 };
-                self.standing(ends, (from, height), across, base, &make).into_iter().collect()
+                self.standing(standing_out(ends), (from, height), across, base, &make).into_iter().collect()
             }
             (None, Some(_)) => Vec::new(),
         }
