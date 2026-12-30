@@ -9,6 +9,7 @@ use super::{MAX_LINES, grid, poles, size, uv};
 
 /// Most lines of one direction with which the grid is never thinned, however many the other has:
 /// a division has at most one line more than the [`MAX_LINES`] it is made to.
+#[cfg(test)]
 const NEVER_THINNED: usize = grid::MAX_FACE_GRID / (MAX_LINES + 1);
 
 /// The lines along u and v of one face's grid.
@@ -40,13 +41,20 @@ impl<'a> Division<'a> {
     /// more; that bound, where it does. `boundary`: the face's nodes, which say which direction
     /// to divide first: few enough lines there and the grid is within the bound, however the
     /// other divides.
+    #[cfg(test)]
     pub(crate) fn thin(&mut self, boundary: &[[f64; 2]]) -> Option<crate::Cap> {
-        if self.lines(self.coarser(boundary)).len() <= NEVER_THINNED {
+        self.thin_to(boundary, grid::MAX_FACE_GRID)
+    }
+
+    /// Thin the grid of the two directions' lines to `cap` points, where it has more.
+    pub(crate) fn thin_to(&mut self, boundary: &[[f64; 2]], cap: usize) -> Option<crate::Cap> {
+        let never_thinned = cap / (MAX_LINES + 1);
+        if self.lines(self.coarser(boundary)).len() <= never_thinned {
             return None;
         }
         let (mut us, mut vs) = (self.lines(0).to_vec(), self.lines(1).to_vec());
         let asked = [us.len(), vs.len()];
-        grid::thin(&mut us, &mut vs, grid::MAX_FACE_GRID);
+        grid::thin(&mut us, &mut vs, cap);
         let kept = [us.len(), vs.len()];
         if kept == asked {
             return None;
@@ -110,7 +118,7 @@ mod tests {
         // Boundaries with more nodes along u, and along v.
         let (by_u, by_v) = ([[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]], [[0.0, 0.0], [0.0, 3.0], [0.0, 6.0]]);
         for (tol, bound) in [(0.5, false), (1e-2, false), (2e-5, true)] {
-            let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None };
+            let rules = size::Rules { tol, max_len: f64::INFINITY, turn: None, focus: None };
             let s = torus();
             let mut us = uv::divide(&s, 0, BOX[0], BOX[1], &rules, f64::INFINITY, MAX_LINES);
             let mut vs = uv::divide(&s, 1, BOX[1], BOX[0], &rules, f64::INFINITY, MAX_LINES);
@@ -132,7 +140,7 @@ mod tests {
     /// grid is whole beside [`NEVER_THINNED`] of them.
     #[test]
     fn a_division_has_at_most_one_line_more_than_its_bound() {
-        let rules = size::Rules { tol: 1e-13, max_len: f64::INFINITY, turn: None };
+        let rules = size::Rules { tol: 1e-13, max_len: f64::INFINITY, turn: None, focus: None };
         let s = torus();
         let division = Division::new(&s, BOX, &rules, f64::INFINITY);
         for d in 0..2 {

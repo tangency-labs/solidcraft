@@ -1,7 +1,8 @@
 //! `assembly.drag_scope`: what a left drag on a part moves, in any workspace (the Navigation
 //! Bar's Drag menu): every joint on its chain, only those inside its subassembly, only its own
-//! joint, or nothing, so the drag selects. The window keeps the choice for the session and passes
-//! it to the drag's `joint.reach` as its `scope`; the design doesn't change.
+//! joint, only what sits directly in the active component, or nothing, so the drag selects. The
+//! window keeps the choice for the session and passes it to the drag's `joint.reach` as its
+//! `scope`; the design doesn't change.
 
 use serde_json::{Value, json};
 
@@ -17,7 +18,7 @@ const DRAG_SCOPE_CONTRACT: TypedContract<DragScopeParams> = TypedContract::new()
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(DRAG_SCOPE, "Drag Scope", crate::checked!("assembly.drag_scope", drag_scope))
         .icon("drag_scope_assembly").noundo().doc_only().contract(&DRAG_SCOPE_CONTRACT).output(output_schema_for::<DragScopeResult>)
-        .params("scope: assembly|subassembly|joint|none → scope. What a left drag on a part does, in any workspace: assembly moves every joint on its chain (the default); subassembly only the joints inside the subassembly it sits in, which stays put; joint only its own joint; none moves no part, and the drag selects with a rectangle. The Navigation Bar's Drag menu; kept by the window for the session; the design doesn't change."),
+        .params("scope: assembly|subassembly|joint|active|none → scope. What a left drag on a part does: assembly moves every joint on its chain (the default); subassembly only the joints inside the subassembly it sits in, which stays put; joint only its own joint; active, in Assemble mode, what sits directly in the active component, a subassembly there as one group, and nothing outside it; none moves no part, and the drag selects with a rectangle. The Navigation Bar's Drag menu; kept by the window for the session; the design doesn't change. A part that no joint, rigid group or ground holds is only dragged in Assemble mode."),
 ];
 
 fn drag_scope(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -37,7 +38,7 @@ mod tests {
     fn the_scope_comes_back_and_nothing_else_changes() {
         let mut s = Session::default();
         let (doc, steps) = (s.doc.clone(), s.undo.len());
-        for scope in ["assembly", "subassembly", "joint", "none"] {
+        for scope in ["assembly", "subassembly", "joint", "active", "none"] {
             assert_eq!(s.execute(super::DRAG_SCOPE, &json!({ "scope": scope })).ok(), Some(json!({ "scope": scope })));
         }
         for bad in [json!({}), json!({"scope": "everything"}), json!({"scope": "none", "also": 1})] {

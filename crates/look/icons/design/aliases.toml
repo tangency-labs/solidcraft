@@ -23,6 +23,8 @@ surface_ruled = { master = "ruled", accent = "surface" }
 surface_boundary = { master = "boundary", accent = "surface" }
 surface_tspline = { master = "tspline", accent = "surface" }
 surface_tspline_split = { master = "tspline_split", accent = "surface" }
+surface_tspline_split_crosswise = { master = "tspline_split_crosswise", accent = "surface" }
+surface_tspline_split_lengthwise = { master = "tspline_split_lengthwise", accent = "surface" }
 surface_tspline_merge = { master = "tspline_merge", accent = "surface" }
 surface_blend = { master = "blend_surface", accent = "surface" }
 surface_reverse_normal = { master = "reverse_normal", accent = "surface" }

@@ -7,9 +7,10 @@ use craft_plugin::{
     MAX_MEMORY_MIB, Manifest, PluginHost, Result,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::path::{Component as PathComponent, Path, PathBuf};
+use std::path::{Component as PathComponent, Path, PathBuf, Prefix};
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -279,6 +280,51 @@ struct Folder {
     read: bool,
     write: bool,
 }
+impl Folder {
+    /// The full path of `relative` when this folder is on a Windows network share, by its own name
+    /// or a drive letter; `None` for every other folder.
+    ///
+    /// cap-std renames, removes and makes entries by a full path it builds from the open folder,
+    /// without the leading `\\?\`. On a share that leaves `UNC\server\share\...`, a relative path that
+    /// is not there (#40445), so those steps take this path. Links are refused as for any access.
+    fn on_share(&self, relative: &Path) -> std::io::Result<Option<PathBuf>> {
+        if !cfg!(windows) {
+            return Ok(None);
+        }
+        let full = std::fs::canonicalize(&self.path)?;
+        let share =
+            matches!(full.components().next(), Some(PathComponent::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)));
+        if !share {
+            return Ok(None);
+        }
+        refuse_links(&self.dir, relative)?;
+        Ok(Some(full.join(relative)))
+    }
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        match self.on_share(path)? {
+            Some(full) => std::fs::create_dir(full),
+            None => self.dir.create_dir(path),
+        }
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        match self.on_share(path)? {
+            Some(full) => std::fs::remove_file(full),
+            None => self.dir.remove_file(path),
+        }
+    }
+    fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
+        match self.on_share(path)? {
+            Some(full) => std::fs::remove_dir(full),
+            None => self.dir.remove_dir(path),
+        }
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        match (self.on_share(from)?, self.on_share(to)?) {
+            (Some(from), Some(to)) => std::fs::rename(from, to),
+            _ => self.dir.rename(from, &self.dir, to),
+        }
+    }
+}
 struct PendingWrite {
     temporary: PathBuf,
     order: u64,
@@ -319,6 +365,8 @@ struct State<H> {
 struct ImportState {
     /// The folder of the file being imported, opened by the app's authority.
     dir: Dir,
+    /// Where `dir` is, for the host's check of hidden names.
+    folder: PathBuf,
     /// Prefix snapshot and full size during a read-only dialog hook.
     dialog: Option<(Vec<u8>, u64)>,
     name: String,
@@ -391,13 +439,13 @@ impl<H: PluginHost> State<H> {
     fn discard_writes(&mut self) {
         for ((grant, _), pending) in std::mem::take(&mut self.staged) {
             if let Some(folder) = self.folders.get(&grant) {
-                let _ = folder.dir.remove_file(pending.temporary);
+                let _ = folder.remove_file(&pending.temporary);
             }
         }
         // Newest first, so a folder's sub-folders go before it; a folder that now holds anything stays.
         for (grant, dir) in std::mem::take(&mut self.created_dirs).into_iter().rev() {
             if let Some(folder) = self.folders.get(&grant) {
-                let _ = folder.dir.remove_dir(dir);
+                let _ = folder.remove_dir(&dir);
             }
         }
     }
@@ -406,7 +454,7 @@ impl<H: PluginHost> State<H> {
         writes.sort_by_key(|(_, pending)| pending.order);
         for ((grant, path), pending) in writes {
             let folder = self.folders.get(grant).ok_or_else(|| trap("file grant disappeared before publication"))?;
-            folder.dir.rename(&pending.temporary, &folder.dir, path).map_err(|error| HostError::PermissionDenied {
+            folder.rename(&pending.temporary, path).map_err(|error| HostError::PermissionDenied {
                 permission: format!("files.write:{grant}: publication failed after app commit; files may have changed: {error}"),
             })?;
         }
@@ -713,7 +761,7 @@ impl<H: PluginHost> files::Host for State<H> {
                     Ok(metadata) if metadata.is_dir() => {}
                     Ok(_) => return Err(std::io::Error::other(format!("{} is a file, not a folder", prefix.display()))),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        folder.dir.create_dir(&prefix)?;
+                        folder.create_dir(&prefix)?;
                         created.push(prefix.clone());
                     }
                     Err(error) => return Err(error),
@@ -729,7 +777,7 @@ impl<H: PluginHost> files::Host for State<H> {
                 Ok(())
             })();
             if result.is_err() {
-                let _ = folder.dir.remove_file(&temp);
+                let _ = folder.remove_file(&temp);
             }
             result.map(|()| temp)
         })();
@@ -745,7 +793,7 @@ impl<H: PluginHost> files::Host for State<H> {
         if let Some(previous) = self.staged.insert((grant.clone(), path), PendingWrite { temporary, order: self.calls })
             && let Some(folder) = self.folders.get(&grant)
         {
-            let _ = folder.dir.remove_file(previous.temporary);
+            let _ = folder.remove_file(&previous.temporary);
         }
         Ok(())
     }
@@ -779,15 +827,21 @@ impl<H: PluginHost> State<H> {
         let plain = path.len() <= 4096
             && !relative.as_os_str().is_empty()
             && relative.components().count() <= MAX_PATH_COMPONENTS
-            && relative.components().all(|c| matches!(c, PathComponent::Normal(name) if !name.to_string_lossy().starts_with('.')));
+            && relative.components().all(|c| matches!(c, PathComponent::Normal(_)));
+        let not_plain = || HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") };
         if !plain {
-            return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") }));
+            return Err(self.fail(not_plain()));
         }
         let Some(import) = self.import.as_ref() else {
             return Err(self.fail(HostError::Cancelled));
         };
         if let Err(error) = refuse_links(&import.dir, &relative) {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {error}") }));
+        }
+        // Only now: the host may resolve the path, which follows links, and a link can lead to a
+        // network share.
+        if self.host.hidden_beside_import(&import.folder, &relative) {
+            return Err(self.fail(not_plain()));
         }
         Ok(relative)
     }
@@ -1157,7 +1211,11 @@ pub(super) fn dialog_fields<H: PluginHost + 'static>(
     if !runtime.entries.iter().any(|e| e.name == entry && e.dialog_hook) {
         return (host, Err(component_error("entry has no dialog hook")));
     }
-    runtime.limits.fuel = runtime.limits.fuel.min(ceilings.max_fuel).min(10_000_000);
+    // The hook's fuel is the entry's request within the ceiling, as #26024 says for every hook,
+    // so Max plugin fuel and an approved request both reach it; a fixed 10,000,000 cap here made
+    // the fuel-stop message's advice untrue for a dialog hook (#31381). What keeps a hook short
+    // is its 250 ms deadline below, and the host-call and memory ceilings still apply.
+    runtime.limits.fuel = runtime.limits.fuel.min(ceilings.max_fuel);
     runtime.limits.memory_mib = runtime.limits.memory_mib.min(ceilings.max_memory_mib).min(16);
     runtime.limits.deadline_ms = runtime.limits.deadline_ms.min(250);
     runtime.limits.stack_kib = runtime.limits.stack_kib.map(|kib| kib.min(512));
@@ -1249,6 +1307,7 @@ fn run_mode<H: PluginHost + 'static>(
         .iter()
         .any(|c| c.split_once('@').is_some_and(|(name, version)| name == "forms" && craft_plugin::capability_version(version) == Some((0, 1))));
     let user_storage = granted_capabilities.iter().any(|c| c.starts_with("user-storage@"));
+    let component_key = ui::enabled(runtime).then(|| (bytes.len(), component_digest(bytes)));
     let (mut state, outcome) = execute(
         host,
         runtime,
@@ -1256,6 +1315,7 @@ fn run_mode<H: PluginHost + 'static>(
         params,
         event,
         compiled,
+        component_key,
         commands,
         (folders, input_folders),
         options,
@@ -1299,6 +1359,7 @@ fn execute<H: PluginHost + 'static>(
     params: String,
     event: Option<&craft_plugin::ui::UiEvent>,
     (engine, component, stack): (Engine, Component, usize),
+    component_key: Option<(usize, [u8; 32])>,
     (commands, groups, design_tokens): (BTreeMap<String, CommandSchema>, BTreeSet<String>, bool),
     (folders, input_folders): (BTreeMap<String, Folder>, BTreeMap<String, Folder>),
     options: RuntimeOptions,
@@ -1312,8 +1373,12 @@ fn execute<H: PluginHost + 'static>(
     // deadline counts guest (Wasm) running time like every other entry's, so one mechanism covers
     // both. The manifest's host-call budget, already held under the user's ceiling, still applies
     // and a job never has fewer calls than its progress reports need.
-    let (deadline_ms, max_calls) =
-        if entry.job { (options.job_deadline_ms, limits.host_calls.max(MAX_JOB_CALLS as u64)) } else { (limits.deadline_ms, limits.host_calls) };
+    // A dialog hook keeps the dialog deadline and call budget even when its entry is also a job.
+    let (deadline_ms, max_calls) = if entry.job && !dialog {
+        (options.job_deadline_ms, limits.host_calls.max(MAX_JOB_CALLS as u64))
+    } else {
+        (limits.deadline_ms, limits.host_calls)
+    };
     let stopped_at = stopped_clock(&host);
     let state = State {
         host,
@@ -1376,9 +1441,9 @@ fn execute<H: PluginHost + 'static>(
             }
             Wit::Current if ui::enabled(runtime) => {
                 if panel_v2(&engine, &component) {
-                    ui_v2::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                    ui_v2::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event)
                 } else {
-                    ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                    ui::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event)
                 }
             }
             Wit::Current => {
@@ -1731,12 +1796,27 @@ struct Compiled {
     tier: Tier,
 }
 
-/// The most recently compiled component, whether a background thread is compiling it with
-/// Cranelift, and Wasmtime's disk cache. Keeping the compiled code in memory lets the next call
-/// start at once, and the disk cache lets the next session skip the compile. Every call still gets
-/// a fresh instance and store.
+const MAX_DESCRIBED_CACHE: usize = 32;
+
+struct Described {
+    v2: bool,
+    len: usize,
+    digest: [u8; 32],
+    declarations: craft_plugin::ui::Declarations,
+}
+
+fn component_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// The most recently compiled component, cached static `ui-provider.describe` declarations keyed
+/// by component binary, whether a background thread is compiling it with Cranelift, and
+/// Wasmtime's disk cache. Keeping the compiled code in memory lets the next call start at once,
+/// and the disk cache lets the next session skip the compile. Every call still gets a fresh
+/// instance and store.
 struct Cache {
     compiled: Mutex<Option<Compiled>>,
+    described: Mutex<Vec<Described>>,
     optimizing: AtomicBool,
     /// Wasmtime's compilation cache in the folder the app set ([`crate::set_compile_cache_dir`]),
     /// opened on first use, or none.
@@ -1744,16 +1824,43 @@ struct Cache {
     /// Tests hold this to keep the background compile from starting until they let it.
     #[cfg(test)]
     gate: Mutex<()>,
+    /// Counts guest `ui-provider.describe` invocations on this test thread.
+    #[cfg(test)]
+    describe_calls: AtomicUsize,
 }
 impl Cache {
     const fn new() -> Self {
         Self {
             compiled: Mutex::new(None),
+            described: Mutex::new(Vec::new()),
             optimizing: AtomicBool::new(false),
             disk: OnceLock::new(),
             #[cfg(test)]
             gate: Mutex::new(()),
+            #[cfg(test)]
+            describe_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn cached_declarations(&self, v2: bool, len: usize, digest: [u8; 32]) -> Option<craft_plugin::ui::Declarations> {
+        let mut entries = self.described.lock().ok()?;
+        let pos = entries.iter().position(|entry| entry.v2 == v2 && entry.len == len && entry.digest == digest)?;
+        let entry = entries.remove(pos);
+        let declarations = entry.declarations.clone();
+        entries.push(entry);
+        Some(declarations)
+    }
+
+    fn store_declarations(&self, v2: bool, len: usize, digest: [u8; 32], declarations: craft_plugin::ui::Declarations) {
+        let Ok(mut entries) = self.described.lock() else {
+            return;
+        };
+        if let Some(pos) = entries.iter().position(|entry| entry.v2 == v2 && entry.len == len && entry.digest == digest) {
+            entries.remove(pos);
+        } else if entries.len() >= MAX_DESCRIBED_CACHE {
+            entries.remove(0);
+        }
+        entries.push(Described { v2, len, digest, declarations });
     }
     /// Wasmtime's own compilation cache, or none. Its key covers the component's bytes, Wasmtime's
     /// version and every compile setting (fuel, epoch interruption, the processor's features), so a
@@ -2226,6 +2333,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         // operation and guest execution share one deadline, including open/stat on a slow mount.
         let dialog_deadline = dialog.then(|| Instant::now() + Duration::from_millis(runtime.limits.deadline_ms));
         let filename = name.clone();
+        let source_folder = folder.clone();
         let open = move || {
             let dir = Dir::open_ambient_dir(&folder, cap_std::ambient_authority())
                 .map_err(|e| HostError::PermissionDenied { permission: format!("source: {}: {e}", folder.display()) })?;
@@ -2260,6 +2368,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         let import = ImportState {
             dialog: prefix,
             dir,
+            folder: source_folder,
             name: name.clone(),
             input_folder: !dialog && request.input_folder && runtime.permissions.input_folder,
             read_bytes: 0,

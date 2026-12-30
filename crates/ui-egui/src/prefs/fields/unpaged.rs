@@ -31,6 +31,11 @@ macro_rules! unpaged_preferences {
             /// Agents the user added (the installed ones are found by themselves). API keys are never
             /// here: they live in the system keychain.
             agents: Vec<crate::agent_chat::agents::AgentConfig> = Vec::new();
+            /// Read with ambient occlusion on by default. Missing (false) only in preferences saved
+            /// before that, which all carry `ambient_occlusion: false` unless it was turned on:
+            /// [`migrate`] turns it on once and sets this, so turning it off again stays.
+            #[serde(default)]
+            ambient_occlusion_migrated: bool = true;
             /// The programs the user added to Send to App (RFC 0018): a name, a program, an argument
             /// template and the formats it takes. Added and removed in the Send to App window; no
             /// command adds one, so a script can start only what the user chose.
@@ -55,6 +60,11 @@ macro_rules! unpaged_preferences {
             /// back on in Preferences stays.
             #[serde(default)]
             escape_twice_migrated: bool = true;
+            /// File › Export › Visible bodies only (#26619): ticked, an export from the File menu writes only
+            /// the bodies the view shows, and Export STL and Export 3MF start with them in Bodies. Kept as
+            /// last ticked, across restarts too. Set by the menu's own tick; no Preferences page shows or
+            /// resets it. Off until the person first ticks it: every body, as before.
+            export_visible_only: bool = false;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
@@ -71,6 +81,13 @@ macro_rules! unpaged_preferences {
             /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
             /// references, for the next new Hole. Set by the app; no page reset discards it.
             hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();
+            /// A Single hole's pick near a sketch point that lies off the picked face (a sketch on
+            /// another plane, a projected circle centre) takes the point, where it lands on the face
+            /// along the face's normal, and the hole follows it (#34771). A mode of the Hole tool, set
+            /// in the Options of its dialog and kept for the next time, across restarts too; no
+            /// Preferences page shows or resets it. Off by default: such a pick stays where it was
+            /// clicked.
+            hole_off_face_points: bool = false;
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
@@ -95,6 +112,12 @@ macro_rules! unpaged_preferences {
             /// with `entry`), newest first, by qualified id. No page reset discards them.
             #[serde(deserialize_with = "strings_that_read")]
             library_recent: std::collections::VecDeque<String> = Default::default();
+            /// In the Line tool, the way the pointer leaves the chain's last point says how an arc
+            /// starts there: tangent to the last line, or square to it (#41399). It also offers a
+            /// switch between lines and arcs. A mode of the Line tool, set in the Sketch Palette
+            /// while it runs and kept for the next time; no Preferences page shows or resets it. Off
+            /// (the default): every arc of the chain is tangent, as before.
+            line_arc_by_direction: bool = false;
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
@@ -103,6 +126,10 @@ macro_rules! unpaged_preferences {
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
             #[serde(default)]
             navigator_texture_migrated: bool = true;
+            /// The user's own finishes, in their order: the Finish list of every design offers them first
+            /// (#36066, [`crate::finish_field`]). Edited in that list; no page reset discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            own_finishes: Vec<String> = Vec::new();
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.
@@ -143,6 +170,9 @@ macro_rules! unpaged_preferences {
             /// in any design and across restarts, so a name is typed once. Set by the window; no
             /// Preferences page shows or resets it. Empty until a row is added with one.
             revision_drawn_last: String = String::new();
+            /// Save as mesh: how flat faces were last meshed (`shaped`, the default, or `compact`: each
+            /// flat face from its boundary alone, so a solid converted from a mesh keeps its triangle count).
+            save_mesh_flat_faces: String = "shaped".into();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
@@ -173,6 +203,9 @@ macro_rules! unpaged_preferences {
             /// that is already there keeps it; no Preferences page shows or resets this. Off (the default): a
             /// new sketch shows its grid.
             sketch_grid_hidden: bool = false;
+            /// Line's Infer constraints option in the Sketch Palette. Point snaps still connect
+            /// the endpoints when it is off.
+            sketch_infer_constraints: bool = true;
             /// While a sketch is edited, clicks, tool picks, snaps and Select Other in the view find only
             /// that sketch's own curves, points and profiles, and an origin axis that is its own x or y
             /// axis (#29459). Project, Intersect, Include 3D Geometry, Project To Surface, Intersection
@@ -197,6 +230,9 @@ macro_rules! unpaged_preferences {
             slicer_copy_overwrite: bool = false;
             /// The line about sending again replacing the slicer's file has been shown.
             slicer_resend_hint_seen: bool = false;
+            /// Send to Slicer: each body of a 3MF sent as an object of its own, not a placed component's
+            /// bodies as one (#35939); the Send window's choice, kept for the next send.
+            slicer_separate_objects: bool = false;
             /// The 3D mice read through smed (`smed V:P`) that are done taking over what was saved for them
             /// read directly (`space_mouse::adopt_direct_settings`): they have a calibration or button jobs of
             /// their own, carried over or set before, so a later reset of those stays a reset. Kept when settings

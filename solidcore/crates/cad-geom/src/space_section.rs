@@ -66,17 +66,37 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
     }
     // A rational span of degree three or more: refused as such, before its area (which has no
     // rounding bound) is asked.
-    let rational = |s: &PathSpan| {
+    if has_rational(spans) {
+        return Err(FrameRefusal::Rational);
+    }
+    let frame = section_frame(spans).ok_or(FrameRefusal::NoArea)?;
+    section_in_frame(spans, &frame)
+}
+
+/// Whether any of `spans` is a rational span of degree three or more, which no frame takes
+/// ([`FrameRefusal::Rational`]) and whose area [`section_frame`] has no rounding bound for (it
+/// says no area): ask this first to refuse such a section by its kind.
+#[must_use]
+pub fn has_rational(spans: &[PathSpan]) -> bool {
+    spans.iter().any(|s| {
         in_space(s).is_some_and(|pieces| {
             pieces
                 .iter()
                 .any(|p| matches!(p, PathSpan::Bezier(b) if standard(b).is_none()))
         })
-    };
-    if spans.iter().any(rational) {
-        return Err(FrameRefusal::Rational);
+    })
+}
+
+/// The closed section `spans` in the given `frame` (a flat loop's own plane, say, for a loop
+/// inside another): as [`frame_section`] has it in the section's own frame.
+///
+/// # Errors
+/// The [`FrameRefusal`] that says why there is none.
+pub fn section_in_frame(spans: &[PathSpan], frame: &Plane) -> Result<FramedSection, FrameRefusal> {
+    if !spans.iter().all(evaluates) {
+        return Err(FrameRefusal::NotFinite);
     }
-    let frame = section_frame(spans).ok_or(FrameRefusal::NoArea)?;
+    let frame = *frame;
     let mut out = FramedSection {
         frame,
         spans: Vec::new(),
@@ -338,6 +358,341 @@ fn conic_share(w: f64) -> Option<f64> {
 /// span that is not finite.
 #[must_use]
 pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
+    let ring = control_ring(spans)?;
+    if ring.is_empty() {
+        return None;
+    }
+    let n = ring.len() as f64;
+    let origin = ring.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n);
+    let (area, rounding) = vector_area_and_rounding(spans, origin)?;
+    let size = ring.iter().map(|p| (*p - origin).len()).fold(0.0, f64::max);
+    let len = area.len();
+    // Not over the least area, or not past what rounding can make of none (a NaN is not
+    // either).
+    if len.is_nan() || len <= AREA * (1.0 + size * size) || len <= rounding {
+        return None;
+    }
+    let normal = area * (1.0 / len);
+    let start = spans.first()?.start();
+    let toward = start - origin;
+    let x = toward - normal * toward.dot(normal);
+    let x = if x.len() > 1e-9 * (1.0 + toward.len()) {
+        x
+    } else {
+        normal.any_perp()
+    };
+    plane_new(origin, x, normal.cross(x))
+}
+
+/// Moves the control points `ctrl` of a rational curve (each x, y and z times the weight, and the
+/// weight) square onto `plane`. Projecting is affine, so the curve they now make is the given one's
+/// own projection, on its own parameter; one that lies in the plane stays as it is.
+pub fn onto_plane(ctrl: &mut [[f64; 4]], plane: &Plane) {
+    let normal = plane_normal(plane);
+    for c in ctrl {
+        let [x, y, z, w] = *c;
+        let p = Vec3::new(x, y, z);
+        let q = p - normal * (p - plane.origin * w).dot(normal);
+        *c = [q.x, q.y, q.z, w];
+    }
+}
+
+/// How far `spans` lie from `plane`, decided against `within`: each span as rational Bézier
+/// pieces (an arc's as its conics), each in the hull of its control points. A piece whose hull
+/// is within `within` is within it; one whose end lies past it is not; one between (its hull
+/// past `within`, its ends not) is halved until it is one or the other, at most
+/// [`DECIDE_HALVINGS`] times (the hull then within rounding of the curve: still past, it counts
+/// as past). A decided piece whose hull reaches further than its ends is also halved until the
+/// two agree to a thousandth, at most [`OFF_HALVINGS`] times. Each piece's rounding
+/// ([`off_rounding`], a proved bound) is counted: decisions are taken only where it can't change
+/// them, and it is added to the answer. So the answer is never less than the spans' farthest
+/// point, at most `within` when they are within it by more than their rounding, and never more
+/// than their control points' farthest plus that rounding: a curve flat in the plane, its
+/// control points in it, is its rounding at once (about 1e-14 of its size). `None` for a span
+/// that is not finite.
+#[must_use]
+pub fn farthest_off(spans: &[PathSpan], plane: &Plane, within: f64) -> Option<f64> {
+    let normal = plane_normal(plane);
+    let mut most: f64 = 0.0;
+    for span in spans {
+        for piece in span_beziers(span)? {
+            // A rational quadratic in standard form (end weights one, the same curve): its
+            // halves' hulls close on the curve whatever its weights were (with weights 1,
+            // 1e-30, 1e-60 the parameter crowds to one end, and halving never reached the
+            // rest).
+            let piece = match standard(&piece) {
+                Some(PathSpan::Bezier(even)) => even,
+                _ => piece,
+            };
+            let rounding = off_rounding(&piece, plane.origin)?;
+            most = most.max(hull_off(
+                piece.ctrl(),
+                plane.origin,
+                normal,
+                within,
+                rounding,
+                0,
+            )?);
+        }
+    }
+    Some(most)
+}
+
+/// How many times [`farthest_off`] halves a decided piece at most, to bring its hull to its ends.
+const OFF_HALVINGS: u32 = 8;
+
+/// How many times [`farthest_off`] halves a piece at most to decide it against its limit: the
+/// hull of a piece halved this often is within 4^-40 of its curve, relative to its size.
+const DECIDE_HALVINGS: u32 = 40;
+
+/// The most rounding can move a distance [`hull_off`] computes for `piece` (in standard form, its
+/// weights positive) from the true distance of the control point it stands for: γ(2 n d + 12)
+/// (|p|max + |origin|), n its degree and d = [`DECIDE_HALVINGS`] the deepest halving. De
+/// Casteljau with positive weights adds at most γ(2n) per halving relative to Σ |bᵢ| Bᵢ(t),
+/// which for both the weight and the weighted point is the exact value's own size (w(t), and
+/// w(t) |p|max at most); projecting divides by w (γ(2) more with the weight's error), the
+/// standard form's weight is within 3 u (γ(3) on points no farther than |p|max), and the
+/// distance (p − o)·n adds γ(5) on |p| + |o|: 2 n d + 12 in all. `None` for a control point
+/// that is not finite.
+fn off_rounding(piece: &SpaceBezier, origin: Vec3) -> Option<f64> {
+    let far = piece
+        .ctrl()
+        .iter()
+        .map(|q| q.project().map(crate::vec_geom::Vec3Geom::len))
+        .collect::<Option<Vec<f64>>>()?
+        .into_iter()
+        .fold(0.0, f64::max);
+    let n = piece.ctrl().len().saturating_sub(1) as f64;
+    Some(gamma(2.0 * n * f64::from(DECIDE_HALVINGS) + 12.0) * (far + origin.len()))
+}
+
+/// The farthest the hull of `ctrl` reaches from the plane through `origin` square to `normal`,
+/// with `rounding` ([`off_rounding`]) added, so never less than the curve's: halved
+/// ([`farthest_off`]) where it may reach past `within` and its ends may not, or further than its
+/// ends do; `depth` halvings so far.
+fn hull_off(
+    ctrl: &[HPoint],
+    origin: Vec3,
+    normal: Vec3,
+    within: f64,
+    rounding: f64,
+    depth: u32,
+) -> Option<f64> {
+    let off = ctrl
+        .iter()
+        .map(|q| q.project().map(|p| (p - origin).dot(normal).abs()))
+        .collect::<Option<Vec<f64>>>()?;
+    let hull = off.iter().copied().fold(0.0, f64::max);
+    let ends = off
+        .first()
+        .copied()
+        .unwrap_or(0.0)
+        .max(off.last().copied().unwrap_or(0.0));
+    // Decided where rounding can't change the answer: within with the rounding added, or an
+    // end past with it taken off.
+    let decided = hull + rounding <= within || ends - rounding > within;
+    let agreed = hull - ends <= 1e-3 * hull;
+    // A hull within rounding of its ends can't be brought closer by halving: undecided, it
+    // counts as past (a curve within the limit by less than its rounding can't be told from
+    // one past it), and halving it would only split it 2^40 ways.
+    let settled = hull - ends <= rounding;
+    if depth >= DECIDE_HALVINGS || settled || (decided && (agreed || depth >= OFF_HALVINGS)) {
+        return Some(hull + rounding);
+    }
+    let (left, right) = split(ctrl, 0.5);
+    let half = |c: &[HPoint]| hull_off(c, origin, normal, within, rounding, depth + 1);
+    Some(half(&left)?.max(half(&right)?))
+}
+
+/// How far `spans` reach from `origin` along the unit `toward`: the most `(p - origin) . toward`
+/// over their points, never less, and more by no more than the rounding of their pieces. Each
+/// span as rational Bézier pieces (an arc's as its conics, a rational quadratic in standard form
+/// as in [`farthest_off`]), each in the hull of its control points, which its points reach no
+/// further than. A piece whose hull reaches further than the farthest end of a piece found so far
+/// (a point on the curves) by more than its rounding ([`off_rounding`]) is halved, until that
+/// holds or [`DECIDE_HALVINGS`] halvings down, where its hull is within 4^-40 of its curve
+/// relative to its size: what is left of it is its hull with the rounding added. Exact for any
+/// curve the halvings settle, so a decision taken on the answer holds for the curves whatever
+/// lies between samples of them. A piece is halved no more than [`DECIDE_HALVINGS`] times its
+/// number of control points in all (it reaches farthest at no more places than that); past that
+/// the rest of it is its hull. `None` for a span that is not finite.
+#[must_use]
+pub fn farthest_along(spans: &[PathSpan], origin: Vec3, toward: Vec3) -> Option<f64> {
+    let mut pieces = Vec::new();
+    let mut found = f64::NEG_INFINITY;
+    for span in spans {
+        for piece in span_beziers(span)? {
+            let piece = match standard(&piece) {
+                Some(PathSpan::Bezier(even)) => even,
+                _ => piece,
+            };
+            let rounding = off_rounding(&piece, origin)?;
+            let along = reach_along(piece.ctrl(), origin, toward)?;
+            found = found.max(along.ends);
+            pieces.push((piece, rounding));
+        }
+    }
+    let mut most = f64::NEG_INFINITY;
+    for (piece, rounding) in &pieces {
+        let mut left = DECIDE_HALVINGS.saturating_mul(u32::try_from(piece.ctrl().len()).ok()?);
+        let hull = hull_along(
+            piece.ctrl(),
+            origin,
+            toward,
+            *rounding,
+            0,
+            (&mut found, &mut left),
+        )?;
+        most = most.max(hull);
+    }
+    most.is_finite().then_some(most)
+}
+
+/// What control points reach along a direction ([`reach_along`]).
+struct Along {
+    /// The most of them.
+    hull: f64,
+    /// The more of the two ends, points on the curve.
+    ends: f64,
+}
+
+/// What the control points `ctrl` reach along `toward` from `origin`; `None` where one is not
+/// finite.
+fn reach_along(ctrl: &[HPoint], origin: Vec3, toward: Vec3) -> Option<Along> {
+    let along = ctrl
+        .iter()
+        .map(|q| q.project().map(|p| (p - origin).dot(toward)))
+        .collect::<Option<Vec<f64>>>()?;
+    let hull = along.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let ends = along.first().copied()?.max(along.last().copied()?);
+    (hull.is_finite() && ends.is_finite()).then_some(Along { hull, ends })
+}
+
+/// The farthest the piece `ctrl` reaches along `toward` from `origin`, never less, for
+/// [`farthest_along`]: its hull with `rounding` added once nothing of it can reach further than
+/// `found` (the farthest point found on the curves, raised by its ends) by more than the
+/// rounding, else the farther of its halves', `depth` halvings so far and `left` more allowed.
+fn hull_along(
+    ctrl: &[HPoint],
+    origin: Vec3,
+    toward: Vec3,
+    rounding: f64,
+    depth: u32,
+    (found, left): (&mut f64, &mut u32),
+) -> Option<f64> {
+    let Along { hull, ends } = reach_along(ctrl, origin, toward)?;
+    *found = found.max(ends);
+    if hull - *found <= rounding || depth >= DECIDE_HALVINGS || *left == 0 {
+        return Some(hull + rounding);
+    }
+    *left = left.saturating_sub(1);
+    let (first, second) = split(ctrl, 0.5);
+    let a = hull_along(
+        &first,
+        origin,
+        toward,
+        rounding,
+        depth + 1,
+        (&mut *found, &mut *left),
+    )?;
+    let b = hull_along(&second, origin, toward, rounding, depth + 1, (found, left))?;
+    Some(a.max(b))
+}
+
+/// Whether `points` (a curve known only as its points) lie on the line through the first and
+/// the last of them, each within 1e-9 of their span: then the chords between them are the
+/// curve. Two points always do; points all in one place, or not finite, do not.
+#[must_use]
+pub fn points_on_one_line(points: &[Vec3]) -> bool {
+    let (Some(&a), Some(&b)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let len = a.dist(b);
+    if !(len > 0.0 && len.is_finite()) {
+        return false;
+    }
+    let along = (b - a) * (1.0 / len);
+    points
+        .iter()
+        .all(|p| p.dist(a + along * (*p - a).dot(along)) <= 1e-9 * len)
+}
+
+/// Closes each joint of the closed loop `segs` (the last segment's end to the first's start
+/// too) where the two ends are apart by no more than `within`: the segment after it moved to
+/// start where the one before ends, by its first control point (an arc, which has none, the one
+/// before moved to end there instead; between two arcs, which have none, a gap of rounding, no
+/// wider than [`ARC_JOINT`], is left as it is). `false` when a joint is left open: wider than
+/// `within`, wider than [`ARC_JOINT`] between two arcs, or not finite.
+#[must_use]
+pub fn close_joints(segs: &mut [Seg2], within: f64) -> bool {
+    let n = segs.len();
+    for i in 0..n {
+        let before = (i + n - 1) % n;
+        let (Some(end), Some(start)) = (
+            segs.get(before).map(Seg2::end),
+            segs.get(i).map(Seg2::start),
+        ) else {
+            return false;
+        };
+        let gap = end.dist(start);
+        if gap == 0.0 {
+            continue;
+        }
+        if gap.is_nan() || gap > within {
+            return false;
+        }
+        let moved = if let Some(moved) = segs.get(i).and_then(|s| with_end(s, end, true)) {
+            Some((i, moved))
+        } else {
+            segs.get(before)
+                .and_then(|s| with_end(s, start, false))
+                .map(|m| (before, m))
+        };
+        match moved {
+            Some((k, m)) => match segs.get_mut(k) {
+                Some(slot) => *slot = m,
+                None => return false,
+            },
+            // Two arcs (or a full circle's own seam), neither of which can move an end: a gap
+            // of rounding stays, as the joints of a planar section's arcs do.
+            None if gap <= ARC_JOINT => {}
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The first of `segs` no longer than a joint (1e-6 mm), or of a length that is not finite: one
+/// [`close_joints`] drew together to nothing, say (a short line after a gap as long as itself).
+/// Decided as a framed span's collapse is ([`collapses`]). `None` when each has a length.
+#[must_use]
+pub fn short_segment(segs: &[Seg2]) -> Option<usize> {
+    segs.iter().position(collapses)
+}
+
+/// The widest gap left open between two arcs by [`close_joints`]: the gap a section's curves
+/// may have between them (the kernel's chain check).
+const ARC_JOINT: f64 = 1e-6;
+
+/// `seg` with its start (`first`) or its end moved to `p`, by the control point there; `None`
+/// for an arc.
+fn with_end(seg: &Seg2, p: Vec2, first: bool) -> Option<Seg2> {
+    let mut s = *seg;
+    match &mut s {
+        Seg2::Line { a, b } | Seg2::Conic { a, b, .. } => *(if first { a } else { b }) = p,
+        Seg2::Cubic { p0, p3, .. } => *(if first { p0 } else { p3 }) = p,
+        Seg2::Bezier { n, p: pts } => {
+            let k = if first { 0 } else { usize::from(*n) };
+            *pts.get_mut(k)? = p;
+        }
+        Seg2::Arc { .. } => return None,
+    }
+    Some(s)
+}
+
+/// The control points of a closed section's spans, each span's last left out (the next one's
+/// first): an arc's as its conics' ([`arc_conics`]).
+fn control_ring(spans: &[PathSpan]) -> Option<Vec<Vec3>> {
     let mut ring: Vec<Vec3> = Vec::new();
     for s in spans {
         for piece in in_space(s)? {
@@ -365,29 +720,7 @@ pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
             }
         }
     }
-    if ring.is_empty() {
-        return None;
-    }
-    let n = ring.len() as f64;
-    let origin = ring.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n);
-    let (area, rounding) = vector_area_and_rounding(spans, origin)?;
-    let size = ring.iter().map(|p| (*p - origin).len()).fold(0.0, f64::max);
-    let len = area.len();
-    // Not over the least area, or not past what rounding can make of none (a NaN is not
-    // either).
-    if len.is_nan() || len <= AREA * (1.0 + size * size) || len <= rounding {
-        return None;
-    }
-    let normal = area * (1.0 / len);
-    let start = spans.first()?.start();
-    let toward = start - origin;
-    let x = toward - normal * toward.dot(normal);
-    let x = if x.len() > 1e-9 * (1.0 + toward.len()) {
-        x
-    } else {
-        normal.any_perp()
-    };
-    plane_new(origin, x, normal.cross(x))
+    Some(ring)
 }
 
 /// `spans` as spans whose projections into `frame` are plane segments of the same parameter
@@ -766,6 +1099,17 @@ pub fn span_beziers(span: &PathSpan) -> Option<Vec<SpaceBezier>> {
         }
     }
     Some(out)
+}
+
+/// Control points whose hull holds the span: those of its Bézier pieces ([`span_beziers`]).
+/// `None` for a span that has none, or whose weights are not all positive (it may leave the hull).
+#[must_use]
+pub fn span_hull(span: &PathSpan) -> Option<Vec<[f64; 3]>> {
+    let pieces = span_beziers(span)?;
+    let points = pieces.iter().flat_map(SpaceBezier::ctrl);
+    points
+        .map(|h| (h.w > 0.0).then(|| h.project().map(<[f64; 3]>::from))?)
+        .collect()
 }
 
 /// The parameters on the open segment `given` of the ends of `part`, a part of it. A segment that

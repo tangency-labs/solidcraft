@@ -33,11 +33,17 @@ A two-leaf hinge: each leaf is a plate with a barrel along one edge, modelled as
 Components from Bodies**. Each body becomes a component of its own. The first is grounded (the pin
 beside it): it stays where it is while the others move.
 
+Only the bodies move this way: the sketches and features that built them stay where they were. To
+take them along, start **Create Components from Bodies** from the **ASSEMBLE** tab and tick **Move
+history along** (`history`). A sketch or a feature that something else still uses stays, and a
+message says why.
+
 <video src="../media/assemblies/components.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Right-clicking the Bodies folder and choosing Create Components from Bodies: Leaf A and Leaf B become components, Leaf A grounded"></video>
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then
 the same end of Leaf A's: Leaf B moves so the two circles meet. Choose **Revolute** for a hinge. If
-the part lands the wrong way round, tick **Flip**. Click **OK**.
+the part lands the wrong way round, tick **Flip**. Click **Done**. To join several pairs in a row,
+click **Apply** instead: the joint is made, and the window stays open for the next pair.
 
 <video src="../media/assemblies/joint.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Creating a revolute joint between the barrel ends of Leaf B and Leaf A, flipping Leaf B so it lies beside Leaf A, then OK"></video>
 
@@ -63,12 +69,17 @@ next command if a move wasn't captured. **Ground** fixes an occurrence in place,
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
 
-The design's first part is grounded when it is made: the first occurrence placed directly in the
-design by **New Component**, **Create Components from Bodies** or an import. Parts made after it,
-standard parts and copies made with Paste or Paste New start free, so do parts made inside other
-components. Any number of parts may be grounded, or none; opening a design never grounds
-anything. A grounded part refuses Move until it is ungrounded, and `component.create` takes
-`grounded: true` or `false` to choose for itself.
+The first occurrence placed directly in the design starts grounded with **New Component**,
+**Create Components from Bodies**, **Insert Design** or an import. Later occurrences, parts
+inside other components, standard parts and copies made with **Paste** or **Paste New** start free.
+
+If you drag a saved SolidCraft design from the **Parts library**, even the first occurrence
+starts free. To fix a base plate in place, right-click its occurrence in the Browser and choose
+**Placement › Ground**. This grounds only the occurrence you chose.
+
+You can ground any number of parts or leave them all free. Opening a design leaves grounding
+unchanged. Unground a part before using **Move**. In scripts, `component.create` accepts
+`grounded: true` or `false`.
 
 **Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
 assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**: the
@@ -96,7 +107,12 @@ drag: the part follows the pointer, the point you grabbed moving in the plane th
 faces the view, and stays where you let go, with its position captured. The whole drag is one
 step while the mode is open, and Escape during the drag puts the part back. The drag moves the outermost placement
 holding the part that is not grounded, whichever component is active: a part inside a free
-subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. Moving a
+subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. To move
+a subassembly that sits inside another, activate the component around it and set **Drag** (on the
+ribbon and the navigation bar) to **Active component's parts**: what sits directly in the active
+component moves, each subassembly there as one group, and everything outside it stays. Only joints
+inside the active component move a part then, and a free part that joints tie to one outside stays
+too. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
 does not move, and a part that joints hold to something grounded moves only as far as its joints
 allow (below). Dragging any member of a chain joined to nothing grounded moves the whole chain,
@@ -131,13 +147,23 @@ planes work as in Align from the model. It is one undo step, made with `occurren
 (`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
 rims, too.
 
-**Move along the joint's free axes.** Select a face or a single assembly part, then choose
-**Assemble → Move**, or right-click the selected face and choose **Move/Copy**. Thick straight
+**Move a jointed part.** Select a face or a single assembly part, then choose **Assemble →
+Move**, **Move/Copy**, or right-click the selected face and choose **Move/Copy**: the panel
+opens on the part, the same as on a part no joint holds. Under **Constrained by joint** it names
+the joint that holds the part, which then moves only along that joint's free axes; a coordinate a
+parameter expression controls stays locked. To swing or slide a jointed part by hand, drag it in
+Assemble mode, or drag a part that joints hold to something grounded anywhere.
+
+**Joint motion handles.** For a jointed part the Move/Copy panel has a **Joint Handles** button:
+it closes the panel and shows handles for the joint's free axes in the view, for this move only;
+the next Move opens the panel again. A part inside a flexible linked subassembly, which Move/Copy
+can't place, gets the handles straight from **Assemble → Move**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
 joints, fixed coordinates and coordinates controlled by parameter expressions have no handle.
 The handles appear only after Move is started and disappear when Measure or another command
 starts. A face selected for measurement does not open Move.
-If the selected part has no free joint value, Move shows a warning instead of handles.
+If the part has no free joint value, **Joint Handles** shows a warning instead of handles, and
+so does Move on a grounded part.
 Check rigid joints, grounding, joint limits and parameter-driven values; OK or Escape
 dismisses the warning without changing those constraints.
 
@@ -145,12 +171,9 @@ While dragging, a readout shows the actual distance or angle from the drag's sta
 including when a joint limit or contact stops the part. Distances use the design's display
 units. Rotation uses 10° steps near the ring; pull the pointer outside the dashed guide to
 use 0.1° steps. Crossing the guide changes precision without jumping to another angle.
-Change both step sizes under **Preferences → Design → Assembly Move**. Each drag is one
+Change both step sizes under **Preferences → Tools → Assembly Move**. Each drag is one
 undo step; Escape while dragging restores its starting pose. **Done** (or Escape when idle)
-closes the handles.
-
-To use the previous Move panel, turn off **Use joint motion handles for assembly Move**
-in the same settings section.
+closes the handles. The next Move opens the panel again.
 
 **Place a part from parameters.** `occurrence.move` takes its `translate` as numbers or as length
 expressions over the design's parameters (`"translate": ["0 mm", "tube_front_y", 0]`), as
@@ -173,22 +196,30 @@ worked out once, when the move is made.
 
 Paste New copies nested component definitions, sketches, feature histories and generated
 dimension parameters. Repeated child instances remain shared within the new copy. Materials,
-appearances and wholly internal joints/motion records receive copied references. Design-wide
-user parameters remain shared; retained external links and omitted cross-boundary motion
-records are reported. Unsupported destructive links refuse the entire copy. See
+appearances and wholly internal joints/motion records receive copied references. The copy has its
+own annotation planes, datums, tolerance frames and notes. Dimensions on an annotation plane stay
+with the original. Design-wide user parameters remain shared; retained external links, omitted
+cross-boundary motion records and annotations that stay are reported. Unsupported destructive links refuse the entire copy. See
 [individual-instance and copy details](https://github.com/tangency-labs/solidcraft/blob/main/docs/occurrence-workflows.md).
 
 **Extract to File** (`component.extract`, under **Component** in a component's right-click menu) moves a component
 into a design of its own: its sketches, features, bodies, subcomponents and the joints among them
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
-rest of the assembly stay. Components whose own history builds the same bodies are offered to
+rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
+of its own bodies. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
 no bodies were moved into or out of it, and none of its subcomponents is joined to the rest of the
 design.
 When it can't, the menu shows Extract greyed out, and hovering it says why.
+
+**Extract to File** puts all the component's bodies into the one linked component. To keep its
+subcomponents in this design as well, choose **Extract to File, Keep Its Components…**, which the
+menu shows for a component with components inside it. That makes a linked subassembly, as **Keep
+its components** does in **Insert Design**, and offers no identical copies. In scripts, use
+`structure: true` on `component.extract` (default `false`).
 
 ### Unified and Linked designs
 
@@ -207,6 +238,14 @@ files.
   to the parts' faces and edges keep working through the links.
 **File → Package…** turns a Linked design back into one Unified design (below).
 
+To hand each part to whoever makes it, `file.export_parts` writes one STEP file per part into a
+folder: the parts the bill of materials counts, each once however often it is placed, in its own
+coordinates and with its own part number. Purchased and reference parts are left out and listed.
+The files are named by a template (`{part_number}_rev{revision}` unless you give another), and
+nothing is written when a part lacks a value the name needs, when two parts would get the same
+name, or when a file is already there and `overwrite` isn't set. `dry_run: true` lists the files
+first.
+
 **Joints** (`joint.create`, J) connect two components by joint origins that snap to faces, edges,
 circles and vertices: rigid, revolute, slider, cylindrical, pin-slot, planar and ball, with
 offsets, flip and limits. **As-built Joint** keeps the current position, **Rigid Group** locks
@@ -223,6 +262,11 @@ In the Joint and Joint Origin dialogs, picking a straight edge puts the origin a
 with the motion axis along that edge. A revolute joint turns about the picked edge; a slider
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
+
+When a part is in the way, right-click it in the 3D view while the Joint window is open and choose
+**Show/Hide** or **Isolate**. Right-click beside the parts and choose **Show All** to bring
+everything back. The window stays open and keeps its picks. With **Right-click confirms dialog
+inputs** on in Preferences, a right-click goes to the window instead.
 
 The Browser lists named joint origins under **Joints**, even before you create a joint.
 Click the eye beside an origin to hide its marker. The folder eye hides all the markers
@@ -245,6 +289,13 @@ pointing out of the face with its y into it, or with `"corner": [x, y, z]` at th
 point, its x and y running along the two edges into the face. The edge, the face and the corner
 are found again by name, so a bracket set 40 mm in from a panel's corner (a planar joint with
 values `[40, 40, 0]`) stays 40 mm in from that corner when the panel changes size.
+
+In scripts, give a hole as `"circle": [x, y, z]`, with a point on its rim or its centre: a screw
+joined there follows the hole when a parameter moves it. The other forms do something else at a
+hole. `"face"` follows the centre of the whole face. `"edge"` on a round edge is a point on the
+rim, not the centre. `"point"` is fixed in the part and follows nothing. `joint.as_built` without
+`at` is fixed in both parts too. A joint at a fixed point still holds after the hole moves, so it
+shows no error and no conflict, but the screw is beside the hole.
 
 To center a slider in a slot, open **Constrain** and turn on **Center between two faces**.
 Pick the two parallel walls of the slot, then pick the reference on the slider. Pick a plane
@@ -330,6 +381,43 @@ not checked. `against: "*"` checks `bodies` against every other body. Each overl
 says whether it is meant to be there (`intent`): `unintended`, or `intended:` and why, when a
 Combine takes both bodies, a screw sits in its tapped hole, or the pair was declared with a reason
 (`exclude_pairs: [["Bush", "Housing", "press fit"]]`, kept for the session).
+
+**Reviewing clashes over time.** An assembly is checked many times while it is being designed. The
+design can keep what you decided about each clash, so the next check only has to show what is
+different. There is no window for this yet; it works from commands, scripts and agents.
+
+```json
+{"command": "assembly.clash_review.set", "params": {"a": "Clash", "b": "Plate", "state": "accepted", "reason": "press fit"}}
+{"command": "assembly.clash_review.save_check", "params": {"clearance": 0.5}}
+{"command": "inspect.clearance", "params": {"review": true}}
+```
+
+`set` decides on a pair: `accepted` (the two are meant to meet), `to_fix` or `open`. Accepted is the
+same as **Mark intended**, so contacts marked before are accepted ones. As there, each side is a body
+or an occurrence, which means every body in it; a decision for the two bodies counts over one for an
+occurrence they are in. `save_check` checks the whole design and saves what it finds. With
+`review: true` the check says of each pair what became of it since:
+
+| State | Meaning |
+|---|---|
+| `new` | Not in the saved check, and nothing decided |
+| `changed` | Another volume, gap or place than the one decided on (or saved, when nothing was decided) |
+| `open`, `to_fix`, `accepted` | As it was, with this decision; `open` also when nothing was decided |
+| `fixed` | In the saved check, and measured clear now, or one of the two bodies is gone |
+| `not_checked` | In the saved check, and not measured by this one, with the reason |
+
+A pair is changed when the volume or gap differs by more than 1 % (and by more than the check's
+`min_volume` or `tolerance`), when the overlap is at another place of one of the bodies, or when the
+bodies moved against each other, both by more than 0.1 mm. So a cube that slides 5 mm along a plate
+is changed although it shares the same volume, and so is a bar turned in its frame until it hits the
+other two sides, while two parts that move together, or a shaft that turns in its bearing, are not.
+A changed pair keeps its decision and reason in view, and stays changed, also when the check is
+saved again, until you decide on it again.
+
+The check only reads. `set` and `save_check` are one undo step each. A renamed body keeps its
+decision, and so does each copy of a part. A body that is suppressed or whose feature fails, a
+check of other bodies or with a smaller clearance, or one that could not finish never makes a pair
+`fixed`. `assembly.clash_review.list` lists every decision.
 
 In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
 unchecked pairs on the clipboard, with volume, distance and location in millimetres.
@@ -425,8 +513,7 @@ and with closed loops kept closed, and a four-bar's rocker stops at the end of i
 whole drag is one undo step, and Escape puts the part back. A grounded part, or one its joints
 hold fixed, is not moved; a drag on it draws a selection box. While you drag, the part is only
 shown moving (the design, and what depends on where parts are, follow when you let go). With
-contact sets on, each step of the drag changes the design instead, so that the drag stops where
-two parts of a set touch, and Escape leaves the part where it is. A part that a shown exploded
+contact sets on, the drag stops where two parts of a set touch. A part that a shown exploded
 view moves does not drag: turn the view off first. The
 release runs `joint.reach` once, which scripts and agents use directly to put a part's point somewhere: `joint.reach {occurrence, point}` moves the joints on
 its chain from where they are to the nearest pose (the arm keeps its elbow up or down, and a
@@ -435,22 +522,27 @@ default), `z` with `axis` also turns one of its axes, and `joints` names the onl
 move (the other joints of a closed loop they are in follow). The answer says whether it
 `reached` the point and how close it got (`error_mm`, `error_deg`), and when it falls short,
 the limits it rests on (`stopped_by_limit`) or the loop that stopped it (`stopped_by_loop`).
+A joint value that an expression sets stays where the expression puts it: the answer names the
+joint and the expression (`stopped_by_expression`), and a drag says so in the status line. Change
+the parameter to move it, or drive the joint, which drops the expression.
 With contact sets on, the joints stop where two parts of a set touch (`stopped_by_contact`), and
 those that leave both parts where they are go on toward the point.
 
 The solver places what it reaches from the root and from grounded components. A chain of joints
 that is joined to nothing grounded holds one of its own parts where the design has it and places
 the rest from that, so its parts sit on their joints either way; driving one of its joints still
-moves nothing.
+moves nothing. A part joined to the component it sits in never pushes that component away: the
+outer one is held.
 The drive says so: `joint.drive` answers `moved: false` with a `reason` and the `unconnected`
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
 `floating`. Ground a part of the chain, or join it to a grounded part (a rigid as-built joint keeps
-it where it is), and it moves.
+it where it is), and it moves. A joint on a part that isn't placed now, because the active
+configuration suppresses the part, is listed with `inactive: true` and is in no such chain.
 
 An imported assembly holds each of its parts with a rigid joint, so `joint.list` on it can run to
-hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid and
-suppressed joints, `exclude_rigid` every rigid joint, `exclude_rigid_groups` only the rigid joints
+hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid,
+suppressed and inactive joints, `exclude_rigid` every rigid joint, `exclude_rigid_groups` only the rigid joints
 that hold a component's contents together (the ones Unlock Contents removes), `kinds` keeps the
 listed joint types, and `occurrences` keeps the joints with an end at those parts or at a part
 inside them. `dof_free_only` lists only the parts that can still move under `dof`, and
@@ -471,8 +563,10 @@ without `x` takes its x from z alone, so a part turned about z turns back when i
 `x` on both origins, or use `joint.as_built`, to keep it where it is. Without an
 `angle`, a new joint (other than a relation, which starts where its parts are) takes no turn or a half turn about its axis, whichever turns B less: two
 faces that already meet, a plate under a panel, stay as they are instead of B spinning about
-their shared normal. For scripts that drive many steps, `quiet: true` leaves the per-part
-degrees of freedom out of joint answers, and
+their shared normal. That `angle` is a fixed turn, as `offset` is a fixed distance. The joint's
+values start from there and don't include it: a hinge made with `"angle": 30` stands at 30° with its
+value at 0, and driving it to 30 turns it to 60°. `joint.list` gives both. For scripts that drive
+many steps, `quiet: true` leaves the per-part degrees of freedom out of joint answers, and
 `motion.play` with `quiet: true` gives the poses of only the parts that moved. To play a study live
 from a script, step after step, add `preview: true`: each step is only shown, as a joint drag shows
 its frames, with no undo step and no autosave; a last `motion.play` without it applies the step.
@@ -568,7 +662,8 @@ estimate from points of the bodies' contact meshes). When the volume could not b
 every sample they overlap (more than 16 colliding pairs, or past the check's 256 body
 intersections), `volume_mm3` and `deepest_step` are null and `not_measured` says why. It plays the study as `motion.play` does, but
 contact sets don't stop it, and parts are tested at the samples only: a part that passes right
-through another between two samples is missed. Parts are told apart by occurrence, as contact
+through another between two samples is missed. By default it takes one sample per step, at most 1000 (`samples` sets another count); when that is fewer than
+the study's steps + 1, the reply's `note` says how many poses it was to check. Parts are told apart by occurrence, as contact
 sets tell them apart: an occurrence inside a sub-assembly placed twice is one part, so its two
 copies are not checked against each other. A check takes at most 256 bodies; on a large design,
 list the `occurrences` to check (an arm, with `against` the parts it must miss). When the work
@@ -583,8 +678,11 @@ and the point `at` which they touch, or `"loop"` where a closed loop can no long
 `"limit"`), and with `report_gaps` the nearest gap at every sample and the nearest each part came
 to another (`min_gap`). The samples are fine enough that no part passes through another between
 two (or `step` apart), and the first contact is bisected until no part moves more than `refine`
-(0.01 mm by default) across it. Gaps are distances between the parts' tessellations
-(`gap_method: "mesh"`): exact for flat faces, within `gap_tolerance_mm` for curved ones. Pairs
+(0.01 mm by default) across it. The sweep measures solid gaps within a fixed allowance per pair
+at each position. If the solid search runs out of work, it uses the distance between the pair's
+contact triangles at that position. `gap_method` is `"mesh"` if any pair used that distance
+and `"brep"` for solid gaps alone. `gap_tolerance_mm` gives the largest gap error allowance,
+including both bodies' tessellation tolerances when their triangles were used. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
@@ -594,6 +692,12 @@ its bearing, stands as it started: it is not measured, and the pair is listed in
 bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
 the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
+
+**Assemble > Joints > Joint Limits** opens **Edit Joint** at **Limits** for the non-rigid joint
+selected in the browser or history, also a suppressed one. With nothing selected, the only joint
+that can move opens directly. If you select a rigid joint alone, or several non-rigid ones, choose
+from the list. **Reach Point** explains how to drag a part in the view.
+Finish the current edit first and make sure **Drag** on the navigation bar is not set to **Nothing**.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
 value's Minimum and Maximum from where the parts the joint moves first touch another part,
@@ -630,8 +734,10 @@ component, and **Update Links** follows them as well. A design with mesh bodies 
 linked yet. The link is stored relative to the assembly's folder once the assembly is saved.
 For scripts, `translate: [x,y,z]` places the design's origin in millimetres from the destination
 parent's origin (the active component unless `parent` is supplied). It defaults to `[0,0,0]`.
-With `reuse: true`, insertion reuses the existing linked component but uses the same coordinates;
-it does not inherit another occurrence's position or rotation. For example, inserts at
+The **Parts library** uses `reuse: true` for saved designs. Even the first occurrence starts free.
+SolidCraft reuses a link only when the file, configuration and parameter overrides match.
+The new occurrence uses the coordinates you give it. It does not inherit another occurrence's
+position or rotation. For example, inserts at
 `[20,0,0]` and `[40,0,0]` place the two origins at 20 and 40 mm, even when the second reuses the link.
 After the part file changes, **Update Links** (`component.update_links`) reads it again.
 An assembly that opens, or whose tab comes back to the front, does that by itself for the parts whose files
@@ -649,7 +755,8 @@ or corrupt sources keep their previous bodies and are retried next time, without
 other links. The same **Update changed linked designs when a tab comes back** preference controls
 automatic STEP refresh. Use **Break Link** on the
 component to keep an independent copy, or pass `link: false` to `file.insert_step`. Older designs keep their unlinked imports. The web app keeps independent
-copies because uploaded files have no disk source path.
+copies because uploaded files have no disk source path. A packed STEP file (`.stpZ`, `.step.gz`)
+also comes in as an independent copy: unpack it first to link it.
 
 A file that an installed **importer plugin** reads links the same way: **Insert Design** takes it
 (`component.insert_design` with `path`, and `format` and `options` to choose the importer). The
@@ -708,12 +815,19 @@ To edit the source, right-click a linked component or occurrence in the Browser 
 **Break Link** (`component.break_link`) brings the linked design's history in: its features,
 sketches, subcomponents, joints, looks and the user parameters they use become the component's
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
-forgotten. The component keeps its name, every placement, the joints on it and the looks given in
-the assembly; links inside the linked design are broken the same way, so nothing stays linked.
-When the file can't be read, the component keeps its bodies without history and a warning names
+forgotten. The component keeps its name, every placement, the joints on it, the looks given in
+the assembly, and the named selections, datums and tolerance frames on its faces; links inside the linked design are broken the same way, so nothing stays linked.
+The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
+edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build reads
+lost, and a warning names its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
-is not brought in (it would add its components a second time; the reply's notices say so). One
+is not brought in (it would add its components a second time; the reply's notices say so, and that
+any configuration table stays in the linked file). A
+[configuration table](https://github.com/tangency-labs/solidcraft/blob/main/docs/configurations.md) of the linked design comes in too when the
+assembly has none, with the link's row active. The reply's notices name anything that could not
+be carried over (folder, placement and weld suppression columns, for one), or, when the assembly has a
+table already, the rows that stay behind in the linked file. One
 undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
@@ -731,7 +845,9 @@ To send a design with everything it links, use **File → Package…** (`file.pa
 saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a
 component with its own history, as **Break Link** brings it, the links are cut and the rebuild
 cache is left out (the file rebuilds when it opens), so the file is small. Imported bodies stay,
-since they are the source. The open design, its file and its linked files are not changed, and
+since they are the source. A design has one configuration table: the package keeps its own, or
+takes that of the first linked design that has one, and the reply's notices name the rows of the
+others. The open design, its file and its linked files are not changed, and
 Package refuses to write over the design's own file or a file it links. A linked design that
 can't be read keeps the bodies it last read, without history, and the reply's `not_included`
 (the status line in the app) names it. With **Keep history** off (`keep_history: false`) the
@@ -890,7 +1006,8 @@ design with more than 5,000 components or 20,000 occurrences is too large for a 
 With `structure: true` it is refused. With `flexible` alone it goes into one component, and
 the reply says so.
 
-**Extract to File** and **Replace with Link** still make links of the earlier kind.
+**Extract to File**, unless it keeps the components, and **Replace with Link** make links of the
+earlier kind.
 **Replace with Link** and `component.copies` compare a component body for body with such a
 link. They refuse a link that keeps its design's components, and the message says how to go
 on: `component.link_mode` with `structure: false`, replace, then `structure: true` again.
@@ -1021,7 +1138,10 @@ each whole copy of its bodies, in every view: a bolt placed once and patterned a
 counts 4, and its row weighs one bolt. A mirror image counts only when the part is its own mirror
 image (symmetric about one of the mid-planes of its frame, as a bolt or a plain L bracket is): the
 image of a handed part (a left bracket, a handed clip) is the other hand, another part, so it doesn't
-count, and then none of that part's copies count. Copies of some of its bodies only (one more often than another), copies given their own
+count, and then none of that part's copies count. A copy that was changed afterwards counts as long as
+it has the shape of the first body: the same hole drilled in every copy leaves them one part, and a
+hole in one copy only, or in another place, makes it another part. Then none of that part's copies
+count. Copies of some of its bodies only (one more often than another), copies given their own
 material or appearance, copies that join another component (the part or what holds it is placed
 more than once) and copies the part's own features make (a part of several bodies) don't count.
 Copies that don't count stay bodies of the part, weighed as they are.
@@ -1169,9 +1289,10 @@ ignoring case. With `*` (any text) or `?` (any one character) in it, the whole n
 `*:1` finds every first instance. Each placement of a component is found on its own, so a bolt
 placed six times is listed six times, each under the components that hold it.
 
-Only the matches and their parents stay in the tree, opened for the search; closing a row there
-leaves the tree's own folds as they were, and the row stays closed while you tick other kinds (new
-text opens it again). The filter narrows the search to the kinds
+Only the matches and their parents stay in the tree. While text is typed they are opened for the
+search; closing a row there leaves the tree's own folds as they were, and the row stays closed
+while you tick other kinds (new text opens it again). With only kinds ticked, rows you closed stay
+closed, and a row you close or open there stays so when the filter goes. The filter narrows the search to the kinds
 you tick, each with how many it matches, or with nothing typed lists everything of those kinds;
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**

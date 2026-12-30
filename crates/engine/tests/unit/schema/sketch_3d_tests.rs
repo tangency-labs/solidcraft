@@ -12,10 +12,10 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<Create3dParams>(), &["name", "view"]);
-    assert_keys(input_schema_for::<Line3dParams>(), &["points", "sketch"]);
+    assert_keys(input_schema_for::<Line3dParams>(), &["ids", "points", "sketch"]);
     assert_keys(input_schema_for::<Spline3dParams>(), &["points", "sketch"]);
     assert_keys(input_schema_for::<ControlSpline3dParams>(), &["points", "sketch"]);
-    assert_keys(input_schema_for::<Arc3dParams>(), &["end", "sketch", "start", "through"]);
+    assert_keys(input_schema_for::<Arc3dParams>(), &["end", "id", "sketch", "start", "through"]);
     assert_keys(input_schema_for::<Point3dParams>(), &["point", "sketch"]);
     assert_keys(input_schema_for::<Move3dParams>(), &["by", "index", "point", "sketch", "to", "wire"]);
 }
@@ -33,6 +33,8 @@ fn strict_keeps_todays_errors() {
         ("sketch.line3d", json!({"points": many})),
         ("sketch.line3d", json!({"points": [[0, 0, 0], [1, 2]]})),
         ("sketch.line3d", json!({"points": [[0, 0, 0], "a"]})),
+        ("sketch.line3d", json!({"points": [[0, 0, 0], [1, 1, 1]], "ids": [1]})),
+        ("sketch.line3d", json!({"points": [[0, 0, 0], [1, 1, 1]], "ids": ["a|b"]})),
         ("sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 1]], "sketch": true})),
         ("sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 1]], "sketch": -1})),
         ("sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 1]], "sketch": 1.5})),
@@ -52,6 +54,8 @@ fn strict_keeps_todays_errors() {
         ("sketch.arc3d", json!({"start": [0, 0, 0]})),
         ("sketch.arc3d", json!({"start": [0, 0, 0], "through": [0, 0, 1]})),
         ("sketch.arc3d", json!({"start": null, "through": [0, 0, 1], "end": [1, 0, 0]})),
+        ("sketch.arc3d", json!({"start": [0, 0, 0], "through": [0, 0, 1], "end": [1, 0, 0], "id": null})),
+        ("sketch.arc3d", json!({"start": [0, 0, 0], "through": [0, 0, 1], "end": [1, 0, 0], "id": "a|b"})),
         ("sketch.arc3d", json!({"start": [0, 0], "through": [0, 0, 1], "end": [1, 0, 0]})),
         ("sketch.arc3d", json!({"start": "a", "through": [0, 0, 1], "end": [1, 0, 0]})),
         ("sketch.arc3d", json!({"start": [0, 0, 0], "through": [0, 0], "end": [1, 0, 0]})),
@@ -101,6 +105,8 @@ fn the_types_read_each_key_as_the_handlers_do() {
     let wire = ids[0].clone();
     let cases = [
         ("sketch.line3d", json!({"points": [[0, 0, 0], [1, 1, 1]]})),
+        ("sketch.line3d", json!({"points": [[0, 0, 0], [1, 1, 1]], "ids": "post"})),
+        ("sketch.line3d", json!({"points": [[0, 0, 0], [1, 1, 1], [1, 1, 2]], "ids": ["base", "post"]})),
         ("sketch.line3d", json!({"points": [{"x": 0, "y": 0, "z": 0}, [1, 1, 1], [2, 2, 2]], "sketch": null})),
         ("sketch.line3d", json!({"points": [[0, 0, 0], [1, 1, 1]], "sketch": "Path"})),
         ("sketch.line3d", json!({"points": [[0, 0, 0], [1, 1, 1]], "sketch": 9999})),
@@ -115,6 +121,7 @@ fn the_types_read_each_key_as_the_handlers_do() {
         ("sketch.spline3d.control_point", json!({"points": [[0, 0, 0], [1, 1, 1], [2, 0, 3]], "sketch": "no such sketch"})),
         ("sketch.spline3d.control_point", json!({"points": [[0, 0, 0], [1, 1, 1], [1e9, 0, 3]]})),
         ("sketch.arc3d", json!({"start": [0, 0, 0], "through": [0, 5, 10], "end": [10, 0, 10]})),
+        ("sketch.arc3d", json!({"start": [0, 0, 0], "through": [0, 5, 10], "end": [10, 0, 10], "id": "bend"})),
         ("sketch.arc3d", json!({"start": {"x": 0, "y": 0, "z": 0}, "through": [0, 5, 10], "end": [10, 0, 10], "sketch": null})),
         ("sketch.arc3d", json!({"start": [0, 0, 0], "through": [0, 5, 10], "end": [10, 0, 10], "sketch": "Path"})),
         ("sketch.arc3d", json!({"start": [0, 0, 0], "through": [0, 5, 10], "end": [10, 0, 10], "sketch": "no such sketch"})),
@@ -185,6 +192,14 @@ fn the_schemas_take_what_the_handlers_read() {
     }
     let three = json!([[0, 0, 0], [1, 1, 1], [2, 0, 3]]);
     takes(
+        input_schema_for::<Line3dParams>(),
+        &[
+            (json!({"points": two, "ids": "post"}), true),
+            (json!({"points": three, "ids": ["base", "post"]}), true),
+            (json!({"points": two, "ids": [1]}), false),
+        ],
+    );
+    takes(
         input_schema_for::<ControlSpline3dParams>(),
         &[
             (json!({"points": three}), true),
@@ -213,6 +228,8 @@ fn the_schemas_take_what_the_handlers_read() {
         input_schema_for::<Arc3dParams>(),
         &[
             (json!({"start": [0, 0, 0], "through": [0, 5, 10], "end": [10, 0, 10]}), true),
+            (json!({"start": [0, 0, 0], "through": [0, 5, 10], "end": [10, 0, 10], "id": "bend"}), true),
+            (json!({"start": [0, 0, 0], "through": [0, 5, 10], "end": [10, 0, 10], "id": null}), false),
             (json!({"start": {"x": 0, "y": 0, "z": 0}, "through": [0, 5, 10], "end": [10, 0, 10], "sketch": "Path"}), true),
             (json!({"start": [0, 0, 0], "through": [0, 5, 10], "end": [10, 0, 10], "sketch": 4}), true),
             (json!({}), false),
@@ -425,17 +442,19 @@ fn plane_and_axis_names_publish_the_cases_they_take() {
 }
 
 /// `sketch.blend_curve3d`: the schema requires both ends and takes text of the form
-/// `<curve>.start` or `<curve>.end`; strict refuses what the handler refuses, in its words; and a
-/// call the handler takes gets no issue.
+/// `<curve>.start` or `<curve>.end`, and `continuity` as `sketch.blend_curve` reads it (#34066);
+/// strict refuses what the handler refuses, in its words; and a call the handler takes gets no
+/// issue.
 #[test]
 fn blend_curve3d_reads_its_ends_as_its_handler_does() {
     use crate::schema::sketch_3d::{BlendCurve3dParams, CurveEnd};
-    assert_keys(input_schema_for::<BlendCurve3dParams>(), &["a", "b", "sketch"]);
+    assert_keys(input_schema_for::<BlendCurve3dParams>(), &["a", "b", "continuity", "sketch"]);
     let schema = input_schema_for::<BlendCurve3dParams>();
     let schema = schema.as_value();
     for (p, takes) in [
         (json!({"a": "w1.end", "b": "w2.start"}), true),
         (json!({"a": "w1.end", "b": "w2.start", "sketch": "Path"}), true),
+        (json!({"a": "w1.end", "b": "w2.start", "continuity": "g3"}), true),
         (json!({"a": "w1.end"}), false),
         (json!({"b": "w2.start"}), false),
         (json!({"a": 1, "b": "w2.start"}), false),
@@ -456,12 +475,17 @@ fn blend_curve3d_reads_its_ends_as_its_handler_does() {
         ("sketch.blend_curve3d", json!({"a": "w1", "b": "w2.start"})),
         ("sketch.blend_curve3d", json!({"a": "w1.end", "b": "w2.middle"})),
         ("sketch.blend_curve3d", json!({"a": "w1.end", "b": "w2.start", "sketch": true})),
+        ("sketch.blend_curve3d", json!({"a": "w1.end", "b": "w2.start", "continuity": "g5"})),
+        ("sketch.blend_curve3d", json!({"a": "w1.end", "b": "w2.start", "continuity": 2})),
     ]);
     let ends = |ids: &[String]| json!({"a": format!("{}.start", ids[0]), "b": format!("{}.end", ids[1])});
     let (mut off, ids) = three_d(ParamCheck::Off);
     let (mut strict, _) = three_d(ParamCheck::Strict);
     let p = ends(&ids);
     assert!(crate::schema::issues("sketch.blend_curve3d", &p).is_empty());
+    let mut g2 = p.clone();
+    g2["continuity"] = json!("g2");
+    assert!(crate::schema::issues("sketch.blend_curve3d", &g2).is_empty());
     let reply = off.execute("sketch.blend_curve3d", &p).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(strict.execute("sketch.blend_curve3d", &p).ok(), Some(reply.clone()));
     assert!(conforms(output_schema_for::<Curves3dResult>().as_value(), output_schema_for::<Curves3dResult>().as_value(), &reply), "{reply}");

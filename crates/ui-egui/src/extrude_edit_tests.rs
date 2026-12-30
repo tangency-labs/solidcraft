@@ -190,6 +190,98 @@ fn a_history_step_cancels_the_editor_and_steps_from_the_design_marker() {
     assert_eq!(h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds().max.z, 10.0);
 }
 
+/// The extrude `Depth` by the parameter `thickness` (10 mm) with a box after it.
+fn made_by_a_parameter() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"thickness","expression":"10 mm"})).unwrap();
+    let mut h = make_in(h, json!({"distance":"thickness"}));
+    h.app.run("solid.box", json!({"corner":[30,0,0],"length":2,"width":2,"height":2})).unwrap();
+    h
+}
+
+/// The whole design is shown (no editor's rollback left), and the extrude reaches `top`.
+fn assert_whole(h: &Harness, top: f64, why: &str) {
+    assert!(h.app.dialog.is_none() && h.app.editing_state.is_none(), "{why}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.marker, None, "{why}: the later features are back ({:?})", h.app.status);
+    let reached = crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z;
+    assert_eq!(reached, top, "{why}");
+}
+
+// A parameter given another value while the editor was open left OK and Cancel refusing the
+// design as changed, with the history still rolled back (#38464).
+#[test]
+fn a_parameter_value_changed_under_an_open_editor_keeps_ok_cancel_and_undo() {
+    for ends in ["OK", "Cancel", "undo"] {
+        let mut h = made_by_a_parameter();
+        open(&mut h);
+        assert_eq!(h.app.session.doc.marker, Some(1), "Edit Feature rolls back to the extrude");
+        h.app.run("parameters.change", json!({"name":"thickness","expression":"15 mm"})).unwrap();
+        h.frames(8);
+        assert!(h.app.dialog.is_some(), "the editor stays open");
+        match ends {
+            "OK" => {
+                h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+                h.step(&json!({"key":"A","cmd":true})).unwrap();
+                h.step(&json!({"text":"thickness * 2"})).unwrap();
+                h.frames(3);
+                h.step(&json!({"widget":"OK"})).unwrap();
+                assert_whole(&h, 30.0, "OK");
+                h.app.run("edit.undo", json!({})).unwrap();
+                assert_whole(&h, 15.0, "the feature edit undone");
+            }
+            "Cancel" => {
+                h.step(&json!({"widget":"Cancel"})).unwrap();
+                assert_whole(&h, 15.0, "Cancel");
+            }
+            // Undo closes the editor first, then takes the value back.
+            _ => {}
+        }
+        h.app.start("edit.undo");
+        h.frames(8);
+        assert_whole(&h, 10.0, "the value undone");
+    }
+}
+
+// Deleting the edited feature drops its editor. The delete's undo step was taken on the editor's
+// rollback with the new value, and has to bring back the whole design (#38464).
+#[test]
+fn deleting_the_edited_feature_after_a_parameter_change_undoes_to_the_whole_design() {
+    let mut h = made_by_a_parameter();
+    open(&mut h);
+    h.app.run("parameters.change", json!({"name":"thickness","expression":"15 mm"})).unwrap();
+    h.app.run("timeline.delete", json!({"feature":"Depth"})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none() && h.app.editing_state.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_whole(&h, 15.0, "the delete undone");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_whole(&h, 10.0, "the value undone");
+}
+
+// A value changed while the editor is still being prepared: it opens on the new value, and Cancel does
+// not bring the old one back.
+#[test]
+fn a_parameter_value_changed_while_the_editor_opens_is_kept() {
+    let mut h = made_by_a_parameter();
+    let feature = h.app.session.doc.find_feature("Depth").unwrap().id;
+    // How an editor opened over an unfinished sketch is prepared.
+    h.app.prepare_feature_edit(feature, 1, None);
+    assert!(h.app.pending_feature_edit.is_some());
+    h.app.run("parameters.change", json!({"name":"thickness","expression":"15 mm"})).unwrap();
+    let began = std::time::Instant::now();
+    while h.app.pending_feature_edit.is_some() && began.elapsed() < std::time::Duration::from_secs(120) {
+        h.frame();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frames(8);
+    assert!(h.app.dialog.is_some(), "the editor opens: {:?}", h.app.status);
+    assert_eq!(h.app.session.doc.marker, Some(1));
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    assert_whole(&h, 15.0, "Cancel");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_whole(&h, 10.0, "the value undone");
+}
+
 // A design another build saved opens with that build's model and is rebuilt beside the window,
 // which takes the rebuild once idle. Taken under an editor opened meanwhile, it left OK and
 // Cancel refusing the design as changed, with the marker still rolled back (#29683). The rebuild
@@ -570,7 +662,7 @@ fn from_object_start_can_be_explicitly_changed_to_profile_plane() {
 fn explicit_reverse_keeps_original_expression_and_parameter_sign() {
     let mut h = make(json!({"distance":"10"}));
     open(&mut h);
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.step(&json!({"widget":"OK"})).unwrap();
     assert_eq!(extent(&h).distance, "10");
     assert_eq!(extent(&h).direction, solidcraft_engine::doc::Direction::Negative);
@@ -1047,14 +1139,14 @@ fn two_sides_with_all_shows_distance_2_and_reverse_swaps_the_sides() {
     assert!((depth(&h) - 13.0).abs() < 0.05, "{}", depth(&h));
     open(&mut h);
     assert!(h.widget("Distance 2").is_some(), "Two Sides with All shows the second side's distance");
-    assert!(h.widget("Reverse Direction").is_some(), "Two Sides offers Reverse");
+    assert!(h.widget("Reverse direction").is_some(), "Two Sides offers Reverse");
     // The first side's arrow goes up (through all) and the second's down, either side of the
     // hole's centre on screen; Reverse swaps them.
     let centre = h.at(&json!({"world":[10,10,0]})).unwrap()[1] as f32;
     let tips = || (crate::scenario::handle_at("arrow").unwrap().y - centre, crate::scenario::handle_at("arrow2").unwrap().y - centre);
     let (first, second) = tips();
     assert!(first < 0.0 && second > 0.0, "the first side's arrow is above the sketch, the second's below: {first} {second}");
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.frames(2);
     let (first, second) = tips();
     assert!(first > 0.0 && second < 0.0, "reversed, the first side's arrow is below, the second's above: {first} {second}");
@@ -1200,6 +1292,31 @@ fn a_click_on_the_base_dot_keeps_the_sides() {
             }
         }
         assert_eq!(dialog_sides(&h), before, "{params}");
+    }
+}
+
+/// With the arrows at 200 % (#38924), a press beside the base dot, past its usual reach and the
+/// arrow's (6 points each) but inside both larger ones (12), takes one of the two, on every side.
+#[test]
+fn a_press_beside_the_larger_base_dot_takes_the_dot_or_the_arrow() {
+    for offset in [egui::vec2(8.0, 8.0), egui::vec2(8.0, -8.0), egui::vec2(-8.0, 8.0), egui::vec2(-8.0, -8.0)] {
+        for (scale, taken) in [(1.0, false), (2.0, true)] {
+            let mut h = make(json!({"distance":"10 mm"}));
+            h.app.preferences.drag_arrow_scale = scale;
+            open(&mut h);
+            let at = crate::scenario::handle_at("base_dot").expect("the base dot") + offset;
+            h.app.synthetic.push(egui::Event::PointerMoved(at));
+            h.frames(2);
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: h.app.synthetic_mods,
+            });
+            h.frames(2);
+            let held = ["sc_base_dot", "sc_manipulator"].map(|id| h.ctx.is_being_dragged(egui::Id::unique(id)));
+            assert_eq!(held.contains(&true), taken, "at {scale}, {offset:?} from the dot: {held:?}");
+        }
     }
 }
 
@@ -1418,7 +1535,7 @@ fn two_sides_second_side_has_its_own_extent_type() {
         params.as_object_mut().unwrap().extend(second.as_object().unwrap().clone());
         let mut h = make_in(h, params);
         open(&mut h);
-        assert!(h.widget("Extent Type 2").is_some(), "the second side's Extent Type row");
+        assert!(h.widget("Extent type 2").is_some(), "the second side's Extent Type row");
         let d = h.app.dialog.as_ref().unwrap();
         let crate::dialogs::Kind::Extrude { all2: shown_all2, .. } = &d.kind else { panic!("extrude") };
         assert_eq!(*shown_all2, all2);
@@ -1446,8 +1563,8 @@ fn taper_angle_2_is_hidden_and_not_sent_for_an_all_or_to_object_second_side() {
         open(&mut h);
         h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
         h.frames(2);
-        assert!(h.widget("Taper Angle").is_some(), "{second}: the first side's taper row stays");
-        assert!(h.widget("ui.taper_angle_2").is_none() && h.widget("Taper Angle 2").is_none(), "{second}: Taper Angle 2 is hidden");
+        assert!(h.widget("Taper angle").is_some(), "{second}: the first side's taper row stays");
+        assert!(h.widget("ui.taper_angle_2").is_none() && h.widget("Taper angle 2").is_none(), "{second}: Taper Angle 2 is hidden");
         let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { taper2, .. }, .. }) = &mut h.app.dialog else { panic!("extrude") };
         *taper2 = "3 deg".into();
         let (_, p) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
@@ -2588,7 +2705,13 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     // Editing shows the name the body has, and keeps it.
     open(&mut h);
     assert!(shows(&h));
-    assert_eq!(sent(&h).as_deref(), Some("Main"));
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Main")));
+    // An unchanged name is not sent, so the feature keeps its own (#29701).
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(h.app.session.world_state().unwrap().body("Main").is_some());
+    open(&mut h);
     // Join and Cut hide the row and send no name.
     for operation in [1, 2] {
         if let Some(Kind::Extrude { operation: op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -2890,7 +3013,19 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
             d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
         }
         d.extra.insert("feature_edit_name".into(), json!("  Mine "));
-        h.frames(2);
+        if command == "solid.mirror" {
+            // The box touches YZ. An early OK would show Join and keep the window open (#34433).
+            h.frames_after_preview(6);
+            let preview = &h.app.preview;
+            assert!(!preview.busy, "Mirror preview still running");
+            assert!(preview.error.is_none(), "Mirror preview: {:?}", preview.error);
+            let (key, meets) = preview.mirror_meets.expect("Mirror preview checked contact");
+            assert!(meets, "the copy touches the box");
+            assert_eq!(preview.mirror_decided, Some(key));
+            assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("combine"), Some(&json!(true)), "Mirror shows Join");
+        } else {
+            h.frames(2);
+        }
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(
             h.app.dialog.is_none(),
@@ -3208,12 +3343,12 @@ fn view_box_texts(h: &Harness) -> Vec<String> {
 fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     let mut h = new_extrude_over_a_box();
     let texts = view_box_texts(&h);
-    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper angle"), "{texts:?}");
     drag_taper(&mut h);
     let dragged = taper(&h).unwrap();
     assert_ne!(dragged, "0 deg", "the drag tilts the walls");
     let texts = view_box_texts(&h);
-    assert!(texts.iter().any(|t| t == "Taper Angle") && texts.contains(&dragged), "the box shows the taper: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Taper angle") && texts.contains(&dragged), "the box shows the taper: {texts:?}");
     // Typed into the box, the angle goes to the window's Taper Angle.
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard");
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
@@ -3231,7 +3366,7 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     h.frames(3);
     assert_ne!(distance(&h), before, "the arrow drag changes the distance");
     let texts = view_box_texts(&h);
-    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper angle"), "{texts:?}");
     assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
 }
 
@@ -3325,7 +3460,7 @@ fn another_button_on_the_taper_handle_leaves_the_view_box_on_distance() {
         h.step(&json!({"click": [at.x, at.y], "button": button})).unwrap();
         h.frames(3);
         let texts = view_box_texts(&h);
-        assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{button}: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper angle"), "{button}: {texts:?}");
         assert_eq!(taper(&h), before, "{button}: the angle is left alone");
     }
 }
@@ -3364,7 +3499,7 @@ fn extrude_from_the_parent_onto_a_moved_parts_face_joins_it() {
 }
 
 /// An extrude made without picking profiles, from a square with a round hole, saves the default
-/// as a rule (`drawn_material`) that follows the sketch (#33362). Edited with its picks
+/// as a rule (`drawn_material_filled`) that follows the sketch (#33362). Edited with its picks
 /// unchanged, it keeps the rule, so a later redraw of the outline still builds; picking a profile
 /// saves that pick instead.
 #[test]
@@ -3380,13 +3515,13 @@ fn an_unchanged_edit_keeps_the_default_profile_rule() {
         let FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.find_feature("Depth").unwrap().kind else { panic!("extrude") };
         profiles.clone()
     };
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     open(&mut h);
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material"}), "{:?}", commands[0]);
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material_filled"}), "{:?}", commands[0]);
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(4);
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     // Picking the plate's region again is a pick: it is saved as that pick.
     let id = h.app.session.doc.find_feature("Depth").unwrap().id;
     let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();

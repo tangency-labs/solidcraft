@@ -72,10 +72,10 @@
 //!   from the seam to the middle of the domain to exceed the scaled allowance at some
 //!   sample, so a surface nowhere wider than the gap it allows far from the origin is
 //!   not closed (every periodic answer here is one upstream gives too, and every surface
-//!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). A wide surface far
-//!   out with a seam gap under upstream's allowance is still called periodic, as
-//!   upstream. Upstream refused, or mis-seamed, faces far from the origin (a box 1e-3
-//!   wide at 1e6, 2e-4 wide at 1e5).
+//!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). Sides farther apart than
+//!   the intersection tolerance of the surface's face and the rounding of their
+//!   coordinates are no seam either (#32255). Upstream refused, or mis-seamed, faces far
+//!   from the origin (a box 1e-3 wide at 1e6, 2e-4 wide at 1e5).
 //! - **Nesting.** `StepSurface::new` returns `InvalidInput` when the base surface would nest
 //!   deeper than [`MAX_GEOMETRY_NESTING`](crate::surface::surface::p2::MAX_GEOMETRY_NESTING)
 //!   (32; upstream fixtures nest at most 3), which bounds the recursive dispatch,
@@ -170,15 +170,15 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{directional_derivs, vec_lin_comb_two_vectors};
 use crate::geom::geom_utility::p2::ContinuityType;
-use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation};
+use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation, SortedRun};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue};
 use crate::geom::object::ObjectRef;
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{
-    is_zero_to_tol, scaled_zero2, tol3d, zone_tol_3d as kernel_zone_tol_3d, ScaledZero,
-    SmallTopoType, ANG_TOL_RAD,
+    is_zero_to_tol, scaled_zero2, tol3d, xsect_tol_3d, xsect_tol_3d_from_zones,
+    zone_tol_3d as kernel_zone_tol_3d, ScaledZero, SmallTopoType, ANG_TOL_RAD,
 };
 use crate::geom::tree::{AuxDataType, NodeClass, NodeData, Tree, TreeNode, TreeOwner};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -196,6 +196,7 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::certificate::{axis_foot, meridian_collapse, on_circle, Collapse, OnCircle};
 use crate::nurbs::knots::Side;
+use crate::nurbs::srf_nurb::IsoUSpan;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::plane::Plane;
 use crate::surface::surface_cache::face_context::FaceQueries;
@@ -1906,27 +1907,7 @@ impl Surface {
         flags: EvaluateFlags,
         d: &mut [[Vec3; 2]; 2],
     ) -> Result<()> {
-        let base = match self.kind() {
-            SurfaceKind::BSpline(s) => Some(s),
-            SurfaceKind::BallPatch(s) => Some(s.net()),
-            // inherited from SmBSplineSurface, which reads m_pNurb: upstream's analytic
-            // surfaces always hold one (the port makes it on demand, kind_with_nurb)
-            SurfaceKind::Cone(_)
-            | SurfaceKind::SurfOfRevolution(_)
-            | SurfaceKind::SurfOfExtrusion(_)
-            | SurfaceKind::Sphere(_)
-            | SurfaceKind::Torus(_) => Some(self.analytic_base_with_nurb(k)?),
-            // (a procedural blend: its own EvaluateSimple, the definition's or, in a
-            // net scope, the net's)
-            SurfaceKind::Plane(_)
-            | SurfaceKind::ProceduralBlend(_)
-            | SurfaceKind::CurveBounded(_)
-            | SurfaceKind::OffsetSurface(_)
-            | SurfaceKind::SrfInVolume(_)
-            | SurfaceKind::Step(_) => None,
-        };
-        if let Some(b) = base {
-            self.check_evaluation_copy_depth(0)?;
+        if let Some(b) = self.simple_evaluation_net(k)? {
             return b.evaluate_simple_first_into(
                 uv,
                 flags.u_side == Side::Left,
@@ -1942,6 +1923,46 @@ impl Surface {
             }
         }
         Ok(())
+    }
+
+    /// The B-spline whose net [`Surface::evaluate_simple_first_into`] evaluates; `None` for a
+    /// kind that it evaluates otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Those of making an analytic surface's NURB, and of a copy nested too deep.
+    fn simple_evaluation_net(&self, k: &Kernel) -> Result<Option<&BSplineSurface>> {
+        let base = match self.kind() {
+            SurfaceKind::BSpline(s) => s,
+            SurfaceKind::BallPatch(s) => s.net(),
+            // inherited from SmBSplineSurface, which reads m_pNurb: upstream's analytic
+            // surfaces always hold one (the port makes it on demand, kind_with_nurb)
+            SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => self.analytic_base_with_nurb(k)?,
+            // (a procedural blend: its own EvaluateSimple, the definition's or, in a
+            // net scope, the net's)
+            SurfaceKind::Plane(_)
+            | SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::Step(_) => return Ok(None),
+        };
+        self.check_evaluation_copy_depth(0)?;
+        Ok(Some(base))
+    }
+
+    /// The line of constant `uv.x` over the inside of the v knot span that holds `uv.y`: its
+    /// points are bit for bit those of [`Surface::evaluate_simple_first_into`] from the left
+    /// in u with only the upper half, without finding the spans and reading the control
+    /// points again at each. `None` for a surface that is not evaluated from a net, and
+    /// where its evaluation fails.
+    #[must_use]
+    pub fn iso_u_span(&self, k: &Kernel, uv: Point2) -> Option<IsoUSpan> {
+        self.simple_evaluation_net(k).ok()??.iso_u_span(uv)
     }
 
     /// The UV direction that the tangent plane maps onto `vec` (its projection) at
@@ -2782,6 +2803,13 @@ impl Surface {
             {
                 Ok(None)
             }
+            // Not upstream: a point moves along the surface's normal, which lies in the plane
+            // through the axis and that point. Moving the generator within the frame's x-z
+            // plane is that only for a generator lying in it; any other takes the surface
+            // offset by its own normals
+            SurfaceKind::SurfOfRevolution(s) if !s.planar_generator() => {
+                base_create_offset_surface(k, self, signed_offset_distance).map(Some)
+            }
             SurfaceKind::SurfOfRevolution(s) => Ok(Some(Self::from(s.create_offset_surface(
                 k,
                 signed_offset_distance,
@@ -2804,9 +2832,20 @@ impl Surface {
             SurfaceKind::BallPatch(s) => Ok(Some(Self::from(
                 s.create_offset_surface(k, signed_offset_distance)?,
             ))),
+            // Not upstream (#42251): the surface a ball rolls out at a tight corner offsets to
+            // the same surface of a smaller or larger ball, exactly
+            SurfaceKind::BSpline(net) => {
+                match crate::blend::blend_corner::tight_spec::offset_ball_patch(
+                    net,
+                    signed_offset_distance,
+                    approx_tol_3d,
+                )? {
+                    Some(offset) => Ok(Some(Self::from(offset))),
+                    None => base_create_offset_surface(k, self, signed_offset_distance).map(Some),
+                }
+            }
             // (SmSurfOfExtrusion's override is commented out upstream)
-            SurfaceKind::BSpline(_)
-            | SurfaceKind::ProceduralBlend(_)
+            SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::SurfOfExtrusion(_)
             | SurfaceKind::CurveBounded(_)
             | SurfaceKind::Step(_)
@@ -3233,7 +3272,9 @@ impl Surface {
     /// directions (to the angle tolerance, checked again unitised). A surface whose
     /// squared gap exceeds `SM_EFF_ZERO` (the allowance at the origin) must also reach
     /// farther than the scaled zero from the seam somewhere (its squared chord to the
-    /// middle of the domain across it exceeds it at some sample, #18634).
+    /// middle of the domain across it exceeds it at some sample, #18634), and its two sides
+    /// must lie within the tolerance at which two curves are one
+    /// ([`Surface::sides_are_one_curve`], #32255).
     ///
     /// Upstream ignores the evaluation statuses and goes on with what a failed
     /// evaluation left; here, as the fork (WR-663, tangency-labs/smlib 21dcf69), a
@@ -3288,7 +3329,7 @@ impl Surface {
 
             // Check position difference.
             let gap = (p_min[0][0] - p_max[0][0]).length_squared();
-            if gap > scaled_zero {
+            if gap > scaled_zero || !self.sides_are_one_curve(k, gap, scaled_zero) {
                 return Ok(false);
             }
             gap_square = gap_square.max(gap);
@@ -3332,6 +3373,28 @@ impl Surface {
         // periodic and its face reported a crossed or missing seam). A surface whose gap
         // is within `SM_EFF_ZERO` keeps upstream's answer wherever it lies.
         Ok(wide || gap_square <= EFF_ZERO) // passed all tests
+    }
+
+    /// Whether two sides of the surface whose squared distance is `gap_square` can be one seam:
+    /// their distance is within the intersection tolerance of two edges of the surface's face
+    /// (twice its zone tolerance) and the rounding of their coordinates, for which `scaled_zero`,
+    /// `SM_EFF_ZERO * (1 + max |P|)`, stands as a length. Farther apart the sides are two curves
+    /// with a slit between them.
+    ///
+    /// Not upstream: [`Surface::is_periodic`] compares the squared gap with `scaled_zero`,
+    /// which admits gaps of `1e-6 sqrt(1 + max |P|)`: 4.5e-4 at 2e5 from the origin. A tube
+    /// turned 359.999 degrees there, its start and end 1.7e-4 apart at radius 10, was taken for
+    /// a closed one, and its face reported a crossed and a missing seam (#32255). At the default
+    /// tolerance this changes no answer within 399 of the origin.
+    fn sides_are_one_curve(&self, k: &Kernel, gap_square: f64, scaled_zero: f64) -> bool {
+        let within = |xsect_tol: f64| {
+            let tol = xsect_tol + scaled_zero;
+            gap_square <= tol * tol
+        };
+        // (a face whose tolerance is not known proves no slit)
+        within(xsect_tol_3d(k, SmallTopoType::NormalSize))
+            || zone_tol_3d(k, self)
+                .map_or(true, |zone| within(xsect_tol_3d_from_zones(k, zone, zone)))
     }
 
     /// Whether the surface over `uv_domain` (default the natural domain) degenerates
@@ -4018,6 +4081,12 @@ pub fn base_is_degenerate_curve(
 /// two crossings of the boundary of `trim_domain` (`FindUVCurveIvlInDomain`): the
 /// curve is split at its intersections with the four domain sides (2D lines).
 ///
+/// Not upstream (#36577): a curve that runs along a side, a hair outside it, passes the
+/// domain's corner just past the end of the next side, and no split is found there. The
+/// piece it is on then runs far out of the domain, and the edge was cut short at the last
+/// split before it. Such a piece is split again by the sides run on past the corners by the
+/// UV point tolerance ([`splits_past_corners`]).
+///
 /// # Errors
 ///
 /// Those of the intersections; `SM_ERR` when no piece contains `param_inside`.
@@ -4093,18 +4162,50 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
                 Ok(true)
             };
             let (mut first, mut last) = (lo, hi);
-            if inside(lo, hi)? {
-                for &before in segments.get(..at).unwrap_or_default().iter().rev() {
-                    if !inside(before, first)? {
-                        break;
+            if !inside(lo, hi)? {
+                // the asked piece may itself run out past a corner: its part between the
+                // crossings there, where that lies inside
+                let cuts = splits_past_corners::<O>(k, uv_curve, lo, hi, trim_domain)?;
+                for c in cuts.windows(2) {
+                    let &[a, b] = c else { continue };
+                    if a <= param_inside && param_inside < b && inside(a, b)? {
+                        (first, last) = (a, b);
                     }
-                    first = before;
+                }
+            }
+            if inside(first, last)? {
+                for &before in segments.get(..at).unwrap_or_default().iter().rev() {
+                    if inside(before, first)? {
+                        first = before;
+                        continue;
+                    }
+                    if !leaves_side(k, uv_curve, first, true, trim_domain)? {
+                        let cuts =
+                            splits_past_corners::<O>(k, uv_curve, before, first, trim_domain)?;
+                        for &cut in cuts.iter().rev().skip(1) {
+                            if !inside(cut, first)? {
+                                break;
+                            }
+                            first = cut;
+                        }
+                    }
+                    break;
                 }
                 for &after in segments.get(at + 2..).unwrap_or_default() {
-                    if !inside(last, after)? {
-                        break;
+                    if inside(last, after)? {
+                        last = after;
+                        continue;
                     }
-                    last = after;
+                    if !leaves_side(k, uv_curve, last, false, trim_domain)? {
+                        let cuts = splits_past_corners::<O>(k, uv_curve, last, after, trim_domain)?;
+                        for &cut in cuts.iter().skip(1) {
+                            if !inside(last, cut)? {
+                                break;
+                            }
+                            last = cut;
+                        }
+                    }
+                    break;
                 }
             }
             let mut ivl = Extent1d::new();
@@ -4120,6 +4221,75 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
             param: param_inside,
         },
     ))
+}
+
+/// The least slope, against its own length, at which a UV curve leaves a domain's side for
+/// good ([`leaves_side`]): a trim's fitting noise along a side (1e-9 over 1e-2) is far below.
+const LEAVES_SIDE_SLOPE: f64 = 1.0e-3;
+
+/// Whether `uv_curve` at `t`, on a side of `domain`, heads out through it, in the direction of
+/// falling parameters where `back`; `false` where it runs along the side. Not upstream.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn leaves_side(
+    k: &Kernel,
+    uv_curve: &Curve,
+    t: f64,
+    back: bool,
+    domain: &Extent2d,
+) -> Result<bool> {
+    let at = uv_curve.evaluate(k, t, 1, !back, true)?;
+    let (Some(&q), Some(&d)) = (at.first(), at.get(1)) else {
+        return Ok(false);
+    };
+    let d = if back { -d } else { d };
+    let least = LEAVES_SIDE_SLOPE * d.length();
+    let near = EFF_ZERO_SQRT * (1.0 + q.max_dimension());
+    let (min, max) = (domain.min(), domain.max());
+    Ok((q.x - min.x <= near && -d.x > least)
+        || (max.x - q.x <= near && d.x > least)
+        || (q.y - min.y <= near && -d.y > least)
+        || (max.y - q.y <= near && d.y > least))
+}
+
+/// `a`, `b` and the parameters between them where `uv_curve` crosses the sides of `domain`,
+/// each side run on past its corners by the UV point tolerance, in order. Not upstream.
+///
+/// # Errors
+///
+/// Those of the intersections.
+fn splits_past_corners<O: SolutionObject>(
+    k: &Kernel,
+    uv_curve: &Curve,
+    a: f64,
+    b: f64,
+    domain: &Extent2d,
+) -> Result<Vec<f64>> {
+    let mut splits = vec![a, b];
+    let (min, max) = (domain.min(), domain.max());
+    let reach = |p: f64, q: f64| EFF_ZERO_SQRT * (1.0 + p.abs().max(q.abs()));
+    let (ru, rv) = (reach(min.x, max.x), reach(min.y, max.y));
+    let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+    let sides = [
+        (p(min.x, min.y - rv), p(min.x, max.y + rv)),
+        (p(min.x - ru, min.y), p(max.x + ru, min.y)),
+        (p(max.x, max.y + rv), p(max.x, min.y - rv)),
+        (p(max.x + ru, max.y), p(min.x - ru, max.y)),
+    ];
+    for (start, end) in sides {
+        intersect_curve_and_split::<O>(
+            k,
+            uv_curve,
+            &Extent1d::from_min_max(a, b),
+            &Line::from_points(start, end, 3),
+            &Extent1d::from_min_max(0.0, 1.0),
+            domain.scaled_zero(),
+            &mut splits,
+        )?;
+    }
+    Ok(splits)
 }
 
 /// The normal section of a surface evaluation in `direction`
@@ -4661,6 +4831,8 @@ pub struct CsiGlobalSolver<'t, 's, O> {
     /// solutions name (`IdenticalSolutions` reads them through upstream's objects);
     /// `None` reads them from the handles themselves.
     pub operands: Option<SolveOperands<O>>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    pub(super) run: Option<SortedRun<O>>,
 }
 
 impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
@@ -4687,6 +4859,7 @@ impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
             interval,
             uv_domain,
             operands: None,
+            run: None,
         }
     }
 }

@@ -1180,9 +1180,25 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
         json!({"control": "label", "id": "a", "text": {"bind": "relative"}}),
         json!({"control": "label", "id": "a", "Text": "x"}),
         json!({"control": "label", "id": "a", "text": ["no", "lists"]}),
+        json!({"control": "label", "id": "a", "text": "x", "role": null}),
+        json!({"control": "label", "id": "a", "text": "x", "style": {"error": "x"}}),
         json!("not a node"),
     ] {
         assert!(parse(&root(refused.clone())).is_err(), "{refused}");
+    }
+    // A control this app doesn't know installs, as before: only its panel says so.
+    assert!(parse(&root(json!({"control": "color-wheel", "id": "a"}))).is_ok());
+    // Version 3's kit calls take any JSON and snake_case names; version 2 has neither.
+    for (tree, version_3) in [
+        (json!({"control": "text_area", "id": "a"}), true),
+        (json!({"control": "text", "id": "a", "style": {"report": ["x", null]}}), true),
+        (json!({"control": "text", "id": "a", "style": {"report": ["no\u{7}bells"]}}), false),
+        (json!({"control": "text", "id": "a", "text": {"bind": "relative"}}), false),
+    ] {
+        let mut value = root(tree);
+        assert!(parse(&value).is_err(), "{value}");
+        value["runtime"]["ui"]["ui_version"] = json!(3);
+        assert_eq!(parse(&value).is_ok(), version_3, "{value}");
     }
     let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
     for level in 0..ui::CONTROLS_MAX_DEPTH {
@@ -2661,6 +2677,19 @@ fn theme_files_must_be_theme_json() {
     assert!(theme::check_file("night", b"not json").is_err());
     let big = format!(r#"{{"format":"solidcraft-theme/1","name":"N","pad":"{}"}}"#, "x".repeat(theme::MAX_THEME_BYTES));
     assert!(matches!(theme::check_file("night", big.as_bytes()), Err(HostError::LimitExceeded { .. })));
+}
+
+#[test]
+fn a_byte_order_mark_is_not_part_of_a_manifest_or_theme_file() {
+    let marked = |bytes: &[u8]| [b"\xEF\xBB\xBF".as_slice(), bytes].concat();
+    let text = serde_json::to_vec(&manifest()).unwrap();
+    assert_eq!(parse_manifest(&marked(&text), "sample").unwrap().id, parse_manifest(&text, "sample").unwrap().id);
+    // An old plugin with the mark is still told what is wrong with it.
+    let mut old = manifest();
+    old["runtime"]["api"] = json!("craft:plugin@0.0.1");
+    let refused = parse_manifest(&marked(&serde_json::to_vec(&old).unwrap()), "sample").unwrap_err();
+    assert!(matches!(refused, HostError::UnsupportedCapability { .. }), "{refused}");
+    theme::check_file("night", &marked(br#"{"format":"solidcraft-theme/1","name":"Night","base":"dark"}"#)).unwrap();
 }
 
 #[test]

@@ -125,6 +125,39 @@ pub(crate) fn curve_axis_range(curve: &Curve, interval: [f64; 2], origin: Vec3, 
     range.is_finite().then_some(range)
 }
 
+/// Whether every curve of `a` is proved to keep clear of every curve of `b` by more than their
+/// reaches together ([`solidcore::curve::curve::Curve::proved_apart`], on enclosing hulls, never
+/// samples). Each is a curve, its interval and its reach (how far round it counts as on it).
+/// `false` where a pair is not proved, a curve cannot be made, or there are more than
+/// [`MAX_APART_PAIRS`] pairs.
+pub(crate) fn curves_apart(a: &[(&Curve, [f64; 2], f64)], b: &[(&Curve, [f64; 2], f64)]) -> Result<bool, Error> {
+    if a.len().saturating_mul(b.len()) > MAX_APART_PAIRS {
+        return Ok(false);
+    }
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        kernel.set_cancel_token(token);
+    }
+    let made = |curves: &[(&Curve, [f64; 2], f64)]| {
+        curves
+            .iter()
+            .map(|&(curve, on, reach)| Some((solidcore::curve::from_parameters::from_parameters(&kernel, &c::curve(curve).ok()?, on).ok()?, reach)))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(a), Some(b)) = (made(a), made(b)) else { return Ok(false) };
+    for (p, p_reach) in &a {
+        for (q, q_reach) in &b {
+            if !p.curve.proved_apart(&kernel, p.interval, &q.curve, q.interval, p_reach + q_reach).map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Most pairs of curves [`curves_apart`] looks at.
+const MAX_APART_PAIRS: usize = 10_000;
+
 /// A record curve over an interval of its parameter, made the kernel's once to drop points onto
 /// ([`Self::nearest`]).
 pub(crate) struct CurveNearest {
@@ -239,6 +272,12 @@ impl SurfaceEval {
     pub(crate) fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
         self.0.point(uv).map(c::record_vec3)
     }
+    /// A certified bound on how far the surface moves when a point of the strip `along` × `across`
+    /// moves along `d` by at most `o` within it, on each knot span the strip meets by itself
+    /// ([`k::SurfaceEval::piece_shift_bound`]); refused where it is not decided.
+    pub(crate) fn piece_shift_bound(&self, d: usize, along: [f64; 2], across: [f64; 2], o: f64) -> Result<f64, String> {
+        self.0.piece_shift_bound(d, along, across, o).map_err(|e| e.to_string())
+    }
     pub(crate) fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
         self.0.derivs(u, v).map(|(p, su, sv)| (c::record_vec3(p), c::record_vec3(su), c::record_vec3(sv)))
     }
@@ -350,7 +389,7 @@ pub(crate) fn sign_cells_estimate(record: &solidcore_record::brep::Brep, shell: 
                 let curve = record
                     .edges
                     .get(used.edge as usize)
-                    .map_or(0, |edge| curve_controls(&edge.curve).max(edge.nurbs.as_ref().map_or(0, curve_controls)));
+                    .map_or(0, |edge| curve_controls(&edge.curve).max(edge.nurbs.as_deref().map_or(0, curve_controls)));
                 big |= n.max(curve) > SMALL_NET;
                 // the use's pieces (its pcurve as the kernel makes it has the edge's), and half
                 // the edge's gap: its two uses share it
@@ -709,7 +748,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
     let mut evaluations = 0usize;
     for side in faces {
         let face = record.faces.get(side.face as usize)?;
-        let on = face.nurbs.as_ref().unwrap_or(&face.surface);
+        let on = face.nurbs.as_deref().unwrap_or(&face.surface);
         let (u_lines, v_lines) = knot_lines(on);
         let v0 = face.domain.get(1)?.first().copied()?;
         let mut loops = Vec::new();
@@ -739,7 +778,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
         if token.as_ref().is_some_and(|t| t.check("STEP shell volume estimate").is_err()) {
             return None;
         }
-        let on = plan.face.nurbs.as_ref().unwrap_or(&plan.face.surface);
+        let on = plan.face.nurbs.as_deref().unwrap_or(&plan.face.surface);
         let eval = k::SurfaceEval::new(&c::surface(on).ok()?).ok()?;
         let loops: Vec<Vec<(&k::Curve2, bool, usize)>> =
             plan.loops.iter().map(|lp| lp.iter().map(|(pc, forward, pieces)| (pc, *forward, *pieces)).collect()).collect();
@@ -798,7 +837,6 @@ fn lines_within(lines: &[f64], [lo, hi]: [f64; 2]) -> usize {
 
 fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_nets: bool) -> Result<bool, Error> {
     use solidcore::mass::enclosure::{EnclosureStop, VolumeSign, volume_sign, volume_sign_within_cells};
-    use solidcore_record::brep::Region;
 
     let (big, estimate) = sign_cells_estimate(record, shell);
     let bounded = big || cap_small_nets;
@@ -815,9 +853,7 @@ fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_net
         kernel.set_cancel_token(token);
     }
     let shell = u32::try_from(shell).map_err(|_| "too many shells".to_string())?;
-    let mut single = record.clone();
-    single.regions = vec![Region { shells: vec![shell], void: false }, Region { shells: vec![shell], void: false }];
-    let single = single.canonical().map_err(|e| e.to_string())?.brep;
+    let single = record.shell_alone(shell).map_err(|e| e.to_string())?.brep;
     let mut body = c::brep::to_kernel_body(&mut kernel, &single, true).map_err(|e| e.to_string())?;
     let sign = if bounded {
         volume_sign_within_cells(&kernel, &mut body, SHELL_SIGN_CELLS)
@@ -965,4 +1001,42 @@ pub(crate) fn recognise_revolved_bspline(mapped: &Surface) -> Result<Option<(Sur
         return Ok(None);
     };
     Ok(Some((rec, flip)))
+}
+
+/// Runs `f` on a kernel under the caller's active cancel token, as [`recognise_revolved_bspline`]
+/// does: cancellation, a fuel stop and an unported path are passed on, any other refusal is `None`.
+fn on_kernel<T>(what: &'static str, f: impl FnOnce(&solidcore::kernel::Kernel) -> solidcore::Result<Option<T>>) -> Result<Option<T>, String> {
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        token.check(what).map_err(|e| e.to_string())?;
+        kernel.set_cancel_token(token);
+    }
+    match f(&kernel) {
+        Ok(found) => Ok(found),
+        Err(e @ (solidcore::SolidError::Cancelled { .. } | solidcore::SolidError::OutOfFuel { .. } | solidcore::SolidError::Unported { .. })) => {
+            Err(e.to_string())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Where a spline record over `domain` is below tangent continuity
+/// ([`solidcore::surface::face_surface::spline_creases`]); `None` for any other surface and where
+/// the kernel cannot read it. Errors as [`on_kernel`].
+pub(crate) fn spline_creases(surface: &Surface, domain: [[f64; 2]; 2]) -> Result<Option<solidcore::surface::face_surface::Creases>, String> {
+    let Ok(label) = c::surface(surface) else {
+        return Ok(None);
+    };
+    on_kernel("STEP spline creases", |k| solidcore::surface::face_surface::spline_creases(k, &label, domain))
+}
+
+/// A spline record over `domain` kept to `piece` ([`solidcore::surface::face_surface::spline_piece`]):
+/// the same points and parameters. `None` where the kernel cannot make it or would not keep the
+/// piece as asked (a bound with a second knot beside it). Errors as [`on_kernel`].
+pub(crate) fn spline_piece(surface: &Surface, domain: [[f64; 2]; 2], piece: [[f64; 2]; 2]) -> Result<Option<Surface>, String> {
+    let Ok(label) = c::surface(surface) else {
+        return Ok(None);
+    };
+    let made = on_kernel("STEP spline piece", |k| solidcore::surface::face_surface::spline_piece(k, &label, domain, piece))?;
+    Ok(made.and_then(|piece| c::record_surface(piece).ok()))
 }
