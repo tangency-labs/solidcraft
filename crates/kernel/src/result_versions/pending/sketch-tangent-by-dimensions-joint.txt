@@ -1,0 +1,1 @@
+sketch: a joint that other dimensions alone make tangent, as a slot's width and radius do, is placed at the touching point, so a later sketch that reads the round follows (#44664)

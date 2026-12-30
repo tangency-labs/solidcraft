@@ -621,8 +621,8 @@ fn slot(length: f64, r: f64) -> (Sketch, usize, [[usize; 3]; 2]) {
 /// that reads the arc (its middle, level with its centre) could then not be solved.
 #[test]
 fn a_slot_made_longer_keeps_its_ends_joints_right_above_and_below_the_centre() {
-    for (r, length) in [(10.0, 200.0), (2.0, 30.0), (50.0, 400.0)] {
-        for longer in [0.1, 1.0, 20.0, 200.0] {
+    for (r, length) in [(10.0, 200.0), (2.0, 30.0), (50.0, 400.0), (8.0, 130.0)] {
+        for longer in [0.1, 1.0, 7.0, 20.0, 200.0] {
             let (mut sk, dimension, ends) = slot(length, r);
             assert!(solve(&mut sk).ok());
             let old = sk.driving_values();

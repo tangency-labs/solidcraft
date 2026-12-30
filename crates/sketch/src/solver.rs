@@ -2436,12 +2436,77 @@ fn polish(
     #[cfg(test)]
     let _quiet = lm_vars::Quiet::new();
     if !budget.counts_numeric() {
-        return lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, None, false, tol).map_or(residual, |(_, r)| r);
+        let left = lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, None, false, tol).map_or(residual, |(_, r)| r);
+        return settle_double_roots(sk, lay, blocks, vars, x, col, left, tol, &mut None);
     }
     let mut meter = Budget::new(if budget.numeric_stops() { budget.numeric_left().unwrap_or(0) } else { usize::MAX });
     let out = lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, Some(&mut meter), false, tol);
+    let left = settle_double_roots(sk, lay, blocks, vars, x, col, out.map_or(residual, |(_, r)| r), tol, &mut Some(&mut meter));
     budget.charge_numeric(meter.spent());
-    out.map_or(residual, |(_, r)| r)
+    left
+}
+
+/// The damping of [`settle_double_roots`]' step, between the squared slopes of what it settles
+/// (`t² / r²` for a joint `t` off along a round of radius `r`: 1e-11 and up where LM stops) and
+/// those the difference quotients' rounding gives a direction the constraints leave free (about
+/// 1e-18).
+const DOUBLE_ROOT_DAMPING: f64 = 1e-14;
+
+/// Put what the constraints hold only at a double root where they hold it. A line's end on a
+/// round, held at the round's radius from its centre by other dimensions (a slot's width and
+/// radius), is such a place: `t` mm beside it the residual is only `t² / 2r`, so LM stops, all
+/// residuals below [`TOL`], up to 1e-4 mm away (#44664), and its damping is far above the slope
+/// left there, so more of its iterations do not come closer. Newton's step goes half way to a
+/// double root: twice that step lands on it. The step has no part along what the constraints
+/// leave free. It is kept, with [`polish`]'s iterations for the other residuals after it, only
+/// when it at least halves the largest residual, `residual`; returns the largest one left.
+fn settle_double_roots(
+    sk: &Sketch,
+    lay: &Layout,
+    blocks: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    x: &mut [f64],
+    col: &[usize],
+    residual: f64,
+    tol: f64,
+    budget: &mut Option<&mut Budget>,
+) -> f64 {
+    let n = vars.len();
+    if !(residual >= tol && residual < TOL) || n > redundancy::MAX_REDUNDANCY_VARS || cancelled() {
+        return residual;
+    }
+    let evaluation = residual_work(lay, blocks).saturating_mul(n.saturating_mul(2).saturating_add(1));
+    if !within_budget(budget, n.saturating_mul(n).saturating_mul(n).saturating_mul(2).saturating_add(evaluation)) {
+        return residual;
+    }
+    let (r, j, _) = local_system(sk, lay, blocks, x, col, n);
+    let mut g = vec![0.0; n];
+    let a = normal_equations(&j, &r, n, &mut g);
+    let mut damped = a.clone();
+    for i in 0..n {
+        damped.add(i, i, DOUBLE_ROOT_DAMPING);
+    }
+    let Some(newton) = solve_unless(damped.clone(), g.clone(), &mut 0.0, &cancelled) else { return residual };
+    // Once more through the damped inverse: what the rows hold passes, what they leave free does not.
+    let through = |v: &[f64]| -> Vec<f64> { (0..n).map(|i| v.iter().enumerate().map(|(k, v)| a.get(i, k) * v).sum()).collect() };
+    let Some(mut step) = solve_unless(damped, through(&newton), &mut 0.0, &cancelled) else { return residual };
+    // Newton's length along it, which the damping shortened, twice.
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let length = -2.0 * dot(&g, &step) / dot(&step, &through(&step));
+    if !length.is_finite() {
+        return residual;
+    }
+    for s in &mut step {
+        *s *= length;
+    }
+    let mut saved = Vec::new();
+    take_step(x, vars, &step, &mut saved);
+    let left = lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, budget.as_deref_mut(), false, tol).map_or(f64::INFINITY, |(_, r)| r);
+    if left <= 0.5 * residual {
+        return left;
+    }
+    put_back(x, vars, &saved);
+    residual
 }
 
 /// [`lm_run`]'s iteration, until every residual is below `tol`.

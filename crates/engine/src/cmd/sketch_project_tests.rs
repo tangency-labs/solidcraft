@@ -10732,3 +10732,61 @@ fn a_saved_0_75_projected_closed_control_spline_keeps_its_open_reading_and_follo
     assert!(fresh_sk.links[0].closed_control_spline);
     assert!(matches!(fresh_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: true, .. }));
 }
+
+/// A slot-shaped plate `length` long, `2 r` wide and 6 mm thick, its length the parameter `L`, and a
+/// later sketch on its right end: a line from the projected end's centre to its middle, held level,
+/// and a 3 mm radius hole round the centre, cut through the plate. Returns the later sketch.
+fn slot_plate_with_a_hole_in_its_end(s: &mut Session, length: f64, r: f64) -> String {
+    let (right, top) = (length - r, 2.0 * r);
+    run(s, "parameters.add", json!({"name": "L", "expression": format!("{length} mm")}));
+    run(s, "sketch.create", json!({"name": "Outline", "plane": "XY", "project_edges": false}));
+    run(s, "sketch.line", json!({"points": [[r, 0], [right, 0]], "ids": ["a"]}));
+    run(s, "sketch.arc.center_point", json!({"center": [r, r], "start": [r, top], "end": [r, 0], "clockwise": false, "id": "l"}));
+    run(s, "sketch.line", json!({"points": [[r, top], [right, top]], "ids": ["b"]}));
+    run(s, "sketch.arc.center_point", json!({"center": [right, r], "start": [right, 0], "end": [right, top], "clockwise": false, "id": "r"}));
+    run(s, "sketch.line", json!({"points": [[0, r], [length, r]], "ids": ["x"], "construction": true}));
+    run(s, "sketch.constraint.horizontal", json!({"line": "a"}));
+    run(s, "sketch.constraint.horizontal", json!({"line": "b"}));
+    run(s, "sketch.constraint.coincident", json!({"a": "l", "b": "x.start"}));
+    run(s, "sketch.constraint.coincident", json!({"a": "r", "b": "x.end"}));
+    run(s, "sketch.dimension", json!({"entities": ["r"], "type": "radius", "value": r}));
+    run(s, "sketch.dimension", json!({"entities": ["l"], "type": "radius", "value": r}));
+    run(s, "sketch.dimension", json!({"entities": ["a", "b"], "type": "distance", "value": top}));
+    run(s, "sketch.dimension", json!({"entities": ["x.start", "x.end"], "type": "distance", "value": "L"}));
+    run(s, "sketch.constraint.tangent", json!({"a": "a", "b": "r"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Outline", "distance": "6 mm", "operation": "new", "name": "Plate"}));
+    run(s, "sketch.create", json!({"name": "Later", "plane": "XY", "project_edges": false}));
+    run(s, "sketch.arc.center_point", json!({"center": [right, r], "start": [right, 0], "end": [right, top], "clockwise": false, "id": "q"}));
+    run(s, "sketch.line", json!({"points": [[right, r], [length, r]], "ids": ["m"], "construction": true}));
+    run(s, "sketch.circle.center", json!({"center": [right, r], "radius": 3, "id": "hole"}));
+    run(s, "sketch.project", json!({"construction": true, "refs": [{"edge": [length, r, 0]}]}));
+    run(s, "sketch.constraint.horizontal", json!({"line": "m"}));
+    run(s, "sketch.constraint.coincident", json!({"a": "a1", "b": "q"}));
+    run(s, "sketch.constraint.midpoint", json!({"a": "m.end", "b": "a1"}));
+    run(s, "sketch.finish", json!({}));
+    "Later".to_string()
+}
+
+/// #44664: the plate's outline was solved 1e-4 mm beside its tangent joint, so the middle of its
+/// projected end was not level with the centre and the later sketch stayed where the plate had been.
+/// A plate `grown` longer grows by half of that at each end.
+#[test]
+fn a_sketch_on_a_slot_plates_round_end_follows_when_the_plate_grows() {
+    for (length, r, grown) in [(200.0, 10.0, 0.1), (200.0, 10.0, 1.0), (200.0, 10.0, 20.0), (200.0, 10.0, 200.0), (130.0, 8.0, 7.0)] {
+        let mut s = Session::default();
+        let later = slot_plate_with_a_hole_in_its_end(&mut s, length, r);
+        run(&mut s, "parameters.change", json!({"name": "L", "expression": format!("{} mm", length + grown)}));
+        let sketch = run(&mut s, "sketch.inspect", json!({"sketch": later}));
+        assert_eq!(sketch["failing"], json!([]), "{length} + {grown}: {sketch}");
+        let id = s.doc.features.iter().find(|f| f.name == "Later").unwrap().id;
+        let state = s.model.state();
+        let sk = &state.sketch(id).unwrap().sketch;
+        let curve = |id: &str| sk.curves.iter().position(|c| c.id == id).unwrap();
+        let centre = sk.center(curve("hole")).unwrap();
+        assert!((centre.x - (length - r + grown / 2.0)).abs() < 1e-4, "{length} + {grown}: the hole is at {centre:?}");
+        let solidcraft_sketch::CurveKind::Line { b, .. } = sk.curves[curve("m")].kind else { panic!("line") };
+        let end = sk.points[b].pos;
+        assert!((end.x - (length + grown / 2.0)).abs() < 1e-4, "{length} + {grown}: the line ends at {end:?}");
+    }
+}
