@@ -7731,9 +7731,9 @@ fn move_face_carries_a_flank_that_offset_face_moved() {
             let i = nut.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
             solidcraft_doc::naming::face_names(nut)[i].clone()
         };
+        // the same flank both times, by its name: the first swept face may be the other one by then
         let face = flank(&s);
         run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [face], "distance": distance}));
-        let face = flank(&s);
         run(&mut s, "solid.transform_face", json!({"body": "Nut", "face": face, "translate": [0, 0, rise]}));
         let got = exact_volume(&s, "Nut");
         assert!((got - want).abs() < 5e-7 * want, "{designation}: {got} for {want}");
