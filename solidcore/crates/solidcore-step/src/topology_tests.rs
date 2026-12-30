@@ -2605,6 +2605,7 @@ fn scaled_cut_ball_round_trip(case: &str, radius: f64, corner: V, size: V, map: 
         faces: Vec::new(),
         layer: String::new(),
         material: None,
+        hidden: false,
     };
     let text =
         crate::write::product::bodies(vec![export], &crate::write::product::Header::default()).unwrap_or_else(|e| panic!("{case}: export: {e:?}"));
