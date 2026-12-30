@@ -1573,6 +1573,8 @@ solid.revolve .axis<RevolveAxis>.origin<PointExpr3>.z LengthExpr
 solid.revolve .axis<RevolveAxis>.origin<PointExpr3>[] LengthExpr
 solid.revolve .face Point3
 solid.revolve .profiles<Profiles>[].point Point2
+solid.revolve .thickness LengthExpr
+solid.revolve .thickness2 LengthExpr
 solid.revolve .to Point3
 solid.revolve .to.face Point3
 solid.revolve .to.plane<Plane>.origin PointExpr3
@@ -1646,6 +1648,8 @@ solid.split_face .tool<ToolFace>.point Point3
 solid.sweep .face Point3
 solid.sweep .path_edges<PathEdgePoints>[] Point3
 solid.sweep .profiles<Profiles>[].point Point2
+solid.sweep .thickness LengthExpr
+solid.sweep .thickness2 LengthExpr
 solid.tab_slot .bit_diameter LengthExpr
 solid.tab_slot .clearance LengthExpr
 solid.tab_slot .end_distance LengthExpr

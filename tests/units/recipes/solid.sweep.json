@@ -238,5 +238,185 @@
       }
     ],
     "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sweep",
+      "params": {
+        "path": [
+          "p1"
+        ],
+        "path_sketch": "Path",
+        "sketch": "S",
+        "thickness": "$V",
+        "thin": true
+      }
+    },
+    "field": ".thickness",
+    "read": {
+      "bbox": "y",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XZ"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "p1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              "2 in"
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sweep",
+      "params": {
+        "path": [
+          "p1"
+        ],
+        "path_sketch": "Path",
+        "side": "two_sides",
+        "sketch": "S",
+        "thickness": "0.1 in",
+        "thickness2": "$V",
+        "thin": true
+      }
+    },
+    "field": ".thickness2",
+    "read": {
+      "bbox": "y",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 8.89,
+        "text": 8.89,
+        "unit": 8.89
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XZ"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "p1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              0,
+              "2 in"
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
   }
 ]
