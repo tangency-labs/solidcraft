@@ -12300,9 +12300,10 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
         None => {
             if suggested.as_deref() != Some(name.as_str()) {
                 // A name belongs to the component that holds the feature (#11258): a new feature
-                // goes into the active component.
+                // goes into the active component, or into one of its own, where every name is free.
                 let component = app.session.active_component;
                 if !extrude
+                    && !crate::dialogs_new_component::chosen(d)
                     && app.session.doc.features.iter().any(|f| f.component == component && solidcraft_engine::doc::same_feature_name(&f.name, &name))
                 {
                     return Err(format!("another feature is called `{name}`"));

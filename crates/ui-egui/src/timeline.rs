@@ -4754,6 +4754,19 @@ mod tests {
             let found = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(label));
             found.map(|(_, n)| (!n.is_disabled(), n.description().map(str::to_string)))
         }
+        fn painted(h: &Harness, text: &str) -> bool {
+            let mut found = false;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    found |= matches!(shape, egui::Shape::Text(t) if t.galley.text() == text);
+                });
+            }
+            found
+        }
+        let mut along = three_boxes(false);
+        along.step(&json!({"click": {"handle": "timeline:Third"}, "button": "right"})).unwrap();
+        assert!(painted(&along, "Rename") && painted(&along, "F2"));
+        drop(along);
         let mut h = three_boxes(true);
         h.step(&json!({"click": {"handle": "timeline:First"}})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:Second"}, "ctrl": true})).unwrap();
@@ -4776,6 +4789,8 @@ mod tests {
         for label in ["Edit Feature", "Rename Feature", "Suppress Feature", "Roll Back Here"] {
             assert_eq!(row(&h, label).map(|(enabled, _)| enabled), Some(true), "{label}");
         }
+        // F2 doesn't reach this menu while it is open, so only the horizontal History's shows it.
+        assert!(painted(&h, "Rename Feature") && !painted(&h, "F2"));
         h.step(&json!({"key": "Escape"})).unwrap();
 
         // One feature's message is not offered for two.

@@ -1326,6 +1326,8 @@ fn feature_row_body(
         }
         if let Some(rename) = menu.iter_mut().find(|item| item.id == "ui.rename") {
             rename.label = "Rename Feature".into();
+            // F2 does not reach this menu while it is open, so the row must not promise it.
+            rename.shortcut.clear();
         }
         if let Some(roll) = menu.iter_mut().find(|item| item.id == "timeline.roll_to") {
             roll.label = "Roll Back Here".into();
