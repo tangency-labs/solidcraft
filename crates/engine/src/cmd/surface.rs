@@ -14051,8 +14051,8 @@ mod tests {
     /// Saved by the 0.69.0 release: a 40 x 20 sheet with a hole of diameter 10 about (15, 10), its
     /// Extend by 2 picked at (20, 10), which is the hole's edge since the parameters W and C
     /// changed (it was the outline's), so the feature failed there: 800 - 25 pi, saved with its
-    /// error. Opened, it is shown as saved; rebuilt, it says the sheet came out differently and keeps
-    /// it, and Undo shows it rebuilt: the hole 6 across, 800 - 9 pi.
+    /// error. Opened, it is shown as saved until the rebuild is done, then rebuilt, the hole 6 across,
+    /// 800 - 9 pi, and Undo shows it as saved.
     #[test]
     fn a_hole_s_edge_saved_refused_by_0_69_0_is_moved() {
         let pi = std::f64::consts::PI;
@@ -14062,10 +14062,9 @@ mod tests {
         assert!((area(&s, "Sheet") - (800.0 - 25.0 * pi)).abs() < 1e-6, "shown as saved: {}", area(&s, "Sheet"));
         assert!(s.recheck.is_some(), "0.69.0's Offset results are rebuilt");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("Sheet came out differently"), "{said}");
-        assert!((area(&s, "Sheet") - (800.0 - 25.0 * pi)).abs() < 1e-6, "kept as saved: {}", area(&s, "Sheet"));
-        run(&mut s, "edit.undo", json!({}));
         assert!((area(&s, "Sheet") - (800.0 - 9.0 * pi)).abs() < 1e-6, "rebuilt here: {}", area(&s, "Sheet"));
+        crate::tests::rebuilt_then_undone(&mut s, &said, "Sheet");
+        assert!((area(&s, "Sheet") - (800.0 - 25.0 * pi)).abs() < 1e-6, "as saved: {}", area(&s, "Sheet"));
     }
 
     /// An L sheet, the 20 x 20 square less its corner past (10, 10), 300 mm². Its edge y = 10 ends
