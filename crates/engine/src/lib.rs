@@ -2324,6 +2324,9 @@ pub struct Session {
     /// Bodies' contact meshes (shared with scratch copies): a joint driven again meshes no body
     /// that did not change.
     contact_meshes: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ContactMeshes>>,
+    /// The pairs of bodies the last joint drive with contact sets on found clear, and where (shared with
+    /// scratch copies): the next drive does not decide them again where both bodies still stand there.
+    contact_clear: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ClearPairs>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
     /// Successful undo and redo steps, including steps that only change visibility.
@@ -3698,6 +3701,7 @@ impl Session {
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
+            contact_clear: Default::default(),
             doc_generation: 0,
             history_traversals: 0,
             clipboard: Vec::new(),
@@ -8629,6 +8633,7 @@ impl Session {
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
+            contact_clear: self.contact_clear.clone(),
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
@@ -8943,6 +8948,7 @@ impl Session {
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
+            contact_clear: Default::default(),
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
@@ -10111,20 +10117,24 @@ impl Session {
         Ahead(copy, None)
     }
 
-    /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to
-    /// (`edit.restore_checkpoint`), so it restores and evaluates what this session will. Only
-    /// those, as each holds its undo history; a copy has none otherwise.
-    pub fn ahead_for(&self, commands: &[(String, Value)]) -> Ahead {
-        let mut ahead = self.ahead();
-        let restored: Vec<u64> = commands
+    /// Give this copy the checkpoints of `of` that `commands` restore or inspect, and the number of
+    /// its next one. Only those, as each holds its undo history.
+    pub fn checkpoints_as(&mut self, of: &Session, commands: &[(String, Value)]) {
+        let referenced: Vec<u64> = commands
             .iter()
-            .filter(|(id, _)| find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint"))
+            .filter(|(id, _)| find_command(id).is_some_and(|spec| matches!(spec.id, "edit.restore_checkpoint" | cmd::pick_history::COMMAND)))
             .filter_map(|(_, params)| params.get("checkpoint").and_then(Value::as_u64))
             .collect();
-        if !restored.is_empty() {
-            ahead.0.checkpoints = self.checkpoints.iter().filter(|c| restored.contains(&c.id)).cloned().collect();
-            ahead.0.next_checkpoint = self.next_checkpoint;
+        if !referenced.is_empty() {
+            self.checkpoints = of.checkpoints.iter().filter(|c| referenced.contains(&c.id)).cloned().collect();
+            self.next_checkpoint = of.next_checkpoint;
         }
+    }
+
+    /// [`Session::ahead`] for `commands`, with the checkpoints they restore or inspect.
+    pub fn ahead_for(&self, commands: &[(String, Value)]) -> Ahead {
+        let mut ahead = self.ahead();
+        ahead.0.checkpoints_as(self, commands);
         ahead
     }
 

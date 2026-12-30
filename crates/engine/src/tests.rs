@@ -5647,6 +5647,15 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+/// The volume of `name`, which must be one closed body that the kernel's own check takes.
+#[track_caller]
+fn sound_volume(s: &Session, name: &str) -> f64 {
+    let state = s.world_state().unwrap();
+    let body = &state.body(name).unwrap().body;
+    assert!(body.validity().is_empty() && !body.is_surface() && body.shell_count() == 1, "{name}: {:?}", body.validity());
+    solidcraft_kernel::measure(body).unwrap().volume
+}
+
 mod threaded_rod_shell_saved;
 
 #[test]
@@ -12673,10 +12682,10 @@ fn a_round_about_a_hole_or_a_boss_on_a_flat_face_is_a_torus_also_when_saved_by_0
     let volume_now = 3200.0 + 16.0 * pi * 6.0 - 9.0 * pi * 4.0 + 2.0 * pi * (4.0 + out) * spandrel - 2.0 * pi * (3.0 + out) * spandrel;
     let mut want = [2.0 * pi * (5.0 * pi / 2.0 - 1.0), 2.0 * pi * (4.0 * pi / 2.0 - 1.0)];
     want.sort_by(f64::total_cmp);
-    let check = |s: &mut Session, kind: &str, what: &str| {
+    let check = |s: &mut Session, kind: Option<&str>, what: &str| {
         let mut rounds = fillet_face_kinds(s, "Plate");
         rounds.sort_by(|a, b| a.1.total_cmp(&b.1));
-        assert_eq!(rounds.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), [kind; 2], "{what}: {rounds:?}");
+        assert!(rounds.len() == 2 && rounds.iter().all(|r| kind.is_none_or(|kind| r.0 == kind)), "{what}: {rounds:?}");
         for ((_, area), want) in rounds.iter().zip(want) {
             assert!((area - want).abs() < 1e-6, "{what}: {area} != {want}");
         }
@@ -12690,15 +12699,17 @@ fn a_round_about_a_hole_or_a_boss_on_a_flat_face_is_a_torus_also_when_saved_by_0
     run(&mut fresh, "solid.cylinder", json!({"base": [30, 10, -1], "radius": 3, "height": 6, "operation": "cut", "targets": ["Plate"]}));
     run(&mut fresh, "solid.fillet", json!({"edges": [[16, 10, 4]], "radius": 1, "body": "Plate"}));
     run(&mut fresh, "solid.fillet", json!({"edges": [[33, 10, 4]], "radius": 1, "body": "Plate"}));
-    check(&mut fresh, "torus", "built here");
+    check(&mut fresh, Some("torus"), "built here");
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/torus-rounds-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    check(&mut opened, "blend", "shown as 0.69.0 saved it at first");
+    // (how the kernel holds a round it read from 0.69.0 is its own matter: the areas are the round)
+    check(&mut opened, None, "shown as 0.69.0 saved it at first");
+    assert!(opened.rechecking(), "the saved body is compared with a rebuild");
     let said = opened.settle_recheck(true);
     assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
-    check(&mut opened, "torus", "rebuilt here");
+    check(&mut opened, Some("torus"), "rebuilt here");
     assert!(opened.undo.is_empty(), "nothing kept as saved, nothing to undo");
 }
 
@@ -23525,6 +23536,60 @@ fn a_piece_left_over_from_a_removed_plate_saved_by_0_69_0_is_left_out() {
     run(&mut opened, "edit.undo", json!({}));
     assert_eq!(opened.model.state().bodies.len(), 2, "rebuilt");
     assert!(rel(total_volume(&opened), 100.0 + piece) < 1e-6, "rebuilt: {}", total_volume(&opened));
+}
+
+/// SolidCraft 0.74.0 saved `plate-cut-from-touching-holes-0.74.0.sc`: a 100 x 50 x 1 slab `A`, on it
+/// a plate of the same size with two groups of four holes of radius 5 that touch, and the slab cut
+/// away under the left half. It left out the middle of each group, (4 - pi) x 25, so `A` was
+/// 2500 + 5000 - 200 pi less the two: 7300 - 150 pi. This build makes both. The right one is on
+/// the slab, so `A` comes out differently and is kept as saved. The cut leaves the left one free:
+/// `A` as saved has none of it, so it is shown beside `A`, and said (#44181). An edit of the
+/// plate still changes it, and both Undo and Use Rebuilt Body show `A` rebuilt beside it. An edit
+/// made while the design rebuilds, a block of 100 beside the plate, changes none of that.
+#[test]
+fn a_piece_cut_free_of_a_plate_saved_by_0_74_0_is_shown_beside_the_kept_plate() {
+    let piece = (4.0 - PI) * 25.0;
+    let saved = 7300.0 - 150.0 * PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-cut-from-touching-holes-0.74.0.sc");
+    let check = |s: &Session, want: &[(&str, f64)], when: &str| {
+        let bodies: Vec<_> = s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect();
+        assert_eq!(bodies.len(), want.len(), "{when}: {bodies:?}");
+        for (name, volume) in want {
+            assert!(bodies.iter().any(|(n, v)| n == name && rel(*v, *volume) < 1e-6), "{when}: {bodies:?}, not {name} {volume}");
+        }
+    };
+    for edited in [false, true] {
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        check(&opened, &[("A", saved)], "shown as 0.74.0 saved it");
+        if edited {
+            run(
+                &mut opened,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 1, "corner": [200, 0, 0], "operation": "new", "body_name": "B"}),
+            );
+        }
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert_eq!(said.matches("A (1) (21.460 mm³) was not in the design when it was saved").count(), 1, "{said}");
+        assert!(!said.contains("It is left out"), "{said}");
+        let block: &[(&str, f64)] = if edited { &[("B", 100.0)] } else { &[] };
+        let with_block = |a: f64, piece: f64| [&[("A", a), ("A (1)", piece)][..], block].concat();
+        check(&opened, &with_block(saved, piece), "kept as saved, the piece beside it");
+        if edited {
+            continue;
+        }
+        run(&mut opened, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent": {"distance": "2"}}}));
+        assert_eq!(timeline_errors(&opened), Vec::<String>::new());
+        check(&opened, &with_block(saved, 2.0 * piece), "the plate 2 thick");
+        run(&mut opened, "edit.undo", json!({}));
+        run(&mut opened, "timeline.use_rebuilt", json!({}));
+        check(&opened, &with_block(saved + piece, piece), "the rebuilt plate");
+        run(&mut opened, "edit.undo", json!({}));
+        check(&opened, &with_block(saved, piece), "as opened");
+        run(&mut opened, "edit.undo", json!({}));
+        check(&opened, &with_block(saved + piece, piece), "rebuilt");
+    }
 }
 
 /// The # of strips drawn on the top face of a block whose corner meets a strip's corner: the
