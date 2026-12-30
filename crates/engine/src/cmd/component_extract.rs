@@ -852,7 +852,7 @@ fn shareable(s: &Session, c: u64) -> bool {
 
 /// The bodies `after` has that `before` did not have the same, and those it lost: what a feature
 /// built, changed, moved to another component or used up.
-fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
+pub(in crate::cmd) fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
     // Each state's bodies by name, the first of a name kept, as `ModelState::body` finds it: a
     // search along the state for every body made each call cost the square of the bodies.
     fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {

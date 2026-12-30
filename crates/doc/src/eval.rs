@@ -3802,6 +3802,8 @@ struct CachedEval<S> {
     repair: Option<Arc<kernel::RepairReport>>,
     lost_projections: Option<Arc<Vec<crate::LostProjection>>>,
     refused_faces: Option<Arc<crate::RefusedFaces>>,
+    /// [`FeatureResult::tries_cut`].
+    tries_cut: bool,
     ms: f64,
     state: S,
     /// Built under `Validation::Off` with its steps recorded ([`UncheckedBuild`]).
@@ -4871,6 +4873,7 @@ impl<S> CachedEval<S> {
             repair: self.repair.clone(),
             lost_projections: self.lost_projections.clone(),
             refused_faces: self.refused_faces.clone(),
+            tries_cut: self.tries_cut,
             ms: self.ms,
             state,
             unchecked: self.unchecked.clone(),
@@ -5528,6 +5531,11 @@ pub struct FeatureResult {
     /// certified preview or OK run may still build the feature (#29568).
     #[serde(skip)]
     pub unretried: bool,
+    /// A refusal worded without some of the tries its words come from, as the time for them ran
+    /// out ([`surface::Wording`]). Kept like any other while the inputs are the same, but not
+    /// saved with the design.
+    #[serde(skip)]
+    pub(crate) tries_cut: bool,
 }
 
 impl FeatureResult {
@@ -14800,6 +14808,7 @@ impl Model {
                         repair: None,
                         lost_projections: None,
                         refused_faces: None,
+                        tries_cut: false,
                         ms: 0.0,
                         skipped: true,
                         stale: false,
@@ -14833,6 +14842,7 @@ impl Model {
                         repair: None,
                         lost_projections: None,
                         refused_faces: None,
+                        tries_cut: false,
                         ms: 0.0,
                         skipped: false,
                         stale: false,
@@ -14900,6 +14910,7 @@ impl Model {
                                 repair: r.repair.clone(),
                                 lost_projections: r.lost_projections.clone(),
                                 refused_faces: r.refused_faces.clone(),
+                                tries_cut: r.tries_cut,
                                 ms: r.ms,
                                 state: r.state.clone(),
                                 unchecked: r.unchecked.clone(),
@@ -14975,6 +14986,7 @@ impl Model {
                         repair: c.repair,
                         lost_projections: c.lost_projections,
                         refused_faces: c.refused_faces,
+                        tries_cut: c.tries_cut,
                         ms: c.ms,
                         skipped: false,
                         stale: false,
@@ -15077,6 +15089,7 @@ impl Model {
                                 repair: r.repair.clone(),
                                 lost_projections: None,
                                 refused_faces: None,
+                                tries_cut: false,
                                 ms: r.ms,
                                 state: next.clone(),
                                 unchecked: None,
@@ -15104,6 +15117,7 @@ impl Model {
                             repair: r.repair.clone(),
                             lost_projections: None,
                             refused_faces: None,
+                            tries_cut: false,
                             ms: r.ms,
                             skipped: false,
                             stale: false,
@@ -15292,8 +15306,10 @@ impl Model {
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
-                // A fast run's refusal a preview did not run again certified: not cached.
+                // A fast run's refusal a preview did not run again certified, or one worded without
+                // the tries it leaves to a later run (`surface::Wording`): not cached.
                 let mut unretried = false;
+                let mut tries_cut = cached.as_ref().is_some_and(|c| c.tries_cut);
                 // A live preview recorded for an `each_feature` evaluation
                 // to take and only check ([`UncheckedBuild`]), and what its steps left.
                 let records = validation == kernel::Validation::Off && self.records_unchecked && takes_unchecked_build(f);
@@ -15343,6 +15359,7 @@ impl Model {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
                             let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
+                            let wording = surface::Wording::left_to_a_later_run(self.preview == PreviewRigor::FastOnly);
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
                             // The kernel stopped the run before it answered (`Stopped`: cancelled,
@@ -15484,6 +15501,9 @@ impl Model {
                             // hint) is not the certified run's, whatever its kind.
                             let settled = settled && !retried.worded_by_rigor();
                             drop(retried);
+                            let left_out = r.is_err() && wording.left_out();
+                            tries_cut |= r.is_err() && wording.cut_short();
+                            drop(wording);
                             let again = r.is_err()
                                 && !settled
                                 && at == kernel::rigor::Rigor::Fast
@@ -15514,7 +15534,7 @@ impl Model {
                                 None => {
                                     // A preview's refusal that the certified run would give again
                                     // is the feature's result: cached as any other.
-                                    unretried &= !settled;
+                                    unretried = (unretried && !settled) || left_out;
                                     // A certified run that fails without listing faces says less
                                     // than the fast run's refusal that listed them (a facts query
                                     // the proofs can't finish, C30): that refusal is the result.
@@ -15742,6 +15762,7 @@ impl Model {
                         repair: repair.clone(),
                         lost_projections: lost_projections.clone(),
                         refused_faces: refused_faces.clone(),
+                        tries_cut,
                         ms,
                         state: state.clone(),
                         unchecked: unchecked.clone(),
@@ -15770,6 +15791,7 @@ impl Model {
                 }
                 component_keys.insert(f.id, key.reached);
                 let unretried = unretried && error.is_some();
+                let tries_cut = tries_cut && error.is_some();
                 out.push(FeatureResult {
                     id: f.id,
                     name: f.name.clone(),
@@ -15782,6 +15804,7 @@ impl Model {
                     repair,
                     lost_projections,
                     refused_faces,
+                    tries_cut,
                     ms,
                     skipped: false,
                     stale: cut_short,
@@ -39967,8 +39990,8 @@ pub use edge_picks::{extend_picks_now, picks_to_keep};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
-pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::{patch_picks_kept, surface_edge_picks};
+pub use surface::{refined_symmetric_uses_half_walls, trying_faces_for};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -43853,7 +43876,7 @@ fn eval_feature_kind(
                         };
                         // Where the kernel can't move them by number, it may by points: kept if every
                         // wall is there and none is grown into another.
-                        let (cut, outer, cavity) = match &apart {
+                        let hollowed = match &apart {
                             Some(w) => hollowed(Some(w)).or_else(|e| {
                                 if rebuild_stopped(&e) {
                                     return Err(e);
@@ -43864,16 +43887,64 @@ fn eval_feature_kind(
                                     Err(stop) if rebuild_stopped(&stop) => Err(stop),
                                     _ => Err(e),
                                 }
-                            })?,
-                            None => hollowed(None)?,
+                            }),
+                            None => hollowed(None),
+                        };
+                        // The body's own shell, for a wall that joins the opened face smoothly: grown as offset
+                        // bodies it runs out thin toward the opening, or can't be made. The step it ends in is
+                        // the kernel's to make. Walls to both sides are a shell each way, joined. With what it says
+                        // of a wall it left thicker than asked, the other side's half counted in.
+                        let stepped = || -> Result<Option<(Body, Vec<Traced>, Vec<String>)>> {
+                            if apart.is_some() || !crate::shell_outward::joins_smoothly(&mb.body, &open_whole)? {
+                                return Ok(None);
+                            }
+                            let Some((grown, mut thick)) = kernel::shell_outward(&mb.body, &open, out)? else { return Ok(None) };
+                            let (made, operands) = if inn > 0.0 {
+                                let grown = Traced::step(grown, &[&input, &inner]);
+                                let (sunk, under) = kernel::shell_with_walls(&mb.body, &open, inn)?;
+                                let sunk = Traced::step(sunk, &[&input]);
+                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.into_iter().map(|w| w.grown_by(out))).collect();
+                                let Some(both) = kernel::boolean(&grown.body, &sunk.body, BoolOp::Union)? else { return Ok(None) };
+                                (both, vec![grown, sunk])
+                            } else {
+                                (grown, vec![input.clone(), inner.clone()])
+                            };
+                            let whole = crate::shell_outward::whole_walls(&mb.body, &made, &open_whole, (out, inn))?
+                                && crate::shell_outward::runs_over(&mb.body, &made, &open_whole, out)?.is_none();
+                            Ok(whole.then(|| (made, operands, thick.iter().map(ToString::to_string).collect())))
+                        };
+                        let (cut, outer, cavity) = match hollowed {
+                            Ok(made) => made,
+                            Err(e) => {
+                                // (what the proofs may still build comes first)
+                                let last = !kernel::rigor::certified_retry_follows() || proofs_cannot_change(&f.kind, &e);
+                                return match if last && !rebuild_stopped(&e) { stepped() } else { Ok(None) } {
+                                    Ok(Some(made)) => Ok(made),
+                                    Err(stop) if rebuild_stopped(&stop) => Err(stop),
+                                    _ => Err(e),
+                                };
+                            }
                         };
                         // (what can't be asked of it is no reason to refuse it)
                         let thin = match crate::shell_outward::thin_beside(&mb.body, &cut, &open_whole, out, inn) {
                             Err(stop) if rebuild_stopped(&stop) => return Err(stop),
                             asked => asked.unwrap_or_default(),
                         };
-                        let thin = thin.map(crate::shell_outward::thin_wall_notice);
-                        (cut, vec![outer, cavity], thin.into_iter().collect())
+                        // On a small part the flats beside an opened round can run on over it instead.
+                        let over = match crate::shell_outward::runs_over(&mb.body, &cut, &open_whole, out) {
+                            Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                            asked => asked.unwrap_or_default(),
+                        };
+                        if thin.is_some() || over.is_some() {
+                            match stepped() {
+                                Ok(Some(made)) => return Ok(made),
+                                Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                                _ => {}
+                            }
+                        }
+                        let over = over.map(crate::shell_outward::over_opening_notice);
+                        let said = thin.map(crate::shell_outward::thin_wall_notice).into_iter().chain(over);
+                        (cut, vec![outer, cavity], said.collect())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
                 })
@@ -46855,6 +46926,22 @@ fn move_turn_line(
         },
         Err(e) => lost_turn_line(origin, axis, e.to_string(), warning),
     }
+}
+
+/// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as
+/// [`move_turn_line`] finds it on each rebuild; `None` when it is not found. A Move made without an
+/// `origin` keeps this line's point as the one it turns about once the edge is gone.
+pub fn move_turn_point(
+    doc: &Document,
+    st: &ModelState,
+    comp: u64,
+    bodies: &[crate::BodyName],
+    about: &crate::construct::GeoRef,
+    axis: Vec3,
+) -> Option<Vec3> {
+    let mut lost = None;
+    let found = move_turn_line(doc, st, comp, bodies, about, Vec3::ZERO, axis, &mut lost).ok();
+    found.filter(|_| lost.is_none()).map(|(at, _)| at)
 }
 
 /// What a Move does when the edge its turn was picked on is not found: it turns about the line
