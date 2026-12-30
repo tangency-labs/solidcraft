@@ -77,20 +77,17 @@ pub(super) fn settle(s: &mut Session, saved: Option<&SavedModel>) {
 }
 
 /// Take into `doc` the sides stored in `from`, the same design as it was settled beside the window, for each
-/// Midsurface that is the same but for them.
+/// Midsurface of the same solid and pairs: one edited since, whose edit saved the sides this build made, too.
 pub(super) fn take(doc: &mut Document, from: &Document) -> bool {
     let mut taken = false;
     for f in &from.features {
-        let FeatureKind::SurfaceMidsurface { sheet_sides: settled, .. } = &f.kind else { continue };
-        let Some(mine) = doc.feature(f.id).filter(|mine| unsaid(&mine.kind) && !settled.is_empty()) else { continue };
-        let mut kind = mine.kind.clone();
-        if let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &mut kind {
-            sheet_sides.clone_from(settled);
-        }
-        if kind == f.kind
-            && let Some(mine) = doc.feature_mut(f.id)
+        let FeatureKind::SurfaceMidsurface { body: on, faces: pairs, sheet_sides: settled, .. } = &f.kind else { continue };
+        let same = |kind: &FeatureKind| matches!(kind, FeatureKind::SurfaceMidsurface { body, faces, sheet_sides, .. } if body == on && faces == pairs && sheet_sides != settled);
+        if !settled.is_empty()
+            && doc.feature(f.id).is_some_and(|mine| same(&mine.kind))
+            && let Some(FeatureKind::SurfaceMidsurface { sheet_sides, .. }) = doc.feature_mut(f.id).map(|mine| &mut mine.kind)
         {
-            mine.kind = kind;
+            sheet_sides.clone_from(settled);
             taken = true;
         }
     }

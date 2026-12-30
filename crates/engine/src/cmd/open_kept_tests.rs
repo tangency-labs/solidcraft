@@ -4365,6 +4365,30 @@ fn an_older_midsurface_opens_facing_as_it_was_saved() {
     crate::wait_for_kept_designs();
 }
 
+/// The same design with the Midsurface itself edited before its rebuild beside the window ends, its limit by a
+/// script and by its window's command: the sheet and the offset stay on the side saved, and undo leaves them
+/// there.
+#[test]
+fn an_older_midsurface_edited_before_its_rebuild_ends_keeps_the_side_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = plate_midsurface_and_offset();
+    let want = 2.0 - level(&s, "Off");
+    let id = s.doc.find_feature("Halfway").unwrap().id;
+    let points: Vec<[f64; 3]> = s.doc.feature(id).unwrap().kind.face_points().iter().map(|p| [p.x, p.y, p.z]).collect();
+    let redefined = json!({"feature": id, "command": "surface.midsurface", "params": {"body": "Part", "max_thickness": "6 mm", "pairs": [points]}});
+    for (command, p) in [("timeline.edit", json!({"feature": id, "set": {"max_thickness": "6 mm"}})), ("timeline.redefine", redefined)] {
+        let mut opened = windowed();
+        let path = saved_facing_the_other_way(dir.path(), &s, &format!("{command}.sc"));
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened.execute(command, &p).unwrap();
+        let said = opened.settle_recheck(true).join("\n");
+        assert!((level(&opened, "Off") - want).abs() < 1e-6, "{command}: {}, not {want}: {said}", level(&opened, "Off"));
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((level(&opened, "Off") - want).abs() < 1e-6, "{command} undone: {}, not {want}", level(&opened, "Off"));
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// The same design edited twice before its rebuild beside the window ends: the offset made 4, then 5, lies that
 /// far from the sheet on the side saved, nothing is said to have come out differently, and undo gives the
 /// earlier distances on that side.
