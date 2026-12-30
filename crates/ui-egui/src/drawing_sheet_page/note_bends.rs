@@ -241,7 +241,7 @@ pub(super) fn under(app: &SolveApp, notes: &Notes<'_>, at: OnScreen, screen: Pos
     Some(Under { note, leader: leader.clone(), grip: Grip::Add(bend), on })
 }
 
-/// The rows of the sheet's menu for the leader under the right-click: the bend there taken out, or one
+/// The rows of the Leader submenu of the sheet's menu for the leader under the right-click: the bend there taken out, or one
 /// added there while the leader takes one more, and the leader as a curve or straight.
 pub(crate) fn menu(app: &SolveApp, under: &Under) -> Vec<Item> {
     let edit = |icon: &str, label: &str, params| {

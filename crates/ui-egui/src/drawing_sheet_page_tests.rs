@@ -12846,9 +12846,9 @@ fn a_selected_notes_leader_bends_by_its_grips() {
 }
 
 /// The sheet's menu on a selected note's leader: a bend added where it was clicked, the bend under the
-/// pointer taken out, and the leader made a curve or straight again, each one undo step. With four
-/// bends the leader takes no more: its middles have no grips, and Add Bend says why. Off the leader
-/// the note's menu has none of them.
+/// pointer taken out, and the leader made a curve or straight again, each one undo step. They stand in
+/// the Leader submenu, not in the first list. With four bends the leader takes no more: its middles have
+/// no grips, and Add Bend says why. Off the leader the note's menu has none of them.
 #[test]
 fn the_menu_on_a_notes_leader_adds_and_removes_bends_and_curves_it() {
     use solidcraft_engine::doc::drawing::note::LeaderShape;
@@ -12858,6 +12858,12 @@ fn the_menu_on_a_notes_leader_adds_and_removes_bends_and_curves_it() {
         h.frames(3);
         menu_labels(h)
     };
+    let submenu = |h: &Harness| {
+        let menu = crate::context_menu::describe(&h.app);
+        let leader = menu["items"].as_array().unwrap().iter().find(|row| row["label"] == "Leader").expect("a Leader submenu");
+        leader["children"].as_array().unwrap().clone()
+    };
+    let bends = |h: &Harness| submenu(h).iter().map(|row| row["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
     let pick = |h: &mut Harness, label: &str| {
         let undo = h.app.session.undo.len();
         crate::context_menu::pick(&mut h.app, label).unwrap();
@@ -12872,18 +12878,19 @@ fn the_menu_on_a_notes_leader_adds_and_removes_bends_and_curves_it() {
     };
     let spot = quarter(&mut h);
     let rows = menu(&mut h, json!(on_screen(spot.x, spot.y)));
-    assert_eq!(&rows[..4], ["Edit Note", "Add Bend", "Curved Leader", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..3], ["Edit Note", "Leader", "Delete"], "{rows:?}");
+    assert_eq!(bends(&h), ["Add Bend", "Curved Leader"]);
     pick(&mut h, "Add Bend");
     let bend = Vec2::from(leader_of(&h, note).0.bends[0]) + Vec2::new(260.0, 178.5);
     assert!((bend - spot).len() < 0.1, "{bend:?} {spot:?}");
     let rows = menu(&mut h, json!({"handle": "note_bend_0_0"}));
-    assert_eq!(&rows[..4], ["Edit Note", "Remove Bend", "Curved Leader", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..3], ["Edit Note", "Leader", "Delete"], "{rows:?}");
+    assert_eq!(bends(&h), ["Remove Bend", "Curved Leader"]);
     pick(&mut h, "Curved Leader");
     let run = leader_of(&h, note).0;
     assert_eq!((run.bends.len(), run.shape), (1, LeaderShape::Curve));
     menu(&mut h, json!({"handle": "note_bend_0_0"}));
-    let shape =
-        |h: &Harness| crate::context_menu::describe(&h.app)["items"].as_array().unwrap().iter().find(|row| row["label"] == "Curved Leader").cloned();
+    let shape = |h: &Harness| submenu(h).into_iter().find(|row| row["label"] == "Curved Leader");
     assert_eq!(shape(&h).unwrap()["checked"], json!(true), "{:?}", shape(&h));
     pick(&mut h, "Remove Bend");
     let run = leader_of(&h, note).0;
@@ -12897,12 +12904,12 @@ fn the_menu_on_a_notes_leader_adds_and_removes_bends_and_curves_it() {
     h.app.run("drawing.note.edit", set).unwrap();
     settle(&mut h);
     assert!(grip("note_bend_0_3").is_some() && (0..5).all(|bend| grip(&format!("note_add_bend_0_{bend}")).is_none()));
-    let rows = menu(&mut h, json!(on_screen(260.0 - 52.5, 178.5 + 8.5)));
-    assert_eq!(rows[1], "Add Bend");
+    menu(&mut h, json!(on_screen(260.0 - 52.5, 178.5 + 8.5)));
+    assert_eq!(bends(&h), ["Add Bend", "Curved Leader"]);
     assert!(crate::context_menu::pick(&mut h.app, "Add Bend").is_err(), "a fifth bend is refused");
     h.call("ui.menu", json!({"close": true}));
     let rows = menu(&mut h, json!(on_screen(264.0, 178.5)));
-    assert!(rows[0] == "Edit Note" && !rows.iter().any(|row| row.contains("Bend") || row == "Curved Leader"), "{rows:?}");
+    assert!(rows[0] == "Edit Note" && !rows.iter().any(|row| row.contains("Bend") || row.contains("Leader")), "{rows:?}");
 }
 
 /// [`noted_bar`], its note with a second leader: the first runs to the middle of the bar's top edge, the

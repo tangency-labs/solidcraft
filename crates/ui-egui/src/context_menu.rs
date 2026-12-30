@@ -1516,9 +1516,9 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
-            // On its leader, what bends it there.
+            // On its leader, what bends it there, in a submenu: the first list stays short.
             if let Some(leader) = app.menu.note_leader.as_ref().filter(|leader| leader.note == *one) {
-                v.extend(crate::drawing_sheet_page::note_bends::menu(app, leader));
+                v.push(group("Leader", "drawing_note", crate::drawing_sheet_page::note_bends::menu(app, leader)));
             }
         } else if let Some(balloon) = drawing.balloons.by_id(*one) {
             v.push(act("ui.drawingEdit", "Edit Balloon", "edit").with(object));
