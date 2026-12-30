@@ -30,7 +30,7 @@ use solidcore::curve::arc::{self, ArcDefinition, FlatPiece};
 use solidcore::curve::curve::{compute_crvs_normal, Curve as KCurve, CurveKind};
 use solidcore::curve::from_parameters::record_of;
 use solidcore::curve::line::Line;
-use solidcore::curve::path::{self, PathDoubt, PathPiece, PathShape, PathTolerances};
+use solidcore::curve::path::{self, LinePath, PathDoubt, PathPiece, PathShape, PathTolerances};
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE_TOL_3D};
@@ -47,6 +47,7 @@ use solidcore::primitive::primitive_creation::p2::points_on_a_line;
 use solidcore::primitive::primitive_creation::p3::join_collinear_path_lines;
 use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
+use solidcore::query::path_drop;
 use solidcore::surface::surface::p4::NoObject;
 use solidcore::surface::surface::Surface;
 pub use solidcore::sweep::api_brep::EdgeMatching;
@@ -68,7 +69,7 @@ use solidcore::sweep::segments::{
     build_faces, line_placements, section_past_corner, segments_square_to, sweep_along_segments,
     sweep_round_closed_segments, turn_placements,
 };
-use solidcore::sweep::skin_ends::{SkinEnd, SkinStarts};
+use solidcore::sweep::skin_ends::{SectionMatch, SkinEnd, SkinStarts};
 use solidcore::sweep::skin_flat_walls::refuse_crossed_sections;
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 /// What becomes of a loft whose wall runs through itself, and the words such a loft is refused
@@ -308,7 +309,8 @@ pub enum DraftCorner {
 /// Which sweep a [`sweep_placed`] took.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SweepRoute {
-    /// The linear sweep along a path proved straight: exact.
+    /// The linear sweep along a path that is one line, its lines along one line to the zone
+    /// tolerance joined first: exact for that line.
     Line,
     /// The rotational sweep along arcs proved about one axis: exact.
     Arc,
@@ -1467,12 +1469,186 @@ fn round_closed_segments(
     }
 }
 
+/// [`Error::Argument`] for an up direction that is not finite.
+fn frame_ok(frame: SweepFrame) -> Result<()> {
+    match frame {
+        SweepFrame::Upright(u) if !u.iter().all(|x| x.is_finite()) => Err(Error::Argument),
+        _ => Ok(()),
+    }
+}
+
+/// A path's exact sweep: the swept B-rep with the proof its result test made, the motions that
+/// placed the profile at the start, half way and the end, and the route.
+struct ExactSweep {
+    swept: (Brep, Option<Outward>),
+    placed: [Affine; 3],
+    route: SweepRoute,
+}
+
+/// A path's exact sweep, when it has one ([`exact_open_sweep`]).
+enum ExactOpen {
+    /// The sweep.
+    Swept(Box<ExactSweep>),
+    /// None of the exact open shapes, with the first comparison left undecided, if any.
+    Not(Option<PathDoubt>),
+}
+
+/// A path of lines proved to meet that run one way along one line to `ZONE_TOL_3D`, as the line
+/// from its start to its end: the curve sweep's rule for a path's collinear lines
+/// ([`join_collinear_path_lines`], [`one_bspline`]). `None` for any other path.
+fn joined_line(k: &Kernel, path: &[KCurve]) -> solidcore::Result<Option<KCurve>> {
+    let mut parts = Vec::new();
+    for c in path {
+        let CurveKind::Line(l) = c.kind() else {
+            return Ok(None);
+        };
+        parts.push(l.base_with_nurb()?.into_owned());
+    }
+    for (a, b) in path.iter().zip(path.iter().skip(1)) {
+        if !arc::curves_meet(k, a, b, PATH.gap)?.is_yes() {
+            return Ok(None);
+        }
+    }
+    let joined = join_collinear_path_lines(&parts, ZONE_TOL_3D)?;
+    let (Some(first), Some(last), [_]) = (path.first(), path.last(), joined.as_slice()) else {
+        return Ok(None);
+    };
+    let (start, end) = (first.ends(k)?.start, last.ends(k)?.end);
+    directed::segment_apart(start, end, PATH.length).map(|l| Some(KCurve::from(l)))
+}
+
+/// Whether a path is one line ([`path::path_as_line`]), its collinear lines joined first
+/// ([`joined_line`]): so the sweep along them ends where the path does, with one wall a curve.
+fn one_line(k: &Kernel, path: &[KCurve]) -> solidcore::Result<PathShape<LinePath>> {
+    match joined_line(k, path)? {
+        Some(line) => path::path_as_line(k, &[&line], &PATH),
+        None => path::path_as_line(k, &path.iter().collect::<Vec<_>>(), &PATH),
+    }
+}
+
+/// The exact sweep of a profile along an open path: the linear sweep along a path that is one
+/// line ([`one_line`]), and with [`SweepFrame::Follow`] the rotational sweep along arcs proved
+/// about one axis and the sweep piece by piece along lines and arcs proved end to end; the
+/// result under `contract`.
+fn exact_open_sweep(
+    k: &mut Kernel,
+    made: &Made,
+    along: &Made,
+    frame: SweepFrame,
+    cap: bool,
+    contract: Contract,
+) -> solidcore::Result<Out<ExactOpen>> {
+    let expect = if cap { Expect::SOLID } else { Expect::FACES };
+    let refs = made.refs();
+    let mut doubt: Option<PathDoubt> = None;
+    let (swept, placed, route) = 'swept: {
+        match one_line(k, &along.curves)? {
+            PathShape::Is(l) => {
+                let r = CheckedLinearSweepProfile::check(k, &refs)
+                    .and_then(|checked| checked.sweep(k, &refs, l.direction, l.length, cap));
+                break 'swept (r, line_placements(l.direction, l.length), SweepRoute::Line);
+            }
+            PathShape::Undecided(d) => doubt = Some(d),
+            PathShape::Not => {}
+        }
+        if frame != SweepFrame::Follow {
+            return Ok(Ok(ExactOpen::Not(doubt)));
+        }
+        match path::path_as_arc(k, &along.pieces, &PATH)? {
+            PathShape::Is(a) => {
+                // a whole turn at most
+                let degrees = degrees(a.angle).min(360.0);
+                let r = create_rotational_sweep(k, &refs, a.centre, a.axis, degrees, cap);
+                let Ok(placed) = turn_placements(a.centre, a.axis, degrees) else {
+                    return Ok(Err(Error::Argument));
+                };
+                break 'swept (r, placed, SweepRoute::Arc);
+            }
+            PathShape::Undecided(d) => doubt = doubt.or(Some(d)),
+            PathShape::Not => {}
+        }
+        match path::path_as_segments(k, &along.pieces, &PATH)? {
+            PathShape::Is(segs) => {
+                // past an arc's centre the walls turn back through each other: no solid, but a
+                // sheet is still each curve's walls end to end
+                if cap {
+                    if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+                        return Ok(Err(e));
+                    }
+                }
+                match sweep_along_segments(k, &made.curves, &segs, cap, &PATH) {
+                    Ok((b, placed)) => break 'swept (Ok(b), placed, SweepRoute::Segments),
+                    Err(e) => return Ok(Err(status(e))),
+                }
+            }
+            PathShape::Undecided(d) => doubt = doubt.or(Some(d)),
+            PathShape::Not => {}
+        }
+        return Ok(Ok(ExactOpen::Not(doubt)));
+    };
+    let swept = match swept {
+        Ok(b) => finish_under(k, b, expect, contract)?,
+        Err(e) => Err(status(e)),
+    };
+    let placed = placed.map(|t| Affine::of(&t));
+    Ok(swept.map(|swept| {
+        ExactOpen::Swept(Box::new(ExactSweep {
+            swept,
+            placed,
+            route,
+        }))
+    }))
+}
+
+/// `profile` swept along `path` when [`sweep_placed`] sweeps it exactly from the path's start to
+/// its end: a path that is one line, and with [`SweepFrame::Follow`] arcs about one axis (a whole
+/// turn at most) or an open run of lines and arcs end to end, each leaving in the direction the
+/// one before arrives in. Then the solid (with
+/// `cap`; else the sheet) under `contract`, with the motions that placed the profile at the
+/// start, half way and the end. `None` for any other path, and for one the kernel leaves
+/// undecided. For a caller with a sweep of its own along the other paths, as
+/// [`sweep_round_closed_path`] is round a closed one.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve list refused or an up direction not finite; the kernel's
+/// status; [`Error::Empty`]; [`Error::NotSolid`] for walls that are no solid with `cap`;
+/// [`Error::SectionPastCorner`] with `cap` for a section, square to a path of lines and arcs
+/// where it starts, reaching past the centre of one of the arcs; [`Error::Refused`] for a sweep that
+/// runs into itself at its ends ([`RUNS_INTO_ITSELF`]).
+pub fn sweep_along_open_path(
+    profile: &[Curve],
+    path: &[Curve],
+    frame: SweepFrame,
+    cap: bool,
+    contract: Contract,
+) -> Result<Option<(Body, [Affine; 3])>> {
+    frame_ok(frame)?;
+    let swept = run("sweep_along_open_path", |k| {
+        let (made, along) = (parsed!(parse(k, profile)), parsed!(parse(k, path)));
+        exact_open_sweep(k, &made, &along, frame, cap, contract)
+    })??;
+    let ExactOpen::Swept(made) = swept else {
+        return Ok(None);
+    };
+    let ExactSweep {
+        swept: (b, proof),
+        placed,
+        ..
+    } = *made;
+    let body = Body::held(b, proof);
+    if cap {
+        ends_clear(&body, profile, path, &placed)?;
+    }
+    Ok(Some((body, placed)))
+}
+
 /// `profile` swept along `path`, with the rigid motions that placed it at the start, half way
-/// and the end, and the route taken ([`SweepRoute`]). Along a path proved straight the sweep
-/// is the linear sweep; with [`SweepFrame::Follow`], along arcs proved about one axis the
-/// rotational sweep, and along lines and arcs proved end to end the exact sweep piece by
-/// piece, open or round one closed loop ([`sweep_round_closed_path`]; where that refuses round
-/// a closed loop, the curve sweep is tried). Any other path takes the kernel's curve sweep,
+/// and the end, and the route taken ([`SweepRoute`]). Along a path proved straight, or of lines
+/// that meet and lie on one line to the zone tolerance, the sweep is the linear sweep; with
+/// [`SweepFrame::Follow`], along arcs proved about one axis the rotational sweep, and along lines
+/// and arcs proved end to end the exact sweep piece by piece, open or round one closed loop
+/// ([`sweep_round_closed_path`]; where that refuses round a closed loop, the curve sweep is
+/// tried). Any other path takes the kernel's curve sweep,
 /// once every join of the path is proved to meet (to the path gap).
 ///
 /// With [`SweepFrame::Upright`] a straight path is the linear sweep as with any frame, and any
@@ -1491,9 +1667,10 @@ fn round_closed_segments(
 /// [`Error::PathUndecided`] for a `Follow` path
 /// left undecided; [`Error::PathGap`] for a curve-sweep path whose join is not proved to meet,
 /// or whose ends neither meet to the path gap nor are proved apart (the closing join, the last);
-/// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs, open or closed (not arcs
-/// about one axis), whose section, square to it where it starts, reaches past the centre of one
-/// of its arcs, and for such a path kept `Upright` when it lies square to the up direction;
+/// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs, open (with `cap`) or
+/// closed (not arcs about one axis), whose section, square to it where it starts, reaches past
+/// the centre of one of its arcs, and for such a path kept `Upright` when it lies square to the
+/// up direction;
 /// the kernel's status (an upright path running along its up direction: [`Error::Unsupported`]);
 /// [`Error::Empty`], [`Error::NotSolid`].
 pub fn sweep_placed(
@@ -1502,11 +1679,7 @@ pub fn sweep_placed(
     frame: SweepFrame,
     cap: bool,
 ) -> Result<(Body, [Affine; 3], SweepRoute)> {
-    if let SweepFrame::Upright(u) = frame {
-        if !u.iter().all(|x| x.is_finite()) {
-            return Err(Error::Argument);
-        }
-    }
+    frame_ok(frame)?;
     // Round a closed loop of lines and arcs, turning with it, the walls are built exactly piece
     // by piece, planes along lines and cylinders, cones or tori round arcs, where the curve sweep
     // fits B-spline walls (tangency-labs/solidcraft#11224). Where the exact sweep refuses, the
@@ -1528,63 +1701,16 @@ pub fn sweep_placed(
             (Ok(c), Ok(p)) => (c, p),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
-        let refs = made.refs();
-        let lines: Vec<&KCurve> = along.curves.iter().collect();
-        // The first comparison an exact shape was left undecided on.
-        let mut doubt: Option<PathDoubt> = None;
-        match path::path_as_line(k, &lines, &PATH)? {
-            PathShape::Is(l) => {
-                let r = match CheckedLinearSweepProfile::check(k, &refs)
-                    .and_then(|checked| checked.sweep(k, &refs, l.direction, l.length, cap))
-                {
-                    Ok(r) => r,
-                    Err(e) => return Ok(Err(status(e))),
-                };
-                placed = line_placements(l.direction, l.length).map(|t| Affine::of(&t));
-                route = SweepRoute::Line;
-                return finish_proved(k, r, expect);
+        let doubt = match exact_open_sweep(k, &made, &along, frame, cap, Contract::Proved)? {
+            Ok(ExactOpen::Swept(made)) => {
+                (placed, route) = (made.placed, made.route);
+                return Ok(Ok(made.swept));
             }
-            PathShape::Undecided(d) => doubt = Some(d),
-            PathShape::Not => {}
-        }
+            Ok(ExactOpen::Not(doubt)) => doubt,
+            Err(e) => return Ok(Err(e)),
+        };
         let pieces = &along.pieces;
         if frame == SweepFrame::Follow {
-            match path::path_as_arc(k, pieces, &PATH)? {
-                PathShape::Is(a) => {
-                    // a whole turn at most
-                    let degrees = degrees(a.angle).min(360.0);
-                    let r = match create_rotational_sweep(k, &refs, a.centre, a.axis, degrees, cap)
-                    {
-                        Ok(r) => r,
-                        Err(e) => return Ok(Err(status(e))),
-                    };
-                    placed = match turn_placements(a.centre, a.axis, degrees) {
-                        Ok(t) => t.map(|t| Affine::of(&t)),
-                        Err(_) => return Ok(Err(Error::Argument)),
-                    };
-                    route = SweepRoute::Arc;
-                    return finish_proved(k, r, expect);
-                }
-                PathShape::Undecided(d) => doubt = doubt.or(Some(d)),
-                PathShape::Not => {}
-            }
-            match path::path_as_segments(k, pieces, &PATH)? {
-                PathShape::Is(segs) => {
-                    if let Some(e) = past_corner(k, &made.pieces, &segs)? {
-                        return Ok(Err(e));
-                    }
-                    return match sweep_along_segments(k, &made.curves, &segs, cap, &PATH) {
-                        Ok((b, motions)) => {
-                            placed = motions.map(|t| Affine::of(&t));
-                            route = SweepRoute::Segments;
-                            finish_proved(k, b, expect)
-                        }
-                        Err(e) => Ok(Err(status(e))),
-                    };
-                }
-                PathShape::Undecided(d) => doubt = doubt.or(Some(d)),
-                PathShape::Not => {}
-            }
             if let Some(PathDoubt { piece, check }) = doubt {
                 return Ok(Err(Error::PathUndecided { piece, check }));
             }
@@ -1669,35 +1795,9 @@ pub fn sweep_placed(
 }
 
 /// Why a capped sweep whose end section lies inside the tube its path brings back past it is
-/// refused ([`ends_clear`]; SMLib's piecewise sweep refuses it with the same words).
+/// refused ([`ends_clear`]).
 pub const RUNS_INTO_ITSELF: &str =
     "the sweep runs into itself: its walls cross where the path comes back past them";
-
-/// Whether an end section's edge of the capped sweep `body`, made in `k` from `profile` along
-/// `path` and placed at its start and end by `start` and `end`, passes through a face of it it
-/// shares no vertex with: the test [`ends_clear`] refuses by ([`RUNS_INTO_ITSELF`]), for a sweep
-/// built in the kernel by another route (SMLib's piecewise sweep). The kernel's
-/// `sweep::sweep_clearance::an_end_edge_pierces_a_face`.
-///
-/// # Errors
-/// The kernel's.
-pub fn an_end_pierces_its_sweep(
-    k: &mut Kernel,
-    body: &Brep,
-    profile: &[KCurve],
-    path: &[KCurve],
-    start: &Affine,
-    end: &Affine,
-) -> std::result::Result<bool, SolidError> {
-    solidcore::sweep::sweep_clearance::an_end_edge_pierces_a_face(
-        k,
-        body,
-        profile,
-        path,
-        &start.transform(),
-        &end.transform(),
-    )
-}
 
 /// A capped sweep's solid whose faces do not cross at its ends (not upstream): no edge of an end
 /// section meets a face it shares no vertex with (the kernel's
@@ -2681,6 +2781,12 @@ pub struct LoftOptions {
     /// where the loft lies does not change its shape
     /// (the kernel's `sweep::skin_ends::SkinStarts`).
     pub homogeneous_spacing: bool,
+    /// The sections come matched ([`match_loft_section_runs`]), and one whose plane turns from the
+    /// one before keeps its start as given. `false` (the default and [`loft`]'s) compares its
+    /// starts with the section before, laid over it. Full circles, the sections after them, and
+    /// sections on parallel planes are started alike either way (the kernel's
+    /// `sweep::skin_ends::SectionMatch::Turns`).
+    pub turns_matched: bool,
     /// What becomes of a loft whose wall runs through itself: made again by default.
     pub walls: LoftWalls,
 }
@@ -2690,6 +2796,7 @@ impl Default for LoftOptions {
         Self {
             align_circle_seams: true,
             homogeneous_spacing: false,
+            turns_matched: false,
             walls: LoftWalls::MadeAgain,
         }
     }
@@ -2708,7 +2815,11 @@ pub fn loft_with(
     let starts = SkinStarts {
         align_circle_seams: options.align_circle_seams,
         homogeneous_spacing: options.homogeneous_spacing,
-        ..SkinStarts::default()
+        matched: if options.turns_matched {
+            SectionMatch::Turns
+        } else {
+            SectionMatch::Unmatched
+        },
     };
     let leaves = [LoftLeave::default(); 2];
     skinned_loft(sections, degree, cap, leaves, starts, options.walls)
@@ -2796,8 +2907,8 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
 /// without them (as built, its parameters across the sections included) and the skin is cubic
 /// across the sections; with both the default it is [`loft`]'s, except that a section whose
 /// plane turns from the one before keeps its start (the match's pairing) where [`loft`] moves
-/// it to the start nearest the section before. A conditioned loft whose walls are not proved
-/// regular is refused, in every mode.
+/// it to the nearest start with the section planes superposed. A conditioned loft whose walls
+/// are not proved regular is refused, in every mode.
 ///
 /// # Errors
 /// As [`loft`]; [`Error::Refused`] for a leave the kernel refuses (a strength or an angle out
@@ -3075,6 +3186,25 @@ pub fn loft_section_faces_back(
         v3(normal),
         v3(middle),
     )
+}
+
+/// `directions`, taken in the plane of a loft section with the unit normal `from`, as they lie in
+/// the plane of the next one with the unit normal `to`: turned by the least rotation between the
+/// two, as sections are compared when they are matched
+/// ([`solidcore::geom::plane_height::turned_between`]).
+#[must_use]
+pub fn loft_directions_turned(
+    directions: &[[f64; 3]],
+    from: [f64; 3],
+    to: [f64; 3],
+) -> Vec<[f64; 3]> {
+    directions
+        .iter()
+        .map(|&d| {
+            let d = solidcore::geom::plane_height::turned_between(v3(d), v3(from), v3(to));
+            [d.x, d.y, d.z]
+        })
+        .collect()
 }
 
 /// Where the polyline `points` leaves the plane through `origin` with unit normal `normal`
@@ -4946,6 +5076,57 @@ pub fn drop_curves(
             Err(Error::Empty)
         } else {
             Ok(out)
+        })
+    })?
+}
+
+/// What [`drop_path`] makes of a path.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum DroppedPath {
+    /// The path's feet, as the curves the kernel made of them with their intervals. They run over
+    /// the face's parameter box: a trim of the face can still cut them.
+    Whole(Vec<(Curve, [f64; 2])>),
+    /// Some of the path's feet lie on the face and others do not.
+    RunsOff,
+    /// The feet lie on the face, but the drop gives no curve through some of them.
+    Incomplete,
+}
+
+/// `curves`, the spans of a path, dropped onto record face `face` of `body` (through `order`, its
+/// record's [`Order`]) square to its surface, as [`drop_curves`] drops them, and checked by the
+/// kernel against the feet of points along each of them ([`path_drop::drop_path`]): a path
+/// partly beside the face, or one whose drop lost a stretch, is told from one dropped whole.
+///
+/// # Errors
+/// As [`drop_curves`]: [`Error::Empty`] when no point looked at has its foot on the face and the
+/// drop gives no curve either.
+pub fn drop_path(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    tolerance: f64,
+) -> Result<DroppedPath> {
+    if !tolerance_ok(tolerance) {
+        return Err(Error::Argument);
+    }
+    with_body("drop_path", body, |k, b| {
+        let given = parsed!(parse(k, curves));
+        let face = parsed!(face_of(b, order, face));
+        let made = match path_drop::drop_path(k, b, face, &given.curves, tolerance)? {
+            path_drop::DroppedPath::Whole(made) => made,
+            path_drop::DroppedPath::RunsOff => return Ok(Ok(DroppedPath::RunsOff)),
+            path_drop::DroppedPath::Incomplete => return Ok(Ok(DroppedPath::Incomplete)),
+        };
+        let mut out = Vec::new();
+        for c in &made {
+            out.push(parsed!(put_curve(c)?));
+        }
+        Ok(if out.is_empty() {
+            Err(Error::Empty)
+        } else {
+            Ok(DroppedPath::Whole(out))
         })
     })?
 }
