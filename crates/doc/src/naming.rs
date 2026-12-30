@@ -41,6 +41,8 @@ pub struct NamingOrigin {
 pub(crate) struct EdgeNameIndex {
     pub(crate) names: Vec<String>,
     pub(crate) by_name: HashMap<String, usize>,
+    /// Additional names for picking sides of a sheet. The original names still resolve.
+    rim: Vec<String>,
     /// Whether any cached edge name uses the older colon-nested form (`:blend:` / `:inner:`).
     has_old_form: bool,
     /// The names the edges had in designs saved while the body's faces were named by their numbers
@@ -49,14 +51,22 @@ pub(crate) struct EdgeNameIndex {
 }
 
 impl EdgeNameIndex {
-    fn from_names(names: Vec<String>) -> Self {
+    fn from_names(names: Vec<String>, rim: Vec<String>) -> Self {
         let mut by_name = HashMap::with_capacity(names.len());
         let mut has_old_form = false;
         for (i, n) in names.iter().enumerate() {
             has_old_form |= crate::persistent_name::in_old_form(n);
             by_name.entry(n.clone()).or_insert(i);
         }
-        Self { names, by_name, has_old_form, by_numbers: Vec::new() }
+        for (i, n) in rim.iter().enumerate() {
+            by_name.insert(n.clone(), i);
+        }
+        Self { names, by_name, rim, has_old_form, by_numbers: Vec::new() }
+    }
+
+    /// The name of an edge by its place around the rim of a sheet, `None` where the sheet has no such rim.
+    pub(crate) fn rim_name(&self, edge: usize) -> Option<&String> {
+        self.rim.get(edge)
     }
 
     /// The first edge whose name matches `name` (in either text form), matching
@@ -78,7 +88,7 @@ impl EdgeNameIndex {
             }
             return None;
         }
-        self.names.iter().position(|n| crate::persistent_name::same_edge(n, name))
+        self.names.iter().position(|n| crate::persistent_name::same_edge(n, name)).or_else(|| self.by_name.get(name).copied())
     }
 }
 
@@ -509,6 +519,19 @@ pub(crate) fn names_with_numbers(b: &ModelBody) -> Arc<Vec<String>> {
 pub(crate) fn is_own_number(b: &ModelBody, name: &str) -> bool {
     let number = name.strip_prefix(numbered_body(b).name.as_str()).and_then(|rest| rest.strip_prefix(":face:"));
     number.is_some_and(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// The numbers of `b`'s faces, in their order, for a reference made by them while `b` was past
+/// [`MAX_DEPTH`]: with fewer features before it now (Extract to File takes a component's history
+/// out, or early features are deleted), its faces are named as any body's, and say nothing of their
+/// numbers. `None` where a face is named by its number today: that is what a number means there.
+pub(crate) fn former_numbers(b: &ModelBody) -> Option<Vec<String>> {
+    let faces = face_names(b);
+    if faces.iter().any(|name| is_own_number(b, name)) {
+        return None;
+    }
+    let body = &numbered_body(b).name;
+    Some((0..faces.len()).map(|k| by_number(body, k)).collect())
 }
 
 /// The numbers `b`'s faces answer to beside their names (see [`numbered_too`]), in their order;
@@ -1341,6 +1364,9 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             names = got.into_iter().map(|n| n.map(|n| format!("{n}@F{fid}.{}", k + 1))).collect();
         }
     }
+    if matches!(o.feature.kind, FeatureKind::SurfaceMatch { keep_other_faces: true, .. }) {
+        name_matched_sheet(b, o, named, &mut names);
+    }
     // A feature that built a tool and reported no history. Two meshes of one curved face are only
     // as close as their chord tolerances, which follow the body's size: a tool that makes the body
     // bigger divides its round walls differently, and those walls miss their own faces at `tol`.
@@ -1399,6 +1425,32 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
         })
         .collect();
     names
+}
+
+/// The faces of a sheet Match Surface kept beside the face it rebuilt, by the match's history: each
+/// has the name it had. The rebuilt face, where it lies on no face of the model before (a curved one
+/// with another end), is `F<match>:face:0`, as it is where the match gives that face alone: a feature
+/// saved on it so still finds it once the match keeps the others, wherever it comes among them.
+/// Without a history that tells the one rebuilt face the names stay as geometry gave them.
+fn name_matched_sheet(b: &ModelBody, o: &NamingOrigin, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>, names: &mut [Option<String>]) {
+    use solidcraft_kernel::history::{Change, FaceOrigin};
+    let (Some(input), Some(history)) = (o.before.body(&b.name), b.body.history()) else { return };
+    let rebuilt = history.faces.iter().filter(|f| f.change == Change::Modified).count();
+    if history.faces.len() != names.len() || rebuilt != 1 {
+        return;
+    }
+    let had = named(input);
+    for (name, face) in names.iter_mut().zip(&history.faces) {
+        match (face.change, face.origins.as_slice()) {
+            (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) => {
+                if let Some(n) = had.get(*face) {
+                    *name = Some(strip_piece(n).to_string());
+                }
+            }
+            (Change::Modified, _) if name.is_none() => *name = Some(format!("F{}:face:0", o.feature.id)),
+            _ => {}
+        }
+    }
 }
 
 /// The input face a face looks back at through the material (along minus its normal): the
@@ -1916,11 +1968,101 @@ fn polyline_dist(pts: &[Vec2], q: Vec2) -> f64 {
         .fold(f64::MAX, f64::min)
 }
 
+/// An input curve or construction role and its edge in this particular build of the sheet.
+/// The edge index is local to the body. Only the source identity goes into a saved pick.
+#[derive(Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RimAnchor {
+    pub source: String,
+    pub edge: usize,
+    /// Whether the sides are counted against the way this body's loop runs, as after a move that
+    /// mirrors it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turned: bool,
+}
+
+/// The anchor of `from` on `to`, its body moved by `m`, so each side keeps its name. A move may number
+/// the edges anew and run the loop the other way, so both are found by the moved middles of the
+/// anchor's edge and of the one after it. `None` where they aren't found.
+pub(crate) fn moved_rim_anchor(from: &ModelBody, to: &solidcraft_kernel::Body, m: &crate::Mat) -> Option<Arc<RimAnchor>> {
+    let anchor = from.rim_anchor.as_ref()?;
+    let (was, now) = (simple_rim(&from.body)?, simple_rim(to)?);
+    let first = was.iter().position(|&(e, _)| e as usize == anchor.edge)?;
+    let after = was.get((first + 1) % was.len())?.0;
+    let place = |edge: usize| {
+        let at = crate::apply_point(m, solidcraft_kernel::edge_middle(&from.body, edge).ok()??);
+        let (distance, edge) = solidcraft_kernel::comb_edge_near(to, at).ok()??;
+        now.iter().position(|&(e, _)| e as usize == edge).filter(|_| distance <= to.tolerance())
+    };
+    let (first, second) = (place(anchor.edge)?, place(after as usize)?);
+    let follows = |a: usize, b: usize| (a + 1) % now.len() == b;
+    let other_way = follows(second, first);
+    if now.len() != was.len() || !(other_way || follows(first, second)) {
+        return None;
+    }
+    let edge = now.get(first)?.0 as usize;
+    Some(Arc::new(RimAnchor { source: anchor.source.clone(), edge, turned: anchor.turned != other_way }))
+}
+
+/// The single cycle of free edges. A seam, pole or hole has no such order.
+fn simple_rim(body: &solidcraft_kernel::Body) -> Option<Vec<(u32, bool)>> {
+    if body.is_mesh() || body.face_count() != 1 {
+        return None;
+    }
+    let topology = body.topology();
+    let [rim] = <[_; 1]>::try_from(topology.face_edge_loops(0)?).ok()?;
+    if rim.len() < 3 || rim.len() != topology.edge_count() || rim.iter().any(|&(e, _)| topology.edge_uses(e as usize).is_none_or(|u| u.len() != 1)) {
+        return None;
+    }
+    Some(rim)
+}
+
+/// Count from the same input edge on each rebuild, independent of the kernel's loop start
+/// and the order of the corners in space. A change of anchor or side count retires the name.
+fn rim_names(b: &ModelBody, faces: &[String]) -> Option<Vec<String>> {
+    let anchor = b.rim_anchor.as_ref()?;
+    let [face] = faces else { return None };
+    if face.is_empty() {
+        return None;
+    }
+    let mut rim = simple_rim(&b.body)?;
+    if anchor.turned {
+        rim.reverse();
+    }
+    let first = rim.iter().position(|&(e, _)| e as usize == anchor.edge)?;
+    let (before, after) = rim.split_at_checked(first)?;
+    let mut names = vec![String::new(); rim.len()];
+    for (k, &(edge, _)) in after.iter().chain(before).enumerate() {
+        *names.get_mut(edge as usize)? = format!("{face}#[rim:{}:{}]~{}", rim.len(), anchor.source, k + 1);
+    }
+    Some(names)
+}
+
+/// Read the first draft's coordinate-ordered rim names only for compatibility. Resolve them
+/// on the original sheet so settlement can replace them before the first edit.
+pub(crate) fn legacy_rim_edge(b: &ModelBody, name: &str) -> Option<usize> {
+    let (base, number) = name.rsplit_once('~')?;
+    let (face, size) = base.rsplit_once("#[rim:")?;
+    let count = size.strip_suffix(']')?.parse::<usize>().ok()?;
+    let k = number.parse::<usize>().ok()?.checked_sub(1)?;
+    let rim = simple_rim(&b.body)?;
+    if count != rim.len() || k >= count || face_names(b).first()? != face {
+        return None;
+    }
+    let mut corners = Vec::with_capacity(count);
+    for (place, &(edge, forward)) in rim.iter().enumerate() {
+        let [from, to] = b.body.topology().edge_vertices(edge as usize)?;
+        let start = if forward { from } else { to };
+        corners.push((place, b.body.vertex_point(start as usize)?));
+    }
+    let first = *along_axis(corners, Axis::X).first()?;
+    Some(rim.get((first + k) % count)?.0 as usize)
+}
+
 /// Cached names and exact-lookup index of a body's edges (by mesh edge index).
 pub(crate) fn edge_name_index(b: &ModelBody) -> Arc<EdgeNameIndex> {
     let build = || {
         let faces = face_names(b);
-        let mut index = EdgeNameIndex::from_names(edge_names_from(b, &faces));
+        let mut index = EdgeNameIndex::from_names(edge_names_from(b, &faces), rim_names(b, &faces).unwrap_or_default());
         if let Some(numbers) = answering_numbers(b) {
             index.by_numbers = edge_names_from(b, &numbers);
         }
@@ -2053,6 +2195,29 @@ pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(d, i)| (i, d))
+}
+
+/// The faces that meet at the vertex of `b` nearest `at`, within the body's pick reach; empty when
+/// none is, and for a mesh body. Reads the edges alone and names nothing, so what follows the
+/// pointer can ask it at every frame.
+pub fn faces_at_vertex(b: &ModelBody, at: Vec3) -> Vec<usize> {
+    if b.body.is_mesh() || !at.is_finite() {
+        return Vec::new();
+    }
+    let topology = b.body.topology();
+    let ends = |e: usize| topology.edge_vertices(e).into_iter().flatten().map(|v| v as usize);
+    let used = |e: &usize| !topology.edge_faces(*e).is_empty();
+    let reach = (b.body.size() * 2e-3).max(1e-3);
+    let nearest = (0..topology.edge_count())
+        .flat_map(|e| ends(e).map(move |v| (e, v)))
+        .filter_map(|(e, v)| Some((b.body.vertex_point(v)?.dist(at), e, v)))
+        .filter(|(d, e, _)| d.is_finite() && *d <= reach && used(e))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, _, vertex)) = nearest else { return Vec::new() };
+    let mut faces: Vec<usize> = (0..topology.edge_count()).filter(|e| ends(*e).any(|v| v == vertex)).flat_map(|e| topology.edge_faces(e)).collect();
+    faces.sort_unstable();
+    faces.dedup();
+    faces
 }
 
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none

@@ -476,6 +476,104 @@ fn a_round_in_an_inside_corner_of_a_cut_out_is_an_arc_of_the_cut_out() {
     }
 }
 
+/// A chamfer or a round in an inside corner of a notch open to the sheet's edge, or of a cut-out,
+/// gives the panel material back (#37307). A 5 mm chamfer adds the corner's triangle, 5 · 5 / 2 · T,
+/// and a 5 mm round the part of a 5 mm square outside its quarter circle, (1 − π/4) · 25 · T. The
+/// chamfer was reported done and dropped, and the round refused as reaching a bend, though the bend
+/// is 40 mm away. Read whether each step is checked or not, folded and with the sheet shown flat.
+#[test]
+fn a_chamfer_or_round_in_an_inside_corner_of_a_notch_adds_its_material() {
+    let (chamfer, round) = (12.5 * T, (1.0 - PI / 4.0) * 25.0 * T);
+    // The cut, its inside corner, and whether it is a notch across the bend, cut in the flat.
+    let notch = ([40.0, -10.0], [60.0, 20.0], [60, 20, 1], false);
+    let cut_out = ([40.0, 10.0], [60.0, 30.0], [60, 30, 1], false);
+    let across = ([40.0, 40.0], [60.0, 100.0], [60, 40, 1], true);
+    for (p0, p1, corner, crosses) in [notch, cut_out, across] {
+        for (command, size, more) in [("solid.chamfer", "distance", chamfer), ("solid.fillet", "radius", round)] {
+            for (flat, checked) in [(false, true), (false, false), (true, true)] {
+                let case = format!("{command} at {corner:?}, flat {flat}, checked {checked}");
+                let mut s = plate();
+                if !checked {
+                    s.set_validation(solidcraft_kernel::Validation::default());
+                }
+                run(&mut s, "sheet.flange", json!({"edges": [[50, 60, T]], "height": 20}));
+                if flat || crosses {
+                    run(&mut s, "sheet.unfold", json!({}));
+                }
+                engrave(&mut s, "Notch", T, p0, p1, T, true);
+                if crosses && !flat {
+                    run(&mut s, "sheet.refold", json!({}));
+                }
+                let before = exact_volume(&s);
+                run(&mut s, command, json!({"edges": [corner], size: 5, "tangent_chain": false}));
+                let want = before + more;
+                assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{case}: {} vs {want}", exact_volume(&s));
+                // The sheet folds and unfolds with it.
+                let turns = if flat { ["sheet.refold", "sheet.unfold"] } else { ["sheet.unfold", "sheet.refold"] };
+                let mut volumes = Vec::new();
+                for turn in turns {
+                    run(&mut s, turn, json!({}));
+                    volumes.push(exact_volume(&s));
+                }
+                assert!((volumes[1] - want).abs() < 1e-6 * want, "{case}, turned: {} vs {want}", volumes[1]);
+            }
+        }
+    }
+}
+
+/// However small the chamfer or round, an inside corner far from any bend takes it (#37307).
+#[test]
+fn a_tiny_chamfer_or_round_in_an_inside_corner_is_kept() {
+    for size in [0.05, 0.01, 0.005] {
+        for (command, key, share) in [("solid.chamfer", "distance", 0.5), ("solid.fillet", "radius", 1.0 - PI / 4.0)] {
+            let mut s = plate();
+            engrave(&mut s, "Notch", T, [40.0, -10.0], [60.0, 20.0], T, true);
+            let before = exact_volume(&s);
+            run(&mut s, command, json!({"edges": [[60, 20, 1]], key: size, "tangent_chain": false}));
+            let (more, want) = (exact_volume(&s) - before, share * size * size * T);
+            assert!((more - want).abs() < 0.02 * want, "{command} by {size}: {more} vs {want}");
+        }
+    }
+}
+
+/// A flat that runs over itself doesn't stop an edit of the folded part: a corner filled where a
+/// flange lies once it is laid flat builds, with a note that says where (#37307).
+#[test]
+fn a_corner_filled_where_a_flange_lies_flat_builds_with_a_note() {
+    for (height, overlaps) in [(40.0, false), (45.0, true)] {
+        for (command, key, more) in [("solid.chamfer", "distance", 12.5 * T), ("solid.fillet", "radius", (1.0 - PI / 4.0) * 25.0 * T)] {
+            let case = format!("{command} beside a flange {height} high");
+            let mut s = plate();
+            engrave(&mut s, "Notch", T, [30.0, -10.0], [70.0, 40.0], T, true);
+            // From the notch's side, over the corner across from it once laid flat; torn at its ends,
+            // so that no bend relief takes the corner.
+            let flange = json!({"edges": [[30, 20, T]], "height": height, "start_setback": 3, "end_setback": 3, "bend_relief_shape": "tear"});
+            run(&mut s, "sheet.flange", flange);
+            let want = exact_volume(&s) + more;
+            let out = run(&mut s, command, json!({"edges": [[70, 40, 1]], key: 5, "tangent_chain": false}));
+            assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{case}: {} vs {want}", exact_volume(&s));
+            let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warning.contains("the flat pattern overlaps itself"), overlaps, "{case}: {warning}");
+        }
+    }
+}
+
+/// Beside the end of a bend, in a corner a cut of the flat left right on the bend's tangent line, a
+/// chamfer would fill in metal that neither the panel nor the bend can fold: refused with the
+/// reason, and the sheet stays as it was (#37307).
+#[test]
+fn a_chamfer_beside_the_end_of_a_bend_is_refused_not_dropped() {
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 60, T]], "height": 20}));
+    run(&mut s, "sheet.unfold", json!({}));
+    // The bend's tangent line lies its radius and the thickness in from the flange's outer face.
+    engrave(&mut s, "Corner", T, [60.0, 56.0], [120.0, 120.0], T, true);
+    let v = exact_volume(&s);
+    let e = s.execute("solid.chamfer", &json!({"edges": [[60, 56, 1]], "distance": 3})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("can't be kept in the sheet yet: it reaches a bend or a seam"), "{e}");
+    assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "the sheet changed");
+}
+
 /// Through-thickness rounds in a cutout ending on the bend's tangent line stay in the flat
 /// panel. Each round puts back the part of a square outside a quarter circle (#27298).
 #[test]
@@ -1264,19 +1362,19 @@ fn a_leaning_wall_out_through_a_rolls_outline_is_refused() {
 }
 
 /// 0.69.0 saved `sheet-cut-to-roll-edge-refused-0.69.0.sc`: [`rolled_sheet`] and the square cut
-/// out through the roll's end, refused. Opened, it is shown as saved, the rebuild says the plate
-/// came out differently, and Undo shows the cut made.
+/// out through the roll's end, refused. Opened, it is shown as saved, then with the cut made, the
+/// note naming the step that builds now, and Undo shows it as saved.
 #[test]
-fn a_cut_out_through_a_roll_refused_by_0_69_0_says_it_came_out_differently() {
+fn a_cut_out_through_a_roll_refused_by_0_69_0_is_made_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-to-roll-edge-refused-0.69.0.sc");
     let whole = 6000.0 + PI / 4.0 * (400.0 - 306.25) * 60.0;
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((exact_volume(&opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", exact_volume(&opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Plate");
     assert!((exact_volume(&opened) - whole).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let want = whole - (PI / 2.0 - cad_geom::det::asin(0.25)) * 937.5;
     assert!((exact_volume(&opened) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&opened));
 }
@@ -3678,14 +3776,14 @@ fn tangent_hole_volumes() -> (f64, f64) {
 /// and a circle of radius 1 cut through it (`Hole`). The circle's centre was at y = 3.99, which
 /// 0.69.0 cut, and then at y = 4, where it touches the bend line at y = 5 and 0.69.0 refused it.
 ///
-/// The bend takes 5 mm of each leg, so the sheet holds 60 (25 + 15) 2.5 mm^3 flat and
-/// 60 pi/4 (5^2 - 2.5^2) in the bend. The cut is square through the thickness: every fibre that
-/// meets the cylinder goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle
-/// u from the bend line, and hold the points y = 5 - r sin u, r in [2.5, 5]. At x = 30 + sin a the
-/// cylinder spans 4 - c .. 4 + c, c = cos a, so the fibres with 5 sin u >= 1 - c and
-/// 2.5 sin u <= 1 + c meet it. A radian of the bend holds (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of
-/// x, and dx = c da (Simpson). Nothing past the bend line is cut. The design opens as saved, the
-/// note says that it came out differently, and Undo shows it cut.
+/// The bend takes 5 mm of each leg, so the sheet holds 60 (25 + 15) 2.5 mm^3 flat and 60 pi/4 (5^2 -
+/// 2.5^2) in the bend. The cut is square through the thickness: every fibre that meets the cylinder
+/// goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle u from the bend line,
+/// and hold the points y = 5 - r sin u, r in [2.5, 5]. At x = 30 + sin a the cylinder spans
+/// 4 - c .. 4 + c, c = cos a, so the fibres with 5 sin u >= 1 - c and 2.5 sin u <= 1 + c meet it. A radian of the
+/// bend holds (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of x, and dx = c da (Simpson). Nothing past the
+/// bend line is cut. The design opens as saved, then shows it cut, the note naming the step that builds
+/// now, and Undo shows it as saved.
 #[test]
 fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
     let (whole, cut) = tangent_hole_volumes();
@@ -3696,9 +3794,9 @@ fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {} vs {whole}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.69.0 refused the cut");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     // The outline's curves in the bend are fitted through points, not held exactly.
     assert!((volume(&mut opened) - cut).abs() < 5e-3, "rebuilt: {} vs {cut}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
@@ -3823,11 +3921,12 @@ fn a_slanted_hole_never_takes_the_bend_with_it() {
     }
 }
 
-/// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet
-/// of the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then
-/// a circle of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter
-/// set to 4 mm. 0.70.0 refused `Hole` there and still built `Hole2`: the sheet less pi 9 2.5. The
-/// design opens as saved, the note says that it came out differently, and Undo shows both holes.
+/// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet of
+/// the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then a circle
+/// of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter set to 4 mm.
+/// 0.70.0 refused `Hole` there and still built `Hole2`: the sheet less pi 9 2.5. The design opens as
+/// saved, then shows both holes, the note naming the step that builds now, and Undo shows them as
+/// saved.
 #[test]
 fn a_hole_after_a_cut_tangent_to_the_bend_line_is_kept_when_a_0_70_0_design_is_opened() {
     let (whole, cut) = tangent_hole_volumes();
@@ -3840,9 +3939,9 @@ fn a_hole_after_a_cut_tangent_to_the_bend_line_is_kept_when_a_0_70_0_design_is_o
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.70.0 saved it: {} vs {saved}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.70.0 refused the cut");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     // The outline's curves in the bend are fitted through points, not held exactly.
     let both = cut - hole;
     assert!((volume(&mut opened) - both).abs() < 5e-3, "rebuilt: {} vs {both}", volume(&mut opened));
@@ -4149,10 +4248,10 @@ fn a_pocket_within_a_roll_laid_flat_is_refused() {
 /// `sheet-cut-on-a-roll-laid-flat-0.69.0.sc` was saved by the released SolidCraft 0.69.0
 /// (`solidcraft-cli run`, headless) from [`rolled_end_laid_flat`] (its body `S`), a box cut 10
 /// long and 20 wide at x = 50 on the roll, and a refold. That release refused the cut, so the
-/// sheet was saved whole. Opened now, it is shown as saved, the rebuild says the sheet came out
-/// differently and keeps it, and Undo shows the cut, 10 · 20 · 2 mm³.
+/// sheet was saved whole. Opened now, it is shown as saved, then with the cut, 10 · 20 · 2 mm³, the
+/// note naming the step that builds now, and Undo shows it as saved.
 #[test]
-fn a_cut_on_a_roll_laid_flat_that_0_69_0_refused_says_it_came_out_differently() {
+fn a_cut_on_a_roll_laid_flat_that_0_69_0_refused_is_made_when_opened() {
     let whole = 60.0 * ROLLED_END * T;
     let volume =
         |s: &Session| s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume));
@@ -4161,9 +4260,9 @@ fn a_cut_on_a_roll_laid_flat_that_0_69_0_refused_says_it_came_out_differently() 
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((volume(&s) - whole).abs() < 1e-6 * whole, "shown as 0.69.0 saved it: {} vs {whole}", volume(&s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "S");
     assert!((volume(&s) - whole).abs() < 1e-6 * whole, "kept as saved: {} vs {whole}", volume(&s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let cut = whole - 10.0 * 20.0 * T;
     assert!((volume(&s) - cut).abs() < 1e-6 * cut, "rebuilt: {} vs {cut}", volume(&s));
 }
@@ -4905,6 +5004,41 @@ fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
     assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
+}
+
+/// #42830: a thin extrude along an open line, joined to or cut from a sheet made from surfaces, was
+/// refused with "has no closed profiles", as if `thin` had not been given: the sheet's join and cut
+/// readers took the sketch's closed profiles. It is built, as on a solid.
+#[test]
+fn a_thin_extrude_along_an_open_line_joins_and_cuts_a_sheet() {
+    for operation in ["join", "cut"] {
+        let mut s = plate();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall line"}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 30], [70, 30]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Wall line", "operation": operation, "thin": true, "thickness": "2 mm", "side": "center", "distance": 10});
+        let before = exact_volume(&s);
+        run(&mut s, "solid.extrude", p);
+        // A wall 40 x 2 x 10 from the underside of the 2 mm sheet: 8 mm of it stands above.
+        let want = before + if operation == "join" { 640.0 } else { -160.0 };
+        assert!((exact_volume(&s) - want).abs() < 1e-3, "{operation}: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// #42830: a thin cut along a closed profile takes its wall from the sheet, not the whole inside.
+#[test]
+fn a_thin_cut_along_a_closed_profile_takes_only_its_wall_from_a_sheet() {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 90, "width": 60, "height": T, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [45, 30, T]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [11, 11], "p1": [79, 49]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let p = json!({"sketch": "Frame", "operation": "cut", "thin": true, "thickness": "2 mm", "side": "center", "distance": 10});
+    run(&mut s, "solid.extrude", p);
+    let want = (90.0 * 60.0 - (70.0 * 40.0 - 66.0 * 36.0)) * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-3, "{} vs {want}", exact_volume(&s));
 }
 
 /// #42424: an L, shortened by a cut across its bend, a flange on the cut edge and a flange on the

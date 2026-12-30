@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.cut_seals_cavity": "This leaves a closed cavity inside {bodies} that opens on no face. Keep it for something sealed in, such as a magnet; to open it, extend the cut through a face."
+  },
+  "ar": {
+    "ui.cut_seals_cavity": "يترك هذا تجويفًا مغلقًا داخل {bodies} لا ينفتح على أي وجه. أبقه لشيء يُحكم إغلاقه في الداخل، مثل مغناطيس؛ ولفتحه، مدّ القص عبر أحد الأوجه."
+  },
+  "de": {
+    "ui.cut_seals_cavity": "Dies hinterlässt in {bodies} einen geschlossenen Hohlraum, der sich zu keiner Fläche öffnet. Behalten Sie ihn für etwas Eingeschlossenes, etwa einen Magneten; um ihn zu öffnen, verlängern Sie den Ausschnitt durch eine Fläche."
+  },
+  "he": {
+    "ui.cut_seals_cavity": "הפעולה משאירה חלל סגור בתוך {bodies} שאינו נפתח באף פאה. אפשר להשאיר אותו עבור משהו שנאטם בפנים, כגון מגנט; כדי לפתוח אותו, יש להאריך את ההסרה דרך פאה."
+  },
+  "ja": {
+    "ui.cut_seals_cavity": "これにより、{bodies} の内部に、どの面にも開いていない閉じた空洞が残ります。磁石などを封入する場合はそのままにし、開口させるには切り取りを面まで貫通させてください。"
+  },
+  "pl": {
+    "ui.cut_seals_cavity": "Zostawia to w {bodies} zamkniętą wnękę, która nie otwiera się na żadną ścianę. Zostaw ją na coś zamkniętego w środku, na przykład magnes; aby ją otworzyć, przedłuż wycięcie przez ścianę."
+  },
+  "vi": {
+    "ui.cut_seals_cavity": "Thao tác này để lại một khoang kín bên trong {bodies} không mở ra mặt nào. Hãy giữ nó cho vật được bịt kín bên trong, chẳng hạn nam châm; để mở nó, hãy kéo dài phần cắt xuyên qua một mặt."
+  },
+  "zh": {
+    "ui.cut_seals_cavity": "这会在 {bodies} 内部留下一个不通向任何面的封闭空腔。若要封入磁铁等物件，可保留它；若要打开它，请将剪切延伸穿过一个面。"
+  }
+}
