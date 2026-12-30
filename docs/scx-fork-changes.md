@@ -453,6 +453,12 @@ The groups are those of section 1. The figures above don't count these rows.
 | Fillet, Chamfer | `off_the_ends`, a pick at the end of its edge, goes in favour of main's (from the exact edge) at the next merge, once #44456 is in main. | A | – |
 | Faces | Delete Face never takes a chamfer, round or wall along that keeps a closed rim; the refusal names the face. | C | 245 |
 | Saved designs | A saved step's number is scx's results epoch plus the digest of our own modelling sources. Open for main, whose numbers per kind of step are raised by hand: with the digest every saved step is rebuilt after each release that touches a modelling crate. Not part of any pull request until bherbruck has decided. | C | 245 |
+| Names | Pieces of one step with the same first face name are named by all their faces, and the design keeps that order. | C, D | 236 |
+| Surfaces | An older revolved sheet turned a whole turn, and an older loft between closed outlines, face the way solidcore faced them. | C | 237 |
+| Chamfer | A chamfer keeps its distance round a leaning rounded corner; solidcore's doesn't. No change in the code. | C | 239 |
+| Names | A sketch on a face told by a count stays in the plane it was saved in, where exactly one face fits. | C | 240 |
+| Names | A closed edge is found where the seams of the faces beside it end. | C | 241 |
+| Names | Three more kinds of saved picks are found where exactly one thing fits. | C | 242 |
 | Opening a design | The message that a body came out differently gives the volumes only where they are quickly had; else it says that they weren't compared. | C | 251 |
 | Fillet | An inside round longer than both legs of its corner is refused, with the radius that fits. | C | 256 |
 | Edit Face | An edit saved on solidcore raises the corner it was made at, told by its place. | C | 260 |
