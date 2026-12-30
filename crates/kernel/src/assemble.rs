@@ -81,6 +81,7 @@ pub fn held_raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: 
 /// Solidcore's refusal; or, when the run refuses solidcore's answers, that the route's kernel did
 /// not import the body.
 fn taken(made: Result<Body>) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], OpKind::Assemble.name())?;
     let body = made?;
     match crate::held_kernel::holds(&body, OpKind::Assemble.name()) {
         Some(Err(refused)) => Err(refused),

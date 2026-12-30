@@ -36,6 +36,7 @@ thread_local! {
     static BYPASSED: Cell<bool> = const { Cell::new(false) };
     static SCOPED_FALLBACK: Cell<Option<Fallback>> = const { Cell::new(None) };
     static WORK: RefCell<Option<WorkKernel>> = const { RefCell::new(None) };
+    static CROSSING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The one kernel a piece of work runs on ([`WorkKernel::run`]), whatever the program's route
@@ -89,7 +90,7 @@ impl WorkKernel {
     /// for it ([`ThreadKernels`]). The thread's earlier choice comes back after, even when `f`
     /// panics.
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        ThreadKernels { work: Some(self.clone()), ..thread_kernels() }.within(f)
+        ThreadKernels { work: Some(self.clone()), crossing: false, ..thread_kernels() }.within(f)
     }
 }
 
@@ -103,6 +104,7 @@ pub struct ThreadKernels {
     scoped: Option<Arc<dyn HeldKernel>>,
     bypassed: bool,
     fallback: Option<Fallback>,
+    crossing: bool,
 }
 
 /// This thread's [`ThreadKernels`], to run work under on another thread.
@@ -113,6 +115,7 @@ pub fn thread_kernels() -> ThreadKernels {
         scoped: SCOPED.with(|s| s.borrow().clone()),
         bypassed: BYPASSED.with(Cell::get),
         fallback: SCOPED_FALLBACK.with(Cell::get),
+        crossing: CROSSING.with(Cell::get),
     }
 }
 
@@ -124,6 +127,7 @@ impl ThreadKernels {
             scoped: SCOPED.with(|s| s.replace(self.scoped)),
             bypassed: BYPASSED.with(|b| b.replace(self.bypassed)),
             fallback: SCOPED_FALLBACK.with(|s| s.replace(self.fallback)),
+            crossing: CROSSING.with(|c| c.replace(self.crossing)),
         }
     }
 
@@ -141,10 +145,32 @@ impl ThreadKernels {
     }
 }
 
+/// `f` run where bodies of two kernels may meet in one operation, as the kernel of the work takes
+/// the other's in. Work on one kernel ([`WorkKernel::run`]) refuses that everywhere else. Each
+/// place that calls this is a crossing by design; it says there which bodies cross and why.
+pub fn crossing<R>(f: impl FnOnce() -> R) -> R {
+    ThreadKernels { crossing: true, ..thread_kernels() }.within(f)
+}
+
+/// Whether bodies of two kernels may meet in one operation here ([`crossing`]).
+pub fn may_cross() -> bool {
+    CROSSING.with(Cell::get)
+}
+
+/// The one kernel this thread's operations are held to: its work's ([`WorkKernel::run`]). `None`
+/// where the program's route decides, where a caller named a kernel ([`with`]), and inside a
+/// kernel's own work ([`bypassed`]).
+pub fn held_to() -> Option<WorkKernel> {
+    if BYPASSED.with(Cell::get) || SCOPED.with(|s| s.borrow().is_some()) {
+        return None;
+    }
+    work()
+}
+
 /// `f` run on the program's own kernels, also inside work that runs on one of its own
 /// ([`WorkKernel::run`]).
 pub fn on_the_programs<R>(f: impl FnOnce() -> R) -> R {
-    ThreadKernels { work: None, ..thread_kernels() }.within(f)
+    ThreadKernels { work: None, crossing: false, ..thread_kernels() }.within(f)
 }
 
 /// `f` to be run on another thread, on the kernels this one asks now ([`thread_kernels`]).
