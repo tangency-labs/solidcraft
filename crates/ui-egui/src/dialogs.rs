@@ -292,6 +292,12 @@ pub(crate) fn path_point(d: &Dialog) -> Option<&Sel> {
     sels(d, AT_POINT).first()
 }
 
+/// Whether the dialog's place along a path is a picked point's, or the next pick chooses that
+/// point: no handle stands on the path then, where it would take the click meant for the point.
+pub(crate) fn place_from_point(d: &Dialog) -> bool {
+    path_point(d).is_some() || (d.active == AT_POINT && places_on_path(&d.kind))
+}
+
 impl PathPlace {
     fn new(s: &Session) -> Self {
         Self { distance: length_default(s, "0"), ..Self::default() }

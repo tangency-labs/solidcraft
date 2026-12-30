@@ -7531,6 +7531,30 @@ fn tools_along_a_path_take_a_point_that_says_where() {
     }
 }
 
+/// #36618: a point right under Plane Along Path's handle can be clicked for At point: the handle
+/// makes way while that row takes the next pick, and is back when the path's row does.
+#[test]
+fn a_point_under_the_handle_is_picked_for_at_point() {
+    let mut h = crate::scenario::Harness::new();
+    let (arc, mark) = quarter_with_a_mark(&mut h);
+    h.app.start("construct.plane.along_path");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![arc];
+    let Kind::PathPlane { t, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *t = "0.25".into();
+    h.frames(4);
+    assert!(h.app.dialog.as_ref().unwrap().path_plane_grip.is_some(), "the handle stands on the mark");
+    h.app.dialog.as_mut().unwrap().active = 1;
+    h.frames(4);
+    assert!(h.app.dialog.as_ref().unwrap().path_plane_grip.is_none(), "it makes way for the pick");
+    let at = [20.0 * std::f64::consts::FRAC_PI_8.cos(), 20.0 * std::f64::consts::FRAC_PI_8.sin(), 0.0];
+    h.step(&json!({"click": {"world": at}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let Some(Sel::ConstructionPoint { name, .. }) = d.inputs[1].items.first() else { panic!("{:?}", d.inputs[1].items) };
+    assert!(matches!(&mark, Sel::ConstructionPoint { name: made, .. } if made == name), "{name}");
+}
+
 /// #36618: Point Along Path's Centre of curvature puts the point at the arc's centre, Edit brings the
 /// choice back, and turning it off puts the point on the path again.
 #[test]

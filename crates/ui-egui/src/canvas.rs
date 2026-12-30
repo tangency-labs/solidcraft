@@ -4995,8 +4995,9 @@ fn path_position_near(screen: &[(f64, Option<Pos2>)], pointer: Pos2) -> Option<f
 /// arrows drag in. The position box sits beside
 /// the handle (beside the pick at `bs` while there is none) for typing an exact value.
 fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, bs: Option<Pos2>, focus: bool) {
-    // A plane at a point goes where the point goes: there is no place to slide or type.
-    if crate::dialogs::path_point(d).is_some() {
+    // A plane at a point goes where the point goes: there is no place to slide or type. Nor while
+    // the point is being picked, which may lie right under the handle.
+    if crate::dialogs::place_from_point(d) {
         return;
     }
     let samples = path_plane_samples(app, ui.ctx(), d);
