@@ -3664,7 +3664,10 @@ struct UsedTogether {
 fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool) -> Vec<UsedTogether> {
     let st = s.model.state();
     let combined = |a: &str, b: &str, from: usize| {
-        let of = |f: &solidcraft_doc::Feature, a: &str, b: &str| matches!(&f.kind, FeatureKind::Combine { target, tools, .. } if target.0 == a && tools.iter().any(|tool| tool.0 == b));
+        let of = |f: &solidcraft_doc::Feature, a: &str, b: &str| match &f.kind {
+            FeatureKind::Combine { target, tools, .. } => target.0 == a && tools.iter().any(|tool| tool.0 == b),
+            _ => false,
+        };
         s.doc.features.iter().skip(from).any(|f| of(f, a, b) || of(f, b, a))
     };
     // Per source: the feature that holds its name, where that is, and the first feature whose name for it is
@@ -3699,7 +3702,7 @@ fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool)
             }
             for &name in &gone {
                 let gone_by_name = named.iter().any(|n| n == name);
-                if mistaken(&s.doc, name, at, by_name, gone_by_name) && !combined(source, name, from) {
+                if mistaken(s, name, at, by_name, gone_by_name) && !combined(source, name, from) {
                     found.push(UsedTogether { source: source.clone(), name: name.to_string(), feature: f.name.clone() });
                 }
             }
@@ -3712,13 +3715,20 @@ fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool)
 /// body to rename, held by the feature at `at` and used by its name or not (`by_name`), and the body that
 /// has the name now (`gone_by_name`). The one made first keeps the name, and what uses the other by its
 /// name finds the first. With both made by one feature, or no feature known to make the second, any use
-/// by name counts.
-fn mistaken(doc: &solidcraft_doc::Document, name: &str, at: usize, by_name: bool, gone_by_name: bool) -> bool {
-    let mut makers = doc.features.iter().enumerate().filter(|(_, f)| stored_names(f).any(|n| n == name)).map(|(i, _)| i).peekable();
+/// by name counts. A body used up before the one to rename was made leaves its name free.
+fn mistaken(s: &Session, name: &str, at: usize, by_name: bool, gone_by_name: bool) -> bool {
+    let feature = |i: usize| s.doc.features.get(i).map(|f| f.id);
+    let there = |state: &solidcraft_doc::ModelState| state.body(name).is_some();
+    let used_up_before = |made: usize| {
+        made < at
+            && feature(made).and_then(|id| s.model.result(id)).is_some_and(|r| there(&r.state))
+            && feature(at).is_some_and(|id| !there(&s.model.state_before(id)))
+    };
+    let mut makers = s.doc.features.iter().enumerate().filter(|(_, f)| stored_names(f).any(|n| n == name)).map(|(i, _)| i).peekable();
     if makers.peek().is_none() {
         return by_name || gone_by_name;
     }
-    makers.any(|made| (made <= at && by_name) || (made >= at && gone_by_name))
+    makers.any(|made| !used_up_before(made) && ((made <= at && by_name) || (made >= at && gone_by_name)))
 }
 
 /// The names stored in feature `f` for the bodies it makes. A Frame Member keeps its members' by line.
@@ -7368,6 +7378,32 @@ mod tests {
             run(&mut s, "timeline.rollback", json!({"position": "end"}));
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
             whole(&mut s);
+        }
+    }
+
+    /// `D` is made after a Combine joined `peg` to A and used it up, and one sketch projects D and what
+    /// that Combine made. The two were never there together, so D can have the name (#41557).
+    #[test]
+    fn renaming_a_body_to_a_name_used_up_before_it_was_made_is_accepted() {
+        for tools in [json!({"tools": ["peg"]}), json!({"tool_features": ["Boxpeg"]})] {
+            for rename in [json!({"body": "D", "name": "peg"}), json!({"bodies": ["D"], "name": "peg"})] {
+                let mut s = overlapping_a_and_peg(["A", "peg"]);
+                let mut combine = json!({"target": "A", "operation": "join", "name": "Joined"});
+                combine.as_object_mut().unwrap().extend(tools.as_object().unwrap().clone());
+                run(&mut s, "solid.combine", combine);
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "D"}),
+                );
+                run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                run(&mut s, "sketch.project", json!({"refs": [{"body": "D"}, {"feature": "Joined"}]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "body.rename", rename);
+                assert_eq!(names(&s), ["A", "peg"], "{tools}");
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{tools}");
+                assert!((volume_of(&mut s, "peg") - 1000.0).abs() < 1e-6, "{tools}");
+            }
         }
     }
 
