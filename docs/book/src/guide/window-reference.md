@@ -385,6 +385,13 @@ and 180° Back; pitch 90° is the Top view and −90° the Bottom; a positive ro
 clockwise on screen. Click the readout to type exact angles; **Apply** turns the view there
 (it keeps the view's centre and zoom). Scripts set the same angles in radians with `view.apply`.
 
+### Seam edges
+
+A round face made by a full turn, such as a cylinder's wall, closes on itself along a line called
+its seam. The view doesn't draw it. Preferences › Graphics › **Show seam edges** draws it as a
+faint line in every visual style that draws edges, which explains why another edge that crosses it
+is in two pieces. Seams are only shown: they can't be picked.
+
 ## Dialogs
 
 Dialogs dock on the right with a live preview. Most features also show drag handles and a

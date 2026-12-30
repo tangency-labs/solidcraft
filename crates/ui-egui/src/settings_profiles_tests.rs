@@ -913,6 +913,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "show_design_view_switcher",
         "show_discord_button",
         "show_donate_button",
+        "show_seam_edges",
         "show_selected_hidden_edges",
         "sketch_align_points",
         "sketch_auto_dimensions",

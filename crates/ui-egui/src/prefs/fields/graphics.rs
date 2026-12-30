@@ -95,6 +95,9 @@ macro_rules! graphics_preferences {
             section_hatch: SectionHatch = SectionHatch::ByPart, PAGE_GRAPHICS;
             /// Show the frame rate in the view's corner (the view then redraws every frame).
             show_frame_rate: bool = false, PAGE_GRAPHICS;
+            /// Draw the seams of round faces faintly, the edges with the same face on both sides, so
+            /// it shows where a face closes on itself. Off by default, and never picked.
+            show_seam_edges: bool = false, PAGE_GRAPHICS => check_id("prefs.show_seam_edges");
             /// A selected whole body draws its hidden edges dimmed through the model, as hovering one did
             /// before. Off by default: a selected body is tinted, and neither hover nor selection shows
             /// the edges the model hides.
