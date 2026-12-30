@@ -500,7 +500,12 @@ fn a_click_on_a_row_shows_both_sides_and_the_limiting_place() {
         h.frames(3);
         assert!(crate::viewport_details::located(&h.app).is_none());
         let id = details_now(&h).findings[0].id.clone();
+        // The settings stand above the list, which scrolls.
+        let over = crate::scenario::rect_of("viewport_status:card").unwrap().center();
+        h.step(&json!({"call": "ui.scroll", "params": {"x": over.x, "y": over.y, "delta": -900}})).unwrap();
+        h.settle();
         let row = crate::scenario::rect_of(&format!("details:finding:{id}")).expect("the row is published");
+        assert!(crate::scenario::rect_of("viewport_status:card").unwrap().contains(row.center()), "scrolled into view");
         h.step(&json!({"click": [row.left() + 30.0, row.center().y]})).unwrap();
         h.frames(2);
         let sides: Vec<_> = h
@@ -536,7 +541,9 @@ fn unread_stations_are_named_and_asked_for_again() {
     h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0], [0, 20], [0, 0]]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("solid.revolve", json!({"axis": "Z", "angle": 90})).unwrap();
-    h.app.run("inspect.continuity", json!({"edges": [[5, 0, 10]]})).unwrap();
+    h.app.run("inspect.continuity", json!({})).unwrap();
+    let edge = h.app.session.continuity_details().into_iter().find(|row| row.unmeasured_samples > 0).expect("an edge ends at the tip").edge;
+    h.app.run("inspect.continuity", json!({"edges": [{"index": edge}]})).unwrap();
     for _ in 0..2 {
         let row = h.app.session.continuity_details().remove(0);
         assert_eq!((row.samples, row.unmeasured_samples), (32, 1));

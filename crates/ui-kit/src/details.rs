@@ -341,6 +341,8 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     let columns = [super::Column::new("", 1.0).flex(), super::Column::new("", 1.0).flex(), super::Column::new("", 0.0).icon_only()];
                     super::table_custom(ui, id, &columns, "", |ui, table| {
                         for row in description.findings.iter().take(if expanded { usize::MAX } else { 6 }) {
+                            // Text that can be marked would take the click meant for its row.
+                            let text = |ui: &mut Ui, text: RichText| ui.add(egui::Label::new(text).selectable(!row.target));
                             let shown = table.row(ui, &row.id, row.selected, |cells| {
                                 cells.cell(|ui| {
                                     ui.horizontal(|ui| {
@@ -348,11 +350,11 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                                             let (rect, _) = ui.allocate_exact_size(egui::vec2(t.space_16, t.space_16), egui::Sense::hover());
                                             crate::icons::paint_icon(ui.painter(), rect, "warning", 1.0);
                                         }
-                                        ui.label(&row.label).backing_on_hover_text(&row.label);
+                                        text(ui, RichText::new(&row.label)).backing_on_hover_text(&row.label);
                                     });
                                 });
                                 cells.cell(|ui| {
-                                    ui.label(RichText::new(&row.value).monospace().size(t.font_small))
+                                    text(ui, RichText::new(&row.value).monospace().size(t.font_small))
                                         .backing_on_hover_text(row.tip.as_ref().unwrap_or(&row.value));
                                 });
                                 cells.cell(|ui| {
