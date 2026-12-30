@@ -4402,6 +4402,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                scan_mesh_source: None,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
         }
@@ -4534,6 +4535,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                scan_mesh_source: None,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
                     step: w.step,
@@ -4548,6 +4550,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
 
     #[derive(serde::Deserialize)]
     struct MeshImportWire {
+        #[serde(default)]
+        scan_mesh_source: Option<std::sync::Arc<crate::scan_mesh::ScanMeshSource>>,
         id: u64,
         name: String,
         #[serde(default)]
@@ -4661,6 +4665,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 added_by_open: None,
+                scan_mesh_source: w.scan_mesh_source,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }
         }

@@ -6,7 +6,8 @@ use solidcore_ops::mesh_fit;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::MeshFit;
 use solidcraft_kernel_api::mesh_fit::{
-    ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh,
+    ConvertedMesh, HeightMesh, HeightPatch, MAX_HEIGHT_SAMPLES, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps,
+    ReconstructionKind, SourceMesh,
 };
 
 use super::Solidcore;
@@ -40,6 +41,49 @@ fn fitted(solid: mesh_fit::MeshReconstruction) -> MeshReconstruction {
 }
 
 impl MeshFit for Solidcore {
+    fn mesh_heights(&self, points: &[Vec3], direction: Vec3, max_edge: f64) -> Result<HeightMesh, MeshFitError> {
+        use solidcore::scan_mesh::{MAX_SAMPLES, ScanMeshError, mesh_heights};
+        const _: () = assert!(MAX_HEIGHT_SAMPLES == MAX_SAMPLES);
+        if points.len() > MAX_SAMPLES {
+            return Err(MeshFitError::Failed(format!("{} samples exceed the limit of {MAX_SAMPLES}", points.len()).into()));
+        }
+        let native = |p: Vec3| solidcore::Vec3::new(p.x, p.y, p.z);
+        let work = || {
+            solidcore_ops::session::run("mesh height samples", |kernel| {
+                let samples: Vec<_> = points.iter().copied().map(native).collect();
+                match mesh_heights(kernel, &samples, native(direction), max_edge) {
+                    Err(ScanMeshError::Kernel(error)) => Err(error),
+                    Err(ScanMeshError::TooManySamples { count }) => {
+                        Ok(Err(Error::Mesh(format!("{count} samples exceed the limit of {MAX_SAMPLES}").into())))
+                    }
+                    Err(ScanMeshError::ConflictingHeights { rows }) => Ok(Ok(HeightMesh::Conflict(rows))),
+                    Ok(mesh) => {
+                        let indexed = mesh.indexed(kernel, &samples)?;
+                        Ok(Ok(HeightMesh::Patches {
+                            patches: mesh
+                                .patches
+                                .into_iter()
+                                .map(|p| HeightPatch { faces: p.triangle_count(), boundaries: p.boundaries, area: p.area })
+                                .collect(),
+                            discarded: mesh.discarded,
+                            unused: mesh.unused,
+                            duplicates: mesh.duplicates,
+                            vertex_rows: indexed.vertex_rows,
+                            indices: indexed.indices,
+                            spacing: indexed.spacing,
+                        }))
+                    }
+                }
+            })
+            .flatten()
+            .map_err(failed)
+        };
+        match solidcraft_smlib::stop::token() {
+            Some(token) => solidcore_ops::cancel::within(&token, work),
+            None => work(),
+        }
+    }
+
     fn reconstruct_mesh(
         &self,
         positions: &[Vec3],

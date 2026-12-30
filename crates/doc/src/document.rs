@@ -8082,6 +8082,9 @@ pub struct Feature {
     /// doesn't know it changed them ([`Feature::as_saved`]). The list is empty otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_by_open: Option<Vec<BodyName>>,
+    /// Source rows of an embedded scan mesh. Undo snapshots share the row lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_mesh_source: Option<std::sync::Arc<crate::scan_mesh::ScanMeshSource>>,
     #[serde(flatten)]
     pub kind: FeatureKind,
 }
@@ -11686,6 +11689,7 @@ impl Document {
             split_names: Vec::new(),
             profile_frame: None,
             added_by_open: None,
+            scan_mesh_source: None,
             kind,
         };
         self.place_feature(f);
