@@ -2341,6 +2341,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     host.show([Field::hint("alignment_problem", solidcraft_ui_text::tr_by_id(problem))]);
                 }
                 enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "").enabled(!f.keep_in_place)]);
+                let mut turn = false;
+                host.show([Field::action("angle_quarter_turn", "+90°", !f.keep_in_place, &mut turn)]);
+                if turn {
+                    f.angle = quarter_turn(&f.angle);
+                }
                 let lateral = f.lateral_offsets(&app.session.doc);
                 let offsets = JOINT_OFFSETS
                     .into_iter()
@@ -6340,6 +6345,31 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     }
     index.attach = attach.into_iter().map(|(o, list)| (o, list.into())).collect();
     index
+}
+
+/// The joint's angle a quarter turn further on. A plain angle stays one, under a full turn, with
+/// its digits; an expression keeps its text and gains the turn at its end (#44003).
+fn quarter_turn(angle: &str) -> String {
+    let angle = angle.trim();
+    if angle.is_empty() {
+        return "90 deg".into();
+    }
+    let plain = angle.trim_end_matches("deg").trim_end_matches('°').trim();
+    // `inf` and `nan` can name parameters, so they are expressions here.
+    if let Some(a) = plain.parse::<f64>().ok().filter(|a| a.is_finite()) {
+        return format!("{} deg", ((a + 90.0) % 360.0 * 1e9).round() / 1e9);
+    }
+    // Only a turn this button added is counted up: after an operator the `+` is a sign.
+    let added = |suffix: &str| angle.strip_suffix(suffix).filter(|head| !head.trim_end().ends_with(['+', '-', '*', '/', '^', '(', ',']));
+    if let Some(head) = added(" + 90 deg") {
+        format!("{head} + 180 deg")
+    } else if let Some(head) = added(" + 180 deg") {
+        format!("{head} + 270 deg")
+    } else if let Some(head) = added(" + 270 deg") {
+        head.to_string()
+    } else {
+        format!("{angle} + 90 deg")
+    }
 }
 
 #[cfg(test)]
