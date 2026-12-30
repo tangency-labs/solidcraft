@@ -217,6 +217,8 @@ const MAX_BODY_NAME: usize = 128;
 
 /// A pipe's section: a solid rod or a hollow tube, which has a wall (#18344).
 pub(crate) const PIPE_TYPES: [&str; 2] = ["Solid", "Hollow"];
+/// The shapes of a pipe's section, in the order of [`solidcraft_engine::doc::PipeSection::ALL`].
+pub(crate) const PIPE_SECTIONS: [&str; 3] = ["Round", "Square", "ui.cell_grid.triangle"];
 const DIRS: [&str; 5] = ["positive", "negative", "symmetric", "positive", "negative"];
 /// The "Two sides" direction (a second distance the other way).
 pub const TWO_SIDES: usize = 3;
@@ -363,11 +365,12 @@ crate::dialog_descriptor::dialog_descriptors! {
             margin: String = "2 mm".into() => shown_expr(margin, ValueKind::Length),
         } => json!({"margin": margin});
         Pipe("solid.pipe", "PIPE", [("Path", CURVES | EDGES, true)],
-            FeatureKind::Pipe { diameter, wall, operation, .. }) {
+            FeatureKind::Pipe { diameter, wall, section, operation, .. }) {
             diameter: String = "5 mm".into() => shown_expr(diameter, ValueKind::Length),
             wall: String = String::new() => wall.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
             // A pipe is a solid rod or a hollow tube: a tube has a wall (#18344).
             hollow: usize = 0 => usize::from(wall.is_some()),
+            section: usize = 0 => solidcraft_engine::doc::PipeSection::ALL.iter().position(|s| s == section).unwrap_or(0),
             operation: usize = 0 => op_index(operation),
         } => json!({"diameter": diameter, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // The offsets and the angle place the profiles on the face without editing the sketch
@@ -3060,7 +3063,8 @@ impl Dialog {
             Kind::PathPattern { spacing, .. } => {
                 (if self.extra.contains_key("distance") { "Distance" } else { "Spacing" }, ValueKind::Length, spacing)
             }
-            Kind::Pipe { diameter, .. } => ("Diameter", ValueKind::Length, diameter),
+            Kind::Pipe { diameter, section: 0, .. } => ("Diameter", ValueKind::Length, diameter),
+            Kind::Pipe { diameter, .. } => ("ui.pipe_side", ValueKind::Length, diameter),
             Kind::Stock { margin } => ("Margin", ValueKind::Length, margin),
             Kind::AnglePlane { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Kind::Scale { by: 0, factor, .. } => ("Scale", ValueKind::Unitless, factor),
@@ -14032,9 +14036,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             ("solid.pattern.path", p)
         }
-        Kind::Pipe { wall, hollow, .. } => {
+        Kind::Pipe { wall, hollow, section, .. } => {
             need(0, "the path")?;
             let mut p = json!({});
+            if let Some(section) = solidcraft_engine::doc::PipeSection::ALL.get(*section).filter(|s| !s.is_round()) {
+                p["section"] = json!(section.name());
+            }
             put_path(app, sels(d, 0), &mut p)?;
             if *hollow == 1 {
                 if wall.trim().is_empty() {

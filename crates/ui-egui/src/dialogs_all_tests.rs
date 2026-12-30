@@ -2783,6 +2783,25 @@ fn pipe_type_governs_the_command_and_keeps_the_inactive_wall_draft() {
         assert_eq!(apply_commands(&h.app, d).unwrap()[0].1.get("wall").and_then(Value::as_str), (mode == "Hollow").then_some("2 mm"));
     }
 }
+
+/// #3790: the section chosen goes with the command, and its size is a side's length then.
+#[test]
+fn a_pipe_s_section_goes_with_the_command_and_names_its_size() {
+    let mut h = fixture();
+    h.app.home.open = false;
+    h.app.dialog = Some(representative(&h, "solid.pipe"));
+    h.frames(2);
+    let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("section").cloned();
+    assert_eq!(sent(&h), None, "a new pipe is round");
+    for (label, name) in [("Square", Some("square")), ("ui.cell_grid.triangle", Some("triangle")), ("Round", None)] {
+        h.step(&json!({"click": {"handle": "dialog:Section"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Section:{label}")}})).unwrap();
+        h.frames(2);
+        assert_eq!(sent(&h), name.map(|n| json!(n)), "{label}");
+        let size = h.app.dialog.as_mut().unwrap().primary().map(|(label, ..)| label);
+        assert_eq!(size, Some(if name.is_some() { "ui.pipe_side" } else { "Diameter" }));
+    }
+}
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
 form_case!(frame_member, "frame.member", ["All Lines", "Anchor", "Angle", "Mirror", "Name"]);

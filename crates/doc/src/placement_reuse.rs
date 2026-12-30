@@ -1196,7 +1196,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         // A pipe reads its path (the named curves of one sketch, mapped into the pipe's frame, or a
         // chain of one body's edges) and the bodies it cuts or joins: the inputs of a Sweep without
         // a profile sketch or rails.
-        FeatureKind::Pipe { path_sketch, path: _, path_body, path_edges: _, diameter: _, wall: _, operation, targets, target_features } => {
+        FeatureKind::Pipe { path_sketch, path: _, path_body, path_edges: _, diameter: _, wall: _, section: _, operation, targets, target_features } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, components, before, &body.0, f.component),
                 None => own_sketch(doc, components, path_sketch.0, f.component),

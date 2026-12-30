@@ -16,10 +16,12 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::expr("distance2", "Distance 2", distance2, "").with_quantity(Quantity::Length),
             Field::expr("distance3", "Distance 3", distance3, "").with_quantity(Quantity::Length),
         ],
-        Kind::Pipe { diameter, wall, hollow, operation } => {
+        Kind::Pipe { diameter, wall, hollow, section, operation } => {
             let tube = *hollow == 1;
+            let size = if *section == 0 { "Diameter" } else { "ui.pipe_side" };
             vec![
-                Field::expr("diameter", "Diameter", diameter, "").with_quantity(Quantity::Length),
+                Field::choice("pipe_section", "Section", section, &super::PIPE_SECTIONS),
+                Field::expr("diameter", size, diameter, "").with_quantity(Quantity::Length),
                 Field::choice("pipe_type", "Type", hollow, &super::PIPE_TYPES),
                 Field::expr("wall", "Wall", wall, "").with_quantity(Quantity::Length).enabled(tube),
                 Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
