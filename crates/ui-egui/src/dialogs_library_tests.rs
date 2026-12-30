@@ -404,3 +404,66 @@ fn favorites_show_the_marked_library_and_local_looks() {
     h.app.run("appearance.favorite", json!({"look":plain,"favorite":false})).unwrap();
     assert_eq!(names(&mut h), ["PETG - Amber"]);
 }
+
+/// The dialog on `Body1` of a new design, with a library file of twenty looks loaded.
+fn twenty_looks(select: bool) -> Result<Harness, String> {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1900}));
+    let path = h.dir.join("twenty-looks.json").to_string_lossy().into_owned();
+    let mut source = Session::default();
+    for n in 1..=20 {
+        source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).map_err(|e| e.to_string())?;
+        source
+            .execute("appearance.assign", &json!({"bodies":[format!("Body{n}")],"appearance":format!("Look {n:02}"),"color":[n * 12, 120, 70]}))
+            .map_err(|e| e.to_string())?;
+    }
+    source.execute("library.export", &json!({"path":path,"format":"solidcraft-library/2"})).map_err(|e| e.to_string())?;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10}))?;
+    if select {
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    }
+    start_appearance(&mut h)?;
+    if let Some(dialog) = &mut h.app.dialog
+        && let Kind::Appearance(state) = &mut dialog.kind
+    {
+        state.local.path = path;
+    }
+    h.frames(3);
+    h.step(&json!({"widget":"Load library"}))?;
+    h.frames(2);
+    Ok(h)
+}
+
+#[test]
+fn fifteen_looks_of_a_library_show_without_scrolling() {
+    let h = twenty_looks(true).unwrap();
+    for n in 0..15 {
+        let handle = format!("library:entry:{n}");
+        assert!(crate::scenario::handle_at(&handle).is_some(), "{handle} is out of sight");
+    }
+    drop(h);
+}
+
+#[test]
+fn double_clicking_a_library_look_applies_it_and_one_click_only_chooses_it() {
+    let mut h = twenty_looks(true).unwrap();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"library:entry:2"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), undo, "one click only chooses the look");
+    h.step(&json!({"click":{"handle":"library:entry:6"},"double":true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.appearances.bodies["Body1"].name, "Look 07");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "a double-click is one step");
+}
+
+#[test]
+fn double_clicking_a_library_look_with_nothing_selected_says_what_to_select() {
+    let mut h = twenty_looks(false).unwrap();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"library:entry:0"},"double":true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), undo);
+    let Some(Kind::Appearance(state)) = h.app.dialog.as_ref().map(|dialog| &dialog.kind) else { panic!("the dialog closed") };
+    assert_eq!(state.note.as_deref(), Some("Select bodies or faces first, then double-click the look."));
+}
