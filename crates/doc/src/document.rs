@@ -5264,6 +5264,20 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         replace_source: bool,
     },
+    /// A copy of a mesh with its flat holes closed (`format/pending/mesh-fill-holes.rs`). The
+    /// source body stays as it is.
+    MeshFillHoles {
+        body: BodyName,
+        /// A point near the middle of each hole to close, in the mesh's own coordinates. `None`:
+        /// every flat hole of at most `max_edges` edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holes: Option<Vec<[f64; 3]>>,
+        /// How far a hole's rim may be from flat.
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+        /// Holes with more edges stay open, such as the border of a scan. Not for `holes`.
+        max_edges: usize,
+    },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
         /// Source file name (display only).
@@ -7122,6 +7136,7 @@ impl FeatureKind {
             FeatureKind::MeshImport { .. } => "MeshFeature",
             FeatureKind::MeshConvert { .. } => "MeshConvertFeature",
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
+            FeatureKind::MeshFillHoles { .. } => "MeshFillHolesFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
         }
@@ -7243,6 +7258,7 @@ impl FeatureKind {
             FeatureKind::Import { .. } => "import",
             FeatureKind::MeshConvert { .. } => "mesh_convert",
             FeatureKind::MeshReduce { .. } => "mesh_reduce",
+            FeatureKind::MeshFillHoles { .. } => "mesh_fill_holes",
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
@@ -7365,6 +7381,7 @@ impl FeatureKind {
             "MeshFeature" => "mesh_import",
             "MeshConvertFeature" => "mesh_convert",
             "MeshReduceFeature" => "mesh_reduce",
+            "MeshFillHolesFeature" => "mesh_fill_holes",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
             _ => return None,
@@ -7502,6 +7519,7 @@ impl FeatureKind {
             FeatureKind::Form { .. } => DefaultFeatureKind::Form,
             FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
+            FeatureKind::MeshFillHoles { .. } => DefaultFeatureKind::FillHoles,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
@@ -7775,6 +7793,7 @@ define_default_feature_kinds!(
     Form => ("Form", "feature_name.Form", None),
     ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
+    FillHoles => ("FillHoles", "feature_name.FillHoles", Some("cmd.mesh_fill_holes")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );

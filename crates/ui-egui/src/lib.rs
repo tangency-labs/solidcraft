@@ -102,6 +102,7 @@ pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
+pub mod dialogs_mesh_fill;
 pub mod dialogs_midsurface;
 pub mod dialogs_motion;
 pub mod dialogs_move;
@@ -3108,6 +3109,17 @@ impl SolveApp {
                         );
                     }
                 }
+                "mesh.fill_holes" => {
+                    if let (Some(closed), Some(open)) =
+                        (v.get("filled_count").and_then(Value::as_u64), v.get("left_open_count").and_then(Value::as_u64))
+                    {
+                        self.set_status(
+                            solidcraft_ui_text::Locale::for_language(&self.preferences.language)
+                                .format("mesh_fill.done", &[("closed", &closed.to_string()), ("open", &open.to_string())]),
+                            false,
+                        );
+                    }
+                }
                 // Sections left without a slab are drawn like the others: say so, and why.
                 "mesh.section_stack" => {
                     let mut left = v
@@ -5266,6 +5278,7 @@ impl SolveApp {
                         FeatureKind::MeshImport { .. } => language.text("ui.feature_kind.mesh_import"),
                         FeatureKind::MeshConvert { .. } => language.text("ui.feature_kind.mesh_convert"),
                         FeatureKind::MeshReduce { .. } => language.text("ui.feature_kind.mesh_reduce"),
+                        FeatureKind::MeshFillHoles { .. } => language.text("cmd.mesh_fill_holes"),
                         FeatureKind::Repair { .. } => language.text("ui.feature_kind.repair"),
                         FeatureKind::Align { .. } => language.text("ui.feature_kind.align"),
                         FeatureKind::BodyTransfer { .. } => language.text("ui.feature_kind.body_transfer"),

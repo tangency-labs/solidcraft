@@ -1167,6 +1167,35 @@ impl MeshInputs {
         Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
     }
 
+    /// The inputs of `filled`, a copy of `source` with holes closed as `wanted` says, placed by
+    /// `offset`.
+    pub(crate) fn of_fill(
+        source: &crate::ModelBody,
+        wanted: &crate::mesh_fill::Wanted<'_>,
+        offset: Option<&crate::Mat>,
+        filled: &Body,
+    ) -> Option<MeshInputs> {
+        use sha2::{Digest, Sha256};
+        let (_, source) = MeshInputs::of_body(source)?;
+        let mut hash = Sha256::new();
+        hash.update(b"solidcraft-mesh-fill-inputs-v1");
+        hash.update(source.as_bytes());
+        hash.update(wanted.tolerance.to_bits().to_le_bytes());
+        match wanted.holes {
+            None => hash.update((wanted.max_edges as u64).to_le_bytes()),
+            Some(points) => {
+                for value in points.iter().flatten() {
+                    hash.update(value.to_bits().to_le_bytes());
+                }
+            }
+        }
+        for value in offset.into_iter().flatten().flatten() {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        let (positions, triangles) = filled.triangle_mesh()?;
+        Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
+    }
+
     /// Whether the kernel worked out the mesh of `body`, and the digest of what it came from: the
     /// mesh itself where nothing did.
     fn of_body(body: &crate::ModelBody) -> Option<(bool, String)> {

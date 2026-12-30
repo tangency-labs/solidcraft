@@ -3771,3 +3771,254 @@ fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
         assert!((got - exact).abs() < 0.1, "{name}: got {got} vs exact {exact}");
     }
 }
+
+/// A 20 mm cube without its top's middle, a 4 x 4 mm opening, or, with `lift`, one whose corners
+/// lie in turn that far above and below the top. `bottom` opens the underside the same way, flat.
+fn cube_with_openings(lift: f64, bottom: bool) -> Session {
+    let ring = |z: f64, lift: f64| {
+        let outer = [[0., 0., z], [20., 0., z], [20., 20., z], [0., 20., z]];
+        let inner = [[8., 8., z + lift], [12., 8., z - lift], [12., 12., z + lift], [8., 12., z - lift]];
+        (0..4)
+            .flat_map(|i| {
+                let j = (i + 1) % 4;
+                [[outer[i], outer[j], inner[j]], [outer[i], inner[j], inner[i]]]
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut facets = box_facets([0.; 3], [20.; 3]);
+    facets.retain(|f| !f.iter().all(|p| p[2] == 20.) && !(bottom && f.iter().all(|p| p[2] == 0.)));
+    facets.extend(ring(20., lift));
+    if bottom {
+        facets.extend(ring(0., 0.).into_iter().map(|[a, b, c]| [a, c, b]));
+    }
+    mesh_of_facets(&facets)
+}
+
+/// The volume the outward facets of the mesh body `name` enclose.
+fn mesh_volume(s: &Session, name: &str) -> f64 {
+    let state = s.model.state();
+    let (positions, triangles) = state.body(name).unwrap().body.triangle_mesh().unwrap();
+    let corner = |i: u32| Vec3::from(positions[i as usize]);
+    triangles.iter().map(|t| corner(t[0]).dot(corner(t[1]).cross(corner(t[2]))) / 6.).sum()
+}
+
+/// #20426: a 4 x 4 mm opening in the top of a 20 mm cube is closed level with the top, in a body
+/// beside the scan: 8000 mm3 and 16 mm2 of made-up area, the rim exactly flat.
+#[test]
+fn a_flat_opening_is_closed_in_a_copy_beside_the_scan() {
+    let mut s = cube_with_openings(0., false);
+    s.selection = vec![crate::Sel::Body { name: "Mesh".into() }];
+    let reply = run(&mut s, "mesh.fill_holes", json!({}));
+    assert_eq!(reply["body"], "Mesh Filled");
+    assert_eq!(reply["created_bodies"], json!(["Mesh Filled"]));
+    assert_eq!((&reply["closed"], &reply["filled_count"], &reply["left_open_count"]), (&json!(true), &json!(1), &json!(0)));
+    let filled = &reply["filled"][0];
+    assert_eq!((&filled["at"], &filled["edges"], &filled["triangles"]), (&json!([10.0, 10.0, 20.0]), &json!(4), &json!(2)));
+    assert!((filled["area_mm2"].as_f64().unwrap() - 16.).abs() < 1e-9, "{filled}");
+    assert!(filled["rim_off_plane_mm"].as_f64().unwrap() < 1e-9, "{filled}");
+    let check = |s: &Session| {
+        let state = s.model.state();
+        assert!(!state.body("Mesh").unwrap().body.is_closed_mesh(), "the scan itself stays as it was");
+        assert!(state.body("Mesh Filled").unwrap().body.is_closed_mesh());
+        assert!((mesh_volume(s, "Mesh Filled") - 8000.).abs() < 1e-6, "{}", mesh_volume(s, "Mesh Filled"));
+    };
+    check(&s);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().body("Mesh Filled").is_none());
+    run(&mut s, "edit.redo", json!({}));
+    check(&s);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+}
+
+/// A rim with corners along its straight sides, as a mesh of a grid has: every one of its edges is
+/// used, so the closed copy has no new cracks. A 30 x 30 x 5 mm plate on a 1 mm grid without the
+/// 10 x 10 mm in the middle of its top: a rim of 40 edges, closed with 38 triangles, 4500 mm3.
+#[test]
+fn an_opening_in_a_grid_is_closed_over_every_corner_of_its_rim() {
+    let mut facets = Vec::new();
+    let quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| [[a, b, c], [a, c, d]];
+    for i in 0..30 {
+        for j in 0..30 {
+            let (x, y) = (f64::from(i), f64::from(j));
+            let at = |z: f64| [[x, y, z], [x + 1., y, z], [x + 1., y + 1., z], [x, y + 1., z]];
+            if !((10..20).contains(&i) && (10..20).contains(&j)) {
+                let [a, b, c, d] = at(5.);
+                facets.extend(quad(a, b, c, d));
+            }
+            let [a, b, c, d] = at(0.);
+            facets.extend(quad(a, d, c, b));
+        }
+        let (s, t) = (f64::from(i), f64::from(i + 1));
+        facets.extend(quad([s, 0., 0.], [t, 0., 0.], [t, 0., 5.], [s, 0., 5.]));
+        facets.extend(quad([t, 30., 0.], [s, 30., 0.], [s, 30., 5.], [t, 30., 5.]));
+        facets.extend(quad([0., t, 0.], [0., s, 0.], [0., s, 5.], [0., t, 5.]));
+        facets.extend(quad([30., s, 0.], [30., t, 0.], [30., t, 5.], [30., s, 5.]));
+    }
+    let mut s = mesh_of_facets(&facets);
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": "Mesh"}));
+    assert_eq!((&reply["closed"], &reply["left_open_count"]), (&json!(true), &json!(0)), "{reply}");
+    assert_eq!((&reply["filled"][0]["edges"], &reply["filled"][0]["triangles"]), (&json!(40), &json!(38)));
+    assert!((mesh_volume(&s, "Mesh Filled") - 4500.).abs() < 1e-6);
+}
+
+/// Of two openings, one named by a point near it is closed; then the other, on the copy.
+#[test]
+fn a_named_opening_is_closed_and_the_other_stays() {
+    let mut s = cube_with_openings(0., true);
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": "Mesh", "holes": [{"at": [10.5, 10, 0]}]}));
+    assert_eq!(reply["filled"][0]["at"], json!([10.0, 10.0, 0.0]));
+    assert_eq!((&reply["filled_count"], &reply["left_open_count"], &reply["closed"]), (&json!(1), &json!(1), &json!(false)));
+    assert_eq!(reply["left_open"][0]["reason"], "was not picked");
+    assert!(reply.get("warning").is_none_or(serde_json::Value::is_null), "an opening left on purpose is no warning: {reply}");
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": reply["body"], "holes": [{"at": [10, 10, 20]}]}));
+    assert_eq!((&reply["filled_count"], &reply["closed"]), (&json!(1), &json!(true)));
+    assert!((mesh_volume(&s, reply["body"].as_str().unwrap()) - 8000.).abs() < 1e-6);
+
+    let mut both = cube_with_openings(0., true);
+    let reply = run(&mut both, "mesh.fill_holes", json!({"body": "Mesh"}));
+    assert_eq!((&reply["filled_count"], &reply["closed"]), (&json!(2), &json!(true)));
+    assert!((mesh_volume(&both, "Mesh Filled") - 8000.).abs() < 1e-6);
+}
+
+/// A rim whose corners lie 0.5 mm above and below their plane is not flat: named, it is refused
+/// with the distance; among all, it stays open with the same reason; a wider tolerance closes it.
+#[test]
+fn a_rim_that_is_not_flat_is_refused_with_its_distance() {
+    let mut s = cube_with_openings(0.5, true);
+    let before = s.doc.to_json();
+    let why = "a rim 0.5 mm away from flat, more than the 0.1 mm allowed";
+    let refused = s.execute("mesh.fill_holes", &json!({"body": "Mesh", "holes": [{"at": [10, 10, 20]}]})).unwrap_err().to_string();
+    assert!(refused.contains(why), "{refused}");
+    assert_eq!(s.doc.to_json(), before);
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": "Mesh"}));
+    assert_eq!((&reply["filled_count"], &reply["left_open_count"], &reply["closed"]), (&json!(1), &json!(1), &json!(false)));
+    assert!(reply["left_open"][0]["reason"].as_str().unwrap().contains(why), "{reply}");
+    assert!(reply.to_string().contains("1 hole stays open"), "{reply}");
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": "Mesh", "tolerance": "0.6 mm"}));
+    assert_eq!(reply["closed"], true);
+    let off = reply["filled"].as_array().unwrap().iter().map(|f| f["rim_off_plane_mm"].as_f64().unwrap()).fold(0., f64::max);
+    assert!((off - 0.5).abs() < 1e-9, "{off}");
+}
+
+/// Points of holes are in the design, not in the mesh's own coordinates, when the mesh is moved;
+/// the copy stands where the mesh stands, in its component.
+#[test]
+fn holes_of_a_moved_mesh_are_named_where_they_stand() {
+    let path = std::env::temp_dir().join(format!("solidcraft-fill-placed-{}.stl", std::process::id()));
+    run(&mut cube_with_openings(0., false), "file.save_mesh", json!({"path": path}));
+    let mut s = Session::default();
+    let owner = run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan"}))["component"].as_u64().unwrap();
+    std::fs::remove_file(path).unwrap();
+    let scan = s.model.state().bodies[0].name.clone();
+    s.doc_mut().body_offsets.insert(scan.clone(), solidcraft_doc::rigid(Vec3::new(100., 3., 0.), Vec3::ZERO, Vec3::Z, 0.));
+    s.refresh();
+    let bounds = |s: &Session, name: &str| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.definition_name() == name).unwrap().mesh().bounds()
+    };
+    let stands = bounds(&s, &scan);
+    let hole = Vec3::new((stands.min.x + stands.max.x) / 2., (stands.min.y + stands.max.y) / 2., stands.max.z);
+    assert!((stands.min.x - 100.).abs() < 1e-4 && (stands.min.y - 3.).abs() < 1e-4, "{stands:?}");
+    let missed = s.execute("mesh.fill_holes", &json!({"body": scan, "holes": [{"at": [10, 10, 20]}]})).unwrap_err().to_string();
+    assert!(missed.contains("no hole"), "{missed}");
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": scan, "holes": [{"at": [hole.x + 0.5, hole.y, hole.z]}]}));
+    assert_eq!(reply["closed"], true);
+    let at: [f64; 3] = serde_json::from_value(reply["filled"][0]["at"].clone()).unwrap();
+    assert!(Vec3::from(at).dist(hole) < 1e-4, "{at:?}");
+    let copy = reply["body"].as_str().unwrap();
+    assert_eq!(s.doc.model_body_component(s.model.state().body(copy).unwrap()), owner);
+    for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+        let made = bounds(s, copy);
+        assert!(made.min.dist(stands.min) < 1e-9 && made.max.dist(stands.max) < 1e-9, "{made:?}, not {stands:?}");
+    }
+}
+
+/// A design that keeps failed steps keeps this one: of two holes named, one is 1 mm off flat, so
+/// neither is closed, and the reply says of both that they are open.
+#[test]
+fn a_fill_kept_though_it_failed_closed_nothing() {
+    let mut s = cube_with_openings(1., true);
+    s.set_keep_failed_features(true);
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": "Mesh", "holes": [{"at": [10, 10, 0]}, {"at": [10, 10, 20]}]}));
+    assert!(reply["error"].as_str().unwrap().contains("away from flat"), "{reply}");
+    assert_eq!((&reply["body"], &reply["closed"]), (&json!(""), &json!(false)));
+    assert_eq!((&reply["filled"], &reply["filled_count"], &reply["left_open_count"]), (&json!([]), &json!(0), &json!(2)));
+}
+
+/// The side that splits a warped polygon of an OBJ is marked, so that it isn't drawn as an edge;
+/// the copy keeps the mark.
+#[test]
+fn a_filled_copy_keeps_the_marks_on_the_sides_that_split_polygons() {
+    let path = std::env::temp_dir().join(format!("solidcraft-fill-marks-{}.obj", std::process::id()));
+    // A cube without its top's middle, its front a polygon of four corners.
+    let ring = "f 5 6 10 9\nf 6 7 11 10\nf 7 8 12 11\nf 8 5 9 12\n";
+    let sides = "f 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\nf 4 3 2 1\n";
+    let corners = "v 0 0 0\nv 20 0 0\nv 20 20 0\nv 0 20 0\nv 0 0 20\nv 20 0 20\nv 20 20 20\nv 0 20 20\nv 8 8 20\nv 12 8 20\nv 12 12 20\nv 8 12 20\n";
+    std::fs::write(&path, format!("{corners}{sides}{ring}")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan", "units": "mm"}));
+    std::fs::remove_file(path).unwrap();
+    let scan = s.model.state().bodies[0].name.clone();
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": scan}));
+    assert_eq!(reply["closed"], true);
+    let state = s.model.state();
+    let marks = |name: &str| state.body(name).unwrap().body.fan_diagonals().unwrap_or_default().to_vec();
+    assert_eq!(marks(&scan).len(), 9, "one for each polygon");
+    assert_eq!(marks(reply["body"].as_str().unwrap()), marks(&scan));
+}
+
+/// A component that is in the design twice, its second copy 20 mm higher: the middle of the
+/// second one's lower opening is that of the first one's upper opening.
+#[test]
+fn a_hole_of_a_second_copy_is_named_where_that_copy_stands() {
+    let path = std::env::temp_dir().join(format!("solidcraft-fill-copies-{}.stl", std::process::id()));
+    run(&mut cube_with_openings(0., true), "file.save_mesh", json!({"path": path}));
+    let mut s = Session::default();
+    let component = run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan"}))["component"].as_u64().unwrap();
+    std::fs::remove_file(path).unwrap();
+    s.doc_mut().add_occurrence(component, 0, solidcraft_doc::rigid(Vec3::new(0., 0., 20.), Vec3::ZERO, Vec3::Z, 0.)).unwrap();
+    s.refresh();
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let low = json!([{"at": [10., 10., 20.]}]);
+    for (name, z) in [(&names[1], 0.), (&names[0], 20.)] {
+        let reply = run(&mut s, "mesh.fill_holes", json!({"body": name, "holes": low}));
+        let at: [f64; 3] = serde_json::from_value(reply["filled"][0]["at"].clone()).unwrap();
+        assert!(Vec3::from(at).dist(Vec3::new(10., 10., 20.)) < 1e-4, "{at:?}");
+        let copy = reply["body"].as_str().unwrap();
+        let state = s.model.state();
+        // The opening that is left, in the mesh's own coordinates, is the other one.
+        let (positions, triangles) = state.body(copy).unwrap().body.triangle_mesh().unwrap();
+        let left = cad_geom::mesh_holes::holes(positions, triangles, || false).unwrap();
+        assert!(left.len() == 1 && (left[0].center.z - (20. - z)).abs() < 1e-4, "{name}: {left:?}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn filling_holes_rejects_wrong_requests_and_leaves_the_design() {
+    let mut s = cube_with_openings(0., false);
+    let mut whole = subdivided_box();
+    let before = whole.doc.to_json();
+    let none = whole.execute("mesh.fill_holes", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(none.contains("no holes"), "{none}");
+    assert_eq!(whole.doc.to_json(), before);
+    let before = s.doc.to_json();
+    for (params, why) in [
+        (json!({"body": "Missing"}), "no body `Missing`"),
+        (json!({"body": "Mesh", "holes": []}), "at least one hole"),
+        (json!({"body": "Mesh", "holes": [{"at": [1, 2]}]}), "point `at`"),
+        (json!({"body": "Mesh", "holes": [{"at": [10, 10, 5]}]}), "no hole"),
+        (json!({"body": "Mesh", "holes": [{"at": [10, 10, 20]}, {"at": [10.1, 10, 20]}]}), "twice"),
+        (json!({"body": "Mesh", "max_edges": 2}), "at least 3"),
+        (json!({"body": "Mesh", "max_edges": 3}), "more edges than the limit"),
+        (json!({"body": "Mesh", "tolerance": "-1 mm"}), "tolerance"),
+        (json!({"body": "Mesh", "tolerance": "nonsense"}), "tolerance"),
+        (json!({"body": "Mesh", "tolerance": true}), "`tolerance` must be a number or an expression"),
+        (json!({"body": "Mesh", "tolerance": ""}), "`tolerance` must be a number or an expression"),
+    ] {
+        let refused = s.execute("mesh.fill_holes", &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{params}: {refused}");
+        assert_eq!(s.doc.to_json(), before, "{params}");
+    }
+}

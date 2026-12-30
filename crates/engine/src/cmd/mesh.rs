@@ -12,7 +12,10 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshConvertParams, MeshFillHolesParams, MeshFillHolesResult, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult,
+    SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
@@ -21,6 +24,7 @@ use crate::{
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
+const MESH_FILL_HOLES_CONTRACT: TypedContract<MeshFillHolesParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
 
 /// Why the section at the stack's end has no slab, in a reply's `skipped`: every stack that
@@ -38,6 +42,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
         .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports actual triangle count and warns when the target cannot be reached."),
+    CommandSpec::new("mesh.fill_holes", "Fill Holes", crate::checked!("mesh.fill_holes", super::mesh_fill::fill_holes)).begins_edit()
+        .icon("mesh_fill_holes")
+        .contract(&MESH_FILL_HOLES_CONTRACT)
+        .output(output_schema_for::<MeshFillHolesResult>)
+        .params("body?: mesh body name (default: the selected mesh body); holes?: [{at: [x, y, z]}], a point in mm near the middle of each hole to close (default: every flat hole of at most max_edges edges); tolerance?: length expression, how far a hole's rim may be from flat (default 0.1 mm); max_edges?: whole number, not for holes that are named (default 300); name?: feature name. Closes flat holes over their own corners in a separate mesh `<body> Filled` beside the original, which stays as it is. A hole whose rim is farther from flat, branches or crosses itself, or that has triangles of the mesh in it, is refused when named and otherwise left open, with the reason → filled, left_open, closed."),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -435,12 +444,12 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 
 /// What a body that is not a mesh is, for a refusal that names it (#34127). A surface by what
 /// made it counts as one also where its shells close (a full turn of a closed profile).
-fn kind_of(body: &solidcraft_doc::ModelBody) -> &'static str {
+pub(super) fn kind_of(body: &solidcraft_doc::ModelBody) -> &'static str {
     if body.is_surface() { "a surface body" } else { "a solid body" }
 }
 
 /// The mesh body to convert: `body`, else the one selected body.
-fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
+pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
     if let Some(name) = str_(p, "body").filter(|b| !b.trim().is_empty()) {
         return Ok(name.to_owned());
     }

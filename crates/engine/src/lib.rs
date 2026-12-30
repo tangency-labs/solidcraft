@@ -122,6 +122,7 @@ pub use cmd::find_command;
 pub use cmd::gusset_largest_sizes;
 pub use cmd::joinable_body;
 pub use cmd::marked_body;
+pub use cmd::mesh_fill::mesh_to_fill;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::motion::shown_exploded_view;
 pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
