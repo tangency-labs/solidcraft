@@ -52,6 +52,7 @@ mod browser {
         color: Option<[f32; 3]>,
         display_only_edges: bool,
         smooth_edges: Vec<bool>,
+        tangent_edges: Vec<bool>,
         sharp_edges: Vec<bool>,
     }
 
@@ -159,6 +160,7 @@ mod browser {
                     color: entry.color,
                     display_only_edges: entry.mesh.display_only_edges,
                     smooth_edges: entry.mesh.smooth_edges.clone(),
+                    tangent_edges: entry.mesh.tangent_edges.clone(),
                     sharp_edges: entry.mesh.sharp_edges.clone(),
                     mesh: entry.mesh,
                 })
@@ -177,10 +179,11 @@ mod browser {
             let entries = self
                 .entries
                 .into_iter()
-                .map(|DisplayEntry { name, mut mesh, color, display_only_edges, smooth_edges, sharp_edges }| {
+                .map(|DisplayEntry { name, mut mesh, color, display_only_edges, smooth_edges, tangent_edges, sharp_edges }| {
                     let m = Arc::make_mut(&mut mesh);
                     m.display_only_edges = display_only_edges;
                     m.smooth_edges = smooth_edges;
+                    m.tangent_edges = tangent_edges;
                     m.sharp_edges = sharp_edges;
                     context::Entry { name, index: None, mesh, color, exact: None, detached_companion: false }
                 })
@@ -551,6 +554,7 @@ mod tests {
                 actual.mesh.smooth_edges.iter().filter(|&&smooth| smooth).count(),
                 expected.mesh.smooth_edges.iter().filter(|&&smooth| smooth).count()
             );
+            assert_eq!(actual.mesh.tangent_edges, expected.mesh.tangent_edges);
             assert_eq!(
                 actual.mesh.sharp_edges.iter().filter(|&&sharp| sharp).count(),
                 expected.mesh.sharp_edges.iter().filter(|&&sharp| sharp).count()

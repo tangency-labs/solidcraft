@@ -349,9 +349,11 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
                 *placement = Some(captured);
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -379,9 +381,11 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
                 }
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -636,6 +640,24 @@ pub const MAX_PLACEMENT_DEPTH: usize = 64;
 pub const MAX_PLACEMENTS: usize = 100_000;
 
 impl PlaneRef {
+    /// Keep an origin plane's current geometry explicitly, so a frame change can map it.
+    pub fn make_origin_explicit(&mut self) {
+        let mut base = self;
+        while let PlaneRef::Offset { base: inner, .. }
+        | PlaneRef::Attached { base: inner, .. }
+        | PlaneRef::ThroughPoint { base: inner, .. }
+        | PlaneRef::AtAngle { base: inner, .. }
+        | PlaneRef::Flipped { base: inner, .. } = base
+        {
+            base = inner;
+        }
+        if let PlaneRef::Origin { name } = base
+            && let Some(plane) = Plane::named(name)
+        {
+            *base = PlaneRef::Custom { plane };
+        }
+    }
+
     /// Whether the plane is found again each time in its feature's component (#32918): a plane
     /// the design names (an origin plane, a construction plane, a datum), one found on model
     /// geometry, or one offset, turned about a fixed axis or flipped from such a plane. A plane
@@ -667,6 +689,10 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             *at = apply_point(m, *at);
         }
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => map_plane_ref(m, base),
+        PlaneRef::Attached { base, attachment } => {
+            map_plane_ref(m, base);
+            attachment.transform_geometry(m);
+        }
         PlaneRef::ThroughPoint { base, point } => {
             map_plane_ref(m, base);
             map_geo_ref(m, point);
@@ -702,6 +728,15 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             for r in p.refs_mut() {
                 map_geo_ref(m, r);
             }
+        }
+    }
+}
+
+impl crate::construct::PlaneAttachment {
+    /// Reframe the picks independently of a support already expressed in the author's component.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        for g in self.refs_mut() {
+            map_geo_ref(m, g);
         }
     }
 }
@@ -873,6 +908,20 @@ impl FeatureKind {
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
                 | FeatureKind::Thicken { varying: Some(_), .. }
+                | FeatureKind::SurfaceMatch { .. }
+        ) || self.edits_in_body_frame()
+    }
+
+    /// Whether the feature changes one body by numbers in that body's frame, not in the frame of the
+    /// feature's own component (#42539).
+    pub fn edits_in_body_frame(&self) -> bool {
+        matches!(
+            self,
+            FeatureKind::EditFace { .. }
+                | FeatureKind::TransformFace { .. }
+                | FeatureKind::Draft { .. }
+                | FeatureKind::OffsetFace { .. }
+                | FeatureKind::Split { .. }
         )
     }
 
@@ -886,11 +935,17 @@ impl FeatureKind {
             FeatureKind::SurfaceExtend { body, up_to: Some(crate::ExtendTo::Face(face)), .. } => vec![body.as_ref(), face.body.as_ref()],
             FeatureKind::SurfaceExtend { body, .. }
             | FeatureKind::SurfaceOffset { body: Some(body), .. }
-            | FeatureKind::SurfaceRuled { body, .. } => {
+            | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::EditFace { body, .. }
+            | FeatureKind::TransformFace { body, .. }
+            | FeatureKind::Draft { body: Some(body), .. }
+            | FeatureKind::OffsetFace { body: Some(body), .. } => {
                 vec![body.as_ref()]
             }
+            FeatureKind::Split { body, tool, .. } => std::iter::once(body.as_ref()).chain(tool.iter().map(|t| t.body.as_ref())).collect(),
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
+            FeatureKind::SurfaceMatch { body, target, .. } => vec![body.as_ref(), target.as_ref()],
             kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
@@ -924,16 +979,83 @@ impl FeatureKind {
 
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
-    /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
-    /// to the new component (re-expressed there), and stays as it is kept for one that does not.
+    /// #32918, or a Surface Match since #36313): each of those moves only with its body, by
+    /// `moved(body)` for a body that moves to the new component (re-expressed there), and stays as
+    /// it is kept for one that does not.
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
     /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). So are the
     /// places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no other
     /// point.
+    /// Edit Face and Transform Face keep all their geometry in their body's frame. Draft's
+    /// pull and literal neutral plane, and Split's literal plane, are in the target body's frame;
+    /// Split's tool picks are on the tool, while its trim planes remain in the feature's frame.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
         if crate::pick_distances::move_places(self, moved) {
+            return;
+        }
+        if let FeatureKind::EditFace { body, .. } | FeatureKind::TransformFace { body, .. } = self {
+            if let Some(delta) = moved(body) {
+                self.transform_geometry(&delta);
+            }
+            return;
+        }
+        if let FeatureKind::Draft { body: Some(body), faces, pull, neutral, .. } = self {
+            let delta = moved(body);
+            if delta.as_ref().is_some_and(|d| !is_identity(d)) {
+                neutral.make_origin_explicit();
+            }
+            if let Some(d) = delta {
+                for face in faces {
+                    face.0 = apply_point(&d, face.0);
+                }
+                pull.0 = apply_vector(&d, pull.0);
+            }
+            if neutral.found_in_component() {
+                map_plane_ref(m, neutral);
+            } else if let Some(d) = delta {
+                map_plane_ref(&d, neutral);
+            }
+            return;
+        }
+        if let FeatureKind::OffsetFace { body: Some(body), faces, .. } = self {
+            if let Some(d) = moved(body) {
+                for face in faces {
+                    face.0 = apply_point(&d, face.0);
+                }
+            }
+            return;
+        }
+        if let FeatureKind::Split { body, plane, tool, tool_faces, .. } = self {
+            // Keep only the body-relative geometry here; generic mapping below still carries
+            // the feature-relative trim planes. The command handles its name-preserving points.
+            let delta = moved(body);
+            if delta.as_ref().is_some_and(|d| !is_identity(d)) {
+                plane.make_origin_explicit();
+            }
+            let plane = (!plane.found_in_component()).then(|| (plane.clone(), delta));
+            let tool = tool.as_ref().map(|t| (t.point, tool_faces.clone(), moved(&t.body)));
+            self.transform_geometry(m);
+            if let FeatureKind::Split { plane: slot, tool: target, tool_faces, .. } = self {
+                if let Some((mut saved, delta)) = plane {
+                    if let Some(d) = delta {
+                        map_plane_ref(&d, &mut saved);
+                    }
+                    *slot = saved;
+                }
+                if let Some((point, faces, delta)) = tool {
+                    if let Some(target) = target {
+                        target.point.0 = delta.as_ref().map_or(point.0, |d| apply_point(d, point.0));
+                    }
+                    *tool_faces = faces;
+                    if let Some(d) = delta {
+                        for face in tool_faces {
+                            face.0 = apply_point(&d, face.0);
+                        }
+                    }
+                }
+            }
             return;
         }
         if let Some((body, kept)) = self.picks_on_source() {
@@ -945,37 +1067,49 @@ impl FeatureKind {
             }
             return;
         }
-        if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
-        {
-            for face in [a, b] {
-                if let Some(d) = moved(&face.body) {
-                    face.point.0 = apply_point(&d, face.point.0);
+        match self {
+            FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } => {
+                for face in [a, b] {
+                    if let Some(d) = moved(&face.body) {
+                        face.point.0 = apply_point(&d, face.point.0);
+                    }
                 }
             }
-            return;
-        }
-        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
-            return self.transform_geometry(m);
-        };
-        let sheet = moved(body);
-        if let Some(d) = sheet {
-            for e in edges.iter_mut() {
-                e.0 = apply_point(&d, e.0);
-            }
-        }
-        match up_to {
-            Some(crate::ExtendTo::Face(t)) => {
-                if let Some(d) = moved(&t.body) {
-                    t.point.0 = apply_point(&d, t.point.0);
-                }
-            }
-            Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
-            Some(crate::ExtendTo::Plane(p)) => {
+            FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } => {
+                let sheet = moved(body);
                 if let Some(d) = sheet {
-                    map_plane_ref(&d, p);
+                    for e in edges.iter_mut() {
+                        e.0 = apply_point(&d, e.0);
+                    }
+                }
+                match up_to {
+                    Some(crate::ExtendTo::Face(t)) => {
+                        if let Some(d) = moved(&t.body) {
+                            t.point.0 = apply_point(&d, t.point.0);
+                        }
+                    }
+                    Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
+                    Some(crate::ExtendTo::Plane(p)) => {
+                        if let Some(d) = sheet {
+                            map_plane_ref(&d, p);
+                        }
+                    }
+                    Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+            FeatureKind::SurfaceMatch { body, faces, target, edges, .. } => {
+                if let Some(d) = moved(body) {
+                    for p in faces.iter_mut() {
+                        p.0 = apply_point(&d, p.0);
+                    }
+                }
+                if let Some(d) = moved(target) {
+                    for e in edges.iter_mut() {
+                        e.0 = apply_point(&d, e.0);
+                    }
+                }
+            }
+            _ => self.transform_geometry(m),
         }
     }
 
@@ -2520,6 +2654,19 @@ impl crate::CapturedOccurrenceMove {
     }
 }
 
+/// The value of `e`, which the timeline keeps for degree of freedom `i` of a joint. The joint holds
+/// the same expression, so it is read as the joint reads it ([`crate::joints::expressed`]): a bare
+/// number is a millimetre, even when `vals` carries the design's unit (#43120).
+pub(crate) fn recorded_joint_value(
+    vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+    joint: crate::joints::JointKind,
+    i: usize,
+    e: &str,
+) -> Result<f64> {
+    let kind = if joint.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    crate::expr::eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+}
+
 /// Evaluate any parameter expressions on a [`crate::CapturedJoint`] against `vals`, updating its
 /// resolved DOF values while leaving non-expressed DOFs unchanged.
 pub fn eval_captured_joint(
@@ -2534,8 +2681,7 @@ pub fn eval_captured_joint(
         let dofs = joint.kind.dofs();
         for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
             let Some(e) = expr.as_deref() else { continue };
-            let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
-            let v = crate::eval::val(vals, e, kind)?;
+            let v = recorded_joint_value(vals, joint.kind, i, e)?;
             if !v.is_finite() || v.abs() >= 1e9 {
                 return Err(DocError::Invalid(format!("captured joint {} expression `{e}` is out of range", joint.name)));
             }

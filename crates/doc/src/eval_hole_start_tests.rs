@@ -582,8 +582,7 @@ fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
     let p = Vec3::new(10.0, 0.0, 10.0);
     for chord in [1.0, 0.01] {
         let b = ModelBody::new("Cylinder".into(), body.clone(), 0);
-        b.mesh.set(Arc::new(body.mesh(&kernel::MeshTolerance::chord(chord)).unwrap())).unwrap();
-        state.bodies = vec![b];
+        state.bodies = vec![b.with_reference_mesh_for_test(body.mesh(&kernel::MeshTolerance::chord(chord)).unwrap())];
         // The point is at radius 10; the cylinder radius is 5, so the wall is exactly 5 away.
         // Both caps are 10 away. At the seam, the inscribed facets have normals tilted
         // away from X by half their angular span. Changing the chord changes those
@@ -626,8 +625,7 @@ fn hole_reference_frame_ignores_display_tessellation() {
     // mesh search fails, whereas the exact frame must equal the ordinary one.
     let ordinary = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &references, true).unwrap();
     for body in &mut state.bodies {
-        body.mesh = Arc::new(OnceLock::new());
-        body.mesh.set(Arc::new(Mesh::default())).unwrap();
+        *body = body.clone().with_reference_mesh_for_test(Mesh::default());
     }
     let exact = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &references, true).unwrap();
     assert_eq!(exact, ordinary);
