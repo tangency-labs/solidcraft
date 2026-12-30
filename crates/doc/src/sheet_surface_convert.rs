@@ -4514,13 +4514,17 @@ pub(crate) fn cylinder_chart_with_side(b: &Body, q: &Query, f: usize, tol: f64) 
 
 /// Face `f` of `b`, a cylinder, as a region in the chart of cylinder face `host` (the same axis,
 /// the same angle origin and sense, `f`'s own radius): where two coaxial faces lie round the axis
-/// compared on one chart. `None` when either is not a cylinder or a loop cannot be read.
+/// compared on one chart. Of two faces a little off coaxial, each is read about its own axis, so
+/// that the two rounds of a bend between the same two walls cover the same angles. `None` when
+/// either is not a cylinder or a loop cannot be read.
 pub(crate) fn cylinder_chart_in(b: &Body, q: &Query, f: usize, host: usize, tol: f64) -> Option<Region2> {
-    let (Shape::Cylinder { origin, axis, e1, e2, inward, .. }, Shape::Cylinder { radius, .. }) =
+    let (Shape::Cylinder { origin, axis, e1, e2, inward, .. }, Shape::Cylinder { origin: own, radius, .. }) =
         (Shape::of(b, q, host, false, tol).ok()?, Shape::of(b, q, f, false, tol).ok()?)
     else {
         return None;
     };
+    // The place on `f`'s own axis level with the host's origin.
+    let origin = cad_geom::lean_geom::plane_shadow(own, origin, axis);
     let shape = Shape::Cylinder { origin, axis, e1, e2, radius, inward };
     let sag = (b.size() * 1e-4).max(1e-4);
     face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)
@@ -4840,7 +4844,7 @@ fn most_material(among: impl Iterator<Item = (usize, Rigid3)>, area: impl Fn(usi
 
 /// How far (as a share of the sheet's reach) a panel's place may lie off the flat's plane and
 /// still lie in it: a rounding of the places, which the maker computed alike.
-const IN_FLAT: f64 = 1e-9;
+pub(crate) const IN_FLAT: f64 = 1e-9;
 
 /// What the development of `sheet` lays its flat out from (see `solidcraft_feature_sheet_metal::develop`):
 /// the panel the flat was taken from (see [`made_flat`]), a roll's too, at the flat's origin; and
@@ -5006,6 +5010,37 @@ pub struct ConvertedBoundary {
     pub origins: RegionOrigins,
 }
 
+/// How the faces of a sheet a combined mirror doubled (`SurfaceSheet::doubled`) came from the
+/// two halves and where they lie on the joined body the model keeps after the mirror. A later
+/// rebuild of the sheet names its faces from this, as they were before the mirror doubled it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MirrorJoin {
+    /// The mirror feature that joined the copy.
+    pub feature: u64,
+    /// Its copy instance (`1`).
+    pub instance: usize,
+    /// Each face of the doubled sheet's last build, by its face index: the source face of the
+    /// original sheet's build it was made for (`source`), whether the copy half made it (`copy`),
+    /// and its face on the joined body the model keeps (none where the join has no face for it).
+    pub faces: Vec<Option<MirrorJoinFace>>,
+    /// The names the two halves' faces had before the mirror doubled the sheet, by the same face
+    /// indices as `faces`: what a later rebuild names them from, also after the design is
+    /// reopened from its saved state (where the naming history of the source is not at hand).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<Option<crate::lineage::FaceName>>,
+}
+
+/// One face of a doubled sheet's build (see [`MirrorJoin`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MirrorJoinFace {
+    /// The face's index in the original sheet's `parts` (before the mirror doubled it).
+    pub source: usize,
+    /// Whether the mirrored copy half made the face.
+    pub copy: bool,
+    /// The face's index on the joined body the model keeps after the mirror.
+    pub joined: Option<usize>,
+}
+
 /// A sheet metal body made from surfaces (#6748), as the model keeps it: its sheet of panels and
 /// joints, the master every later feature changes; where each panel lies in space, for the panels
 /// that the body's faces placed; and its flat pattern as last laid out, which
@@ -5166,6 +5201,10 @@ pub struct SurfaceSheet {
     /// reports to the model, which names its faces from it (#7990). Never a name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Option<SheetFace>>,
+    /// For a sheet a combined mirror doubled, how its faces relate to the two halves and the
+    /// joined body the model keeps (see [`MirrorJoin`]). Cleared once the sheet builds again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_join: Option<MirrorJoin>,
     /// What made each panel, by the panel's key (see [`PanelMade`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipes: Vec<(String, PanelMade)>,
@@ -5669,6 +5708,7 @@ impl SurfaceSheet {
             sketch_curves: Vec::new(),
             converted_boundaries: BTreeMap::new(),
             parts: Vec::new(),
+            mirror_join: None,
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
@@ -5911,6 +5951,7 @@ impl SurfaceSheet {
             sketch_curves,
             converted_boundaries: BTreeMap::new(),
             parts: Vec::new(),
+            mirror_join: None,
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
@@ -6082,6 +6123,7 @@ impl SurfaceSheet {
         let f = |p: Vec2| Vec2::new(p.x, -p.y);
         let r = |g: &Region2| rigid_region(g, f);
         let mut out = self.clone();
+        out.mirror_join = None;
         out.regions = self.regions.iter().map(r).collect();
         out.slits = self.slits.iter().map(|[a, b]| [f(*a), f(*b)]).collect();
         for b in &mut out.bends {
@@ -6255,6 +6297,7 @@ impl SurfaceSheet {
     /// body's own engravings against.
     pub fn as_modelled(&self, own: f64, modelled: &[(usize, f64)]) -> SurfaceSheet {
         let mut out = self.clone();
+        out.mirror_join = None;
         out.sheet.thickness = own;
         for (j, r) in modelled {
             if let Some(Joint { kind: JointKind::Bend(b), .. }) = out.sheet.joints.get_mut(*j) {

@@ -1,8 +1,9 @@
 //! A round or chamfer on a hole's opening through a closed face whose seam runs beside the
 //! opening, in the band the blend covers, without meeting it (solidcore#3459): the same solid
 //! with the seam turned elsewhere is the reference. A seam is the surface's parameterisation, so
-//! the two blends are one result: the same volume and the same faces. A pin that is a true cone,
-//! and a ball, keep main's refusal: the seam is turned on cylinders only.
+//! the two blends are one result: the same volume and the same faces. A pin that is a true cone
+//! keeps main's refusal: the seam is turned on cylinders only. A ball is placed about another axis
+//! where it refuses the round (#41978).
 //! A round of a bore's rim that builds with the seam where it is keeps that result (#20532).
 //! And the round at the foot of a pipe that touches the circle between a tank and its dome, however
 //! the seams lie (SolidCraft #41861).
@@ -573,8 +574,18 @@ fn round_of_a_hole_through_a_cone_beside_its_seam_refuses_as_on_main() {
     refuses(&build, [20.0, -9.0, 5.0 + r], 0.5, &seams, CORNER_EDGE);
 }
 
+/// A ball has no fixed place for its seam: it is placed about another axis through its centre
+/// where its pole or seam refuses a round (#41978), so this one builds wherever the seam was.
+///
+/// What it takes, worked out without the kernel: the rolling ball's centre runs along
+/// `c(s) = (2.5 + 1.5 cos s, 1.5 sin s, z)` with `|c| = 5 - 0.5`, and touches the ball at `c 5 / 4.5`
+/// and the hole's wall 0.5 from `c` toward its axis. Seen from above the round covers the ring
+/// between the wall and the line of the first points, so it takes the integral over that ring of
+/// `sqrt(25 - x^2 - y^2)` less that of the round's own height, `c.z` and the arc between the two
+/// points: both by Gauss's rule across and the trapezoidal rule round, 1.3507197907 at 1000 by 30
+/// points and at 4000 by 60.
 #[test]
-fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
+fn round_of_a_hole_through_a_sphere_beside_its_seam_has_one_volume() {
     // a ball r 5 at the origin, a vertical through hole r 1 at x 2.5; its top opening spans
     // asin(1 / 2.5) = 23.6 degrees either side of +X
     let build = |seam: f64| {
@@ -585,14 +596,20 @@ fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
         let hole = make_cylinder([2.5, 0.0, -10.0], 1.0, 20.0).unwrap();
         boolean(ball, hole, BooleanOp::Subtract).unwrap().unwrap()
     };
-    let seams = [25.0, 27.0, 29.0, 31.0, 33.0];
-    refuses(
-        &build,
-        [2.5, 1.0, 17.75_f64.sqrt()],
-        0.5,
-        &seams,
-        "Status(1006)",
-    );
+    all_fixes();
+    let takes = 1.350_719_790_7;
+    for seam in [25.0, 27.0, 29.0, 31.0, 33.0] {
+        let b = build(seam);
+        let given = volume(&b);
+        let e = edge_near(&b, [2.5, 1.0, 17.75_f64.sqrt()]);
+        blend(&b, Blend::Round, &[e], &[0.5], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "seam {seam}");
+        let took = given - volume(&b);
+        assert!(
+            (took - takes).abs() < 1e-5 * takes,
+            "seam {seam}: {took}, not {takes}"
+        );
+    }
 }
 
 /// What a blend takes off the plate (round a pocket) or puts on it (round a boss) along the rim

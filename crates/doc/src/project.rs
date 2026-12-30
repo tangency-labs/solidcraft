@@ -131,6 +131,7 @@ pub fn capture_missing_sketch_references(doc: &mut Document, id: u64, frame: Opt
             PlaneRef::Offset { base: inner, .. }
             | PlaneRef::Flipped { base: inner, .. }
             | PlaneRef::AtAngle { base: inner, .. }
+            | PlaneRef::Attached { base: inner, .. }
             | PlaneRef::ThroughPoint { base: inner, .. } => base = inner,
             _ => break,
         }
@@ -5879,13 +5880,13 @@ fn exact_silhouette(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGe
     outline
 }
 
-/// Whether face `f` of `rec` is a straight extrusion along `n`: a B-spline or NURBS surface of
+/// Whether face `f` of `body` is a straight extrusion along `n`: a B-spline or NURBS surface of
 /// degree 1 one way with two rows of controls, each control of the second row its partner of the
 /// first moved by one vector parallel to `n` (with the same weight). Seen along `n`, such a face
 /// is edge-on everywhere and shows only its edges.
-fn extruded_along(rec: &solidcraft_kernel::api::record::brep::Brep, f: usize, n: Vec3) -> bool {
+fn extruded_along(body: &solidcraft_kernel::Body, f: usize, n: Vec3) -> bool {
     use solidcraft_kernel::api::record::brep::Surface;
-    let Some(face) = rec.faces.get(f) else { return false };
+    let Some(face) = body.face_exact(f) else { return false };
     // Each control as a point and its weight, by rows along u.
     let (u_knots, v_knots, rows): (&[f64], &[f64], Vec<Vec<(Vec3, f64)>>) = match &face.surface {
         Surface::Spline { u_knots, v_knots, points } => {
@@ -5942,9 +5943,9 @@ const OUTLINE_HLR_THREADS: usize = 1;
 /// ran to hundreds of curves on a sketch at 45 degrees).
 ///
 /// `None` for a mesh body, a body hidden lines leave out (a freeform face that is not a straight
-/// extrusion along the normal, [`extruded_along`]; a trim they cannot read), or an edge or face
-/// the kernel cannot read exactly here: the mesh's outline is traced
-/// then ([`silhouette`]).
+/// extrusion along the normal, [`extruded_along`]; a trim they cannot read), an edge or face
+/// the kernel cannot read exactly here, or a body whose kernel gives no record to prepare the
+/// hidden lines from: the mesh's outline is traced then ([`silhouette`]).
 ///
 /// [`hlr::silhouettes`]: solidcraft_kernel::hlr::silhouettes
 fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGeom>> {
@@ -5953,11 +5954,11 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
         return None;
     }
     let q = solidcraft_kernel::query::Query::of(&body.body);
-    let rec = q.record();
     let n = plane.normal();
     let size = body.body.size().max(1e-9);
     // The silhouettes of the curved faces, traced where they lie inside them.
     // Prepared once per body: every sketch that projects it, on any plane, shares it.
+    // The kernel prepares it from the body's record, and not at all where there is none.
     let def = body.body.outline_prepared()?;
     let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
     // A free-form face hidden lines leave out is no matter when it is a straight extrusion along
@@ -5969,7 +5970,7 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // exact spline (a revolved spline's turned profile) it is read exactly. The mesh's outline
     // was lines between its vertices: a revolved spline's outline came out as hundreds of short
     // lines (#27331).
-    let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(rec, *f, n));
+    let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(&body.body, *f, n));
     if !def.report.unsupported_trims.is_empty() {
         return None;
     }
@@ -5999,14 +6000,15 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // The stretches of the edges on the outline, each projected as an edge link projects it.
     for stretch in stretches {
         let e = stretch.edge;
-        let edge = rec.edges.get(e)?;
         let geom = if stretch.whole {
             let mut g = whole_read.next()??;
             at_vertices(body, plane, e, &mut g);
             g
         } else {
+            // The stretch is an interval on the parameter of whoever answered `q`, so the curve is too.
+            let curve = q.edge_parameters(e)?;
             let pieces = solidcraft_kernel::projection::project_curve_within(
-                edge.parameters(),
+                &curve,
                 stretch.range,
                 true,
                 stretch.ends,
@@ -6017,7 +6019,7 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
             )?;
             // The merge of a big net's stretch is paid from the budget its read was; a small
             // net's is not charged.
-            let classified = if solidcraft_kernel::projection::is_big_net(edge.parameters()) {
+            let classified = if solidcraft_kernel::projection::is_big_net(&curve) {
                 solidcraft_kernel::projection::classify_pieces_within(
                     plane,
                     &pieces,
@@ -9195,6 +9197,171 @@ mod projection_cache_tests {
         let (along, traced) = cache_test_hooks::stretches_traced(|| exact_silhouette_traced(body, &Plane::XY));
         assert!(along.is_some_and(|g| !g.is_empty()), "the arch seen along its extrusion has an exact outline");
         assert_eq!(traced, 1);
+    }
+
+    /// A body, the plane it is seen from, and its outline as worked out by hand.
+    #[cfg(feature = "solidcore")]
+    struct Outlined {
+        what: &'static str,
+        body: crate::kernel::Body,
+        plane: Plane,
+        /// Where two of the outline's curves meet at an angle.
+        corners: Vec<[f64; 2]>,
+        /// Halves of ellipses 5 across and 4 up and down, each by the height of its centre and `1.0` for
+        /// the half above it, `-1.0` for the one below: a rim of radius 5 seen at a slant.
+        rims: Vec<[f64; 2]>,
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn outlined_bodies() -> Vec<Outlined> {
+        use crate::kernel::{BoolOp, boolean, box_solid, cylinder, extrude, revolve};
+        use cad_values::{Loop2, Region2};
+        let at = Vec2::new;
+        // Looked at against (0, 0.6, 0.8).
+        let slant = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::new(0.0, 0.8, -0.6) };
+        // The same, turned about Z: its x is no quarter turn from a rim's start, where a circle by its
+        // angle and the same circle as a rational spline are at one parameter.
+        let turned = Plane { origin: Vec3::ZERO, x: Vec3::new(0.6, 0.8, 0.0), y: Vec3::new(-0.64, 0.48, -0.6) };
+        // The corners at `x` either side of the middle, at each height.
+        let pairs = |at: &[(f64, f64)]| at.iter().flat_map(|&(x, y)| [[x, y], [-x, y]]).collect::<Vec<_>>();
+        let case = |what, body: &crate::kernel::Body, plane, corners: &[(f64, f64)], rims: &[[f64; 2]]| Outlined {
+            what,
+            body: body.clone(),
+            plane,
+            corners: pairs(corners),
+            rims: rims.to_vec(),
+        };
+        let arch = Loop2 {
+            segs: vec![
+                Seg2::Cubic { p0: at(5.0, 0.0), p1: at(4.0, 9.0), p2: at(-7.0, 12.0), p3: at(-5.0, 0.0) },
+                Seg2::Line { a: at(-5.0, 0.0), b: at(5.0, 0.0) },
+            ],
+        };
+        let arch = extrude(&Plane::XY, &[Region2 { outer: arch, holes: Vec::new() }], 0.0, 20.0).unwrap().remove(0);
+        let vase = Loop2 {
+            segs: vec![
+                Seg2::Line { a: at(0.0, 0.0), b: at(5.0, 0.0) },
+                Seg2::Cubic { p0: at(5.0, 0.0), p1: at(9.0, 5.0), p2: at(2.0, 10.0), p3: at(6.0, 15.0) },
+                Seg2::Line { a: at(6.0, 15.0), b: at(0.0, 15.0) },
+                Seg2::Line { a: at(0.0, 15.0), b: at(0.0, 0.0) },
+            ],
+        };
+        let vase = revolve(&Plane::XZ, &[Region2 { outer: vase, holes: Vec::new() }], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().remove(0);
+        let shaft = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+        let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 20.0)).unwrap();
+        let bored = boolean(&block, &cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 5.0, 22.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        vec![
+            // Its top and the face towards +Y are seen, one above the other and as wide: a rectangle.
+            case("a block at a slant", &block, slant, &[(10.0, 8.0), (10.0, -20.0)], &[]),
+            // Two sides, the far half of the top rim and the near half of the bottom one.
+            case("a shaft at a slant", &shaft, slant, &[(5.0, 0.0), (5.0, -12.0)], &[[0.0, 1.0], [-12.0, -1.0]]),
+            case("a shaft at a turned slant", &shaft, turned, &[(5.0, 0.0), (5.0, -12.0)], &[[0.0, 1.0], [-12.0, -1.0]]),
+            case("a shaft from its side", &shaft, Plane::XZ, &[(5.0, 0.0), (5.0, -20.0)], &[]),
+            // A circle, which has no ends.
+            case("a shaft from its end", &shaft, Plane::XY, &[], &[]),
+            // A bore's wall faces its axis, so it has the other half of each rim.
+            case("a bored block at a slant", &bored, slant, &[(10.0, 8.0), (10.0, -20.0), (5.0, 0.0), (5.0, -12.0)], &[[0.0, -1.0], [-12.0, 1.0]]),
+            // Its curved wall runs along the view: only the cubic and the line are left.
+            case("an arch along its extrusion", &arch, Plane::XY, &[(5.0, 0.0)], &[]),
+            // Seen from the plane its profile is in: its two ends, and the profile on either side.
+            case("a turned spline from its side", &vase, Plane::XZ, &[(5.0, 0.0), (6.0, 15.0)], &[]),
+        ]
+    }
+
+    /// A whole body's exact outline, traced afresh.
+    #[cfg(feature = "solidcore")]
+    fn outline_of(body: &crate::kernel::Body, plane: &Plane) -> Option<Vec<LinkGeom>> {
+        exact_silhouette_traced(&crate::ModelBody::new("Part".into(), body.clone(), 1), plane)
+    }
+
+    /// `outline` is closed, has every corner worked out by hand and no other, and where a curve ends
+    /// elsewhere (a half ellipse is several conics) it is on one of the rims.
+    #[cfg(feature = "solidcore")]
+    fn assert_outline(of: &Outlined, outline: &[LinkGeom]) {
+        const NEAR: f64 = 1e-6;
+        let what = of.what;
+        if of.corners.is_empty() {
+            let round = matches!(outline, [LinkGeom::Circle(c, r)] if [c.x, c.y, r - 5.0].iter().all(|d| d.abs() < 1e-9));
+            assert!(round, "{what}: {outline:?}");
+            return;
+        }
+        let ends: Vec<Vec2> = outline.iter().filter_map(piece_ends).flatten().collect();
+        assert_eq!(ends.len(), 2 * outline.len(), "{what}: {outline:?}");
+        let meeting = |x: f64, y: f64| ends.iter().filter(|p| (p.x - x).abs() < NEAR && (p.y - y).abs() < NEAR).count();
+        for [x, y] in &of.corners {
+            assert_eq!(meeting(*x, *y), 2, "{what}, the corner {x}, {y}: {outline:?}");
+        }
+        for p in &ends {
+            assert_eq!(meeting(p.x, p.y), 2, "{what}, open at {p:?}: {outline:?}");
+            let corner = of.corners.iter().any(|[x, y]| (p.x - x).abs() < NEAR && (p.y - y).abs() < NEAR);
+            let on_rim = |[centre, half]: &[f64; 2]| {
+                let up = p.y - centre;
+                (p.x * p.x / 25.0 + up * up / 16.0 - 1.0).abs() < NEAR && up * half > 0.0
+            };
+            assert!(corner || of.rims.iter().any(on_rim), "{what}, {p:?}: {outline:?}");
+        }
+    }
+
+    /// Tracing the outline of a body another kernel holds gives the one of the same body in solidcore,
+    /// to the last bit, and asks that kernel for its edges and free-form faces: only the hidden lines,
+    /// prepared once, read the record (#42580).
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn the_outline_of_a_body_another_kernel_holds_takes_only_the_hidden_lines_from_its_record() {
+        for of in outlined_bodies() {
+            let Outlined { what, body, plane, .. } = &of;
+            let outline = outline_of(body, plane).unwrap_or_else(|| panic!("{what}: no exact outline"));
+            assert_outline(&of, &outline);
+            let held = crate::sheet_surface_shadow::tests::sampled_once::hold(body, true);
+            assert!(held.outline_prepared().is_some(), "{what}");
+            let prepared = held.held_record_reads();
+            let read = outline_of(&held, plane).unwrap_or_else(|| panic!("{what}, held: no exact outline"));
+            assert_eq!(format!("{read:?}"), format!("{outline:?}"), "{what}");
+            assert_eq!(held.held_record_reads(), prepared, "{what}: {:?}", crate::kernel::record_reads().sites);
+        }
+    }
+
+    /// A kernel may give the curves of a body's edges on a parameter of its own and leave the queries to
+    /// the record. An edge that is only partly on the outline is still cut where the outline turns.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn the_outline_of_a_body_whose_kernel_gives_no_queries_ends_where_its_edges_turn() {
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        for of in outlined_bodies() {
+            let held = hold_giving(&of.body, Gives { queries: false, ..Gives::ALL });
+            let outline = outline_of(&held, &of.plane).unwrap_or_else(|| panic!("{}: no exact outline", of.what));
+            assert_outline(&of, &outline);
+        }
+    }
+
+    /// A kernel that answers for the edges on the outline but gives no exact curves: the parameter of its
+    /// answers need not be the record's, so an edge partly on the outline isn't cut on the record's curve.
+    /// The outline is left to the mesh then. One of whole edges is exact.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn an_edge_partly_on_the_outline_is_not_cut_on_a_curve_its_kernel_did_not_give() {
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        let mut cut = 0;
+        for Outlined { what, body, plane, .. } in outlined_bodies() {
+            let stretches = solidcraft_kernel::query::Query::of(&body).outline_stretches(plane.normal(), body.size()).unwrap();
+            let partly = stretches.iter().any(|s| !s.whole);
+            cut += usize::from(partly);
+            let held = hold_giving(&body, Gives { curves: false, ..Gives::ALL });
+            assert_eq!(outline_of(&held, &plane).is_none(), partly, "{what}");
+        }
+        assert!(cut >= 3, "the slanted shafts and the bored block each have such an edge: {cut}");
+    }
+
+    /// Hidden lines are prepared from the record, so there are none of a body whose kernel gives no
+    /// record. The outline is left to the mesh, as before, and never comes without the silhouettes.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn the_outline_of_a_body_whose_kernel_gives_no_record_is_left_to_the_mesh() {
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        for Outlined { what, body, plane, .. } in outlined_bodies() {
+            let held = hold_giving(&body, Gives { record: false, ..Gives::ALL });
+            assert_eq!(outline_of(&held, &plane), None, "{what}");
+        }
     }
 
     #[test]
