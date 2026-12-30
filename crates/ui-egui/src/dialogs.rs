@@ -10366,7 +10366,13 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (
             Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, coordinates, x, y, z, units, radians_trig, .. }),
             Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation {
-                three_d: fresh, coordinates: fresh_coordinates, x: fresh_x, y: fresh_y, units: own, radians_trig: legacy, ..
+                three_d: fresh,
+                coordinates: fresh_coordinates,
+                x: fresh_x,
+                y: fresh_y,
+                units: own,
+                radians_trig: legacy,
+                ..
             }),
         ) => {
             // The unit and angle notes belong to the curve that was edited, not to a new one.
