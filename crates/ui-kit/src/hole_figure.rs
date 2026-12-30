@@ -54,20 +54,6 @@ fn angle_arc(p: &egui::Painter, c: Pos2, r: f32, from: f32, to: f32, stroke: Str
     at((from + to) / 2.0)
 }
 
-/// Diagonal hatching across `r` (a cut through material).
-fn hatch(p: &egui::Painter, r: Rect, stroke: Stroke) {
-    let step = 7.0;
-    let mut x = r.left() - r.height();
-    while x < r.right() {
-        // The line x + s, bottom - s for s in 0..height, clipped to the rectangle.
-        let (s0, s1) = ((r.left() - x).max(0.0), (r.right() - x).min(r.height()));
-        if s1 > s0 {
-            p.line_segment([pos2(x + s0, r.bottom() - s0), pos2(x + s1, r.bottom() - s1)], stroke);
-        }
-        x += step;
-    }
-}
-
 /// Draw the section into `pic`, its dimensions at the heights of the fields in `slots`, each
 /// with a leader to its field.
 pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)]) {
@@ -137,7 +123,7 @@ pub fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, boo
     // The material, cut: hatched, with the hole's room cleared out of it.
     let block = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
     p.rect_filled(block, 0.0, t.form_dim.gamma_multiply(0.16));
-    hatch(p, block, Stroke::new(0.8, t.form_dim.gamma_multiply(0.45)));
+    crate::dash::hatch(p, block, Stroke::new(0.8, t.form_dim.gamma_multiply(0.45)));
     // The right half of the hole's outline, top to bottom (half widths), then mirrored.
     let mut half: Vec<(f32, f32)> = match s.kind {
         1 => vec![(top_r, top), (top_r, step), (bore_r, step), (bore_r, shoulder)],

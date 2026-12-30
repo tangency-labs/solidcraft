@@ -65,7 +65,7 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<CreateConstraintParams>(), &["a", "angle", "b", "center_faces", "flip", "name", "offset", "quiet", "type"]);
     assert_keys(input_schema_for::<AsBuiltJointParams>(), &["a", "at", "b", "limits", "name", "quiet", "type", "value", "values"]);
-    assert_keys(input_schema_for::<DriveJointParams>(), &["continuous", "index", "joint", "quiet", "stop_at_budget", "value", "values"]);
+    assert_keys(input_schema_for::<DriveJointParams>(), &["continuous", "index", "joint", "keep", "quiet", "stop_at_budget", "value", "values"]);
     assert_keys(input_schema_for::<JointLimitsParams>(), &["index", "joint", "max", "min", "quiet"]);
     assert_keys(input_schema_for::<DeleteJointParams>(), &["joint", "link", "origin", "quiet"]);
     assert_keys(
@@ -91,10 +91,12 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "occurrence",
             "on",
+            "past_chamfer",
             "path",
             "plane",
             "point",
             "sketch",
+            "slot_faces",
             "snap",
             "x",
             "z",
@@ -1607,9 +1609,15 @@ fn the_remaining_schemas_take_what_the_handlers_read() {
             (json!({"face": [1, 2, 3], "occurrence": 4, "path": [6, 4]}), true),
             (json!({"face": "F1", "x": "F2", "name": "Top", "body": "B", "occurrence": "A"}), true),
             (json!({"circle": "F1", "end": "F2", "x": {"face": [1, 2, 3]}}), true),
+            (json!({"circle": "F1", "end": "F2", "past_chamfer": true}), true),
+            (json!({"circle": "F1", "past_chamfer": false}), true),
+            (json!({"circle": "F1", "past_chamfer": "yes"}), false),
             (json!({"circle": [1, 2, 3], "z": [0, 0, 1], "x": null}), true),
             (json!({"edge": [1, 2, 3], "on": [0, 0, 0], "corner": {"x": 1, "y": 2, "z": 3}, "z": [1, 0, 0]}), true),
             (json!({"point": [1, 2, 3], "z": [0, 0, 1], "x": [1, 0, 0]}), true),
+            (json!({"point": [1, 2, 3], "slot_faces": ["rim", "left", "right"]}), true),
+            (json!({"point": [1, 2, 3], "slot_faces": ["rim", "left"]}), false),
+            (json!({"point": [1, 2, 3], "slot_faces": ["rim", "left", 3]}), false),
             (json!({"face": [1, 2, 3], "export_frame": true}), true),
             (json!({"frame": {"origin": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]}}), true),
             (json!({"plane": "XY"}), true),

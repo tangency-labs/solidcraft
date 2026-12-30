@@ -660,6 +660,22 @@ fn a_threads_fixes_do_not_reach_other_threads() {
     assert!(beside_is_the_process);
 }
 
+/// Work run under a thread's settings ([`ThreadSettings`]) runs with the process's fixes where
+/// that thread named none, also on a thread that named its own, which has them back after it.
+#[test]
+fn settings_of_a_thread_without_fixes_set_aside_the_worker_threads_own() {
+    let process = FIXES.lock().unwrap().unwrap_or_default();
+    let none = std::thread::spawn(ThreadSettings::here).join().unwrap();
+    std::thread::spawn(move || {
+        all_fixes();
+        let reads = || run("reads its fixes", |k| Ok(k.fixes == process)).unwrap();
+        assert!(none.within(reads));
+        assert_eq!(fixes(), UpstreamFixes::NAMES);
+    })
+    .join()
+    .unwrap();
+}
+
 /// Setting the fixes from inside a kernel call (an application's provenance rule runs in one)
 /// is refused, not a wait on the kernel the call holds.
 #[test]
@@ -1253,6 +1269,58 @@ fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
     ));
 }
 
+/// #38047, review: with a crossing added to where a wall and a plane meet, the answer without it is
+/// taken where it is not wrong at a dip deeper than 30 tolerances, and else the one with it. Where
+/// both are wrong the refusal is as before, and where nothing tells whether an answer is wrong the
+/// one with it is taken.
+#[test]
+fn an_answer_without_a_walls_added_crossing_comes_first() {
+    use solidcore::kernel::Dip;
+    let note = |ran: u8, tolerances: f64| {
+        CONTACTS.with(|c| {
+            let c = c.borrow();
+            if ran == 1 {
+                c.crossings().note_wall();
+                c.crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances,
+                }]);
+            }
+        });
+    };
+    let run = |tolerances: f64, wrong: &[u8], refused: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                note(ran, tolerances);
+                ran
+            },
+            |r| !refused.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |r, _| !wrong.contains(r),
+        )
+    };
+    assert_eq!(run(5000.0, &[], &[]), 2);
+    assert_eq!(run(5000.0, &[2], &[]), 1);
+    assert_eq!(run(50.0, &[2], &[]), 1);
+    assert_eq!(run(20.0, &[2], &[]), 2);
+    assert_eq!(run(5000.0, &[], &[2]), 1);
+    assert_eq!(run(5000.0, &[], &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2], &[]), 102);
+    let mut ran = 0_u8;
+    let plain = settling_contacts(
+        || {
+            ran += 1;
+            note(ran, 5000.0);
+            ran
+        },
+        |_| true,
+    );
+    assert_eq!(plain, 1);
+}
+
 /// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
 /// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
 /// is held against neither.
@@ -1270,6 +1338,7 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
                         c.crossings().note();
                         c.crossings().note_dips(&[Dip {
                             at: [0.0; 3],
+                            middle: [0.0; 3],
                             tolerances,
                         }]);
                     }
@@ -1278,6 +1347,7 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
             },
             |_| true,
             |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |r, _| !wrong.contains(r),
         )
     };
     assert_eq!(run(5000.0, &[]), 1);
@@ -1285,6 +1355,161 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     assert_eq!(run(5000.0, &[1, 2]), 102);
     assert_eq!(run(500.0, &[1, 2]), 2);
     assert_eq!(run(50.0, &[1, 2]), 1);
+    // a second try holds the answer without the crossing as strictly as the one with it
+    let own = set_thread_second_try(true);
+    assert_eq!(run(5000.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1]), 2);
+    assert_eq!(run(50.0, &[1, 2]), 1);
+    // and against the dips of a curve that no crossing was added to
+    let answer = settling_contacts_held(
+        || {
+            CONTACTS.with(|c| {
+                c.borrow().crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances: 500.0,
+                }]);
+            });
+            1_u8
+        },
+        |_| true,
+        |r, dips| (!dips.is_empty()).then_some(100 + r),
+        |_, _| false,
+    );
+    assert_eq!(answer, 101);
+    set_thread_second_try(own);
+}
+
+/// #41551: where a thin crossing was withheld, an answer that does not stand or is wrong at a dip of
+/// that curve is made again with it. That answer is taken only where it is right at the dips too, and
+/// else the first is, or its refusal where the dip it lost is far from thin.
+#[test]
+fn an_answer_wrong_at_a_dip_is_made_again_with_the_thin_crossing() {
+    use solidcore::kernel::Dip;
+    let doubted = Cell::new(0_u8);
+    let run = |tolerances: f64, falls: &[u8], wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    if ran == 1 {
+                        c.borrow().crossings().note_withheld(&[Dip {
+                            at: [0.0; 3],
+                            middle: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |r| !falls.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |r, _| !wrong.contains(r) && *r != doubted.get(),
+        )
+    };
+    assert_eq!(run(500.0, &[], &[]), 1);
+    assert_eq!(run(50.0, &[], &[1]), 1);
+    assert_eq!(run(500.0, &[], &[1]), 2);
+    assert_eq!(run(50.0, &[1], &[]), 2);
+    // (a third time with the touches of a curve taken for on the plane)
+    assert_eq!(run(50.0, &[1], &[2]), 3);
+    assert_eq!(run(500.0, &[2], &[1]), 3);
+    assert_eq!(run(500.0, &[], &[1, 2]), 3);
+    assert_eq!(run(50.0, &[1, 3], &[2]), 1);
+    assert_eq!(run(500.0, &[], &[1, 2, 3]), 1);
+    assert_eq!(run(5000.0, &[], &[1, 2, 3]), 101);
+    // an answer with a dip in doubt takes the place of a wrong one, never of a refusal
+    doubted.set(2);
+    assert_eq!(run(500.0, &[], &[1]), 2);
+    assert_eq!(run(500.0, &[1], &[]), 3);
+    doubted.set(3);
+    assert_eq!(run(500.0, &[1, 2], &[]), 1);
+}
+
+/// #35484: work tried again because the body check refused it does not settle for the answer
+/// without the added crossings, which nothing holds against the dips here: its refusal stands.
+#[test]
+fn a_second_try_does_not_leave_the_crossings_out() {
+    let mut ran = 0;
+    let mut attempt = || {
+        ran += 1;
+        if ran % 2 == 1 {
+            CONTACTS.with(|c| c.borrow().crossings().note());
+            return Err(Error::Empty);
+        }
+        Ok(ran)
+    };
+    assert!(matches!(
+        settling_contacts(&mut attempt, Result::is_ok),
+        Ok(2)
+    ));
+    assert!(matches!(settling_crossings(&mut attempt), Ok(4)));
+    let own = set_thread_second_try(true);
+    let contacts = settling_contacts(&mut attempt, Result::is_ok);
+    ran = 0;
+    let crossings = settling_crossings(|| -> Result<u8> {
+        ran += 1;
+        CONTACTS.with(|c| c.borrow().crossings().note());
+        Err(Error::Empty)
+    });
+    set_thread_second_try(own);
+    assert!(matches!(contacts, Err(Error::Empty)));
+    assert!(matches!(crossings, Err(Error::Empty)));
+    assert_eq!(ran, 1);
+}
+
+/// solidcraft#29806: an operation that fails after a short line was taken as running along its
+/// edge runs again with such lines crossing, and that answer is taken where it stands; one that
+/// stands, or fails without such a line, runs once.
+#[test]
+fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
+    let run = |doubt: bool, stands: [bool; 2]| {
+        let mut ran = 0_usize;
+        let made = settling_short_lines(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    assert_eq!(c.crosses_short_lines(), ran == 2);
+                    if doubt {
+                        c.note_short_line();
+                    }
+                });
+                ran
+            },
+            |&r| stands[r - 1],
+        );
+        (made, ran)
+    };
+    assert_eq!(run(true, [false, true]), (2, 2));
+    assert_eq!(run(true, [false, false]), (1, 2));
+    assert_eq!(run(true, [true, true]), (1, 1));
+    assert_eq!(run(false, [false, true]), (1, 1));
+}
+
+/// solidcraft#29806: an answer that stands but keeps apart what the short line would join is given
+/// up only for one that stands and joins.
+#[test]
+fn an_answer_that_joins_nothing_is_tried_with_the_short_line_crossing() {
+    let run = |stands: [bool; 2], joins: [bool; 2]| {
+        let mut ran = 0_usize;
+        settling_short_lines_that_join(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| c.borrow().note_short_line());
+                ran
+            },
+            |&r| stands[r - 1],
+            |&r| joins[r - 1],
+        )
+    };
+    assert_eq!(run([true, true], [false, true]), 2);
+    assert_eq!(run([true, true], [false, false]), 1);
+    assert_eq!(run([true, false], [false, true]), 1);
+    assert_eq!(run([true, true], [true, true]), 1);
+    assert_eq!(run([false, true], [false, false]), 2);
 }
 
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
@@ -1293,11 +1518,13 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
 /// without the split. Held against the dip alone the operation is refused, and with the splits
 /// alone the wrong body is kept.
 ///
-/// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the crossing
-/// and its dip are noted by the test, the pocket having no curved side, and the full check tells
-/// the wrong body. The block has 4.5 · 6 · 2.8 = 75.6. The pocket is 3.375 - 0.45 = 2.925 long,
-/// (5.99998 + 5.999974) / 2 - 1.8 = 4.199977 wide on average and 2.8 - 1.12 = 1.68 deep:
-/// 20.638686978. That leaves 54.961313022.
+/// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the
+/// crossing and its dip are noted by the test, the pocket having no curved side, and the full check
+/// tells the wrong body. The wall is turned by 2.6 millionths of a radian, so that over the block's
+/// box its plane could meet the side's: by 2, the tolerance would be tightened to tell the two
+/// apart, and the first cut would be right (#32094). The block has 4.5 · 6 · 2.8 = 75.6. The pocket
+/// is 3.375 - 0.45 = 2.925 long, (5.99998 + 5.999972395) / 2 - 1.8 = 4.1999761975 wide on average
+/// and 2.8 - 1.12 = 1.68 deep: 20.638683035. That leaves 54.961316965.
 #[test]
 fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split() {
     use crate::boolean::boolean;
@@ -1336,13 +1563,14 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
                 c.crossings().note();
                 c.crossings().note_dips(&[Dip {
                     at: [0.0; 3],
+                    middle: [0.0; 3],
                     tolerances: 5000.0,
                 }]);
             }
         });
         certifying(false, || {
             let block = made([[0.0, 0.0], [4.5, 0.0], [4.5, 6.0], [0.0, 6.0]], 0.0, 2.8);
-            let wall = [[3.375, 5.999974], [0.45, 5.99998]];
+            let wall = [[3.375, 5.999972395], [0.45, 5.99998]];
             let pocket = made([[0.45, 1.8], [3.375, 1.8], wall[0], wall[1]], 1.12, 2.8);
             boolean(block, pocket, BooleanOp::Subtract)
         })
@@ -1352,19 +1580,475 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
         (!dips.is_empty() && !valid(body)).then_some(Err(Error::Empty))
     };
 
-    let body = settling_splits_held(cut, Result::is_ok, |_| true, wrong)
+    let body = settling_splits_held(cut, Result::is_ok, |_| true, wrong, |_, _| false)
         .unwrap()
         .unwrap();
     assert_eq!(runs.take(), [false, false, true]);
     assert!(valid(&body));
     let got = body.volume(1e-8).unwrap();
-    assert!((got - 54.961_313_022).abs() < 1e-10, "{got}");
+    assert!((got - 54.961_316_965_485).abs() < 1e-10, "{got}");
 
-    let held = settling_contacts_held(cut, Result::is_ok, wrong);
+    let held = settling_contacts_held(cut, Result::is_ok, wrong, |_, _| false);
     assert!(matches!(held, Err(Error::Empty)));
     assert_eq!(runs.take(), [false, false]);
 
     let split = settling_splits(cut, Result::is_ok, |_| true);
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
+}
+
+/// tangency-labs/solidcraft#40612: two flat faces along a thin strip are taken as one patch only where
+/// no answer before stands, and after the tries without the splits at the tolerance and with a flat
+/// face and a cylinder's apart; not in a later try, nor in the one with a vertex for two crossings.
+///
+/// Each attempt does real operations, which leave the three doubts: two walls, one with a
+/// corner 1.5e-5 inside the other's side (#40612), a pocket whose wall stops 0.00002 short of a
+/// block's side (#27209) and a box whose side stops 3e-7 inside a bore (#41541). Its answer is the
+/// test's: which try it was, told from the readings.
+#[test]
+#[allow(clippy::disallowed_methods)] // places the test's own tube, not ops geometry
+fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
+    use crate::boolean::boolean;
+    use crate::prism::extrude_planar_regions;
+    use crate::sweep::{revolve, Curve};
+    use crate::BooleanOp;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Try {
+        First,
+        Unsplit,
+        Apart,
+        OnePatch,
+    }
+    use Try::{Apart, First, OnePatch, Unsplit};
+    all_fixes();
+    let prism = |outline: [[f64; 2]; 4], from: f64, to: f64| {
+        let region = Region2 {
+            outer: Loop2::polygon(&outline.map(|[x, y]| Vec2 { x, y })),
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], from, to).unwrap()
+    };
+    let rectangle =
+        |[x0, x1]: [f64; 2], [y0, y1]: [f64; 2]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let below = prism(rectangle([-50.0, 50.0], [-4.0, 0.0]), 0.0, 40.0);
+    let above = [[0.0, -1.5e-5], [4.0, 0.0], [4.0, 60.0], [0.0, 60.0]];
+    let above = prism(above, 0.0, 40.0);
+    let block = prism(rectangle([0.0, 4.5], [0.0, 6.0]), 0.0, 2.8);
+    let pocket = [
+        [0.45, 1.8],
+        [3.375, 1.8],
+        [3.375, 5.999_972_395],
+        [0.45, 5.999_98],
+    ];
+    let pocket = prism(pocket, 1.12, 2.8);
+    // (the tube's seam a hair beside the line the box's side is nearest along)
+    let (sn, cs) = solidcore::math::det::sin_cos(0.001_42);
+    let on = |r: f64, z: f64| [-r * sn, r * cs, z];
+    let ring = [
+        on(25.689, 0.0),
+        on(31.067, 0.0),
+        on(31.067, 67.123),
+        on(25.689, 67.123),
+    ];
+    let ring: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: ring[i],
+            end: ring[(i + 1) % 4],
+        })
+        .collect();
+    let full = std::f64::consts::TAU;
+    let tube = revolve(&ring, [0.0; 3], [0.0, 0.0, 1.0], full, true).unwrap();
+    let bar = rectangle([-11.532, 13.161], [21.71, 25.689 - 3.04e-7]);
+    let bar = prism(bar, 24.978, 40.613);
+
+    let tries = |stands_by: Option<Try>| {
+        let mut ran = Vec::new();
+        let answer = settling_splits(
+            || {
+                for (a, b, op) in [
+                    (&below, &above, BooleanOp::Union),
+                    (&block, &pocket, BooleanOp::Subtract),
+                    (&tube, &bar, BooleanOp::Union),
+                    (&tube, &bar, BooleanOp::Subtract),
+                ] {
+                    let _ = boolean(a.copy().unwrap(), b.copy().unwrap(), op);
+                }
+                let made = CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    let shown = format!("{c:?}");
+                    let on = |reading: &str| shown.contains(&format!("{reading}: true"));
+                    match (c.is_strict(), on("all_over"), on("one_patch")) {
+                        (false, false, false) => First,
+                        (true, false, false) => Unsplit,
+                        (false, true, false) => Apart,
+                        (false, false, true) => OnePatch,
+                        other => panic!("no such try: {other:?}"),
+                    }
+                });
+                // (each is done by more than one reading of the contacts)
+                if ran.last() != Some(&made) {
+                    ran.push(made);
+                }
+                made
+            },
+            |made| Some(*made) == stands_by,
+            |_| true,
+        );
+        (answer, ran)
+    };
+    assert_eq!(tries(Some(First)), (First, vec![First]));
+    assert_eq!(tries(Some(Unsplit)), (Unsplit, vec![First, Unsplit]));
+    assert_eq!(tries(Some(Apart)), (Apart, vec![First, Unsplit, Apart]));
+    let every = vec![First, Unsplit, Apart, OnePatch];
+    assert_eq!(tries(Some(OnePatch)), (OnePatch, every.clone()));
+    assert_eq!(tries(None), (First, every));
+    let later = trying_again(|| tries(Some(OnePatch)));
+    assert_eq!(later, (First, vec![First, Unsplit]));
+    let shared = holding_grazes(Grazes::shared(), || tries(Some(OnePatch)));
+    assert_eq!(shared, (First, vec![First, Unsplit, Apart]));
+}
+
+/// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
+/// taken as on it there from the start, and is not first tried as off it again.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let refused = settling_latitudes(
+        || {
+            settling_poles(
+                || {
+                    let poles = CONTACTS.with(|c| c.borrow().poles().reading());
+                    tried.borrow_mut().push((ball_reading(), poles));
+                    // (so that every reading runs)
+                    CONTACTS.with(|c| c.borrow().kept_short().note());
+                    false
+                },
+                |&built| built,
+            )
+        },
+        |&built| built,
+    );
+    assert!(!refused);
+    let later = BallReading::OTHERS.map(|b| (b, PoleReading::ByDerivatives));
+    let first = (BallReading::USUAL, PoleReading::ByDistance);
+    assert_eq!(tried.take(), [&[first], &later[..]].concat());
+    assert!(!TRYING_AGAIN.with(Cell::get));
+}
+
+/// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
+/// reach a pole only by a latitude with which some face was kept short of one: by the other it
+/// would do the same again. An answer that stands ends it, and one inside another tells it.
+#[test]
+fn balls_are_not_read_again_where_that_changes_nothing() {
+    let usual = BallReading::USUAL;
+    let [axis, poles, both] = BallReading::OTHERS;
+    // which latitudes keep a face short, and what runs then
+    for (short, stands_by, ran) in [
+        (vec![], None, vec![usual, axis]),
+        (vec![usual], None, vec![usual, axis, poles]),
+        (vec![axis], None, vec![usual, axis, both]),
+        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![usual], Some(usual), vec![usual]),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            let reading = ball_reading();
+            runs.borrow_mut().push(reading);
+            if short.contains(&reading) {
+                CONTACTS.with(|c| c.borrow().kept_short().note());
+            }
+            Some(reading) == stands_by
+        };
+        let own = KeptShort::default();
+        let readings = ContactReadings::default().with_kept_short(own.clone());
+        let stood = with_readings(readings, || settling_latitudes(attempt, |r| *r));
+        assert_eq!(runs.take(), ran, "{short:?}");
+        assert_eq!(stood, stands_by.is_some());
+        assert_eq!(own.any(), !short.is_empty());
+    }
+}
+
+/// solidcraft#41868: that a march turned aside where two branches meet is told, from this thread and
+/// from the ones it works on, whatever else is settled inside, and so is the second try's going on
+/// there. Nothing in that is noted for a third.
+#[test]
+fn a_march_turned_aside_at_a_meeting_is_told_and_the_second_try_steps_over_it() {
+    let meetings = || CONTACTS.with(|c| c.borrow().meetings().clone());
+    let seen = || {
+        settling_node_ends(
+            || map_parallel(vec![(); 4], |()| Ok(meetings().are_stepped_over())).unwrap(),
+            |_| true,
+        )
+    };
+    let own = Meetings::default();
+    let outer = ContactReadings::default().with_meetings(own.clone());
+    with_readings(outer, || {
+        assert_eq!(noting_meetings(seen), (vec![false; 4], false));
+        assert!(!own.turned_aside());
+        let noted = || {
+            settling_node_ends(
+                || {
+                    map_parallel(vec![(); 4], |()| {
+                        meetings().note_turned_aside();
+                        Ok(1)
+                    })
+                    .unwrap()
+                    .len()
+                },
+                |_| true,
+            )
+        };
+        assert_eq!(noting_meetings(noted), (4, true));
+        assert!(own.turned_aside(), "the attempt around it is told too");
+        stepping_over_meetings(|| {
+            assert!(later_try(), "no other later try inside the second");
+            assert_eq!(noting_meetings(seen), (vec![true; 4], false));
+            assert_eq!(noting_meetings(noted), (4, false));
+        });
+        assert!(!meetings().are_stepped_over() && !later_try());
+    });
+}
+
+/// A kernel that has already numbered `bodies` B-reps.
+fn having_numbered(bodies: u64) -> Kernel {
+    let mut k = fresh();
+    for _ in 0..bodies {
+        solidcore::topology::brep::p3::notify_serial(&mut k.context, &mut Brep::new()).unwrap();
+    }
+    k
+}
+
+/// `work` with `k` the one idle kernel, so its first call runs on `k`.
+fn on_kernel<T>(k: Kernel, work: impl FnOnce() -> T) -> T {
+    *IDLE.lock().unwrap() = vec![k];
+    work()
+}
+
+/// A blend comes out the same whichever kernels ran the calls before it and how many bodies
+/// each has numbered (tangency-labs/solidcraft#41204). A plate with two edges rounded, mirrored
+/// in place on one kernel, keeps the names that kernel gave its faces; the blend of the upright
+/// edge between the rounds then runs on another. Where that one gave its own working body the
+/// number the plate had, a name meant a face of each and the blend was refused.
+#[test]
+fn a_blend_is_the_same_whatever_its_kernel_has_numbered() {
+    in_own_process(
+        "session::tests::a_blend_is_the_same_whatever_its_kernel_has_numbered",
+        || {
+            use crate::{blend, Blend, Corners};
+            all_fixes();
+            let mirror = [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let edge_at = crate::ball_corner_tests::edge_at;
+            let plate = |k: Kernel| {
+                let b = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+                let rounded = [[0.0, 15.0, 10.0], [20.0, 30.0, 0.0]].map(|p| edge_at(&b, p));
+                blend(&b, Blend::Round, &rounded, &[1.25; 2], &[], Corners::Filled).unwrap();
+                on_kernel(k, || b.transform(&mirror)).unwrap();
+                b
+            };
+            for kind in [Blend::Round, Blend::Chamfer] {
+                let mut volume = None;
+                let mut check = |before: u64, then: u64, alone: bool| {
+                    let what = format!("{kind:?}: {before}, then {then}, workers held: {alone}");
+                    let b = plate(having_numbered(before));
+                    let upright = edge_at(&b, [0.0, 30.0, 5.0]);
+                    let blended = || blend(&b, kind, &[upright], &[1.5], &[], Corners::Filled);
+                    let made = on_kernel(having_numbered(then), || {
+                        if alone {
+                            solidcore::among_workers(blended)
+                        } else {
+                            blended()
+                        }
+                    });
+                    assert!(made.is_ok(), "{what}: {made:?}");
+                    let v = b.volume(1e-12).unwrap();
+                    assert_eq!(*volume.get_or_insert(v), v, "{what}");
+                };
+                for then in 0..14 {
+                    for before in [0, 1, 2, 5, 9] {
+                        // with the kernel's workers free, and held by another call: this one
+                        // then works everything out itself
+                        check(before, then, false);
+                        check(before, then, true);
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// #37299: an operation that is refused with an edge's two crossings of a face kept apart, or whose
+/// answer is disproved, is done once more with one vertex for both, on this thread and on the ones it
+/// works on. The first answer is given where none were kept apart, where it stands and is not
+/// disproved, and where it is refused and the second does not stand or does not hold; the refusal of
+/// a disproved one (9) in its place.
+#[test]
+fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
+    let run = |kept: bool, good: &[u8], wrong: bool, holds: bool| {
+        let mut ran = 0_u8;
+        let answer = settling_grazes(
+            || {
+                ran += 1;
+                let seen = map_parallel(vec![(); 4], |()| Ok(grazes().are_shared())).unwrap();
+                assert_eq!(seen, [ran == 2; 4]);
+                assert!(
+                    ran == 1 || later_try(),
+                    "no other later try inside the second"
+                );
+                if kept {
+                    grazes().note_kept_apart();
+                }
+                ran
+            },
+            |r| good.contains(r),
+            |r| {
+                assert!(kept && *r == 1, "only a first answer with two kept apart");
+                wrong.then_some(9)
+            },
+            |r| {
+                assert_eq!(*r, 2, "only the second answer is asked");
+                holds
+            },
+        );
+        assert!(!grazes().are_shared());
+        (answer, ran)
+    };
+    assert_eq!(run(true, &[2], false, true), (2, 2));
+    assert_eq!(run(true, &[2], false, false), (1, 2));
+    assert_eq!(run(true, &[], false, true), (1, 2));
+    assert_eq!(run(true, &[1, 2], false, true), (1, 1));
+    assert_eq!(run(false, &[2], false, true), (1, 1));
+    assert_eq!(run(true, &[1, 2], true, true), (2, 2));
+    assert_eq!(run(true, &[1, 2], true, false), (9, 2));
+    assert_eq!(run(true, &[1], true, true), (9, 2));
+    assert_eq!(run(false, &[1, 2], true, true), (1, 1));
+    assert_eq!(trying_again(|| run(true, &[2], false, true)), (1, 1));
+}
+
+/// A ball met again turned about its centre (tangency-labs/solidcraft#32271) is the same ball
+/// with its poles elsewhere: what is left of it on one side of a plane half its radius from its
+/// centre is a cap of 5 pi r^3 / 24, or the ball less that, however it is turned, and its
+/// surface keeps its centre and radius. An answer that stands is not made again, one that never
+/// does comes back as it first was, and only a body that is one whole ball is turned.
+#[test]
+fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
+    use crate::body::make_sphere;
+    use crate::boolean::{boolean, turned_ball};
+    use crate::{BooleanOp, CheckLevel};
+    use solidcore_record::brep::Surface;
+    let (centre, r) = ([1000.0, -2000.0, 500.0], 10.0);
+    let axes = |b: &Body| -> Vec<[[f64; 3]; 3]> {
+        let (record, _) = b.to_record().unwrap();
+        let ball = |f: &solidcore_record::brep::Face| match &f.surface {
+            Surface::Sphere { frame, radius } => {
+                assert!((radius - r).abs() < 1e-12, "{radius}");
+                Some([frame.origin, frame.x_axis, frame.y_axis])
+            }
+            _ => None,
+        };
+        record.faces.iter().filter_map(ball).collect()
+    };
+    // the ball less the half space above z = 505, or that part of it
+    let met = |ball: &Body, op: BooleanOp| {
+        let block = make_box([980.0, -2020.0, 505.0], [40.0, 40.0, 40.0]).unwrap();
+        boolean(ball.copy().unwrap(), block, op).unwrap().unwrap()
+    };
+    let turns = std::cell::RefCell::new(Vec::new());
+    let whole = make_sphere(centre, r).unwrap();
+    let cap = 5.0 * std::f64::consts::PI * r * r * r / 24.0;
+    let all = 32.0 * cap / 5.0;
+    let tried = |ball: &Body, op: BooleanOp, stands_at: usize| {
+        turns.take();
+        let attempt = |turn: Option<BallTurn>| {
+            turns.borrow_mut().push(turn);
+            match turn {
+                Some(turn) => met(&turned_ball(ball, turn).unwrap().unwrap(), op),
+                None => met(ball, op),
+            }
+        };
+        let first = attempt(None);
+        settling_turned_balls(
+            first,
+            |turn| attempt(Some(turn)),
+            |_| turns.borrow().len() >= stands_at,
+        )
+    };
+    let (first, second) = (Some(BallTurn::First), Some(BallTurn::Second));
+    for (op, want) in [
+        (BooleanOp::Intersect, cap),
+        (BooleanOp::Subtract, all - cap),
+    ] {
+        let mut poles = Vec::new();
+        for (stands_at, runs) in [
+            (1, vec![None]),
+            (2, vec![None, first]),
+            (3, vec![None, first, second]),
+        ] {
+            let made = tried(&whole, op, stands_at);
+            assert_eq!(turns.take(), runs);
+            assert!(made.check(CheckLevel::All).unwrap().is_valid());
+            let got = made.volume(1e-9).unwrap();
+            assert!((got - want).abs() < 1e-9 * want, "{got} for {want}");
+            let [[origin, x, y]] = axes(&made)[..] else {
+                panic!("one spherical face");
+            };
+            assert!(
+                (0..3).all(|i| (origin[i] - centre[i]).abs() < 1e-9),
+                "{origin:?}"
+            );
+            poles.push([0, 1, 2].map(|i| {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                x[j] * y[k] - x[k] * y[j]
+            }));
+        }
+        for (got, want) in poles.iter().zip([
+            [0.0, 0.0, 1.0],
+            [-2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0],
+            [11.0 / 15.0, 2.0 / 15.0, 10.0 / 15.0],
+        ]) {
+            assert!(
+                (0..3).all(|i| (got[i] - want[i]).abs() < 1e-12),
+                "{got:?} for {want:?}"
+            );
+        }
+        // no turn stands: the first answer, its poles where they were
+        let made = tried(&whole, op, 9);
+        assert_eq!(turns.take(), [None, first, second]);
+        assert_eq!(axes(&made), axes(&whole));
+    }
+    // the turned ball is the same body: its size, place and record order are the ball's
+    let turned = turned_ball(&whole, BallTurn::First).unwrap().unwrap();
+    assert_eq!(turned.counts().unwrap(), whole.counts().unwrap());
+    let got = turned.volume(1e-9).unwrap();
+    assert!((got - all).abs() < 1e-9 * all, "{got} for {all}");
+    // a ball already cut is not turned, nor a body that is no ball
+    let dome = met(&whole, BooleanOp::Subtract);
+    assert!(turned_ball(&dome, BallTurn::First).unwrap().is_none());
+    let block = make_box([0.0; 3], [1.0; 3]).unwrap();
+    assert!(turned_ball(&block, BallTurn::First).unwrap().is_none());
+}
+
+/// The tries with a ball turned are later tries: the second tries of [`settling_poles`] and
+/// [`settling_splits`], which only an operation's first is given, do not start again inside them.
+#[test]
+fn a_try_with_a_ball_turned_starts_no_second_try_for_poles_or_splits() {
+    let again = || TRYING_AGAIN.with(Cell::get);
+    let mut later = Vec::new();
+    let stands = |made: &bool| *made;
+    assert!(!settling_turned_balls(
+        false,
+        |turn| {
+            later.push((turn, again()));
+            false
+        },
+        stands
+    ));
+    assert_eq!(later, BallTurn::ALL.map(|turn| (turn, true)));
+    assert!(!again());
 }
