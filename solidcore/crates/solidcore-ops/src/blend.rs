@@ -56,7 +56,7 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, chord_round_at_tangent_end, corner_touches,
+    chain_continuation, chains_among, corner_touches, faces_turn_tangent_at_end,
     law_corner_where_it_closes, swallowed_tangent_bridges, BlendRefusal, CornerTouches,
     NotBlendable, SetbackTooShortWhy,
 };
@@ -5700,21 +5700,25 @@ fn blend_impl_tried(
         }
         made => made,
     };
-    // a chord round the kernel failed without a reason, with an end where the faces turn
-    // tangent: it flattens out there, which the kernel does not build yet (#37786)
+    // a chord or curvature-continuous round the kernel failed without a reason, with an end where
+    // the faces turn tangent: a chord round flattens out there (#37786) and a curvature-continuous
+    // one narrows to nothing (#38798), which the kernel does not build yet
     let made = match made {
         Err(
             e @ Error::BlendFailed {
                 class: solidcore::error::ErrorKind::Failed,
                 ..
             },
-        ) if kind == Blend::Chord => Err(match chord_at_tangent_end(body, order, edges) {
-            Some(at) => Error::CornerUnsupported {
-                why: Some(CHORD_AT_TANGENT_END.to_owned()),
-                at: Some(at),
+        ) => Err(
+            match at_tangent_end(kind).and_then(|why| Some((why, tangent_end(body, order, edges)?)))
+            {
+                Some((why, at)) => Error::CornerUnsupported {
+                    why: Some(why.to_owned()),
+                    at: Some(at),
+                },
+                None => e,
             },
-            None => e,
-        }),
+        ),
         made => made,
     };
     // a failure the kernel gave no reason for (its bare step failure, class `Failed`), of edges
@@ -6157,27 +6161,35 @@ fn chain_runs_on(
     })
 }
 
-/// Why a chord round is refused at [`chord_at_tangent_end`].
+/// Why a round of `kind` is refused at a [`tangent_end`], or `None` where the kernel builds that
+/// kind's end there.
+const fn at_tangent_end(kind: Blend) -> Option<&'static str> {
+    match kind {
+        Blend::Chord => Some(CHORD_AT_TANGENT_END),
+        Blend::Curvature => Some(CURVATURE_AT_TANGENT_END),
+        Blend::Round | Blend::Chamfer => None,
+    }
+}
+
+/// Why a curvature-continuous round is refused at a [`tangent_end`].
+const CURVATURE_AT_TANGENT_END: &str = "the two faces of the edge turn tangent here, so a \
+    curvature-continuous round narrows to nothing at this point, which the kernel does not build \
+    yet; a round of constant radius (tangent, G1) can end at such a point";
+
+/// Why a chord round is refused at a [`tangent_end`].
 const CHORD_AT_TANGENT_END: &str = "the two faces of the edge turn tangent here, and a chord \
     round keeps its width, so it flattens out towards this point and the radius of its ball \
     grows without limit; the kernel builds a chord round from the centre of its ball and cannot \
     build one that flattens out yet";
 
 /// Where one of the edges of `body` at record indices `edges` ends with its two faces tangent,
-/// where a chord round flattens out ([`chord_round_at_tangent_end`], #37786). Asked only of a
-/// blend that has failed, as [`chain_runs_on`].
-fn chord_at_tangent_end(
-    body: &Body,
-    order: Option<&crate::Order>,
-    edges: &[usize],
-) -> Option<[f64; 3]> {
-    asked_of_picked(
-        "chord_at_tangent_end",
-        body,
-        order,
-        edges,
-        |k, b, _, picked| Ok(chord_round_at_tangent_end(k, b, picked)?.map(|p| [p.x, p.y, p.z])),
-    )
+/// where a chord round flattens out and a curvature-continuous one narrows to nothing
+/// ([`faces_turn_tangent_at_end`], #37786, #38798). Asked only of a blend that has failed, as
+/// [`chain_runs_on`].
+fn tangent_end(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> Option<[f64; 3]> {
+    asked_of_picked("tangent_end", body, order, edges, |k, b, _, picked| {
+        Ok(faces_turn_tangent_at_end(k, b, picked, None)?.map(|p| [p.x, p.y, p.z]))
+    })
 }
 
 /// The radius of the constant round that is the chord round of the one edge at `edges`, where its
@@ -12231,6 +12243,18 @@ fn blend_on_body_inner(
     };
     if order.is_some() && back.iter().any(|(v, _)| !b.vertex_list().contains(v)) {
         return Ok(Err(Error::Argument));
+    }
+    // a curvature-continuous round narrows to nothing at a corner where its edge's faces turn
+    // tangent, so there is no section a setback away to fill the corner from: refused before the
+    // fill is looked for, which took minutes to find none (#38798)
+    if kind == Blend::Curvature && !back.is_empty() {
+        let corners: Vec<VertexId> = back.iter().map(|&(v, _)| v).collect();
+        if let Some(at) = faces_turn_tangent_at_end(k, b, &picked, Some(&corners))? {
+            return Ok(Err(Error::CornerUnsupported {
+                why: Some(CURVATURE_AT_TANGENT_END.to_owned()),
+                at: Some([at.x, at.y, at.z]),
+            }));
+        }
     }
     let contract = options.contract;
     let expect = match expect_override {
