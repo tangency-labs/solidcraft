@@ -285,13 +285,14 @@ impl Turned {
             Ok(affine::signed_unit_angle(self.axis, self.radial, way)?.rem_euclid(TAU))
         };
         // where the edges along the face lie, and the turn each other edge passes over, on from its start
+        let read = solidcraft_kernel::query::Query::of(part);
         let (mut sides, mut passed) = (Vec::new(), Vec::new());
         for edge in part.rim_edges(faces)? {
             if edge_circle(part, edge).is_some_and(|c| (c.angle - TAU).abs() < 1e-9) {
                 // (a rim all the way round, whatever is cut out of the face)
                 return Ok(AROUND);
             }
-            let Some(points) = part.edge_points(edge, JOIN) else { return bad("a face with an edge the kernel cannot follow") };
+            let Some(points) = read.edge_points(edge, JOIN) else { return bad("a face with an edge the kernel cannot follow") };
             let (mut at, mut span): (Option<f64>, Option<[f64; 2]>) = (None, None);
             for (_, p) in points {
                 let a = angle(p.into())?;
