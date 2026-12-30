@@ -38476,6 +38476,136 @@ fn upright_between_unequal_rims_has_a_ball_and_a_torus_in_either_pick_order() {
     }
 }
 
+/// A 30 x 20 x 12 block with its top rim rounded 5 and its bottom rim rounded `bottom`, then the
+/// upright edges at `corners` rounded, each by its own radius, no smaller than either rim's. In
+/// `cut` stands a hole or a pocket, clear of every round, that opens on the top face.
+///
+/// By hand: every section across the height is the block's outline moved in by `t`, its rounded
+/// corners by `R - t`. With `k = 1 - pi/4` its area is
+/// `600 - 100 t + 4 t^2 - k * sum (R - t)^2`, less the cut's. On a rim rounded `r`,
+/// `t = r - sqrt(r^2 - z^2)`, whose integral over the rim's height is `k r^2`, and that of `t^2`
+/// is `(5/3 - pi/2) r^3`.
+#[track_caller]
+fn uprights_between_rims(what: &str, bottom: f64, corners: &[(f64, f64, f64)], cut: Option<&Body>) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::{blend_with_turns, EdgeTurn};
+
+    let (l, w, h, top) = (30.0_f64, 20.0_f64, 12.0_f64, 5.0_f64);
+    let k = 1.0 - PI / 4.0;
+    let mut body = make_box([0.0; 3], [l, w, h]).unwrap();
+    if let Some(tool) = cut {
+        body = boolean(body, tool.copy().unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    let mut want = body.volume(1e-10).unwrap();
+    for r in [top, bottom] {
+        let (first, second) = (k * r * r, (5.0 / 3.0 - PI / 2.0) * det::powi(r, 3));
+        want -= 2.0 * (l + w) * first - 4.0 * second;
+        for &(_, _, big) in corners {
+            want -= k * (big * big * r - 2.0 * big * first + second);
+        }
+    }
+    for &(_, _, big) in corners {
+        want -= k * big * big * (h - top - bottom);
+    }
+    // One group for each fillet, the latest first, as the adapter lists them.
+    let mut picks = Vec::new();
+    for (z, r, group) in [(0.0, bottom, 1), (h, top, 0)] {
+        for [x, y] in [[l / 2.0, 0.0], [l, w / 2.0], [l / 2.0, w], [0.0, w / 2.0]] {
+            if r > 0.0 {
+                picks.push(([x, y, z], r, group));
+            }
+        }
+    }
+    for (group, &(x, y, big)) in (2..).zip(corners) {
+        picks.push(([x, y, h / 2.0], big, group));
+    }
+    let points = picks.iter().map(|p| p.0).collect::<Vec<_>>();
+    let edges = solidcore_ops::pick::edges(&body, &points, 1e-6)
+        .unwrap()
+        .unwrap();
+    let (sizes, turns): (Vec<_>, Vec<_>) = picks
+        .iter()
+        .map(|&(_, r, group)| {
+            let turn = Turn::Mitre;
+            (r, EdgeTurn { turn, group })
+        })
+        .unzip();
+    let faces = body.counts().unwrap()[0];
+    let result = blend_with_turns(
+        &body,
+        Blend::Round,
+        &edges,
+        &sizes,
+        &turns,
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    assert_eq!(result.dropped, vec![false; picks.len()], "{what}");
+    body.check_solid().unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{what}: {check}");
+    let got = body.volume(1e-10).unwrap();
+    assert!(rel(got, want) < 1e-9, "{what}: {got} against {want}");
+    // a strip for each picked edge, a patch where an upright meets a rounded rim
+    let rims = if bottom > 0.0 { 2 } else { 1 };
+    assert_eq!(
+        body.counts().unwrap()[0],
+        faces + picks.len() + rims * corners.len(),
+        "{what}"
+    );
+}
+
+/// #43664: with more than one upright, or with a hole or a pocket in the faces the rims go
+/// round, each corner lost up to 12 % too much. A corner is told by its own upright and its own
+/// outline, so neither matters.
+#[test]
+fn several_uprights_between_unequal_rims_and_openings_in_their_faces() {
+    all_fixes();
+    let [a, b, c, d] = [(0.0, 0.0), (30.0, 0.0), (30.0, 20.0), (0.0, 20.0)];
+    let up = |(x, y): (f64, f64), r: f64| (x, y, r);
+    let hole = make_cylinder([15.0, 10.0, -1.0], 2.0, 14.0).unwrap();
+    let pocket = make_box([11.0, 8.0, 10.0], [8.0, 4.0, 4.0]).unwrap();
+    let four = [up(a, 5.0), up(b, 5.0), up(c, 5.0), up(d, 5.0)];
+    uprights_between_rims("a hole, one upright", 2.5, &four[..1], Some(&hole));
+    uprights_between_rims("a pocket, one upright", 2.5, &four[..1], Some(&pocket));
+    uprights_between_rims("two uprights", 2.5, &four[..2], None);
+    uprights_between_rims("two across", 2.5, &[four[0], four[2]], None);
+    uprights_between_rims("four uprights", 2.5, &four, None);
+    uprights_between_rims("four and a hole", 2.5, &four, Some(&hole));
+    let both = [up(a, 6.0), up(b, 7.0)];
+    uprights_between_rims("two sizes past both rims", 2.5, &both, None);
+    let beside = [up(a, 5.0), up(b, 7.0)];
+    uprights_between_rims("one the rim's size, one past it", 2.5, &beside, None);
+    uprights_between_rims("equal rims", 5.0, &four, Some(&hole));
+    uprights_between_rims("the bottom rim sharp", 0.0, &four[..2], None);
+}
+
+/// One upright smaller than a rim beside one that closes its corners with a ball and a torus: the
+/// rule above takes every upright or none, so both go the way they went before it, to the same
+/// volume. That volume can still be wrong (#43664, open for uprights smaller than a rim), so this
+/// asks only that the body stays valid.
+#[test]
+fn an_upright_smaller_than_a_rim_beside_one_as_large_builds() {
+    all_fixes();
+    let body = make_box([0.0; 3], [30.0, 20.0, 12.0]).unwrap();
+    let mut picks = vec![([0.0, 0.0, 6.0], 5.0), ([30.0, 0.0, 6.0], 3.5)];
+    for (z, r) in [(0.0, 2.5), (12.0, 5.0)] {
+        for [x, y] in [[15.0, 0.0], [30.0, 10.0], [15.0, 20.0], [0.0, 10.0]] {
+            picks.push(([x, y, z], r));
+        }
+    }
+    let edges: Vec<_> = picks.iter().map(|p| edge_at(&body, p.0)).collect();
+    let sizes: Vec<_> = picks.iter().map(|p| p.1).collect();
+    let result = blend(&body, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+    assert_eq!(result.dropped, vec![false; picks.len()]);
+    body.check_solid().unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// The volume a chamfer of distance `d` takes off the edge where a sphere of radius `r`
 /// about the origin meets the plane through the x axis at 30 degrees, on the body that
 /// profile turns 30 degrees towards the plane at 0 degrees (#7859). Every section square
