@@ -5019,6 +5019,25 @@ fn inch_joint_offsets_limits_and_drive_values_keep_their_units() {
     assert_eq!((f.limits[0].1.as_str(), f.limits[0].2.as_str()), ("0 in", "0.5 in"));
 }
 
+/// Move history along starts off; ticked, OK asks for it, and the box's own feature goes into the
+/// new component with no body transfer (#37135).
+#[test]
+fn components_from_bodies_dialog_moves_the_history_along() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    h.step(&json!({"start":"component.from_bodies"})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.components_from_bodies_history")})).unwrap();
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands, vec![("component.from_bodies".into(), json!({"bodies":["Block"],"history":true}))]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let doc = &h.app.session.doc;
+    assert_eq!(doc.features.len(), 1, "no body transfer");
+    assert_eq!(doc.features[0].component, doc.components.last().unwrap().id);
+}
+
 /// The Assemble ribbon must open a body picker, without executing the JSON command yet.
 #[test]
 fn components_from_bodies_dialog_select_all_cancel_and_ok() {
@@ -5030,7 +5049,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     let names: Vec<_> = h.app.session.model.state().bodies.iter().map(|body| body.name.to_string()).collect();
     h.step(&json!({"start":"component.from_bodies"})).unwrap();
     let d = h.app.dialog.as_ref().expect("From Bodies opens a dialog");
-    assert!(matches!(d.kind, Kind::Assembly(Asm::FromBodies)));
+    assert!(matches!(d.kind, Kind::Assembly(Asm::FromBodies { history: false })));
     assert!(apply_commands(&h.app, d).is_err(), "OK requires at least one body");
     assert_eq!(h.app.session.doc, before);
     h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
@@ -7822,6 +7841,65 @@ mod motion_trace_preview {
         o.to("90 deg");
         o.settle();
         assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
+    }
+}
+
+/// #39277: Interference with one body selected, which makes no pair, says that nothing was checked
+/// and not "no interference", though the body overlaps another. With both selected it lists the
+/// overlap, which can be marked intended, and with two bodies apart it says there is none.
+#[test]
+fn interference_with_one_body_selected_says_nothing_was_checked() {
+    let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+    for (picked, shown) in [(&["Plate"][..], nothing), (&["Plate", "Clash"][..], "Mark intended"), (&["Plate", "Apart"][..], "no interference")] {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("Plate", 0), ("Clash", 5), ("Apart", 40)] {
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        for text in [nothing, "Mark intended", "no interference"] {
+            assert_eq!(h.widget(text).is_some(), text == shown, "{picked:?}: {text}");
+        }
+    }
+}
+
+/// #39277 review: with a box and a mesh body, selected or not, no pair is left to check either. The
+/// window says so and still lists the mesh as a body it could not check.
+#[test]
+fn interference_lists_a_mesh_it_could_not_check_when_nothing_was_checked() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let cube = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mesh = cube.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let data = MeshData {
+        name: "Scan".into(),
+        positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+        triangles: mesh.triangles.iter().flatten().copied().collect(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    for picked in [&["Plate", "Scan"][..], &[]] {
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![data.clone()] }, None).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session = solidcraft_engine::Session::new(doc);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Plate"})).unwrap();
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+        assert!(h.widget(nothing).is_some() && h.widget("no interference").is_none(), "{picked:?}");
+        let Some(Kind::Assembly(Asm::Interference { result: Some(r), .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!() };
+        assert_eq!((r["unchecked"][0]["a"].as_str(), r["unchecked"][0]["reason"].as_str()), (Some("Scan"), Some("mesh body: not checked")), "{r}");
+        assert!(crate::scenario::rect_of("dialog:row:Scan").is_some(), "{picked:?}: the mesh is listed");
     }
 }
 

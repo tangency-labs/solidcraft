@@ -34,7 +34,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 **File → Export GLB…** (`file.export` with a `.glb` path) writes one binary glTF file for web viewers,
 renderers such as Blender, and game engines. Each body is a node named after it, where the design places
 it. Its colour, metallic and roughness become a glTF material, and a face with a look of its own gets that
-look. A body with no colour gets the Render workspace's grey. The file is in metres with Y up, as glTF
+look. A look's glow becomes the material's emission. A body with no colour gets the Render workspace's grey. The file is in metres with Y up, as glTF
 requires, through one root node. A transparent body or face, and a body that a render setup gives an
 image texture or optics, are refused with a message that names the body, since the file would show it
 wrongly; leave such a body out with `bodies`. A refused export leaves a file already at the path as it was.
@@ -130,10 +130,11 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
-A STEP file says which edition of AP242 it follows, and SolidCraft writes Edition 1 (2014). When the
-receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File › Export › CAD & 2D ›
-STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
-writes the file, with the same model and PMI: only the schema identifier and year it declares change.
+SolidCraft writes AP242 Edition 1 (2014) by default. If the receiver asks for Edition 2 (2020),
+3 (2022) or 4 (2025), choose it under File › Export › CAD & 2D › STEP options. In a script, pass
+`"ap242_edition": 2`, `3` or `4` to `file.export_step`. The reply includes the edition you requested.
+SolidCraft's STEP writer changes only the schema identifier and protocol year. The model and PMI
+records stay the same.
 
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
@@ -170,7 +171,7 @@ splines, are written as short straight `LINE` segments, and construction curves 
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
 To export one flat face of a body, for laser cutting for example, right-click the face in the
-canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
+canvas and choose **Export › Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
 outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
 added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
@@ -312,7 +313,7 @@ Studio's `Metadata/model_settings.config`), else Mesh1, Mesh2, … Other slicer-
 negative volumes come in as ordinary solid geometry.
 
 **File → Export STL…** and **File → Export 3MF…** (also **Save As Mesh** on the Insert tab's Files
-panel, and in the right-click menu of a body) open the same dialog with that format chosen; it saves
+panel, and under **Export** in the right-click menu of a body) open the same dialog with that format chosen; it saves
 the selected bodies as STL, 3MF or 3MF with face tags (below) to a file you name, and you can change
 the format there.
 
@@ -333,8 +334,8 @@ name that places the same mesh, so the file grows with the number of different p
 in another colour, a mirrored body, an imported mesh, a body laid on its print face, and every body
 of a 3MF with face tags or a file sent with **Send to Slicer** keep a mesh of their own.
 
-**File → Send to Slicer** (also on the Insert tab's Files panel, and in the right-click menu of a
-body) is the short way: it saves the selected bodies as a 3MF in millimetres, without face tags,
+**File → Send to Slicer** (also on the Insert tab's Files panel, and under **Export** in the right-click
+menu of a body) is the short way: it saves the selected bodies as a 3MF in millimetres, without face tags,
 and sends it to a slicer. It always asks which one and pre-selects the slicer you used last time,
 so the usual case is one click or Enter. The list shows the slicers found on the computer with their
 icons; **Custom…** adds any other program to the top of the list (kept between runs; hover an entry
@@ -360,7 +361,7 @@ there, because the sandbox has no FUSE, even though SolidCraft says the file was
 lies, not turned onto its print face (below), so orient those bodies in the slicer.
 
 A body can have a **print face**: the flat face it should lie on in the slicer. Select the face
-and press **Ctrl+B** (or **Print Face** in the face's right-click menu); press it again to clear
+and press **Ctrl+B** (or **Modify › Print Face** in the face's right-click menu); press it again to clear
 it. The Send to Slicer window shows the print face of each body being sent in its **Print
 face** row. A face you pick there in the viewport becomes the print face of its body, in place
 of the one it had; take a face out of the row to clear its body's. Each send then turns a
@@ -493,7 +494,7 @@ Coordinates are millimetres by default; `units` can specify `mm`, `cm`, `m`, `in
 `tolerance` defaults to `0.05 mm`. The input must be a closed mesh that can be converted; an
 import or conversion failure leaves the open design and output file unchanged.
 
-To see how a mesh body is triangulated, right-click it and choose **Show Triangle Edges**. Each
+To see how a mesh body is triangulated, right-click it and choose **Inspect › Show Triangle Edges**. Each
 side of its triangles is drawn as a faint, thin line under its outlines, in every visual style and
 even with its edge lines hidden, and the setting is saved with the design. **Hide Triangle Edges** turns it off.
 Other bodies keep their look. Meshes of more than 400,000 triangles draw only their outlines.
@@ -735,7 +736,7 @@ The control channel sets the same preference with `ui.prefs {"max_step_file_mb":
 ## Export file names
 
 **Preferences → Design → Export file name** sets the name that **File → Export**, **Save As Mesh**
-and a body's right-click **Export…** offer in the save dialog. The setting is a template. Each
+and a body's right-click **Export › Export…** offer in the save dialog. The setting is a template. Each
 placeholder in it is replaced:
 
 | Placeholder | Replaced with |
@@ -825,8 +826,10 @@ Designs folder, or your home folder. SolidCraft doesn't remember the folder that
 **File → Design Properties…** (also under **Document Settings** in the Browser, and on the
 top component's right-click menu, under **Design**) records who made a design and what it is: project, part
 number, revision, author, organization, description, material, finish (with a list of common
-finishes to pick from; a design that is one part carries them itself) and licence. **OK** applies the changes as
-one undo step. Scripts and agents use the same commands: `document.metadata` reads them,
+finishes to pick from, under any of your own; a design that is one part carries them itself) and
+licence. To keep a finish of your own, type it in the field, open the list beside it and choose **Add to
+My List**: it is then offered first in every design, and the list's buttons move and remove it. Changes to your list count at
+once; **OK** applies the changes to the design as one undo step. Scripts and agents use the same commands: `document.metadata` reads them,
 `document.metadata.set` (`key` and `value`, or `values: {key: value, …}`) and
 `document.metadata.remove` (`key` or `keys`) change them. `document.inspect` and the MCP
 `inspect_design` tool include them.
@@ -987,6 +990,25 @@ cannot show prints one line with its size and SHA-256 instead, and Git goes on w
 diff. Web pages that show a repository's changes do not run textconv, so a `.sc` design still shows
 as binary there.
 
+textconv shows what was edited. To see what that did to the shape, compare two saves:
+
+```sh
+git show HEAD~1:bracket.sc > old.sc
+solidcraft-cli compare old.sc bracket.sc
+```
+
+It lists each body that was added, removed or changed, with its volume before and after, and counts
+the bodies that stayed the same. Bodies are matched by name, and a renamed body is matched by its
+shape. A design saved by any release compares: the model kept in its file is used when it still
+fits, and the design is rebuilt when it doesn't. If a body can't be compared, a warning says why and
+the last line says the comparison may be incomplete. Once both files are read, `--time-limit` (300
+seconds by default) stops a comparison that would take too long. `--json` prints the same as JSON,
+with the warnings.
+
+A design saved without its linked bodies doesn't hold the parts as they were: `compare` reads them
+from the linked files as they are now, and warns if one changed since the save. A copy in another
+folder, like `old.sc` above, can also lose its relative links, so put it in the design's own folder.
+
 ## Saving in the web app
 
 In Chrome, Edge and Opera, **Save As** opens your browser's save dialog and writes the
@@ -1037,7 +1059,7 @@ its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is loc
 and choose **Unlock**.
 
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
-open **Opacity** and choose a percentage.
+open **Modify › Opacity** and choose a percentage.
 
 To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
 enter the real distance between them and click **Calibrate**.

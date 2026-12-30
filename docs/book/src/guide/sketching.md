@@ -2,7 +2,9 @@
 
 A sketch lies on a plane: an origin plane, a construction plane or a planar face. Start one with
 **Create Sketch** (`sketch.create`) and click a plane, or pick a face first. Right-clicking a
-plane, in the view or on its browser row, offers **Create Sketch** on that plane too.
+plane, in the view or on its browser row, offers **Create Sketch** on that plane too. In a design
+that holds nothing yet, double-click an origin plane, in the view or on its browser row, to start
+the first sketch on it.
 While Create Sketch waits for its plane, the origin planes are shown, and the plane under the
 pointer (in the view, or its row in the browser) lights up and takes the grid, so you see which
 plane the sketch will lie on before you click.
@@ -184,6 +186,15 @@ pointer says Tangent Arc, and the next click ends an arc tangent to the last seg
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
 
+While the **Line** chain is still active, choose **Round last corner** in **Feature Options**.
+This option appears when the last two segments are ordinary straight lines. Enter the radius in
+**Fillet**. The preview marks the part of each line to trim. Choose **OK** to round the corner
+and keep drawing from the same endpoint. **Esc** leaves the corner sharp. **Undo** restores
+the sharp corner in one step.
+
+Closing the outline ends the chain. To round a corner on a closed outline, choose **Fillet**
+on the **Sketch** tab and pick the corner.
+
 To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
 Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
 a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
@@ -229,11 +240,15 @@ The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 A DXF from a 3D scanner or a survey has points at different heights. The Insert DXF window
 flattens it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and
 polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. Arcs, circles
-and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle of the drawing at the origin in X and Y, and **File
-origin** keeps the file's own X and Y; both keep the file's heights. The **Z** box (`at_z` in
-scripts, in millimetres) moves the placed heights up or down, as X and Y move them across, so a
-floor surveyed at -1978 comes in at 0 with Z set to 1978.
-Splines, text and block inserts are left out, and the reply counts them. Insert as group and Simplify do not
+and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle
+of the drawing at the origin in X and Y, and **File origin** keeps the file's own X and Y; both keep
+the file's heights. The **Z** box (`at_z` in scripts, in millimetres) moves the placed heights up or
+down, as X and Y move them across, so a floor surveyed at -1978 comes in at 0 with Z set to 1978.
+Splines and block inserts are left out, and the reply counts them. Text is left out too, unless
+you tick **Text in its own sketch** (`text_sketch: true` in scripts): the text then comes in flat, at
+each label's X and Y, in a sketch named `Text` that lies at the height of the file's points (the
+middle height when it has none) and moves with the Z box. Text inside blocks is left out with them.
+That box also works without Keep Z, where it takes the text out of the drawing's sketch. Insert as group and Simplify do not
 apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
 `layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
 `flatten: 2` snaps each closed loop that lies within 2 mm of a plane (measured after the drawing is
@@ -532,6 +547,12 @@ another line, or a tangency. The dimension shows the distance they set. This wor
 offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
 offset of a spline, ellipse or conic, keep a driving distance.
 
+The two ends of an open offset stay straight across from the ends of its sources. With
+**Free ends** on they slide along the offset instead. An offset gets Free ends by itself where
+its end and its source's end are held to each other in a way they can't both keep: with a
+leaning wall and its offset both ending on one level line, each would push the other on with
+every edit.
+
 A dimension placed on one of an offset's own curves drives the offset's sources: the side of
 an offset rectangle dimensioned to a new length resizes the source rectangle to keep the
 offset's distance, as if the source side were dimensioned to that length plus twice the
@@ -601,6 +622,11 @@ to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default supp
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
 
+To trace between existing points, start **Line** and clear **Infer constraints** in the Sketch
+Palette under **Feature Options**. The endpoints still snap to the points you pick. Guides still
+show where the line will land, but the line stays free to change direction when the points move.
+Dimensions you type still apply. Inference is on by default. Line remembers your choice.
+
 With Preferences › Sketch › **Line up with other sketch points while drawing** turned on (it's
 off by default), the pointer also **lines up** while drawing with the sketch's points on screen:
 line ends, centres, standalone points and the origin, and the shape's own earlier points. It also
@@ -608,10 +634,11 @@ lines up with the midpoint of a line you just hovered, whose dotted guide is sho
 lines up on both axes at once, level with one point and plumb with another, so a rectangle drawn
 beside another can take its height from one and its width from a point below. A line kept
 horizontal or vertical from its start can still end under or beside another point. A dotted guide
-runs from each point it lines up with, and the snap hint shows **H**, **V** or **H+V**. The click
-keeps the alignment: the new point gets a Horizontal or Vertical constraint with each sketch
-point it lined up with, in the shape's undo step, unless the sketch already sets it. With the
-preference off, drawing lines up only with the previous point, one axis at a time.
+runs from each point it lines up with, and the snap hint shows **H**, **V** or **H+V**.
+With **Infer constraints** off in Line, the guides only position the point. Otherwise, the click
+adds a Horizontal or Vertical constraint for each alignment the sketch does not already specify.
+Undo removes these constraints with the shape. With **Line up with other sketch points while
+drawing** off, drawing lines up only with the previous point, one axis at a time.
 
 ### Move and copy about world axes
 
@@ -881,8 +908,16 @@ selected points. Shift-click to add the remaining points before choosing the con
 
 For Parallel, Perpendicular, Equal, Tangent, Concentric and Collinear, select exactly two
 sketch curves (Shift-click to add the second) and choose the constraint to apply it immediately.
-You can also start the constraint first and then pick its curves. An incomplete or mixed
+You can also start the constraint first and then pick its curves. An incomplete or incompatible
 selection leaves the tool ready for ordinary picking.
+
+In a 2D sketch, pick a line and a circular arc in either order and choose **Equal** to
+match the line to the length along the arc. For example, a fixed semicircle of radius
+5 mm makes a free line about 15.708 mm long. Fix the line instead and the arc adjusts.
+Picking two arcs, two circles, or a circle and an arc still matches their radii.
+If you copy just the line and paste it back into the same sketch, the copy stays
+equal to the original arc. If you delete the arc or replace it with a full circle
+before pasting, the line pastes without that constraint.
 
 Coincident accepts an exact selection of two points or a point and a curve. Midpoint
 accepts one point and one line, in either selection order, or two lines: the second line
