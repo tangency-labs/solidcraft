@@ -442,7 +442,7 @@ pub(crate) fn seen_meeting(b: &solidcraft_engine::doc::ModelBody, index: usize, 
         Some(solidcraft_kernel::directions_aligned(n.into(), look.into(), 0.0, false))
     };
     // A face with no normal to compare (a mesh body's) keeps its meeting.
-    let hidden = matches!((turned_away(at), turned_away(seen)), (Some(a), Some(b)) if a != b);
+    let hidden = matches!((turned_away(at), turned_away(seen)), (Some(met), Some(front)) if met != front);
     (!hidden).then_some(at)
 }
 
