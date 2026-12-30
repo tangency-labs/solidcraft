@@ -10,6 +10,7 @@ use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, arc_candidates, axis_lines, bolt_circles, circles_across, circular_edges,
     grid_lines, group_candidates, hole_marks, resolve_exclusions,
 };
+use solidcraft_doc::drawing::centre_circle::CentreCircle;
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::{ARMS, CentreStyle};
 use solidcraft_doc::drawing::dimension::ModelEdge;
@@ -224,8 +225,7 @@ pub(super) fn centre_groups(
                             let paper = |p| frame.to_paper(p) + *at;
                             let scale = frame.scale().factor();
                             let holes: Vec<_> = round.holes.iter().map(|(centre, radius)| (paper(*centre), radius * scale)).collect();
-                            circle_group(circle.id, paper(round.centre), round.radius_mm * scale, &holes, circle.overshoot_mm, line_group, iso)
-                                .map_err(|e| e.to_string())
+                            circle_group(circle, paper(round.centre), round.radius_mm * scale, &holes, line_group, iso).map_err(|e| e.to_string())
                         }
                         None => Err(missing(found.status.clone())),
                     },
@@ -797,10 +797,14 @@ pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
 }
 
 /// A pitch circle on paper ([`drawing_centre_mark::pitch_circle`]): its two halves chain-dashed as
-/// a bolt circle's are, and a centre line through each hole. Points and radii are paper mm.
-fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overshoot: f64, line_group: impl Into<Pens>, iso: bool) -> Result<Group> {
+/// a bolt circle's are, and a centre line through each hole, from the circle's centre when `circle`
+/// says so. Points and radii are paper mm.
+fn circle_group(circle: &CentreCircle, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], line_group: impl Into<Pens>, iso: bool) -> Result<Group> {
     let pens = line_group.into();
-    let (halves, lines) = drawing_centre_mark::pitch_circle(centre, radius, holes, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
+    let (halves, mut lines) = drawing_centre_mark::pitch_circle(centre, radius, holes, circle.overshoot_mm).map_err(|e| bad(CMD, e.to_string()))?;
+    if circle.from_centre {
+        drawing_centre_mark::start_at(centre, &mut lines);
+    }
     let (d, line_group) = (pens.width_mm(Pen::Centre), pens.group);
     let round = halves.map(|half| Item::Stroke {
         path: vec![half],
@@ -809,7 +813,7 @@ fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overs
         pattern: Some(chain(radius * std::f64::consts::PI, line_group, iso)),
     });
     let items = round.into_iter().chain(lines.into_iter().map(|line| stroke(line, pens, iso))).collect();
-    Ok(Group { object: id, kind: ObjectKind::CentreLine, items })
+    Ok(Group { object: circle.id, kind: ObjectKind::CentreLine, items })
 }
 
 /// The pitch circle of a bolt pattern as a chain-dashed stroke of two half circles, `radius`

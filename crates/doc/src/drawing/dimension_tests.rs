@@ -2450,7 +2450,7 @@ fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
     let view = d.views[0].id;
     let circle = d.allocate_id(&mut id_source).unwrap();
     let holes = ["F4:hole|F1:front", "F5:hole|F1:front", "F6:hole|F1:front"].map(edge).to_vec();
-    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes, overshoot_mm: 2.0 })]);
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes, overshoot_mm: 2.0, from_centre: false })]);
     let id = d.allocate_id(&mut id_source).unwrap();
     d.add_dimensions([Arc::new(Dimension {
         id,
@@ -2679,7 +2679,7 @@ fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
     let view = d.views[0].id;
     let holes = ["F4:hole|F1:front", "F5:hole|F1:front", "F6:hole|F1:front", "F7:hole|F1:front"].map(edge).to_vec();
     let circle = d.allocate_id(&mut id_source).unwrap();
-    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes: holes.clone(), overshoot_mm: 2.0 })]);
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes: holes.clone(), overshoot_mm: 2.0, from_centre: false })]);
     let id = d.allocate_id(&mut id_source).unwrap();
     let radius = |hole: usize| AngleLine::Radius { circle, hole: holes[hole].clone() };
     let kind = DimensionKind::CentreAngle { a: radius(0), b: radius(1), reading: Reading::Projected, other_side: false };
@@ -2734,7 +2734,7 @@ fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
     };
     assert_eq!(refused(&d, twice), damaged("it names one line twice"));
     let second = d.allocate_id(&mut id_source).unwrap();
-    d.add_centre_circles([Arc::new(CentreCircle { id: second, view, holes: holes.clone(), overshoot_mm: 2.0 })]);
+    d.add_centre_circles([Arc::new(CentreCircle { id: second, view, holes: holes.clone(), overshoot_mm: 2.0, from_centre: false })]);
     d.validate().unwrap();
     let apart = |v: &mut Value| dim(v, &angle_id)["kind"]["centre_angle"]["b"]["radius"]["circle"] = json!(ids::encode(second));
     assert_eq!(refused(&d, apart), damaged("an angle between radii is at the centre of one pitch circle"));

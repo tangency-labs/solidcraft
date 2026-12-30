@@ -449,6 +449,9 @@ fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
     if extent.taper2.is_some() {
         return Err(bad(cmd, "not supported yet: a second taper (`taper2`)"));
     }
+    if extent.profile_offset.is_some() {
+        return Err(bad(cmd, super::features::SURFACE_PROFILE_OFFSET));
+    }
     if extent.to_ref.is_some() {
         return Err(bad(cmd, "not supported yet: `to` as a plane or a construction point; give a point [x, y, z]"));
     }

@@ -3579,7 +3579,45 @@ impl Body {
         // lose this answer when an unrelated face had no internal point.
         let form = self.exact_form("face internal point")?;
         let (body, order) = &*form;
-        guard("face internal point", || body.face_internal_point(order, face).map(v3).map_err(|e| ops_failure("face internal point", e)))
+        // (under the job's stop token: a direct ops call has none of its own)
+        guard("face internal point", || {
+            crate::watch::under_stop(|| body.face_internal_point(order, face)).map(v3).map_err(|e| ops_failure("face internal point", e))
+        })
+    }
+
+    /// For each of `faces`, a point inside it ([`Body::point_inside_face`]) with the face's outward
+    /// normal there ([`Body::face_normal_at`]); `None` for a face without one of the two. All are
+    /// read from one copy of the body, so a body with many faces is not copied for each.
+    ///
+    /// # Errors
+    /// A stop, or a body the kernel cannot copy.
+    pub fn points_inside_faces(&self, faces: &[usize]) -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        let form = if matches!(self.record, RecordCell::Held(_)) { None } else { self.ops_body() };
+        let Some(form) = form else {
+            // A mesh, or a body another kernel holds: face by face.
+            let one = |face: usize| self.point_inside_face(face).and_then(|p| Ok(self.face_normal_at(face, p)?.map(|n| (p, n))));
+            return faces
+                .iter()
+                .map(|&face| match one(face) {
+                    Err(e @ KernelError::Stopped(_)) => Err(e),
+                    other => Ok(other.ok().flatten()),
+                })
+                .collect();
+        };
+        const WHAT: &str = "points inside the faces";
+        let (ops, order) = &*form;
+        // The queries fill in trims and tolerances, which must not reach the body others read.
+        // The copy numbers its faces anew, so they are asked for by its own order.
+        let read = || {
+            let (copy, order) = ops.copy_with_order(order)?;
+            let points = copy.internal_points_of_faces(&order, faces)?;
+            let at: Vec<(usize, [f64; 3])> = faces.iter().zip(&points).filter_map(|(&face, p)| Some((face, (*p)?))).collect();
+            let normals = copy.face_normals_at_points(&order, &at)?;
+            Ok((points, normals))
+        };
+        let (points, normals) = crate::watch::under_stop(read).map_err(|e| ops_failure(WHAT, e))?;
+        let mut normals = normals.into_iter();
+        Ok(points.into_iter().map(|p| p.and_then(|p| Some((Vec3::from(p), Vec3::from(normals.next()??.value))))).collect())
     }
 
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.

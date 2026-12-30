@@ -3467,6 +3467,80 @@ fn centre_line_tool_makes_a_pitch_circle_from_four_picked_holes() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].holes.len(), 3, "one undo step takes back the fourth hole");
 }
 
+/// The card's Lines from center runs a pitch circle's lines out from its centre, at once for the one
+/// being made and for the next, and off again. It starts off (#33884).
+#[test]
+fn centre_line_tool_can_start_a_pitch_circles_lines_at_its_centre() {
+    let (mut h, _) = bolt_circle_plate();
+    let from_centre =
+        |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_circles.iter().map(|c| c.from_centre).collect::<Vec<_>>();
+    let toggle = |h: &mut Harness| {
+        let at = h.widget("Lines from center").unwrap();
+        h.step(&json!({"click": at})).unwrap();
+        settle(h);
+        h.frames(4);
+    };
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(from_centre(&h), [false], "off unless asked for");
+    toggle(&mut h);
+    assert_eq!(from_centre(&h), [true], "the circle on the sheet follows");
+    assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 4, "still being made");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(from_centre(&h), [false], "one undo step");
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(from_centre(&h), [true]);
+    // The next circle takes the option as the card shows it.
+    h.app.run("drawing.center_circle.remove", json!({"circle": first_circle(&h)})).unwrap();
+    h.frames(30);
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(from_centre(&h), [true], "kept while the tool is in hand");
+    toggle(&mut h);
+    assert_eq!(from_centre(&h), [false]);
+}
+
+/// Lines from center changes only where a pitch circle's lines start: an overshoot typed since the
+/// holes were picked, even one that will be refused, waits for Apply (#33884).
+#[test]
+fn centre_line_tool_lines_from_center_leaves_a_typed_overshoot_for_apply() {
+    use crate::drawing_workspace::centre_line::{apply, set_overshoot};
+    let (mut h, _) = bolt_circle_plate();
+    let circle = |h: &Harness| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.centre_circles.len(), 1);
+        (drawing.centre_circles[0].from_centre, drawing.centre_circles[0].overshoot_mm)
+    };
+    let toggle = |h: &mut Harness| {
+        let at = h.widget("Lines from center").unwrap();
+        h.step(&json!({"click": at})).unwrap();
+        settle(h);
+        h.frames(4);
+    };
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(circle(&h), (false, 2.0));
+    set_overshoot(&mut h.app, "5 mm");
+    toggle(&mut h);
+    assert_eq!(circle(&h), (true, 2.0), "the typed 5 mm is not applied by the switch");
+    set_overshoot(&mut h.app, "-1 mm");
+    toggle(&mut h);
+    assert_eq!(circle(&h), (false, 2.0), "nor does a length that is refused stop it");
+    set_overshoot(&mut h.app, "5 mm");
+    toggle(&mut h);
+    apply(&mut h.app);
+    assert_eq!(circle(&h), (true, 5.0), "Apply takes both");
+}
+
+/// The open drawing's first pitch circle, by its id.
+fn first_circle(h: &Harness) -> String {
+    solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].id)
+}
+
 /// With the Dimension tool in hand, a pitch circle under the pointer is shaded, and picked, before
 /// the holes' lines when it is nearer or as near: between the holes, and where it crosses a hole's
 /// rim. Nearer a rim than the circle, the rim is the edge. The circle is picked alone, and the next

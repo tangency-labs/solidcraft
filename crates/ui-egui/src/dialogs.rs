@@ -45,6 +45,7 @@ pub(crate) use dense::name_row;
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
 pub(crate) use targets::AutoTargets;
+pub(crate) use tool_definitions::fields as tool_fields;
 #[path = "dialogs_transform_face.rs"]
 pub(crate) mod transform_face;
 
@@ -401,6 +402,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 taper_present: bool,
                 /// The second side's taper angle (two sides; empty: the same as `taper`).
                 taper2: String,
+                /// How far every side of the profile is moved first (empty: as drawn).
+                profile_offset: String,
                 /// Optional distance beyond the selected end object.
                 to_offset: String,
                 /// Offset from the selected start (empty: no offset).
@@ -1858,6 +1861,7 @@ impl Dialog {
                     taper: "0°".into(),
                     taper_present: false,
                     taper2: String::new(),
+                    profile_offset: String::new(),
                     to_offset: String::new(),
                     start: String::new(),
                     offset_start: false,
@@ -8888,10 +8892,14 @@ fn auto_operation(app: &SolveApp, d: &mut Dialog) {
     if !matches!(d.kind, Kind::Extrude { auto_op: true, .. }) {
         return;
     }
-    let Some(params) = dialog_commands(app, d).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p) else { return };
+    // In the design's unit, as OK sends them: a bare -0.025 is -0.635 mm in an inch design.
+    let Some(params) = dialog_commands(app, &with_lengths_in_unit(app, d.clone())).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p) else {
+        return;
+    };
     // A new start (From Object, a start offset) puts the extrude somewhere else: the latch was
-    // decided for the old one (#467).
-    let start = json!([params.get("from"), params.get("start_offset")]);
+    // decided for the old one (#467). So does a profile moved by its offset, which can stand over
+    // another body than the drawn one (#36512).
+    let start = json!([params.get("from"), params.get("start_offset"), params.get("profile_offset")]);
     if let Kind::Extrude { smart, .. } = &mut d.kind
         && smart.start != start
     {
@@ -8965,7 +8973,7 @@ fn point_cut_into_body(app: &SolveApp, d: &mut Dialog) {
         return;
     }
     let cuts = |d: &Dialog| {
-        let params = dialog_commands(app, d).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p)?;
+        let params = dialog_commands(app, &with_lengths_in_unit(app, d.clone())).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p)?;
         solidcraft_engine::auto_operation(&app.session, &params).ok().flatten()
     };
     if cuts(d) == Some("cut") {
@@ -9120,9 +9128,6 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::IgesExport { .. } => ("iges_export.button", "Cancel"),
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
-        // A new section is kept by Save or thrown away by Done; a section opened again is
-        // changed by Save or left as it was by Cancel.
-        Kind::Section { add: true, .. } => ("Save", "Done"),
         Kind::Section { .. } => ("Save", "Cancel"),
         _ => ("OK", "Cancel"),
     }
@@ -9280,6 +9285,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch_text::sync_path(&mut d);
     auto::sync(app, &mut d);
+    // The viewport painted the cut before this: paint it again once it is turned.
+    if section::face_view(app, &mut d) {
+        ctx.request_repaint();
+    }
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if let Kind::TextMove(k) = &d.kind
         && !crate::sketch_text_move::valid(app, k)
@@ -10302,6 +10311,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
+        // Which plane was turned to the view belonged to that cut: a new one is turned itself.
+        (Kind::Section { placement, .. }, Kind::Section { .. }) => placement.faced = None,
         // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
         (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
@@ -11277,15 +11288,19 @@ pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u
     Ok(())
 }
 
+/// Which side of the plane through `origin` the viewer is on: positive on its `normal`'s side.
+/// In perspective the eye's position counts, in orthographic only its direction.
+fn eye_side(app: &SolveApp, origin: Vec3, normal: Vec3) -> f64 {
+    let (from, to) = if app.cam.fov > 0.0 { (origin, app.cam.eye()) } else { (Vec3::ZERO, app.cam.basis().2) };
+    solidcraft_kernel::affine::distance_along(from.into(), normal.into(), to.into())
+}
+
 /// A new sketch on origin or construction plane `name` faces the viewer: when the camera is
 /// behind the plane's normal, the in-plane axis to turn the plane about (`"x"` or `"y"`), chosen
 /// so the sketch's y axis stays as upright on screen as it can (x then runs to the right).
 fn flip_toward_viewer(app: &SolveApp, name: &str) -> Option<&'static str> {
     let plane = plane_by_name(&app.session, name)?;
-    let n = plane.normal();
-    // Where the eye is: in perspective its position, in orthographic only its direction counts.
-    let side = if app.cam.fov > 0.0 { (app.cam.eye() - plane.origin).dot(n) } else { app.cam.basis().2.dot(n) };
-    if side >= -1e-9 {
+    if eye_side(app, plane.origin, plane.normal()) >= -1e-9 {
         return None;
     }
     let up = app.cam.up_dir();
@@ -11654,8 +11669,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::Section { placement, .. } = &d.kind {
         placement.coordinates(&app.session)?;
     }
-    if let Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { body, options }) = &d.kind {
-        crate::dialogs_sheet::export_flat(app, body, Some(*options));
+    if let Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { body, every, options }) = &d.kind {
+        if *every {
+            crate::dialogs_sheet::export_every_flat(app, *options);
+        } else {
+            crate::dialogs_sheet::export_flat(app, body, Some(*options));
+        }
         return Ok(());
     }
     if let Kind::UrdfExport(f) = &d.kind {
@@ -12269,6 +12288,15 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     commands_for_apply(app, d, false)
 }
 
+/// `d` with its bare lengths read in the design's unit, as every command made from it takes them.
+fn with_lengths_in_unit(app: &SolveApp, mut d: Dialog) -> Dialog {
+    for value in crate::length_input::fields(&app.session.doc, &mut d.kind) {
+        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
+    }
+    crate::length_input::extra(&mut d.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    d
+}
+
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     if let Some(matches) = &d.align_matches {
         return matches.commands(app, d, preview);
@@ -12287,10 +12315,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     // it has when editing one; an edit that gives another name renames it after the rebuild.
     let rename = feature_dialog_rename(app, &mut normalized)?;
     normalized.sync_material(&app.session);
-    for value in crate::length_input::fields(&app.session.doc, &mut normalized.kind) {
-        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
-    }
-    crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    let normalized = with_lengths_in_unit(app, normalized);
     let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
     apply_body_name(app, d, &mut cmds);
@@ -12766,6 +12791,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             taper,
             taper_present,
             taper2,
+            profile_offset,
             to_offset,
             start,
             offset_start,
@@ -12809,6 +12835,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             put(&mut common, &[("start_offset", start)]);
+            // Hidden for a thin wall, whose thickness says where its sides lie.
+            if !*thin {
+                put(&mut common, &[("profile_offset", profile_offset)]);
+            }
             if *direction == 2 && *offset_start && *symmetric_offset {
                 common["symmetric_offset"] = json!(true);
             }
@@ -16615,6 +16645,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0°".into()),
                 taper_present: extent.taper.is_some(),
                 taper2: extent.taper2.as_deref().map(str::to_string).unwrap_or_default(),
+                profile_offset: extent.profile_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 start: extent.start_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 offset_start: extent.start_offset.is_some(),
@@ -21445,6 +21476,108 @@ mod section_plane_tests {
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();
         assert_eq!(p["plane"], json!("XY"), "the design's own plane goes to the command by name: {p}");
+    }
+
+    /// Face the View (#30096) hides the side of a new cut that is towards the viewer, once for each
+    /// plane picked. Off, the default, every plane keeps the side against its normal.
+    #[test]
+    fn a_new_cut_faces_the_view_only_when_asked() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+        let pick = |h: &mut Harness, plane: &str| {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items.clear();
+            d.pick(&h.app.session, Sel::Plane { name: plane.into(), feature: None });
+            h.frames(2);
+        };
+        let flipped = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+            Kind::Section { flip, .. } => *flip,
+            _ => panic!("not a section"),
+        };
+        let mut turned = 0;
+        for fov in [0.0, 0.6] {
+            for view in ["front", "back", "left", "right", "top", "bottom", "iso"] {
+                h.call("ui.view", json!({"view": view}));
+                h.app.cam = h.app.settled_cam();
+                h.app.cam.fov = fov;
+                for plane in ["XY", "XZ", "YZ"] {
+                    for on in [false, true] {
+                        h.app.preferences.section_faces_view = on;
+                        h.step(&json!({"start": "inspect.section"})).unwrap();
+                        pick(&mut h, plane);
+                        let toward = h.app.cam.basis().2.dot(cad_values::Plane::named(plane).unwrap().normal());
+                        // Seen edge-on there is no side to choose.
+                        let want = on && toward < -0.1;
+                        if toward.abs() > 0.1 || !on {
+                            assert_eq!(flipped(&h), want, "{plane} from {view}, fov {fov}, on={on}");
+                        }
+                        turned += usize::from(want);
+                        let d = h.app.dialog.as_ref().unwrap();
+                        assert_eq!(dialog_commands(&h.app, d).unwrap()[0].1["flip"], json!(flipped(&h)), "the command cuts the same side");
+                        crate::dialogs::cancel(&mut h.app);
+                    }
+                }
+            }
+        }
+        assert!(turned >= 6, "{turned} cuts were turned");
+
+        // The side chosen by hand stays while the view turns, and the next plane is turned again.
+        h.call("ui.view", json!({"view": "bottom"}));
+        h.app.cam = h.app.settled_cam();
+        h.step(&json!({"start": "inspect.section"})).unwrap();
+        pick(&mut h, "XY");
+        assert!(flipped(&h), "seen from below, the lower side is cut away");
+        if let Kind::Section { flip, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *flip = false;
+        }
+        h.frames(2);
+        assert!(!flipped(&h), "Keep has the last word");
+        h.call("ui.view", json!({"view": "back"}));
+        h.app.cam = h.app.settled_cam();
+        h.frames(2);
+        assert!(!flipped(&h), "a turn of the view leaves the cut");
+        let toward = h.app.cam.basis().2.dot(cad_values::Plane::named("XZ").unwrap().normal());
+        h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "XZ".into(), feature: None });
+        h.frames(2);
+        assert_eq!(flipped(&h), toward < 0.0, "another plane is turned to the view");
+        cancel(&mut h.app);
+
+        // So is a parallel one, also with its Distance emptied, and a cut started with the last
+        // one's values.
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Up"})).unwrap();
+        let view = |h: &mut Harness, name: &str| {
+            h.call("ui.view", json!({"view": name}));
+            h.app.cam = h.app.settled_cam();
+        };
+        h.app.preferences.remember_dialog_values = true;
+        for (first, second) in [("top", "bottom"), ("bottom", "top")] {
+            view(&mut h, first);
+            h.step(&json!({"start": "inspect.section"})).unwrap();
+            pick(&mut h, "XY");
+            assert_eq!(flipped(&h), first == "bottom", "XY from {first}");
+            view(&mut h, second);
+            if let Kind::Section { offset, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                offset.clear();
+            }
+            pick(&mut h, "Up");
+            assert_eq!(flipped(&h), second == "bottom", "a parallel plane from {second}");
+            let last = h.app.dialog.take().unwrap();
+            remember(&mut h.app, &last);
+            view(&mut h, first);
+            h.step(&json!({"start": "inspect.section"})).unwrap();
+            pick(&mut h, "Up");
+            assert_eq!(flipped(&h), first == "bottom", "the next cut from {first}, on the same plane");
+            cancel(&mut h.app);
+        }
+        h.app.preferences.remember_dialog_values = false;
+
+        // A cut that is there keeps its side when it is edited, also one hiding the far side.
+        h.call("ui.view", json!({"view": "bottom"}));
+        h.app.cam = h.app.settled_cam();
+        h.app.run("inspect.section", json!({"plane": "XY", "at": 5})).unwrap();
+        edit_section(&mut h.app);
+        h.frames(2);
+        assert!(!flipped(&h), "an existing cut is not turned");
     }
 
     /// The Browser lets a component's origin plane be picked while its Origin folder is hidden,
