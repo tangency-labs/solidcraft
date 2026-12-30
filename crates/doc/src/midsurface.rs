@@ -7375,7 +7375,8 @@ fn faces_first(solid: &Body, wall: &HalfWall, at: Vec3, normal: Vec3) -> Result<
 #[must_use]
 pub fn sides_of_same_walls(body: &Body, points: &[[[f64; 3]; 2]], sides: &[SheetSide], now: &[[[f64; 3]; 2]]) -> Vec<SheetSide> {
     let faces = |[a, b]: &[[f64; 3]; 2]| Some([face_at(body, *a)?, face_at(body, *b)?]);
-    let had: HashMap<[usize; 2], SheetSide> = points.iter().zip(sides).filter_map(|(pair, side)| Some((faces(pair)?, *side))).collect();
+    let had: HashMap<[usize; 2], SheetSide> =
+        points.iter().zip(sides).filter(|(_, side)| side.is_said()).filter_map(|(pair, side)| Some((faces(pair)?, *side))).collect();
     now.iter()
         .map(|pair| {
             let Some([a, b]) = faces(pair) else { return SheetSide::Unknown };
@@ -7393,7 +7394,8 @@ pub fn sides_of_same_walls(body: &Body, points: &[[[f64; 3]; 2]], sides: &[Sheet
 ///
 /// With them, the sides to save: those saved, and for a pair with none the side its sheet faces now, or
 /// [`SheetSide::Unknown`] where it has no sheet or its pieces face apart. A side that the sheets joined to
-/// it overrule stays: it holds again once they are apart. In a closed body the side out of it is saved.
+/// it overrule stays: it holds again once they are apart. So does what could not be read, until the feature
+/// is edited. In a closed body the side out of it is saved.
 ///
 /// # Errors
 /// Stopped work.
@@ -7409,16 +7411,22 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
     if unread > 0 {
         built.notes.push(format!("the side saved for {unread} of its {} sheets could not be read: check which way they face", sides.len()));
     }
-    // A pair a damaged file lists twice has one sheet, which the first of the two sides decides.
+    // A pair a damaged file lists twice has one sheet, which the first side said of it decides.
+    let one_way = |[a, b]: [usize; 2], side: SheetSide| if a <= b { ([a, b], side) } else { ([b, a], side.other()) };
     let mut said_of: HashMap<[usize; 2], SheetSide> = HashMap::new();
-    for (&[a, b], side) in made.asked.iter().zip(sides).filter(|(_, side)| side.is_said()) {
-        let (pair, side) = if a <= b { ([a, b], *side) } else { ([b, a], side.other()) };
+    for (pair, side) in made.asked.iter().zip(sides).filter(|(_, side)| side.is_said()) {
+        let (pair, side) = one_way(*pair, *side);
         if *said_of.entry(pair).or_insert(side) != side {
             built
                 .notes
                 .push(format!("the pair of faces {pair:?} is there twice, with sides that contradict each other: check which way its sheet faces"));
         }
     }
+    let saved_side = |pair: usize| {
+        let pair = *made.asked.get(pair)?;
+        let side = *said_of.get(&one_way(pair, SheetSide::Unknown).0)?;
+        Some(if pair[0] <= pair[1] { side } else { side.other() })
+    };
     let mut shown: Vec<Option<SheetSide>> = vec![None; sides.len()];
     // The pairs of closed bodies.
     let mut outward: HashSet<usize> = HashSet::new();
@@ -7430,13 +7438,11 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
             unturned |= sides.iter().any(|side| side.is_said());
             continue;
         };
-        let told = |pair: usize| sides.get(pair).is_some_and(|side| side.is_said());
-        unturned |= faces.iter().any(|face| face.side.is_none() && face.pair.is_some_and(told));
+        unturned |= faces.iter().any(|face| face.side.is_none() && face.pair.and_then(saved_side).is_some());
         // Whether face `f` faces the other way than saved, and the pair it is of.
         let over = |f: &usize| {
             let (pair, side) = faces.get(*f)?.of()?;
-            let saved = sides.get(pair).filter(|saved| saved.is_said())?;
-            Some((pair, *saved != side))
+            Some((pair, saved_side(pair)? != side))
         };
         let closed = !body.is_surface();
         let mut turn: Vec<Vec3> = Vec::new();
@@ -7479,8 +7485,7 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
         built.notes.push(format!("the sheets of faces {against:?} face the other way than saved, as the sheets joined to them do"));
     }
     let now = |(pair, (saved, shown)): (usize, (&SheetSide, Option<SheetSide>))| match shown {
-        Some(shown) if !saved.is_said() || outward.contains(&pair) => shown,
-        None if !saved.is_said() => SheetSide::Unknown,
+        Some(shown) if *saved == SheetSide::Unknown || outward.contains(&pair) => shown,
         _ => *saved,
     };
     let sides = sides.iter().zip(shown).enumerate().map(now).collect();
