@@ -48,6 +48,7 @@ pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;
 pub(super) use extract::same_shape;
+pub(super) use extract::touched;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -5289,7 +5290,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                         return None;
                     }
                     let stored = link_target(&resolve(s.path.as_deref(), &link.path));
-                    (same_link_target(&stored, &target)
+                    (same_link_target(s.path.as_deref(), &stored, &target)
                         && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                             == importer.as_ref().map(|i| (&i.id, linked_options(&options))))
                     .then_some((id, stored))
@@ -8892,7 +8893,8 @@ fn relink_placement(
     // is there stays as it is. The placement comes rigid unless asked for flexible: the joints
     // and the pose it had for itself were its old design's.
     let there = s.doc.links.values().any(|other| {
-        selected_configuration(other) == configuration && same_link_target(&link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
+        selected_configuration(other) == configuration
+            && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
     });
     let mut insert = json!({
         "path": given, "parent": parent, "reuse": true,
@@ -13574,7 +13576,7 @@ mod tests {
 
     #[test]
     fn update_links_in_a_scope_reads_no_nested_link_outside_it() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let subs = save_scoped_subs(&dir, 10.0);
         let assembly = || {
@@ -17129,9 +17131,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save_box(&dir.join("a.sc"), 5.0);
         save_box(&dir.join("b.sc"), 6.0);
-        assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
+        assert!(super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("a.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("b.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("sub").join("a.sc")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -17139,7 +17141,7 @@ mod tests {
     /// its folder is allowed, judged against the open design (not the subassembly's folder).
     #[test]
     fn stale_nested_importer_outside_open_design_is_not_hashed() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sub_dir = dir.join("sub");
         let host_dir = dir.join("host");

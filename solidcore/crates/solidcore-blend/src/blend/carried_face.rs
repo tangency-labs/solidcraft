@@ -877,6 +877,10 @@ pub struct Raised {
     /// boundary (not merely clipped at a rounded end): a low wall whose far edge runs short of the
     /// round along its whole length.
     pub wholly_past_ledge: bool,
+    /// When [`Self::wholly_past_ledge`] holds, whether the outer boundary stops along straight,
+    /// sharp, falling (convex) edge(s) inside the ledge level spanning the picked edge's band
+    /// (such as a slot's near rim or a flat low wall's top, unlike a curved or notched top).
+    pub straight_ledge_edge: bool,
 }
 
 /// The mouth of a hole in a carried face ([`raised`]).
@@ -1222,12 +1226,101 @@ fn chain_boundary_loops(
 }
 
 /// Evaluates `short`, `ledge`, and `wholly_past_ledge` for an outer boundary loop `rim` of `c`.
-fn outer_short_and_ledge(
+/// Whether `rim`'s straight, sharp, falling (convex) edges lying strictly on `c`'s face side
+/// within `(tol, level)` cover the picked edge's band `[AT_THE_ENDS, 1 - AT_THE_ENDS]` in the
+/// slab's affine along-coordinate. Distinguishes a flat low wall or straight slot rim (where
+/// carrying the face on and clipping leaves a flat ridge instead of resting on the rim) from a
+/// curved or partially notched boundary (#39163).
+fn straight_far_edge_covers_band(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     c: &CarriedFace,
     rim: &[(EdgeId, OrientType)],
-) -> Result<(bool, bool, bool)> {
+    picked: EdgeId,
+    level: f64,
+) -> Result<bool> {
+    use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
+    use crate::error::ignored;
+    let tol = b.tolerance().max(MIN_SECTION_TOL);
+    let side_dir = c.across * (-c.other_side);
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    for &(e, _) in rim {
+        if e == picked {
+            continue;
+        }
+        let Some(crv) = edge::curve(b, e)? else {
+            continue;
+        };
+        let Some(lin) = ignored(crv.is_linear(k, tol, false))? else {
+            continue;
+        };
+        if !lin.linear {
+            continue;
+        }
+        let ivl = edge::interval(b, e)?;
+        let (t0, t1) = (ivl.min(), ivl.max());
+        if !t0.is_finite() || !t1.is_finite() || t0 >= t1 {
+            continue;
+        }
+        let p0 = crv.evaluate_point(k, t0)?;
+        let p1 = crv.evaluate_point(k, t1)?;
+        let d0 = (p0 - c.origin).dot(side_dir);
+        let d1 = (p1 - c.origin).dot(side_dir);
+        if !(d0 > tol && d0 < level && d1 > tol && d1 < level) {
+            continue;
+        }
+        let concave = ignored(is_concave_edge(k, b, e))?.unwrap_or(false);
+        if concave {
+            continue;
+        }
+        let smooth = ignored(test_manifold_tangent_rollover(k, b, e, 1e-3))?
+            .is_some_and(|(tangent, _)| tangent);
+        if smooth {
+            continue;
+        }
+        let norm_t = |p: Point3| -> Option<f64> {
+            let rel = p - c.origin;
+            let u = rel.dot(c.along);
+            let v = rel.dot(c.across);
+            let from = c.ends[0] * v;
+            let to = c.length + c.ends[1] * v;
+            let span = to - from;
+            (span.abs() > tol).then(|| (u - from) / span)
+        };
+        let (Some(a), Some(z)) = (norm_t(p0), norm_t(p1)) else {
+            continue;
+        };
+        let (lo, hi) = (a.min(z), a.max(z));
+        if hi - lo > 1e-6 {
+            spans.push((lo, hi));
+        }
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let Some(&(mut cur_lo, mut cur_hi)) = spans.first() else {
+        return Ok(false);
+    };
+    let eps = 1e-4;
+    for &(lo, hi) in spans.iter().skip(1) {
+        if lo <= cur_hi + eps {
+            cur_hi = cur_hi.max(hi);
+        } else {
+            if cur_lo <= AT_THE_ENDS + eps && cur_hi >= 1.0 - AT_THE_ENDS - eps {
+                return Ok(true);
+            }
+            cur_lo = lo;
+            cur_hi = hi;
+        }
+    }
+    Ok(cur_lo <= AT_THE_ENDS + eps && cur_hi >= 1.0 - AT_THE_ENDS - eps)
+}
+
+fn outer_short_and_ledge(
+    k: &Kernel,
+    b: &mut Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+    picked: EdgeId,
+) -> Result<(bool, bool, bool, bool)> {
     let mut sides = Vec::new();
     for &side in rim {
         let side = foot_outline(k, b, c, &[side])?;
@@ -1235,11 +1328,12 @@ fn outer_short_and_ledge(
     }
     let outline = without_bites(&sides, b.tolerance().max(MIN_SECTION_TOL));
     let [contact, level] = c.contact;
-    Ok((
-        ends_short(c, &outline, contact),
-        level > 0.0 && ends_short(c, &outline, level),
-        level > 0.0 && wholly_short(c, &outline, level),
-    ))
+    let short = ends_short(c, &outline, contact);
+    let ledge = level > 0.0 && ends_short(c, &outline, level);
+    let wholly_past_ledge = level > 0.0 && wholly_short(c, &outline, level);
+    let straight_ledge_edge =
+        wholly_past_ledge && straight_far_edge_covers_band(k, b, c, rim, picked, level)?;
+    Ok((short, ledge, wholly_past_ledge, straight_ledge_edge))
 }
 
 /// What stands up on the face of `c` and the faces it runs on into in its plane
@@ -1278,10 +1372,12 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
             if i == 0 {
                 if faces.len() == 1 {
-                    let (short, ledge, wholly_past_ledge) = outer_short_and_ledge(k, b, c, &rim)?;
+                    let (short, ledge, wholly_past_ledge, straight_ledge_edge) =
+                        outer_short_and_ledge(k, b, c, &rim, picked)?;
                     out.short = short;
                     out.ledge = ledge;
                     out.wholly_past_ledge = wholly_past_ledge;
+                    out.straight_ledge_edge = straight_ledge_edge;
                 } else {
                     for &(e, way) in &rim {
                         let beyond = edge::faces(b, e, None)?;
@@ -1339,10 +1435,12 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             // positive signed area (`Some(true)`), whereas straddling interior loops (holes or
             // boss feet) have negative signed area (`Some(false)`).
             if outline.signed_area()?.sign() == Some(true) {
-                let (short, ledge, wholly_past_ledge) = outer_short_and_ledge(k, b, c, &rim)?;
+                let (short, ledge, wholly_past_ledge, straight_ledge_edge) =
+                    outer_short_and_ledge(k, b, c, &rim, picked)?;
                 out.short = short;
                 out.ledge = ledge;
                 out.wholly_past_ledge = wholly_past_ledge;
+                out.straight_ledge_edge = straight_ledge_edge;
                 continue;
             }
             if rim.iter().any(|&(e, _)| e == picked) {
@@ -1442,6 +1540,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             crosses_smooth_boundary: out.crosses_smooth_boundary,
             ledge: out.ledge,
             wholly_past_ledge: out.wholly_past_ledge,
+            straight_ledge_edge: out.straight_ledge_edge,
             ..Raised::default()
         });
     }

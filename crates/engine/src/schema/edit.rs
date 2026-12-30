@@ -1135,6 +1135,10 @@ pub struct FeatureInfo {
     pub suppressed: bool,
     /// Whether the feature is after the history marker, so it is not built.
     pub rolled_back: bool,
+    /// The units of the design. A length in `definition` or `inputs` that is arithmetic without a unit,
+    /// such as `1/4`, is read in them. `timeline.add` takes it, so the length stays the same in a design
+    /// with other units.
+    pub design_units: String,
     /// The fields `timeline.edit`'s `set` changes, with their values now. A fillet's and a
     /// chamfer's always give `tangent_chain`.
     #[schemars(schema_with = "definition_schema")]
@@ -1230,7 +1234,7 @@ pub struct FeatureInput {
     pub param: Option<String>,
     /// Its expression.
     pub expression: String,
-    /// The unit its number is read in.
+    /// The unit its number is read in. Arithmetic without a unit is read in `design_units`.
     pub unit: String,
 }
 
