@@ -6900,7 +6900,8 @@ impl ReplayBudget {
                 .all(|c| self.fields(&c.metadata.0, 64) && c.properties.iter().all(|(k, v)| self.charge(96) && self.string(k) && self.string(v)))
             && self.paths(&tree.hidden)
             && tree.poses.is_empty()
-            && tree.notes.iter().all(|x| self.string(x))
+            && self.charge(std::mem::size_of_val(tree.uncarried.as_slice()))
+            && tree.uncarried.iter().all(|x| self.string(&x.name))
             && self.charge(std::mem::size_of_val(tree.bodies.as_slice()))
             && self.charge(std::mem::size_of_val(e.properties.as_slice()))
             && e.properties.iter().all(|p| {
