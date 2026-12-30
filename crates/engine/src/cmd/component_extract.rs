@@ -979,9 +979,11 @@ fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
 fn construction_under(plane: &PlaneRef) -> Option<u64> {
     match plane {
         PlaneRef::Construction { feature, .. } => Some(**feature),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            construction_under(base)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => construction_under(base),
         _ => None,
     }
 }
