@@ -402,6 +402,31 @@ fn a_waiting_offset_box_leaves_letters_to_the_shortcuts_and_takes_a_digit() {
     }
 }
 
+/// While the Offset of an infinite line is typed, the coordinate along it stays beside the pointer
+/// in grey, with Dimension values on In a window too, where the box itself has a fixed place
+/// (#20014).
+#[test]
+fn the_coordinate_along_a_line_stays_while_its_offset_is_typed() {
+    for id in ["sketch.construction_line.horizontal", "sketch.construction_line.vertical"] {
+        for input in [crate::prefs::DimensionInput::View, crate::prefs::DimensionInput::Window] {
+            let mut h = sketch();
+            h.app.preferences.dimension_input = input;
+            steps(&mut h, id, &[]);
+            h.step(&json!({"move":{"sketch":[5,10]}})).unwrap();
+            h.settle();
+            digit(&mut h, '2');
+            h.frames(2);
+            assert!(length_box_focused(&h), "{id}");
+            let readout = crate::scenario::rect_of("viewport:readout").expect("the coordinate along the line");
+            let offset = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", 0)))).unwrap();
+            assert!(!readout.intersects(offset), "{id}: {readout:?} {offset:?}");
+            h.call("ui.prefs", json!({"sketch_cursor_coordinates": false}));
+            h.frames(2);
+            assert!(crate::scenario::rect_of("viewport:readout").is_none(), "{id}: hidden with the preference off");
+        }
+    }
+}
+
 /// A horizontal segment's start can be typed as coordinates before its first click, X then Y
 /// after Tab, where the grey coordinates are (#15618). An infinite line has no X box: along it, X
 /// places nothing.

@@ -1186,7 +1186,6 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
     let mut quiet = false;
     let active = (0..t.dims.len()).any(|i| t.dims[i].locked || ui.ctx().memory(|m| m.has_focus(box_id(i))));
     if coords
-        && !(active && fixed_positions.is_some())
         && let Some(h) = hover.as_ref()
         && let Some(sp) = proj.to_screen(plane.to_world(h.0))
     {
@@ -1203,11 +1202,11 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             let mut x = start.x;
             // Letters and grey values centred on the boxes' height.
             let mid = start.y + (crate::ui_kit::placement_field_content_size(ui, "0") + field_frame.total_margin().sum()).y * 0.5;
-            // Keep editable dimension fields, but hide passive coordinates when disabled.
+            // Keep editable dimension fields, but hide passive coordinates when disabled. With the
+            // fields in one place only the passive coordinate stays beside the pointer.
             let show_passive = app.preferences.sketch_cursor_coordinates;
-            for (k, (axis, label, value)) in
-                roles.into_iter().filter(|(_, label, _)| show_passive || t.dims.iter().any(|b| b.label == *label)).enumerate()
-            {
+            let stays = |label: &str| if t.dims.iter().any(|b| b.label == label) { fixed_positions.is_none() } else { show_passive };
+            for (k, (axis, label, value)) in roles.into_iter().filter(|(_, label, _)| stays(label)).enumerate() {
                 if k > 0 {
                     x += tk.space_8;
                 }
@@ -1225,7 +1224,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                     }
                     None => {
                         let text = crate::prefs::show_mm(app, value, 1);
-                        x = ui.painter().text(egui::pos2(x, mid), egui::Align2::LEFT_CENTER, text, font.clone(), grey).right();
+                        let shown = ui.painter().text(egui::pos2(x, mid), egui::Align2::LEFT_CENTER, text, font.clone(), grey);
+                        crate::scenario::publish_rect("viewport:readout", shown);
+                        x = shown.right();
                     }
                 }
             }
