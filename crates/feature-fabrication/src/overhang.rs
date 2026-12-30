@@ -168,9 +168,20 @@ enum Coverage {
     Sample,
 }
 
-/// First rule out faces whose normals never exceed the limit. A point on such a face
-/// can still have a measurable angle, even though no part of the face enters the report.
+/// A square face can touch the plate within its own tolerance even when the angle
+/// limit rules it out of the area report. Point readings still need that contact.
 fn face_coverage(body: &Body, face: usize, cut: Cut) -> Coverage {
+    let plane = body.face_plane_normal(face).ok().flatten();
+    let square = plane
+        .filter(|n| {
+            let [x, y, z] = n.value;
+            Vec3::new(x, y, z).cross(cut.direction).len() <= ANGLE_ROUNDOFF
+        })
+        .and_then(|_| body.face_square_level(face, cut.direction, Vec3::ZERO).ok().flatten());
+    if square.as_ref().is_some_and(|s| s.level - cut.plate_level <= PLATE_TOLERANCE_MM.max(s.tolerance)) {
+        return Coverage::OnPlate;
+    }
+
     let surface = face_surface(body, face);
     // A cone at the limit is at it all over: it is compared once, by its own angle. Its samples
     // scatter about the limit by the same rounding, so some of them would count (#41974).
@@ -182,7 +193,6 @@ fn face_coverage(body: &Body, face: usize, cut: Cut) -> Coverage {
     if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + roundoff) {
         return Coverage::WithinLimit;
     }
-    let plane = body.face_plane_normal(face).ok().flatten();
     if plane.is_some_and(|normal| cut.angle(normal.value) <= cut.limit + ANGLE_ROUNDOFF) {
         return Coverage::WithinLimit;
     }
@@ -203,19 +213,8 @@ fn face_coverage(body: &Body, face: usize, cut: Cut) -> Coverage {
         }
     }
 
-    // A downward plane square to the build direction is either on the plate or qualifies
-    // across its whole trim, including small lips with holes.
-    let square = plane
-        .filter(|n| {
-            let [x, y, z] = n.value;
-            Vec3::new(x, y, z).cross(cut.direction).len() <= ANGLE_ROUNDOFF
-        })
-        .and_then(|_| body.face_square_level(face, cut.direction, Vec3::ZERO).ok().flatten());
-    match square {
-        Some(s) if s.level - cut.plate_level <= PLATE_TOLERANCE_MM.max(s.tolerance) => Coverage::OnPlate,
-        Some(_) => Coverage::Entire,
-        None => Coverage::Sample,
-    }
+    // A square plane past the angle limit qualifies across its whole trim.
+    if square.is_some() { Coverage::Entire } else { Coverage::Sample }
 }
 
 fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
@@ -732,6 +731,23 @@ mod tests {
             let report = report_body(&body, Settings { angle_tolerance_deg: tolerance, ..DEFAULTS }, 0.0)?;
             assert!(report.unchecked_faces.is_empty(), "{report:?}");
             assert_eq!(report.faces.len(), expected, "slope {slope}, tolerance {tolerance}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn square_face_contact_survives_an_inclusive_angle_limit() -> Result<()> {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0))?;
+        let lifted = report_body(&plate, DEFAULTS, -1.0)?;
+        assert_eq!(lifted.faces.len(), 1);
+        let underside = lifted.faces[0].face;
+        for (angle_deg, angle_tolerance_deg) in [(45.0, 0.0), (90.0, 0.0), (89.0, 1.0)] {
+            let settings = Settings { angle_deg, angle_tolerance_deg, ..DEFAULTS };
+            // Check the face classification directly: the point's own height band can mask a missed contact.
+            assert!(matches!(face_coverage(&plate, underside, Cut::new(settings, 0.0)?), Coverage::OnPlate));
+            let off = read_point(&plate, underside, [5.0, 5.0, 0.0], [0.0, 0.0, -1.0], settings, -1.0)?;
+            assert!(!off.on_build_plate);
+            assert_eq!(off.overhang, angle_deg + angle_tolerance_deg < 90.0);
         }
         Ok(())
     }
