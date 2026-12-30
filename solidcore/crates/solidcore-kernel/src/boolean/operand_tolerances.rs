@@ -1180,7 +1180,7 @@ impl CoarserTolerance {
     /// the gap, and a hair. An imported part's bowed edges, 0.00415 mm off their faces, came out
     /// of a boolean at that, and the check's trims made it 0.0083, past the result's limit; a part
     /// measured before had them at 0.0083 already and was covered (tangency-labs/solidcraft#38238).
-    const TRIMS_RAISE: f64 = 2.0 * (1.0 + Self::HAIR);
+    pub const TRIMS_RAISE: f64 = 2.0 * (1.0 + Self::HAIR);
 
     /// That of `operands` as they go into the boolean, after [`matched_tolerances`].
     #[must_use]

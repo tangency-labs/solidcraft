@@ -42,6 +42,8 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore::boolean::operand_tolerances::CoarserTolerance;
+use solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use solidcore::heal::stitch::parted::{
     face_pair, joined_smoothly, parted_seams, shared_edges, JoinFirst, PartedSeam, SharedEdge,
 };
@@ -50,7 +52,9 @@ use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::BrepQuery;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
-use solidcore::topology::brep::p2::{cover_widest_tolerance, is_manifold_solid, ArenaNotifyState};
+use solidcore::topology::brep::p2::{
+    cover_widest_tolerance, is_manifold_solid, set_tolerance, widest_tolerance, ArenaNotifyState,
+};
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_mapped, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces,
     topology_ref, with_kernel_callbacks, DeleteFaceOptions,
@@ -86,8 +90,8 @@ type Out<T> = std::result::Result<T, Error>;
 
 /// `body`'s faces sewn along the vertices and edges that coincide within `tolerance` (finite,
 /// positive), then oriented; with whether the result is a closed solid (no lamina edge left and
-/// a manifold solid). Where a sewn item's tolerance, with the trims the body lacked made, reaches
-/// 1000 times the body's, the body's is raised to cover it ([`cover_widest_tolerance`]).
+/// a manifold solid). Where a sewn item's tolerance, once its trims are made, reaches 1000 times
+/// the body's, the body's is raised to cover it ([`cover_widest_tolerance`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a tolerance that is not finite and positive; [`Error::Unsupported`]
@@ -277,6 +281,7 @@ fn sewn(
         tolerance,
         cover,
         requested,
+        imported,
         ..
     } = how;
     let outcome = if !join_first.is_empty() {
@@ -313,11 +318,11 @@ fn sewn(
         }
         return Ok(Err(status(e)));
     }
-    if cover {
-        // The trims first: making one can raise its edge's tolerance to twice the gap, past what
-        // a body raised for the gap alone allows (tangency-labs/solidcraft#44303).
+    if imported {
         give_missing_trims(k, &mut b)?;
-        if let Err(e) = cover_widest_tolerance(k, &mut b) {
+    }
+    if cover {
+        if let Err(e) = cover_widest_once_trimmed(k, &mut b) {
             if e.is_cancelled() {
                 return Err(e);
             }
@@ -330,6 +335,28 @@ fn sewn(
         lamina,
         renumbered,
     }))
+}
+
+/// Raises `b`'s tolerance to cover its widest item's ([`cover_widest_tolerance`]) as that is once
+/// each edge use has its trim. A trim made later, where the body is written out or checked, raises
+/// its edge to twice the gap the edge was sewn across, past what a body raised for the gap alone
+/// allows (tangency-labs/solidcraft#44303). The trims are made on a copy, and only where their
+/// raise can matter ([`CoarserTolerance::TRIMS_RAISE`]): `b` keeps the ones it has.
+///
+/// # Errors
+/// Those of [`cover_widest_tolerance`]; the kernel's, of the copy; a cancellation or an unported
+/// step in making the trims.
+fn cover_widest_once_trimmed(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    if CoarserTolerance::TRIMS_RAISE * widest_tolerance(b)? < limit {
+        return Ok(());
+    }
+    let mut trimmed = brep_copy(k, b)?;
+    give_missing_trims(k, &mut trimmed)?;
+    if cover_widest_tolerance(k, &mut trimmed)? {
+        set_tolerance(k, b, trimmed.tolerance(), true, true)?;
+    }
+    Ok(())
 }
 
 /// Most times [`with_smooth_seams_joined`] sews one body again.
