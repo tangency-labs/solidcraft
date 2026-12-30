@@ -24,7 +24,7 @@ use solidcraft_kernel_solidcore::surfaces::{
     patch_edges_on_face, remove_faces, reverse_faces, revolve_sheet, revolve_sheet_legacy_sides, revolve_sheet_whole_curves, stitch,
     stitch_as_surface, stitch_at_requested_tolerance, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, sweep_sheet,
     sweep_sheet_point_path_whole_curves, sweep_sheet_point_path_with, sweep_sheet_points, sweep_sheet_points_with, sweep_sheet_whole_curves,
-    sweep_sheet_with, unstitch, unstitch_edges,
+    sweep_sheet_with, thicken_opposite_sides_with, unstitch, unstitch_edges,
 };
 
 use crate::{Body, Result};
