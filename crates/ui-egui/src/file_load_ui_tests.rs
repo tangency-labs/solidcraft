@@ -2031,6 +2031,25 @@ fn settle_waits_for_the_stand_up_estimate_after_the_bodies_are_meshed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A design 0.40.0 saved, with many areas picked by a number that may mean another one now: the status line
+/// names three of the steps and counts the rest, and Messages has one message with all of them.
+#[test]
+fn an_older_design_with_many_areas_to_check_says_so_once() {
+    use solidcraft_engine::doc::old_profile_places::PicksToCheck;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/equal-areas-0.40.0.sc");
+    let mut window = Win::new();
+    window.app.open_path_with(&path.to_string_lossy(), &serde_json::Map::new()).unwrap();
+    let messages: Vec<&str> = window.app.messages.iter().map(|m| m.text.as_str()).collect();
+    let all: Vec<_> = messages.iter().filter_map(|text| PicksToCheck::read(text)).collect();
+    let [all] = &all[..] else { panic!("{messages:?}") };
+    assert!(all.more == 0 && all.steps.len() > 50, "{all:?}");
+    let status = &window.app.status.as_ref().unwrap().0;
+    let named = format!("`{}` and {} more: check which areas", all.steps[..3].join("`, `"), all.steps.len() - 3);
+    assert!(status.contains(&named), "{status}");
+    assert!(!status.contains(&format!("`{}`", all.steps[3])), "{status}");
+}
+
 /// An OBJ file with a line that can't be read opens with a warning. The web's open
 /// (`open_path_with`, which reads the file before it returns) says it on the status line as the
 /// desktop's staged open does: before, only the desktop said it.

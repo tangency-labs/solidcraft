@@ -1319,6 +1319,21 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
             renumber(pick, now);
         }
     }
+    let runs = d
+        .features
+        .iter()
+        .filter(|f| picked.contains(&f.id))
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, crate::old_profile_places::unsure_runs(sketch, version))),
+            _ => None,
+        })
+        .collect();
+    let mut unsure = Vec::new();
+    for f in &mut d.features {
+        let id = f.id;
+        unsure.extend(crate::old_profile_places::unsure_picks(picks(&mut f.kind).into_iter().map(|(sketch, pick)| (id, sketch, &*pick)), &runs));
+    }
+    d.unsure_picks = unsure;
 }
 
 /// The change since which a two-sided extrude's caps are named by the end they close: see

@@ -261,6 +261,7 @@ pub use profiles::find_profiles_without_closing_lines;
 pub use profiles::profile_at_point;
 pub use profiles::profile_by_curves;
 pub use profiles::profile_numbers_up_to_0_61;
+pub use profiles::runs_of_one_size;
 pub use profiles::split_profile_by_curves;
 pub use profiles::text_counters;
 pub use profiles::without_text_counters;

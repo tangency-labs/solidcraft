@@ -10547,6 +10547,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
+        unsure_picks: _,
         joins_saved_as_one: _,
         weld_touches: _,
         copied_bodies: _,

@@ -802,6 +802,15 @@ impl LocaleNames for Locale {
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
+        if let Some(picks) = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(text) {
+            let named: Vec<String> = picks.steps.iter().map(|step| format!("`{}`", self.given_name(step))).collect();
+            let named = named.join(", ");
+            return match picks.more {
+                0 if picks.steps.len() == 1 => tr!(self, "diagnostic.check_picked_area", steps = &named),
+                0 => tr!(self, "diagnostic.check_picked_areas", steps = &named),
+                more => tr!(self, "diagnostic.check_picked_areas_more", steps = &named, count = &more.to_string()),
+            };
+        }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
             // Where the message describes what is gone, that is shown in place of the saved name.
             let described = solidcraft_engine::doc::reselect_lost(text)
@@ -1983,6 +1992,21 @@ mod tests {
                 let plain = tr!(locale, "diagnostic.reselect_reference", feature = "Sheet", reference = reference);
                 let translated = locale.diagnostic(&message);
                 assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_to_check_after_opening_an_old_design_keeps_its_name() {
+        install();
+        for (steps, more) in [(vec!["Lobe {2}"], 0), (vec!["Lobe {2}", "Lobe 3"], 0), (vec!["Lobe {2}", "Lobe 3", "Lobe 4"], 225)] {
+            let message = solidcraft_engine::doc::old_profile_places::PicksToCheck { steps: steps.clone(), more }.message();
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "de", "eu", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(&message);
+                assert_ne!(translated, message, "{language}");
+                assert!(steps.iter().all(|step| translated.contains(step)), "{language}: {translated}");
+                assert_eq!(translated.contains("225"), more > 0, "{language}: {translated}");
             }
         }
     }

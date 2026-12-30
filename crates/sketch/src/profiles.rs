@@ -2311,6 +2311,34 @@ pub fn find_profiles_without_closing_lines(sk: &Sketch) -> Vec<Profile> {
     search_without_closing_lines(sk, MAX_EDGES, true, true, shown_area).profiles
 }
 
+/// How far apart two areas may be that only rounding told apart when areas were summed about the origin:
+/// this share of the area, and [`FAR_ROUNDING`] of the square of its distance from there.
+const SAME_AREA: f64 = 1e-9;
+const FAR_ROUNDING: f64 = 1e-14;
+
+/// The runs of `profiles`, the list of [`find_profiles`] for `sk`, with the same first curve and the same
+/// area up to rounding: only within one can [`profile_numbers_up_to_0_61`] move a profile.
+pub fn runs_of_one_size(sk: &Sketch, profiles: &[Profile]) -> Vec<std::ops::Range<usize>> {
+    let first_curve = first_outer_curve(sk);
+    let rounding = |p: &Profile| {
+        let b = p.region.bounds();
+        let far = if b.is_empty() { 0.0 } else { b.min.x.abs().max(b.max.x.abs()).max(b.min.y.abs()).max(b.max.y.abs()) };
+        SAME_AREA * p.area.abs() + FAR_ROUNDING * far * far
+    };
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, pair) in profiles.windows(2).enumerate() {
+        let [p, q] = pair else { continue };
+        if first_curve(p) != first_curve(q) || (p.area - q.area).abs() > rounding(p).max(rounding(q)) {
+            continue;
+        }
+        match runs.last_mut().filter(|run| run.end == i + 1) {
+            Some(run) => run.end = i + 2,
+            None => runs.push(i..i + 2),
+        }
+    }
+    runs
+}
+
 /// For each number a profile had in the list up to 0.61, its number in the list of
 /// [`find_profiles`], for the numbers an older design saved. Profiles on the same first curve are
 /// listed largest first, and of equal ones, as a circle's halves on a line through its centre, only
@@ -4503,12 +4531,17 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>], listing: ListingArea) -> Vec<P
             }
         })
         .collect();
-    let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
-    let first_curve = |p: &Profile| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX);
+    let first_curve = first_outer_curve(sk);
     let mut keyed: Vec<((usize, f64), Profile)> = out.into_iter().map(|p| ((first_curve(&p), listing(&p)), p)).collect();
     keyed.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
     let out: Vec<Profile> = keyed.into_iter().map(|x| x.1).collect();
     out
+}
+
+/// The first of a profile's outer curves in sketch order, which its place goes by before its area.
+fn first_outer_curve(sk: &Sketch) -> impl Fn(&Profile) -> usize {
+    let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    move |p| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]

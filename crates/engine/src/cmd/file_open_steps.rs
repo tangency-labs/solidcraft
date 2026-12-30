@@ -255,6 +255,9 @@ impl OpenSteps {
         if compare.is_none() && !rebuild {
             self.linked.extend(super::super::open_saved_model::stored_sketches_differing(&opened));
         }
+        if !rebuild {
+            self.linked.extend(super::super::open_saved_model::picks_to_check(&opened, compare));
+        }
         let (reply, as_saved) = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
         if let Some(keep) = keep.filter(|_| as_saved) {
             keep.write(s);

@@ -3010,6 +3010,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if saved.is_none() && !rebuild {
         linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
     }
+    if !rebuild {
+        linked.extend(super::open_saved_model::picks_to_check(&opened, saved));
+    }
     let (mut reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
     if let Some(warning) = super::component_link::settle_old_links(s) {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {
@@ -4580,8 +4583,12 @@ impl Session {
         // With a model of the older build in the file, the caller compares the two
         // ([`Session::rebuilt_differently`]), but not one saved while its checks ran.
         let moved = super::open_saved_model::stored_sketches_differing(&opened);
-        if !moved.is_empty() && solidcraft_io::read_stale_model(bytes).is_none_or(|model| model.is_unchecked()) {
-            warnings.extend(moved);
+        if !moved.is_empty() || !opened.doc.unsure_picks.is_empty() {
+            let stale = solidcraft_io::read_stale_model(bytes);
+            warnings.extend(super::open_saved_model::picks_to_check(&opened, stale.as_ref()));
+            if stale.is_none_or(|model| model.is_unchecked()) {
+                warnings.extend(moved);
+            }
         }
         Ok((opened, warnings))
     }
