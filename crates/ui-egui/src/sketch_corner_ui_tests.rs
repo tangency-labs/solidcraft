@@ -1306,6 +1306,30 @@ fn two_tangent_circle_takes_its_default_or_a_typed_radius_and_moves_nothing() {
     }
 }
 
+/// #43711: in an inch design the Radius box of the 2-tangent circle makes the size its preview shows for
+/// a formula too: `5/4` is 1.25 in. The command reads it in millimetres, so the box sends the unit.
+#[test]
+fn two_tangent_circle_takes_a_fraction_typed_in_an_inch_design_in_inches() {
+    for text in ["1.25", "5/4"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-800,0],"p1":[-300,500]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.settle();
+        h.step(&json!({"start":"sketch.circle.two_tangent"})).unwrap();
+        h.step(&json!({"click":{"world":[-550,0,0]}})).unwrap();
+        h.step(&json!({"click":{"world":[-800,250,0]}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":text})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+        let radii: Vec<f64> = sk.curves.iter().filter_map(|c| if let CurveKind::Circle { r, .. } = c.kind { Some(r) } else { None }).collect();
+        assert!(radii.len() == 1 && (radii[0] - 31.75).abs() < 1e-6, "{text}: {radii:?}, {:?}", h.app.status);
+    }
+}
+
 /// #3099: the centre circle tool, its centre snapped to a line's midpoint and its second click
 /// to the line's end, keeps the circle through that end: nothing is left free.
 #[test]
