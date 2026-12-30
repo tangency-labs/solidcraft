@@ -485,6 +485,12 @@ fn remap_plane(
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => {
             remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?
         }
+        PlaneRef::Attached { base, attachment } => {
+            remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
+            for point in attachment.refs_mut() {
+                remap_geo(point, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
             remap_geo(point, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
@@ -572,6 +578,13 @@ fn check_plane_copied(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTree
         PlaneRef::Face { anchor: Some(anchor), .. } if !bodies.contains_key(&anchor.target.body) => Err(outside_copy()),
         PlaneRef::Face { anchor: None, name: Some(name), .. } => check_name_copied(name, ids, bodies),
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => check_plane_copied(base, ids, bodies, depth + 1),
+        PlaneRef::Attached { base, attachment } => {
+            check_plane_copied(base, ids, bodies, depth + 1)?;
+            for point in attachment.refs() {
+                check_geo_copied(point, ids, bodies, depth + 1)?;
+            }
+            Ok(())
+        }
         PlaneRef::ThroughPoint { base, point } => {
             check_plane_copied(base, ids, bodies, depth + 1)?;
             check_geo_copied(point, ids, bodies, depth + 1)
@@ -745,8 +758,9 @@ impl crate::AxisRef {
 
     /// A fixed X, Y or Z axis, or a stated line, carried by `moved` and then seen from the frame
     /// `into` leads to. A fixed axis becomes the line it lands on, or stays the fixed axis when it
-    /// is only slid along. `None` for any other axis: it is found again on what it lies on.
-    fn carried(&self, moved: &crate::Mat, into: &crate::Mat) -> Option<Self> {
+    /// is only slid along and `slides`. `None` for any other axis: it is found again on what it
+    /// lies on.
+    fn carried(&self, moved: &crate::Mat, into: &crate::Mat, slides: bool) -> Option<Self> {
         if matches!(self, Self::World { .. } | Self::Line { .. }) && crate::is_identity(moved) {
             return Some(self.clone());
         }
@@ -760,7 +774,7 @@ impl crate::AxisRef {
                     _ => return None,
                 };
                 let turned = crate::apply_vector(moved, dir);
-                if turned == dir && beside == [0.0; 2] {
+                if slides && turned == dir && beside == [0.0; 2] {
                     return Some(self.clone());
                 }
                 Some(Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) })
@@ -1211,18 +1225,57 @@ impl crate::Feature {
 }
 
 impl crate::FeatureKind {
-    /// The axis a revolve or coil turns its profile about.
+    /// The axis a revolve or coil turns its profile about, and a Form Revolve that follows its
+    /// profile.
     pub fn turning_axis(&self) -> Option<&crate::AxisRef> {
         match self {
             Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            Self::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path)?.axis(),
+            _ => None,
+        }
+    }
+
+    /// The axis of a revolve or coil, to change: also of a Form Revolve that no longer follows its
+    /// profile.
+    pub(crate) fn turning_axis_mut(&mut self) -> Option<&mut crate::AxisRef> {
+        match self {
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            Self::Form { definition, .. } => definition.pipe.as_mut()?.axis_mut(),
             _ => None,
         }
     }
 
     /// Give a revolve or coil another axis to turn about. Any other feature has none.
     pub fn set_turning_axis(&mut self, new: crate::AxisRef) {
-        if let Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } = self {
+        if let Some(axis) = self.turning_axis_mut() {
             *axis = new;
+        }
+    }
+
+    /// The axis and settings of a Form Revolve.
+    pub fn form_revolve(&self) -> Option<&crate::forms::Revolve> {
+        let Self::Form { definition, .. } = self else { return None };
+        let crate::forms::Generator::Revolve(revolve) = definition.pipe.as_deref()?.generator.as_ref()? else { return None };
+        Some(revolve)
+    }
+
+    /// [`Self::form_revolve`], to change.
+    pub fn form_revolve_mut(&mut self) -> Option<&mut crate::forms::Revolve> {
+        let Self::Form { definition, .. } = self else { return None };
+        let crate::forms::Generator::Revolve(revolve) = definition.pipe.as_deref_mut()?.generator.as_mut()? else { return None };
+        Some(revolve)
+    }
+
+    /// The sketch a revolve or coil turns. `None` for a coil without one, and for a Form Revolve
+    /// of the edges of a body.
+    pub fn turned_sketch(&self) -> Option<crate::SketchId> {
+        match self {
+            Self::Revolve { sketch, .. } | Self::SurfaceRevolve { sketch, .. } | Self::Coil { sketch: Some(sketch), .. } => Some(*sketch),
+            Self::Form { definition, .. } => match definition.pipe.as_deref()?.source {
+                crate::forms::PipeSource::Sketch { sketch, .. } => Some(sketch),
+                crate::forms::PipeSource::Edges { .. } => None,
+            },
+            _ => None,
         }
     }
 
@@ -1232,12 +1285,13 @@ impl crate::FeatureKind {
     /// an axis that follows what it lies on.
     pub fn axis_with_profile(&self, motion: &crate::Mat, from: &crate::Mat, to: &crate::Mat) -> Option<crate::AxisRef> {
         let axis = self.turning_axis()?;
-        if let (Self::Coil { .. }, crate::AxisRef::World { .. }) = (self, axis) {
-            // A coil's fixed axis is the design's, not its component's.
+        if let (Self::Coil { sketch, .. }, crate::AxisRef::World { .. }) = (self, axis) {
+            // A coil's fixed axis is the design's, not its component's. It is all that places a coil
+            // without a sketch, along itself too.
             let world = crate::mat_mul(to, &crate::mat_mul(motion, &crate::mat_inverse(from)?));
-            return axis.carried(&world, &crate::mat_inverse(to)?);
+            return axis.carried(&world, &crate::mat_inverse(to)?, sketch.is_some());
         }
-        axis.carried(motion, &crate::IDENTITY)
+        axis.carried(motion, &crate::IDENTITY, true)
     }
 
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
@@ -1372,6 +1426,12 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
         PlaneRef::Perpendicular { plane, line } => {
             checked_geo(plane, depth + 1)?;
             checked_geo(line, depth + 1)?;
+        }
+        PlaneRef::Attached { base, attachment } => {
+            checked_plane(base, depth + 1)?;
+            for point in attachment.refs() {
+                checked_geo(point, depth + 1)?;
+            }
         }
         PlaneRef::ThroughPoint { base, point } => {
             checked_plane(base, depth + 1)?;

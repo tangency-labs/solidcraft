@@ -46,6 +46,7 @@ mod profiles3d;
 #[cfg(feature = "solver-profiling")]
 pub mod profiling;
 mod quantities;
+mod region_offset;
 mod rounds;
 mod shape;
 mod solver;
@@ -270,6 +271,9 @@ pub use profiles::{drawn_sketch, enclosed_gaps, every_enclosed_gap};
 pub use profiles::{merge_regions, with_slivers_between, without_slivers_beside};
 pub use profiles3d::Profile3D;
 pub use profiles3d::find_planar_3d_profiles;
+pub use region_offset::OffsetRegions;
+pub use region_offset::moves_profile;
+pub use region_offset::offset_regions;
 pub use rounds::TightRound;
 pub use shape::LineInference;
 pub use shape::LineInferenceKind;

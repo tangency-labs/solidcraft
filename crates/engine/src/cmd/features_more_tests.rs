@@ -4073,6 +4073,95 @@ fn emboss_with_no_face_raises_a_profile_on_a_flat_top_with_rounded_edges() {
 }
 
 #[test]
+fn emboss_with_no_face_carries_a_profile_off_a_flat_top_round_the_side_beside_it() {
+    // #21420: a D-shaped part, its flat top running smoothly into a half round of radius 10 at
+    // x = 20. A 15 x 8 mm profile on the top, its last 5 mm past x = 20, was raised as a flat block
+    // of 120 mm³ hanging past the curve.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "center": [0, 0, 10], "body_name": "D"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [20, -10, 10], "axis": "Y", "operation": "join", "targets": ["D"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Label"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -4], "p1": [25, 4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 1}));
+    // 10 x 8 x 1 on the top, and 5 x 8 round the side: 40 * (11^2 - 10^2) / (2 * 10).
+    let added = volume(&mut s) - before;
+    assert!((added - 122.0).abs() < 1e-6, "{added}");
+    assert!(s.model.state().body("D").unwrap().body.validity().is_empty());
+    // Where the block's end stood off the curve there is nothing now.
+    assert!(!in_body(&s, "D", [24.9, 0.0, 20.9]));
+
+    // Sunk, the same profile is still cut straight down from the top: 10 x 8 x 1, and past x = 20
+    // what lies between z = 19 and the round, sqrt(100 - u^2) - 9 high at u from the seam, until
+    // the round drops under z = 19 at u = sqrt(19).
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 1, "mode": "deboss"}));
+    let end = 19f64.sqrt();
+    let under = 0.5 * (end * 9.0 + 100.0 * (end / 10.0).det_asin()) - 9.0 * end;
+    let sunk = before - volume(&mut s);
+    assert!((sunk - 8.0 * (10.0 + under)).abs() < 1e-6, "{sunk}");
+
+    // Where no single round can take the profile it is raised flat, as before, and the warning says
+    // that part of it stands off. Round at both ends, and the profile past both: 36 x 4 x 1.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 12, "center": [0, 0, 6], "body_name": "b"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, -15, 0], "operation": "join", "targets": ["b"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, 15, 0], "operation": "join", "targets": ["b"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [10, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-18, 4], "p1": [18, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Side", "depth": 1}));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("stands off `b`")), "{reply}");
+    assert!((volume(&mut s) - before - 144.0).abs() < 1e-6);
+}
+
+#[test]
+fn emboss_with_no_face_raises_what_no_round_can_take_flat_and_says_so() {
+    // #21420: a profile that runs off a flat face over a round that cannot take it keeps the flat pad.
+    let top = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let raise = |s: &mut Session, pad: &str, z: f64, p0: [f64; 2], p1: [f64; 2]| {
+        run(s, "sketch.create", json!({"plane": top(z), "name": pad}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(s, "sketch.finish", json!({}));
+        let before = volume(s);
+        let reply = run(s, "solid.emboss", json!({"sketch": pad, "depth": 1}));
+        let added = volume(s) - before;
+        run(s, "edit.undo", json!({}));
+        (added, reply["warning"].as_str().unwrap_or_default().to_string())
+    };
+    // The whole top of a plate, its top edges rounded at 2 mm: two of them, or all four, which meet
+    // at the corners. The pad is the plate's full size, 60 x 40.
+    let ends = [[30, 0, 10], [-30, 0, 10]];
+    let all = [[30, 0, 10], [-30, 0, 10], [0, 20, 10], [0, -20, 10]];
+    for edges in [&ends[..], &all[..]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 2}));
+        let (added, warning) = raise(&mut s, "Whole", 10.0, [-30.0, -20.0], [30.0, 20.0]);
+        assert!((added - 2400.0).abs() < 1e-6, "{} edges: {added}", edges.len());
+        assert!(warning.contains("stands off `Plate`"), "{} edges: {warning}", edges.len());
+        // On the flat top alone nothing stands off, and nothing is said.
+        let (added, warning) = raise(&mut s, "Inside", 10.0, [-20.0, -10.0], [20.0, 10.0]);
+        assert!((added - 800.0).abs() < 1e-6 && warning.is_empty(), "{} edges: {added}, {warning}", edges.len());
+    }
+    // A quarter round of radius 2 that ends in a sharp edge, 3.14 mm round. A label 4 mm past the
+    // flat face would run past that edge: 14 x 8 x 1 flat. One 3 mm past it goes round:
+    // 10 x 8 on the top and 24 * (3^2 - 2^2) / (2 * 2) on the round.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 2, "center": [0, 0, 1], "body_name": "D"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 20, "base": [20, -10, 0], "axis": "Y", "operation": "join", "targets": ["D"]}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "center": [0, 0, -5], "operation": "cut", "targets": ["D"]}));
+    let (added, warning) = raise(&mut s, "Past", 2.0, [10.0, -4.0], [24.0, 4.0]);
+    assert!((added - 112.0).abs() < 1e-6, "{added}");
+    assert!(warning.contains("stands off `D`"), "{warning}");
+    let (added, warning) = raise(&mut s, "Round", 2.0, [10.0, -4.0], [23.0, 4.0]);
+    assert!((added - 110.0).abs() < 1e-6 && warning.is_empty(), "{added}, {warning}");
+}
+
+#[test]
 fn emboss_with_no_face_raises_a_profile_on_a_pocket_floor_with_rounded_inside_corners() {
     // #21195: the same refusal on a pocket's floor, whose edges are rounded on the inside: those
     // rounds are cylinders touching the floor's plane from above. The profile lies on the floor.
@@ -8931,6 +9020,203 @@ fn placements_moved_alone_refuse_carry() {
     let error = s.execute("solid.move", &json!({"bodies": [a, b], "translate": [10, 0, 0], "carry": ["Pole"]})).unwrap_err();
     assert!(error.to_string().contains("`carry` needs a body to move"), "{error}");
     assert_eq!(s.doc.to_json(), document);
+}
+
+/// `id` with `p` is refused for listing `body` twice, and the design and its undo steps stay.
+fn refused_for_listing_twice(s: &mut Session, id: &str, p: Value, body: &str) {
+    let (before, undo) = (s.doc.to_json(), s.undo.len());
+    let e = match s.execute(id, &p) {
+        Ok(r) => panic!("{id} {p} was taken: {r}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains(&format!("body `{body}` was listed more than once")), "{id} {p}: {e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "{id} {p}");
+}
+
+/// #41338: Move and Scale acted on a body once for each time it was listed: a 20 mm cube scaled by
+/// 2 held 512,000 mm³ instead of 64,000, one moved by 100 went 200, and a copy was made twice in
+/// the same place.
+#[test]
+fn move_and_scale_refuse_a_body_listed_twice() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new", "body_name": "Post"}));
+    for (id, p) in [
+        ("solid.scale", json!({"bodies": ["Cube", "Cube"], "factor": 2})),
+        ("solid.scale", json!({"bodies": ["Cube", "Post", "Cube"], "factor": 2})),
+        ("solid.move", json!({"bodies": ["Cube", "Cube"], "translate": [0, 100, 0]})),
+        ("solid.move", json!({"bodies": ["Post", "Cube", "Cube"], "axis": [0, 0, 1], "angle": 90})),
+        ("solid.move", json!({"bodies": ["Cube", "Cube"], "translate": [0, 100, 0], "copy": true})),
+    ] {
+        refused_for_listing_twice(&mut s, id, p, "Cube");
+    }
+    run(&mut s, "solid.scale", json!({"bodies": ["Cube", "Post"], "factor": 2}));
+    assert!((body_volume(&s, "Cube") - 64_000.0).abs() < 1e-6 && (body_volume(&s, "Post") - 1_000.0).abs() < 1e-6);
+    run(&mut s, "solid.move", json!({"bodies": ["Cube", "Post"], "translate": [0, 100, 0]}));
+    let cube = placed_bounds(&s, "Cube");
+    assert!(about(cube.min.y, 100.0) && about(cube.max.y, 140.0), "{cube:?}");
+}
+
+/// The same for an edit that sets the list, by `timeline.edit` and by Edit Feature.
+#[test]
+fn an_edit_that_lists_a_body_twice_is_refused() {
+    let sheet = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 100], "p1": [10, 110]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "Outline", "body_name": "Cube"}));
+    };
+    for (id, p) in [
+        ("solid.move", json!({"bodies": ["Cube"], "translate": [0, 100, 0]})),
+        ("solid.move", json!({"bodies": ["Cube"], "translate": [0, 100, 0], "copy": true})),
+        ("solid.scale", json!({"bodies": ["Cube"], "factor": 2})),
+        ("solid.align", json!({"bodies": ["Cube"], "from": [0, 0, 0], "to": [0, 0, 30]})),
+        ("solid.pattern.rectangular", json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40})),
+        ("solid.mirror", json!({"bodies": ["Cube"], "plane": "YZ"})),
+        ("surface.thicken", json!({"bodies": ["Cube"], "thickness": 2})),
+    ] {
+        let mut s = Session::default();
+        if id == "surface.thicken" {
+            sheet(&mut s);
+        } else {
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [10, 0, 0], "body_name": "Cube"}));
+        }
+        let feature = run(&mut s, id, p.clone())["feature"].clone();
+        refused_for_listing_twice(&mut s, "timeline.edit", json!({"feature": feature, "set": {"bodies": ["Cube", "Cube"]}}), "Cube");
+        // Its list given as it is, with nothing twice in it, is still taken.
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"bodies": ["Cube"]}}));
+        if matches!(id, "solid.move" | "solid.scale") {
+            let mut twice = p;
+            twice["bodies"] = json!(["Cube", "Cube"]);
+            refused_for_listing_twice(&mut s, "timeline.redefine", json!({"feature": feature, "command": id, "params": twice}), "Cube");
+        }
+    }
+}
+
+/// A part placed twice is one body with two names, and picking both is not listing it twice: a
+/// move takes each placement along, a copy copies each, and Scale scales the shared body once.
+#[test]
+fn a_body_picked_at_two_placements_is_not_listed_twice() {
+    let mut s = Session::default();
+    let (a, b) = twice_placed_blade(&mut s);
+    let (a0, b0) = (placed_bounds(&s, &a), placed_bounds(&s, &b));
+    run(&mut s, "solid.move", json!({"bodies": [a.clone(), b.clone()], "translate": [240, -100, 0]}));
+    assert!(shifted(a0, placed_bounds(&s, &a), [240.0, -100.0, 0.0]) && shifted(b0, placed_bounds(&s, &b), [240.0, -100.0, 0.0]));
+    run(&mut s, "edit.undo", json!({}));
+
+    // 20 × 8 × 30 is 4,800 mm³: by 2 it is 38,400, and by 2 for each placement it was 307,200.
+    run(&mut s, "solid.scale", json!({"bodies": [a.clone(), b.clone()], "factor": 2, "origin": [0, 0, 0]}));
+    assert!((body_volume(&s, "Blade") - 38_400.0).abs() < 1e-6, "{}", body_volume(&s, "Blade"));
+    let scaled = placed_bounds(&s, &a);
+    assert!(about(scaled.max.x, 40.0) && about(scaled.max.y, 16.0) && about(scaled.max.z, 60.0), "{scaled:?}");
+    run(&mut s, "edit.undo", json!({}));
+    // One placement's name, given without a list.
+    run(&mut s, "solid.scale", json!({"bodies": b.clone(), "factor": 2, "origin": [0, 0, 0]}));
+    assert!((body_volume(&s, "Blade") - 38_400.0).abs() < 1e-6, "{}", body_volume(&s, "Blade"));
+    run(&mut s, "edit.undo", json!({}));
+
+    let made = run(&mut s, "solid.move", json!({"bodies": [a.clone(), b.clone()], "translate": [0, 300, 0], "copy": true}));
+    assert_eq!(made["created_bodies"].as_array().map(Vec::len), Some(2), "{made}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // One of the two names given again is.
+    for (id, p) in [
+        ("solid.move", json!({"translate": [240, -100, 0]})),
+        ("solid.move", json!({"translate": [0, 300, 0], "copy": true})),
+        ("solid.scale", json!({"factor": 2})),
+    ] {
+        let mut p = p;
+        p["bodies"] = json!([a.clone(), b.clone(), b.clone()]);
+        let before = s.doc.to_json();
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains("was listed more than once"), "{id} {p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{id} {p}");
+    }
+}
+
+/// Two placements turned alike are copied by one Move, which holds the body's name twice, also when
+/// they stand in one place, where nothing but their names tells them apart. The Move can be edited:
+/// another value, or the list sent back as picked or as saved. A placement picked twice is refused.
+#[test]
+fn a_move_that_copies_two_placements_of_one_body_can_be_edited() {
+    for apart in [100, 0] {
+        let mut s = Session::default();
+        let made = run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": made["occurrence"], "translate": [apart, 0, 0]}));
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        for picked in &names {
+            let p = json!({"bodies": [names[0].clone(), names[1].clone(), picked.clone()], "translate": [0, 50, 0], "copy": true});
+            refused_for_listing_twice(&mut s, "solid.move", p, picked);
+        }
+        let copied = run(&mut s, "solid.move", json!({"bodies": names.clone(), "translate": [0, 50, 0], "copy": true}));
+        assert_eq!(copied["created_bodies"].as_array().map(Vec::len), Some(2), "{apart}: {copied}");
+        let kind = &s.doc.feature(copied["feature"].as_u64().unwrap()).unwrap().kind;
+        let solidcraft_doc::FeatureKind::Move { bodies, .. } = kind else { panic!("{kind:?}") };
+        assert_eq!(solidcraft_doc::plain::<String, _>(bodies), ["Cube", "Cube"]);
+
+        let copies_at = |s: &Session, y: f64| {
+            let all = s.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds()).filter(|b| about(b.min.y, y)).count();
+            assert_eq!(all, 2, "{apart}: both copies at y {y}, and nothing else");
+        };
+        copies_at(&s, 50.0);
+        run(&mut s, "timeline.edit", json!({"feature": copied["feature"], "set": {"translate": ["0 mm", "70 mm", "0 mm"]}}));
+        copies_at(&s, 70.0);
+        for (list, y) in [(json!(names.clone()), 90.0), (json!(["Cube", "Cube"]), 60.0)] {
+            let params = json!({"bodies": list, "translate": [0, y, 0], "copy": true});
+            run(&mut s, "timeline.redefine", json!({"feature": copied["feature"], "command": "solid.move", "params": params}));
+            copies_at(&s, y);
+        }
+    }
+}
+
+/// A copy of a part with loose bodies beside it checks those bodies too.
+#[test]
+fn a_part_copied_with_a_body_listed_twice_is_refused() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new", "body_name": "Post"}));
+    let copy = |bodies: Value| json!({"occurrences": [[made["occurrence"].clone()]], "bodies": bodies, "translate": [0, 50, 0], "copy": true});
+    refused_for_listing_twice(&mut s, "solid.move", copy(json!(["Post", "Post"])), "Post");
+    let moved = run(&mut s, "solid.move", copy(json!(["Post"])));
+    assert_eq!(moved["created_bodies"].as_array().map(Vec::len), Some(1), "{moved}");
+}
+
+/// `body-listed-twice-0.72.1.sc`, saved by 0.72.1: a 20 mm cube `Body1` with
+/// `solid.scale {"bodies": ["Body1", "Body1"], "factor": 2}` and a 10 mm cube `Body2` at y 100
+/// with `solid.move {"bodies": ["Body2", "Body2"], "translate": [0, 30, 0]}`. It keeps its shape,
+/// rebuilt too, and its features can still be edited; only a list newly given is checked.
+#[test]
+fn a_design_saved_with_a_body_listed_twice_keeps_its_shape() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/body-listed-twice-0.72.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let side = |s: &Session| body_volume(s, "Body1").det_cbrt();
+    let y = |s: &Session| placed_bounds(s, "Body2").min.y;
+    let as_saved = |s: &Session, what: &str| {
+        assert!((side(s) - 80.0).abs() < 1e-6 && about(y(s), 160.0), "{what}: {} mm, y {}", side(s), y(s));
+    };
+    as_saved(&s, "opened");
+    s.settle_recheck(true);
+    run(&mut s, "timeline.compute_all", json!({}));
+    as_saved(&s, "rebuilt");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Scale1", "set": {"factor": "3"}}));
+    assert!((side(&s) - 180.0).abs() < 1e-6, "{}", side(&s));
+    run(&mut s, "timeline.edit", json!({"feature": "Move1", "set": {"translate": ["0 mm", "10 mm", "0 mm"]}}));
+    assert!(about(y(&s), 120.0), "{}", y(&s));
+    // Edit Feature sends every value back, the list too.
+    let params = json!({"bodies": ["Body2", "Body2"], "translate": ["0 mm", "20 mm", "0 mm"]});
+    run(&mut s, "timeline.redefine", json!({"feature": "Move1", "command": "solid.move", "params": params}));
+    assert!(about(y(&s), 140.0), "{}", y(&s));
+
+    run(&mut s, "timeline.edit", json!({"feature": "Move1", "set": {"bodies": ["Body2"]}}));
+    assert!(about(y(&s), 120.0), "{}", y(&s));
+    refused_for_listing_twice(&mut s, "timeline.edit", json!({"feature": "Move1", "set": {"bodies": ["Body2", "Body2"]}}), "Body2");
 }
 
 /// The same part inserted from a STEP assembly, where a rigid group holds the placements in the

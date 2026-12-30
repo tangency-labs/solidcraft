@@ -1152,8 +1152,6 @@
     "ui.weld.notice.stops_at_gap": "Ścieg kończy się na przerwie w złączu (otwór, podcięcie lub wycięcie): zbudowano odcinki: {stretches}, łącznie {length} mm.",
     "ui.weld.notice.stops_past_fillet_angle": "Ścieg kończy się tam, gdzie ściany rur rozchylają się powyżej {degrees}°: dalej potrzebna jest spoina czołowa ({source}).",
     "ui.weld.notice.stops_where_leg_leaves_face": "Ścieg kończy się tam, gdzie bok wychodzi poza swoją ścianę, przy ścianach spotykających się pod kątem {degrees}°.",
-    "ui.weld.passes_layout": "Ściegi na warstwę",
-    "ui.weld.passes_layout.hint": "Najpierw grań, np. 1, 2, 3",
     "ui.weld.passes_layout.invalid": "Ściegi na warstwę: liczby całkowite większe od zera, np. 1, 2, 3",
     "ui.weld.path.one_sketch": "Spoina swobodna biegnie wzdłuż krzywych jednego szkicu: wybierz je wszystkie w jednym szkicu.",
     "ui.weld.pick.edge": "{body} · krawędź {index}",

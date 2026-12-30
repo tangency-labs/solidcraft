@@ -424,12 +424,14 @@ struct BodyKey {
     sheet: bool,
     sketch_frames: usize,
     frame_member_line: Option<Arc<str>>,
+    rim_anchor: Option<Arc<crate::naming::RimAnchor>>,
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
     split_from: Option<String>,
     separated_from: Option<(String, u64)>,
+    copied_from: Option<(String, u64)>,
 }
 
 impl BodyKey {
@@ -453,12 +455,14 @@ impl BodyKey {
             sheet: b.sheet,
             sketch_frames: b.sketch_frames.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
             frame_member_line: b.frame_member_line.clone(),
+            rim_anchor: b.rim_anchor.clone(),
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
             split_from: b.split_from.clone(),
             separated_from: b.separated_from.clone(),
+            copied_from: b.copied_from.clone(),
         }
     }
 }
@@ -681,6 +685,9 @@ impl Writer {
         if let Some(m) = b.support_frame.as_deref() {
             r["support_frame"] = json!(m);
         }
+        if let Some(anchor) = &b.rim_anchor {
+            r["rim_anchor"] = json!(anchor.as_ref());
+        }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
         }
@@ -697,6 +704,9 @@ impl Writer {
         }
         if let Some(from) = &b.split_from {
             r["split_from"] = json!(from);
+        }
+        if let Some(from) = &b.copied_from {
+            r["copied_from"] = json!(from);
         }
         if let Ok(data) = b.round_member() {
             r["round_member"] = serde_json::to_value(data).ok()?;
@@ -1204,6 +1214,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            if has_rim_source(doc) && !self.rim_anchors_missing {
+                records["rim_anchor_records"] = json!(1);
+            }
             let own_distances = crate::pick_distances::kinds(&doc.features);
             if !own_distances.is_empty() {
                 records["own_distances"] = json!(own_distances);
@@ -1323,6 +1336,8 @@ impl SavedModel {
             return None;
         }
         let mut kept = SavedModel { records: self.records.clone(), bodies: self.bodies.clone() };
+        // (its weld beads are that build's: this one builds its own, W206)
+        kept.records.as_object_mut()?.remove(crate::weld_beads::RECORDS);
         for r in kept.records.get_mut("features")?.as_array_mut()?.iter_mut().skip(first).filter_map(Json::as_object_mut) {
             r.remove("state");
         }
@@ -1427,12 +1442,22 @@ impl SavedModel {
                 }
                 b.support_frame = Some(std::sync::Arc::new(m));
             }
+            if let Some(value) = r.get("rim_anchor") {
+                let anchor: crate::naming::RimAnchor = decode(value).map_err(|_| bad("saved model: rim anchor"))?;
+                if anchor.edge >= b.body.edge_count() || !crate::persistent_name::text_fits_name(&anchor.source) {
+                    return Err(bad("saved model: rim anchor"));
+                }
+                b.rim_anchor = Some(Arc::new(anchor));
+            }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
             b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
             // Older saved models keep none: their pieces read as bodies of their own until the
             // design is evaluated again.
             b.split_from = r.get("split_from").map(|v| text(Some(v))).transpose()?;
+            // Nor what a pattern or mirror of features copied: its copies then have a material only
+            // where the timeline tells it (`Document::copied_bodies`).
+            b.copied_from = r.get("copied_from").map(decode).transpose().map_err(|_| bad("saved model: copied body"))?;
             b.separated_from = r.get("separated_from").map(decode).transpose().map_err(|_| bad("saved model: separated parent"))?;
             if let Some(record) = r.get("round_member") {
                 let data: crate::frame_cope::RoundMember = decode(record).map_err(|_| bad("saved model: round member"))?;
@@ -1591,6 +1616,7 @@ impl SavedModel {
                 b.source_name.as_ref().map(|s| s.len()),
                 b.split_from.as_ref().map(|s| s.len()),
                 b.separated_from.as_ref().map(|(s, _)| s.len()),
+                b.copied_from.as_ref().map(|(s, _)| s.len()),
             ];
             let w = text.into_iter().flatten().fold(0usize, usize::saturating_add) / 64;
             body_weight.push(body_weight.last().copied().unwrap_or(0).saturating_add(w));
@@ -2325,6 +2351,9 @@ impl SavedModel {
         if let (Some(heals), Some(out)) = (self.records.get("import_heals"), records.as_object_mut()) {
             out.insert("import_heals".into(), heals.clone());
         }
+        if let Some(version) = self.records.get("rim_anchor_records") {
+            records["rim_anchor_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
@@ -2410,6 +2439,13 @@ impl Model {
         Self::adopt_inner(doc, saved, true, false)
     }
 
+    /// Whether the sheets of this model may have no place around the rim to name their edges by,
+    /// as those another build kept without one ([`Model::adopt_from_another_build`]). A pick of
+    /// their edges has a number until the design is evaluated from nothing or opened again.
+    pub fn lacks_rim_anchors(&self) -> bool {
+        self.rim_anchors_missing
+    }
+
     /// [`Model::adopt`] of the model another build computed for exactly this document (the
     /// cache's own key holds the document's bytes): its fingerprints are that build's way of
     /// writing the same features (a field added since, a hash worked out otherwise), so they are
@@ -2436,7 +2472,7 @@ impl Model {
     ///
     /// When `saved` is a thinned model cache whose final active state is kept and every
     /// soundness precondition holds (no errored or posed features, no active rollback, no
-    /// capture-position timeline, no driven parameters, no unsettled legacy folds, every
+    /// capture-position timeline, no driven parameters, no unsettled sheet picks, every
     /// feature's `skipped` flag matches `doc`, and `doc_fingerprint` proves no feature,
     /// parameter, placement, import or saved feature fingerprint changed), the final state is
     /// adopted directly without calling [`Model::evaluate`] to reconstruct omitted intermediate
@@ -2464,6 +2500,12 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // Another build's model is still shown as saved while it rebuilds. An extension held by an
+        // edge's number stays so meanwhile ([`Document::with_settled_sheet_picks`]).
+        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(1);
+        if rim_anchors_missing && fingerprints_match {
+            return Err(bad("saved model: sheet rim anchors need reevaluation"));
         }
         if !saved.supports_wall_directions(doc) {
             return Err(bad("saved model: inclined walls need reevaluation"));
@@ -2808,6 +2850,7 @@ impl Model {
             resolved_occurrences,
             resolved_joints,
             poses,
+            rim_anchors_missing,
             ..Model::default()
         };
         if !evaluate_missing && !skip_unkept_eval && (unkept > 0 || posed) {
@@ -3007,12 +3050,16 @@ fn final_state_kept(results: &[FeatureResult]) -> bool {
     results.get(last_active..).is_some_and(|tail| tail.iter().all(|r| !r.unkept))
 }
 
+fn has_rim_source(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Patch { sketch: Some(_), .. } | FeatureKind::SurfaceExtrude { .. }))
+}
+
 /// Whether `doc` holds any legacy sheet feature to settle from `model.state_before(f.id)` on open:
-/// a fold's or a jog's staying side ([`Document::with_fold_sides`]), or the sheet a feature that
-/// names no body took ([`Document::with_sheet_bodies`]).
+/// a fold's or a jog's staying side or a numbered pick of an extension
+/// ([`Document::with_settled_sheet_picks`]), or the sheet a feature that names no body took
+/// ([`Document::with_sheet_bodies`]).
 fn has_unsettled_sheet_feature(doc: &Document) -> bool {
-    let no_side = |k: &FeatureKind| matches!(k, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. });
-    doc.features.iter().any(|f| f.sheet_by_order || no_side(&f.kind))
+    doc.has_unsettled_sheet_picks() || doc.features.iter().any(|f| f.sheet_by_order)
 }
 
 /// A failing sketch's lost projections as its record keeps them.
