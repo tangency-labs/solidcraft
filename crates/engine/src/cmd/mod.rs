@@ -202,6 +202,7 @@ pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub use drawing_dimension::traced_edge as drawing_traced_edge;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
+pub use drawing_table::new_size as drawing_table_new_size;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
 pub(crate) use edit::{built_to, pick_mode};
 pub(crate) use face::FaceRefForm;
