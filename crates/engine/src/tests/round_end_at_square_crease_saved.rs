@@ -24,9 +24,9 @@ fn a_round_ending_at_a_square_crease_that_0_69_0_refused_when_turned_opens_as_sa
     run(&mut s, "doc.open", json!({"path": path}));
     holds(&mut s, "shown as saved", 8465.0, 10);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    holds(&mut s, "kept as saved", 8465.0, 10);
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "B");
+    holds(&mut s, "Undo: as saved", 8465.0, 10);
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", 8448.151420871367, 11);
 }

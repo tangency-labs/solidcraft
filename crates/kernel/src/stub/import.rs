@@ -425,6 +425,11 @@ pub fn wait_for_kept_imports() {}
 /// [`wait_for_kept_imports`] for a program about to end: nothing to wait for in the stub build.
 pub fn finish_kept_imports() {}
 
+/// Text of drawn annotations. The stub build reads no STEP.
+pub fn step_read_callout_text(text: &str) -> Result<Vec<solidcraft_kernel_api::step_export::CalloutEvidence>> {
+    Err(KernelError::Failed(format!("STEP PMI: {NO_KERNEL}")))
+}
+
 /// The semantic PMI of `text`, the STEP file `bodies` were imported from.
 ///
 /// # Errors
