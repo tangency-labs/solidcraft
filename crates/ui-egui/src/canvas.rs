@@ -2530,7 +2530,7 @@ pub(crate) fn value_box_in(
 
 /// [`value_box_in`] with a short dimmed note after the field (a pull's step size) and a hint
 /// shown in the field while it is empty. Tab stays with the box: the Move box steps through its
-/// values with it, and from every other box the command window takes it ([`crate::dialogs`]).
+/// values with it, and from every other box the command window takes it unless it is folded ([`crate::dialogs`]).
 fn value_box_full(
     ui: &mut egui::Ui,
     (area, id): (egui::Id, egui::Id),
@@ -2600,7 +2600,7 @@ fn value_box_full(
                 } else {
                     ui.label(caption);
                 }
-                let r = crate::ui_kit::canvas_value_field(ui, id, value, true, hint);
+                let r = crate::ui_kit::canvas_value_field(ui, id, value, crate::dialogs::form_keys::takes_tab(ui.ctx()), hint);
                 crate::ui_kit::name_value_field(ui.ctx(), id, solidcraft_ui_text::tr_label(label));
                 crate::params_dialog::complete(ui, &r, value);
                 if select_all {

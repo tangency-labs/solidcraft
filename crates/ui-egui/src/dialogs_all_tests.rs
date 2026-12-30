@@ -6595,6 +6595,18 @@ fn tab_from_the_box_in_the_view_goes_on_in_the_extrude_dialog() {
     h.frames(1);
     h.step(&json!({"key": "Tab"})).unwrap();
     assert!(extrude_control_focused(&h, "dialog:Operation"), "Tab: {:?}", h.ctx.memory(|m| m.focused()));
+
+    // Folded to its header the dialog has nothing to go on to, and Tab still leaves the box.
+    for shift in [false, true] {
+        let mut h = open();
+        h.app.dialog.as_mut().unwrap().collapsed = true;
+        h.frames(3);
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_canvas_value")));
+        h.frames(2);
+        h.step(&json!({"key": "Tab", "shift": shift})).unwrap();
+        h.frames(2);
+        assert_ne!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "shift {shift}");
+    }
 }
 
 /// Tab reaches the rows below the visible part of a dialog, and the dialog scrolls to them (#18121).
@@ -6605,13 +6617,15 @@ fn the_extrude_dialog_scrolls_to_the_control_tab_reaches() {
     h.frames(8);
     h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_canvas_value")));
     h.frames(2);
-    let mut scrolled = false;
-    for press in 0..12 {
+    let (mut scrolled, mut reached_footer) = (false, false);
+    for press in 0..20 {
         h.step(&json!({"key": "Tab"})).unwrap();
         h.frames(30);
         let focused = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).expect("a focused control");
         let body = scenario::rect_of("dialog:body:viewport").expect("the dialog's body");
-        if !body.x_range().contains(focused.rect.center().x) || focused.rect.top() > body.bottom() + 1.0 {
+        let footer = ["dialog:cancel", "dialog:apply", "dialog:ok"];
+        if footer.iter().filter_map(|name| scenario::rect_of(name)).any(|button| button.contains(focused.rect.center())) {
+            reached_footer = true;
             break;
         }
         assert!(
@@ -6621,7 +6635,7 @@ fn the_extrude_dialog_scrolls_to_the_control_tab_reaches() {
         );
         scrolled |= scenario::count_of("dialog:body:scroll_y").is_some_and(|y| y > 1.0);
     }
-    assert!(scrolled, "some rows were below the visible part");
+    assert!(scrolled && reached_footer, "some rows were below the visible part, and Tab goes through all of them to the buttons");
 }
 
 /// Alt+S sets Symmetric and goes back, Alt+R reverses, both while the depth is typed, and Enter
@@ -6665,6 +6679,48 @@ fn keys_for_symmetric_and_reverse_work_while_the_depth_is_typed() {
     assert_eq!(h.app.status.as_ref().map(|(text, _, _)| text.as_str()), Some(tr!(h.app, "ui.dialog_reverse_none")));
     press(&mut h, egui::Key::S, "ß");
     assert_eq!(direction(&h), ("30 mm".into(), crate::dialogs::TWO_SIDES), "back to the direction it had");
+    // The side it was reversed to comes back too, from One Side and from Two Sides.
+    for reversed in [1, crate::dialogs::TWO_SIDES_REVERSED] {
+        if let Kind::Extrude { direction, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *direction = reversed;
+        }
+        h.frames(3);
+        press(&mut h, egui::Key::S, "ß");
+        assert_eq!(direction(&h).1, 2);
+        press(&mut h, egui::Key::S, "ß");
+        h.frames(3);
+        assert_eq!(direction(&h).1, reversed, "back to the reversed direction");
+    }
+    // Several presses in one frame all count, in their order.
+    let key = |key, pressed, repeat| egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: egui::Modifiers::ALT };
+    let tap = |k| [key(k, true, false), key(k, false, false)];
+    h.frame_with([tap(egui::Key::R), tap(egui::Key::R)].concat());
+    h.frames(6);
+    assert_eq!(direction(&h).1, crate::dialogs::TWO_SIDES_REVERSED, "reversed twice");
+    h.frame_with([tap(egui::Key::R), tap(egui::Key::S)].concat());
+    h.frames(6);
+    assert_eq!(direction(&h).1, 2);
+    press(&mut h, egui::Key::S, "ß");
+    h.frames(3);
+    assert_eq!(direction(&h).1, crate::dialogs::TWO_SIDES, "Reverse came before Symmetric");
+    // Held down, a key counts once, also with no field having the keyboard and a tool's key not
+    // closing it when pressed again.
+    h.app.preferences.shortcut_again_ends_tool = false;
+    for field in [true, false] {
+        if !field {
+            h.ctx.memory_mut(|m| m.stop_text_input());
+        }
+        let before = direction(&h).1;
+        h.frame_with(vec![key(egui::Key::R, true, false)]);
+        for _ in 0..4 {
+            h.frame_with(vec![key(egui::Key::R, true, true)]);
+        }
+        h.frame_with(vec![key(egui::Key::R, false, false)]);
+        h.frames(6);
+        assert_ne!(direction(&h).1, before, "field {field}");
+    }
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_canvas_value")));
+    h.frames(2);
     press(&mut h, egui::Key::S, "ß");
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();

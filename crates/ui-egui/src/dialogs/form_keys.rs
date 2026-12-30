@@ -12,6 +12,15 @@ pub(crate) enum SideKey {
     Symmetric,
     /// The form's Reverse or Flip.
     Reverse,
+    /// Reverse on again, after Symmetric was left for the reversed direction it was chosen from.
+    Reversed,
+}
+
+/// The direction Symmetric was chosen from: the form's choice, and whether it was reversed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct Side {
+    choice: String,
+    reversed: bool,
 }
 
 /// The commands behind the two keys, in the order they are looked for.
@@ -36,17 +45,19 @@ impl SideKey {
         let text = match self {
             Self::Symmetric => tr!(app, "ui.dialog_symmetric_none"),
             Self::Reverse => tr!(app, "ui.dialog_reverse_none"),
+            Self::Reversed => return,
         }
         .to_owned();
         app.set_status(text, false);
     }
 }
 
-/// Set or change back Symmetric or Reverse in the open command window, on its next frame.
+/// Set or change back Symmetric or Reverse in the open command window, on its next frames: one key at
+/// a time, as each changes the form the next one reads.
 /// Without a window the status line says so.
 pub(crate) fn press(app: &mut SolveApp, key: SideKey) {
     match app.dialog.as_mut() {
-        Some(d) => d.side_key = Some(key),
+        Some(d) => d.side_keys.push(key),
         None => key.say_missing(app),
     }
 }
@@ -80,29 +91,66 @@ pub(crate) fn keys_in_a_field(app: &mut SolveApp, ctx: &egui::Context) -> Vec<us
 /// Hand a pressed key to the form as an edit of its own field, so the window reacts as to a click
 /// there and the change can be undone. A form without such a field leaves the status line saying so.
 pub(super) fn take(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog) {
-    let Some(key) = d.side_key.take() else { return };
+    if d.side_keys.is_empty() {
+        return;
+    }
+    // The form still has the edit of the key before, or took it in the frame just drawn and tells
+    // what it holds only in the next one.
+    let pending = adapter::pending(ctx, d.opened);
+    if pending || std::mem::replace(&mut d.side_key_taken, false) {
+        ctx.request_repaint();
+        return;
+    }
+    let key = d.side_keys.remove(0);
     let form = adapter::descriptions(ctx, |open| open.module == "tool" && open.instance == d.opened).pop();
-    let edit = form.and_then(|form| Some((form.instance, find(&form.root, key, &mut d.before_symmetric)?)));
+    let edit = form.and_then(|form| {
+        let before = d.before_symmetric.clone();
+        let edit = find(&form.root, key, reversed(&form.root), &mut d.before_symmetric)?;
+        // Leaving Symmetric, the form comes back unreversed.
+        if key == SideKey::Symmetric && d.before_symmetric.is_none() && before.is_some_and(|side| side.reversed) {
+            d.side_keys.insert(0, SideKey::Reversed);
+        }
+        Some((form.instance, edit))
+    });
+    if !d.side_keys.is_empty() {
+        ctx.request_repaint();
+    }
     match edit {
         Some((instance, (node, value))) => {
+            d.side_key_taken = true;
             adapter::enqueue_if(ctx, Intent { instance, node, act: Act::Set(value), phase: Phase::Commit }, |_| true);
         }
         None => key.say_missing(app),
     }
 }
 
+fn is(text: &Text, name: &str) -> bool {
+    matches!(text, Text::User(text) if text == solidcraft_ui_text::tr_label(name))
+}
+
+fn names_reverse(text: &Text) -> bool {
+    REVERSE_LABELS.iter().chain(&REVERSE_IDS).any(|name| is(text, name))
+}
+
+/// Whether the form's Reverse or Flip is on.
+fn reversed(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Group { children, .. } => children.iter().any(reversed),
+        NodeKind::Value(field) => matches!(field.value, ValueData::Bool(true)) && field.label.as_ref().is_some_and(names_reverse),
+        _ => false,
+    }
+}
+
 /// The first field of the form the key changes, and its new value.
-fn find(node: &Node, key: SideKey, before_symmetric: &mut Option<String>) -> Option<(NodeId, ValueData)> {
+fn find(node: &Node, key: SideKey, reversed: bool, before_symmetric: &mut Option<Side>) -> Option<(NodeId, ValueData)> {
     let field = match &node.kind {
-        NodeKind::Group { children, .. } => return children.iter().find_map(|child| find(child, key, before_symmetric)),
+        NodeKind::Group { children, .. } => return children.iter().find_map(|child| find(child, key, reversed, before_symmetric)),
         NodeKind::Value(field) if field.availability == Availability::Enabled => field,
         _ => return None,
     };
-    let is = |text: &Text, name: &str| matches!(text, Text::User(text) if text == solidcraft_ui_text::tr_label(name));
     let value = match (key, &field.ty, &field.value) {
-        (SideKey::Reverse, ValueType::Bool, ValueData::Bool(on)) => {
-            let label = field.label.as_ref()?;
-            REVERSE_LABELS.iter().chain(&REVERSE_IDS).any(|name| is(label, name)).then_some(ValueData::Bool(!on))
+        (SideKey::Reverse | SideKey::Reversed, ValueType::Bool, ValueData::Bool(on)) => {
+            (names_reverse(field.label.as_ref()?) && !(*on && key == SideKey::Reversed)).then_some(ValueData::Bool(!on))
         }
         (_, ValueType::Choice { options, .. }, ValueData::Choice(chosen)) => {
             let named = |name: &str| options.iter().find(|option| is(&option.label, name)).map(|option| &option.id);
@@ -111,15 +159,17 @@ fn find(node: &Node, key: SideKey, before_symmetric: &mut Option<String>) -> Opt
             let symmetric = named(SYMMETRIC);
             let next = match key {
                 SideKey::Symmetric if symmetric == Some(chosen) => {
-                    before_symmetric.take().filter(|id| options.iter().any(|option| option.id == *id)).unwrap_or_else(|| first.clone())
+                    let before = before_symmetric.take().map(|side| side.choice);
+                    before.filter(|id| options.iter().any(|option| option.id == *id)).unwrap_or_else(|| first.clone())
                 }
                 SideKey::Symmetric => {
                     let symmetric = symmetric?.clone();
-                    *before_symmetric = Some(chosen.clone());
+                    *before_symmetric = Some(Side { choice: chosen.clone(), reversed });
                     symmetric
                 }
                 // Symmetric has no other side.
                 SideKey::Reverse if symmetric == Some(chosen) => return None,
+                SideKey::Reversed => return None,
                 SideKey::Reverse => {
                     let flipped = named(FLIPPED)?;
                     if flipped == chosen { first.clone() } else { flipped.clone() }
@@ -132,16 +182,28 @@ fn find(node: &Node, key: SideKey, before_symmetric: &mut Option<String>) -> Opt
     Some((node.id.clone(), value))
 }
 
+fn folded_id() -> egui::Id {
+    egui::Id::unique("sc_dialog_folded")
+}
+
+/// Whether the command window takes Tab from the value boxes in the view: not while it is folded.
+pub(crate) fn takes_tab(ctx: &egui::Context) -> bool {
+    !ctx.data(|data| data.get_temp::<bool>(folded_id())).unwrap_or_default()
+}
+
 /// Tab and Shift+Tab in a value box of the view: to the next or previous box there, and past the
 /// last (before the first) into the command window, to the control after (before) the field that
 /// shows the same value. The box itself comes before everything else in the window, so Tab used to
 /// leave the command for the bars around the view.
 pub(super) fn tab_from_view(ctx: &egui::Context, d: &Dialog) {
-    let boxes = ui_kit::canvas_value_fields(ctx);
-    let Some(at) = ctx.memory(|m| m.focused()).and_then(|id| boxes.iter().position(|(drawn, _)| *drawn == id)) else { return };
+    // Folded to its header, the window has no control to go on to: the boxes leave Tab alone, and
+    // it goes round the bars as from any other field.
+    ctx.data_mut(|data| data.insert_temp(folded_id(), d.collapsed));
     if d.collapsed {
         return;
     }
+    let boxes = ui_kit::canvas_value_fields(ctx);
+    let Some(at) = ctx.memory(|m| m.focused()).and_then(|id| boxes.iter().position(|(drawn, _)| *drawn == id)) else { return };
     let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
     if !back && !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
         return;

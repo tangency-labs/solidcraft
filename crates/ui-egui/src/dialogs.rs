@@ -1097,10 +1097,12 @@ pub struct Dialog {
     pub(crate) pick_refused: Option<&'static str>,
     /// A right-click in the viewport asked for OK ([`right_click`]); taken on the next frame.
     pub(crate) confirm: bool,
-    /// The key for Symmetric or Reverse was pressed ([`form_keys`]); taken on the next frame.
-    pub(crate) side_key: Option<form_keys::SideKey>,
+    /// The keys pressed for Symmetric and Reverse ([`form_keys`]); taken one after the other.
+    pub(crate) side_keys: Vec<form_keys::SideKey>,
+    /// The form was handed such a key; what it holds is known only once it is drawn again.
+    side_key_taken: bool,
     /// The direction that key left for Symmetric, which pressing it again brings back.
-    before_symmetric: Option<String>,
+    before_symmetric: Option<form_keys::Side>,
     /// The form's value fields as last drawn, in its order, for Tab out of the view.
     form_values: Vec<egui::Id>,
     /// Folded to its header (the shared disclosure chevron).
@@ -1674,7 +1676,8 @@ impl Dialog {
             awaiting_pick: false,
             pick_refused: None,
             confirm: false,
-            side_key: None,
+            side_keys: Vec::new(),
+            side_key_taken: false,
             before_symmetric: None,
             form_values: Vec::new(),
             collapsed: false,
