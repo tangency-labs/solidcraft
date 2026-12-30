@@ -2055,7 +2055,12 @@ impl Dialog {
             }
             id if construct_picks(id).is_some() => {
                 let (command, title, picks) = construct_picks(id)?;
-                let inputs = picks.iter().map(|(label, accept, _, many)| SelInput::new(label, *accept, *many)).collect();
+                let mut inputs: Vec<_> = picks.iter().map(|(label, accept, _, many)| SelInput::new(label, *accept, *many)).collect();
+                if command == "construct.axis.normal_to_face"
+                    && let Some(point) = inputs.get_mut(1)
+                {
+                    point.tip = Some("dialog.axis_normal_point_tip");
+                }
                 let keys = picks.iter().map(|(_, _, key, _)| *key).collect();
                 let along = command == "construct.point.along_path";
                 let t = along.then(|| "0.5".to_string());
@@ -7057,7 +7062,13 @@ fn pick_text(
         tr!("dialog.select").to_owned()
     };
     let selected_text = text.strip_prefix("↖ ").unwrap_or(&text);
-    let prompt = if filled { selected_text } else { empty_field_prompt(d, inp).unwrap_or(selected_text) };
+    let prompt = if filled {
+        selected_text
+    } else if through_middle(s, d, i) {
+        tr!("dialog.middle_of_face")
+    } else {
+        empty_field_prompt(d, inp).unwrap_or(selected_text)
+    };
     let input_hint =
         || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let help = if let Some(reference) = stored_reference {
@@ -10956,6 +10967,23 @@ pub(crate) fn set_combine_offset_faces(inputs: &mut Vec<SelInput>, active: &mut 
     }
 }
 
+/// Whether input `i` is the Point of an axis square to a flat face, left empty: the axis then goes
+/// through the middle of that face (#11065). An edited axis that has a saved point keeps it.
+fn through_middle(s: &Session, d: &Dialog, i: usize) -> bool {
+    if i != 1 || !matches!(d.kind, Kind::Construct { command: "construct.axis.normal_to_face", .. }) {
+        return false;
+    }
+    if !sels(d, 1).is_empty() || d.extra.contains_key("point") {
+        return false;
+    }
+    match sels(d, 0).first() {
+        Some(Sel::Face { body, index, .. }) => !is_mesh_body(s, body) && planar_face(s, body, *index).is_some(),
+        Some(_) => false,
+        // An edited axis whose saved face no chip can show.
+        None => d.extra.contains_key("face"),
+    }
+}
+
 /// What an empty pick field says instead of Select: Target Bodies say All ([`targets::empty_prompt`]).
 pub(crate) fn empty_field_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
     if inp.label == "Edges" { Some(tr!("Select edges")) } else { targets::empty_prompt(d, inp) }
@@ -13862,6 +13890,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // A saved reference that no chip can show is still the input's value
                 // (`stored_input_reference_key`): it is kept until a new pick replaces it.
                 let Some(sel) = sels(d, i).first() else {
+                    if through_middle(&app.session, d, i) {
+                        continue;
+                    }
                     let Some(saved) = d.extra.get(*key) else { return Err(format!("pick the {}", input.to_lowercase())) };
                     p.insert((*key).to_string(), saved.clone());
                     continue;
@@ -21539,6 +21570,34 @@ mod construct_ask_tests {
     fn cylinder(h: &mut Harness) {
         h.step(&json!({"call": "engine.execute", "params": {"command": "solid.cylinder", "params": {"diameter": 20, "height": 20}}})).unwrap();
         h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    }
+
+    /// #11065: Axis Perpendicular To Face with only a flat face picked is an axis through its middle,
+    /// and says so in the empty Point; a round face still asks for the point.
+    #[test]
+    fn an_axis_square_to_a_flat_face_needs_no_point() {
+        let mut h = Harness::new();
+        cylinder(&mut h);
+        let mut d = Dialog::for_command(&h.app, "construct.axis.normal_to_face").unwrap();
+        let face = |app: &SolveApp, at: Vec3| {
+            let state = app.session.world_state().unwrap();
+            let body = state.bodies.first().unwrap();
+            let index = solidcraft_engine::doc::appearance::face_index_at(body, at).unwrap();
+            Sel::Face { body: body.name.to_string(), index, point: at }
+        };
+        d.inputs[0].items = vec![face(&h.app, Vec3::new(10.0, 0.0, 10.0))];
+        assert!(!through_middle(&h.app.session, &d, 1) && feature_commands(&h.app, &d, false).is_err(), "a round face asks for the point");
+        d.inputs[0].items = vec![face(&h.app, Vec3::new(3.0, 4.0, 20.0))];
+        assert!(through_middle(&h.app.session, &d, 1));
+        let commands = feature_commands(&h.app, &d, false).unwrap();
+        let [(command, params)] = &commands[..] else { panic!("{commands:?}") };
+        assert!(params.get("point").is_none(), "{params}");
+        h.app.run(command, params.clone()).unwrap();
+        // The edit shows the face, and its Point stays empty.
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let edited = for_feature(&h.app, id, None).unwrap();
+        assert!(!edited.inputs[0].items.is_empty() && edited.inputs[1].items.is_empty() && !edited.extra.contains_key("point"));
+        assert!(through_middle(&h.app.session, &edited, 1));
     }
 
     fn status_error(app: &SolveApp) -> Option<String> {
