@@ -440,6 +440,7 @@ pub mod scale_size;
 pub(crate) mod scan_align;
 mod script;
 mod section;
+mod select_protrusion;
 mod selection;
 pub mod settings;
 mod shaft_spline;

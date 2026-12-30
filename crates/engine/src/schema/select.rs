@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
-//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`.
+//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges`,
+//! `select.parallel_edges` and `select.protrusion`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -411,6 +411,40 @@ pub struct BoundaryResult {
     pub loops: usize,
     /// How many loops were left out as holes (0 with `holes: true`).
     pub holes_left: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Select the faces of a boss, a rib or another shape that stands out of a solid body, from one of
+/// its faces (#18101): its sides and top, what stands on it, holes that start in it, and the rounds
+/// and chamfers at its top and foot, but not the base. The body is parted where its surface turns
+/// inward; the largest part is the base. A shape that shares a side with the rest, such as a rib
+/// flush with the edge of a plate, can't be told apart and is refused, and so are a face of the
+/// base and a face of a hole. Judged on the exact faces and edges, never on the mesh. `body` and
+/// `faces` name the start together; without them, the selected faces, which must be of one body. A
+/// face already selected stays as it was picked. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ProtrusionParams {
+    /// The name of a body in the design. Given with `faces`; default: the body of the selected faces.
+    pub body: Option<String>,
+    /// Face indices of that body, each of a boss or rib. Given with `body`; default: the selected faces.
+    pub faces: Option<Vec<usize>>,
+    /// Add the faces to the current selection instead of replacing it. Default: false.
+    pub add: Option<bool>,
+}
+
+/// What `select.protrusion` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProtrusionResult {
+    /// How many items are selected now.
+    pub selected: usize,
+    /// The body whose faces were selected.
+    pub body: String,
+    /// The faces of the shape, in the body's order.
+    pub faces: Vec<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
