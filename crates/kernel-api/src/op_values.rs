@@ -225,8 +225,10 @@ pub enum ExtendLimit<'a, B> {
     UpTo(&'a crate::SplitTool<'a, B>),
     /// To where it first runs into a whole body (natural or law): its faces as they are where they
     /// stop all of the extension; where the body is smaller than the extension, the surfaces of
-    /// the faces it meets first, extended (as up to one face). An extension that meets no face of
-    /// the body from in front, or runs on past those surfaces too, is refused.
+    /// the faces it meets first, extended (as up to one face). Where it meets no face from in front
+    /// but passes beside a surface body, the surfaces of the faces along that body's border stop
+    /// it, extended. An extension that none of these stops, or that passes beside a solid, is
+    /// refused.
     UpToBody(&'a B),
     /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
     /// parameter box, an analytic surface's the box of the face's own span.
@@ -286,6 +288,27 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// An extension up to a whole body ends past that body, wholly or in part: there it stops on
+    /// the surfaces of the body's faces, extended, and its end stays free.
+    EndsPastBody {
+        /// A point of the free end, off the body.
+        at: Vec3,
+        /// How far from the body the farthest of the places measured along the free end lies: the end
+        /// runs at least this far from it, and may run farther between two of those places.
+        farthest: f64,
+        /// How many edges of the extension were seen to end off the body.
+        edges: usize,
+        /// Why the rest of the end could not be measured, in the kernel's words: more of it may end
+        /// off the body, and farther. `None` where all of it was measured.
+        unchecked: Option<String>,
+    },
+    /// The end of an extension up to a whole body, which stops on the surfaces of the body's faces,
+    /// extended, could not be measured against the body everywhere, and nowhere it could be was it
+    /// off it: it may end past the body ([`ExtendNote::EndsPastBody`]) unseen.
+    EndUnchecked {
+        /// Why the end could not be measured, in the kernel's words.
+        why: String,
+    },
 }
 
 /// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
