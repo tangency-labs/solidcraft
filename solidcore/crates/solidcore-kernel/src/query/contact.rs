@@ -1233,6 +1233,9 @@ struct Best {
     faces: Option<(usize, usize)>,
 }
 
+/// How many pairs a reported gap's search takes a last witness from.
+const LAST_TURNS: usize = 16;
+
 /// The most rounds [`come_to_rest`] moves a witness.
 const ROUNDS_TO_REST: usize = 64;
 
@@ -1245,11 +1248,11 @@ fn come_to_rest(k: &Kernel, a: &mut Side<'_>, b: &mut Side<'_>, best: &mut Best)
     let slack = a.slack(fa) + b.slack(fb);
     for _ in 0..ROUNDS_TO_REST {
         k.check_cancelled(OP)?;
-        let to_b = closest_on(k, b.brep, fb, b.back(p), Projection::ToPlanarTrim)?;
+        let to_b = closest_on(k, b.brep, fb, b.back(p), Projection::ToTrim)?;
         let Some(q) = to_b.map(|(q, _)| b.forward(q)) else {
             break;
         };
-        let to_a = closest_on(k, a.brep, fa, a.back(q), Projection::ToPlanarTrim)?;
+        let to_a = closest_on(k, a.brep, fa, a.back(q), Projection::ToTrim)?;
         let Some(next) = to_a.map(|(p, _)| a.forward(p)) else {
             break;
         };
@@ -1427,7 +1430,21 @@ fn walk(
         }
         let lower = pair.lower.max(floor).min(beyond).min(best.upper);
         if stop(lower, best.upper) {
-            return Ok((lower, true));
+            if solid_gap && seed.is_infinite() {
+                // The nearest points of a gap that is reported: the pairs that could still be
+                // nearer than the witness, least bound first, each have a turn.
+                let mut next = Some(pair);
+                for _ in 0..LAST_TURNS {
+                    let Some(pair) = next.filter(|p| p.lower < best.upper) else {
+                        break;
+                    };
+                    k.check_cancelled(OP)?;
+                    let ((ia, x), (ib, y)) = (&pair.a, &pair.b);
+                    witness_from(k, (&mut *a, *ia, x), (&mut *b, *ib, y), best, projection)?;
+                    next = heap.pop();
+                }
+            }
+            return Ok((lower.min(best.upper), true));
         }
         if made >= limit {
             return Ok((lower, false));
@@ -1498,7 +1515,8 @@ fn middles_apart(x: &PlacedCell, y: &PlacedCell) -> f64 {
 /// Whether a witness that brought the upper bound from `before` to `upper` closed a sixty-fourth of
 /// what was open. All round a rim each pair comes nearer by its rounding.
 fn gained(before: f64, upper: f64, lower: f64) -> bool {
-    upper < before && !(before - upper <= (before - lower) / 64.0)
+    let gain = before - upper;
+    gain > 0.0 && (gain.is_infinite() || gain > (before - lower) / 64.0)
 }
 
 /// Whether to take a witness from these two faces again. Most pairs of two faces lead to the same

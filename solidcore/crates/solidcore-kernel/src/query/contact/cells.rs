@@ -113,7 +113,8 @@ impl Stand {
             .filter_map(|f| f.round.as_ref())
             .map(|on| match *on {
                 Implicit::Cone { radius, .. } | Implicit::Sphere { radius, .. } => radius.abs(),
-                Implicit::Plane { .. } | Implicit::Torus { .. } => 0.0,
+                Implicit::Torus { major, minor, .. } => major + minor,
+                Implicit::Plane { .. } => 0.0,
             })
             .fold(0.0_f64, f64::max);
         Self {
@@ -292,7 +293,18 @@ impl<'a> Side<'a> {
                 radius,
                 tan_angle,
             },
-            Implicit::Plane { .. } | Implicit::Torus { .. } => on,
+            Implicit::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => Implicit::Torus {
+                centre: stand.turn(centre) + stand.shift,
+                axis: stand.turn(axis),
+                major,
+                minor,
+            },
+            Implicit::Plane { .. } => on,
         }
     }
 
@@ -370,7 +382,18 @@ pub(super) fn round_about(surface: &Surface, origin: Point3) -> Option<Implicit>
             radius,
             tan_angle,
         }),
-        Implicit::Plane { .. } | Implicit::Torus { .. } => None,
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => (major.abs() > minor.abs()).then(|| Implicit::Torus {
+            centre: centre - origin,
+            axis,
+            major: major.abs(),
+            minor: minor.abs(),
+        }),
+        Implicit::Plane { .. } => None,
     }
 }
 
@@ -451,7 +474,8 @@ pub(super) fn distance_pad(on: &Implicit, hull: &Hull) -> f64 {
 
 /// The certified range of the signed distance from `on` over `hull`. The distance from a point and
 /// from an axis are convex: over a hull the largest is at one of its points, and the least is no less
-/// than along any one direction from there, taken toward the hull's middle.
+/// than along any one direction from there, taken toward the hull's middle. A torus's is
+/// [`from_circle`]'s, less its minor radius.
 pub(super) fn distances(on: &Implicit, hull: &Hull) -> Option<(f64, f64)> {
     let pad = distance_pad(on, hull);
     let point = |&[x, y, z]: &[f64; 3]| Vec3::new(x, y, z);
@@ -482,18 +506,58 @@ pub(super) fn distances(on: &Implicit, hull: &Hull) -> Option<(f64, f64)> {
                 (1.0 + tan_angle * tan_angle).sqrt(),
             )
         }
-        Implicit::Plane { .. } | Implicit::Torus { .. } => return None,
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => {
+            let (lo, hi) = from_circle(centre, axis, major, hull, middle);
+            return (lo.is_finite() && hi.is_finite())
+                .then_some((lo - minor - pad, hi - minor + pad));
+        }
+        Implicit::Plane { .. } => return None,
     };
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for p in hull.points.iter().map(point) {
         lo = lo.min(((p - at).dot(along) - radius) / share);
         hi = hi.max(on.signed_distance(p));
     }
-    (lo.is_finite() && hi.is_finite()).then(|| (lo - pad, hi + pad))
+    (lo.is_finite() && hi.is_finite()).then_some((lo - pad, hi + pad))
+}
+
+/// The range of the distance from a circle over `hull`, before rounding. With `rho` the distance from
+/// the axis and `h` the height over the circle's plane, it is the most of `c (rho - major) + s h` over
+/// the unit vectors `(c, s)`: no less than for the one toward the hull's middle. `rho` is convex, so
+/// that is least at one of the hull's points where `c` is negative, and else no less than with `rho`
+/// taken along one direction.
+fn from_circle(centre: Vec3, axis: Vec3, major: f64, hull: &Hull, middle: Vec3) -> (f64, f64) {
+    let about = |p: Vec3| {
+        let v = p - centre;
+        let h = v.dot(axis);
+        (v - axis * h, h)
+    };
+    let (out, height) = about(middle);
+    let rho = out.length();
+    let away = ((rho - major) * (rho - major) + height * height).sqrt();
+    if !(rho > 0.0 && away > 0.0) {
+        return (0.0, f64::INFINITY);
+    }
+    let (out, c, s) = (out * (1.0 / rho), (rho - major) / away, height / away);
+    let (mut lo, mut wide, mut high) = (f64::INFINITY, 0.0_f64, 0.0_f64);
+    for &[x, y, z] in &hull.points {
+        let (v, h) = about(Vec3::new(x, y, z));
+        let (far, along) = (v.length(), v.dot(out));
+        let rho = if c < 0.0 { far } else { along };
+        lo = lo.min(c * (rho - major) + s * h);
+        wide = wide.max(far - major).max(major - along);
+        high = high.max(h.abs());
+    }
+    (lo.max(0.0), (wide * wide + high * high).sqrt())
 }
 
 /// The certified range of the signed distance from `on` over the part of `under` in `hull`, where
-/// both are spheres or both cones or cylinders: the difference of the two distances in the hull's
+/// both are spheres, both tori or both cones or cylinders: the difference of the two distances in the hull's
 /// middle, which changes over the hull only by how far the two centres or axes stand apart.
 pub(super) fn coaxial(on: &Implicit, under: &Implicit, hull: &Hull) -> Option<(f64, f64)> {
     let ([lx, ly, lz], [hx, hy, hz]) = (hull.lo, hull.hi);
@@ -501,6 +565,24 @@ pub(super) fn coaxial(on: &Implicit, under: &Implicit, hull: &Hull) -> Option<(f
     let spread = match (*on, *under) {
         (Implicit::Sphere { centre: a, .. }, Implicit::Sphere { centre: b, .. }) => {
             2.0 * (a - b).length()
+        }
+        // (no further than the one circle's furthest point is from the other circle)
+        (
+            Implicit::Torus {
+                centre: a,
+                axis: u,
+                major: ra,
+                ..
+            },
+            Implicit::Torus {
+                centre: b,
+                axis: v,
+                major: rb,
+                ..
+            },
+        ) => {
+            let v = if u.dot(v) < 0.0 { -v } else { v };
+            2.0 * ((a - b).length() + (u - v).length() * ra.max(rb) + (ra - rb).abs())
         }
         (
             Implicit::Cone {
@@ -567,14 +649,14 @@ pub(super) fn gap_between(a: &Hull, b: &Hull) -> f64 {
         let nearer = furthest(b, -between) - furthest(a, between);
         let step = between - nearer;
         let length = step.dot(step);
-        if !(length > 0.0) {
+        if length.is_nan() || length <= 0.0 {
             break;
         }
-        let t = (between.dot(step) / length).max(0.0).min(1.0);
+        let t = (between.dot(step) / length).clamp(0.0, 1.0);
         if t == 0.0 {
             break;
         }
-        between = between - step * t;
+        between -= step * t;
     }
     most
 }
@@ -708,20 +790,19 @@ pub(super) fn trimmed_hull(
                         },
                     );
             // (a strip under a thousandth of the piece is not worth its classification)
-            if !(top - trims > 1e-3 * norm1 * (u1 - u0).max(v1 - v0)) {
+            let strip = top - trims;
+            if strip.is_nan() || strip <= 1e-3 * norm1 * (u1 - u0).max(v1 - v0) {
                 continue;
             }
             let (Some(corner), Some(known)) = (corners.get(at), off.get_mut(at)) else {
                 continue;
             };
-            let outside = match *known {
-                Some(outside) => outside,
-                None => {
-                    let outside = off_face(k, b, fp, Point2::new(corner[0], corner[1]))?;
-                    *known = Some(outside);
-                    outside
-                }
+            let outside = if let Some(outside) = *known {
+                outside
+            } else {
+                off_face(k, b, fp, Point2::new(corner[0], corner[1]))?
             };
+            *known = Some(outside);
             if outside {
                 kept = below(&kept, height, trims);
             }
@@ -741,7 +822,7 @@ pub(super) fn trimmed_hull(
         .zip(&whole.hi)
         .map(|(l, h)| h - l)
         .fold(0.0_f64, f64::max);
-    if !(bend <= 0.125 * extent) {
+    if bend.is_nan() || bend > 0.125 * extent {
         return Ok(None);
     }
     let at = |[u, v]: [f64; 2]| {
@@ -782,7 +863,7 @@ pub(super) fn affine_form(
     let [x, y, z, w] = &piece.h;
     let (du, dv) = w.degrees();
     let least = w.min_coefficient() - piece.err;
-    if !(least > 0.0) {
+    if least.is_nan() || least <= 0.0 {
         return Ok(None);
     }
     let mut form = [[0.0_f64; 3]; 3];
@@ -825,7 +906,7 @@ pub(super) fn below(
             out.push(*p);
         }
         if (hp <= most) != (hq <= most) {
-            let t = ((most - hp) / (hq - hp)).max(0.0).min(1.0);
+            let t = ((most - hp) / (hq - hp)).clamp(0.0, 1.0);
             out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
         }
     }
@@ -988,7 +1069,7 @@ mod tests {
 
     #[test]
     fn the_distance_from_a_round_surface_encloses_every_point_of_a_hull() {
-        // Random hulls beside a cylinder, a cone and a sphere, and random points of each hull.
+        // Random hulls beside a sphere, a cylinder, a cone and a torus, and random points of each hull.
         let axis = Vec3::new(0.6, 0.0, 0.8);
         let surfaces = [
             Implicit::Sphere {
@@ -1006,6 +1087,12 @@ mod tests {
                 axis,
                 radius: 5.0,
                 tan_angle: 0.5,
+            },
+            Implicit::Torus {
+                centre: Vec3::new(1.0, 0.0, 2.0),
+                axis,
+                major: 7.0,
+                minor: 1.5,
             },
         ];
         let mut rng = Kernel::default().seeded_rng();
