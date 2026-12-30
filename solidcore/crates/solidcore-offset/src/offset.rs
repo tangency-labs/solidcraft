@@ -14,6 +14,7 @@ pub mod flat_ends;
 pub mod offset_executive;
 pub mod offset_faces;
 pub mod offset_geometry_creation;
+pub mod rim_left;
 pub mod screw_reach;
 pub mod shell_seams;
 pub mod thin_features;

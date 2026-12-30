@@ -1462,6 +1462,15 @@ stitch:
    on, `spaces_the_sheet_grows_into` names the wall: the regions on the sheet's thickened side and
    such corner spaces. Where any other space is closed (walls that meet over a hollow), the sheet
    is refused.
+   Where that leaves no closed solid, a one-sided thicken of a sheet with a sharp fold is built back
+   from the moved sheet (`thicken_back_from_moved`, `solidcore-ops/src/offset.rs`). Where the rims
+   slant against a fold, that wall lacks a piece at the fold's end: the side wall on the moved
+   sheet's short edge there is square to one face, not in the mitre. With T the tangent of half the
+   turn and g, g' the slants of the two rims it is t³ T² (|g| + |g'|) / 3. The wall is closed and
+   valid, so `wall_leaves_the_rim` looks for it: a rim edge at the fold's end that no edge of the
+   wall runs along. A caller then builds a flat sheet's wall from its faces
+   (`cad_geom::sheet_walls::thickened_sheet`). Where that way does not take the sheet either, the wall
+   stays as it is and the caller says that a corner is missing.
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).

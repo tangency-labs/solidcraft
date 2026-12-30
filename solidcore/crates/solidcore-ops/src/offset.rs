@@ -11,6 +11,7 @@
 //! - [`transform_face`]: one support moved rigidly, its neighbours retrimmed on their own
 //!   supports, without rebuilding tangent blends.
 //! - [`thicken`]: a sheet thickened to one side, or half each way.
+//!   [`wall_leaves_the_rim`] says whether its wall has a corner cut off at the end of a fold.
 //! - [`offset_sheet`]: every face of a sheet moved onto its surface's offset
 //!   (`SmApiOffsetBrepFull`).
 //! - [`offset_sheet_joined`]: a sheet's faces moved as one sheet, extended or trimmed to meet
@@ -62,6 +63,7 @@ use solidcore::offset::offset_faces::{
     OffsetFacesRefusal,
 };
 use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
+use solidcore::offset::rim_left;
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
@@ -85,7 +87,7 @@ use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Ex
 use crate::error::status as kernel_status;
 use crate::measure::{locate_points, Located};
 use crate::order::{self, Order};
-use crate::session::{read_body, with_body, with_body_proof};
+use crate::session::{read_body, run_on, with_body, with_body_proof};
 use crate::trim::{cut_edges, KernelCutAt};
 use crate::{EdgeCloses, Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
@@ -2475,6 +2477,36 @@ fn thicken_back_from_moved(
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(false),
     }
+}
+
+/// Whether the one-sided `wall` thickened from `sheet` has left the sheet's rim at the end of a
+/// fold: a rim edge there that no edge of the wall runs along.
+///
+/// A one-sided wall stands on the whole sheet, so each rim edge is an edge of it. Where two faces
+/// meet at an angle and their rims slant against the fold, their side walls end at two points of
+/// the moved fold, and a flat triangle from those points to the rim's corner closes the wall. The
+/// wall built back from the moved sheet (`thicken_back_from_moved`) has a side wall square to one
+/// of the faces on the short edge between the two points instead. That one cuts the corner off:
+/// the rim starts where it stands, and the wall is a closed solid without the piece between it and
+/// the triangle.
+///
+/// `false` where the wall has no vertex at the rim's corner: nothing is shown there.
+///
+/// # Errors
+/// [`Error::Argument`] for one body given as both; [`Error::Cancelled`]; the kernel's, for an edge
+/// that cannot be read.
+pub fn wall_leaves_the_rim(sheet: &Body, wall: &Body) -> Result<bool> {
+    if std::ptr::eq(sheet, wall) {
+        return Err(Error::Argument);
+    }
+    run_on(
+        "wall_leaves_the_rim",
+        &[("sheet", sheet), ("wall", wall)],
+        |k| {
+            let (sheet, wall) = Body::lock_pair(sheet, wall);
+            rim_left::leaves_the_rim(k, &sheet, &wall)
+        },
+    )
 }
 
 /// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface

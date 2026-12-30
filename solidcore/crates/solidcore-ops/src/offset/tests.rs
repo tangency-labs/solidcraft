@@ -22480,6 +22480,108 @@ fn flat_walls_that_lean_differently_at_a_corner_thicken() {
     }
 }
 
+/// The sheet over the polyline `line` in x and z, from y = 0 to the plane y = 0.16 x - 32, and the
+/// volume of its wall `t` to the left of the way the line runs (to the right for a negative `t`).
+///
+/// At depth h into the wall a face's strip runs along its line from h a to L + h b, where a and -b
+/// are the tangents of half the turns at its two ends, left turns counted as positive. The side
+/// wall on the slanted rim is square to the face, so the strip is w + g s wide at s along it, with
+/// w the width at the face's start and g = -0.16 cos of its angle. The integral over h from 0 to t:
+/// t (w L + g L^2 / 2) + t^2 / 2 ((w + g L) b - w a) + g t^3 / 6 (b^2 - a^2).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn slanted_walls(line: &[[f64; 2]], t: f64) -> (Body, f64) {
+    let ways: Vec<(f64, f64)> = line
+        .windows(2)
+        .map(|p| {
+            let (x, z) = (p[1][0] - p[0][0], p[1][1] - p[0][1]);
+            (z.atan2(x), x.hypot(z))
+        })
+        .collect();
+    let half_turn = |i: usize| ((ways[i + 1].0 - ways[i].0) / 2.0).tan();
+    let mut want = 0.0;
+    for (i, &(angle, long)) in ways.iter().enumerate() {
+        let a = if i == 0 { 0.0 } else { half_turn(i - 1) };
+        let b = if i + 1 == ways.len() {
+            0.0
+        } else {
+            -half_turn(i)
+        };
+        let (w, g) = (32.0 - 0.16 * line[i][0], -0.16 * angle.cos());
+        want += t * (w * long + g * long * long / 2.0)
+            + t * t / 2.0 * ((w + g * long) * b - w * a)
+            + g * t * t * t / 6.0 * (b * b - a * a);
+    }
+    let low: Vec<[f64; 3]> = line.iter().map(|p| [p[0], 0.0, p[1]]).collect();
+    let high: Vec<[f64; 3]> = line
+        .iter()
+        .map(|p| [p[0], 0.16 * p[0] - 32.0, p[1]])
+        .collect();
+    // (seen against the way from `low` to `high`, `flat_walls` faces the sheet to the left)
+    (flat_walls(&low, &high), want.abs())
+}
+
+/// solidcraft#45140: three walls cut by a slanted plane, the second turned 63 degrees from the
+/// first and the third a fraction of a degree from the second. The wall built back from the moved
+/// sheet is closed but lacks the corner between the side walls and the mitre's triangle at each
+/// fold: a pyramid over the step wall t by t T (|g| + |g'|), t T high, with T the tangent of half
+/// the turn and g, g' the two faces' slants, so t^3 T^2 (|g| + |g'|) / 3. `wall_leaves_the_rim`
+/// tells it, and whatever [`thicken`] gives for these sheets is whole or is told too.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_wall_with_a_corner_cut_off_at_a_fold_leaves_the_sheets_rim() {
+    all_fixes();
+    let t = 2.0_f64;
+    for z in [7.113, 7.141, 7.161, 7.0] {
+        let line = [[0.0, 0.0], [18.021, -12.619], [47.158, 2.874], [55.082, z]];
+        let (sheet, want) = slanted_walls(&line, t);
+        let wall = sheet.copy().unwrap();
+        let closed = session::with_body("thicken_back_from_moved", &wall, |k, b| {
+            super::thicken_back_from_moved(k, b, t, crate::body::Expect::SOLID)
+        })
+        .unwrap();
+        // (measured in the application for these two ends only: the others came out whole, by which
+        // way isn't known, and that way may not close for them)
+        assert!(
+            closed || ![7.141, 7.161].contains(&z),
+            "{z}: the moved sheet's wall"
+        );
+        let angle = |i: usize| (line[i + 1][1] - line[i][1]).atan2(line[i + 1][0] - line[i][0]);
+        let lost: f64 = [0, 1]
+            .map(|i| {
+                let half = ((angle(i + 1) - angle(i)) / 2.0).tan();
+                let slants = 0.16 * (angle(i).cos() + angle(i + 1).cos());
+                t.powi(3) * half * half * slants / 3.0
+            })
+            .iter()
+            .sum();
+        if closed {
+            let got = volume(&wall);
+            assert!(
+                (got - (want - lost)).abs() < 1e-4,
+                "{z}: {got}, {want}, {lost}"
+            );
+            assert!(super::wall_leaves_the_rim(&sheet, &wall).unwrap(), "{z}");
+        }
+
+        let direct = sheet.copy().unwrap();
+        thicken(&direct, t, false).unwrap();
+        let got = volume(&direct);
+        let whole = (got - want).abs() < 1e-4;
+        let left = super::wall_leaves_the_rim(&sheet, &direct).unwrap();
+        assert_eq!(left, !whole, "{z}: {got} against {want}");
+    }
+    // Two walls at a right angle that lean differently: the triangle closes the corner.
+    let sheet = flat_walls(
+        &[[20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]],
+        &[[22.0, 0.0, 20.0], [22.0, 20.0, 20.0], [0.0, 20.0, 20.0]],
+    );
+    for t in [1.0, -1.0] {
+        let wall = sheet.copy().unwrap();
+        thicken(&wall, t, false).unwrap();
+        assert!(!super::wall_leaves_the_rim(&sheet, &wall).unwrap(), "{t}");
+    }
+}
+
 /// #38064: the walls y = 0 and x = 20 are upright, and the rims of the second one slope towards
 /// each other, z = s y and 20 - s y. Both ends of the crease are then alike, so one side was
 /// refused at both ends and the other built.

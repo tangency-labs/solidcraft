@@ -98,6 +98,9 @@ fn worded_without(tries: Untried) {
     WORDING.with(|c| c.set((c.get().0, tries)));
 }
 
+/// What a Thicken says of a wall that lacks a corner ([`kernel::thicken_cuts_a_corner`]).
+const CORNER_CUT_OFF: &str = "a small corner of the wall is missing where a fold of the sheet ends on a slanted edge";
+
 /// What a refused Thicken says first where the walls of a stitched sheet's faces don't close.
 const WALLS_DO_NOT_CLOSE: &str = "Thicken can't close the wall where the stitched faces meet.";
 
@@ -556,6 +559,9 @@ pub(super) fn eval(
                     let source = b.traced();
                     let thickened = kernel::thicken(&source.body, t, *symmetric)
                         .map_err(|e| kernel::failure::and_said(walls_open_where_faces_meet(&f.name, &source.body, t, *symmetric, e), &note))?;
+                    if !*symmetric && kernel::thicken_cuts_a_corner(&source.body, &thickened)? {
+                        append_warning(warning, CORNER_CUT_OFF.into());
+                    }
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
                             return Err(original);

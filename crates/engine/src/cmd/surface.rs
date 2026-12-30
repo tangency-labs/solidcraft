@@ -19540,6 +19540,55 @@ mod tests {
         assert!(e.contains("can't make a closed wall of this sheet") && !e.contains("Unstitch"), "{e}");
     }
 
+    /// #45140: three flat walls over a line, (0, 0), (18.021, -12.619), (47.158, 2.874) and an end,
+    /// cut by the plane through (0, -32, 0) with normal (-0.16, 1, 0), and thickened 2 into the
+    /// 63 degree fold. Where the third wall turns by about 0.3 degrees, 0.2727 was missing at the fold.
+    ///
+    /// At depth h into the wall a face's strip runs from h a to L + h b along its line, a and -b the
+    /// tangents of half the turns at its ends. The side wall on the slanted rim is square to the face,
+    /// so the strip is w + g s wide at s, w = 32 - 0.16 x at the face's start and g = -0.16 cos of its
+    /// angle. The integral over h: t (w L + g L² / 2) + t² / 2 ((w + g L) b - w a) + g t³ / 6 (b² - a²).
+    /// Mirrored (x to -x) or turned about y, the plane with it, the volume is the same. The mirrored
+    /// line turns the other way, so its fold's inside is the sheet's other side.
+    #[test]
+    fn thicken_keeps_the_corner_at_a_fold_beside_a_slight_turn() {
+        let t = 2.0_f64;
+        // the third wall's end: turns of 0.14, 0.30, 0.41, -0.50 and 0.10 degrees
+        for end in [[55.082, 7.113], [55.082, 7.141], [55.082, 7.161], [55.082, 7.0], [55.097, 7.113]] {
+            let line = [[0.0, 0.0], [18.021, -12.619], [47.158, 2.874], end];
+            let ways: Vec<(f64, f64)> = line
+                .windows(2)
+                .map(|p| {
+                    let (x, z) = (p[1][0] - p[0][0], p[1][1] - p[0][1]);
+                    (z.det_atan2(x), x.det_hypot(z))
+                })
+                .collect();
+            let half_turn = |i: usize| ((ways[i + 1].0 - ways[i].0) / 2.0).det_tan();
+            let mut want = 0.0;
+            for (i, &(angle, long)) in ways.iter().enumerate() {
+                let a = if i == 0 { 0.0 } else { half_turn(i - 1) };
+                let b = if i + 1 == ways.len() { 0.0 } else { -half_turn(i) };
+                let (w, g) = (32.0 - 0.16 * line[i][0], -0.16 * angle.det_cos());
+                want +=
+                    t * (w * long + g * long * long / 2.0) + t * t / 2.0 * ((w + g * long) * b - w * a) + g * t.det_powi(3) / 6.0 * (b * b - a * a);
+            }
+            for (side, turn) in [(1.0, 0.0_f64), (-1.0, 0.0), (1.0, 40.0), (-1.0, 40.0)] {
+                let (sin, cos) = turn.to_radians().det_sin_cos();
+                let at = |x: f64, z: f64| [side * x * cos - z * sin, side * x * sin + z * cos];
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+                run(&mut s, "sketch.line", json!({"points": line.map(|[x, z]| at(x, z)), "ids": ["a", "b", "c"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a", "b", "c"], "distance": 80, "body_name": "P"}));
+                let ([nx, nz], [x, z1]) = (at(-0.16, 0.0), at(32.5895, -4.8725));
+                run(&mut s, "surface.trim", json!({"body": "P", "plane": {"origin": [0, -32, 0], "normal": [nx, 1, nz]}, "keep": [x, -1, z1]}));
+                run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": -side * t, "body_name": "W"}));
+                let got = volume(&s, "W");
+                assert!((got - want).abs() < 1e-4, "{end:?}, side {side}, turned {turn}: {got} against {want}");
+            }
+        }
+    }
+
     /// #42394: a cone up to its tip and the cylinder on it, turned through 220 degrees. The cone's own
     /// wall is refused only by the check of the finished feature, so taking the two apart is no help
     /// and isn't said.

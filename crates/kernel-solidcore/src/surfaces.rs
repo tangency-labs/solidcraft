@@ -2546,6 +2546,11 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
     // code of its own)
     let (refused, code, came_short) = match imp::thicken(body, thickness, symmetric, every_wall) {
         Ok(wall) => {
+            match walls_whole_at_folds(body, &wall, thickness, symmetric)?.map(whole) {
+                Some(Err(stopped @ KernelError::Stopped(_))) => return Err(stopped),
+                Some(Ok(walls)) => return Ok(walls),
+                Some(Err(_)) | None => {}
+            }
             let lost = loses_a_face(body, &wall);
             let missing = match whole(wall) {
                 Ok(wall) if !lost => return Ok(wall),
@@ -2582,6 +2587,53 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
     // (a wall that came out short was tried so already)
     let runs = if came_short { None } else { in_runs() };
     runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, crate::failure::with_code(refused, code))))
+}
+
+/// The wall of the flat-faced sheet `body` built face by face ([`flat_walls`]), where `wall`, the
+/// kernel's, is closed but has a corner cut off at the end of a fold
+/// ([`solidcore_ops::offset::wall_leaves_the_rim`], #45140). `None` where the kernel's wall is whole
+/// there or there is no better one, so it stands: half each way, where the sheet is no side of the
+/// wall, on a sheet with a curved face, and where the faces don't sew into one solid.
+fn walls_whole_at_folds(body: &Body, wall: &Body, thickness: f64, symmetric: bool) -> Result<Option<Body>> {
+    Ok(if !symmetric && corner_cut_off(body, wall)? { flat_walls(body, thickness, symmetric) } else { None })
+}
+
+/// Whether `wall`, the flat-faced sheet `sheet` thickened to one side, has a corner cut off at the
+/// end of a fold ([`solidcore_ops::offset::wall_leaves_the_rim`]). `false` for a sheet with a curved
+/// face, whose wall's edges need not run on the sheet's as closely, and for a wall that can't be
+/// asked: nothing shows it is wrong.
+fn corner_cut_off(sheet: &Body, wall: &Body) -> Result<bool> {
+    let faces = sheet.face_count();
+    if !sheet.is_surface() || faces < 2 || !(0..faces).all(|face| sheet.planar_face(face).is_some()) {
+        return Ok(false);
+    }
+    let (Some(sheet), Some(wall)) = (sheet.ops_body(), wall.ops_body_unkept()) else { return Ok(false) };
+    match solidcore_ops::offset::wall_leaves_the_rim(&sheet.0, &wall.0) {
+        Ok(cut) => Ok(cut),
+        Err(e) => match crate::body::ops_failure("thicken: the wall along the sheet's rim", e) {
+            stopped @ KernelError::Stopped(_) => Err(stopped),
+            _ => Ok(false),
+        },
+    }
+}
+
+/// Whether `wall`, which [`thicken`] made of `sheet` to one side, still lacks a corner at the end of
+/// a fold, for the feature to say so: on a sheet of flat faces that [`flat_walls`] can't build
+/// either (a face with a notch or a hole, a corner of three faces). `false` where nothing shows it:
+/// a sheet with a curved face, one in several pieces, whose walls can cover each other's rims, and
+/// a body another kernel holds.
+///
+/// # Errors
+/// [`KernelError::Stopped`] for work that was stopped.
+pub fn thicken_cuts_a_corner(sheet: &Body, wall: &Body) -> Result<bool> {
+    if sheet.is_mesh() || wall.is_mesh() || sheet.held_body().is_some() || wall.held_body().is_some() {
+        return Ok(false);
+    }
+    let pieces = sheets_of(sheet.record());
+    if pieces.iter().any(|piece| Some(piece) != pieces.first()) {
+        return Ok(false);
+    }
+    corner_cut_off(sheet, wall)
 }
 
 /// Whether `wall`, the thickened `sheet`, has no face left of one of the sheet's faces: neither
@@ -9512,6 +9564,30 @@ mod tests {
         assert_eq!(count(<[FaceOrigin]>::is_empty), 2);
         let kept = history.edges.iter().filter(|e| matches!(e.origins.as_slice(), [EdgeOrigin::Edge { operand: 0, .. }])).count();
         assert_eq!(kept, sheet.edge_count());
+    }
+
+    /// A wall is told to lack a corner where a rim edge at the end of a fold is no edge of it
+    /// (#45140): the walls y = 0 and x = 40 + 0.8 z thickened 0.6 out are whole, and with a block
+    /// taken out along the first 0.2 of the second wall's rim, from the fold's end on, they aren't.
+    #[test]
+    fn a_wall_without_the_rim_at_a_folds_end_is_told() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let a = face([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [56.0, 0.0, 20.0], [0.0, 0.0, 20.0]]);
+        let b = face([[40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [56.0, 42.0, 20.0], [56.0, 0.0, 20.0]]);
+        let sheet = stitch(&[&a, &b], 0.0).unwrap();
+        let out = if (0..2).any(|f| sheet.planar_face(f).unwrap().normal().y < -0.5) { 0.6 } else { -0.6 };
+        let wall = flat_walls(&sheet, out, false).unwrap();
+        assert!(!thicken_cuts_a_corner(&sheet, &wall).unwrap());
+        assert!(!thicken_cuts_a_corner(&sheet, &thicken(&sheet, out, false).unwrap()).unwrap());
+        let block = box_solid(Vec3::new(39.9, 0.0, -0.2), Vec3::new(40.2, 0.2, 0.1)).unwrap();
+        let cut = crate::boolean(&wall, &block, crate::BoolOp::Cut).unwrap().unwrap();
+        assert!(thicken_cuts_a_corner(&sheet, &cut).unwrap());
     }
 
     /// A sheet of three flat faces with an outside and an inside corner that lean as they go up,

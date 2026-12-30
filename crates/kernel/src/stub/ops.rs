@@ -1981,6 +1981,14 @@ pub fn rounded_parts_land_on_faces(_rounded: &Body, _a: Vec3, _b: Vec3, _extende
     refused("rounded parts")
 }
 
+/// Whether a sheet's thickened wall lacks a corner at the end of a fold.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn thicken_cuts_a_corner(_sheet: &Body, _wall: &Body) -> Result<bool> {
+    refused("a thickened sheet's corners")
+}
+
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
 /// to keep both offset skins whole and remove the common source skin.
 ///
